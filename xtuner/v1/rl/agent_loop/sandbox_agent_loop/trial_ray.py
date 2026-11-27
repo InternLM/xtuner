@@ -10,12 +10,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from functools import partial
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from .schemas import AgentRolloutItem
+
+
+if TYPE_CHECKING:
+    from mini_agent import Failure
+
+    from .attempt import AttemptCtx, AttemptOutcome, AttemptRunnerConfig, TaskInput
 
 
 async def _run_local(item: AgentRolloutItem) -> AgentRolloutItem:
@@ -105,3 +111,54 @@ def build_trial_executor(mode: Literal["local", "ray_task"], num_cpus: float = 1
             raise ValueError("trial_cpus must be positive")
         return partial(_run_ray, num_cpus=num_cpus)
     raise ValueError(f"Unknown Trial dispatch mode: {mode!r}")
+
+
+def run_trial(runner_cfg: AttemptRunnerConfig, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure:
+    """Construct stateful Runner/client objects inside this CPU worker's loop."""
+
+    async def run() -> AttemptOutcome | Failure:
+        loop = asyncio.get_running_loop()
+        wakeup: asyncio.TimerHandle | None = None
+
+        def wake() -> None:
+            nonlocal wakeup
+            wakeup = loop.call_later(1, wake)
+
+        wake()
+        try:
+            return await runner_cfg.build().run(task, ctx)
+        finally:
+            assert wakeup is not None
+            wakeup.cancel()
+
+    return asyncio.run(run())
+
+
+_remote_attempt = ray.remote(num_cpus=1, num_gpus=0, max_retries=0, retry_exceptions=False)(run_trial)
+
+
+async def dispatch_attempt(
+    runner_cfg: AttemptRunnerConfig,
+    task: TaskInput,
+    ctx: AttemptCtx,
+    *,
+    dispatch_mode: Literal["local", "ray_task"] = "ray_task",
+    trial_cpus: float = 1,
+) -> AttemptOutcome | Failure:
+    """Execute once and retain the original Ray task until cooperative cleanup ends.
+
+    The caller owns the Attempt duration, including queue time, and the final
+    model settlement. No live Runner, HTTP client or parent callback is shipped.
+    """
+    if dispatch_mode == "local":
+        return await runner_cfg.build().run(task, ctx)
+    if dispatch_mode != "ray_task" or trial_cpus <= 0:
+        raise ValueError("ray_task dispatch requires positive trial_cpus")
+    ref = _remote_attempt.options(
+        num_cpus=trial_cpus,
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=None,
+            placement_group_capture_child_tasks=False,
+        ),
+    ).remote(runner_cfg, task, ctx)
+    return await _await_terminal(ref)

@@ -291,3 +291,20 @@ def asyncio_run(coro: Coroutine, loop: Optional[AbstractEventLoop] = None) -> An
         except Exception as exc:
             if os.getenv("XTUNER_ASYNCIO_DIAGNOSTICS"):
                 logger.warning(f"[AsyncioDiag] failed to stop asyncio diagnostics: {type(exc).__name__}: {exc}")
+
+
+async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyncio.CancelledError | None]:
+    """受保护等待收尾协程：即使外层重复发送 CancelledError，也先等收尾跑完再还原取消信号。"""
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if not task.cancelled():
+                deferred_cancel = deferred_cancel or exc
+        except BaseException:
+            break
+    try:
+        return task.result(), deferred_cancel
+    except BaseException as exc:
+        return exc, deferred_cancel

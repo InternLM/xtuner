@@ -1,0 +1,21 @@
+# Sandbox Trial 执行
+
+新接口以 `TaskInput` 表达任务，以可序列化的 `AttemptRunnerConfig` 构造完整 Trial。公开配置从本包导入；旧 Runner / AgentInSandboxLoop 入口继续按需加载。
+
+```mermaid
+flowchart LR
+    A["TaskInput 与 AttemptCtx"] --> B["独立 CPU Ray task"]
+    B --> C["Runner：服务与工作区准备"]
+    C --> D["worker 与工具树收尾"]
+    D --> E["模型会话结算"]
+    E --> F["私有验证与原始评分"]
+    F --> G["资源删除及 cleanup.json"]
+```
+
+- `SandboxRunnerConfig` 适用于标准线性流程，任务配方提供 `decode_grade`；复杂任务可以覆盖 `run_task`。资源按字段合并：样本配置优先，其余来自任务集默认值。
+- `dispatch_attempt(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问输入和输出路径。
+- `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
+- 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
+- `run_agent` 成功返回前停止工具、调用 `AttemptCtx.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
+
+宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。

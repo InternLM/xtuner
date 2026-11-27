@@ -1,0 +1,573 @@
+"""Runtime lifecycle through a real HTTP connection to an external platform double."""
+
+import asyncio
+import json
+import socket
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from mini_agent import HarnessSpec, ModelSettings, SequenceLimits
+
+from xtuner.v1.rl.agent_loop.sandbox_agent_loop import AttemptCtx, Budgets, ResourceSpec, SandboxConfig
+from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_runtime import SandboxRuntime
+
+
+@asynccontextmanager
+async def platform_server(handler):
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        await web.SockSite(runner, sock).start()
+        try:
+            yield "http://127.0.0.1:" + str(sock.getsockname()[1])
+        finally:
+            await runner.cleanup()
+
+
+def context(path, **budgets):
+    return AttemptCtx(
+        "attempt-1",
+        path,
+        Budgets(**budgets),
+        ModelSettings("http://model", "attempt-1", "test", {}, SequenceLimits(100, 100, 10)),
+        None,
+    )
+
+
+def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
+    async def scenario():
+        creates, deleted = [], []
+
+        async def platform(req):
+            if req.method == "POST":
+                creates.append(await req.json())
+                return web.json_response({"id": "owned-main"})
+            if req.method == "DELETE":
+                deleted.append("owned-main")
+                return web.Response(status=204)
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            return web.Response(status=404) if deleted else web.json_response({"state": "running"})
+
+        key = tmp_path / "platform-key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            async with SandboxRuntime(
+                ctx=context(tmp_path),
+                sandbox_cfg=cfg,
+                default_resources=ResourceSpec(cpus=2, memory_mb=4096),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as sb:
+                one = await sb.acquire("main", image="native-image", resources=ResourceSpec(memory_mb=8192))
+                two = await sb.acquire("main", image="native-image")
+                assert one.id == two.id == "owned-main"
+            assert len(creates) == 1
+            assert creates[0]["resourceRequests"] == {"cpu": "2", "memory": "8192Mi"}
+            assert deleted == ["owned-main"]
+        cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+        assert cleanup["remaining_ids"] == []
+        assert cleanup["errors"] == []
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_create_retains_late_id_through_repeated_cancel(tmp_path):
+    import pytest
+
+    async def scenario():
+        started, return_create, deleting, return_delete = (asyncio.Event() for _ in range(4))
+        deleted, calls = [], []
+
+        async def platform(req):
+            calls.append(req.method)
+            if req.method == "POST":
+                started.set()
+                await return_create.wait()
+                return web.json_response({"id": "late-owned-id"})
+            if req.method == "DELETE":
+                deleting.set()
+                await return_delete.wait()
+                deleted.append("late-owned-id")
+                return web.Response(status=204)
+            return web.Response(status=404 if deleted else 200)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+
+            async def attempt():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, cleanup=2, create_rpc=1),
+                    sandbox_cfg=cfg,
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    await sb.acquire("main", image="test")
+
+            owner = asyncio.create_task(attempt())
+            await asyncio.wait_for(started.wait(), 3)
+            owner.cancel()
+            return_create.set()
+            await asyncio.wait_for(deleting.wait(), 3)
+            owner.cancel()
+            await asyncio.sleep(0.02)
+            assert not owner.done()
+            return_delete.set()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+        assert calls.count("POST") == 1
+        assert deleted == ["late-owned-id"]
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
+def test_platform_exec_requires_completion_and_preserves_a_real_nonzero_exit(tmp_path):
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient
+
+    async def scenario():
+        replies = [
+            [{"type": "stdout", "timestamp": 0, "text": "partial"}],
+            (Path(__file__).parent / "fixtures/opensandbox/exit7.events").read_bytes(),
+        ]
+        calls = []
+
+        async def platform(req):
+            calls.append(await req.json())
+            events = replies.pop(0)
+            if isinstance(events, bytes):
+                return web.Response(body=events, content_type="text/event-stream")
+            return web.Response(
+                text="".join("data: " + json.dumps(item) + "\n\n" for item in events), content_type="text/event-stream"
+            )
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            client = OpenSandboxClient(
+                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+            )
+            try:
+                partial = await client.exec(
+                    ResourceHandle("main", "test-id", token="exec-token"), "echo partial", cwd="/tmp", timeout=1
+                )
+                assert partial.code == "COMMAND_UNKNOWN"
+                result = await client.exec(
+                    ResourceHandle("main", "test-id", token="exec-token"), "exit 7", cwd="/tmp", timeout=1
+                )
+                assert result.return_code == 7
+                assert len(calls) == 2
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(tmp_path):
+    from sandbox_http_fixture import SandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import RESULT_DIR, WORKSPACE, cmd
+
+    async def scenario():
+        platform = SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        workspace = str(tmp_path / "workspace")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            async with SandboxRuntime(
+                ctx=context(tmp_path, attempt=5, verifier=5, request=1),
+                sandbox_cfg=cfg,
+                default_resources=ResourceSpec(),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as sb:
+                main = await sb.acquire("main", image="test")
+                ws = await sb.prepare(
+                    main,
+                    workspace=workspace,
+                    setup=cmd("bash", "-c", 'mkdir -p "$1"; printf prepared > "$1/marker"', "_", WORKSPACE),
+                )
+                assert ws.path == workspace
+                evidence = await sb.verify(
+                    main,
+                    workspace=ws.path,
+                    command=cmd("bash", "-c", 'cat "$1/marker" > "$2/grade"; exit 1', "_", WORKSPACE, RESULT_DIR),
+                    outputs=["grade"],
+                )
+                assert evidence.return_code == 1
+                assert evidence.files == {"grade": b"prepared"}
+            assert platform.deleted
+
+    asyncio.run(scenario())
+
+
+def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier(tmp_path):
+    from mini_agent import Failure
+    from sandbox_http_fixture import SandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import SandboxRunnerConfig, TaskInput, cmd
+
+    def decode(evidence, options):
+        raise AssertionError("failed setup must not be graded")
+
+    async def scenario():
+        platform = SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        private = tmp_path / "private-verifier.py"
+        private.write_text("raise AssertionError('must not run')")
+        async with platform_server(platform) as url:
+            cfg = SandboxRunnerConfig(
+                sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
+                harness=HarnessSpec("mini_swe"),
+                decode_grade=decode,
+            )
+            task = TaskInput(
+                ("test", "failed-setup"),
+                "never starts",
+                {
+                    "services": [],
+                    "main": {
+                        "image": "test",
+                        "workspace": str(tmp_path / "workspace"),
+                        "public_bundle": None,
+                        "setup": cmd("bash", "-c", "exit 3"),
+                    },
+                    "verifier": {
+                        "command": cmd("python", "private-verifier.py", files={"private-verifier.py": str(private)}),
+                        "outputs": [],
+                    },
+                    "grade_options": {},
+                },
+            )
+            result = await cfg.build().run(task, context(tmp_path, attempt=5, request=1))
+            assert isinstance(result, Failure) and result.code == "SETUP_FAILED"
+            assert platform.deleted
+            assert not list(platform.root.rglob("private-verifier.py"))
+
+    asyncio.run(scenario())
+
+
+def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_missing_file(tmp_path):
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import make_sandbox_client
+
+    async def scenario():
+        calls = []
+
+        async def platform(req):
+            calls.append((req.path, req.query.get("token")))
+            if req.path.endswith("/exec"):
+                return web.json_response({"return_code": 1, "stdout": "failed assertion", "stderr": ""})
+            return web.json_response({"ok": False}, status=503)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            client = make_sandbox_client(
+                SandboxConfig(backend="env_gateway", endpoint=url, project="test", credential_file=str(key)),
+                "attempt-1",
+            )
+            try:
+                handle = ResourceHandle("main", "test-id", url=url + "/runtime?token=hbox-token")
+                execution = await client.exec(handle, "exit 1", cwd="/tmp", timeout=1)
+                assert execution.return_code == 1
+                content = await client.download(handle, "/result", timeout=1)
+                assert isinstance(content, Failure) and content.code == "DOWNLOAD_FAILED"
+                assert calls == [("/runtime/exec", "hbox-token"), ("/runtime/download", "hbox-token")]
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_path):
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+
+    async def scenario(exit_code, folder):
+        folder.mkdir()
+        calls, uploads, deleted = [], [], []
+
+        async def platform(req):
+            calls.append(req.path)
+            if req.path.endswith("/files/upload"):
+                parts = await req.multipart()
+                async for part in parts:
+                    if part.name == "metadata":
+                        uploads.append(json.loads(await part.read())["path"])
+                return web.json_response({"ok": True})
+            if req.path.endswith("/command"):
+                body = await req.json()
+                event = (
+                    {"type": "init", "text": "native-id", "timestamp": 0}
+                    if body.get("background")
+                    else {"type": "execution_complete", "timestamp": 0}
+                )
+                return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
+            if "/command/status/" in req.path:
+                return web.json_response({"running": False, "exit_code": exit_code})
+            if req.path.endswith("/logs"):
+                return web.Response(text="native provider output")
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.method == "POST":
+                return web.json_response({"id": "owned-main"})
+            if req.method == "DELETE":
+                deleted.append(True)
+                return web.Response(status=204)
+            return web.Response(status=404) if deleted else web.json_response({"state": "running"})
+
+        key = folder / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key), command_mode="native")
+            async with SandboxRuntime(
+                ctx=context(folder),
+                sandbox_cfg=cfg,
+                default_resources=ResourceSpec(),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as sb:
+                main = await sb.acquire("main", image="test")
+                evidence = await sb.verify(main, command=cmd("true"), outputs=[])
+                if exit_code is None:
+                    assert isinstance(evidence, Failure) and evidence.code == "EXIT_CODE_MISSING"
+                else:
+                    assert evidence.return_code == exit_code
+            assert not any(path.endswith(("/pid", "/rc", "/job.sh")) for path in uploads)
+            assert not any(path.endswith(("/pid", "/rc")) for path in calls)
+
+    async def run():
+        for rc in (1, None):
+            await scenario(rc, tmp_path / str(rc))
+
+    asyncio.run(run())
+
+
+def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient
+
+    async def scenario():
+        uploaded = {}
+
+        async def platform(req):
+            if req.method == "GET":
+                return web.Response(body=uploaded["content"])
+            parts = await req.multipart()
+            async for part in parts:
+                if part.name == "metadata":
+                    uploaded["metadata"] = json.loads(await part.read())
+                else:
+                    uploaded["content"] = await part.read()
+            if uploaded["metadata"]["mode"] != 600:
+                return web.json_response(
+                    {"code": "INVALID_REQUEST_BODY", "message": "mode contains non-octal digits"}, status=400
+                )
+            return web.Response(status=200)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            client = OpenSandboxClient(
+                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+            )
+            handle = ResourceHandle("main", "owned-main", token="exec-token")
+            try:
+                assert await client.upload(handle, "/tmp/binary", b"exact\x00payload", timeout=1) is None
+                assert await client.download(handle, "/tmp/binary", timeout=1) == b"exact\x00payload"
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(tmp_path, stop):
+    import pytest
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+
+    async def scenario():
+        launch_started, release_id, interrupted, allow_terminal = (asyncio.Event() for _ in range(4))
+        launches, deleted, events = [], [], []
+
+        async def platform(req):
+            if req.path.endswith("/command"):
+                body = await req.json()
+                if body.get("background"):
+                    launches.append(body)
+                    launch_started.set()
+                    await release_id.wait()
+                    event = {"type": "init", "timestamp": 0, "text": "original-id"}
+                else:
+                    event = {"type": "execution_complete", "timestamp": 0}
+                return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
+            if req.path.endswith("/interrupt"):
+                assert req.path.endswith("/original-id/interrupt")
+                events.append("interrupt")
+                interrupted.set()
+                return web.Response(status=204)
+            if "/command/status/" in req.path:
+                if allow_terminal.is_set():
+                    events.append("terminal")
+                return web.json_response({"running": not allow_terminal.is_set(), "exit_code": None})
+            if req.method == "POST":
+                return web.json_response({"id": "owned-main"})
+            if req.method == "DELETE":
+                events.append("delete")
+                deleted.append(True)
+                return web.Response(status=204)
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            return web.Response(status=404) if deleted else web.json_response({"state": "running"})
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key), command_mode="native")
+
+            async def attempt():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, verifier=0.1 if stop == "timeout" else 300, request=1),
+                    sandbox_cfg=cfg,
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    main = await sb.acquire("main", image="test")
+                    outcome = await sb.verify(main, command=cmd("sleep", "60"), outputs=[])
+                    if stop == "timeout":
+                        assert outcome.code == "JOB_TIMEOUT"
+
+            owner = asyncio.create_task(attempt())
+            await asyncio.wait_for(launch_started.wait(), 3)
+            if stop == "cancel":
+                owner.cancel()
+                await asyncio.sleep(0.02)
+                owner.cancel()
+            else:
+                await asyncio.sleep(0.15)
+            release_id.set()
+            await asyncio.wait_for(interrupted.wait(), 3)
+            assert not owner.done()
+            allow_terminal.set()
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(owner, 3)
+            else:
+                await asyncio.wait_for(owner, 3)
+        assert len(launches) == 1
+        assert events == ["interrupt", "terminal", "delete"]
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_deletes_resources_in_parallel_under_one_budget(tmp_path):
+    async def scenario():
+        created, deleted = [], []
+
+        async def platform(req):
+            if req.method == "POST":
+                sid = "owned-" + str(len(created))
+                created.append(sid)
+                return web.json_response({"id": sid})
+            sid = req.path.split("/")[3]
+            if req.method == "DELETE":
+                await asyncio.sleep(0.1)
+                deleted.append(sid)
+                return web.Response(status=204)
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            return web.Response(status=404) if sid in deleted else web.json_response({"state": "running"})
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            async with SandboxRuntime(
+                ctx=context(tmp_path, cleanup=0.17),
+                sandbox_cfg=cfg,
+                default_resources=ResourceSpec(),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as sb:
+                await sb.acquire("one", image="test")
+                await sb.acquire("two", image="test")
+        assert sorted(deleted) == sorted(created)
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_budget_includes_pending_create_handoff_and_records_unconfirmed_delete(tmp_path):
+    async def scenario():
+        started = asyncio.Event()
+        deleted = []
+
+        async def platform(req):
+            if req.method == "POST":
+                started.set()
+                await asyncio.sleep(0.12)
+                return web.json_response({"id": "late-owned-id"})
+            if req.method == "DELETE":
+                await asyncio.sleep(0.12)
+                deleted.append(True)
+                return web.Response(status=204)
+            return web.Response(status=404) if deleted else web.json_response({"state": "running"})
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+
+            async def attempt():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, cleanup=0.2, create_rpc=1),
+                    sandbox_cfg=cfg,
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    await sb.acquire("main", image="test")
+
+            owner = asyncio.create_task(attempt())
+            await asyncio.wait_for(started.wait(), 2)
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+            assert cleanup["remaining_ids"] == ["late-owned-id"]
+            assert cleanup["errors"] == ["sandbox cleanup timed out"]
+
+    asyncio.run(scenario())
