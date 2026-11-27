@@ -20,7 +20,7 @@ from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .request_gate import RequestGate, RequestLease, SessionRetiredError, SettlementReceipt
 from .session_routing import bind_session_id, split_session_path
-from .trace_store import TokenizedSegment, get_store
+from .trace_store import RequestRecord, TokenizedSegment, TreeNode, get_store
 from .utils import routed_expert_row_count
 
 
@@ -97,6 +97,20 @@ def _is_complete_turn(response: dict | None) -> bool:
     if not choices:
         return False
     return all(choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
+
+
+def _extract_turn_finish_reason(response: dict | None, fmt: str) -> str | None:
+    """Normalize successful protocol terminals without changing backend settlement rules."""
+    if response is None or _is_error_payload(response):
+        return None
+    if fmt == FMT_ANTHROPIC:
+        reason = response.get("stop_reason")
+        if reason in {"end_turn", "tool_use", "stop_sequence", "max_tokens"}:
+            return "length" if reason == "max_tokens" else "stop"
+        return None
+    if not _is_complete_turn(response):
+        return None
+    return "length" if any(choice["finish_reason"] == "length" for choice in response["choices"]) else "stop"
 
 
 class _UpstreamResponseError(RuntimeError):
@@ -509,7 +523,8 @@ class SessionServer:
             dict: The (possibly trimmed) response — currently unused by the
             caller but kept for symmetry.
         """
-        if lease is not None and not _is_complete_turn(worker_resp):
+        turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
+        if lease is not None and turn_finish is None:
             # A leased request may only commit a successful generation terminal. An error terminal is a safe
             # failure handled by the forwarding layer, not a trainable trace node.
             raise RuntimeError(
@@ -619,35 +634,51 @@ class SessionServer:
         # half-written in the store (and no orphan placeholder to clean up).
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
+        nodes = list(prefix_nodes)
         if delta_ids:
-            await self.store.insert.remote(
-                session_id,
-                key=old_prompt,
-                value=TokenizedSegment(
-                    text=delta_text,
-                    token_ids=delta_ids,
-                    expert_key=delta_expert,
-                    request_id=request_id,
-                    model_step=model_step,
-                    routed_experts_shared=lease is not None,
-                ),
-            )
-        await self.store.insert.remote(
-            session_id,
-            key=new_prompt,
-            value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
-                token_ids=output_token_ids,
-                logprobs=output_logprobs,
-                labels=output_token_ids,
-                expert_key=response_expert,
-                tool_call_count=len(assistant_msg.get("tool_calls") or []),
+            delta_segment = TokenizedSegment(
+                text=delta_text,
+                token_ids=delta_ids,
+                expert_key=delta_expert,
                 request_id=request_id,
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
-                length=len(output_token_ids),
-            ),
+            )
+            if lease is not None and self.request_gate is not None:
+                nodes.append(TreeNode(value=delta_segment, parent=nodes[-1] if nodes else None))
+            else:
+                await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
+        response_segment = TokenizedSegment(
+            text=new_prompt[len(old_prompt) :],
+            token_ids=output_token_ids,
+            logprobs=output_logprobs,
+            labels=output_token_ids,
+            expert_key=response_expert,
+            tool_call_count=len(assistant_msg.get("tool_calls") or []),
+            request_id=request_id,
+            model_step=model_step,
+            routed_experts_shared=lease is not None,
+            length=len(output_token_ids),
         )
+        if lease is not None and self.request_gate is not None:
+            # Commit the complete response atomically by request identity. A text
+            # key alone would overwrite a separate generation of the same reply.
+            nodes.append(TreeNode(value=response_segment, parent=nodes[-1] if nodes else None))
+            parent_id = prefix_nodes[-1].value.request_id if prefix_nodes else None
+            request_ids = list(dict.fromkeys(node.value.request_id for node in nodes))
+            await self.store.commit_request.remote(
+                session_id,
+                RequestRecord(
+                    request_id=lease.request_id,
+                    parent_id=parent_id,
+                    full_text=new_prompt,
+                    nodes=nodes,
+                    trace={"messages": full_messages, "tools": tools, "request_ids": request_ids},
+                    finish_reason=turn_finish,
+                ),
+            )
+        else:
+            await self.store.insert.remote(session_id, key=new_prompt, value=response_segment)
 
         return worker_resp
 

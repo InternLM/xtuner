@@ -1,12 +1,16 @@
+from __future__ import annotations
+
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import ray
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.utils import get_logger
+
+from .trace_selection import TraceRecord, _select_train_trace_segments
 
 
 _STORE_NAME = "rollout_trace_store"
@@ -378,6 +382,18 @@ class Trie:
                 break
 
 
+@dataclass
+class RequestRecord:
+    """One committed response and its actual input/output path, never retokenized."""
+
+    request_id: str
+    parent_id: str | None
+    full_text: str
+    nodes: list[TreeNode]
+    trace: TraceRecord
+    finish_reason: Literal["stop", "length"] = "stop"
+
+
 @ray.remote(num_cpus=0)
 class RolloutTraceStore:
     """Actor for managing trace stores (Tries) across different rollout
@@ -386,8 +402,116 @@ class RolloutTraceStore:
     def __init__(self):
         """Initialize the rollout trace store actor."""
         self.sessions: Dict[str, Trie] = {}
+        self.requests: dict[str, dict[str, RequestRecord]] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
+
+    def commit_request(self, session_id: str, record: RequestRecord) -> None:
+        records = self.requests.setdefault(session_id, {})
+        if record.request_id in records:
+            raise ValueError("A committed request cannot be overwritten")
+        if record.parent_id is not None:
+            parent = records[record.parent_id]
+            # RPC serialization copies the prefix. Reuse its canonical objects
+            # instead of retaining a second full history for every turn.
+            record.nodes = [*parent.nodes, *record.nodes[len(parent.nodes) :]]
+        for index, node in enumerate(record.nodes):
+            if node.value.request_id == record.request_id:
+                node.parent = record.nodes[index - 1] if index else None
+        self.get_or_create(session_id)
+        records[record.request_id] = record
+
+    def match_parent_prefix(self, session_id: str, prompt_text: str) -> tuple[str | None, list[TreeNode]]:
+        best: RequestRecord | None = None
+        for record in self.requests.get(session_id, {}).values():
+            if prompt_text.startswith(record.full_text) and (
+                best is None or len(record.full_text) >= len(best.full_text)
+            ):
+                best = record
+        return (None, []) if best is None else (best.request_id, best.nodes)
+
+    def export_session(
+        self,
+        session_id: str,
+        observed_request_ids: Sequence[str] | None = None,
+        *,
+        enable_last_assistant_rollback: bool = False,
+        require_routed_experts: bool = False,
+    ):
+        from mini_agent import Failure
+
+        try:
+            return self._export_requests(
+                session_id,
+                observed_request_ids,
+                require_routed_experts=require_routed_experts,
+                enable_last_assistant_rollback=enable_last_assistant_rollback,
+            )
+        except ValueError as exc:
+            return Failure("TRACE_INCOMPLETE", "trace", str(exc))
+
+    def _export_requests(
+        self,
+        session_id: str,
+        observed_request_ids: Sequence[str] | None,
+        *,
+        require_routed_experts: bool,
+        enable_last_assistant_rollback: bool = False,
+    ) -> list[dict]:
+        records = self.requests.get(session_id, {})
+        if not records:
+            raise ValueError(f"empty committed session {session_id}")
+        if observed_request_ids is not None:
+            if len(set(observed_request_ids)) != len(observed_request_ids):
+                raise ValueError("repeated observed request ID")
+            if not set(observed_request_ids) <= set(records):
+                raise ValueError("missing observed request records")
+            records = {rid: records[rid] for rid in observed_request_ids}
+        if not records:
+            raise ValueError("empty observed session")
+        ordered = list(records.values())
+        _, selection = _select_train_trace_segments(
+            [record.trace for record in ordered],
+            enabled=enable_last_assistant_rollback,
+        )
+        retained = {ordered[index].request_id for index in selection["retained_segment_indices"]}
+        # Determine leaves in the original graph: removing a child must not
+        # turn its ancestor into a new, independent training path.
+        parents = {record.parent_id for record in records.values() if record.parent_id is not None}
+        leaves = [record for rid, record in records.items() if rid not in parents and rid in retained]
+        leaves.sort(key=lambda record: len(record.nodes), reverse=True)
+        claimed: set[str] = set()
+        exported = []
+        for leaf in leaves:
+            assembled = _assemble_trace(leaf.nodes, session_id)
+            versions, request_ids = [], []
+            offset = 0
+            for node in leaf.nodes:
+                segment = node.value
+                if not isinstance(segment, TokenizedSegment) or segment.model_step is None or not segment.request_id:
+                    raise ValueError("trace segment is missing sampling provenance")
+                if segment.request_id not in records:
+                    raise ValueError("trace contains an unobserved ancestor")
+                if segment.request_id not in request_ids:
+                    request_ids.append(segment.request_id)
+                versions.extend([segment.model_step] * len(segment.token_ids))
+                if segment.request_id in claimed:
+                    assembled["labels"][offset : offset + len(segment.token_ids)] = [-100] * len(segment.token_ids)
+                offset += len(segment.token_ids)
+            if require_routed_experts and assembled["routed_experts"] is None:
+                raise ValueError("trace is missing routed experts")
+            # Claim once per complete leaf, never mask the assistant merely
+            # because its prompt delta carries the same request ID.
+            claimed.update(request_ids)
+            exported.append(
+                {
+                    **assembled,
+                    "request_ids": request_ids,
+                    "response_model_steps": versions[len(assembled["prompt_ids"]) :],
+                    "finish_reason": leaf.finish_reason,
+                }
+            )
+        return exported
 
     def get_or_create(self, session_id: str) -> Trie:
         """Get the Trie for a session, or create one if it doesn't exist.
@@ -415,6 +539,9 @@ class RolloutTraceStore:
         Returns:
             List[str]: A list of all keys in the session's Trie.
         """
+        records = self.requests.get(session_id, {})
+        if records:
+            return list(dict.fromkeys(record.full_text for record in records.values()))
         trie = self.get_or_create(session_id)
         return trie.keys()
 
@@ -440,6 +567,9 @@ class RolloutTraceStore:
         Returns:
             Tuple[str, List["TreeNode"]]: The matched prefix and matched nodes.
         """
+        parent, nodes = self.match_parent_prefix(session_id, text)
+        if parent is not None:
+            return self.requests[session_id][parent].full_text, nodes
         trie = self.get_or_create(session_id)
         return trie.search(text, filter_none)
 
@@ -452,6 +582,8 @@ class RolloutTraceStore:
                 the node at ``key`` (used by the SessionServer to drop an orphaned placeholder), keeping the session.
         """
         assert session_id in self.sessions, f"Session ID '{session_id}' not found for release."
+        if key is None:
+            self.requests.pop(session_id, None)
         trie = self.sessions.pop(session_id) if key is None else self.sessions[session_id]
         trie.release(key)
 
@@ -500,6 +632,9 @@ class RolloutTraceStore:
             dict: The trace dictionary with the same contract as
             ``export_training_trace``.
         """
+        records = self.requests.get(session_id, {})
+        if records:
+            return _assemble_trace(next(reversed(records.values())).nodes, session_id)
         trie = self.sessions.get(session_id)
         if trie is None:
             return _assemble_trace([], session_id)
@@ -531,7 +666,7 @@ class RolloutTraceStore:
             ValueError: If the prompt_text does not completely match the trace keys in the session, or the
                 requested provenance contract does not hold.
         """
-        nodes = self._match_nodes(session_id, prompt_text)
+        nodes = self._match_nodes(session_id, prompt_text, expected_request_ids)
         trace = _assemble_trace(nodes, session_id)
         input_ids: list[int] = trace["input_ids"]
         versions: list[int | None] = []
@@ -570,6 +705,7 @@ class RolloutTraceStore:
             raise ValueError("Transcript request IDs do not match this trace path")
         # Every transcript request must exist somewhere in this session; branches may diverge, so only subset holds.
         missing = set(expected_request_ids)
+        missing.difference_update(self.requests.get(session_id, {}))
         stack = [self.get_or_create(session_id).root]
         while stack and missing:
             node = stack.pop()
@@ -593,12 +729,24 @@ class RolloutTraceStore:
             "routed_experts_shared": shared,
         }
 
-    def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:
+    def _match_nodes(
+        self, session_id: str, prompt_text: str, expected_request_ids: Sequence[str] | None = None
+    ) -> List["TreeNode"]:
+        records = self.requests.get(session_id, {})
+        candidates = [record for record in records.values() if record.full_text == prompt_text]
+        if expected_request_ids is not None:
+            candidates = [
+                record
+                for record in candidates
+                if expected_request_ids and record.request_id == expected_request_ids[-1]
+            ]
+        if candidates:
+            return candidates[-1].nodes
         trie = self.get_or_create(session_id)
         key, nodes = trie.search(prompt_text, filter_none=True)
         if prompt_text == key:
             return nodes
-        session_keys = trie.keys()
+        session_keys = self.keys(session_id)
         key_summaries = [
             {
                 "idx": idx,

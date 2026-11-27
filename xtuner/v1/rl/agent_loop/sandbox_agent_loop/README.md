@@ -17,5 +17,7 @@ flowchart LR
 - `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
 - 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
 - `run_agent` 成功返回前停止工具、调用 `AttemptCtx.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
+- 门控服务按请求 ID 原子提交真实 token、logprob、权重版本和 MoE 路由。`RolloutTraceStore.export_session(sid, observed_request_ids)` 只导出已观测分支，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
+- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用，相同文本的独立生成通过请求 ID 区分。
 
 宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。

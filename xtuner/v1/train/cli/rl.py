@@ -8,6 +8,7 @@ import torch.distributed as dist
 from cyclopts import App, Parameter
 from cyclopts.group import Group
 
+from xtuner.v1.rl.rollout.trace_store import get_store
 from xtuner.v1.rl.utils import register_cleanup
 from xtuner.v1.utils import Config
 from xtuner.v1.utils.track_rl_mem import monitor_actor_memory
@@ -59,6 +60,9 @@ def main(
         cfg.trainer.work_dir = work_dir
     if num_workers is not None and hasattr(cfg.trainer, "resources"):
         cfg.trainer.resources.num_workers = num_workers
+    # Shared traces belong to the training driver, so replacing a model's
+    # SessionServer cannot destroy the Store actor and its live ObjectRefs.
+    get_store()
     trainer = cfg.trainer.build()
     trainer.fit()
 

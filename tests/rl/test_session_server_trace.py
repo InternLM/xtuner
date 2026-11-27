@@ -283,8 +283,9 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.upstream_content_type = "text/event-stream"
         self.upstream_body = self._openai_stream()
 
-        class Request:
+        class Request(dict):
             is_proxy = True
+            path = "/v1/chat/completions"
             method = "POST"
             match_info = {"path": "v1/chat/completions"}
             query_string = ""
@@ -322,8 +323,9 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.upstream_content_type = "text/event-stream"
         self.upstream_body = self._openai_stream()
 
-        class Request:
+        class Request(dict):
             is_proxy = True
+            path = "/v1/chat/completions"
             method = "POST"
             match_info = {"path": "v1/chat/completions"}
             query_string = ""
