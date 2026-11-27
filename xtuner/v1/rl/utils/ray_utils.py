@@ -1,4 +1,5 @@
 import atexit
+import os
 import signal
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional, cast
@@ -116,9 +117,9 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
 def close_ray():
     """Disconnect this driver from Ray.
 
-    The training CLI attaches to an existing cluster. Its launcher owns the
-    Ray node processes; stopping every Ray process on the host would also
-    terminate unrelated jobs and CPU Trial workers.
+    Ray shuts down a node created by this driver and only disconnects an
+    attaching driver. A host-wide stop would also terminate unrelated jobs
+    and CPU Trial workers.
     """
     try:
         if ray.is_initialized():
@@ -131,10 +132,11 @@ def close_ray():
 def register_cleanup():
     """Register cleanup handlers for Ray on exit and signals."""
     _cleaned = False
+    owner_pid = os.getpid()
 
     def cleanup_once():
         nonlocal _cleaned
-        if not _cleaned:
+        if os.getpid() == owner_pid and not _cleaned:
             _cleaned = True
             close_ray()
 

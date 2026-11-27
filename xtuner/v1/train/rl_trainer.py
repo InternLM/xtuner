@@ -58,6 +58,7 @@ from xtuner.v1.rl.utils import (
     set_cpu_resource_manager,
     sort_rollout_state_for_deterministic,
 )
+from xtuner.v1.rl.utils.async_utils import run_with_signals
 from xtuner.v1.train.trainer import LoadCheckpointConfig, XTunerMeta
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger, is_hf_model_path, set_deterministic, timer
 from xtuner.v1.utils.device import get_device, get_torch_device_module
@@ -1641,7 +1642,7 @@ class RLColocateTrainer(BaseRLTrainer):
 
     def fit(self):
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit())
         finally:
             self._exp_tracker.close()
             close_trace()
@@ -1964,7 +1965,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
     def fit(self):
         # 对外同步 fit；内部用 async loop 组织 producer/consumer。
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit())
         finally:
             self._exp_tracker.close()
             close_trace()

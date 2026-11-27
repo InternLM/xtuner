@@ -21,5 +21,6 @@ flowchart LR
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用，相同文本的独立生成通过请求 ID 区分。
 - `SandboxAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Runner、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
 - 分支 RolloutState 先接管共享引用，再释放 Store 会话。组过滤按独立 session 计数，默认至少 2 次有效 Attempt 且奖励有变化；多个叶分支不会增加独立尝试数量。
+- 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾后才断开 Ray；重复信号不会跳过清理。
 
 宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。
