@@ -36,6 +36,8 @@ _EXPORTS = {
     "StageRecord": "schemas",
     "StageResult": "schemas",
     "StageStatus": "schemas",
+    "SandboxAgentLoop": "loop",
+    "SandboxAgentLoopConfig": "loop",
     "ResourceSpec": "attempt",
     "TaskInput": "attempt",
     "resolve_resources": "attempt",

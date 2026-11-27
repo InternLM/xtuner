@@ -68,6 +68,7 @@ class SandboxPlatform:
                 text="".join("data: " + json.dumps(item) + "\n\n" for item in events), content_type="text/event-stream"
             )
         if request.method == "POST":
+            self.deleted = False
             return web.json_response({"id": "owned-main"})
         if request.method == "DELETE":
             self.deleted = True
