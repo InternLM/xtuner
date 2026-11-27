@@ -1,6 +1,5 @@
 import atexit
 import signal
-import subprocess
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional, cast
 
@@ -115,22 +114,18 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
 
 
 def close_ray():
-    """Clean up the ray resource."""
-    # 1. Shutdown ray if initialized
+    """Disconnect this driver from Ray.
+
+    The training CLI attaches to an existing cluster. Its launcher owns the
+    Ray node processes; stopping every Ray process on the host would also
+    terminate unrelated jobs and CPU Trial workers.
+    """
     try:
         if ray.is_initialized():
             ray.shutdown()
             logger.info("Ray shutdown successfully")
     except Exception as e:
         logger.warning(f"Error during ray.shutdown(): {e}")
-
-    # 2. Stop ray launched by CLI
-    try:
-        result = subprocess.run(["ray", "stop", "--force"], capture_output=True, text=True, timeout=10)
-        if result.returncode != 0:
-            logger.warning(f"Ray stop failed: {result.stderr}")
-    except Exception as e:
-        logger.warning(f"Error stopping ray cluster: {e}")
 
 
 def register_cleanup():
