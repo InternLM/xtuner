@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Generic, Literal, Mapping, NotRequired, TypeAlias, TypedDict, TypeVar
 
@@ -155,7 +155,7 @@ class ResourceHandle:
     name: str
     id: str
     url: str = ""
-    token: str = ""
+    token: str = field(default="", repr=False)
 
 
 class SandboxConfig(BaseModel):

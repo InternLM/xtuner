@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
+import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +14,9 @@ from typing import ClassVar, Mapping, Sequence
 from .protocol import (
     Failure,
     HarnessLimits,
+    JsonObject,
     JsonScalar,
+    JsonValue,
     ModelSettings,
     ProtocolName,
     TerminalStatus,
@@ -46,13 +51,11 @@ class HarnessOutcome:
 def restricted_argv(tool_user: str, env: Mapping[str, str], inner_argv: Sequence[str]) -> tuple[str, ...]:
     """以受限工具用户身份启动进程，隔离 /private 下的模型密钥与控制文件。"""
     return (
-        "setpriv",
-        f"--reuid={tool_user}",
-        f"--regid={tool_user}",
-        "--init-groups",
-        "env",
-        "-i",
-        *(f"{k}={v}" for k, v in env.items()),
+        sys.executable,
+        "-m",
+        "mini_agent.tool_exec",
+        tool_user,
+        json.dumps(dict(env), separators=(",", ":")),
         *inner_argv,
     )
 
@@ -62,6 +65,23 @@ def _lookup_uid_gid(username: str) -> tuple[int, int]:
 
     entry = pwd.getpwnam(username)
     return entry.pw_uid, entry.pw_gid
+
+
+def parse_jsonl_stdout(proc: ProcessOutput, *, strict: bool = True) -> list[JsonObject] | Failure:
+    """将 CLI stdout 中的 JSONL 事件流统一解析为字典列表（strict=False 时跳过非 JSON 诊断行）。"""
+    events: list[JsonObject] = []
+    for line in proc.stdout.decode(errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item: JsonValue = json.loads(line)
+        except ValueError:
+            if strict:
+                return Failure("RESULT_INCOMPLETE", "interpret", "invalid jsonl output line")
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return events
 
 
 @dataclass(frozen=True)
@@ -101,8 +121,14 @@ class HarnessContext:
 
     def make_cli_home(self, name: str, files: Mapping[str, str] | None = None) -> Path:
         """创建隔离 HOME 目录并写入配置文件；启用 tool_user 降权时自动递归 chown。"""
-        home: Path = self.work_dir / name
-        home.mkdir(parents=True, exist_ok=True)
+        # A downgraded CLI cannot traverse /private even if its child HOME is
+        # chowned. Keep only its public bridge configuration in an owned /tmp HOME.
+        home: Path = (
+            Path(tempfile.mkdtemp(prefix=f"mini-agent-{name}-", dir="/tmp"))
+            if self.tool_user
+            else self.work_dir / name
+        )
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
         for rel_path, content in (files or {}).items():
             dest: Path = home / rel_path
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +138,7 @@ class HarnessContext:
             os.chown(home, uid, gid)
             for rel_path in files or {}:
                 for p in (home / rel_path, *(home / rel_path).parents):
-                    if p == self.work_dir:
+                    if p == home.parent:
                         break
                     os.chown(p, uid, gid)
         return home
@@ -124,8 +150,10 @@ class HarnessContext:
         home: Path,
         env: Mapping[str, str] | None = None,
     ) -> Invocation:
-        """构造标准 CLI 启动命令；配置了 tool_user 时自动套用 setpriv 降权。"""
-        merged: dict[str, str] = {**self.tool_env, "HOME": str(home), **(env or {})}
+        """构造标准 CLI 启动命令；配置了 tool_user 时自动降权。"""
+        # Popen(cwd=...) does not rewrite the inherited PWD. Native CLIs can
+        # use that variable to select a workspace before launching their server.
+        merged: dict[str, str] = {**self.tool_env, "HOME": str(home), "PWD": self.workspace, **(env or {})}
         if self.tool_user is not None:
             return Invocation(
                 argv=restricted_argv(self.tool_user, merged, argv),

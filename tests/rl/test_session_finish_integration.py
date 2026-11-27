@@ -568,3 +568,86 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                 ray.kill(worker, no_restart=True)
 
     asyncio.run(scenario())
+
+
+def test_native_anthropic_lease_commits_length_and_retires_before_further_generation(cpu_ray_and_tokenizer):
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            return web.json_response(
+                {
+                    "id": "native-backend",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "test",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "max_tokens",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                    "output_ids": [2],
+                    "output_token_logprobs": [[-0.25, 2]],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/messages", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")).rstrip("/"), cpu_ray_and_tokenizer) as (actor, url),
+            ClientSession(trust_env=False) as client,
+        ):
+            response = await client.post(
+                url + "/sessions/anthropic/v1/messages",
+                json={"model": "test", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert response.status == 200, await response.text()
+            reply = await response.json()
+            await actor.finish_agent_session.remote("anthropic", 2)
+            traces = await get_store().export_session.remote("anthropic", [reply["id"]])
+            assert traces[0]["response_ids"] == [2]
+            assert traces[0]["logprobs"][-1] == -0.25
+            assert traces[0]["finish_reason"] == "length"
+            assert traces[0]["response_model_steps"] == [0]
+            late = await client.post(
+                url + "/sessions/anthropic/v1/messages",
+                json={"model": "test", "max_tokens": 8, "messages": [{"role": "user", "content": "late"}]},
+            )
+            assert late.status == 410
+            assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_native_anthropic_context_rejection_is_safely_settled(cpu_ray_and_tokenizer):
+    from http import HTTPStatus
+
+    from lmdeploy.serve.anthropic.errors import create_error_response
+
+    async def scenario():
+        # Use the installed upstream's actual native wire error, not a guessed body.
+        native = create_error_response(
+            HTTPStatus.BAD_REQUEST, "Input length (100) must be smaller than the model context length (100)."
+        )
+
+        async def backend(request):
+            return web.Response(status=native.status_code, body=native.body, content_type="application/json")
+
+        app = web.Application()
+        app.router.add_post("/v1/messages", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")).rstrip("/"), cpu_ray_and_tokenizer) as (actor, url),
+            ClientSession(trust_env=False) as client,
+        ):
+            response = await client.post(
+                url + "/sessions/native-rejected/v1/messages",
+                json={"model": "test", "max_tokens": 8, "messages": [{"role": "user", "content": "long"}]},
+            )
+            assert response.status == 400
+            await actor.finish_agent_session.remote("native-rejected", 2)
+            assert (await actor.request_status.remote())["active"] == []
+            await get_store().release_sessions.remote(["native-rejected"])
+
+    asyncio.run(scenario())

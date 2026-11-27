@@ -15,6 +15,7 @@ from aiohttp import web
 
 from .harness_api import HarnessOutcome
 from .protocol import AgentReport, Failure, JsonObject, ProtocolName, WorkerRequest, resolve_max_tokens
+from .wire_protocol import chat_to_responses, encode_sse, responses_to_chat
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,6 @@ _CONTEXT_LIMIT = re.compile(
 
 class SessionBridge:
     def __init__(self, req: WorkerRequest, protocol: ProtocolName, *, token: str | None = None) -> None:
-        if protocol != "chat":
-            raise ValueError(f"Unsupported protocol: {protocol}")
         self.req = req
         self.protocol = protocol
         self.token = token or secrets.token_urlsafe(32)
@@ -42,6 +41,7 @@ class SessionBridge:
             base_url=req.model.url.rstrip("/").removesuffix("/v1"), headers=headers, trust_env=False
         )
         self.lock = asyncio.Lock()
+        self.responses_history: dict[str, list[JsonObject]] = {}
         self._crash_signal: asyncio.Future[int] | None = None
         self.observed_request_ids: list[str] = []
         self.stop: Failure | ContextLimitReached | None = None
@@ -64,7 +64,10 @@ class SessionBridge:
     async def __aenter__(self) -> SessionBridge:
         self._crash_signal = asyncio.get_running_loop().create_future()
         app = web.Application()
-        app.router.add_post("/v1/chat/completions", self._handle)
+        app.router.add_post(
+            {"anthropic": "/v1/messages", "chat": "/v1/chat/completions", "responses": "/v1/responses"}[self.protocol],
+            self._handle,
+        )
         self._runner = web.AppRunner(app, shutdown_timeout=1.0)
         self._sock = socket.socket()
         try:
@@ -101,7 +104,14 @@ class SessionBridge:
             if not isinstance(native_req, dict):
                 self.stop = Failure("PROTOCOL_UNSUPPORTED", "bridge", "request body must be a JSON object")
                 return self.stop
-            body = dict(native_req)
+            body = (
+                responses_to_chat(native_req, self.responses_history)
+                if self.protocol == "responses"
+                else dict(native_req)
+            )
+            if isinstance(body, Failure):
+                self.stop = body
+                return body
             for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
                 body.pop(key, None)
             body.update(
@@ -110,7 +120,7 @@ class SessionBridge:
                 stream=False,
                 max_tokens=resolve_max_tokens(self.req.model),
             )
-            if self.req.model.template:
+            if self.req.model.template and self.protocol != "anthropic":
                 body["chat_template_kwargs"] = dict(self.req.model.template)
             wire_keys = {
                 "temperature": "temperature",
@@ -120,13 +130,20 @@ class SessionBridge:
                 "stops": "stop",
                 "min_tokens": "min_new_tokens",
             }
+            if self.protocol == "anthropic":
+                wire_keys.pop("sampling_seed")
+                wire_keys.pop("min_tokens")
+                wire_keys["stops"] = "stop_sequences"
+                body.pop("stop_sequences", None)
             for key, wire in wire_keys.items():
                 if key in self.req.model.sampling and self.req.model.sampling[key] is not None:
                     body[wire] = self.req.model.sampling[key]
             try:
                 async with asyncio.timeout(self.req.limits.request_seconds):
                     response = await self.http.post(
-                        "/v1/chat/completions", json=body, timeout=self.req.limits.request_seconds
+                        "/v1/messages" if self.protocol == "anthropic" else "/v1/chat/completions",
+                        json=body,
+                        timeout=self.req.limits.request_seconds,
                     )
             except (httpx.HTTPError, TimeoutError) as exc:
                 self.stop = Failure("MODEL_REQUEST_FAILED", "model", type(exc).__name__)
@@ -142,8 +159,14 @@ class SessionBridge:
                     return self.stop
                 if not isinstance(reply, dict) or reply.get("error") or reply.get("type") == "error":
                     raise ValueError("upstream error payload")
-                choices = reply.get("choices")
-                if not choices or any(c.get("finish_reason") not in {"stop", "length", "tool_calls"} for c in choices):
+                if self.protocol == "anthropic":
+                    complete = reply.get("stop_reason") in {"end_turn", "max_tokens", "tool_use", "stop_sequence"}
+                else:
+                    choices = reply.get("choices")
+                    complete = bool(choices) and all(
+                        c.get("finish_reason") in {"stop", "length", "tool_calls"} for c in choices
+                    )
+                if not complete:
                     raise ValueError("upstream response has no complete terminal")
                 if not isinstance(reply.get("id"), str) or not reply["id"]:
                     raise ValueError("upstream response missing request id")
@@ -151,10 +174,18 @@ class SessionBridge:
                 self.stop = Failure("MODEL_REQUEST_FAILED", "model", str(exc))
                 return self.stop
             self.observed_request_ids.append(reply["id"])
+            if self.protocol == "responses":
+                response, history = chat_to_responses(reply, body["messages"])
+                # Responses instructions are per request, not inherited through
+                # previous_response_id (unlike ordinary conversation messages).
+                self.responses_history[reply["id"]] = history[1:] if native_req.get("instructions") else history
+                return response
             return reply
 
     async def _handle(self, request: web.Request) -> web.Response:
-        if request.headers.get("Authorization") != "Bearer " + self.token:
+        if request.headers.get("Authorization") != "Bearer " + self.token and not (
+            self.protocol == "anthropic" and request.headers.get("x-api-key") == self.token
+        ):
             raise web.HTTPUnauthorized()
         try:
             try:
@@ -167,21 +198,18 @@ class SessionBridge:
             else:
                 reply = await self.generate(payload)
             if isinstance(reply, ContextLimitReached):
-                return web.json_response(
-                    {
-                        "error": {
-                            "message": reply.detail,
-                            "type": "invalid_request_error",
-                            "code": "context_length_exceeded",
-                        }
-                    },
-                    status=400,
-                )
+                error = {"type": "invalid_request_error", "message": reply.detail}
+                if self.protocol == "anthropic":
+                    return web.json_response({"type": "error", "error": error}, status=400)
+                return web.json_response({"error": {**error, "code": "context_length_exceeded"}}, status=400)
             if isinstance(reply, Failure):
-                return web.json_response(
-                    {"error": {"message": reply.detail, "type": "api_error", "code": reply.code.lower()}},
-                    status=400 if reply.code.startswith("PROTOCOL_") else 502,
-                )
+                status = 400 if reply.code.startswith("PROTOCOL_") else 502
+                error = {"message": reply.detail, "type": "invalid_request_error" if status == 400 else "api_error"}
+                if self.protocol == "anthropic":
+                    return web.json_response({"type": "error", "error": error}, status=status)
+                return web.json_response({"error": {**error, "code": reply.code.lower()}}, status=status)
+            if payload.get("stream"):
+                return web.Response(body=encode_sse(self.protocol, reply), content_type="text/event-stream")
             return web.json_response(reply)
         except web.HTTPException:
             raise

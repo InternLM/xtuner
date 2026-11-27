@@ -53,7 +53,7 @@ def _is_error_payload(payload: dict) -> bool:
     return payload.get("error") is not None or payload.get("type") == "error" or payload.get("object") == "error"
 
 
-def _is_lmdeploy_context_rejection(status: int, body: bytes) -> bool:
+def _is_lmdeploy_context_rejection(status: int, body: bytes, fmt: str = FMT_OPENAI) -> bool:
     """Recognize the pinned LMDeploy's input check before engine generation.
 
     A finished HTTP error alone does not prove that backend execution ended. LMDeploy bc2c8da's AsyncEngine rejects
@@ -70,10 +70,20 @@ def _is_lmdeploy_context_rejection(status: int, body: bytes) -> bool:
         return False
     if "choices" in payload:
         return False
-    expected = {"object": "error", "type": "invalid_request_error", "code": 400}
-    if any(payload.get(key) != value for key, value in expected.items()):
-        return False
-    message = payload.get("message")
+    if fmt == FMT_ANTHROPIC:
+        error = payload.get("error")
+        if (
+            payload.get("type") != "error"
+            or not isinstance(error, dict)
+            or error.get("type") != "invalid_request_error"
+        ):
+            return False
+        message = error.get("message")
+    else:
+        expected = {"object": "error", "type": "invalid_request_error", "code": 400}
+        if any(payload.get(key) != value for key, value in expected.items()):
+            return False
+        message = payload.get("message")
     if not isinstance(message, str):
         return False
     match = re.fullmatch(
@@ -723,14 +733,6 @@ class SessionServer:
         if self.request_gate is None or not _is_generation_endpoint(request.method, path):
             return await self._forward_request(request)
         fmt = _detect_format(path)
-        # TODO(anthropic-format): The admission/trace path currently rejects Anthropic /v1/messages and only accepts
-        # OpenAI chat completions. Extend gate admission, request normalization and trace assembly to support the
-        # Anthropic format as well. (Review on PR #2297.)
-        if fmt != FMT_OPENAI:
-            return web.json_response(
-                _error_payload(fmt, "cross-weight-update rollout supports OpenAI chat completions only", 400),
-                status=400,
-            )
         try:
             body = request["xtuner_body"] if "xtuner_body" in request else await request.json()
         except (ValueError, UnicodeDecodeError):
@@ -1009,10 +1011,10 @@ class SessionServer:
             # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
-            complete = _is_complete_turn(response_data)
+            complete = _extract_turn_finish_reason(response_data, fmt) is not None
             # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
             # ambiguous in-flight request.
-            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response)
+            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
             backend_ended = complete or rejected_before_generation
             get_logger().info(

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import signal
 import traceback
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .harness_api import HarnessAdapter, HarnessContext, Invocation
+from .harness_api import HarnessAdapter, HarnessContext, Invocation, restricted_argv
 from .protocol import AgentReport, Failure, WorkerRequest, encode_worker_result
 
 
@@ -19,7 +20,11 @@ if TYPE_CHECKING:
 
 
 def load_harness(module_or_name: str) -> HarnessAdapter:
-    path = "mini_agent.harnesses.mini_swe" if module_or_name == "mini_swe" else module_or_name
+    path = (
+        f"mini_agent.harnesses.{module_or_name}"
+        if module_or_name in {"mini_swe", "claude_code", "opencode", "codex"}
+        else module_or_name
+    )
     adapter = import_module(path).HARNESS
     if not isinstance(adapter, HarnessAdapter):
         raise TypeError(f"{path} must export HARNESS: HarnessAdapter")
@@ -34,6 +39,20 @@ async def _run_harness_in_bridge(
     work_dir: Path,
 ) -> AgentReport | Failure:
     from .process_tree import AgentStopUnconfirmed, run_process_tree
+
+    if req.tool_user is not None:
+        # Infrastructure must work before the first generation. Otherwise a
+        # missing identity/launcher would look like repeated on-policy tool errors.
+        check = Invocation(
+            restricted_argv(req.tool_user, req.tool_env, ("/bin/sh", "-c", "test -w .")),
+            ctx.workspace,
+            {**os.environ, **ctx.env},
+        )
+        checked = await run_process_tree(check, bridge.crash_signal, stderr_log=work_dir / "tool-user.stderr")
+        if isinstance(checked, Failure):
+            return checked
+        if checked.exit_code != 0:
+            return Failure("TOOL_USER_INVALID", "prepare", checked.stderr.decode(errors="replace")[-2000:])
 
     invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
     if isinstance(invocation, Failure):

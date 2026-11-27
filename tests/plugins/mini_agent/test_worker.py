@@ -196,3 +196,48 @@ def test_worker_startup_dependency_failure_writes_fatal_diagnostic(tmp_path):
     assert process.returncode != 0
     assert not result.exists()
     assert "ModuleNotFoundError" in fatal.read_text()
+
+
+def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_path):
+    from mini_agent import Failure
+
+    async def scenario():
+        calls = []
+
+        async def model(request):
+            calls.append(await request.json())
+            return web.json_response({"id": "must-not-generate", "choices": [{"finish_reason": "stop"}]})
+
+        async with model_server(model) as url:
+            req = WorkerRequest(
+                str(tmp_path),
+                "solve",
+                HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
+                ModelSettings(url, "bad-tool-user", "test", {}, SequenceLimits(4096, 4096, 100)),
+                HarnessLimits(30, 5, max_turns=1),
+                tool_user="mini-agent-user-that-does-not-exist",
+                tool_env={"PATH": "/usr/bin:/bin"},
+            )
+            request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
+            request_file.write_text(json.dumps(asdict(req)))
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "mini_agent.worker",
+                "--request",
+                str(request_file),
+                "--result",
+                str(result_file),
+                "--fatal",
+                str(tmp_path / "fatal.txt"),
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), 40)
+            assert proc.returncode == 0
+            report = decode_worker_result(result_file.read_bytes())
+            assert isinstance(report, Failure) and report.code == "TOOL_USER_INVALID", report
+            assert calls == []
+
+    asyncio.run(scenario())
