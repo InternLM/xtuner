@@ -304,6 +304,26 @@ class RolloutController:
     def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
         self._broadcast_to_workers("onload_kvcache", target_state)
 
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire routing, then drain the original leases on every SessionServer.
+
+        This actor already runs async generation/recovery methods. Keeping the
+        drain asynchronous lets the existing weight barrier certify known
+        forwarding timeouts while an Attempt is waiting for its session.
+        """
+        try:
+            async with asyncio.timeout(timeout):
+                self.retire_route_sessions([session_id])
+                servers = await asyncio.gather(
+                    *(actor.get_session_server.remote() for actor in self.registry.all_actors())
+                )
+                servers = [server for server in servers if server is not None]
+                if not servers:
+                    raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
+                await asyncio.gather(*(server.finish_agent_session.remote(session_id, timeout) for server in servers))
+        except TimeoutError:
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
         attempt."""

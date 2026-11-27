@@ -2,20 +2,22 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 from aiohttp import web
 
 
 class SandboxPlatform:
-    def __init__(self, root):
+    def __init__(self, root, on_upload=None):
         self.root = Path(root)
         self.root.mkdir()
         self.deleted = False
         self.calls = []
+        self.on_upload = on_upload
 
     def path(self, value):
-        return value.replace("/private", str(self.root / "private"))
+        return re.sub(r"/private(?=/|\s|$)", lambda _: str(self.root / "private"), value)
 
     async def __call__(self, request):
         self.calls.append((request.method, request.path))
@@ -27,9 +29,11 @@ class SandboxPlatform:
                     metadata = json.loads(await part.read())
                 elif part.name == "file":
                     content = await part.read()
+            if self.on_upload is not None:
+                await self.on_upload(metadata["path"])
             path = Path(self.path(metadata["path"]))
             if path.suffix == ".sh":
-                content = content.replace(b"/private", str(self.root / "private").encode())
+                content = self.path(content.decode()).encode()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             return web.json_response({"ok": True})

@@ -18,7 +18,8 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .request_gate import RequestGate, RequestLease, SettlementReceipt
+from .request_gate import RequestGate, RequestLease, SessionRetiredError, SettlementReceipt
+from .session_routing import bind_session_id, split_session_path
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -681,7 +682,13 @@ class SessionServer:
     async def _handle_request(self, request: web.Request) -> web.Response:
         """Admit generation requests behind the gate; forward everything else
         directly."""
-        path = request.match_info["path"]
+        try:
+            path_session, path = split_session_path(request.path)
+            request["xtuner_path"] = path.lstrip("/")
+            if path_session is not None and request.method == "POST":
+                request["xtuner_body"] = bind_session_id(await request.json(), path_session)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"message": str(exc)}}, status=400)
         if self.request_gate is None or not _is_generation_endpoint(request.method, path):
             return await self._forward_request(request)
         fmt = _detect_format(path)
@@ -694,7 +701,7 @@ class SessionServer:
                 status=400,
             )
         try:
-            body = await request.json()
+            body = request["xtuner_body"] if "xtuner_body" in request else await request.json()
         except (ValueError, UnicodeDecodeError):
             return web.json_response(_error_payload(fmt, "Invalid generation JSON", 400), status=400)
         # TODO(stream-support): Stream mode is currently rejected, but a streamed response can still be a complete
@@ -705,15 +712,18 @@ class SessionServer:
                 _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
-        async with self.request_gate.request(str(body["session_id"])) as lease:
-            return await self._forward_request(request, lease=lease)
+        try:
+            async with self.request_gate.request(str(body["session_id"])) as lease:
+                return await self._forward_request(request, lease=lease)
+        except SessionRetiredError:
+            return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
 
     async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
         request_start = time.perf_counter()
         prepare_s = forward_s = trace_s = 0.0
 
-        req_path = request.match_info["path"]
+        req_path = request.get("xtuner_path", request.match_info["path"])
         is_generation_endpoint = _is_generation_endpoint(request.method, req_path)
         fmt = _detect_format(req_path)
 
@@ -730,7 +740,9 @@ class SessionServer:
             )
 
         # Read the request body
-        request_body = await request.read()
+        request_body = (
+            json.dumps(request["xtuner_body"]).encode() if "xtuner_body" in request else await request.read()
+        )
         request_data = None
         orig_req_body: Optional[dict] = None
         trace_enabled = False
@@ -1442,6 +1454,9 @@ class SessionServerActor:
         assert self.server is not None
         state["known_forward_timeouts"] = sorted(self.server._forward_timeouts)
         return state
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        await self._gate().finish_agent_session(session_id, timeout)
 
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,7 +113,11 @@ class AttemptCtx:
 
     async def finish_session(self) -> None:
         # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
-        await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)
+        try:
+            async with asyncio.timeout(self.budgets.request):
+                await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)
+        except TimeoutError:
+            raise RuntimeError(f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out") from None
 
 
 @dataclass(frozen=True)
