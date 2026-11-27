@@ -25,9 +25,11 @@ if TYPE_CHECKING:
 
 
 async def _run_local(item: AgentRolloutItem) -> AgentRolloutItem:
-    from .agent_in_sandbox_loop import _resolve_runner
+    runner = item.pipeline
+    if isinstance(runner, (str, dict)):
+        from .agent_in_sandbox_loop import _resolve_runner
 
-    runner = _resolve_runner(item.pipeline, str(item.uid))
+        runner = _resolve_runner(runner, str(item.uid))
     if runner is None:
         raise ValueError("AgentRolloutItem.pipeline is required.")
     return await runner.run(item)

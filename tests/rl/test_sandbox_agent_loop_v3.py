@@ -14,16 +14,14 @@ from test_session_finish_integration import (  # noqa: F401
     RolloutWorkerInitResult,
     RolloutWorkerRegistry,
     controller_for,
+    cpu_ray_and_tokenizer,
     get_store,
     session_actor,
 )
 
 
-pytest_plugins = ["test_session_finish_integration"]
-
-
 @pytest.mark.parametrize("mode", ["sample", "group", "pack", "same_reward", "queued", "length", "context"])
-def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ray_and_tokenizer, tmp_path, mode):
+def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ray_and_tokenizer, tmp_path, mode):  # noqa: F811
     import json
     import sys
     from pathlib import Path
