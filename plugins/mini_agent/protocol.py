@@ -1,0 +1,121 @@
+"""Standard-library-only contracts shared by the training host and sandbox."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from typing import Literal, TypeAlias, TypedDict
+
+
+JsonScalar: TypeAlias = str | int | float | bool | None
+JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+JsonObject: TypeAlias = dict[str, JsonValue]
+ProtocolName: TypeAlias = Literal["chat", "anthropic", "responses"]
+TerminalStatus: TypeAlias = Literal["Submitted", "MaxTurns", "ContextLimit"]
+
+
+@dataclass(frozen=True)
+class Failure:
+    code: str
+    phase: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class SequenceLimits:
+    context: int
+    pack: int
+    max_output: int
+
+    def __post_init__(self) -> None:
+        if min(self.context, self.pack, self.max_output) <= 0:
+            raise ValueError("Sequence limits must be positive")
+
+
+class SamplingParams(TypedDict, total=False):
+    max_tokens: int
+    temperature: float
+    top_p: float
+    top_k: int
+    sampling_seed: int | None
+    stops: list[str]
+    min_tokens: int
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    url: str
+    session_id: str
+    name: str
+    sampling: SamplingParams
+    sequence_limits: SequenceLimits
+    template: dict[str, JsonScalar] = field(default_factory=dict)
+    api_key_file: str | None = None
+
+
+@dataclass(frozen=True)
+class HarnessLimits:
+    agent_seconds: float
+    request_seconds: float
+    command_seconds: float | None = None
+    max_turns: int | None = None
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    module: str
+    python: str = "/opt/mini-agent/bin/python"
+    options: dict[str, JsonScalar] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
+    runtime_archive: str | None = None
+    runtime_dir: str = "/opt/mini-agent"
+
+
+@dataclass(frozen=True)
+class WorkerRequest:
+    workspace: str
+    instruction: str
+    harness: HarnessSpec
+    model: ModelSettings
+    limits: HarnessLimits
+    tool_user: str | None = None
+    tool_env: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, raw_text: str) -> WorkerRequest:
+        raw = json.loads(raw_text)
+        model = dict(raw["model"])
+        model["sequence_limits"] = SequenceLimits(**model["sequence_limits"])
+        return cls(
+            workspace=raw["workspace"],
+            instruction=raw["instruction"],
+            harness=HarnessSpec(**raw["harness"]),
+            model=ModelSettings(**model),
+            limits=HarnessLimits(**raw["limits"]),
+            tool_user=raw.get("tool_user"),
+            tool_env=raw.get("tool_env", {}),
+        )
+
+
+@dataclass(frozen=True)
+class AgentReport:
+    terminal: TerminalStatus
+    submission: str | None
+    observed_request_ids: list[str]
+
+
+def resolve_max_tokens(model: ModelSettings) -> int:
+    return min(model.sampling.get("max_tokens", model.sequence_limits.max_output), model.sequence_limits.max_output)
+
+
+def encode_worker_result(result: AgentReport | Failure) -> bytes:
+    key = "report" if isinstance(result, AgentReport) else "failure"
+    return json.dumps({"ok": isinstance(result, AgentReport), key: asdict(result)}).encode()
+
+
+def decode_worker_result(payload: bytes) -> AgentReport | Failure:
+    try:
+        raw = json.loads(payload)
+        return AgentReport(**raw["report"]) if raw["ok"] is True else Failure(**raw["failure"])
+    except (ValueError, KeyError, TypeError) as exc:
+        return Failure("RESULT_INCOMPLETE", "worker", str(exc))

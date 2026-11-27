@@ -1,0 +1,198 @@
+"""Exercise the installed native mini-swe agent through a real worker process."""
+
+import asyncio
+import json
+import os
+import signal
+import sys
+from dataclasses import asdict
+
+import pytest
+from aiohttp import web
+from mini_agent import (
+    AgentReport,
+    HarnessLimits,
+    HarnessSpec,
+    ModelSettings,
+    SequenceLimits,
+    WorkerRequest,
+    decode_worker_result,
+)
+from test_bridge import model_server
+
+
+@pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
+def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(tmp_path, turns, terminal, expected_calls):
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            body = await req.json()
+            calls.append(body)
+            command = (
+                "printf actual-tool > marker" if len(calls) == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+            )
+            return web.json_response(
+                {
+                    "id": f"turn-{len(calls)}",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "working",
+                                "tool_calls": [
+                                    {
+                                        "id": f"call-{len(calls)}",
+                                        "type": "function",
+                                        "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            )
+
+        async with model_server(model) as url:
+            req = WorkerRequest(
+                str(tmp_path),
+                "Create marker, then submit.",
+                HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
+                ModelSettings(url, "attempt-1", "test", {"temperature": 1.0}, SequenceLimits(4096, 4096, 100)),
+                HarnessLimits(30, 5, command_seconds=2, max_turns=turns),
+            )
+            request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
+            request_file.write_text(json.dumps(asdict(req)))
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "mini_agent.worker",
+                "--request",
+                str(request_file),
+                "--result",
+                str(result_file),
+                "--fatal",
+                str(tmp_path / "fatal.txt"),
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=40)
+            assert process.returncode == 0, (stdout.decode(), stderr.decode())
+            report = decode_worker_result(result_file.read_bytes())
+            assert isinstance(report, AgentReport), report
+            assert report.terminal == terminal
+            assert report.observed_request_ids == [f"turn-{i + 1}" for i in range(expected_calls)]
+            assert (tmp_path / "marker").read_text() == "actual-tool"
+            assert len(calls) == expected_calls
+            assert all(call["max_tokens"] == 100 and call["session_id"] == "attempt-1" for call in calls)
+            assert not (tmp_path / "fatal.txt").exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel", "normal"])
+def test_worker_timeout_reaps_setsid_descendants_and_preserves_stderr(tmp_path, stop):
+    import psutil
+
+    async def scenario():
+        # A third-party Harness uses the public extension API and starts an
+        # escaped tool. No production collaborator is mocked.
+        script = """import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open("descendant.pid", "w").write(str(child.pid))
+print("diagnostic before timeout", file=sys.stderr, flush=True)
+time.sleep(60)
+"""
+        if stop == "normal":
+            script = script.removesuffix("time.sleep(60)\n")
+            script = script.replace("stdout=subprocess.DEVNULL, ", "")
+        (tmp_path / "timeout_harness.py").write_text(
+            "from mini_agent.harness_api import HarnessAdapter, HarnessOutcome, Invocation\nimport sys, os\n"
+            "class Harness(HarnessAdapter):\n    protocol = 'chat'\n"
+            f"    def prepare(self, options, ctx):\n        return Invocation((sys.executable, '-c', {script!r}), ctx.workspace, dict(os.environ))\n"
+            "    def interpret(self, proc, ctx):\n        return HarnessOutcome('Submitted')\nHARNESS = Harness()\n"
+        )
+        req = WorkerRequest(
+            str(tmp_path),
+            "timeout",
+            HarnessSpec("timeout_harness"),
+            ModelSettings("http://127.0.0.1:1", "attempt-1", "test", {}, SequenceLimits(100, 100, 10)),
+            HarnessLimits(0.5 if stop == "timeout" else (2 if stop == "normal" else 30), 5),
+        )
+        request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
+        request_file.write_text(json.dumps(asdict(req)))
+        env = {**os.environ, "PYTHONPATH": str(tmp_path) + os.pathsep + os.environ["PYTHONPATH"]}
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "mini_agent.worker",
+            "--request",
+            str(request_file),
+            "--result",
+            str(result_file),
+            "--fatal",
+            str(tmp_path / "fatal.txt"),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if stop == "cancel":
+            async with asyncio.timeout(5):
+                while not (tmp_path / "descendant.pid").exists():
+                    await asyncio.sleep(0.01)
+            proc.send_signal(signal.SIGTERM)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        pid = int((tmp_path / "descendant.pid").read_text())
+        try:
+            assert not psutil.pid_exists(pid)
+        finally:
+            if psutil.pid_exists(pid):
+                psutil.Process(pid).kill()
+        if stop in {"timeout", "normal"}:
+            assert proc.returncode == 0, (stdout, stderr)
+            assert decode_worker_result(result_file.read_bytes()).code == (
+                "AGENT_TIMEOUT" if stop == "timeout" else "TRACE_INCOMPLETE"
+            )
+        else:
+            assert proc.returncode != 0
+            assert not result_file.exists()
+        assert "diagnostic before timeout" in (tmp_path / "work/harness.stderr").read_text()
+
+    asyncio.run(scenario())
+
+
+def test_worker_startup_dependency_failure_writes_fatal_diagnostic(tmp_path):
+    import subprocess
+
+    request_file = tmp_path / "request.json"
+    request_file.write_text("{}")
+    result, fatal = tmp_path / "result.json", tmp_path / "fatal.txt"
+    # -S deliberately removes all site-packages, reproducing an incomplete
+    # sandbox runtime without replacing any module inside the project.
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-m",
+            "mini_agent.worker",
+            "--request",
+            str(request_file),
+            "--result",
+            str(result),
+            "--fatal",
+            str(fatal),
+        ],
+        capture_output=True,
+        timeout=5,
+    )
+    assert process.returncode != 0
+    assert not result.exists()
+    assert "ModuleNotFoundError" in fatal.read_text()

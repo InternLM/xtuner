@@ -1,0 +1,211 @@
+"""Loopback Chat endpoint with sampling settings owned by the experiment."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import secrets
+import socket
+from dataclasses import dataclass
+from pathlib import Path
+from types import TracebackType
+
+import httpx
+from aiohttp import web
+
+from .harness_api import HarnessOutcome
+from .protocol import AgentReport, Failure, JsonObject, ProtocolName, WorkerRequest, resolve_max_tokens
+
+
+@dataclass(frozen=True)
+class ContextLimitReached:
+    detail: str = "context length exceeded"
+
+
+_CONTEXT_LIMIT = re.compile(
+    r"INPUT_LENGTH_ERROR|SESSION_OUT_OF_LIMIT|context_length_exceeded|"
+    r"Input length \([0-9]+\) must be smaller than the model context length \([0-9]+\)\."
+)
+
+
+class SessionBridge:
+    def __init__(self, req: WorkerRequest, protocol: ProtocolName, *, token: str | None = None) -> None:
+        if protocol != "chat":
+            raise ValueError(f"Unsupported protocol: {protocol}")
+        self.req = req
+        self.protocol = protocol
+        self.token = token or secrets.token_urlsafe(32)
+        headers = {}
+        if req.model.api_key_file is not None:
+            headers["Authorization"] = "Bearer " + Path(req.model.api_key_file).read_text().strip()
+        self.http = httpx.AsyncClient(
+            base_url=req.model.url.rstrip("/").removesuffix("/v1"), headers=headers, trust_env=False
+        )
+        self.lock = asyncio.Lock()
+        self._crash_signal: asyncio.Future[int] | None = None
+        self.observed_request_ids: list[str] = []
+        self.stop: Failure | ContextLimitReached | None = None
+        self._runner: web.AppRunner | None = None
+        self._sock: socket.socket | None = None
+        self._url: str | None = None
+
+    @property
+    def url(self) -> str:
+        if self._url is None:
+            raise RuntimeError("SessionBridge is not started")
+        return self._url
+
+    @property
+    def crash_signal(self) -> asyncio.Future[int]:
+        if self._crash_signal is None:
+            raise RuntimeError("SessionBridge is not started")
+        return self._crash_signal
+
+    async def __aenter__(self) -> SessionBridge:
+        self._crash_signal = asyncio.get_running_loop().create_future()
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", self._handle)
+        self._runner = web.AppRunner(app, shutdown_timeout=1.0)
+        self._sock = socket.socket()
+        try:
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen()
+            self._sock.setblocking(False)
+            await self._runner.setup()
+            await web.SockSite(self._runner, self._sock).start()
+            self._url = "http://127.0.0.1:" + str(self._sock.getsockname()[1])
+        except BaseException:
+            await self.aclose()
+            raise
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        try:
+            if self._runner is not None:
+                await self._runner.cleanup()
+        finally:
+            if self._sock is not None:
+                self._sock.close()
+            self._runner = self._sock = self._url = None
+            await self.http.aclose()
+
+    async def generate(self, native_req: JsonObject) -> JsonObject | Failure | ContextLimitReached:
+        async with self.lock:
+            if self.stop is not None:
+                return self.stop
+            if not isinstance(native_req, dict):
+                self.stop = Failure("PROTOCOL_UNSUPPORTED", "bridge", "request body must be a JSON object")
+                return self.stop
+            body = dict(native_req)
+            for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
+                body.pop(key, None)
+            body.update(
+                model=self.req.model.name,
+                session_id=self.req.model.session_id,
+                stream=False,
+                max_tokens=resolve_max_tokens(self.req.model),
+            )
+            if self.req.model.template:
+                body["chat_template_kwargs"] = dict(self.req.model.template)
+            wire_keys = {
+                "temperature": "temperature",
+                "top_p": "top_p",
+                "top_k": "top_k",
+                "sampling_seed": "seed",
+                "stops": "stop",
+                "min_tokens": "min_new_tokens",
+            }
+            for key, wire in wire_keys.items():
+                if key in self.req.model.sampling and self.req.model.sampling[key] is not None:
+                    body[wire] = self.req.model.sampling[key]
+            try:
+                async with asyncio.timeout(self.req.limits.request_seconds):
+                    response = await self.http.post(
+                        "/v1/chat/completions", json=body, timeout=self.req.limits.request_seconds
+                    )
+            except (httpx.HTTPError, TimeoutError) as exc:
+                self.stop = Failure("MODEL_REQUEST_FAILED", "model", type(exc).__name__)
+                return self.stop
+            if response.status_code == 400 and _CONTEXT_LIMIT.search(response.text):
+                self.stop = ContextLimitReached()
+                return self.stop
+            try:
+                response.raise_for_status()
+                reply = response.json()
+                if isinstance(reply, dict) and reply.get("error") and _CONTEXT_LIMIT.search(response.text):
+                    self.stop = ContextLimitReached()
+                    return self.stop
+                if not isinstance(reply, dict) or reply.get("error") or reply.get("type") == "error":
+                    raise ValueError("upstream error payload")
+                choices = reply.get("choices")
+                if not choices or any(c.get("finish_reason") not in {"stop", "length", "tool_calls"} for c in choices):
+                    raise ValueError("upstream response has no complete terminal")
+                if not isinstance(reply.get("id"), str) or not reply["id"]:
+                    raise ValueError("upstream response missing request id")
+            except (httpx.HTTPStatusError, ValueError, TypeError, AttributeError) as exc:
+                self.stop = Failure("MODEL_REQUEST_FAILED", "model", str(exc))
+                return self.stop
+            self.observed_request_ids.append(reply["id"])
+            return reply
+
+    async def _handle(self, request: web.Request) -> web.Response:
+        if request.headers.get("Authorization") != "Bearer " + self.token:
+            raise web.HTTPUnauthorized()
+        try:
+            try:
+                payload = await request.json()
+            except ValueError:
+                async with self.lock:
+                    if self.stop is None:
+                        self.stop = Failure("PROTOCOL_INVALID_JSON", "bridge", "invalid JSON body")
+                    reply = self.stop
+            else:
+                reply = await self.generate(payload)
+            if isinstance(reply, ContextLimitReached):
+                return web.json_response(
+                    {
+                        "error": {
+                            "message": reply.detail,
+                            "type": "invalid_request_error",
+                            "code": "context_length_exceeded",
+                        }
+                    },
+                    status=400,
+                )
+            if isinstance(reply, Failure):
+                return web.json_response(
+                    {"error": {"message": reply.detail, "type": "api_error", "code": reply.code.lower()}},
+                    status=400 if reply.code.startswith("PROTOCOL_") else 502,
+                )
+            return web.json_response(reply)
+        except web.HTTPException:
+            raise
+        except Exception as exc:
+            if not self.crash_signal.done():
+                self.crash_signal.set_exception(exc)
+            raise
+
+    def finalize_report(self, outcome: HarnessOutcome | Failure) -> AgentReport | Failure:
+        if isinstance(self.stop, Failure):
+            return self.stop
+        if isinstance(self.stop, ContextLimitReached):
+            if not self.observed_request_ids:
+                return Failure("CONTEXT_LIMIT", "model", self.stop.detail)
+            submission = outcome.submission if isinstance(outcome, HarnessOutcome) else None
+            return AgentReport("ContextLimit", submission, list(self.observed_request_ids))
+        if isinstance(outcome, Failure):
+            return outcome
+        if not self.observed_request_ids:
+            return Failure("TRACE_INCOMPLETE", "agent", "no completed model requests")
+        return AgentReport(outcome.terminal, outcome.submission, list(self.observed_request_ids))
+
+    def raise_if_crashed(self) -> None:
+        if self._crash_signal is not None and self._crash_signal.done() and not self._crash_signal.cancelled():
+            exc = self._crash_signal.exception()
+            if exc is not None:
+                raise exc
