@@ -609,6 +609,21 @@ class BaseRLTrainer:
     _distillation: DistillationTrainerAdapter
     _distillation_config: DistillationConfig | None
 
+    async def _fit_and_shutdown_rollout(self) -> None:
+        try:
+            await self._fit()
+        finally:
+            # _fit first drains owned Agent Trials. Stop their model services
+            # and withdraw proxy routes while Ray and signal ownership remain live.
+            original_error = sys.exception() is not None
+            if not self._debug_train:
+                try:
+                    await await_owned_operation(self.rollout_controller.shutdown.remote())
+                except (Exception, asyncio.CancelledError):
+                    if not original_error:
+                        raise
+                    self.logger.exception("Rollout shutdown failed; original training error is preserved")
+
     def _init_common(self, cfg: BaseRLTrainerConfig, *, meta_path: str, logger_tag: str) -> None:
         distillation_config = cfg.distillation_config
         if distillation_config is not None and distillation_config.rollout_teachers:
@@ -1642,7 +1657,7 @@ class RLColocateTrainer(BaseRLTrainer):
 
     def fit(self):
         try:
-            run_with_signals(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()
@@ -1965,7 +1980,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
     def fit(self):
         # 对外同步 fit；内部用 async loop 组织 producer/consumer。
         try:
-            run_with_signals(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()
