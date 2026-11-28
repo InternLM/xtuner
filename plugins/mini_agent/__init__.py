@@ -14,6 +14,7 @@ from .protocol import (
     SequenceLimits,
     TerminalStatus,
     WorkerRequest,
+    decode_worker_envelope,
     decode_worker_result,
     encode_worker_result,
     resolve_max_tokens,
@@ -35,6 +36,7 @@ __all__ = [
     "TerminalStatus",
     "WorkerRequest",
     "decode_worker_result",
+    "decode_worker_envelope",
     "encode_worker_result",
     "resolve_max_tokens",
 ]

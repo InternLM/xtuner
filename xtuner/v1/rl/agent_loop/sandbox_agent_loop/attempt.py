@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 Failure = ma.Failure
 TaskKey: TypeAlias = tuple[str, str]
+AttemptTerminal: TypeAlias = ma.TerminalStatus | Literal["AgentTimeout"]
 
 
 class SerializedResourceSpec(TypedDict, total=False):
@@ -126,7 +127,7 @@ class AttemptCtx:
 @dataclass(frozen=True)
 class AttemptOutcome:
     score: float
-    terminal: str = "Submitted"
+    terminal: AttemptTerminal = "Submitted"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
 
 

@@ -40,6 +40,53 @@ def context(path, **budgets):
     )
 
 
+@pytest.mark.parametrize("backend", ["opensandbox", "env_gateway"])
+@pytest.mark.parametrize("invalid", ["json", "array", "field"])
+def test_malformed_readiness_is_failure_and_known_resource_is_deleted(tmp_path, backend, invalid):
+    from mini_agent import Failure
+
+    async def scenario():
+        creates, deleted = [], []
+
+        async def platform(req):
+            if req.method == "POST":
+                creates.append(await req.json())
+                return web.json_response(
+                    {"id": "bad-ready"}
+                    if backend == "opensandbox"
+                    else {"env": {"env_id": "bad-ready", "url": "http://unused"}}
+                )
+            if req.method == "DELETE":
+                deleted.append("bad-ready")
+                return web.json_response({"ok": True})
+            if deleted:
+                return web.Response(status=404)
+            return (
+                web.Response(text="{")
+                if invalid == "json"
+                else web.json_response([] if invalid == "array" else {"state": [], "status": []})
+            )
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                ctx=context(tmp_path, attempt=2, cleanup=2),
+                sandbox_cfg=SandboxConfig(backend=backend, endpoint=url, project="test", credential_file=str(key)),
+                default_resources=ResourceSpec(),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as runtime:
+                result = await runtime.acquire("main", image="test-image")
+                assert isinstance(result, Failure) and result.code == "SANDBOX_RESPONSE_INVALID"
+        assert len(creates) == 1 and deleted == ["bad-ready"]
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
 def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
     async def scenario():
         creates, deleted = [], []

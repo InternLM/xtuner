@@ -22,6 +22,17 @@ from .attempt import GatewayCluster, ResourceHandle, ResourceSpec, SandboxConfig
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
 
 
+def _response_object(response: httpx.Response, phase: str) -> JsonObject | Failure:
+    """Decode only external JSON here; callers still own interface-specific fields."""
+    try:
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ValueError("expected JSON object")
+        return body
+    except (ValueError, UnicodeDecodeError) as exc:
+        return Failure("SANDBOX_RESPONSE_INVALID", phase, str(exc))
+
+
 def _format_k8s_resources(res: ResourceSpec) -> JsonObject:
     """将统一数值 ResourceSpec 转换为 OpenSandbox / env-gateway 所需的 K8s 风格字段。"""
     out: JsonObject = {}
@@ -113,6 +124,8 @@ class OpenSandboxClient:
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
         if resp.status_code >= 500:
             return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
+        if resp.status_code == 429:
+            return Failure("RESOURCE_RATE_LIMITED", "create", "429")
         if not resp.is_success:
             return Failure("CREATE_REJECTED", "create", str(resp.status_code))
         try:
@@ -131,7 +144,12 @@ class OpenSandboxClient:
                 while True:
                     info = await self._req("GET", f"/v1/sandboxes/{handle.id}", timeout=5.0)
                     if not isinstance(info, Failure) and info.is_success:
-                        state: JsonValue = info.json().get("state")
+                        body = _response_object(info, "create")
+                        if isinstance(body, Failure):
+                            return body
+                        state = body.get("state")
+                        if not isinstance(state, str):
+                            return Failure("SANDBOX_RESPONSE_INVALID", "create", "state must be str")
                         if state == "failed":
                             return Failure("SANDBOX_NOT_READY", "create", handle.id)
                         if state == "running":
@@ -312,6 +330,8 @@ class EnvGatewayClient:
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
         if resp.status_code >= 500:
             return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
+        if resp.status_code == 429:
+            return Failure("RESOURCE_RATE_LIMITED", "create", "429")
         if not resp.is_success:
             return Failure("CREATE_REJECTED", "create", str(resp.status_code))
         try:
@@ -331,8 +351,12 @@ class EnvGatewayClient:
                 while True:
                     resp = await self._req("GET", f"{self.base_url}/envs/{handle.id}", timeout=5.0)
                     if not isinstance(resp, Failure) and resp.is_success:
-                        data: JsonObject = resp.json()
+                        data = _response_object(resp, "create")
+                        if isinstance(data, Failure):
+                            return data
                         status: JsonValue = data.get("status")
+                        if not isinstance(status, str):
+                            return Failure("SANDBOX_RESPONSE_INVALID", "create", "status must be str")
                         if status in ("error", "deleted"):
                             return Failure("SANDBOX_NOT_READY", "create", handle.id)
                         if status == "ready":
@@ -343,8 +367,14 @@ class EnvGatewayClient:
                                 self._env_route(target_url, "/health"),
                                 timeout=5.0,
                             )
-                            if not isinstance(health, Failure) and health.is_success and bool(health.json().get("ok")):
-                                return None
+                            if not isinstance(health, Failure) and health.is_success:
+                                body = _response_object(health, "create")
+                                if isinstance(body, Failure):
+                                    return body
+                                if type(body.get("ok")) is not bool:
+                                    return Failure("SANDBOX_RESPONSE_INVALID", "create", "ok must be bool")
+                                if body["ok"]:
+                                    return None
                     await asyncio.sleep(1.0)
         except TimeoutError:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
@@ -363,10 +393,17 @@ class EnvGatewayClient:
                         f"{self.base_url}/envs/{sandbox_id}",
                         timeout=10.0,
                     )
-                    if not isinstance(resp, Failure) and (
-                        resp.status_code == 404 or (resp.is_success and bool(resp.json().get("ok")))
-                    ):
-                        return None
+                    if not isinstance(resp, Failure):
+                        if resp.status_code == 404:
+                            return None
+                        if resp.is_success:
+                            body = _response_object(resp, "delete")
+                            if isinstance(body, Failure):
+                                return body
+                            if type(body.get("ok")) is not bool:
+                                return Failure("SANDBOX_RESPONSE_INVALID", "delete", "ok must be bool")
+                            if body["ok"]:
+                                return None
                     await asyncio.sleep(0.5)
         except TimeoutError:
             return Failure("DELETE_FAILED", "delete", sandbox_id)
@@ -383,9 +420,11 @@ class EnvGatewayClient:
         if isinstance(resp, Failure) or not resp.is_success:
             return Failure("COMMAND_UNKNOWN", "command", handle.id)
         try:
-            body: JsonObject = resp.json()
+            body = _response_object(resp, "command")
+            if isinstance(body, Failure):
+                return body
             rc: JsonValue = body["return_code"]
-            if not isinstance(rc, int):
+            if type(rc) is not int:
                 raise TypeError("return_code must be int")
             return ExecOutput(rc, str(body.get("stdout", "")), str(body.get("stderr", "")))
         except (ValueError, KeyError, TypeError) as exc:
@@ -398,9 +437,14 @@ class EnvGatewayClient:
             timeout=timeout,
             json_body={"target_path": path, "content_b64": base64.b64encode(content).decode()},
         )
-        if isinstance(resp, Failure) or not resp.is_success or not bool(resp.json().get("ok")):
+        if isinstance(resp, Failure) or not resp.is_success:
             return Failure("UPLOAD_FAILED", "upload", path)
-        return None
+        body = _response_object(resp, "upload")
+        if isinstance(body, Failure):
+            return body
+        if type(body.get("ok")) is not bool:
+            return Failure("SANDBOX_RESPONSE_INVALID", "upload", "ok must be bool")
+        return None if body["ok"] else Failure("UPLOAD_FAILED", "upload", path)
 
     async def download(self, handle: ResourceHandle, path: str, *, timeout: float) -> bytes | None | Failure:
         resp = await self._req(
@@ -416,7 +460,9 @@ class EnvGatewayClient:
         if not resp.is_success:
             return Failure("DOWNLOAD_FAILED", "download", str(resp.status_code))
         try:
-            body: JsonObject = resp.json()
+            body = _response_object(resp, "download")
+            if isinstance(body, Failure):
+                return body
             if not bool(body.get("ok")):
                 return Failure("DOWNLOAD_FAILED", "download", "gateway response is not ok")
             b64_str: JsonValue = body["content_b64"]
@@ -486,11 +532,16 @@ class OpenSandboxCommands:
                     # these; never infer an exit code from a failed proxy read.
                     info = await self.client._req("GET", f"/v1/sandboxes/{self.handle.id}", timeout=5)
                     if not isinstance(info, Failure) and info.is_success:
-                        state = info.json()
+                        state = _response_object(info, "monitor")
+                        if isinstance(state, Failure):
+                            return state
+                        if not isinstance(state.get("state"), str):
+                            return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "state must be str")
                         if state.get("state") == "failed":
-                            reason = state.get("status", {}).get("reason") or state.get("status", {}).get(
-                                "message", ""
-                            )
+                            details = state.get("status") or {}
+                            if not isinstance(details, dict):
+                                return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "status must be object")
+                            reason = details.get("reason") or details.get("message", "")
                             observation = current_observation()
                             if observation:
                                 observation.emit(
@@ -503,7 +554,9 @@ class OpenSandboxCommands:
                                 )
                             return Failure("SANDBOX_TERMINATED", "monitor", f"{self.handle.id}: {reason}")
                 return Failure("COMMAND_UNKNOWN", "monitor", str(response.status_code))
-            status = response.json()
+            status = _response_object(response, "monitor")
+            if isinstance(status, Failure):
+                return status
             running, rc = status["running"], status.get("exit_code")
             if type(running) is not bool or (rc is not None and type(rc) is not int):
                 command_status_observation(self.handle.id, command_id, "invalid_status", status)

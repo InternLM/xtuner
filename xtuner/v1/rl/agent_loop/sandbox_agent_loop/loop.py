@@ -173,7 +173,7 @@ class SandboxAgentLoop(AgentLoop):
                 rollout_state.error_msg = f"{outcome.code}/{outcome.phase}: {outcome.detail}"
                 rollout_state.extra_fields["agent_failure"] = asdict(outcome)
                 admission([rollout_state], stage="trace", accepted=False, reason=outcome.code)
-                if outcome.code == "CREATE_REJECTED" and outcome.detail == "429":
+                if outcome.code == "RESOURCE_RATE_LIMITED":
                     # The original Trial and all owned resources are already
                     # settled. Retain this sample's concurrency slot during the
                     # cooldown so immediate replenishment cannot flood create.
@@ -379,8 +379,6 @@ class SandboxAgentLoop(AgentLoop):
 _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(
     {
         "ContextLimit",
-        "MaxSeqLenExceededError",
-        "SingleTurnMaxSeqLenExceededError",
     }
 )
 

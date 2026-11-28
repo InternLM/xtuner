@@ -1,9 +1,41 @@
 """The host/sandbox wire contract works without a training environment."""
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+from mini_agent import Failure, decode_worker_result
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        None,
+        {},
+        {"ok": 0, "failure": {"code": "X", "phase": "worker", "detail": "bad"}},
+        {"ok": False, "failure": []},
+        {"ok": False, "failure": {"code": 1, "phase": "worker", "detail": "bad"}},
+        *[
+            {"ok": True, "report": {"terminal": terminal, "submission": submission, "observed_request_ids": ids}}
+            for terminal, submission, ids in [
+                ("Unknown", None, ["r1"]),
+                ("Submitted", None, None),
+                ("MaxTurns", None, [{}]),
+                ("ContextLimit", 1, ["r1"]),
+                ("Submitted", None, "r1"),
+                ([], None, []),
+            ]
+        ],
+    ],
+)
+def test_invalid_worker_envelopes_are_failures(payload):
+    result = decode_worker_result(json.dumps(payload).encode())
+    assert isinstance(result, Failure)
+    assert result.code == "RESULT_INCOMPLETE"
 
 
 def test_worker_contract_roundtrips_in_stdlib_only_python():

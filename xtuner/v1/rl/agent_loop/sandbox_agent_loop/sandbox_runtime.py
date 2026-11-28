@@ -34,7 +34,7 @@ from .attempt import (
     SandboxConfig,
     resolve_resources,
 )
-from .observation import observe_job, record_artifact
+from .observation import observe_job, record_artifact, worker_report
 from .process_monitor import observe_process
 from .sandbox_client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands, make_sandbox_client
 
@@ -167,7 +167,7 @@ class SandboxRuntime:
                 operation_id=entry.op_id,
                 resource_name=name,
                 image=image,
-                status=("failed" if created.code == "CREATE_REJECTED" else "unknown")
+                status=("failed" if created.code in {"CREATE_REJECTED", "RESOURCE_RATE_LIMITED"} else "unknown")
                 if isinstance(created, Failure)
                 else "known",
                 sandbox_id=None if isinstance(created, Failure) else created[0],
@@ -940,26 +940,9 @@ class SandboxRuntime:
             return payload
         if payload is None:
             return Failure("RESULT_MISSING", "worker", job.id)
-        result = ma.decode_worker_result(payload)
-        observation = current_observation()
-        if observation:
-            try:
-                raw = json.loads(payload)
-                metadata = raw.get("observation") if isinstance(raw, dict) else None
-                if metadata:
-                    for item in metadata["phases"]:
-                        observation.emit(
-                            "phase_finished",
-                            **item,
-                            attributes={"source": "worker_report", "job_id": job.id, "sandbox_id": job.resource.id},
-                        )
-                else:
-                    observation.emit("worker_observation_missing", job_id=job.id, reason="not_in_result")
-            except (ValueError, KeyError, TypeError):
-                # Optional diagnostics must not invalidate an otherwise usable
-                # result (including reports from an older immutable runtime).
-                observation.emit("worker_observation_missing", job_id=job.id, reason="invalid_metadata")
-        return result
+        envelope = ma.decode_worker_envelope(payload)
+        worker_report(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
+        return envelope.result
 
     @observed_phase("artifacts/snapshot", failure=Failure)
     async def _snapshot_outputs(

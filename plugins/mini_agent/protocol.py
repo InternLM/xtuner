@@ -114,8 +114,38 @@ def encode_worker_result(result: AgentReport | Failure) -> bytes:
 
 
 def decode_worker_result(payload: bytes) -> AgentReport | Failure:
+    return decode_worker_envelope(payload).result
+
+
+@dataclass(frozen=True)
+class WorkerEnvelope:
+    result: AgentReport | Failure
+    observation: JsonObject | None = None
+
+
+def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
+    """Validate the subprocess boundary once; diagnostics remain optional."""
     try:
         raw = json.loads(payload)
-        return AgentReport(**raw["report"]) if raw["ok"] is True else Failure(**raw["failure"])
+        if not isinstance(raw, dict) or type(raw.get("ok")) is not bool:
+            raise ValueError("worker envelope requires boolean ok")
+        data = raw["report" if raw["ok"] else "failure"]
+        if not isinstance(data, dict):
+            raise ValueError("worker report/failure must be an object")
+        if raw["ok"]:
+            if data.get("terminal") not in ("Submitted", "MaxTurns", "ContextLimit"):
+                raise ValueError("invalid worker terminal")
+            if data.get("submission") is not None and not isinstance(data["submission"], str):
+                raise ValueError("submission must be a string or null")
+            ids = data.get("observed_request_ids")
+            if not isinstance(ids, list) or any(not isinstance(rid, str) or not rid for rid in ids):
+                raise ValueError("observed_request_ids must be a list of nonempty strings")
+            result = AgentReport(**data)
+        else:
+            if any(not isinstance(data.get(key), str) for key in ("code", "phase", "detail")):
+                raise ValueError("failure fields must be strings")
+            result = Failure(**data)
+        metadata = raw.get("observation")
+        return WorkerEnvelope(result, metadata if isinstance(metadata, dict) else None)
     except (ValueError, KeyError, TypeError) as exc:
-        return Failure("RESULT_INCOMPLETE", "worker", str(exc))
+        return WorkerEnvelope(Failure("RESULT_INCOMPLETE", "worker", str(exc)))

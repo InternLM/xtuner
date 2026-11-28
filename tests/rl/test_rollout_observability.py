@@ -13,6 +13,33 @@ from xtuner.v1.rl.observability import Attempt, Observation, read_report
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 
 
+@pytest.mark.parametrize("bad_value", [object(), float("nan")])
+def test_diagnostic_serialization_preserves_business_exception_and_span_parent(tmp_path, caplog, bad_value):
+    from xtuner.v1.rl.observability.events import current_phase
+
+    observation = Observation(tmp_path, {"session_id": "diagnostic-failure"})
+    original = RuntimeError("business failure")
+    with pytest.raises(RuntimeError) as caught:
+        with observation.phase("broken", metadata=bad_value):
+            assert current_phase() is not None
+            raise original
+    assert caught.value is original
+    assert current_phase() is None
+    assert "observation" in caplog.text.lower()
+    with observation.phase("independent"):
+        pass
+    records = [json.loads(line) for path in tmp_path.glob("events.*.jsonl") for line in path.read_text().splitlines()]
+    assert records[0]["data"]["parent_span_id"] is None
+
+
+def test_unwritable_journal_does_not_change_business_result(tmp_path, caplog):
+    target = tmp_path / "file"
+    target.write_text("cannot be a directory")
+    with Attempt(Observation(target, {"session_id": "io-failure"})) as attempt:
+        attempt.result = {"status": "completed", "score": 0.0, "error": None}
+    assert "observation" in caplog.text.lower()
+
+
 def test_failed_attempt_keeps_model_requests_without_exported_training_trace(tmp_path):
     fixture = Path(__file__).parent / "fixtures/observability/sphinx_worker_exit.jsonl"
     (tmp_path / "events.sphinx.jsonl").write_bytes(fixture.read_bytes())

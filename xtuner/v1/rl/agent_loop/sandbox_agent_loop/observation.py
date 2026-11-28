@@ -60,6 +60,35 @@ def execution_result(outcome) -> None:
         }
 
 
+def worker_report(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
+    """Project optional worker timings separately from the validated business report."""
+    observation = current_observation()
+    if observation is None:
+        return
+    if metadata is None:
+        observation.emit("worker_observation_missing", job_id=job_id, reason="not_in_result")
+        return
+    phases = metadata.get("phases")
+    if (
+        metadata.get("schema_version") != 1
+        or not isinstance(phases, list)
+        or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("phase"), str)
+            or type(item.get("duration_s")) not in (int, float)
+            for item in phases
+        )
+    ):
+        observation.emit("worker_observation_missing", job_id=job_id, reason="invalid_metadata")
+        return
+    for item in phases:
+        observation.emit(
+            "phase_finished",
+            **{k: item[k] for k in ("phase", "duration_s", "status", "error", "inclusive") if k in item},
+            attributes={"source": "worker_report", "job_id": job_id, "sandbox_id": sandbox_id},
+        )
+
+
 def record_artifact(output_dir: Path, job, name: str, content: bytes) -> None:
     """Retain each downloaded file without changing the job's business result."""
     if current_observation() is None:

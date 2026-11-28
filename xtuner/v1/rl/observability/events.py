@@ -82,9 +82,9 @@ class Observation:
             "producer": {"role": self.role, "host": socket.gethostname(), "pid": os.getpid()},
             "data": data,
         }
-        line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         key = (str(self.directory), os.getpid())
         try:
+            line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
             if key not in _files:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 path = self.directory / f"events.{socket.gethostname()}.{os.getpid()}.{_writer_id}.jsonl"
@@ -92,10 +92,12 @@ class Observation:
             # Each process has a separate file. Line buffering persists records
             # without depending on Ray's deduplicated terminal output.
             _files[key].write(line)
-        except OSError:
+        except (TypeError, ValueError, OSError) as exc:
             if key[0] not in _write_errors:
                 _write_errors.add(key[0])
-                logging.getLogger(__name__).exception("Rollout observation journal is unavailable: %s", self.directory)
+                logging.getLogger(__name__).warning(
+                    "Rollout observation journal failed (%s): %s", type(exc).__name__, self.directory
+                )
 
     def phase(self, name: str, **attributes: Any) -> Span:
         return Span(self, name, attributes)
@@ -113,14 +115,18 @@ class Span:
         parent = _span.get()
         self.parent = parent.id if parent else None
         self.token = _span.set(self)
-        self.observation.emit(
-            "phase_started",
-            phase=self.name,
-            span_id=self.id,
-            parent_span_id=self.parent,
-            attributes=self.attributes,
-            inclusive=True,
-        )
+        try:
+            self.observation.emit(
+                "phase_started",
+                phase=self.name,
+                span_id=self.id,
+                parent_span_id=self.parent,
+                attributes=self.attributes,
+                inclusive=True,
+            )
+        except BaseException:
+            _span.reset(self.token)
+            raise
         return self
 
     def fail(self, error: Any, *, status: str = "failed") -> None:
@@ -137,18 +143,20 @@ class Span:
             }.get(type(exc).__name__, "failed")
             self.error = exception_fields(exc)
             self.error["phase"] = self.name
-        self.observation.emit(
-            "phase_finished",
-            phase=self.name,
-            span_id=self.id,
-            parent_span_id=self.parent,
-            attributes=self.attributes,
-            inclusive=True,
-            duration_s=time.perf_counter() - self.started,
-            status=self.status,
-            error=self.error,
-        )
-        _span.reset(self.token)
+        try:
+            self.observation.emit(
+                "phase_finished",
+                phase=self.name,
+                span_id=self.id,
+                parent_span_id=self.parent,
+                attributes=self.attributes,
+                inclusive=True,
+                duration_s=time.perf_counter() - self.started,
+                status=self.status,
+                error=self.error,
+            )
+        finally:
+            _span.reset(self.token)
         return False
 
 
@@ -202,7 +210,12 @@ class Attempt:
         self.started = time.perf_counter()
         self.active_token = _active.set(self.observation)
         self.attempt_token = _attempt.set(self)
-        self.observation.emit("attempt_started")
+        try:
+            self.observation.emit("attempt_started")
+        except BaseException:
+            _attempt.reset(self.attempt_token)
+            _active.reset(self.active_token)
+            raise
         return self
 
     def __exit__(self, kind, exc, tb) -> bool:
@@ -218,11 +231,13 @@ class Attempt:
                     "WorkerCrashedError": "worker_lost",
                 }.get(name, "failed")
             self.result = {"status": status, "error": exception_fields(exc) if exc is not None else None}
-        self.observation.emit(
-            "attempt_finished", **self.result, **self.sample, duration_s=time.perf_counter() - self.started
-        )
-        _attempt.reset(self.attempt_token)
-        _active.reset(self.active_token)
+        try:
+            self.observation.emit(
+                "attempt_finished", **self.result, **self.sample, duration_s=time.perf_counter() - self.started
+            )
+        finally:
+            _attempt.reset(self.attempt_token)
+            _active.reset(self.active_token)
         return False
 
 
