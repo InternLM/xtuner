@@ -288,7 +288,9 @@ def adamw_update_foreach(  # type: ignore
     # V = beta2 * V + (1 - beta2) * G * G
     G_square = torch._foreach_mul(G, G)
     G_square_v = [g.to(dtype=V_dtype) for g in G_square]
+    del G  # the cast copies, if there were any, are not needed any more
     torch._foreach_lerp_(V, G_square_v, [1 - beta2] * batch_size)
+    del G_square, G_square_v
 
     # Bias correction
     bias_correction1 = 1 - beta1**step
@@ -314,9 +316,12 @@ def adamw_update_foreach(  # type: ignore
 
     # Weight update
     # X = X - adj_lr * M / denom
-    M_div = torch._foreach_div(M, denom)
-    torch._foreach_mul_(M_div, adj_lr)
-    torch._foreach_sub_(X, M_div)
+    # M / denom is written into denom, which is not read again: the momentum M is, by the next
+    # step. A second list of the batch's size beside the first is what does not fit when the batch
+    # holds the embedding and the head, each a few GiB.
+    update = [torch.div(buffer, denominator, out=denominator) for buffer, denominator in zip(M, denom)]
+    torch._foreach_mul_(update, adj_lr)
+    torch._foreach_sub_(X, update)
 
 
 # "ragged_all_to_all" is chosen per batch, not per mesh group; every other value can come
@@ -1855,11 +1860,23 @@ def zeropower_via_newtonschulz5(G: Tensor, epsilon: float = 1e-7):
     # Ensure spectral norm is at most 1 for each matrix independently
     X = X / (X.norm(dim=(-2, -1), keepdim=True) + epsilon)
 
-    # Newton-Schulz iteration over independent batch matrices via `@`
+    # Newton-Schulz iteration over independent batch matrices via `@`. Every product and sum here
+    # is the one of ``B = b * A + c * (A @ A)`` and ``X = a * X + B @ X``, rounded once as before;
+    # they are written into the buffers that are not read again (``A``, ``A @ A`` and the old ``X``),
+    # which halves what the iteration needs on top of its input: for a batch of 48 expert matrices of
+    # 4608 x 5120 in bfloat16, 6 GiB instead of 12.
     for a, b, c in ns_consts:
         A = X @ X.mT
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        A2 = A @ A
+        A *= b
+        A2 *= c
+        A += A2
+        del A2
+        A2 = A @ X
+        del A
+        X *= a
+        X += A2
+        del A2
 
     if need_transpose:
         X = X.mT
