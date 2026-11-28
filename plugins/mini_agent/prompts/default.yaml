@@ -110,7 +110,7 @@ environment:
     TQDM_DISABLE: '1'
 model:
   observation_template: |
-    {%- if output.output | length < 10000 -%}
+    {%- if output.output_chars | default(output.output | length) < 10000 -%}
     {
       "returncode": {{ output.returncode }},
       "output": {{ output.output | tojson }}
@@ -121,7 +121,7 @@ model:
       "returncode": {{ output.returncode }},
       "output_head": {{ output.output[:5000] | tojson }},
       "output_tail": {{ output.output[-5000:] | tojson }},
-      "elided_chars": {{ output.output | length - 10000 }},
+      "elided_chars": {{ output.output_chars | default(output.output | length) - 10000 }},
       "warning": "Output too long."
       {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
     }

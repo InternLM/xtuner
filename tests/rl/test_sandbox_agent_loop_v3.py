@@ -42,6 +42,7 @@ from test_session_finish_integration import (  # noqa: F401
 )
 def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ray_and_tokenizer, tmp_path, mode):  # noqa: F811
     import json
+    import shlex
     import sys
     from pathlib import Path
 
@@ -91,6 +92,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
             command = f"printf {value} > marker" if turns[seed] == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
             if mode == "zero" and turns[seed] == 1:
                 command = 'test "$MINI_AGENT_TEST_RESOURCE_ENV" = 2 && ' + command
+                command += " && " + shlex.join([sys.executable, "-c", "print('HEAD-'+'x'*20000+'-TAIL')"])
             if mode == "cancelled":
                 command = "touch cancel.started; sleep 2"
             return web.json_response(
