@@ -507,6 +507,10 @@ class OpenSandboxCommands:
                 raise ValueError("invalid command status")
             if not running and rc is None:
                 command_status_observation(self.handle.id, command_id, "not_running_without_exit_code", status)
+            elif not running and rc < 0:
+                # Preserve provider timing for unexplained worker exits such
+                # as -1; the original value still reaches the job owner.
+                command_status_observation(self.handle.id, command_id, "negative_exit_code", status)
             return {"running": running, "return_code": rc}
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("COMMAND_UNKNOWN", "monitor", str(exc))

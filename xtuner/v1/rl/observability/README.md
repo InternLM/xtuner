@@ -37,7 +37,7 @@ python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_AD
 | `timing` | 各阶段 count、min/mean/p50/p95/p99/max、结果与错误码；失败和取消也保留耗时 |
 | `model` | 完成/失败/取消/门控拒绝、实际租约版本、实际输入与输出 token、未知 token 数的请求数量；门控拒绝单列于后端执行 |
 | `sandbox_http` | 按规范化 API 路径统计状态码、响应头等待时间与受影响的独立尝试；错误保留阶段、沙箱/命令 ID、请求 ID 和 Retry-After |
-| `sandbox_commands` | 原生命令状态协议异常；单列 `running=false, exit_code=null`，保留安全状态字段，不把返回值缺失当作退出码 0 |
+| `sandbox_commands` | 原生命令类型异常、缺退出码与负退出码分别统计；保留安全状态字段与平台起止时间，原退出码继续交给执行逻辑处理 |
 | `coverage` | 缺少或重复终态、不完整 JSONL 行、跨节点时钟负差；复制的同一 event_id 不重复计数 |
 
 计时均为包含子阶段的区间，不能相加。`dispatch/queue_and_start` 从父端提交到 Trial 入口，包含调度和 worker 启动，使用跨节点墙钟；负差单列而不伪造 0。`model/request` 包括准备、网络/后端排队与执行、TITO 写入；`forward_s` 也不是纯模型计算时间。worker 的工具回收耗时与宿主停止/确认分别展示。
@@ -45,6 +45,8 @@ python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_AD
 模型输入 token 为各请求的实际 canonical token IDs，包含缓存历史；输出为后端实际 `output_ids`。Attempt 的 `trace_input_tokens` 是分段轨迹输入长度之和，`supervised_tokens` 是 `labels != -100` 的数量，回退与多分段可使这些计数不同。
 
 HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚无汇总的 Trial 只贡献已记录错误，报告以 `counts_are_lower_bound` 明示不完整。响应头耗时不含流式正文读取。日志不读取 HTTP 请求正文、鉴权头或 URL 查询参数。外层 worker 正常返回失败 envelope 时，Harness 仍可能已异常退出，因此失败详情另保留内层退出码与 stdout/stderr 尾部。
+
+原生命令已结束但退出码为负时，单列`negative_exit_code`并保留已有响应中的起止时间，不增加请求。该记录只证明平台返回了负值，不能单凭`-1`认定具体信号、OOM或返回值丢失；命令正文不进入观测文件。
 
 原生命令状态查询返回409/503时，客户端读取同一沙箱的控制面状态。只有明确`failed`才返回`SANDBOX_TERMINATED`并保留平台原因，停止恢复轮询且不再尝试中断已终止容器；资源仍须删除确认，模型会话仍须结算。Running或未知继续使用既有只读恢复预算，不重放命令，也不推断退出码0。HTTP 404/409/503本身不是Attempt失败：例如Ready期间暂时503、确认删除后的404都有各自上下文。
 

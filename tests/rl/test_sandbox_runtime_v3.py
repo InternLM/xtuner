@@ -398,7 +398,16 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
                     # A failed proxy read is recoverable while the control
                     # plane still reports Running; it is not proof of OOM.
                     return web.Response(status=409, text="sandbox route not active")
-                return web.json_response({"running": False, "exit_code": exit_code})
+                status = {"running": False, "exit_code": exit_code}
+                if exit_code == -1:
+                    # Production returned -1 with empty worker output. Keep
+                    # its status evidence without interpreting the cause.
+                    status.update(
+                        started_at="2026-11-28T05:31:00Z",
+                        finished_at="2026-11-28T05:32:00Z",
+                        content="DO_NOT_RECORD_COMMAND_CONTENT",
+                    )
+                return web.json_response(status)
             if req.path.endswith("/logs"):
                 return web.Response(text="native provider output")
             if req.path.endswith("/ping"):
@@ -433,7 +442,7 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
             assert not any(path.endswith(("/pid", "/rc")) for path in calls)
 
     async def run():
-        for rc in (0, 1, None):
+        for rc in (0, 1, None, -1):
             await scenario(rc, tmp_path / str(rc))
 
     from xtuner.v1.rl.observability import Observation, read_report
@@ -442,9 +451,16 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
     with observation.activate():
         asyncio.run(run())
     recorded = read_report(tmp_path)["sandbox_commands"]
-    assert recorded["status_observations"] == {"not_running_without_exit_code": 1}
+    assert recorded["status_observations"] == {"not_running_without_exit_code": 1, "negative_exit_code": 1}
     assert recorded["samples"][0]["observed_fields"] == {"running": False, "exit_code": None}
     assert recorded["samples"][0]["native_command_id"] == "native-id"
+    assert recorded["samples"][1]["observed_fields"] == {
+        "running": False,
+        "exit_code": -1,
+        "started_at": "2026-11-28T05:31:00Z",
+        "finished_at": "2026-11-28T05:32:00Z",
+    }
+    assert "DO_NOT_RECORD_COMMAND_CONTENT" not in json.dumps(recorded)
 
 
 def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):
