@@ -401,6 +401,9 @@ def summarize(
         },
         "timing": timing_report,
         "model": {
+            "client_failed_attempts": sum(
+                (row.get("error") or {}).get("code") == "MODEL_REQUEST_FAILED" for row in attempts.values()
+            ),
             "recorded_requests": len(model_events),
             "admitted_requests": sum(event["data"]["request_id"] is not None for event in model_events),
             "requests": dict(model_counts),
