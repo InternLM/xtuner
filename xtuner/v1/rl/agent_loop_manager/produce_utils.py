@@ -99,8 +99,8 @@ def calculate_stale_threshold(max_staleness: int, sync_weights_interval: int) ->
     return (max_staleness + 1) * sync_weights_interval
 
 
-def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
-    """Reject timeout training when expired rerollout is enabled.
+def check_expired_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
+    """Reject incompatible session reuse before constructing rollout resources.
 
     ``train_on_timeout`` rebuilds a sample from its session's trace-store chain.
     Expired rerollout reuses that ``session_id``, so the exported chain may
@@ -111,7 +111,14 @@ def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_co
         produce_strategy_config (Any): The same task's produce strategy configuration.
     """
     tail_batch_trigger_size = getattr(produce_strategy_config, "tail_batch_trigger_size", -1)
-    if getattr(agent_loop_config, "train_on_timeout", False) and tail_batch_trigger_size >= 0:
+    if tail_batch_trigger_size < 0:
+        return
+    if not getattr(agent_loop_config, "supports_expired_rerollout", True):
+        raise ValueError(
+            f"{type(agent_loop_config).__name__} requires tail_batch_trigger_size=-1: "
+            "each Attempt retires its session_id; expired rerollout cannot reuse it."
+        )
+    if getattr(agent_loop_config, "train_on_timeout", False):
         raise ValueError(
             "train_on_timeout=True cannot be combined with tail_batch_trigger_size >= 0: expired "
             "rerollout reuses the sample's session_id, so a timed-out sample's exported trace may "

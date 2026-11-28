@@ -44,6 +44,7 @@ class SandboxAgentLoopConfig(AgentLoopConfig):
     """在既有 AgentLoopConfig 上增补声明式 runner_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
 
     requires_rollout_proxy: bool = True
+    supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
@@ -313,16 +314,16 @@ class SandboxAgentLoop(AgentLoop):
             if all(p.status == Status.COMPLETED for p in parts)
             and any(p.train_meta.supervised_tokens > 0 for p in parts)
         }
-        group_invalid: bool = not valid_sids or (
-            check_group
-            and (
-                len(valid_sids) < self.config.min_valid_attempts
-                or (
-                    self.config.require_reward_variation
-                    and len({by_session[sid][0].reward["score"] for sid in valid_sids}) < 2
-                )
-            )
-        )
+        # Admission and its observation must use the same rejection decision.
+        reject_reason: str | None = None
+        if not valid_sids:
+            reject_reason = "no_trainable_attempt"
+        elif check_group:
+            if len(valid_sids) < self.config.min_valid_attempts:
+                reject_reason = "too_few_attempts"
+            elif self.config.require_reward_variation:
+                if len({by_session[sid][0].reward["score"] for sid in valid_sids}) < 2:
+                    reject_reason = "same_reward"
         for sid, parts in by_session.items():
             if sid not in valid_sids:
                 reason = parts[0].extra_fields.get("agent_failure", {}).get("code")
@@ -331,8 +332,8 @@ class SandboxAgentLoop(AgentLoop):
                     if all(p.status == Status.COMPLETED for p in parts)
                     else parts[0].status.value
                 )
-            elif group_invalid:
-                reason = "too_few_attempts" if len(valid_sids) < self.config.min_valid_attempts else "same_reward"
+            elif reject_reason is not None:
+                reason = reject_reason
             else:
                 reason = "accepted"
             accepted = reason == "accepted"
@@ -341,7 +342,7 @@ class SandboxAgentLoop(AgentLoop):
             admission(
                 parts, stage="group" if check_group or not accepted else "sample", accepted=accepted, reason=reason
             )
-        if group_invalid:
+        if reject_reason is not None:
             status: Status = Status.FAILED if all(s.status == Status.FAILED for s in samples) else Status.FILTERED
             placeholders: list[RolloutState] = [
                 RolloutState(

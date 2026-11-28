@@ -27,6 +27,7 @@ from test_session_finish_integration import (  # noqa: F401
         "zero",
         "group",
         "partial_grade",
+        "too_few",
         "create_rejected",
         "create_unknown",
         "create_limited",
@@ -88,6 +89,8 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
             turns[seed] = turns.get(seed, 0) + 1
             value = "confirmed" if mode != "zero" and (seed == 42 or mode == "same_reward") else "incorrect"
             if mode == "partial_grade" and seed == 44:
+                value = "missing"
+            if mode == "too_few" and seed == 43:
                 value = "missing"
             command = f"printf {value} > marker" if turns[seed] == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
             if mode == "zero" and turns[seed] == 1:
@@ -315,13 +318,13 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         # the native worker process tests, including SIGTERM.
                         assert not await get_store().list_sessions.remote()
                         return
-                    if mode in {"group", "same_reward", "partial_grade"}:
+                    if mode in {"group", "same_reward", "partial_grade", "too_few"}:
                         other = state.model_copy(deep=True, update={"session_id": 124, "rollout_id": 1})
                         inputs = [state, other]
                         if mode == "partial_grade":
                             inputs.append(state.model_copy(deep=True, update={"session_id": 125, "rollout_id": 2}))
                         group = await asyncio.wait_for(loop.generate_group(inputs), 90)
-                        assert len(group) == 2
+                        assert len(group) == (1 if mode == "too_few" else 2)
                         if mode == "partial_grade":
                             from xtuner.v1.rl.observability import read_report
 
@@ -346,8 +349,21 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                             assert platform.deleted
                             assert not await get_store().list_sessions.remote()
                             return
-                        if mode == "same_reward":
+                        if mode in {"same_reward", "too_few"}:
+                            from xtuner.v1.rl.observability import read_report
+
                             assert all(item.status == Status.FILTERED and item.train_meta is None for item in group)
+                            report = read_report(tmp_path / "loop")
+                            assert report["admission"]["group"] == {
+                                "accepted": 0,
+                                "rejected": 2,
+                                "reasons": {"same_reward": 2}
+                                if mode == "same_reward"
+                                else {
+                                    "too_few_attempts": 1,
+                                    "RESULT_MISSING": 1,
+                                },
+                            }
                             assert not await get_store().list_sessions.remote()
                             return
                         assert {item.reward["score"] for item in group} == {0, 1}

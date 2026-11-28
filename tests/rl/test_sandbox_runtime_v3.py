@@ -435,6 +435,8 @@ def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_mis
                 assert execution.return_code == 1
                 content = await client.download(handle, "/result", timeout=1)
                 assert isinstance(content, Failure) and content.code == "DOWNLOAD_FAILED"
+                with pytest.raises(ValueError, match="env_gateway does not expose service ports"):
+                    await client.resolve_endpoint(handle, 8765, timeout=1)
                 assert calls == [("/runtime/exec", "hbox-token"), ("/runtime/download", "hbox-token")]
             finally:
                 await client.aclose()

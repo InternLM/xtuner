@@ -350,7 +350,9 @@ class EnvGatewayClient:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
 
     async def resolve_endpoint(self, handle: ResourceHandle, port: int, *, timeout: float) -> str | Failure:
-        return handle.url.rstrip("/")
+        # env.url exposes exec/files control APIs, with no declared mapping for
+        # arbitrary application ports. Never publish it as a business endpoint.
+        raise ValueError("env_gateway does not expose service ports; use opensandbox for multi-container services")
 
     async def delete(self, sandbox_id: str, *, timeout: float) -> Failure | None:
         try:

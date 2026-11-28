@@ -36,7 +36,7 @@ from .produce_utils import (
     _TaskRunner,
     _TaskSamplerView,
     allocate_task_batch_sizes,
-    check_timeout_training_rerollout,
+    check_expired_rerollout,
     get_pending_task_counts,
     manager_state_path,
     refresh_for_all_tasks,
@@ -64,8 +64,8 @@ class DisaggTaskSpecConfig(BaseModel):
     sampler_config: SamplerConfig
 
     @model_validator(mode="after")
-    def _check_timeout_training_rerollout(self) -> DisaggTaskSpecConfig:
-        check_timeout_training_rerollout(self.agent_loop_config, self.produce_strategy_config)
+    def _check_expired_rerollout(self) -> DisaggTaskSpecConfig:
+        check_expired_rerollout(self.agent_loop_config, self.produce_strategy_config)
         return self
 
 
