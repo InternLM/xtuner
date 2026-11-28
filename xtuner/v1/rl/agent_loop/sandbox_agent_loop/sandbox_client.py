@@ -13,7 +13,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 from mini_agent import Failure, JsonObject, JsonValue
 
-from xtuner.v1.rl.observability import observed_phase
+from xtuner.v1.rl.observability import current_observation, observed_phase
 from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, command_status_observation
 
 from .attempt import GatewayCluster, ResourceHandle, ResourceSpec, SandboxConfig
@@ -476,9 +476,30 @@ class OpenSandboxCommands:
         )
         if isinstance(response, Failure):
             return response
-        if not response.is_success:
-            return Failure("COMMAND_UNKNOWN", "monitor", str(response.status_code))
         try:
+            if not response.is_success:
+                if response.status_code in (409, 503):
+                    # An inactive route may be transient, or the container may
+                    # already be dead. Only the control plane can distinguish
+                    # these; never infer an exit code from a failed proxy read.
+                    info = await self.client._req("GET", f"/v1/sandboxes/{self.handle.id}", timeout=5)
+                    if not isinstance(info, Failure) and info.is_success:
+                        state = info.json()
+                        if state.get("state") == "failed":
+                            reason = state.get("status", {}).get("reason") or state.get("status", {}).get(
+                                "message", ""
+                            )
+                            observation = current_observation()
+                            if observation:
+                                observation.emit(
+                                    "sandbox_failed",
+                                    sandbox_id=self.handle.id,
+                                    native_command_id=command_id,
+                                    state="failed",
+                                    reason=reason,
+                                )
+                            return Failure("SANDBOX_TERMINATED", "monitor", f"{self.handle.id}: {reason}")
+                return Failure("COMMAND_UNKNOWN", "monitor", str(response.status_code))
             status = response.json()
             running, rc = status["running"], status.get("exit_code")
             if type(running) is not bool or (rc is not None and type(rc) is not int):

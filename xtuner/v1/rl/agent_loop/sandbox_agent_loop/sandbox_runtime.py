@@ -1015,6 +1015,11 @@ class SandboxRuntime:
         while True:
             status = await native.commands.get_command_status(native.command_id)
             if isinstance(status, Failure):
+                if status.code == "SANDBOX_TERMINATED":
+                    # Confirmed container termination stops its tools as well;
+                    # preserve the cause instead of replacing it during stop.
+                    native.terminal = True
+                    return status
                 unknown_since = unknown_since or monotonic()
                 if monotonic() - unknown_since >= self.budgets.read_recovery:
                     return status
@@ -1049,6 +1054,9 @@ class SandboxRuntime:
                 await native.commands.interrupt_command(command_id)
                 while True:
                     status = await native.commands.get_command_status(command_id)
+                    if isinstance(status, Failure) and status.code == "SANDBOX_TERMINATED":
+                        native.terminal = True
+                        return None
                     if not isinstance(status, Failure) and status["running"] is False:
                         native.terminal = True
                         return None

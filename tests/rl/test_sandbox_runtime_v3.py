@@ -371,7 +371,7 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
 
     async def scenario(exit_code, folder):
         folder.mkdir()
-        calls, uploads, deleted = [], [], []
+        calls, uploads, deleted, polls = [], [], [], []
 
         async def platform(req):
             calls.append(req.path)
@@ -390,6 +390,11 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
                 )
                 return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
             if "/command/status/" in req.path:
+                polls.append(req.path)
+                if len(polls) == 1:
+                    # A failed proxy read is recoverable while the control
+                    # plane still reports Running; it is not proof of OOM.
+                    return web.Response(status=409, text="sandbox route not active")
                 return web.json_response({"running": False, "exit_code": exit_code})
             if req.path.endswith("/logs"):
                 return web.Response(text="native provider output")
@@ -640,5 +645,85 @@ def test_cleanup_budget_includes_pending_create_handoff_and_records_unconfirmed_
             cleanup = json.loads((tmp_path / "cleanup.json").read_text())
             assert cleanup["remaining_ids"] == ["late-owned-id"]
             assert cleanup["errors"] == ["sandbox cleanup timed out"]
+
+    asyncio.run(scenario())
+
+
+def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(tmp_path):
+    from time import monotonic
+
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+    from xtuner.v1.rl.observability import Observation, read_report
+
+    # Captured by local GETs against the original production sandbox/command.
+    captured = json.loads((Path(__file__).parent / "fixtures/opensandbox/oom_native_status.json").read_text())
+    failed = captured["calls"][0]["body"]
+    native_id = captured["native_command_id"]
+    sandbox_id = captured["sandbox_id"]
+
+    async def scenario():
+        launched, deleted = False, False
+        launches, interrupts, polls = [], [], []
+
+        async def platform(req):
+            nonlocal launched, deleted
+            if req.path.endswith("/files/upload"):
+                await req.read()
+                return web.json_response({"ok": True})
+            if req.path.endswith("/command"):
+                data = await req.json()
+                if data.get("background"):
+                    launched = True
+                    launches.append(data)
+                    event = {"type": "init", "text": native_id, "timestamp": 0}
+                else:
+                    event = {"type": "execution_complete", "timestamp": 0}
+                return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
+            if "/command/status/" in req.path:
+                polls.append(req.path)
+                return web.Response(status=409, text=captured["calls"][2]["body"])
+            if req.path.endswith("/interrupt"):
+                interrupts.append(req.path)
+                return web.Response(status=409)
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.method == "POST":
+                return web.json_response({"id": sandbox_id})
+            if req.method == "DELETE":
+                deleted = True
+                return web.Response(status=204)
+            if deleted:
+                return web.Response(status=404)
+            return web.json_response(failed if launched else {"state": "running"})
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        observation = Observation(tmp_path / "observability", {"run_id": "native-oom", "session_id": "attempt-1"})
+        async with platform_server(platform) as url:
+            with observation.activate():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, verifier=1, read_recovery=300, cleanup=0.5),
+                    sandbox_cfg=SandboxConfig(
+                        endpoint=url, project="test", credential_file=str(key), command_mode="native"
+                    ),
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    main = await sb.acquire("main", image="test")
+                    started = monotonic()
+                    result = await sb.verify(main, command=cmd("true"), outputs=[])
+                    assert isinstance(result, Failure) and result.code == "SANDBOX_TERMINATED", result
+                    assert "OOMKilled" in result.detail and "137" in result.detail
+                    assert monotonic() - started < 1
+        assert deleted and len(launches) == 1 and len(polls) == 1 and not interrupts
+        cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+        assert cleanup["remaining_ids"] == [] and cleanup["errors"] == []
+        report = read_report(tmp_path)
+        assert report["resources"]["runtime_failures"]["by_cause"] == {"OOMKilled": 1}
 
     asyncio.run(scenario())
