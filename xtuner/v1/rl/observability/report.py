@@ -65,6 +65,7 @@ def summarize(
                 "resources": [],
                 "jobs": {},
                 "request_ids": [],
+                "model_request_ids": [],
                 "admission": {},
                 "creation": {},
                 "cleanup": None,
@@ -107,6 +108,9 @@ def summarize(
             row["runtime_failures"][data["sandbox_id"]] = data
         elif name in {"job_created", "job_started", "job_launched", "job_finished"}:
             row["jobs"].setdefault(data["job_id"], {}).update(data)
+        elif name == "model_request" and data["request_id"] is not None:
+            # Failed Trials can have model calls but no exported training trace.
+            row["model_request_ids"].append(data["request_id"])
         elif name == "trace_exported":
             row.update(
                 {

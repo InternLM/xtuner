@@ -4,10 +4,24 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.observability import Attempt, Observation, read_report
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
+
+
+def test_failed_attempt_keeps_model_requests_without_exported_training_trace(tmp_path):
+    fixture = Path(__file__).parent / "fixtures/observability/sphinx_worker_exit.jsonl"
+    (tmp_path / "events.sphinx.jsonl").write_bytes(fixture.read_bytes())
+    report = read_report(tmp_path)
+    row = report["attempts"]["36763161111376764208863843104201807600"]
+    assert row["status"] == "failed" and row["error"]["code"] == "WORKER_CRASH"
+    assert report["model"]["requests"]["completed"] == 22
+    assert len(row["model_request_ids"]) == len(set(row["model_request_ids"])) == 22
+    assert row["request_ids"] == []  # No training trace was exported on failure.
+    assert report["model"]["admitted_requests"] == 22  # Model gate admission.
+    assert report["solution"]["admitted"]["scored"] == 0  # Training admission.
 
 
 def test_expiry_counts_attempt_once_across_segments_and_repeated_refresh(tmp_path):
