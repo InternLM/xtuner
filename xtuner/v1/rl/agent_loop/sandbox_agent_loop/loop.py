@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from builtins import BaseExceptionGroup
+from contextlib import nullcontext
 from dataclasses import asdict
 from logging import Logger
 from pathlib import Path
@@ -59,6 +60,7 @@ class SandboxAgentLoopConfig(AgentLoopConfig):
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
+    rate_limit_backoff_s: float = Field(default=5.0, gt=0)
 
     def build_local(
         self,
@@ -170,6 +172,13 @@ class SandboxAgentLoop(AgentLoop):
                 rollout_state.error_msg = f"{outcome.code}/{outcome.phase}: {outcome.detail}"
                 rollout_state.extra_fields["agent_failure"] = asdict(outcome)
                 admission([rollout_state], stage="trace", accepted=False, reason=outcome.code)
+                if outcome.code == "CREATE_REJECTED" and outcome.detail == "429":
+                    # The original Trial and all owned resources are already
+                    # settled. Retain this sample's concurrency slot during the
+                    # cooldown so immediate replenishment cannot flood create.
+                    observation = current_observation()
+                    with observation.phase("dispatch/rate_limit_backoff") if observation else nullcontext():
+                        await asyncio.sleep(self.config.rate_limit_backoff_s)
                 return rollout_state
 
             first: RolloutState = segments[0]
@@ -178,8 +187,6 @@ class SandboxAgentLoop(AgentLoop):
             return first
 
     async def _export_trace(self, sid: str, request_ids: list[str]) -> list[TraceData] | Failure:
-        from contextlib import nullcontext
-
         observation = current_observation()
         with observation.phase("trace/export") if observation else nullcontext() as span:
             exported = await self.trace_store.export_session.remote(

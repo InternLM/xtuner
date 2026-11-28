@@ -213,6 +213,51 @@ def test_worker_startup_dependency_failure_writes_fatal_diagnostic(tmp_path):
     assert "ModuleNotFoundError" in fatal.read_text()
 
 
+def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp_path):
+    import subprocess
+
+    (tmp_path / "failed_harness.py").write_text(
+        "from mini_agent.harness_api import HarnessAdapter, Invocation\n"
+        "from mini_agent import Failure\nimport sys, os\n"
+        "class Harness(HarnessAdapter):\n    protocol = 'chat'\n"
+        "    def prepare(self, options, ctx):\n"
+        "        return Invocation((sys.executable, '-c', \"import sys; print('actual child diagnostic', file=sys.stderr); sys.exit(7)\"), ctx.workspace, dict(os.environ))\n"
+        "    def interpret(self, proc, ctx):\n"
+        "        return Failure('RESULT_INCOMPLETE', 'interpret', 'output file missing')\n"
+        "HARNESS = Harness()\n"
+    )
+    req = WorkerRequest(
+        str(tmp_path),
+        "unused",
+        HarnessSpec("failed_harness"),
+        ModelSettings("http://127.0.0.1:1", "failed-child", "test", {}, SequenceLimits(100, 100, 10)),
+        HarnessLimits(10, 2),
+    )
+    request, result = tmp_path / "request.json", tmp_path / "result.json"
+    request.write_text(json.dumps(asdict(req)))
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mini_agent.worker",
+            "--request",
+            str(request),
+            "--result",
+            str(result),
+            "--fatal",
+            str(tmp_path / "fatal"),
+        ],
+        capture_output=True,
+        timeout=15,
+        env={**os.environ, "PYTHONPATH": str(tmp_path) + os.pathsep + os.environ["PYTHONPATH"]},
+    )
+    assert process.returncode == 0, process.stderr.decode()
+    failure = decode_worker_result(result.read_bytes())
+    assert failure.code == "RESULT_INCOMPLETE"
+    assert "harness_exit=7" in failure.detail
+    assert "actual child diagnostic" in failure.detail
+
+
 def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_path):
     from mini_agent import Failure
 

@@ -14,6 +14,7 @@ import httpx
 from mini_agent import Failure, JsonObject, JsonValue
 
 from xtuner.v1.rl.observability import observed_phase
+from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, command_status_observation
 
 from .attempt import GatewayCluster, ResourceHandle, ResourceSpec, SandboxConfig
 
@@ -48,7 +49,7 @@ class OpenSandboxClient:
         self.session_id: str = session_id
         api_key: str = Path(cfg.credential_file).read_text().strip()
         self.http: httpx.AsyncClient = httpx.AsyncClient(
-            headers={"OPEN-SANDBOX-API-KEY": api_key}, timeout=20.0, trust_env=False
+            headers={"OPEN-SANDBOX-API-KEY": api_key}, timeout=20.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS
         )
 
     async def _req(
@@ -254,7 +255,7 @@ class EnvGatewayClient:
         self.user: str = cfg.user
         self.project: str = cfg.project
         self.aksk: str = Path(cfg.credential_file).read_text().strip()
-        self.http: httpx.AsyncClient = httpx.AsyncClient(timeout=30.0, trust_env=False)
+        self.http: httpx.AsyncClient = httpx.AsyncClient(timeout=30.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS)
 
     @staticmethod
     def _env_route(env_url: str, sub_path: str) -> str:
@@ -481,7 +482,10 @@ class OpenSandboxCommands:
             status = response.json()
             running, rc = status["running"], status.get("exit_code")
             if type(running) is not bool or (rc is not None and type(rc) is not int):
+                command_status_observation(self.handle.id, command_id, "invalid_status", status)
                 raise ValueError("invalid command status")
+            if not running and rc is None:
+                command_status_observation(self.handle.id, command_id, "not_running_without_exit_code", status)
             return {"running": running, "return_code": rc}
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("COMMAND_UNKNOWN", "monitor", str(exc))

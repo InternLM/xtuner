@@ -29,6 +29,7 @@ from test_session_finish_integration import (  # noqa: F401
         "partial_grade",
         "create_rejected",
         "create_unknown",
+        "create_limited",
         "cleanup_failed",
         "cancelled",
         "model_error",
@@ -63,6 +64,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
 
     async def scenario():
         calls = []
+        create_calls = []
         turns = {}
 
         async def backend(request):
@@ -172,11 +174,14 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
 
             async def sandbox_api(request):
                 if (
-                    mode in {"create_rejected", "create_unknown"}
+                    mode in {"create_rejected", "create_unknown", "create_limited"}
                     and request.method == "POST"
                     and request.path == "/v1/sandboxes"
                 ):
-                    return web.Response(status=400 if mode == "create_rejected" else 503)
+                    create_calls.append(request.path)
+                    return web.Response(
+                        status={"create_rejected": 400, "create_unknown": 503, "create_limited": 429}[mode]
+                    )
                 if mode == "cleanup_failed" and request.method == "DELETE":
                     return web.Response(status=503)
                 return await platform(request)
@@ -345,6 +350,18 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         ready = group[0]
                     else:
                         ready = await asyncio.wait_for(loop.generate_sample(state), 45)
+                    if mode == "create_limited":
+                        from xtuner.v1.rl.observability import read_report
+
+                        assert ready.status == Status.FAILED and ready.extra_fields["agent_failure"]["detail"] == "429"
+                        other = state.model_copy(deep=True, update={"session_id": 124, "rollout_id": 1})
+                        await asyncio.wait_for(loop.generate_sample(other), 45)
+                        report = read_report(tmp_path / "loop")
+                        assert len(create_calls) == 2  # new Attempts; never replay either POST
+                        assert report["execution"]["attempts"]["failed"] == 2
+                        wait = report["timing"]["dispatch/rate_limit_backoff"]
+                        assert wait["count"] == 2 and wait["min_s"] >= 5
+                        return
                     if mode in {"create_rejected", "create_unknown"}:
                         from xtuner.v1.rl.observability import read_report
 
