@@ -169,6 +169,113 @@ def test_direct_session_contract(cpu_ray_and_tokenizer, tmp_path, observability,
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("inline_system", [False, True])
+def test_native_inline_system_matches_model_policy_and_trace(cpu_ray_and_tokenizer, tmp_path, inline_system):  # noqa: F811
+    vocabulary = {
+        "<unk>": 0,
+        "<eos>": 1,
+        "ok": 2,
+        "system": 3,
+        "user": 4,
+        "assistant": 5,
+        "RULE": 6,
+        "LATE": 7,
+        "ASK": 8,
+    }
+    raw_tokenizer = Tokenizer(WordLevel(vocabulary, unk_token="<unk>"))
+    raw_tokenizer.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=raw_tokenizer,
+        unk_token="<unk>",
+        eos_token="<eos>",
+    )
+    # Qwen rejects system turns after the first message. Other templates render
+    # them in place; preserve that distinction as LMDeploy's native route does.
+    tokenizer.chat_template = (
+        "{% for m in messages %}"
+        + (
+            "{% if m['role'] == 'system' and not loop.first %}{{ raise_exception('System message must be at the beginning.') }}{% endif %}"
+            if not inline_system
+            else ""
+        )
+        + "<{{m['role']}}>{{m['content'] or ''}}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% endif %}"
+    )
+    tokenizer.save_pretrained(tmp_path)
+
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            return web.json_response(
+                {
+                    "id": "external",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "test",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                    "output_ids": [2],
+                    "output_token_logprobs": [[-0.25, 2]],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/messages", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path)) as (server, url),
+            ClientSession(trust_env=False) as client,
+        ):
+            sid = "inline-system"
+            # Minimal form of the captured real Claude CLI request: top-level
+            # system blocks plus an inline system message after the user turn.
+            body = {
+                "model": "test",
+                "session_id": sid,
+                "max_tokens": 8,
+                "system": [{"type": "text", "text": "RULE "}],
+                "messages": [
+                    {"role": "user", "content": "ASK"},
+                    {"role": "system", "content": [{"type": "text", "text": "LATE "}]},
+                ],
+            }
+            request_ids = []
+            for _ in range(2):
+                response = await client.post(url + "/v1/messages", json=body)
+                payload = await response.json()
+                assert response.status == 200, payload
+                request_ids.append(payload["id"])
+                expected = (
+                    [{"role": "system", "content": "RULE "}, *body["messages"]]
+                    if inline_system
+                    else [{"role": "system", "content": "RULE LATE "}, body["messages"][0], *body["messages"][2:]]
+                )
+                # The inline block in this expectation is native content; use a
+                # plain text message as the model-template contract requires.
+                if inline_system:
+                    expected[2] = {"role": "system", "content": "LATE "}
+                prompt = tokenizer.apply_chat_template(expected, tokenize=False, add_generation_prompt=True)
+                assert calls[-1]["input_ids"] == tokenizer.encode(prompt, add_special_tokens=False)
+                body["messages"] += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "ASK"}]
+            await server.finish_agent_session.remote(sid, 5)
+            exported = await get_store().export_session.remote(sid, request_ids)
+            assert exported[0]["request_ids"] == request_ids
+            assert [label for label in exported[0]["labels"] if label != -100] == [2, 2]
+            assert [
+                value for value, label in zip(exported[0]["logprobs"], exported[0]["labels"]) if label != -100
+            ] == [
+                -0.25,
+                -0.25,
+            ]
+            await get_store().release_sessions.remote([sid])
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("protocol", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize("thinking", [False, True])
 def test_template_reaches_real_input_tokens(cpu_ray_and_tokenizer, tmp_path, protocol, thinking):  # noqa: F811

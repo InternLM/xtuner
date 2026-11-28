@@ -4,10 +4,11 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
-from functools import reduce
+from functools import cached_property, partial, reduce
 from http import HTTPStatus
 from operator import add
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, List, Optional
 
 import numpy as np
@@ -275,7 +276,7 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
     return {"role": "assistant", "content": normalized}
 
 
-def _anthropic_request_to_openai(req_body: dict) -> tuple[list[dict], Optional[list[dict]]]:
+def _anthropic_request_to_openai(req_body: dict, *, merge_inline_system: bool) -> tuple[list[dict], Optional[list[dict]]]:
     """Anthropic request body → OpenAI (messages, tools).
 
     Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` /
@@ -286,7 +287,7 @@ def _anthropic_request_to_openai(req_body: dict) -> tuple[list[dict], Optional[l
     from lmdeploy.serve.anthropic.protocol import MessagesRequest
 
     req = MessagesRequest.model_validate(req_body)
-    messages = to_openai_messages(req)
+    messages = to_openai_messages(req, merge_inline_system=merge_inline_system)
     converted_tools = to_openai_tools(req.tools)
     tools = [t.model_dump() for t in converted_tools] if converted_tools else None
     _normalize_tool_call_arguments(messages)
@@ -402,6 +403,18 @@ class SessionServer:
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
+    @cached_property
+    def _merge_anthropic_system(self) -> bool:
+        from lmdeploy.serve.anthropic.adapter import detect_inline_system_support
+
+        # Match LMDeploy's native route before replacing messages with raw
+        # tokens. Qwen needs one leading system turn; inline-capable templates
+        # retain message order. Probe once, only when Anthropic is used.
+        template = SimpleNamespace(
+            messages2prompt=partial(self.tokenizer.apply_chat_template, tokenize=False, add_generation_prompt=True)
+        )
+        return not detect_inline_system_support(template)
+
     @observed_phase("model/prepare")
     async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
@@ -453,7 +466,9 @@ class SessionServer:
         #    we do NOT mutate req_body["messages"] in those cases — the wire
         #    body keeps its native shape.
         if fmt == FMT_ANTHROPIC:
-            openai_messages, openai_tools = _anthropic_request_to_openai(req_body)
+            openai_messages, openai_tools = _anthropic_request_to_openai(
+                req_body, merge_inline_system=self._merge_anthropic_system
+            )
         else:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
@@ -572,7 +587,9 @@ class SessionServer:
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
             full_req = copy.deepcopy(orig_req_body)
             full_req.setdefault("messages", []).append(assistant_anthropic_msg)
-            openai_messages, openai_tools = _anthropic_request_to_openai(full_req)
+            openai_messages, openai_tools = _anthropic_request_to_openai(
+                full_req, merge_inline_system=self._merge_anthropic_system
+            )
             assistant_msg = openai_messages[-1]
             messages = openai_messages[:-1]
             tools = openai_tools
