@@ -449,6 +449,9 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         assert attempt["ray_task_id"]
                         assert attempt["resources"][0]["sandbox_id"]
                         assert attempt["request_ids"]
+                        grader = next(job for job in attempt["jobs"].values() if job["kind"] == "grader")
+                        assert Path(grader["artifact_paths"]["reward"]).read_bytes() == b"0"
+                        assert grader["artifact_errors"] == {}
                         assert "sandbox/acquire" in report["timing"]
                         assert "model/settle" in report["timing"]
                         assert "trace/export" in report["timing"]

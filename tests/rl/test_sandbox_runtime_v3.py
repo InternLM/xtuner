@@ -225,6 +225,9 @@ def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(t
     assert sorted(job["return_code"] for job in jobs.values()) == [0, 1]
     assert all(job["sandbox_id"] == "owned-main" for job in jobs.values())
     assert all(Path(job["diagnostic_path"]).is_file() for job in jobs.values())
+    grader = next(job for job in jobs.values() if job["kind"] == "grader")
+    assert Path(grader["artifact_paths"]["grade"]).read_bytes() == b"prepared"
+    assert grader["artifact_errors"] == {}
 
 
 def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier(tmp_path):

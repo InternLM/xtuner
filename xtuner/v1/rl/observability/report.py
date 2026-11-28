@@ -296,8 +296,13 @@ def summarize(
     http_operations, http_affected = {}, defaultdict(set)
     command_samples = []
     runtime_failures = []
+    artifacts = Counter(indexed_jobs=0, recorded_files=0, write_failures=0)
     summarized = 0
     for key, row in attempts.items():
+        for job in row["jobs"].values():
+            artifacts["indexed_jobs"] += "artifact_paths" in job
+            artifacts["recorded_files"] += len(job.get("artifact_paths", {}))
+            artifacts["write_failures"] += len(job.get("artifact_errors", {}))
         runtime_failures.extend(
             {"run_id": key[0], "session_id": key[1], **data} for data in row["runtime_failures"].values()
         )
@@ -347,6 +352,7 @@ def summarize(
             "tokens": "Model input tokens include cached history; model generated tokens are backend output IDs. Trace input tokens count packed segments; supervised_tokens count labels != -100.",
         },
         "coverage": {
+            "artifacts": dict(artifacts),
             "duplicate_terminals": duplicates,
             "queue_clock_skew": queue_clock_skew,
             "malformed_lines": malformed,

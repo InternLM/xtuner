@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import asdict
+from pathlib import Path
 from uuid import uuid4
 
 from mini_agent import Failure
@@ -68,12 +69,26 @@ def observe_job(fn):
         identity = {"job_id": job.id, "kind": job.kind, "sandbox_id": job.resource.id}
         observation.emit("job_started", **identity)
         result, error = None, None
+        artifact_paths, artifact_errors = {}, {}
         try:
             with observation.phase("job/" + job.kind, **identity) as span:
                 result = await fn(self, job, *args, **kwargs)
                 if isinstance(result, Failure):
                     span.fail(result)
                     error = asdict(result)
+                elif isinstance(result, tuple):
+                    # Decoding may reject this evidence after the container is
+                    # deleted. Retain already downloaded bytes without more RPCs.
+                    directory = self.ctx.output_dir / f"job-{job.id}.artifacts"
+                    for index, (name, content) in enumerate(result[1].items()):
+                        path = directory / f"{index}-{Path(name).name}"
+                        try:
+                            directory.mkdir(exist_ok=True)
+                            path.write_bytes(content)
+                            artifact_paths[name] = str(path)
+                        except OSError as exc:
+                            # Optional diagnostics must not replace a job result.
+                            artifact_errors[name] = f"{type(exc).__name__}: {exc}"
                 return result
         except BaseException as exc:
             error = exception_fields(exc)
@@ -93,6 +108,8 @@ def observe_job(fn):
                 native_command_id=job.native.command_id if job.native else None,
                 return_code=result[0] if isinstance(result, tuple) else None,
                 error=error,
+                artifact_paths=artifact_paths,
+                artifact_errors=artifact_errors,
                 **paths,
             )
 
