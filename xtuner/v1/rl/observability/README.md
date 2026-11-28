@@ -1,0 +1,52 @@
+# Agent Rollout 可观测性
+
+本模块用进程独立的 JSONL 记录关联 Attempt、CPU Trial、沙箱、作业、模型请求与训练准入。统计按唯一 `(run_id, session_id)` 计数，保留过滤前的结果；执行、解题、准入、过期和清理使用各自的分母。
+
+```mermaid
+flowchart LR
+    A["父端 Attempt / TITO / 准入"] --> E["每进程 JSONL"]
+    B["CPU Trial / Runtime / 原生命令"] --> E
+    C["SessionServer 门控 / 请求版本 / token"] --> E
+    D["轻量 worker 工具停止计时"] --> B
+    E --> F["只读汇总与 SID 诊断"]
+```
+
+## 使用
+
+在训练使用的 Python 环境和 XTuner `PYTHONPATH` 下运行；输入目录可以包含多级实验日志目录。输出到操作者可写的位置，无需修改集群产生的日志。
+
+```bash
+python -m xtuner.v1.rl.observability "$RUN_DIR" --output progress/rollout_summary.json
+python -m xtuner.v1.rl.observability "$RUN_DIR" --session "$SID"
+python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_ADDRESS"
+```
+
+`--details` 包含逐 Attempt 记录，`--session` 只统计并显示指定 SID。默认解题成功阈值为 1，可用 `--success-threshold` 调整。缺少父端终态时，离线报告仅提供最后观测到的状态与阶段，不把它推断为失败或当前仍存活。可选 Ray State API 查询用于区分当前排队、运行、节点/worker 丢失及终态日志缺失；状态被淘汰或 API 不可用时保留未知，并报告查询结果。实时状态不改写已持久化的执行统计。
+
+## 指标与口径
+
+| 类别 | 主要内容与分母 |
+| --- | --- |
+| `execution` | 独立 Attempt 的 started/finished/completed/failed/timeout/cancelled/失联/在途；完成率分母为已观测终态，另列在途；按任务、镜像、错误阶段和错误码汇总 |
+| `solution` | `before_admission` 为有合法评分的尝试；`after_group` 为通过组检查；`admitted` 仅计训练字段检查通过的尝试；合法 0 分计入评分分母 |
+| `admission` | trace、sample、group、producer、buffer、expiry、train 的接收/拒绝及原因，多个 segment 同 SID 只计一次 |
+| `expiry` | 累计新过期尝试与转换次数，重复版本刷新不重复发出事件；与原有 buffer 当前 EXPIRED 组数 gauge 分开 |
+| `resources/creation` | 操作级 known/failed/unknown/in_flight，按镜像统计；失败率分母只含明确成功或失败，未知与在途单列 |
+| `resources/cleanup` | 有清理记录的尝试、确认删除、剩余 ID、未知创建、未报告清理的已知资源；不能代替执行成功率 |
+| `timing` | 各阶段 count、min/mean/p50/p95/p99/max、结果与错误码；失败和取消也保留耗时 |
+| `model` | 完成/失败/取消/门控拒绝、实际租约版本、实际输入与输出 token、未知 token 数的请求数量；门控拒绝单列于后端执行 |
+| `coverage` | 缺少或重复终态、不完整 JSONL 行、跨节点时钟负差；复制的同一 event_id 不重复计数 |
+
+计时均为包含子阶段的区间，不能相加。`dispatch/queue_and_start` 从父端提交到 Trial 入口，包含调度和 worker 启动，使用跨节点墙钟；负差单列而不伪造 0。`model/request` 包括准备、网络/后端排队与执行、TITO 写入；`forward_s` 也不是纯模型计算时间。worker 的工具回收耗时与宿主停止/确认分别展示。
+
+模型输入 token 为各请求的实际 canonical token IDs，包含缓存历史；输出为后端实际 `output_ids`。Attempt 的 `trace_input_tokens` 是分段轨迹输入长度之和，`supervised_tokens` 是 `labels != -100` 的数量，回退与多分段可使这些计数不同。
+
+## 集成边界
+
+- `events.py` 管理关联上下文、阶段区间与进程独立写入；`report.py` 负责统计，CLI 负责只读诊断。模块不创建 Ray 服务或修改超时、重试、权重门控与训练准入规则。
+- `SandboxAgentLoopConfig.observability` 默认开启 Attempt 记录。模型侧由 `SessionServer(observation_dir, run_id)` 开启；RolloutWorker 在 cross-weight 模式提供日志目录。
+- `sandbox_agent_loop/observation.py` 是 V3 适配层，原阶段拥有者负责打点。作业索引关联 sandbox/native command ID、退出码和实际存在的本地诊断路径。
+- worker 只增加标准库计时，将可选 `observation` 放在结果 envelope 中，并把最终计时写入原生命令输出。`WorkerRequest` 和三字段 `AgentReport` 不变；旧 runtime 仍可运行，缺少计时会记录为观测缺口。
+- 事件按 hostname/PID/writer ID 分文件、逐行刷新，不依赖 Ray 去重后的终端日志。进程崩溃可留下末行不完整，读取器会统计并跳过。
+
+因此，执行成功但评分 0、执行失败、组过滤、过期、清理不完整及缺少终态能够分别追溯；定位时先查 SID 的终态、原始阶段错误和作业索引，再核对资源与准入记录。

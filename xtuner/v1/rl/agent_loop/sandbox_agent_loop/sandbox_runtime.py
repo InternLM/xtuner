@@ -18,6 +18,7 @@ import httpx
 import mini_agent as ma
 from mini_agent import Failure
 
+from xtuner.v1.rl.observability import current_observation, observed_phase
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 from .attempt import (
@@ -33,6 +34,7 @@ from .attempt import (
     SandboxConfig,
     resolve_resources,
 )
+from .observation import observe_job
 from .process_monitor import observe_process
 from .sandbox_client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands, make_sandbox_client
 
@@ -117,6 +119,7 @@ class SandboxRuntime:
             raise deferred_cancel
         return False
 
+    @observed_phase("sandbox/acquire", failure=Failure)
     async def acquire(
         self,
         name: str,
@@ -143,6 +146,9 @@ class SandboxRuntime:
         image: str,
         ports: tuple[int, ...],
     ) -> ResourceHandle | Failure:
+        observation = current_observation()
+        if observation:
+            observation.emit("resource_create_started", operation_id=entry.op_id, resource_name=name, image=image)
         created = await self.client.create(
             image=image,
             ports=ports,
@@ -152,6 +158,18 @@ class SandboxRuntime:
             op_id=entry.op_id,
             timeout=self.budgets.create_rpc,
         )
+        if observation:
+            observation.emit(
+                "resource_create_finished",
+                operation_id=entry.op_id,
+                resource_name=name,
+                image=image,
+                status=("failed" if created.code == "CREATE_REJECTED" else "unknown")
+                if isinstance(created, Failure)
+                else "known",
+                sandbox_id=None if isinstance(created, Failure) else created[0],
+                error=asdict(created) if isinstance(created, Failure) else None,
+            )
         if isinstance(created, Failure):
             return created
         sid, url = created
@@ -163,6 +181,7 @@ class SandboxRuntime:
         err = await self.client.wait_ready(handle, timeout=self.budgets.attempt)
         return err if isinstance(err, Failure) else handle
 
+    @observed_phase("sandbox/cleanup")
     async def _close(self) -> None:
         """远端清理共用独立 cleanup 超时；连接关闭另限 2 秒，未确认释放的资源交给 TTL。"""
         self._closing = True
@@ -231,6 +250,28 @@ class SandboxRuntime:
                 }
             )
         )
+        observation = current_observation()
+        if observation:
+            rejected = {
+                e.op_id
+                for e in self._creates.values()
+                if e.task is not None
+                and e.task.done()
+                and not e.task.cancelled()
+                and e.task.exception() is None
+                and isinstance(e.task.result(), Failure)
+                and e.task.result().code == "CREATE_REJECTED"
+            }
+            observation.emit(
+                "cleanup_finished",
+                deleted_ids=sorted(confirmed),
+                remaining_ids=remaining_ids,
+                unknown_creates=[
+                    e.op_id for e in self._creates.values() if e.sandbox_id is None and e.op_id not in rejected
+                ],
+                errors=errors,
+                diagnostic_path=str(self.ctx.output_dir / "cleanup.json"),
+            )
         if remaining_ids or errors:
             logger.warning(
                 "Sandbox cleanup incomplete (relies on sandbox_ttl=%ss): session=%s remaining=%s errors=%s",
@@ -240,6 +281,7 @@ class SandboxRuntime:
                 errors,
             )
 
+    @observed_phase("workspace/prepare", failure=Failure)
     async def prepare(
         self,
         resource: ResourceHandle,
@@ -283,6 +325,7 @@ class SandboxRuntime:
             return Failure("SETUP_FAILED", "setup", f"{job.id} rc={rc}")
         return PreparedWorkspace(resource, workspace)
 
+    @observed_phase("verification/run", failure=Failure)
     async def verify(
         self,
         resource: ResourceHandle,
@@ -325,6 +368,16 @@ class SandboxRuntime:
         jid: str = uuid4().hex
         rec = _JobRecord(id=jid, resource=resource, kind=kind, directory=f"/private/jobs/{jid}")
         self._jobs.append(rec)
+        observation = current_observation()
+        if observation:
+            observation.emit(
+                "job_created",
+                job_id=jid,
+                kind=kind,
+                sandbox_id=resource.id,
+                remote_directory=rec.directory,
+                output_dir=str(self.ctx.output_dir),
+            )
         return rec
 
     @staticmethod
@@ -467,6 +520,7 @@ class SandboxRuntime:
 
         return argv, cwd, env
 
+    @observed_phase("runtime/upload_unpack", failure=Failure)
     async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
         remote_tar: str = f"/tmp/{uuid4().hex}.tar"
         up = await self.client.upload(resource, remote_tar, Path(host_tar).read_bytes(), timeout=self.budgets.request)
@@ -555,6 +609,9 @@ class SandboxRuntime:
             if isinstance(result, Failure):
                 return result
             job.native.command_id = result
+            observation = current_observation()
+            if observation:
+                observation.emit("job_launched", job_id=job.id, native_command_id=result)
             return None
         script: str = (
             "#!/bin/bash\n"
@@ -571,6 +628,7 @@ class SandboxRuntime:
             return up
         return await self._launch_detached_script(job, script_path)
 
+    @observed_phase("tools/stop", failure=Failure)
     async def _stop_jobs(self, *, timeout: float, kinds: set[JobKind] | None = None) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
@@ -675,6 +733,7 @@ class SandboxRuntime:
             return started
         return await self._wait_service_ready(resource, port=port, ready=ready, cwd=cwd, env=env)
 
+    @observed_phase("agent/run", failure=Failure)
     async def run_agent(
         self,
         workspace: PreparedWorkspace,
@@ -705,6 +764,7 @@ class SandboxRuntime:
             return snapshots
         return AgentResult(report=report, artifacts=snapshots)
 
+    @observed_phase("service/ready", failure=Failure)
     async def _wait_service_ready(
         self,
         resource: ResourceHandle,
@@ -828,7 +888,7 @@ class SandboxRuntime:
                 fatal_path,
             ),
             cwd=job.directory,
-            env=self.harness.env,
+            env={**self.harness.env, **({"MINI_AGENT_OBSERVABILITY": "1"} if current_observation() else {})},
             timeout=self.budgets.agent,
             outputs=(),
         )
@@ -873,8 +933,28 @@ class SandboxRuntime:
             return payload
         if payload is None:
             return Failure("RESULT_MISSING", "worker", job.id)
-        return ma.decode_worker_result(payload)
+        result = ma.decode_worker_result(payload)
+        observation = current_observation()
+        if observation:
+            try:
+                raw = json.loads(payload)
+                metadata = raw.get("observation") if isinstance(raw, dict) else None
+                if metadata:
+                    for item in metadata["phases"]:
+                        observation.emit(
+                            "phase_finished",
+                            **item,
+                            attributes={"source": "worker_report", "job_id": job.id, "sandbox_id": job.resource.id},
+                        )
+                else:
+                    observation.emit("worker_observation_missing", job_id=job.id, reason="not_in_result")
+            except (ValueError, KeyError, TypeError):
+                # Optional diagnostics must not invalidate an otherwise usable
+                # result (including reports from an older immutable runtime).
+                observation.emit("worker_observation_missing", job_id=job.id, reason="invalid_metadata")
+        return result
 
+    @observed_phase("artifacts/snapshot", failure=Failure)
     async def _snapshot_outputs(
         self,
         workspace: PreparedWorkspace,
@@ -898,6 +978,7 @@ class SandboxRuntime:
             snapshots[rel_out] = str(host_file)
         return snapshots
 
+    @observe_job
     async def _run_job(
         self,
         job: _JobRecord,
@@ -953,6 +1034,7 @@ class SandboxRuntime:
                     return rc
             await asyncio.sleep(0.2)
 
+    @observed_phase("tools/stop_native", failure=Failure)
     async def _stop_native(self, job: _JobRecord, *, timeout: float) -> Failure | None:
         native = job.native
         assert native is not None

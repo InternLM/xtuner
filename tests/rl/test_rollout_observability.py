@@ -1,0 +1,89 @@
+"""Public observation reports follow real buffer lifecycle transitions."""
+
+import asyncio
+import json
+import subprocess
+import sys
+
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
+from xtuner.v1.rl.observability import Attempt, Observation, read_report
+from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
+
+
+def test_expiry_counts_attempt_once_across_segments_and_repeated_refresh(tmp_path):
+    async def scenario():
+        observation = Observation(tmp_path, {"run_id": "run", "session_id": "42", "task_key": ["suite", "task"]})
+        observation.emit("attempt_started")
+        observation.emit("attempt_finished", status="completed", score=1.0, duration_s=0.1, error=None)
+        ref = observation.to_dict()
+        group = []
+        for index in range(2):
+            state = RolloutState(
+                group_id=1,
+                rollout_id=0,
+                session_id=42,
+                status=Status.COMPLETED,
+                message=[{"role": "user", "content": "task"}],
+                prompt_ids=[1],
+                response_ids=[2],
+                response_model_steps=[1],
+                reward={"score": 1},
+                extra_fields={"rollout_observation": ref},
+            )
+            state.set_training_fields(input_ids=[1, 2], labels=[-100, 2], logprobs=[0, -0.1])
+            group.append(state)
+        buffer = SyncReplayBufferConfig().build()
+        await buffer.put(group, "task", model_step=1, current_train_step=1, stale_threshold=2)
+        for _ in range(2):
+            await buffer.refresh_staleness(task_stale_thresholds={"task": 2}, current_train_step=4)
+        assert await buffer.count("task", Status.EXPIRED) == 1  # a group gauge
+        report = read_report(tmp_path)
+        assert report["execution"]["attempts"]["completed"] == 1
+        assert report["admission"]["buffer"]["accepted"] == 1
+        assert report["admission"]["expiry"] == {"accepted": 0, "rejected": 1, "reasons": {"expired": 1}}
+        assert report["expiry"] == {"transitions": 1, "attempts": 1}
+        assert report["attempts"]["42"]["admission"]["expiry"]["model_version_min"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journal(tmp_path):
+    queued = Observation(tmp_path, {"run_id": "run", "session_id": "queued", "task_key": ["suite", "task"]})
+    queued.emit("attempt_started")
+    queued.emit("trial_submitted", ray_task_id="queued-task", ray_job_id="job")
+    done = Observation(tmp_path, {"run_id": "run", "session_id": "done", "task_key": ["suite", "task"]})
+    with Attempt(done) as attempt:
+        with done.phase("agent/run"):
+            pass
+        attempt.result = {"status": "completed", "score": 0.0, "error": None}
+    done.emit(
+        "admission_decided",
+        stage="group",
+        accepted=True,
+        reason="accepted",
+        segments=1,
+        model_version_min=None,
+        model_version_max=None,
+    )
+    journal = next(tmp_path.glob("events.*.jsonl"))
+    (tmp_path / "events.copy.jsonl").write_bytes(journal.read_bytes() + b'{"truncated":')
+    output = tmp_path / "report.json"
+    process = subprocess.run(
+        [sys.executable, "-m", "xtuner.v1.rl.observability", str(tmp_path), "--details", "--output", str(output)],
+        capture_output=True,
+        timeout=10,
+    )
+    assert process.returncode == 0, process.stderr.decode()
+    report = json.loads(output.read_text())
+    assert report["execution"]["attempts"]["started"] == 2
+    assert report["execution"]["attempts"]["failed"] == 0
+    assert report["execution"]["attempts"]["in_flight"] == 1
+    assert report["coverage"]["missing_terminals"] == 1
+    assert report["coverage"]["malformed_lines"] == 1
+    assert report["coverage"]["duplicate_terminals"] == 0
+    assert report["attempts"]["queued"]["liveness"] == {"last_known_state": "queued", "verified_now": False}
+    assert report["execution"]["by_task"]["suite/task"]["attempts"]["started"] == 2
+    assert report["solution"]["before_admission"] == {"scored": 1, "solved": 0, "rate": 0.0}
+    assert report["solution"]["admitted"]["scored"] == 0
+    assert report["solution"]["after_group"]["scored"] == 1
+    assert report["timing"]["agent/run"]["p99_s"] >= 0

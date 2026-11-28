@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import signal
 import traceback
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .harness_api import HarnessAdapter, HarnessContext, Invocation, restricted_argv
+from .observability import observe_worker, phase, worker_metrics
 from .protocol import AgentReport, Failure, WorkerRequest, encode_worker_result
 
 
@@ -54,7 +56,8 @@ async def _run_harness_in_bridge(
         if checked.exit_code != 0:
             return Failure("TOOL_USER_INVALID", "prepare", checked.stderr.decode(errors="replace")[-2000:])
 
-    invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
+    with phase("worker/harness/prepare"):
+        invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
     if isinstance(invocation, Failure):
         return invocation
     try:
@@ -66,6 +69,7 @@ async def _run_harness_in_bridge(
     return bridge.finalize_report(adapter.interpret(proc_out, ctx))
 
 
+@observe_worker
 async def run_worker(request_file: Path, result_file: Path) -> None:
     from .bridge import SessionBridge
 
@@ -101,7 +105,13 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
         bridge.raise_if_crashed()
 
     tmp: Path = result_file.with_suffix(".tmp")
-    tmp.write_bytes(encode_worker_result(result))
+    payload = encode_worker_result(result)
+    observation = worker_metrics()
+    if observation is not None:
+        # Optional envelope metadata keeps AgentReport's three fields and older
+        # host decoders compatible; no new WorkerRequest field is required.
+        payload = json.dumps({**json.loads(payload), "observation": observation}).encode()
+    tmp.write_bytes(payload)
     tmp.replace(result_file)
 
 

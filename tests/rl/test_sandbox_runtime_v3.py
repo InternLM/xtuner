@@ -182,6 +182,7 @@ def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(t
     from sandbox_http_fixture import SandboxPlatform
 
     from xtuner.v1.rl.agent_loop.sandbox_agent_loop import RESULT_DIR, WORKSPACE, cmd
+    from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():
         platform = SandboxPlatform(tmp_path / "platform")
@@ -216,7 +217,14 @@ def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(t
                 assert evidence.files == {"grade": b"prepared"}
             assert platform.deleted
 
-    asyncio.run(scenario())
+    observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
+    with observation.activate(role="trial"):
+        asyncio.run(scenario())
+    jobs = read_report(tmp_path)["attempts"]["attempt-1"]["jobs"]
+    assert {job["kind"] for job in jobs.values()} == {"setup", "grader"}
+    assert sorted(job["return_code"] for job in jobs.values()) == [0, 1]
+    assert all(job["sandbox_id"] == "owned-main" for job in jobs.values())
+    assert all(Path(job["diagnostic_path"]).is_file() for job in jobs.values())
 
 
 def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier(tmp_path):

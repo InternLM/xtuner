@@ -16,12 +16,14 @@ from pydantic import Field
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
 from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.observability import admission, current_observation, observed_phase
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 from .attempt import AttemptCtx, AttemptOutcome, AttemptRunnerConfig, Budgets, SerializedTaskInput, TaskInput
+from .observation import execution_result, observe_attempt
 from .trial_ray import dispatch_attempt
 
 
@@ -56,6 +58,7 @@ class SandboxAgentLoopConfig(AgentLoopConfig):
     max_concurrent_samples: int = Field(default=64, gt=0)
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
+    observability: bool = True
 
     def build_local(
         self,
@@ -89,6 +92,7 @@ class SandboxAgentLoop(AgentLoop):
         self.trace_store = get_store()
         # 此处只保存声明式配置；每次 Trial 在实际执行进程的事件循环内构建 Runner/client。
 
+    @observe_attempt
     async def generate_sample(
         self,
         rollout_state: RolloutState,
@@ -130,12 +134,11 @@ class SandboxAgentLoop(AgentLoop):
             segments: list[RolloutState] = []
             try:
                 outcome = await self.execute_attempt(task, ctx)
+                # Preserve execution and score before a trace/pack rejection can
+                # turn the returned training sample into a Failure.
+                execution_result(outcome)
                 if isinstance(outcome, AttemptOutcome):
-                    exported: list[TraceData] | Failure = await self.trace_store.export_session.remote(
-                        sid,
-                        outcome.observed_request_ids,
-                        enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
-                    )
+                    exported: list[TraceData] | Failure = await self._export_trace(sid, outcome.observed_request_ids)
                     if isinstance(exported, Failure):
                         outcome = exported
                     elif any(len(item["input_ids"]) > self.config.limits.pack for item in exported):
@@ -166,12 +169,38 @@ class SandboxAgentLoop(AgentLoop):
                 rollout_state.reward = None
                 rollout_state.error_msg = f"{outcome.code}/{outcome.phase}: {outcome.detail}"
                 rollout_state.extra_fields["agent_failure"] = asdict(outcome)
+                admission([rollout_state], stage="trace", accepted=False, reason=outcome.code)
                 return rollout_state
 
             first: RolloutState = segments[0]
             first.extra_fields["agent_segments"] = segments[1:]
+            admission(segments, stage="trace", accepted=True, reason="accepted")
             return first
 
+    async def _export_trace(self, sid: str, request_ids: list[str]) -> list[TraceData] | Failure:
+        from contextlib import nullcontext
+
+        observation = current_observation()
+        with observation.phase("trace/export") if observation else nullcontext() as span:
+            exported = await self.trace_store.export_session.remote(
+                sid, request_ids, enable_last_assistant_rollback=self.config.enable_last_assistant_rollback
+            )
+            if isinstance(exported, Failure) and span is not None:
+                span.fail(exported)
+        if observation and not isinstance(exported, Failure):
+            versions = [version for part in exported for version in part["response_model_steps"]]
+            observation.emit(
+                "trace_exported",
+                request_ids=list(request_ids),
+                segments=len(exported),
+                trace_input_tokens=sum(len(part["input_ids"]) for part in exported),
+                supervised_tokens=sum(sum(label != -100 for label in part["labels"]) for part in exported),
+                model_version_min=min(versions) if versions else None,
+                model_version_max=max(versions) if versions else None,
+            )
+        return exported
+
+    @observed_phase("dispatch/total", failure=Failure)
     async def execute_attempt(self, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure:
         """父端控制含排队的总超时；远程 Trial 终态后再完成父端兜底模型收尾。"""
         work = asyncio.create_task(
@@ -259,6 +288,7 @@ class SandboxAgentLoop(AgentLoop):
             if not handed_off:
                 await await_owned_operation(release_and_discard_rollout_groups([rollout_state, owned]))
 
+    @observed_phase("admission/group", states=True)
     async def _filter_trainable_attempts(
         self,
         samples: list[RolloutState],
@@ -286,6 +316,24 @@ class SandboxAgentLoop(AgentLoop):
                 )
             )
         )
+        for sid, parts in by_session.items():
+            if sid not in valid_sids:
+                reason = parts[0].extra_fields.get("agent_failure", {}).get("code")
+                reason = reason or (
+                    "no_supervised_tokens"
+                    if all(p.status == Status.COMPLETED for p in parts)
+                    else parts[0].status.value
+                )
+            elif group_invalid:
+                reason = "too_few_attempts" if len(valid_sids) < self.config.min_valid_attempts else "same_reward"
+            else:
+                reason = "accepted"
+            accepted = reason == "accepted"
+            # A failed member is removed before the final group check. Persist
+            # its own cause here so the retained group cannot hide that Attempt.
+            admission(
+                parts, stage="group" if check_group or not accepted else "sample", accepted=accepted, reason=reason
+            )
         if group_invalid:
             status: Status = Status.FAILED if all(s.status == Status.FAILED for s in samples) else Status.FILTERED
             placeholders: list[RolloutState] = [

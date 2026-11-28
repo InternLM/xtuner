@@ -20,6 +20,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
+from xtuner.v1.rl.observability import admission, observed_phase
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -224,6 +225,7 @@ class BaseProduceContext:
             raise
         return await await_owned_operation(self.put_generated_group(group))
 
+    @observed_phase("admission/producer", states=True)
     async def put_generated_group(self, group: list[RolloutState]) -> bool:
         produced_tokens = sum(
             item.extra_fields.get(
@@ -252,12 +254,14 @@ class BaseProduceContext:
             validate_rollout_group(group, task_name=self.task_name)
         except ValueError as exc:
             logger.warning(f"Discard invalid generated group for task={self.task_name!r}: {exc}")
+            admission(group, stage="producer", accepted=False, reason="invalid_rollout_fields", detail=str(exc))
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, Status.FAILED, samples=len(group))
             await release_and_discard_rollout_groups([group])
             return False
 
         if initial_status in (Status.FAILED, Status.FILTERED):
+            admission(group, stage="producer", accepted=False, reason=initial_status.value)
             # 失败样本和业务过滤样本都不进入 replay buffer。
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, initial_status, samples=len(group))
@@ -276,6 +280,12 @@ class BaseProduceContext:
         )
         self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
         final_status = get_group_status(group)
+        admission(
+            group,
+            stage="producer",
+            accepted=final_status == Status.COMPLETED,
+            reason="accepted" if final_status == Status.COMPLETED else final_status.value,
+        )
         return final_status == Status.COMPLETED
 
 

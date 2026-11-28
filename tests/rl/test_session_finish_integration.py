@@ -53,7 +53,7 @@ def cpu_ray_and_tokenizer(tmp_path_factory):
 
 
 @asynccontextmanager
-async def session_actor(backend_url, tokenizer):
+async def session_actor(backend_url, tokenizer, **options):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -64,6 +64,7 @@ async def session_actor(backend_url, tokenizer):
         port,
         2,
         cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(wait_timeout=2),
+        **options,
     )
     url = await actor.start.remote()
     await actor.seal_requests.remote(1)

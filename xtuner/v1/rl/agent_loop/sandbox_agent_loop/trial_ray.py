@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Callable, Literal
 
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+from xtuner.v1.rl.observability import Observation, current_observation
 
 from .schemas import AgentRolloutItem
 
@@ -115,7 +118,9 @@ def build_trial_executor(mode: Literal["local", "ray_task"], num_cpus: float = 1
     raise ValueError(f"Unknown Trial dispatch mode: {mode!r}")
 
 
-def run_trial(runner_cfg: AttemptRunnerConfig, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure:
+def run_trial(
+    runner_cfg: AttemptRunnerConfig, task: TaskInput, ctx: AttemptCtx, observation: dict | None = None
+) -> AttemptOutcome | Failure:
     """Construct stateful Runner/client objects inside this CPU worker's loop."""
 
     async def run() -> AttemptOutcome | Failure:
@@ -128,7 +133,15 @@ def run_trial(runner_cfg: AttemptRunnerConfig, task: TaskInput, ctx: AttemptCtx)
 
         wake()
         try:
-            return await runner_cfg.build().run(task, ctx)
+            obs = Observation.from_dict(observation) if observation else None
+            with obs.activate(role="trial") if obs else nullcontext():
+                if obs:
+                    current_observation().emit(
+                        "trial_started",
+                        ray_task_id=ray.get_runtime_context().get_task_id(),
+                        ray_node_id=ray.get_runtime_context().get_node_id(),
+                    )
+                return await runner_cfg.build().run(task, ctx)
         finally:
             assert wakeup is not None
             wakeup.cancel()
@@ -156,11 +169,16 @@ async def dispatch_attempt(
         return await runner_cfg.build().run(task, ctx)
     if dispatch_mode != "ray_task" or trial_cpus <= 0:
         raise ValueError("ray_task dispatch requires positive trial_cpus")
+    observation = current_observation()
     ref = _remote_attempt.options(
         num_cpus=trial_cpus,
         scheduling_strategy=PlacementGroupSchedulingStrategy(
             placement_group=None,
             placement_group_capture_child_tasks=False,
         ),
-    ).remote(runner_cfg, task, ctx)
+    ).remote(runner_cfg, task, ctx, observation.to_dict() if observation else None)
+    if observation:
+        observation.emit(
+            "trial_submitted", ray_task_id=ref.task_id().hex(), ray_job_id=ray.get_runtime_context().get_job_id()
+        )
     return await _await_terminal(ref)
