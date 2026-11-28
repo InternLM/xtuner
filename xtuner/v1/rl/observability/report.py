@@ -71,6 +71,7 @@ def summarize(
                 "http_summary": None,
                 "http_errors": [],
                 "command_status_observations": [],
+                "runtime_failures": {},
             },
         )
         if name == "attempt_started":
@@ -102,6 +103,8 @@ def summarize(
             row["http_errors"].append(data)
         elif name == "sandbox_command_status":
             row["command_status_observations"].append(data)
+        elif name == "sandbox_failed":
+            row["runtime_failures"][data["sandbox_id"]] = data
         elif name in {"job_created", "job_started", "job_launched", "job_finished"}:
             row["jobs"].setdefault(data["job_id"], {}).update(data)
         elif name == "trace_exported":
@@ -292,8 +295,12 @@ def summarize(
     http_status, command_status = Counter(), Counter()
     http_operations, http_affected = {}, defaultdict(set)
     command_samples = []
+    runtime_failures = []
     summarized = 0
     for key, row in attempts.items():
+        runtime_failures.extend(
+            {"run_id": key[0], "session_id": key[1], **data} for data in row["runtime_failures"].values()
+        )
         summary = row["http_summary"]
         summarized += summary is not None
         if summary is None:
@@ -366,6 +373,13 @@ def summarize(
         "resources": {
             "creation": creation_view,
             "cleanup": {"attempts": dict(cleanup_attempts), "resources": dict(cleanup_resources)},
+            "runtime_failures": {
+                "confirmed": len(runtime_failures),
+                "by_cause": dict(
+                    Counter("OOMKilled" if "OOMKilled" in item["reason"] else "Failed" for item in runtime_failures)
+                ),
+                "samples": runtime_failures[:20],
+            },
         },
         "timing": timing_report,
         "model": {
