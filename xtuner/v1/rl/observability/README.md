@@ -33,7 +33,7 @@ python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_AD
 | `expiry` | 累计新过期尝试与转换次数，重复版本刷新不重复发出事件；与原有 buffer 当前 EXPIRED 组数 gauge 分开 |
 | `resources/creation` | 操作级 known/failed/unknown/in_flight，按镜像统计；失败率分母只含明确成功或失败，未知与在途单列 |
 | `resources/cleanup` | 有清理记录的尝试、确认删除、剩余 ID、未知创建、未报告清理的已知资源；不能代替执行成功率 |
-| `resources/runtime_failures` | 控制面确认的运行期失败资源；按运行/SID/沙箱去重，保留OOMKilled或其他Failed及原始原因，不能与创建失败混算 |
+| `resources/runtime_failures` | 控制面确认的运行期失败资源；按运行/SID/沙箱去重，按资源名（如main/task-server）与原因分别统计，保留OOMKilled或其他Failed及原始原因，不能与创建失败混算 |
 | `timing` | 各阶段 count、min/mean/p50/p95/p99/max、结果与错误码；失败和取消也保留耗时 |
 | `model` | 完成/失败/取消/门控拒绝、实际租约版本、实际输入与输出 token、未知 token 数的请求数量；门控拒绝单列于后端执行 |
 | `sandbox_http` | 按规范化 API 路径统计状态码、响应头等待时间与受影响的独立尝试；错误保留阶段、沙箱/命令 ID、请求 ID 和 Retry-After |
@@ -50,7 +50,7 @@ HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚�
 
 原生命令已结束但退出码为负时，单列`negative_exit_code`并保留已有响应中的起止时间，不增加请求。该记录只证明平台返回了负值，不能单凭`-1`认定具体信号、OOM或返回值丢失；命令正文不进入观测文件。
 
-原生命令状态查询返回409/503时，客户端读取同一沙箱的控制面状态。只有明确`failed`才返回`SANDBOX_TERMINATED`并保留平台原因，停止恢复轮询且不再尝试中断已终止容器；资源仍须删除确认，模型会话仍须结算。Running或未知继续使用既有只读恢复预算，不重放命令，也不推断退出码0。HTTP 404/409/503本身不是Attempt失败：例如Ready期间暂时503、确认删除后的404都有各自上下文。
+原生命令状态查询返回409/503时，客户端读取同一沙箱的控制面状态。只有明确`failed`才返回`SANDBOX_TERMINATED`并保留平台原因，停止恢复轮询且不再尝试中断已终止容器；资源仍须删除确认，模型会话仍须结算。Running或未知继续使用既有只读恢复预算，不重放命令，也不推断退出码0。原生命令等待期间每秒检查已启动服务的原命令；服务容器明确Failed同样结束Trial、停止主命令并执行原有结算/删除，临时503或未知状态不据此中止。HTTP 404/409/503本身不是Attempt失败：例如Ready期间暂时503、确认删除后的404都有各自上下文。
 
 作业已取回的结果文件保存到宿主`job-<id>.artifacts/`，`jobs/<id>/artifact_paths`关联原文件名。这样私有评分解析失败、组过滤和沙箱删除后仍能查原报告及其中的log_tail；不额外下载文件，也不改变评分。可选诊断文件写入失败只记入`artifact_errors`，不覆盖业务结果；`coverage/artifacts`分别统计有索引的作业、已保存文件和写入失败，旧日志缺索引不算写入失败。
 
