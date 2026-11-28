@@ -4,21 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import sys
 from importlib import resources
 from pathlib import Path
-from types import MethodType
-from typing import TYPE_CHECKING, Mapping, TypedDict, cast
+from typing import Mapping, TypedDict, cast
 
 import yaml
 
-from ..harness_api import HarnessAdapter, HarnessContext, HarnessOutcome, Invocation, ProcessOutput, restricted_argv
+from ..harness_api import HarnessAdapter, HarnessContext, HarnessOutcome, Invocation, ProcessOutput
 from ..protocol import Failure, JsonObject, JsonScalar
-
-
-if TYPE_CHECKING:
-    from minisweagent.environments.local import LocalEnvironment
 
 
 class _MiniSweDriverConfig(TypedDict):
@@ -28,15 +22,6 @@ class _MiniSweDriverConfig(TypedDict):
     agent: JsonObject
     model: JsonObject
     environment: dict[str, str | int]
-
-
-class _MiniSweAction(TypedDict):
-    command: str
-
-
-class _MiniSweExecResult(TypedDict):
-    output: str
-    returncode: int
 
 
 class _MiniSweRunResult(TypedDict, total=False):
@@ -130,35 +115,13 @@ class MiniSweHarness(HarnessAdapter):
 def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
     """受控子进程内调用真实 mini-swe-agent；仅显式配置了 tool_user 时按需降权执行工具命令。"""
     from minisweagent.agents.default import DefaultAgent
-    from minisweagent.environments.local import LocalEnvironment
     from minisweagent.models.litellm_model import LitellmModel
 
     cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
     model: LitellmModel = LitellmModel(**cfg["model"])
-    env: LocalEnvironment = LocalEnvironment(**cfg["environment"])
-    if (tool_user := cfg["tool_user"]) is not None:
+    from .mini_swe_env import MiniSweEnvironment
 
-        def execute_as_tool_user(
-            self: LocalEnvironment,
-            action: _MiniSweAction,
-            cwd: str = "",
-            *,
-            timeout: int | None = None,
-        ) -> _MiniSweExecResult:
-            cmd_str: str = shlex.join(
-                restricted_argv(
-                    tool_user,
-                    cfg["tool_env"],
-                    ("bash", "--noprofile", "--norc", "-c", action["command"]),
-                )
-            )
-            return cast(_MiniSweExecResult, LocalEnvironment.execute(self, {"command": cmd_str}, cwd, timeout=timeout))
-
-        env.execute = MethodType(execute_as_tool_user, env)
-    else:
-        # Restricted tools receive these variables after dropping identity.
-        # Native local tools need the same explicit environment at execution.
-        env.config.env.update(cfg["tool_env"])
+    env = MiniSweEnvironment(**cfg["environment"], tool_user=cfg["tool_user"], tool_env=cfg["tool_env"])
 
     agent: DefaultAgent = DefaultAgent(model, env, **cfg["agent"])
     run_res: _MiniSweRunResult = {"exit_status": "Error", "submission": None}

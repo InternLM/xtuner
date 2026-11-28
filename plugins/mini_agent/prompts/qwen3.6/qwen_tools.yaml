@@ -74,15 +74,24 @@ environment:
     PIP_PROGRESS_BAR: 'off'
     TQDM_DISABLE: '1'
 model:
-  observation_template: "{%- if output.output | length < 10000 -%}\n{\n  \"returncode\"\
-    : {{ output.returncode }},\n  \"output\": {{ output.output | tojson }}\n  {%-\
-    \ if output.exception_info %}, \"exception_info\": {{ output.exception_info |\
-    \ tojson }}{% endif %}\n}\n{%- else -%}\n{\n  \"returncode\": {{ output.returncode\
-    \ }},\n  \"output_head\": {{ output.output[:5000] | tojson }},\n  \"output_tail\"\
-    : {{ output.output[-5000:] | tojson }},\n  \"elided_chars\": {{ output.output\
-    \ | length - 10000 }},\n  \"warning\": \"Output too long.\"\n  {%- if output.exception_info\
-    \ %}, \"exception_info\": {{ output.exception_info | tojson }}{% endif %}\n}\n\
-    {%- endif -%}\n"
+  observation_template: |
+    {%- if output.output_chars | default(output.output | length) < 10000 -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output": {{ output.output | tojson }}
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- else -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output_head": {{ output.output[:5000] | tojson }},
+      "output_tail": {{ output.output[-5000:] | tojson }},
+      "elided_chars": {{ output.output_chars | default(output.output | length) - 10000 }},
+      "warning": "Output too long."
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- endif -%}
+
   format_error_template: '{% if finish_reason is defined and (finish_reason == "length"
     or (finish_reason == "tool_calls" and not has_tool_calls)) -%}
 
