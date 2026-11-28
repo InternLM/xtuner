@@ -18,6 +18,7 @@ def test_failed_attempt_keeps_model_requests_without_exported_training_trace(tmp
     row = report["attempts"]["36763161111376764208863843104201807600"]
     assert row["status"] == "failed" and row["error"]["code"] == "WORKER_CRASH"
     assert report["model"]["requests"]["completed"] == 22
+    assert report["model"]["client_failed_attempts"] == 0
     assert len(row["model_request_ids"]) == len(set(row["model_request_ids"])) == 22
     assert row["request_ids"] == []  # No training trace was exported on failure.
     assert report["model"]["admitted_requests"] == 22  # Model gate admission.
@@ -101,3 +102,16 @@ def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journ
     assert report["solution"]["admitted"]["scored"] == 0
     assert report["solution"]["after_group"]["scored"] == 1
     assert report["timing"]["agent/run"]["p99_s"] >= 0
+
+
+def test_model_client_failure_is_visible_without_a_recorded_model_gate_request(tmp_path):
+    fixture = Path(__file__).parent / "fixtures/observability/client_model_failure.jsonl"
+    (tmp_path / "events.client.jsonl").write_bytes(fixture.read_bytes())
+    report = read_report(tmp_path)
+    assert report["execution"]["attempts"]["failed"] == 1
+    assert report["execution"]["failures"]["by_code"] == {"MODEL_REQUEST_FAILED": 1}
+    assert report["model"]["recorded_requests"] == 0
+    assert report["model"]["admitted_requests"] == 0
+    assert report["model"]["requests"]["failed"] == 0
+    assert report["model"]["client_failed_attempts"] == 1
+    assert report["solution"]["admitted"]["scored"] == 0

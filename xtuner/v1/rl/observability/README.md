@@ -44,7 +44,7 @@ python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_AD
 
 模型输入 token 为各请求的实际 canonical token IDs，包含缓存历史；输出为后端实际 `output_ids`。Attempt 的 `trace_input_tokens` 是分段轨迹输入长度之和，`supervised_tokens` 是 `labels != -100` 的数量，回退与多分段可使这些计数不同。
 
-逐Attempt的`model_request_ids`关联门控已接纳并留下终态事件的模型请求，失败Attempt也保留。原`request_ids`仅来自成功导出的训练轨迹，空列表不能说明没有调用模型。`model/admitted_requests`统计模型门控接纳，`solution/admitted`统计实际入训；按SID查询可分别查看请求状态与训练准入。
+逐Attempt的`model_request_ids`关联门控已接纳并留下终态事件的模型请求，失败Attempt也保留。原`request_ids`仅来自成功导出的训练轨迹，空列表不能说明没有调用模型。`model/admitted_requests`统计模型门控接纳，`solution/admitted`统计实际入训；按SID查询可分别查看请求状态与训练准入。`model/client_failed_attempts`按SID统计MODEL_REQUEST_FAILED的独立Attempt，覆盖客户端连接/协议等失败；它与服务端已记录的请求终态使用不同单位和观察边界。后端failed=0不能说明整条模型调用链无失败，两类数量不能直接相加。
 
 HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚无汇总的 Trial 只贡献已记录错误，报告以 `counts_are_lower_bound` 明示不完整。响应头耗时不含流式正文读取。日志不读取 HTTP 请求正文、鉴权头或 URL 查询参数。外层 worker 正常返回失败 envelope 时，Harness 仍可能已异常退出，因此失败详情另保留内层退出码与 stdout/stderr 尾部。作业已观测的退出码独立保留，后续日志或产物读取失败仍按原错误返回，同时记录已知退出码；不把缺文件等同平台未返回退出码。
 
