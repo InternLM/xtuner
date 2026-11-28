@@ -458,11 +458,14 @@ class SessionServer:
             if isinstance(msg, dict) and "content" in msg:
                 msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
 
+        # The backend receives raw input_ids, so template options must already
+        # be applied here and at both response cache boundaries below.
         prompt_text = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(openai_messages),
             tools=openai_tools,
             add_generation_prompt=True,
             tokenize=False,
+            **(req_body.get("chat_template_kwargs") or {}),
         )
 
         # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
@@ -582,7 +585,11 @@ class SessionServer:
 
         # Render OpenAI prompts for the prefix-cache key boundary.
         old_prompt = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages), tools=tools, add_generation_prompt=True, tokenize=False
+            canonicalize_messages_for_chat_template(messages),
+            tools=tools,
+            add_generation_prompt=True,
+            tokenize=False,
+            **(orig_req_body.get("chat_template_kwargs") or {}),
         )
         if output_token_ids is None:
             raise RuntimeError(
@@ -597,6 +604,7 @@ class SessionServer:
                 tools=tools,
                 add_generation_prompt=False,
                 tokenize=False,
+                **(orig_req_body.get("chat_template_kwargs") or {}),
             )
         ).rstrip()
         # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.

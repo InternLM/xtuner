@@ -244,6 +244,95 @@ def test_http_commits_distinct_generations_and_exports_the_observed_request_grap
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("template", [{}, {"enable_thinking": False}, {"enable_thinking": True}])
+def test_bridge_template_controls_real_tokens_and_preserves_multiturn_trace(cpu_ray_and_tokenizer, tmp_path, template):
+    from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits, WorkerRequest
+    from mini_agent.bridge import SessionBridge
+    from tokenizers.pre_tokenizers import Whitespace
+
+    tokenizer = Tokenizer(
+        WordLevel({"<unk>": 0, "<eos>": 1, "ok": 2, "THINK": 3, "PLAIN": 4, "raw1": 5, "raw2": 6}, unk_token="<unk>")
+    )
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>", eos_token="<eos>")
+    tokenizer.chat_template = (
+        "{{ 'PLAIN' if enable_thinking is defined and not enable_thinking else 'THINK' }} "
+        "{% for m in messages %}<{{ m['role'] }}>{{ m['content'] or '' }}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% endif %}"
+    )
+    tokenizer.save_pretrained(tmp_path)
+
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            token = 4 + len(calls)
+            return web.json_response(
+                {
+                    "id": "backend-id",
+                    "object": "chat.completion",
+                    "model": "test",
+                    "created": 0,
+                    "usage": {"prompt_tokens": len(calls[-1]["input_ids"]), "completion_tokens": 1},
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "output_ids": [token],
+                            "output_token_logprobs": [[-0.25, token]],
+                            "message": {"role": "assistant", "content": "ok"},
+                        }
+                    ],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", backend)
+        sid = "template-" + uuid4().hex
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")), str(tmp_path)) as (actor, url),
+        ):
+            request = WorkerRequest(
+                str(tmp_path),
+                "solve",
+                HarnessSpec("mini_swe"),
+                ModelSettings(url, sid, "test", {}, SequenceLimits(4096, 4096, 100), template=template),
+                HarnessLimits(30, 5),
+            )
+            messages = [{"role": "user", "content": "hi"}]
+            try:
+                async with SessionBridge(request, "chat") as bridge:
+                    first = await bridge.generate({"messages": messages})
+                    history = [*messages, first["choices"][0]["message"]]
+                    second_messages = [*history, {"role": "user", "content": "again"}]
+                    second = await bridge.generate({"messages": second_messages})
+                expected = tokenizer.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True, return_dict=False, **template
+                )
+                assert calls[0]["input_ids"] == expected
+                assert expected[0] == (4 if template.get("enable_thinking") is False else 3)
+                completed_text = tokenizer.apply_chat_template(history, tokenize=False, **template).rstrip()
+                next_text = tokenizer.apply_chat_template(
+                    second_messages, tokenize=False, add_generation_prompt=True, **template
+                )
+                delta = tokenizer.encode(next_text[len(completed_text) :], add_special_tokens=False)
+                # The rendered "ok" token differs from the actual sampled token 5.
+                # A cache miss or retokenized response would lose that provenance.
+                assert calls[1]["input_ids"] == [*expected, 5, *delta]
+                await actor.finish_agent_session.remote(sid, 5)
+                traces = await get_store().export_session.remote(sid, [first["id"], second["id"]])
+                assert len(traces) == 1
+                assert traces[0]["input_ids"] == [*calls[1]["input_ids"], 6]
+                assert [label for label in traces[0]["labels"] if label != -100] == [5, 6]
+                assert [prob for prob in traces[0]["logprobs"] if prob] == [-0.25, -0.25]
+            finally:
+                await get_store().release_sessions.remote([sid])
+
+    asyncio.run(scenario())
+
+
 def test_same_session_concurrent_generation_is_rejected_before_sampling(cpu_ray_and_tokenizer):
     async def scenario():
         seen = [asyncio.Event(), asyncio.Event()]
