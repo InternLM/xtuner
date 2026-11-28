@@ -89,6 +89,8 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
             if mode == "partial_grade" and seed == 44:
                 value = "missing"
             command = f"printf {value} > marker" if turns[seed] == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+            if mode == "zero" and turns[seed] == 1:
+                command = 'test "$MINI_AGENT_TEST_RESOURCE_ENV" = 2 && ' + command
             if mode == "cancelled":
                 command = "touch cancel.started; sleep 2"
             return web.json_response(
@@ -215,6 +217,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                             options={"prompt_profile": "default"},
                             env={"PYTHONPATH": str(plugins)},
                         ),
+                        tool_env={"MINI_AGENT_TEST_RESOURCE_ENV": "2"} if mode == "zero" else {},
                         max_turns=5,
                         decode_grade=decode,
                     )

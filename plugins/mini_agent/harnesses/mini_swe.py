@@ -155,6 +155,10 @@ def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
             return cast(_MiniSweExecResult, LocalEnvironment.execute(self, {"command": cmd_str}, cwd, timeout=timeout))
 
         env.execute = MethodType(execute_as_tool_user, env)
+    else:
+        # Restricted tools receive these variables after dropping identity.
+        # Native local tools need the same explicit environment at execution.
+        env.config.env.update(cfg["tool_env"])
 
     agent: DefaultAgent = DefaultAgent(model, env, **cfg["agent"])
     run_res: _MiniSweRunResult = {"exit_status": "Error", "submission": None}
