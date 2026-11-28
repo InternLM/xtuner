@@ -664,6 +664,7 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
     import pytest
 
     from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+    from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():
         launch_started, release_id, interrupted, allow_terminal = (asyncio.Event() for _ in range(4))
@@ -688,7 +689,9 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
             if "/command/status/" in req.path:
                 if allow_terminal.is_set():
                     events.append("terminal")
-                return web.json_response({"running": not allow_terminal.is_set(), "exit_code": None})
+                return web.json_response(
+                    {"running": not allow_terminal.is_set(), "exit_code": 7 if allow_terminal.is_set() else None}
+                )
             if req.method == "POST":
                 return web.json_response({"id": "owned-main"})
             if req.method == "DELETE":
@@ -739,7 +742,11 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
         assert len(launches) == 1
         assert events == ["interrupt", "terminal", "delete"]
 
-    asyncio.run(scenario())
+    with Observation(tmp_path / "observability", {"session_id": "attempt-1"}).activate():
+        asyncio.run(scenario())
+    report = read_report(tmp_path)
+    assert report["timing"]["tools/stop_native"]["count"] == 1
+    assert next(iter(report["attempts"]["attempt-1"]["jobs"].values()))["return_code"] == 7
 
 
 def test_cleanup_deletes_resources_in_parallel_under_one_budget(tmp_path):

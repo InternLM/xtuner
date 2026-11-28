@@ -13,7 +13,7 @@ from typing import Literal, Mapping, Sequence, TypeAlias
 import httpx
 from mini_agent import Failure
 
-from xtuner.v1.rl.observability import current_observation
+from xtuner.v1.rl.observability import current_observation, observed_phase
 
 from .attempt import Budgets, ResourceHandle
 from .observation import record_artifact
@@ -156,6 +156,7 @@ class NativeJob(Job):
             return status
         return None
 
+    @observed_phase("tools/stop_native", failure=Failure)
     async def stop(self, timeout: float) -> Failure | None:
         if self.terminal or self._launch is None:
             return None
@@ -176,12 +177,17 @@ class NativeJob(Job):
                         return None
                     if not isinstance(status, Failure) and status["running"] is False:
                         self.terminal = True
+                        rc = status["return_code"]
+                        if type(rc) is int:
+                            self.return_code = rc
                         return None
                     await asyncio.sleep(0.2)
         except TimeoutError:
             return Failure("STOP_UNCONFIRMED", "stop", self.id)
 
     async def stop_on_exit(self, timeout: float) -> Failure | None:
+        if self.terminal or self._launch is None:
+            return None
         return await self.stop(timeout)
 
     async def close(self) -> None:
@@ -251,11 +257,12 @@ class DetachedJob(Job):
             rc_poll_interval=0.2,
             read_rc=self.read_rc,
         )
+        if rc is not None:
+            self.return_code = rc
+            self.terminal = True
         (self.output_dir / f"job-{self.id}.json").write_text(json.dumps(diagnostics))
         if rc is None:
             return Failure("JOB_TIMEOUT" if reason == "timeout" else "JOB_LOST", "monitor", reason)
-        self.return_code = rc
-        self.terminal = True
         return rc
 
     async def is_pid_running(self, pid: int) -> bool:

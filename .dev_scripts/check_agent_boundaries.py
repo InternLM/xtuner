@@ -8,8 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 modules = {}
-for path in [*ROOT.joinpath("xtuner/v1").rglob("*.py"), *ROOT.joinpath("plugins/mini_agent").rglob("*.py")]:
-    parts = path.relative_to(ROOT / "plugins" if "plugins" in path.parts else ROOT).with_suffix("").parts
+for path in [*ROOT.joinpath("xtuner").rglob("*.py"), *ROOT.joinpath("plugins/mini_agent").rglob("*.py")]:
+    parts = path.relative_to(ROOT / "plugins" if path.is_relative_to(ROOT / "plugins") else ROOT).with_suffix("").parts
     modules[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path
 
 
@@ -64,7 +64,7 @@ for dep in reachable(prefix + "jobs"):
         "xtuner.v1.rl.rollout.trace_store",
     }:
         errors.append(f"Job depends on its owner: {dep}")
-for dep in graph[prefix + "loop"]:
+for dep in reachable(prefix + "loop"):
     if dep.startswith("mini_agent.harnesses") or dep == prefix + "sandbox_client":
         errors.append(f"Loop imports a concrete adapter: {dep}")
 for name in ("xtuner.v1.rl.observability.events", prefix + "observation"):
