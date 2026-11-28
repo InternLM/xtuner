@@ -23,7 +23,7 @@ from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .request_gate import RequestGate, RequestLease, SessionRetiredError, SettlementReceipt
 from .session_routing import bind_session_id, split_session_path
-from .trace_store import RequestRecord, TokenizedSegment, TreeNode, get_store
+from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
 
@@ -663,7 +663,7 @@ class SessionServer:
         # half-written in the store (and no orphan placeholder to clean up).
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
-        nodes = list(prefix_nodes)
+        segments = []
         if delta_ids:
             delta_segment = TokenizedSegment(
                 text=delta_text,
@@ -674,7 +674,7 @@ class SessionServer:
                 routed_experts_shared=lease is not None,
             )
             if lease is not None and self.request_gate is not None:
-                nodes.append(TreeNode(value=delta_segment, parent=nodes[-1] if nodes else None))
+                segments.append(delta_segment)
             else:
                 await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
         response_segment = TokenizedSegment(
@@ -692,19 +692,17 @@ class SessionServer:
         if lease is not None and self.request_gate is not None:
             # Commit the complete response atomically by request identity. A text
             # key alone would overwrite a separate generation of the same reply.
-            nodes.append(TreeNode(value=response_segment, parent=nodes[-1] if nodes else None))
+            segments.append(response_segment)
             parent_id = prefix_nodes[-1].value.request_id if prefix_nodes else None
-            request_ids = list(dict.fromkeys(node.value.request_id for node in nodes))
             await self.store.commit_request.remote(
                 session_id,
-                RequestRecord(
-                    request_id=lease.request_id,
-                    parent_id=parent_id,
-                    full_text=new_prompt,
-                    nodes=nodes,
-                    trace={"messages": full_messages, "tools": tools, "request_ids": request_ids},
-                    finish_reason=turn_finish,
-                ),
+                lease.request_id,
+                parent_id,
+                segments,
+                full_text=new_prompt,
+                messages=full_messages,
+                tools=tools,
+                finish_reason=turn_finish,
             )
         else:
             await self.store.insert.remote(session_id, key=new_prompt, value=response_segment)

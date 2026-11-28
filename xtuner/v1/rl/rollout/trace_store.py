@@ -406,20 +406,38 @@ class RolloutTraceStore:
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
 
-    def commit_request(self, session_id: str, record: RequestRecord) -> None:
+    def commit_request(
+        self,
+        session_id: str,
+        request_id: str,
+        parent_id: str | None,
+        segments: Sequence[TokenizedSegment],
+        *,
+        full_text: str,
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        finish_reason: Literal["stop", "length"] = "stop",
+    ) -> None:
+        """Append this request's real segments to the Store-owned parent path."""
         records = self.requests.setdefault(session_id, {})
-        if record.request_id in records:
+        if request_id in records:
             raise ValueError("A committed request cannot be overwritten")
-        if record.parent_id is not None:
-            parent = records[record.parent_id]
-            # RPC serialization copies the prefix. Reuse its canonical objects
-            # instead of retaining a second full history for every turn.
-            record.nodes = [*parent.nodes, *record.nodes[len(parent.nodes) :]]
-        for index, node in enumerate(record.nodes):
-            if node.value.request_id == record.request_id:
-                node.parent = record.nodes[index - 1] if index else None
+        parent = records[parent_id] if parent_id is not None else None
+        # Only this actor assembles graph ancestry; RPC callers send no copied
+        # prefix nodes, parent pointers or independently computed request IDs.
+        nodes = list(parent.nodes) if parent is not None else []
+        for segment in segments:
+            nodes.append(TreeNode(value=segment, parent=nodes[-1] if nodes else None))
+        request_ids = [*parent.trace["request_ids"], request_id] if parent is not None else [request_id]
         self.get_or_create(session_id)
-        records[record.request_id] = record
+        records[request_id] = RequestRecord(
+            request_id=request_id,
+            parent_id=parent_id,
+            full_text=full_text,
+            nodes=nodes,
+            trace={"messages": messages, "tools": tools, "request_ids": request_ids},
+            finish_reason=finish_reason,
+        )
 
     def match_parent_prefix(self, session_id: str, prompt_text: str) -> tuple[str | None, list[TreeNode]]:
         best: RequestRecord | None = None
@@ -440,35 +458,22 @@ class RolloutTraceStore:
     ):
         from mini_agent import Failure
 
-        try:
-            return self._export_requests(
-                session_id,
-                observed_request_ids,
-                require_routed_experts=require_routed_experts,
-                enable_last_assistant_rollback=enable_last_assistant_rollback,
-            )
-        except ValueError as exc:
-            return Failure("TRACE_INCOMPLETE", "trace", str(exc))
-
-    def _export_requests(
-        self,
-        session_id: str,
-        observed_request_ids: Sequence[str] | None,
-        *,
-        require_routed_experts: bool,
-        enable_last_assistant_rollback: bool = False,
-    ) -> list[dict]:
         records = self.requests.get(session_id, {})
         if not records:
-            raise ValueError(f"empty committed session {session_id}")
+            return Failure("TRACE_INCOMPLETE", "trace", f"empty committed session {session_id}")
         if observed_request_ids is not None:
             if len(set(observed_request_ids)) != len(observed_request_ids):
-                raise ValueError("repeated observed request ID")
+                return Failure("TRACE_INCOMPLETE", "trace", "repeated observed request ID")
             if not set(observed_request_ids) <= set(records):
-                raise ValueError("missing observed request records")
+                return Failure("TRACE_INCOMPLETE", "trace", "missing observed request records")
             records = {rid: records[rid] for rid in observed_request_ids}
         if not records:
-            raise ValueError("empty observed session")
+            return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
+        if any(record.parent_id is not None and record.parent_id not in records for record in records.values()):
+            return Failure("TRACE_INCOMPLETE", "trace", "trace contains an unobserved ancestor")
+
+        # Missing recorder observations are an expected incomplete sample.
+        # Broken committed nodes are framework errors and must propagate.
         ordered = list(records.values())
         _, selection = _select_train_trace_segments(
             [record.trace for record in ordered],
@@ -489,9 +494,9 @@ class RolloutTraceStore:
             for node in leaf.nodes:
                 segment = node.value
                 if not isinstance(segment, TokenizedSegment) or segment.model_step is None or not segment.request_id:
-                    raise ValueError("trace segment is missing sampling provenance")
+                    raise RuntimeError("committed trace segment is missing sampling provenance")
                 if segment.request_id not in records:
-                    raise ValueError("trace contains an unobserved ancestor")
+                    raise RuntimeError("committed trace contains an unrelated request")
                 if segment.request_id not in request_ids:
                     request_ids.append(segment.request_id)
                 versions.extend([segment.model_step] * len(segment.token_ids))
@@ -499,7 +504,7 @@ class RolloutTraceStore:
                     assembled["labels"][offset : offset + len(segment.token_ids)] = [-100] * len(segment.token_ids)
                 offset += len(segment.token_ids)
             if require_routed_experts and assembled["routed_experts"] is None:
-                raise ValueError("trace is missing routed experts")
+                return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
             # Claim once per complete leaf, never mask the assistant merely
             # because its prompt delta carries the same request ID.
             claimed.update(request_ids)

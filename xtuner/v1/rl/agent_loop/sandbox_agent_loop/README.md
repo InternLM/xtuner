@@ -22,6 +22,7 @@ flowchart LR
 - `SandboxAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Runner、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
 - 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
 - EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
+- SessionServer 按请求模板构造真实 token，只向 TraceStore 提交本轮 delta/response；父链、请求 ID 序列由 Store 唯一组装。导出时正常的观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
 - 分支 RolloutState 先接管共享引用，再释放 Store 会话。组过滤按独立 session 计数，默认至少 2 次有效 Attempt 且奖励有变化；多个叶分支不会增加独立尝试数量。
 - 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾，再关闭 RolloutController 的后端、SessionServer 与代理路由，最后断开 Ray；重复信号不会跳过清理。训练异常优先保留，独立关闭失败仍对外报错。
 
