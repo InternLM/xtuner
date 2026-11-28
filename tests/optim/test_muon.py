@@ -37,7 +37,7 @@ from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
 from xtuner.v1.optim import AdamW, SwapAdamW
-from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, zeropower_via_newtonschulz5
+from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, adamw_update_foreach, zeropower_via_newtonschulz5
 
 
 # ─── Test: Newton-Schulz functions ───────────────────────────────────────────
@@ -76,6 +76,87 @@ class TestNewtonSchulz(DeterministicDDPTestCase):
             assert not torch.isnan(result1).any()
             assert not torch.isnan(result2).any()
             torch.testing.assert_close(result1, result2, atol=3e-2, rtol=3e-2)
+
+    def test_pytorch_iteration_is_its_formulas(self):
+        """The iteration writes its buffers in place; the result is that of the formulas it stands
+        for, bit for bit."""
+        self.create_pg("cuda")
+        constants = [
+            (4.0848, -6.8946, 2.9270),
+            (3.9505, -6.3029, 2.6377),
+            (3.7418, -5.5913, 2.3037),
+            (2.8769, -3.1427, 1.2046),
+            (2.8366, -3.0525, 1.2012),
+        ]
+
+        def formulas(gradient, epsilon):
+            x = gradient.to(dtype=torch.bfloat16)
+            transposed = x.size(-2) > x.size(-1)
+            if transposed:
+                x = x.mT
+            x = x / (x.norm(dim=(-2, -1), keepdim=True) + epsilon)
+            for a, b, c in constants:
+                gram = x @ x.mT
+                scaled = b * gram + c * (gram @ gram)
+                x = a * x + scaled @ x
+            return x.mT if transposed else x
+
+        torch.manual_seed(0)
+        # A wide matrix, a tall one, a batch of square ones and a batch of wide ones.
+        for shape in ((64, 128), (128, 64), (3, 96, 96), (2, 64, 128)):
+            gradient = torch.randn(*shape, device="cuda", dtype=torch.float32)
+            result = zeropower_via_newtonschulz5(gradient, epsilon=1e-7)
+            assert torch.equal(result, formulas(gradient, 1e-7)), shape
+
+    def test_adamw_step_is_its_formulas(self):
+        """The step releases its intermediates early and reuses the denominator's buffers; weights,
+        momentum and variance are those of the formulas it stands for, bit for bit."""
+        self.create_pg("cuda")
+
+        def formulas(weights, gradients, momentum, variance, lr, beta1, beta2, weight_decay, step, epsilon):
+            weights = [weight.clone() for weight in weights]
+            momentum = [buffer.clone() for buffer in momentum]
+            variance = [buffer.clone() for buffer in variance]
+            size = len(weights)
+            cast = [gradient.to(dtype=momentum[0].dtype) for gradient in gradients]
+            torch._foreach_lerp_(momentum, cast, [1 - beta1] * size)
+            squares = torch._foreach_mul(cast, cast)
+            squares = [square.to(dtype=variance[0].dtype) for square in squares]
+            torch._foreach_lerp_(variance, squares, [1 - beta2] * size)
+            denominator = torch._foreach_sqrt(variance)
+            torch._foreach_div_(denominator, (1 - beta2**step).sqrt())
+            torch._foreach_add_(denominator, [epsilon] * size)
+            torch._foreach_mul_(weights, 1 - lr * weight_decay)
+            update = torch._foreach_div(momentum, denominator)
+            torch._foreach_mul_(update, lr / (1 - beta1**step))
+            torch._foreach_sub_(weights, update)
+            return weights, momentum, variance
+
+        lr, beta1, beta2, decay = (torch.tensor(value, device="cuda") for value in (1e-3, 0.9, 0.95, 0.01))
+        torch.manual_seed(0)
+        shapes = [(1024, 512), (512, 1024), (777, 333), (4096,)]
+        # Gradients in the parameters' dtype, and gradients in bfloat16 for float32 parameters.
+        for gradient_dtype in (torch.float32, torch.bfloat16):
+            weights = [torch.randn(*shape, device="cuda") for shape in shapes]
+            momentum = [torch.randn(*shape, device="cuda") * 0.1 for shape in shapes]
+            variance = [torch.rand(*shape, device="cuda") for shape in shapes]
+            expected = (
+                [weight.clone() for weight in weights],
+                [buffer.clone() for buffer in momentum],
+                [buffer.clone() for buffer in variance],
+            )
+            for step in (1, 2, 3):
+                gradients = [torch.randn(*shape, device="cuda", dtype=gradient_dtype) for shape in shapes]
+                copies = [gradient.clone() for gradient in gradients]
+                adamw_update_foreach(weights, gradients, momentum, variance, lr, beta1, beta2, decay, step, 1e-8)
+                expected = formulas(
+                    expected[0], gradients, expected[1], expected[2], lr, beta1, beta2, decay, step, 1e-8
+                )
+                for actual, reference in zip(weights + momentum + variance, expected[0] + expected[1] + expected[2]):
+                    assert torch.equal(actual, reference), (gradient_dtype, step)
+                # The gradients are read, not written.
+                for gradient, copy in zip(gradients, copies):
+                    assert torch.equal(gradient, copy)
 
     def test_muonsplit_matches_independent_blocks(self):
         # 行为：MuonSplit 必须逐逻辑块独立正交化、按块施加 lr 缩放，尾部多余行保持为零
