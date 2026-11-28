@@ -69,6 +69,7 @@ class _JobRecord:
     kind: JobKind
     directory: str
     native: _NativeJob | None = None
+    return_code: int | None = None
 
 
 class SandboxRuntime:
@@ -699,6 +700,7 @@ class SandboxRuntime:
                     (self.ctx.output_dir / f"job-{job.id}.json").write_text(json.dumps(diagnostics))
                     if rc is None:
                         return Failure("JOB_TIMEOUT" if reason == "timeout" else "JOB_LOST", "monitor", reason)
+                    job.return_code = rc
                 files = {}
                 for name in outputs:
                     path = name if name.startswith("/") else f"{job.directory}/results/{name}"
@@ -1055,6 +1057,9 @@ class SandboxRuntime:
                     rc = status["return_code"]
                     if type(rc) is not int:
                         return Failure("EXIT_CODE_MISSING", "job", native.command_id)
+                    # Preserve the observed exit even if logs or requested
+                    # artifacts fail to arrive after the command has ended.
+                    job.return_code = rc
                     output = await native.commands.get_command_output(native.command_id)
                     if isinstance(output, Failure):
                         return output

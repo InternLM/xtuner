@@ -878,3 +878,74 @@ def test_native_interrupt_uses_execd_delete_command_contract(tmp_path):
         ]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "command_mode,failed_read", [("native", "artifact"), ("native", "logs"), ("detached", "artifact")]
+)
+def test_known_job_exit_survives_later_output_read_failure(tmp_path, command_mode, failed_read):
+    from mini_agent import Failure
+    from sandbox_http_fixture import SandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+    from xtuner.v1.rl.observability import Observation, read_report
+
+    async def scenario():
+        deleted = False
+
+        async def native_platform(req):
+            nonlocal deleted
+            if req.path.endswith("/files/upload"):
+                await req.read()
+                return web.json_response({"ok": True})
+            if req.method == "POST" and req.path.endswith("/command"):
+                body = await req.json()
+                event = (
+                    {"type": "init", "timestamp": 0, "text": "completed-command"}
+                    if body.get("background")
+                    else {"type": "execution_complete", "timestamp": 0}
+                )
+                return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
+            if "/command/status/" in req.path:
+                return web.json_response({"running": False, "exit_code": 7})
+            if req.path.endswith("/logs"):
+                return web.Response(status=500) if failed_read == "logs" else web.Response(text="exit 7")
+            if req.path.endswith("/files/download"):
+                return web.Response(status=404)
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.method == "POST":
+                return web.json_response({"id": "owned-main"})
+            if req.method == "DELETE":
+                deleted = True
+                return web.Response(status=204)
+            return web.Response(status=404) if deleted else web.json_response({"state": "running"})
+
+        platform = native_platform if command_mode == "native" else SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        observation = Observation(tmp_path / "observability", {"run_id": "known-exit", "session_id": "attempt-1"})
+        async with platform_server(platform) as url:
+            with observation.activate():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, verifier=3),
+                    sandbox_cfg=SandboxConfig(
+                        endpoint=url, project="test", credential_file=str(key), command_mode=command_mode
+                    ),
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    resource = await sb.acquire("main", image="test")
+                    result = await sb.verify(resource, command=cmd("bash", "-c", "exit 7"), outputs=["missing.txt"])
+                    assert isinstance(result, Failure), result
+                    assert result.code == ("COMMAND_UNKNOWN" if failed_read == "logs" else "RESULT_MISSING"), result
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+        report = read_report(tmp_path)
+        job = next(job for job in report["attempts"]["attempt-1"]["jobs"].values() if job["kind"] == "grader")
+        assert job["return_code"] == 7
+        assert job["error"]["code"] == result.code
+
+    asyncio.run(scenario())

@@ -106,7 +106,7 @@ def observe_job(fn):
                 "job_finished",
                 **identity,
                 native_command_id=job.native.command_id if job.native else None,
-                return_code=result[0] if isinstance(result, tuple) else None,
+                return_code=job.return_code,
                 error=error,
                 artifact_paths=artifact_paths,
                 artifact_errors=artifact_errors,
