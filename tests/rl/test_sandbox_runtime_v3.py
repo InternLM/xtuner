@@ -81,6 +81,81 @@ def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failure_mode", ["missing", "http_error", "cancelled"])
+def test_verify_retains_partial_artifacts_when_later_download_fails(tmp_path, failure_mode):
+    from mini_agent import Failure
+    from sandbox_http_fixture import SandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import RESULT_DIR, cmd
+    from xtuner.v1.rl.observability import Observation, read_report
+
+    async def scenario():
+        platform = SandboxPlatform(tmp_path / "platform")
+        downloads = []
+        second_started, release_second = asyncio.Event(), asyncio.Event()
+
+        async def sandbox_api(request):
+            if request.path.endswith("/files/download") and request.query["path"].endswith("missing.txt"):
+                second_started.set()
+                if failure_mode == "cancelled":
+                    await release_second.wait()
+                response = web.Response(status=503 if failure_mode == "http_error" else 404)
+            else:
+                response = await platform(request)
+            if request.path.endswith("/files/download"):
+                downloads.append((request.query["path"], response.status))
+            return response
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        observation = Observation(tmp_path / "observability", {"run_id": "partial", "session_id": "attempt-1"})
+        async with platform_server(sandbox_api) as url:
+            with observation.activate(role="trial"):
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, attempt=5, verifier=5, request=2),
+                    sandbox_cfg=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as runtime:
+                    resource = await runtime.acquire("main", image="test")
+                    owner = asyncio.create_task(
+                        runtime.verify(
+                            resource,
+                            command=cmd(
+                                "bash", "-c", 'printf evidence > "$1/diagnostic.txt"; exit 7', "_", RESULT_DIR
+                            ),
+                            outputs=["diagnostic.txt", "missing.txt"],
+                        )
+                    )
+                    try:
+                        if failure_mode == "cancelled":
+                            await asyncio.wait_for(second_started.wait(), 5)
+                            owner.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await owner
+                        else:
+                            result = await owner
+                            assert isinstance(result, Failure)
+                            assert result.code == (
+                                "DOWNLOAD_FAILED" if failure_mode == "http_error" else "RESULT_MISSING"
+                            )
+                    finally:
+                        release_second.set()
+        report = read_report(tmp_path)
+        job = next(item for item in report["attempts"]["attempt-1"]["jobs"].values() if item["kind"] == "grader")
+        assert job["return_code"] == 7
+        assert Path(job["artifact_paths"]["diagnostic.txt"]).read_bytes() == b"evidence"
+        assert job["artifact_errors"] == {}
+        assert len([path for path, _ in downloads if path.endswith("diagnostic.txt")]) == 1
+        assert platform.deleted
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
 def test_cancel_during_create_retains_late_id_through_repeated_cancel(tmp_path):
     import pytest
 

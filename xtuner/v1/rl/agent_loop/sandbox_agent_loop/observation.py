@@ -60,6 +60,21 @@ def execution_result(outcome) -> None:
         }
 
 
+def record_artifact(output_dir: Path, job, name: str, content: bytes) -> None:
+    """Retain each downloaded file without changing the job's business result."""
+    if current_observation() is None:
+        return
+    directory = output_dir / f"job-{job.id}.artifacts"
+    index = len(job.artifact_paths) + len(job.artifact_errors)
+    path = directory / f"{index}-{Path(name).name}"
+    try:
+        directory.mkdir(exist_ok=True)
+        path.write_bytes(content)
+        job.artifact_paths[name] = str(path)
+    except OSError as exc:
+        job.artifact_errors[name] = f"{type(exc).__name__}: {exc}"
+
+
 def observe_job(fn):
     @functools.wraps(fn)
     async def run(self, job, *args, **kwargs):
@@ -69,26 +84,12 @@ def observe_job(fn):
         identity = {"job_id": job.id, "kind": job.kind, "sandbox_id": job.resource.id}
         observation.emit("job_started", **identity)
         result, error = None, None
-        artifact_paths, artifact_errors = {}, {}
         try:
             with observation.phase("job/" + job.kind, **identity) as span:
                 result = await fn(self, job, *args, **kwargs)
                 if isinstance(result, Failure):
                     span.fail(result)
                     error = asdict(result)
-                elif isinstance(result, tuple):
-                    # Decoding may reject this evidence after the container is
-                    # deleted. Retain already downloaded bytes without more RPCs.
-                    directory = self.ctx.output_dir / f"job-{job.id}.artifacts"
-                    for index, (name, content) in enumerate(result[1].items()):
-                        path = directory / f"{index}-{Path(name).name}"
-                        try:
-                            directory.mkdir(exist_ok=True)
-                            path.write_bytes(content)
-                            artifact_paths[name] = str(path)
-                        except OSError as exc:
-                            # Optional diagnostics must not replace a job result.
-                            artifact_errors[name] = f"{type(exc).__name__}: {exc}"
                 return result
         except BaseException as exc:
             error = exception_fields(exc)
@@ -108,8 +109,8 @@ def observe_job(fn):
                 native_command_id=job.native.command_id if job.native else None,
                 return_code=job.return_code,
                 error=error,
-                artifact_paths=artifact_paths,
-                artifact_errors=artifact_errors,
+                artifact_paths=job.artifact_paths,
+                artifact_errors=job.artifact_errors,
                 **paths,
             )
 

@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.observability import Attempt, Observation, read_report
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
@@ -62,7 +64,8 @@ def test_expiry_counts_attempt_once_across_segments_and_repeated_refresh(tmp_pat
     asyncio.run(scenario())
 
 
-def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journal(tmp_path):
+@pytest.mark.parametrize("tail", [b'{"truncated":', b'{"detail":"\xe9', b'{"detail":"\xf0\x9f'])
+def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journal(tmp_path, tail):
     queued = Observation(tmp_path, {"run_id": "run", "session_id": "queued", "task_key": ["suite", "task"]})
     queued.emit("attempt_started")
     queued.emit("trial_submitted", ray_task_id="queued-task", ray_job_id="job")
@@ -81,7 +84,7 @@ def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journ
         model_version_max=None,
     )
     journal = next(tmp_path.glob("events.*.jsonl"))
-    (tmp_path / "events.copy.jsonl").write_bytes(journal.read_bytes() + b'{"truncated":')
+    (tmp_path / "events.copy.jsonl").write_bytes(journal.read_bytes() + tail)
     output = tmp_path / "report.json"
     process = subprocess.run(
         [sys.executable, "-m", "xtuner.v1.rl.observability", str(tmp_path), "--details", "--output", str(output)],
@@ -115,3 +118,40 @@ def test_model_client_failure_is_visible_without_a_recorded_model_gate_request(t
     assert report["model"]["requests"]["failed"] == 0
     assert report["model"]["client_failed_attempts"] == 1
     assert report["solution"]["admitted"]["scored"] == 0
+
+
+@pytest.mark.parametrize("tail", [b'{"truncated":', b'{"detail":"\xe9', b'{"detail":"\xf0\x9f'])
+def test_report_retains_complete_events_around_corrupt_bytes_and_truncated_utf8(tmp_path, tail):
+    observation = Observation(tmp_path, {"run_id": "utf8", "session_id": "attempt"})
+    observation.emit("attempt_started")
+    observation.emit(
+        "attempt_finished",
+        status="failed",
+        score=None,
+        error={"code": "RESULT_MISSING", "phase": "job", "detail": "验证文件缺失 🧪"},
+    )
+    journal = next(tmp_path.glob("events.*.jsonl"))
+    started, finished = journal.read_bytes().splitlines(keepends=True)
+    crashed = started + b'{"detail":"\xff"}\n' + finished + tail
+    journal.write_bytes(crashed)
+    report = read_report(tmp_path)
+    assert report["execution"]["attempts"]["started"] == 1
+    assert report["execution"]["attempts"]["failed"] == 1
+    assert report["coverage"]["malformed_lines"] == 2
+    assert report["attempts"]["attempt"]["error"]["detail"] == "验证文件缺失 🧪"
+    assert journal.read_bytes() == crashed
+
+
+@pytest.mark.parametrize("character", ["验", "🧪"])
+def test_report_exposes_missing_terminal_when_observation_ends_inside_utf8(tmp_path, character):
+    observation = Observation(tmp_path, {"run_id": "utf8", "session_id": "attempt"})
+    observation.emit("attempt_started")
+    observation.emit("attempt_finished", status="failed", score=None, error={"detail": character})
+    journal = next(tmp_path.glob("events.*.jsonl"))
+    complete = journal.read_bytes()
+    journal.write_bytes(complete[: complete.index(character.encode()) + 1])
+    report = read_report(tmp_path)
+    assert report["execution"]["attempts"]["started"] == 1
+    assert report["execution"]["attempts"]["finished"] == 0
+    assert report["coverage"]["malformed_lines"] == 1
+    assert report["coverage"]["missing_terminals"] == 1

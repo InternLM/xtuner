@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 import shlex
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from types import TracebackType
@@ -34,7 +34,7 @@ from .attempt import (
     SandboxConfig,
     resolve_resources,
 )
-from .observation import observe_job
+from .observation import observe_job, record_artifact
 from .process_monitor import observe_process
 from .sandbox_client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands, make_sandbox_client
 
@@ -70,6 +70,8 @@ class _JobRecord:
     directory: str
     native: _NativeJob | None = None
     return_code: int | None = None
+    artifact_paths: dict[str, str] = field(default_factory=dict)
+    artifact_errors: dict[str, str] = field(default_factory=dict)
 
 
 class SandboxRuntime:
@@ -710,6 +712,9 @@ class SandboxRuntime:
                     if content is None:
                         return Failure("RESULT_MISSING", "job", name)
                     files[name] = content
+                    # Hand off evidence before a later download can fail or be
+                    # cancelled; the sandbox will still be deleted in either case.
+                    record_artifact(self.ctx.output_dir, job, name, content)
                 return rc, files
         except TimeoutError:
             return Failure("JOB_TIMEOUT", "job", job.id)

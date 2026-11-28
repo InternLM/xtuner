@@ -14,11 +14,13 @@ def read_report(root: str | Path, *, success_threshold: float = 1.0, session_id:
     events, seen = [], set()
     malformed = 0
     for path in sorted(Path(root).rglob("events.*.jsonl")):
-        with path.open(encoding="utf-8") as source:
+        # A crash may truncate a multibyte character as well as the JSON value.
+        # Decode each line inside the same boundary, retaining all intact events.
+        with path.open("rb") as source:
             for line in source:
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     malformed += 1
                     continue
                 if session_id is not None and str(event.get("session_id")) != session_id:
