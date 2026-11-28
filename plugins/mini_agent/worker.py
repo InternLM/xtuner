@@ -66,7 +66,17 @@ async def _run_harness_in_bridge(
         return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
     if isinstance(proc_out, Failure):
         return proc_out
-    return bridge.finalize_report(adapter.interpret(proc_out, ctx))
+    report = bridge.finalize_report(adapter.interpret(proc_out, ctx))
+    if isinstance(report, Failure):
+        # The worker can return a valid failure envelope after its Harness
+        # crashed. Preserve the child diagnostics before the VM is deleted.
+        detail = (
+            f"{report.detail}; harness_exit={proc_out.exit_code}\n"
+            f"stderr_tail:\n{proc_out.stderr.decode(errors='replace')[-2000:]}\n"
+            f"stdout_tail:\n{proc_out.stdout.decode(errors='replace')[-2000:]}"
+        )
+        return Failure(report.code, report.phase, detail)
+    return report
 
 
 @observe_worker

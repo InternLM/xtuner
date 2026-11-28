@@ -274,6 +274,61 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
     asyncio.run(scenario())
 
 
+def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
+    from dataclasses import asdict
+
+    from mini_agent import Failure
+    from sandbox_http_fixture import SandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import SandboxRunnerConfig, TaskInput, cmd
+    from xtuner.v1.rl.observability import Attempt, Observation, read_report
+
+    async def scenario():
+        async def limited_upload(path):
+            raise web.HTTPTooManyRequests(headers={"Retry-After": "2", "X-Request-ID": "rate-limit-request"})
+
+        platform = SandboxPlatform(tmp_path / "platform", on_upload=limited_upload)
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxRunnerConfig(
+                sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
+                harness=HarnessSpec("mini_swe"),
+                decode_grade=lambda *_: 1,
+            )
+            task = TaskInput(
+                ("test", "rate-limited"),
+                "unused",
+                {
+                    "services": [],
+                    "main": {
+                        "image": "test",
+                        "workspace": str(tmp_path / "workspace"),
+                        "public_bundle": None,
+                        "setup": cmd("bash", "-c", "true"),
+                    },
+                    "verifier": {},
+                    "grade_options": {},
+                },
+            )
+            observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
+            with Attempt(observation) as attempt:
+                result = await cfg.build().run(task, context(tmp_path, attempt=5, cleanup=2))
+                assert isinstance(result, Failure) and result.code == "UPLOAD_FAILED"
+                attempt.result = {"status": "failed", "error": asdict(result), "score": None}
+            assert platform.deleted
+        report = read_report(tmp_path)
+        assert report["sandbox_http"]["status_counts"]["429"] == 1
+        assert report["sandbox_http"]["affected_attempts_by_status"]["429"] == 1
+        samples = report["attempts"]["attempt-1"]["http_errors"]
+        limited = next(item for item in samples if item["status"] == 429)
+        assert limited["retry_after"] == "2" and limited["request_id"] == "rate-limit-request"
+        assert limited["operation"].endswith("/files/upload")
+        assert limited["phase"] == "job/setup"
+
+    asyncio.run(scenario())
+
+
 def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_missing_file(tmp_path):
     from mini_agent import Failure
 
@@ -370,10 +425,18 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
             assert not any(path.endswith(("/pid", "/rc")) for path in calls)
 
     async def run():
-        for rc in (1, None):
+        for rc in (0, 1, None):
             await scenario(rc, tmp_path / str(rc))
 
-    asyncio.run(run())
+    from xtuner.v1.rl.observability import Observation, read_report
+
+    observation = Observation(tmp_path / "observability", {"run_id": "native", "session_id": "attempt-1"})
+    with observation.activate():
+        asyncio.run(run())
+    recorded = read_report(tmp_path)["sandbox_commands"]
+    assert recorded["status_observations"] == {"not_running_without_exit_code": 1}
+    assert recorded["samples"][0]["observed_fields"] == {"running": False, "exit_code": None}
+    assert recorded["samples"][0]["native_command_id"] == "native-id"
 
 
 def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):

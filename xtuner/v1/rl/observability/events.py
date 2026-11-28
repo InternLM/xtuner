@@ -23,7 +23,7 @@ _write_errors: set[str] = set()
 _writer_id = uuid4().hex[:12]
 _active: contextvars.ContextVar[Observation | None] = contextvars.ContextVar("rollout_observation", default=None)
 _attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("rollout_attempt", default=None)
-_span: contextvars.ContextVar[str | None] = contextvars.ContextVar("rollout_span", default=None)
+_span: contextvars.ContextVar[Span | None] = contextvars.ContextVar("rollout_span", default=None)
 
 
 def _close_journals() -> None:
@@ -110,8 +110,9 @@ class Span:
 
     def __enter__(self) -> Span:
         self.started = time.perf_counter()
-        self.parent = _span.get()
-        self.token = _span.set(self.id)
+        parent = _span.get()
+        self.parent = parent.id if parent else None
+        self.token = _span.set(self)
         self.observation.emit(
             "phase_started",
             phase=self.name,
@@ -153,6 +154,10 @@ class Span:
 
 def current_observation() -> Observation | None:
     return _active.get()
+
+
+def current_phase() -> Span | None:
+    return _span.get()
 
 
 def observed_phase(name: str, *, failure: type | None = None, states: bool = False) -> Callable:

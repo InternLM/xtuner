@@ -8,6 +8,7 @@ import mini_agent as ma
 from mini_agent import Failure
 
 from xtuner.v1.rl.observability import observed_phase
+from xtuner.v1.rl.observability.sandbox_http import observe_sandbox_http
 
 from .attempt import (
     AttemptCtx,
@@ -62,6 +63,7 @@ class SandboxRunner(AttemptRunner, Generic[OptsT]):
             self.tool_env = {}
 
     @observed_phase("trial/run", failure=Failure)
+    @observe_sandbox_http
     async def run(self, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure:
         attempt_resources: ResourceSpec = self.cfg.resolve_task_resources(task.resources)
         async with SandboxRuntime(

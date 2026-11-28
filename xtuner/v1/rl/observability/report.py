@@ -68,6 +68,9 @@ def summarize(
                 "admission": {},
                 "creation": {},
                 "cleanup": None,
+                "http_summary": None,
+                "http_errors": [],
+                "command_status_observations": [],
             },
         )
         if name == "attempt_started":
@@ -93,6 +96,12 @@ def summarize(
                 row["resources"].append(data)
         elif name == "cleanup_finished":
             row["cleanup"] = data
+        elif name == "sandbox_http_summary":
+            row["http_summary"] = data["operations"]
+        elif name == "sandbox_http_response":
+            row["http_errors"].append(data)
+        elif name == "sandbox_command_status":
+            row["command_status_observations"].append(data)
         elif name in {"job_created", "job_started", "job_launched", "job_finished"}:
             row["jobs"].setdefault(data["job_id"], {}).update(data)
         elif name == "trace_exported":
@@ -280,6 +289,47 @@ def summarize(
     if counts["in_flight"]:
         window_end = time.time()
     duration = window_end - window_start if window_start is not None else 0
+    http_status, command_status = Counter(), Counter()
+    http_operations, http_affected = {}, defaultdict(set)
+    command_samples = []
+    summarized = 0
+    for key, row in attempts.items():
+        summary = row["http_summary"]
+        summarized += summary is not None
+        if summary is None:
+            summary = {}
+            # A running/lost Trial may not have flushed its summary. These
+            # immediate error records are a lower bound, not a total-call rate.
+            for error in row["http_errors"]:
+                op = summary.setdefault(error["operation"], {"status_counts": Counter()})
+                op["status_counts"][str(error["status"])] += 1
+        for operation, metrics in summary.items():
+            target = http_operations.setdefault(
+                operation,
+                {
+                    "status_counts": Counter(),
+                    "response_headers_count": 0,
+                    "response_headers_total_s": 0.0,
+                    "response_headers_max_s": 0.0,
+                },
+            )
+            target["status_counts"].update(metrics["status_counts"])
+            http_status.update(metrics["status_counts"])
+            for status in metrics["status_counts"]:
+                if row["started"] and (status == "no_response" or int(status) >= 400):
+                    http_affected[status].add(key)
+            target["response_headers_count"] += metrics.get("response_headers_count", 0)
+            target["response_headers_total_s"] += metrics.get("response_headers_total_s", 0.0)
+            target["response_headers_max_s"] = max(
+                target["response_headers_max_s"], metrics.get("response_headers_max_s", 0.0)
+            )
+        for sample in row["command_status_observations"]:
+            command_status[sample["kind"]] += 1
+            if len(command_samples) < 20:
+                command_samples.append({"run_id": key[0], "session_id": key[1], **sample})
+    for metrics in http_operations.values():
+        count = metrics["response_headers_count"]
+        metrics["response_headers_mean_s"] = metrics["response_headers_total_s"] / count if count else None
     return {
         "schema_version": 1,
         "definitions": {
@@ -331,5 +381,15 @@ def summarize(
             ),
             **model_tokens,
         },
+        "sandbox_http": {
+            "status_counts": dict(http_status),
+            "by_operation": http_operations,
+            "affected_attempts_by_status": {key: len(value) for key, value in http_affected.items()},
+            "summarized_sessions": summarized,
+            "counts_are_lower_bound": any(
+                (row["started"] or row["http_errors"]) and row["http_summary"] is None for row in attempts.values()
+            ),
+        },
+        "sandbox_commands": {"status_observations": dict(command_status), "samples": command_samples},
         "attempts": {(f"{run}/{sid}" if len(run_ids) > 1 else sid): row for (run, sid), row in attempts.items()},
     }
