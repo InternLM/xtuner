@@ -13,6 +13,8 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 from mini_agent import Failure, JsonObject, JsonValue
 
+from xtuner.v1.rl.observability import observed_phase
+
 from .attempt import GatewayCluster, ResourceHandle, ResourceSpec, SandboxConfig
 
 
@@ -73,6 +75,7 @@ class OpenSandboxClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {path}: {type(exc).__name__}")
 
+    @observed_phase("sandbox/create", failure=Failure)
     async def create(
         self,
         *,
@@ -105,8 +108,10 @@ class OpenSandboxClient:
                 "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
             },
         )
-        if isinstance(resp, Failure) or resp.status_code >= 500:
-            return Failure("CREATE_FAILED", "create", op_id)
+        if isinstance(resp, Failure):
+            return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
+        if resp.status_code >= 500:
+            return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
         if not resp.is_success:
             return Failure("CREATE_REJECTED", "create", str(resp.status_code))
         try:
@@ -115,9 +120,10 @@ class OpenSandboxClient:
             if not isinstance(sid, str):
                 raise TypeError("sandbox id must be str")
             return sid, ""
-        except (ValueError, KeyError, TypeError):
-            return Failure("CREATE_FAILED", "create", op_id)
+        except (ValueError, KeyError, TypeError) as exc:
+            return Failure("CREATE_FAILED", "create", f"{op_id}: invalid create response: {type(exc).__name__}: {exc}")
 
+    @observed_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
@@ -273,6 +279,7 @@ class EnvGatewayClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {url}: {type(exc).__name__}")
 
+    @observed_phase("sandbox/create", failure=Failure)
     async def create(
         self,
         *,
@@ -300,8 +307,10 @@ class EnvGatewayClient:
                 },
             },
         )
-        if isinstance(resp, Failure) or resp.status_code >= 500:
-            return Failure("CREATE_FAILED", "create", op_id)
+        if isinstance(resp, Failure):
+            return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
+        if resp.status_code >= 500:
+            return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
         if not resp.is_success:
             return Failure("CREATE_REJECTED", "create", str(resp.status_code))
         try:
@@ -311,9 +320,10 @@ class EnvGatewayClient:
             if not isinstance(env_id, str) or not isinstance(env_url, str):
                 raise TypeError("env_id/url must be str")
             return env_id, env_url
-        except (ValueError, KeyError, TypeError):
-            return Failure("CREATE_FAILED", "create", op_id)
+        except (ValueError, KeyError, TypeError) as exc:
+            return Failure("CREATE_FAILED", "create", f"{op_id}: invalid create response: {type(exc).__name__}: {exc}")
 
+    @observed_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):

@@ -3,10 +3,11 @@ import copy
 import json
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import reduce
 from http import HTTPStatus
 from operator import add
+from pathlib import Path
 from typing import Any, List, Optional
 
 import numpy as np
@@ -14,6 +15,8 @@ import ray
 from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ConnectionTimeoutError, TraceConfig, web
 
 from transformers import AutoTokenizer
+from xtuner.v1.rl.observability import Observation, observed_phase
+from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
 from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
@@ -349,6 +352,8 @@ class SessionServer:
 
     supports_routed_experts_start_len: bool = False
     request_gate: RequestGate | None = None
+    observation_dir: str | None = None
+    run_id: str | None = None
 
     def __init__(
         self,
@@ -361,8 +366,12 @@ class SessionServer:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        observation_dir: str | None = None,
+        run_id: str | None = None,
     ):
         self.worker_base_url = worker_base_url.rstrip("/")
+        self.observation_dir = observation_dir
+        self.run_id = run_id
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
         self.host = host
         self.port = port
@@ -385,6 +394,7 @@ class SessionServer:
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
+    @observed_phase("model/prepare")
     async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
@@ -504,6 +514,7 @@ class SessionServer:
 
         return worker_req
 
+    @observed_phase("model/trace")
     async def on_response(
         self,
         worker_resp: dict,
@@ -745,12 +756,26 @@ class SessionServer:
                 _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
+        observation = (
+            Observation(
+                Path(self.observation_dir),
+                {"run_id": self.run_id or body.get("model", ""), "session_id": str(body["session_id"])},
+                "model",
+            )
+            if self.observation_dir
+            else None
+        )
         try:
-            async with self.request_gate.request(str(body["session_id"])) as lease:
-                return await self._forward_request(request, lease=lease)
+            with observation.activate() if observation else nullcontext(), ModelRequest(observation) as metrics:
+                async with self.request_gate.request(str(body["session_id"])) as lease:
+                    metrics.admitted(lease.request_id, lease.model_step)
+                    response = await self._forward_request(request, lease=lease)
+                    metrics.data["http_status"] = response.status
+                    return response
         except SessionRetiredError:
             return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
 
+    @observed_phase("model/request")
     async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
         request_start = time.perf_counter()
@@ -1017,8 +1042,26 @@ class SessionServer:
             rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
             backend_ended = complete or rejected_before_generation
+            metrics = current_model_request()
+            if metrics is not None:
+                choices = response_data.get("choices", []) if response_data else []
+                outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
+                output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+                metrics.data.update(
+                    backend_ended=backend_ended,
+                    trace_committed=terminal == "trace_committed",
+                    input_tokens=len(request_data["input_ids"]) if "input_ids" in request_data else None,
+                    generated_tokens=sum(len(ids) for ids in output_ids)
+                    if output_ids and all(isinstance(ids, list) for ids in output_ids)
+                    else None,
+                    error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
+                    if session_error_msg
+                    else None,
+                    timing={"prepare_s": prepare_s, "forward_s": forward_s, "trace_s": trace_s},
+                )
             get_logger().info(
-                f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended}"
+                f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
+                f"session={lease.session_id} version={lease.model_step}"
             )
             get_logger().info(
                 f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
@@ -1445,6 +1488,8 @@ class SessionServerActor:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        observation_dir: str | None = None,
+        run_id: str | None = None,
     ):
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
@@ -1454,6 +1499,8 @@ class SessionServerActor:
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.cross_weight_update_rollout = cross_weight_update_rollout
+        self.observation_dir = observation_dir
+        self.run_id = run_id
         self.server: SessionServer | None = None
 
     @property
@@ -1473,6 +1520,8 @@ class SessionServerActor:
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
             cross_weight_update_rollout=self.cross_weight_update_rollout,
+            observation_dir=self.observation_dir,
+            run_id=self.run_id,
         )
         await self.server.start()
         return self.server.url

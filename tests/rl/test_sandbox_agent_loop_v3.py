@@ -20,7 +20,25 @@ from test_session_finish_integration import (  # noqa: F401
 )
 
 
-@pytest.mark.parametrize("mode", ["sample", "group", "pack", "same_reward", "queued", "length", "context"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sample",
+        "zero",
+        "group",
+        "partial_grade",
+        "create_rejected",
+        "create_unknown",
+        "cleanup_failed",
+        "cancelled",
+        "model_error",
+        "pack",
+        "same_reward",
+        "queued",
+        "length",
+        "context",
+    ],
+)
 def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ray_and_tokenizer, tmp_path, mode):  # noqa: F811
     import json
     import sys
@@ -49,6 +67,10 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
 
         async def backend(request):
             calls.append(await request.json())
+            if mode == "model_error":
+                return web.json_response(
+                    {"object": "error", "message": "external model failed", "code": 400}, status=400
+                )
             if mode == "context" and len(calls) == 2:
                 return web.json_response(
                     {
@@ -61,8 +83,12 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                 )
             seed = calls[-1]["seed"]
             turns[seed] = turns.get(seed, 0) + 1
-            value = "confirmed" if seed == 42 or mode == "same_reward" else "incorrect"
+            value = "confirmed" if mode != "zero" and (seed == 42 or mode == "same_reward") else "incorrect"
+            if mode == "partial_grade" and seed == 44:
+                value = "missing"
             command = f"printf {value} > marker" if turns[seed] == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+            if mode == "cancelled":
+                command = "touch cancel.started; sleep 2"
             return web.json_response(
                 {
                     "id": "backend-id",
@@ -96,7 +122,15 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
         app.router.add_post("/v1/chat/completions", backend)
         async with (
             TestServer(app) as upstream,
-            session_actor(str(upstream.make_url("")).rstrip("/"), cpu_ray_and_tokenizer) as (server, url),
+            session_actor(
+                str(upstream.make_url("")).rstrip("/"),
+                cpu_ray_and_tokenizer,
+                **(
+                    {"observation_dir": str(tmp_path / "loop" / "observability"), "run_id": "test"}
+                    if mode in {"zero", "model_error"}
+                    else {}
+                ),
+            ) as (server, url),
         ):
             _, worker = controller_for(server, url)
             await worker.get_session_server.remote()
@@ -135,10 +169,25 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                     events.append("private-upload-after-model-settlement")
 
             platform = SandboxPlatform(tmp_path / "platform", on_upload=on_upload)
+
+            async def sandbox_api(request):
+                if (
+                    mode in {"create_rejected", "create_unknown"}
+                    and request.method == "POST"
+                    and request.path == "/v1/sandboxes"
+                ):
+                    return web.Response(status=400 if mode == "create_rejected" else 503)
+                if mode == "cleanup_failed" and request.method == "DELETE":
+                    return web.Response(status=503)
+                return await platform(request)
+
             key, verifier = tmp_path / "key", tmp_path / "verifier.py"
             key.write_text("external-test-key")
             verifier.write_text(
-                "from pathlib import Path\nimport sys\n(Path(sys.argv[2])/'reward').write_text('1' if (Path(sys.argv[1])/'marker').read_text() == 'confirmed' else '0')\n"
+                "from pathlib import Path\nimport sys\n"
+                "marker = (Path(sys.argv[1])/'marker').read_text()\n"
+                "if marker == 'missing': sys.exit(0)\n"
+                "(Path(sys.argv[2])/'reward').write_text('1' if marker == 'confirmed' else '0')\n"
             )
             workspace = tmp_path / "workspace"
             workspace.mkdir()
@@ -152,7 +201,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                 )
 
             try:
-                async with platform_server(platform) as endpoint:
+                async with platform_server(sandbox_api) as endpoint:
                     cfg = SandboxRunnerConfig(
                         sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
                         harness=HarnessSpec(
@@ -217,13 +266,76 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                     )
                     # The new loop owns session identity, not a fixed Runner-level SID.
                     sid = "123"
+                    if mode == "model_error":
+                        from xtuner.v1.rl.observability import read_report
+
+                        with pytest.raises(Exception, match="MODEL_UNSETTLED"):
+                            await asyncio.wait_for(loop.generate_sample(state), 45)
+                        report = read_report(tmp_path / "loop")
+                        assert report["execution"]["attempts"]["failed"] == 1
+                        assert report["attempts"]["123"]["error"]["code"] == "MODEL_UNSETTLED"
+                        assert report["solution"]["before_admission"]["scored"] == 0
+                        assert report["model"]["requests"]["failed"] == 1
+                        assert report["resources"]["cleanup"]["attempts"]["confirmed"] == 1
+                        assert not events
+                        return
                     if mode == "queued":
                         loop.config.trial_cpus = 3  # More credits than this real CPU cluster owns.
                         loop.config.budgets = Budgets(attempt=0.05, request=10)
-                    if mode in {"group", "same_reward"}:
+                    if mode == "cancelled":
+                        from xtuner.v1.rl.observability import read_report
+
+                        owner = asyncio.create_task(loop.generate_sample(state))
+                        async with asyncio.timeout(35):
+                            while not (workspace / "cancel.started").exists():
+                                if owner.done():
+                                    await owner
+                                await asyncio.sleep(0.02)
+                        owner.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await owner
+                        report = read_report(tmp_path / "loop")
+                        assert report["execution"]["attempts"]["cancelled"] == 1
+                        assert report["execution"]["attempts"]["finished"] == 1
+                        assert report["coverage"]["duplicate_terminals"] == 0
+                        assert report["resources"]["cleanup"]["attempts"]["confirmed"] == 1
+                        assert not events and platform.deleted
+                        # This HTTP fixture acknowledges deletion without an OS
+                        # container. Actual descendant reaping is exercised by
+                        # the native worker process tests, including SIGTERM.
+                        assert not await get_store().list_sessions.remote()
+                        return
+                    if mode in {"group", "same_reward", "partial_grade"}:
                         other = state.model_copy(deep=True, update={"session_id": 124, "rollout_id": 1})
-                        group = await asyncio.wait_for(loop.generate_group([state, other]), 90)
+                        inputs = [state, other]
+                        if mode == "partial_grade":
+                            inputs.append(state.model_copy(deep=True, update={"session_id": 125, "rollout_id": 2}))
+                        group = await asyncio.wait_for(loop.generate_group(inputs), 90)
                         assert len(group) == 2
+                        if mode == "partial_grade":
+                            from xtuner.v1.rl.observability import read_report
+
+                            assert {item.reward["score"] for item in group} == {0, 1}
+                            report = read_report(tmp_path / "loop")
+                            assert report["execution"]["attempts"]["started"] == 3
+                            assert report["execution"]["attempts"]["completed"] == 2
+                            assert report["execution"]["attempts"]["failed"] == 1
+                            assert report["solution"]["before_admission"] == {"scored": 2, "solved": 1, "rate": 0.5}
+                            assert report["admission"]["group"] == {
+                                "accepted": 2,
+                                "rejected": 1,
+                                "reasons": {"accepted": 2, "RESULT_MISSING": 1},
+                            }
+                            assert report["attempts"]["125"]["error"] == {
+                                "code": "RESULT_MISSING",
+                                "phase": "job",
+                                "detail": "reward",
+                            }
+                            assert report["coverage"]["duplicate_terminals"] == 0
+                            assert report["resources"]["cleanup"]["attempts"]["confirmed"] == 3
+                            assert platform.deleted
+                            assert not await get_store().list_sessions.remote()
+                            return
                         if mode == "same_reward":
                             assert all(item.status == Status.FILTERED and item.train_meta is None for item in group)
                             assert not await get_store().list_sessions.remote()
@@ -233,7 +345,31 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         ready = group[0]
                     else:
                         ready = await asyncio.wait_for(loop.generate_sample(state), 45)
+                    if mode in {"create_rejected", "create_unknown"}:
+                        from xtuner.v1.rl.observability import read_report
+
+                        assert ready.status == Status.FAILED and ready.reward is None
+                        report = read_report(tmp_path / "loop")
+                        assert report["execution"]["attempts"]["failed"] == 1
+                        assert report["solution"]["before_admission"]["scored"] == 0
+                        expected = {
+                            "known": 0,
+                            "failed": int(mode == "create_rejected"),
+                            "unknown": int(mode == "create_unknown"),
+                            "in_flight": 0,
+                        }
+                        assert report["resources"]["creation"]["operations"] == expected
+                        assert report["resources"]["creation"]["by_image"]["test"]["operations"] == expected
+                        assert report["resources"]["creation"]["failure_rate"] == (
+                            1.0 if mode == "create_rejected" else None
+                        )
+                        assert report["resources"]["cleanup"]["resources"]["unknown_creates"] == expected["unknown"]
+                        assert ("400" if mode == "create_rejected" else "503") in ready.error_msg
+                        assert not calls and not platform.deleted
+                        return
                     if mode in {"pack", "queued"}:
+                        from xtuner.v1.rl.observability import read_report
+
                         assert ready.status == Status.FAILED
                         assert ready.reward is None
                         assert ("SEQUENCE_LIMIT" if mode == "pack" else "ATTEMPT_TIMEOUT") in ready.error_msg
@@ -241,9 +377,29 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         assert len(calls) == (2 if mode == "pack" else 0)
                         if mode == "queued":
                             assert not platform.calls
+                        report = read_report(tmp_path / "loop")
+                        assert report["execution"]["attempts"]["finished"] == 1
+                        assert report["coverage"]["duplicate_terminals"] == 0
+                        if mode == "pack":
+                            assert report["execution"]["attempts"]["completed"] == 1
+                            assert report["attempts"]["123"]["score"] == 1
+                            assert report["attempts"]["123"]["admission"]["trace"]["reason"] == "SEQUENCE_LIMIT"
+                        else:
+                            assert report["execution"]["attempts"]["timeout"] == 1
+                            assert report["attempts"]["123"]["ray_task_id"]
+                        return
+                    if mode == "cleanup_failed":
+                        from xtuner.v1.rl.observability import read_report
+
+                        report = read_report(tmp_path / "loop")
+                        assert ready.status == Status.COMPLETED and ready.reward == {"score": 1}
+                        assert report["execution"]["attempts"]["completed"] == 1
+                        assert report["resources"]["cleanup"]["attempts"]["incomplete"] == 1
+                        assert report["resources"]["cleanup"]["resources"]["remaining"] == 1
+                        assert report["attempts"]["123"]["cleanup"]["remaining_ids"] == ["owned-main"]
                         return
                     assert ready.status == Status.COMPLETED, ready.error_msg
-                    assert ready.reward == {"score": 1}
+                    assert ready.reward == {"score": 0 if mode == "zero" else 1}
                     assert ready.response_model_steps == [0] * len(ready.response_ids)
                     expected_count = 1 if mode == "context" else 2
                     assert [label for label in ready.labels if label != -100] == [2] * expected_count
@@ -258,6 +414,40 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                     assert len(ready.extra_fields["request_ids"]) == expected_count
                     assert len(calls) == (4 if mode == "group" else 2)
                     assert sid not in await get_store().list_sessions.remote()
+                    if mode == "zero":
+                        from xtuner.v1.rl.observability import read_report
+
+                        report = read_report(tmp_path / "loop")
+                        assert report["execution"]["attempts"]["started"] == 1
+                        assert report["execution"]["attempts"]["finished"] == 1
+                        assert report["execution"]["attempts"]["completed"] == 1
+                        assert report["solution"]["before_admission"] == {"scored": 1, "solved": 0, "rate": 0.0}
+                        assert report["coverage"]["duplicate_terminals"] == 0
+                        assert report["resources"]["cleanup"]["attempts"]["confirmed"] == 1
+                        attempt = report["attempts"]["123"]
+                        assert attempt["task_key"] == ["test", "complete"]
+                        assert attempt["group_id"] == 1
+                        assert attempt["score"] == 0
+                        assert attempt["agent_terminal"] == "Submitted"
+                        assert attempt["ray_task_id"]
+                        assert attempt["resources"][0]["sandbox_id"]
+                        assert attempt["request_ids"]
+                        assert "sandbox/acquire" in report["timing"]
+                        assert "model/settle" in report["timing"]
+                        assert "trace/export" in report["timing"]
+                        assert "worker/tools/stop" in report["timing"]
+                        # The fixture intentionally sends one late request to
+                        # prove the private-grading barrier rejects it.
+                        assert report["model"]["requests"] == {
+                            "completed": 2,
+                            "failed": 0,
+                            "cancelled": 0,
+                            "rejected": 1,
+                        }
+                        assert report["model"]["admitted_requests"] == 2
+                        assert report["model"]["generated_tokens"] == 2
+                        assert report["model"]["by_version"] == {"0": 2}
+                        assert "model/gate_wait" in report["timing"]
                 assert platform.deleted
                 assert events == ["private-upload-after-model-settlement"] * (2 if mode == "group" else 1)
             finally:

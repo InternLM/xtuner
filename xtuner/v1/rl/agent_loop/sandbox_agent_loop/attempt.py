@@ -12,6 +12,8 @@ import mini_agent as ma
 from mini_agent import JsonObject
 from pydantic import BaseModel, ConfigDict, Field
 
+from xtuner.v1.rl.observability import observed_phase
+
 
 if TYPE_CHECKING:
     from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
@@ -111,6 +113,7 @@ class AttemptCtx:
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
 
+    @observed_phase("model/settle")
     async def finish_session(self) -> None:
         # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
         try:

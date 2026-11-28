@@ -129,7 +129,11 @@ time.sleep(60)
         )
         request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
         request_file.write_text(json.dumps(asdict(req)))
-        env = {**os.environ, "PYTHONPATH": str(tmp_path) + os.pathsep + os.environ["PYTHONPATH"]}
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path) + os.pathsep + os.environ["PYTHONPATH"],
+            "MINI_AGENT_OBSERVABILITY": "1",
+        }
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -165,6 +169,17 @@ time.sleep(60)
             assert proc.returncode != 0
             assert not result_file.exists()
         assert "diagnostic before timeout" in (tmp_path / "work/harness.stderr").read_text()
+        telemetry = [
+            json.loads(line.removeprefix("MINI_AGENT_OBSERVATION "))
+            for line in stdout.decode().splitlines()
+            if line.startswith("MINI_AGENT_OBSERVATION ")
+        ]
+        assert len(telemetry) == 1
+        stops = [phase for phase in telemetry[0]["phases"] if phase["phase"] == "worker/tools/stop"]
+        assert len(stops) == 1 and stops[0]["duration_s"] >= 0
+        if result_file.exists():
+            observation = json.loads(result_file.read_bytes())["observation"]
+            assert any(phase["phase"] == "worker/tools/stop" for phase in observation["phases"])
 
     asyncio.run(scenario())
 

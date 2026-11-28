@@ -12,6 +12,7 @@ from time import monotonic, sleep
 import psutil
 
 from .harness_api import Invocation, ProcessOutput
+from .observability import phase
 from .protocol import Failure
 
 
@@ -52,7 +53,8 @@ async def run_process_tree(
             if exit_task is not None and not exit_task.done():
                 exit_task.cancel()
             # Agent cancellation does not consume this independent cleanup budget.
-            reaped = reap_all_descendants(timeout=10.0)
+            with phase("worker/tools/stop"):
+                reaped = reap_all_descendants(timeout=10.0)
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             if not reaped:
