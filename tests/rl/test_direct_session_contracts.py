@@ -1,0 +1,250 @@
+"""Public direct Runner and Bridge contracts with real SessionServer/Store.
+
+Only the external model HTTP endpoint is substituted; all Ray tasks use CPU.
+"""
+
+import asyncio
+import json
+
+import pytest
+import ray
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
+from mini_agent import (
+    HarnessLimits,
+    HarnessSpec,
+    ModelSettings,
+    SequenceLimits,
+    WorkerRequest,
+)
+from mini_agent.bridge import SessionBridge
+from test_session_finish_integration import (  # noqa: F401
+    RolloutController,
+    RolloutEngine,
+    RolloutServerProcess,
+    RolloutTopology,
+    RolloutWorkerInitResult,
+    RolloutWorkerRegistry,
+    controller_for,
+    cpu_ray_and_tokenizer,
+    get_store,
+    session_actor,
+)
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
+from transformers import PreTrainedTokenizerFast
+from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
+from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
+    AttemptOutcome,
+    AttemptRunner,
+    AttemptRunnerConfig,
+    Budgets,
+    SandboxAgentLoopConfig,
+    TaskInput,
+)
+
+
+def model_reply():
+    return {
+        "id": "external-model-id",
+        "model": "test",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+                "output_ids": [2],
+                "output_token_logprobs": [[-0.25, 2]],
+            }
+        ],
+    }
+
+
+class DirectRunner(AttemptRunner):
+    """A minimal real extension using the documented direct-session contract."""
+
+    def __init__(self, selection):
+        self.selection = selection
+
+    async def run(self, task, ctx):
+        async with ClientSession(trust_env=False) as client:
+            response = await client.post(
+                ctx.model.url + "/v1/chat/completions",
+                json={
+                    "model": ctx.model.name,
+                    "session_id": ctx.session_id,
+                    "messages": [{"role": "user", "content": task.instruction}],
+                    "max_tokens": 8,
+                },
+            )
+            assert response.status == 200, await response.text()
+            reply = await response.json()
+        ids = None if self.selection == "server" else [] if self.selection == "empty" else [reply["id"]]
+        return AttemptOutcome(1.0, observed_request_ids=ids)
+
+
+class DirectRunnerConfig(AttemptRunnerConfig):
+    selection: str = "server"
+
+    def build(self):
+        return DirectRunner(self.selection)
+
+
+@pytest.mark.parametrize("observability", [False, True])
+@pytest.mark.parametrize("selection", ["server", "empty", "explicit"])
+def test_direct_session_contract(cpu_ray_and_tokenizer, tmp_path, observability, selection):  # noqa: F811
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            return web.json_response(model_reply())
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")).rstrip("/"), cpu_ray_and_tokenizer) as (server, url),
+        ):
+            _, worker = controller_for(server, url)
+            await worker.get_session_server.remote()
+
+            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})
+            class Controller(RolloutController):
+                def __init__(self):
+                    process = RolloutServerProcess(0, (0,), (0,))
+                    self.registry = RolloutWorkerRegistry(
+                        rollout_topology=RolloutTopology((RolloutEngine((0,), "unused", (process,)),))
+                    )
+                    self.registry.register_started_servers(
+                        init_results=[RolloutWorkerInitResult(0, "external-model", url)], workers_by_rank=[worker]
+                    )
+                    self.proxy_manager = None
+
+            controller = Controller.remote()
+            try:
+                # Actor import/startup is fixture setup, outside the Attempt budget.
+                await controller.retire_route_sessions.remote([])
+                config = SandboxAgentLoopConfig(
+                    hf_checkpoint=cpu_ray_and_tokenizer,
+                    runner_cfg=DirectRunnerConfig(selection=selection),
+                    model_name="test",
+                    model_url=url,
+                    work_dir=tmp_path,
+                    limits=SequenceLimits(4096, 4096, 100),
+                    budgets=Budgets(attempt=20, request=5),
+                    sample_params=SampleParams(max_tokens=8),
+                    observability=observability,
+                )
+                loop = config.build(controller)
+                task = TaskInput(("review", "direct"), "hi", {})
+                state = RolloutState(
+                    group_id=1,
+                    rollout_id=0,
+                    session_id=91,
+                    message=[{"role": "user", "content": "hi"}],
+                    extra_fields={"task": task.to_dict()},
+                )
+                result = await loop.generate_sample(state)
+                assert result.reward == (None if selection == "empty" else {"score": 1.0})
+                assert len(calls) == 1
+                if observability and selection != "empty":
+                    events = [
+                        json.loads(line)
+                        for p in (tmp_path / "observability").glob("events.*.jsonl")
+                        for line in p.read_text().splitlines()
+                    ]
+                    exported = next(e["data"] for e in events if e["event"] == "trace_exported")
+                    assert (exported["observed_request_ids"] is None) == (selection == "server")
+                    assert exported["request_ids"]
+                gate = await server.request_status.remote()
+                sessions = await get_store().list_sessions.remote()
+                assert gate["active"] == [] and "91" not in sessions
+            finally:
+                ray.kill(controller, no_restart=True)
+                ray.kill(worker, no_restart=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("thinking", [False, True])
+def test_template_reaches_real_input_tokens(cpu_ray_and_tokenizer, tmp_path, protocol, thinking):  # noqa: F811
+    tokenizer = Tokenizer(WordLevel({"<unk>": 0, "<eos>": 1, "ok": 2, "THINK": 3, "PLAIN": 4}, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>", eos_token="<eos>")
+    tokenizer.chat_template = (
+        "{{ 'PLAIN' if enable_thinking is defined and not enable_thinking else 'THINK' }} "
+        "{% for m in messages %}<{{ m['role'] }}>{{ m['content'] or '' }}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% endif %}"
+    )
+    tokenizer.save_pretrained(tmp_path)
+
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            if protocol != "anthropic":
+                return web.json_response(model_reply())
+            return web.json_response(
+                {
+                    "id": "external-model-id",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "test",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                    "output_ids": [2],
+                    "output_token_logprobs": [[-0.25, 2]],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/messages" if protocol == "anthropic" else "/v1/chat/completions", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path)) as (server, url),
+        ):
+            sid = "review-template-" + protocol
+            req = WorkerRequest(
+                str(tmp_path),
+                "hi",
+                HarnessSpec("mini_swe"),
+                ModelSettings(
+                    url, sid, "test", {}, SequenceLimits(4096, 4096, 100), template={"enable_thinking": thinking}
+                ),
+                HarnessLimits(30, 5),
+            )
+            messages = [{"role": "user", "content": "hi"}]
+            async with SessionBridge(req, protocol) as bridge:
+                for turn in range(2):
+                    body = {"messages": messages} if protocol != "responses" else {"input": messages}
+                    if protocol == "anthropic":
+                        body["thinking"] = {"type": "disabled" if thinking else "enabled"}
+                    else:
+                        body["chat_template_kwargs"] = {"enable_thinking": not thinking}
+                    response = await bridge.generate(body)
+                    assert isinstance(response, dict), response
+                    messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "hi"}]
+                ids = list(bridge.observed_request_ids)
+            await server.finish_agent_session.remote(sid, 5)
+            exported = await get_store().export_session.remote(sid, ids)
+            expected = 3 if thinking else 4
+            assert [c["input_ids"][0] for c in calls] == [expected, expected]
+            assert exported[0]["input_ids"][0] == expected
+            assert [v for v, label in zip(exported[0]["logprobs"], exported[0]["labels"]) if label != -100] == [
+                -0.25,
+                -0.25,
+            ]
+            assert exported[0]["request_ids"] == ids
+            if protocol == "anthropic":
+                assert calls[0]["thinking"]["type"] == ("enabled" if thinking else "disabled")
+                assert "chat_template_kwargs" not in calls[0]
+            await get_store().release_sessions.remote([sid])
+
+    asyncio.run(scenario())

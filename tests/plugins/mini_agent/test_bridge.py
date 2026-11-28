@@ -5,9 +5,70 @@ import socket
 from contextlib import asynccontextmanager
 
 import httpx
+import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits, WorkerRequest
 from mini_agent.bridge import SessionBridge
+
+
+@pytest.mark.parametrize("upstream_status", [200, 503])
+def test_anthropic_count_is_authenticated_and_independent_of_generation(upstream_status):
+    async def scenario():
+        calls = []
+
+        async def upstream(req):
+            calls.append((req.path, await req.json(), req.headers.get("anthropic-version")))
+            if req.path.endswith("count_tokens"):
+                return web.json_response(
+                    {"input_tokens": 7}
+                    if upstream_status == 200
+                    else {"type": "error", "error": {"type": "api_error", "message": "offline"}},
+                    status=upstream_status,
+                )
+            return web.json_response({"id": "generation", "type": "message", "stop_reason": "end_turn"})
+
+        app = web.Application()
+        app.router.add_post("/v1/messages/count_tokens", upstream)
+        app.router.add_post("/v1/messages", upstream)
+        async with (
+            TestServer(app) as server,
+            SessionBridge(request(str(server.make_url("")).rstrip("/")), "anthropic") as bridge,
+        ):
+            async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                endpoint = bridge.url + "/v1/messages/count_tokens"
+                auth = {"x-api-key": bridge.token, "anthropic-version": "2023-06-01"}
+                assert (await client.post(endpoint, json={})).status_code == 401
+                for body in ([], None):
+                    response = await client.post(endpoint, headers=auth, content="[" if body is None else "[]")
+                    assert response.status_code == 400
+                async with bridge.lock:  # Counting must bypass the generation lock and stop latch.
+                    response = await client.post(
+                        endpoint,
+                        headers=auth,
+                        json={
+                            "model": "wrong",
+                            "session_id": "wrong",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "thinking": {"type": "disabled"},
+                            "temperature": 0.2,
+                        },
+                    )
+                assert response.status_code == upstream_status
+                if upstream_status == 200:
+                    assert response.json() == {"input_tokens": 7}
+                assert bridge.stop is None and bridge.observed_request_ids == []
+                assert len(calls) == 1
+                body = calls[0][1]
+                assert body["model"] == "actual-model" and body["session_id"] == "attempt-1"
+                assert body["thinking"] == {"type": "enabled"} and body["temperature"] == 0.2
+                assert calls[0][2] == "2023-06-01"
+                assert (await client.post(bridge.url + "/v1/unknown", headers=auth, json={})).status_code == 404
+                generated = await client.post(bridge.url + "/v1/messages", headers=auth, json={"messages": []})
+                assert generated.status_code == 200
+                assert bridge.observed_request_ids == ["generation"] and bridge.stop is None
+
+    asyncio.run(scenario())
 
 
 @asynccontextmanager
@@ -222,6 +283,7 @@ def test_anthropic_uses_native_fields_auth_and_terminal_semantics():
                 "temperature": 1.0,
                 "top_p": 0.8,
                 "top_k": 0,
+                "thinking": {"type": "enabled"},
             }
         ]
 

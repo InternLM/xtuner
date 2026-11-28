@@ -316,6 +316,14 @@ def _filter_anthropic_user_tools(tools) -> Optional[list]:
     return kept
 
 
+def resolve_render_options(body: dict, fmt: str) -> dict:
+    """Use the same native template semantics at all three TITO boundaries."""
+    if fmt == FMT_ANTHROPIC:
+        thinking = body.get("thinking")
+        return {"enable_thinking": thinking["type"] != "disabled"} if thinking is not None else {}
+    return body.get("chat_template_kwargs") or {}
+
+
 class SessionServer:
     """SessionServer intercepts and records requests sent to a remote LLM API
     worker.
@@ -465,7 +473,7 @@ class SessionServer:
             tools=openai_tools,
             add_generation_prompt=True,
             tokenize=False,
-            **(req_body.get("chat_template_kwargs") or {}),
+            **resolve_render_options(req_body, fmt),
         )
 
         # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
@@ -589,7 +597,7 @@ class SessionServer:
             tools=tools,
             add_generation_prompt=True,
             tokenize=False,
-            **(orig_req_body.get("chat_template_kwargs") or {}),
+            **resolve_render_options(orig_req_body, fmt),
         )
         if output_token_ids is None:
             raise RuntimeError(
@@ -604,7 +612,7 @@ class SessionServer:
                 tools=tools,
                 add_generation_prompt=False,
                 tokenize=False,
-                **(orig_req_body.get("chat_template_kwargs") or {}),
+                **resolve_render_options(orig_req_body, fmt),
             )
         ).rstrip()
         # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.

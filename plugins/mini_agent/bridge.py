@@ -28,6 +28,35 @@ _CONTEXT_LIMIT = re.compile(
     r"Input length \([0-9]+\) must be smaller than the model context length \([0-9]+\)\."
 )
 
+# Responses is converted to Chat before applying upstream wire capabilities.
+_SAMPLING_FIELDS = {
+    "chat": {
+        "temperature": "temperature",
+        "top_p": "top_p",
+        "top_k": "top_k",
+        "sampling_seed": "seed",
+        "stops": "stop",
+        "min_tokens": "min_new_tokens",
+    },
+    "anthropic": {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "stops": "stop_sequences"},
+}
+
+
+def apply_template(body: JsonObject, template: dict, protocol: str) -> Failure | None:
+    """Translate explicit experiment options without leaking Chat fields into Messages."""
+    if protocol != "anthropic":
+        if template:
+            body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), **template}
+        return None
+    if template.keys() - {"enable_thinking"} or (
+        "enable_thinking" in template and type(template["enable_thinking"]) is not bool
+    ):
+        return Failure("PROTOCOL_UNSUPPORTED", "bridge", "Anthropic template supports only boolean enable_thinking")
+    body.pop("chat_template_kwargs", None)
+    if "enable_thinking" in template:
+        body["thinking"] = {"type": "enabled" if template["enable_thinking"] else "disabled"}
+    return None
+
 
 class SessionBridge:
     def __init__(self, req: WorkerRequest, protocol: ProtocolName, *, token: str | None = None) -> None:
@@ -68,6 +97,8 @@ class SessionBridge:
             {"anthropic": "/v1/messages", "chat": "/v1/chat/completions", "responses": "/v1/responses"}[self.protocol],
             self._handle,
         )
+        if self.protocol == "anthropic":
+            app.router.add_post("/v1/messages/count_tokens", self._handle_count)
         self._runner = web.AppRunner(app, shutdown_timeout=1.0)
         self._sock = socket.socket()
         try:
@@ -120,21 +151,13 @@ class SessionBridge:
                 stream=False,
                 max_tokens=resolve_max_tokens(self.req.model),
             )
-            if self.req.model.template and self.protocol != "anthropic":
-                body["chat_template_kwargs"] = dict(self.req.model.template)
-            wire_keys = {
-                "temperature": "temperature",
-                "top_p": "top_p",
-                "top_k": "top_k",
-                "sampling_seed": "seed",
-                "stops": "stop",
-                "min_tokens": "min_new_tokens",
-            }
-            if self.protocol == "anthropic":
-                wire_keys.pop("sampling_seed")
-                wire_keys.pop("min_tokens")
-                wire_keys["stops"] = "stop_sequences"
-                body.pop("stop_sequences", None)
+            upstream_protocol = "anthropic" if self.protocol == "anthropic" else "chat"
+            error = apply_template(body, self.req.model.template, upstream_protocol)
+            if error is not None:
+                self.stop = error
+                return error
+            wire_keys = _SAMPLING_FIELDS[upstream_protocol]
+            body.pop("stop_sequences", None)
             for key, wire in wire_keys.items():
                 if key in self.req.model.sampling and self.req.model.sampling[key] is not None:
                     body[wire] = self.req.model.sampling[key]
@@ -143,6 +166,7 @@ class SessionBridge:
                     response = await self.http.post(
                         "/v1/messages" if self.protocol == "anthropic" else "/v1/chat/completions",
                         json=body,
+                        headers={"anthropic-version": "2023-06-01"} if upstream_protocol == "anthropic" else {},
                         timeout=self.req.limits.request_seconds,
                     )
             except (httpx.HTTPError, TimeoutError) as exc:
@@ -182,11 +206,54 @@ class SessionBridge:
                 return response
             return reply
 
-    async def _handle(self, request: web.Request) -> web.Response:
+    def _authenticate(self, request: web.Request) -> None:
         if request.headers.get("Authorization") != "Bearer " + self.token and not (
             self.protocol == "anthropic" and request.headers.get("x-api-key") == self.token
         ):
             raise web.HTTPUnauthorized()
+
+    async def _handle_count(self, request: web.Request) -> web.Response:
+        self._authenticate(request)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return web.json_response(
+                {
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": "request body must be a JSON object"},
+                },
+                status=400,
+            )
+        body.update(model=self.req.model.name, session_id=self.req.model.session_id)
+        error = apply_template(body, self.req.model.template, "anthropic")
+        if error:
+            return web.json_response(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": error.detail}}, status=400
+            )
+        # This is a read-only side channel: no generate lock, latch, sampling,
+        # request ID, or trace mutation, even when the upstream rejects it.
+        try:
+            async with asyncio.timeout(self.req.limits.request_seconds):
+                response = await self.http.post(
+                    "/v1/messages/count_tokens",
+                    json=body,
+                    headers={"anthropic-version": request.headers.get("anthropic-version", "2023-06-01")},
+                    timeout=self.req.limits.request_seconds,
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            return web.json_response(
+                {"type": "error", "error": {"type": "api_error", "message": type(exc).__name__}}, status=502
+            )
+        return web.Response(
+            body=response.content,
+            status=response.status_code,
+            content_type=response.headers.get("content-type", "application/json").split(";")[0],
+        )
+
+    async def _handle(self, request: web.Request) -> web.Response:
+        self._authenticate(request)
         try:
             try:
                 payload = await request.json()

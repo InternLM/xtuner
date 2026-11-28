@@ -187,7 +187,7 @@ class SandboxAgentLoop(AgentLoop):
             admission(segments, stage="trace", accepted=True, reason="accepted")
             return first
 
-    async def _export_trace(self, sid: str, request_ids: list[str]) -> list[TraceData] | Failure:
+    async def _export_trace(self, sid: str, request_ids: list[str] | None) -> list[TraceData] | Failure:
         observation = current_observation()
         with observation.phase("trace/export") if observation else nullcontext() as span:
             exported = await self.trace_store.export_session.remote(
@@ -199,7 +199,8 @@ class SandboxAgentLoop(AgentLoop):
             versions = [version for part in exported for version in part["response_model_steps"]]
             observation.emit(
                 "trace_exported",
-                request_ids=list(request_ids),
+                observed_request_ids=request_ids,
+                request_ids=list(dict.fromkeys(rid for part in exported for rid in part["request_ids"])),
                 segments=len(exported),
                 trace_input_tokens=sum(len(part["input_ids"]) for part in exported),
                 supervised_tokens=sum(sum(label != -100 for label in part["labels"]) for part in exported),
