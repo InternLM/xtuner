@@ -7,14 +7,12 @@ import json
 import logging
 import secrets
 import shlex
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from time import monotonic
 from types import TracebackType
-from typing import Literal, Mapping, Sequence, TypeAlias
+from typing import Literal, Mapping, Sequence
 from uuid import uuid4
 
-import httpx
 import mini_agent as ma
 from mini_agent import Failure
 
@@ -34,12 +32,11 @@ from .attempt import (
     SandboxConfig,
     resolve_resources,
 )
-from .observation import observe_job, record_artifact, worker_report
-from .process_monitor import observe_process
-from .sandbox_client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands, make_sandbox_client
+from .jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from .observation import job_finished, observe_job, worker_report
+from .sandbox_client import EnvGatewayClient, OpenSandboxClient, make_sandbox_client
 
 
-JobKind: TypeAlias = Literal["setup", "service", "agent", "grader"]
 logger = logging.getLogger(__name__)
 
 
@@ -51,27 +48,6 @@ class _CreateEntry:
     sandbox_id: str | None = None
     url: str = ""
     task: asyncio.Task[ResourceHandle | Failure] | None = None
-
-
-@dataclass
-class _NativeJob:
-    commands: OpenSandboxCommands
-    launch: asyncio.Task[str | Failure]
-    command_id: str | None = None
-    terminal: bool = False
-    output: dict[str, str] | None = None
-
-
-@dataclass
-class _JobRecord:
-    id: str
-    resource: ResourceHandle
-    kind: JobKind
-    directory: str
-    native: _NativeJob | None = None
-    return_code: int | None = None
-    artifact_paths: dict[str, str] = field(default_factory=dict)
-    artifact_errors: dict[str, str] = field(default_factory=dict)
 
 
 class SandboxRuntime:
@@ -101,8 +77,9 @@ class SandboxRuntime:
         self.client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(sandbox_cfg, ctx.session_id)
         if sandbox_cfg.command_mode == "native" and not isinstance(self.client, OpenSandboxClient):
             raise ValueError("This backend does not provide native command IDs")
+        self._job_type = NativeJob if sandbox_cfg.command_mode == "native" else DetachedJob
         self._creates: dict[str, _CreateEntry] = {}
-        self._jobs: list[_JobRecord] = []
+        self._jobs: list[Job] = []
         self._closing: bool = False
 
     async def __aenter__(self) -> SandboxRuntime:
@@ -219,12 +196,12 @@ class SandboxRuntime:
         except TimeoutError:
             errors.append("sandbox cleanup timed out")
         finally:
-            launches = [job.native.launch for job in self._jobs if job.native is not None]
-            owned = [*creates, *deletions.values(), *launches]
+            owned = [*creates, *deletions.values()]
             for task in owned:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*owned, return_exceptions=True)
+            await asyncio.gather(*(job.close() for job in self._jobs), return_exceptions=True)
             try:
                 async with asyncio.timeout(2.0):
                     await self.client.aclose()
@@ -367,9 +344,19 @@ class SandboxRuntime:
             return chk
         return None if chk.return_code == 0 else Failure("WORKSPACE_MISSING", "setup", workspace)
 
-    def _new_job(self, resource: ResourceHandle, kind: JobKind) -> _JobRecord:
+    def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job:
+        if self._closing:
+            raise asyncio.CancelledError()
         jid: str = uuid4().hex
-        rec = _JobRecord(id=jid, resource=resource, kind=kind, directory=f"/private/jobs/{jid}")
+        rec = self._job_type(
+            id=jid,
+            resource=resource,
+            kind=kind,
+            directory=f"/private/jobs/{jid}",
+            client=self.client,
+            budgets=self.budgets,
+            output_dir=self.ctx.output_dir,
+        )
         self._jobs.append(rec)
         observation = current_observation()
         if observation:
@@ -382,13 +369,6 @@ class SandboxRuntime:
                 output_dir=str(self.ctx.output_dir),
             )
         return rec
-
-    @staticmethod
-    def _wrap_shell_env(env: Mapping[str, str], argv: Sequence[str]) -> str:
-        """保留容器镜像原生环境（PATH / CONDA / VIRTUAL_ENV），仅移除平台凭据并叠加显式 env。"""
-        exports: str = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-        prefix: str = f"env -u EXECD_ACCESS_TOKEN {exports} " if exports else "env -u EXECD_ACCESS_TOKEN "
-        return prefix + shlex.join(argv)
 
     @staticmethod
     def _resolve_arg(
@@ -441,7 +421,7 @@ class SandboxRuntime:
 
     async def _stage_command(
         self,
-        job: _JobRecord,
+        job: Job,
         command: CommandSpec,
         *,
         workspace: str | None,
@@ -544,93 +524,6 @@ class SandboxRuntime:
             return out
         return None if out.return_code == 0 else Failure("UNPACK_FAILED", "setup", out.stderr)
 
-    async def _launch_detached_script(self, job: _JobRecord, script_path: str) -> Failure | None:
-        """detached 兼容路径：启动回执不明时不重跑；原生 ID 路径另按 #2352 等待原 launch。"""
-        launched = await self.client.exec(
-            job.resource,
-            f"setsid nohup bash {shlex.quote(script_path)} >/dev/null 2>&1 </dev/null &",
-            cwd="/tmp",
-            timeout=10.0,
-        )
-        if isinstance(launched, Failure):
-            return None
-        return None if launched.return_code == 0 else Failure("JOB_LAUNCH", "launch", launched.stderr)
-
-    async def _is_pid_alive(self, resource: ResourceHandle, pid: int, *, timeout: float) -> bool | Failure:
-        """探测后台作业主进程是否仍在运行。"""
-        out = await self.client.exec(
-            resource,
-            f"kill -0 {pid} 2>/dev/null",
-            cwd="/tmp",
-            timeout=min(timeout, 5.0),
-        )
-        if isinstance(out, Failure):
-            return out
-        return out.return_code == 0
-
-    async def _terminate_process_group(self, resource: ResourceHandle, pid: int, *, timeout: float) -> bool:
-        """向独立会话进程组发送 SIGTERM -> SIGKILL，并返回是否确认全组已退出。"""
-        kill_cmd: str = (
-            f"kill -TERM -- -{pid} 2>/dev/null || true; "
-            f"for i in {{1..20}}; do kill -0 -- -{pid} 2>/dev/null || exit 0; sleep 0.1; done; "
-            f"kill -KILL -- -{pid} 2>/dev/null || true; ! kill -0 -- -{pid} 2>/dev/null"
-        )
-        res = await self.client.exec(resource, kill_cmd, cwd="/tmp", timeout=timeout)
-        return not isinstance(res, Failure) and res.return_code == 0
-
-    async def _start_job(
-        self,
-        job: _JobRecord,
-        argv: Sequence[str],
-        *,
-        cwd: str,
-        env: Mapping[str, str],
-        timeout: float | None = None,
-    ) -> Failure | None:
-        if self._closing:
-            raise asyncio.CancelledError()
-        mk_err = await self._mkdir(
-            job.resource,
-            ("/private", "/private/jobs", job.directory),
-            mode="700",
-            code="JOB_LAUNCH",
-            phase="launch",
-        )
-        if isinstance(mk_err, Failure):
-            return mk_err
-
-        inner_cmd: str = self._wrap_shell_env(env, argv)
-        if self.sandbox_cfg.command_mode == "native":
-            assert isinstance(self.client, OpenSandboxClient)
-            commands = OpenSandboxCommands(self.client, job.resource, self.budgets.request)
-            # Keep the original launch before awaiting its ID. Never fall back
-            # to a shell launch if its response becomes unknown.
-            job.native = _NativeJob(
-                commands, asyncio.create_task(commands.start_command(inner_cmd, cwd, timeout or self.budgets.attempt))
-            )
-            result = await asyncio.shield(job.native.launch)
-            if isinstance(result, Failure):
-                return result
-            job.native.command_id = result
-            observation = current_observation()
-            if observation:
-                observation.emit("job_launched", job_id=job.id, native_command_id=result)
-            return None
-        script: str = (
-            "#!/bin/bash\n"
-            f"printf '%s' $$ > {shlex.quote(job.directory + '/pid.tmp')}\n"
-            f"mv {shlex.quote(job.directory + '/pid.tmp')} {shlex.quote(job.directory + '/pid')}\n"
-            f"(cd {shlex.quote(cwd)} || exit 125; {inner_cmd}) "
-            f"> {shlex.quote(job.directory + '/stdout')} 2> {shlex.quote(job.directory + '/stderr')}\n"
-            f"printf '%s' $? > {shlex.quote(job.directory + '/rc.tmp')}\n"
-            f"mv {shlex.quote(job.directory + '/rc.tmp')} {shlex.quote(job.directory + '/rc')}\n"
-        )
-        script_path: str = f"{job.directory}/job.sh"
-        up = await self.client.upload(job.resource, script_path, script.encode(), timeout=self.budgets.request)
-        if isinstance(up, Failure):
-            return up
-        return await self._launch_detached_script(job, script_path)
-
     @observed_phase("tools/stop", failure=Failure)
     async def _stop_jobs(self, *, timeout: float, kinds: set[JobKind] | None = None) -> Failure | None:
         try:
@@ -639,16 +532,8 @@ class SandboxRuntime:
                 for job in self._jobs:
                     if kinds is not None and job.kind not in kinds:
                         continue
-                    if job.native is not None:
-                        stopped = await self._stop_native(job, timeout=timeout)
-                        if isinstance(stopped, Failure):
-                            unconfirmed.append(job.id)
-                        continue
-                    pid_bytes = await self.client.download(job.resource, f"{job.directory}/pid", timeout=timeout)
-                    if not isinstance(pid_bytes, bytes):
-                        unconfirmed.append(job.id)
-                        continue
-                    if not await self._terminate_process_group(job.resource, int(pid_bytes), timeout=timeout):
+                    stopped = await job.stop(timeout)
+                    if isinstance(stopped, Failure):
                         unconfirmed.append(job.id)
                 return Failure("STOP_UNCONFIRMED", "stop", ",".join(unconfirmed)) if unconfirmed else None
         except TimeoutError:
@@ -656,7 +541,7 @@ class SandboxRuntime:
 
     async def _execute_job(
         self,
-        job: _JobRecord,
+        job: Job,
         argv: Sequence[str],
         *,
         cwd: str,
@@ -667,55 +552,13 @@ class SandboxRuntime:
         try:
             # This range owns launch, PID handoff, every poll and collection.
             async with asyncio.timeout(timeout):
-                started = await self._start_job(job, argv, cwd=cwd, env=env, timeout=timeout)
+                started = await job.start(argv, cwd=cwd, env=env, timeout=timeout)
                 if isinstance(started, Failure):
                     return started
-                if job.native is not None:
-                    rc = await self._wait_native(job)
-                    if isinstance(rc, Failure):
-                        return rc
-                else:
-                    async with asyncio.timeout(self.budgets.read_recovery):
-                        while True:
-                            raw_pid = await self.client.download(
-                                job.resource, job.directory + "/pid", timeout=self.budgets.request
-                            )
-                            if isinstance(raw_pid, bytes):
-                                try:
-                                    pid = int(raw_pid)
-                                except ValueError:
-                                    return Failure("JOB_LOST", "monitor", "invalid PID")
-                                break
-                            await asyncio.sleep(0.2)
-                    observer = _JobObserver(self, job)
-                    reason, rc, diagnostics = await observe_process(
-                        observer,
-                        pid=pid,
-                        timeout=timeout,
-                        recovery_timeout=self.budgets.read_recovery,
-                        poll_interval=0.5,
-                        retry_interval=0.5,
-                        rc_wait_timeout=5,
-                        rc_poll_interval=0.2,
-                        read_rc=observer.read_rc,
-                    )
-                    (self.ctx.output_dir / f"job-{job.id}.json").write_text(json.dumps(diagnostics))
-                    if rc is None:
-                        return Failure("JOB_TIMEOUT" if reason == "timeout" else "JOB_LOST", "monitor", reason)
-                    job.return_code = rc
-                files = {}
-                for name in outputs:
-                    path = name if name.startswith("/") else f"{job.directory}/results/{name}"
-                    content = await self.client.download(job.resource, path, timeout=self.budgets.request)
-                    if isinstance(content, Failure):
-                        return content
-                    if content is None:
-                        return Failure("RESULT_MISSING", "job", name)
-                    files[name] = content
-                    # Hand off evidence before a later download can fail or be
-                    # cancelled; the sandbox will still be deleted in either case.
-                    record_artifact(self.ctx.output_dir, job, name, content)
-                return rc, files
+                rc = await self._wait_job(job, timeout)
+                if isinstance(rc, Failure):
+                    return rc
+                return await job.collect(outputs)
         except TimeoutError:
             return Failure("JOB_TIMEOUT", "job", job.id)
 
@@ -735,7 +578,7 @@ class SandboxRuntime:
         if isinstance(staged, Failure):
             return staged
         argv, cwd, env = staged
-        started = await self._start_job(job, argv, cwd=cwd, env=env)
+        started = await job.start(argv, cwd=cwd, env=env, timeout=self.budgets.attempt)
         if isinstance(started, Failure):
             return started
         return await self._wait_service_ready(resource, port=port, ready=ready, cwd=cwd, env=env)
@@ -788,7 +631,7 @@ class SandboxRuntime:
                 if isinstance(endpoint, Failure):
                     return endpoint
 
-                probe_cmd: str = self._wrap_shell_env(env, ready)
+                probe_cmd: str = shell_command(env, ready)
                 while True:
                     res = await self.client.exec(
                         resource,
@@ -802,7 +645,7 @@ class SandboxRuntime:
         except TimeoutError:
             return Failure("SERVICE_NOT_READY", "service", resource.name)
 
-    async def _configure_worker_access(self, job: _JobRecord, workspace: str, tool_user: str) -> Failure | None:
+    async def _configure_worker_access(self, job: Job, workspace: str, tool_user: str) -> Failure | None:
         """按需创建受限工具用户、锁紧 0700 私有控制目录，并将公开工作区归属权授予工具用户。"""
         tool_home: str = self.tool_env.get("HOME", f"/home/{tool_user}")
         user_q: str = shlex.quote(tool_user)
@@ -818,7 +661,7 @@ class SandboxRuntime:
 
     async def _run_worker(
         self,
-        job: _JobRecord,
+        job: Job,
         workspace: PreparedWorkspace,
         instruction: str,
     ) -> ma.AgentReport | Failure:
@@ -908,7 +751,7 @@ class SandboxRuntime:
 
     async def _collect_worker_report(
         self,
-        job: _JobRecord,
+        job: Job,
         job_rc: int,
         *,
         res_path: str,
@@ -921,11 +764,7 @@ class SandboxRuntime:
             if isinstance(fatal_bytes, bytes):
                 diag_text: str = fatal_bytes.decode(errors="replace")
             else:
-                if job.native is not None:
-                    diag_text = repr(job.native.output)
-                else:
-                    err_bytes = await self.client.download(job.resource, f"{job.directory}/stderr", timeout=timeout)
-                    diag_text = err_bytes.decode(errors="replace") if isinstance(err_bytes, bytes) else repr(err_bytes)
+                diag_text = await job.diagnostic()
             diag_file: Path = self.ctx.output_dir / f"worker-{job.id}.fatal.txt"
             diag_file.write_text(f"exit={job_rc}\n{diag_text}")
             msg: str = f"WORKER_CRASH ({job.id}, exit={job_rc}); see {diag_file}"
@@ -971,7 +810,7 @@ class SandboxRuntime:
     @observe_job
     async def _run_job(
         self,
-        job: _JobRecord,
+        job: Job,
         argv: Sequence[str],
         *,
         cwd: str,
@@ -986,125 +825,33 @@ class SandboxRuntime:
         except asyncio.CancelledError as exc:
             cancelled = exc
         finally:
-            if job.native is not None and not job.native.terminal:
-                stopped, deferred = await finish_owned(asyncio.create_task(self._stop_native(job, timeout=10)))
-                if isinstance(stopped, BaseException):
-                    raise stopped
-                if isinstance(stopped, Failure):
-                    outcome = stopped
-                cancelled = cancelled or deferred
+            stopped, deferred = await finish_owned(asyncio.create_task(job.stop_on_exit(timeout=10)))
+            if isinstance(stopped, BaseException):
+                raise stopped
+            if isinstance(stopped, Failure):
+                outcome = stopped
+            cancelled = cancelled or deferred
         if cancelled is not None:
             raise cancelled
         assert outcome is not None
         return outcome
 
-    async def _wait_native(self, job: _JobRecord) -> int | Failure:
-        native = job.native
-        assert native is not None and native.command_id is not None
-        unknown_since: float | None = None
-        next_service_poll = 0.0
-        while True:
-            if monotonic() >= next_service_poll:
-                # A service can lose its container while the Agent's sandbox
-                # keeps generating. Observe its original command too, and stop
-                # this job only when the control plane confirms termination.
+    async def _wait_job(self, job: Job, timeout: float) -> int | Failure:
+        """Runtime owns service linkage; a Job only observes its own command."""
+        waiting = asyncio.create_task(job.wait(timeout))
+        try:
+            while True:
                 for service in self._jobs:
-                    watched = service.native
-                    if service.kind != "service" or watched is None or watched.terminal or watched.command_id is None:
+                    if service.kind != "service":
                         continue
-                    health = await watched.commands.get_command_status(watched.command_id)
-                    if isinstance(health, Failure) and health.code == "SANDBOX_TERMINATED":
-                        watched.terminal = True
-                        observation = current_observation()
-                        if observation:
-                            observation.emit(
-                                "job_finished",
-                                job_id=service.id,
-                                kind="service",
-                                sandbox_id=service.resource.id,
-                                native_command_id=watched.command_id,
-                                return_code=None,
-                                error=asdict(health),
-                            )
+                    health = await service.check_health()
+                    if isinstance(health, Failure):
+                        job_finished(self.ctx.output_dir, service, asdict(health))
                         return health
-                next_service_poll = monotonic() + 1.0
-            status = await native.commands.get_command_status(native.command_id)
-            if isinstance(status, Failure):
-                if status.code == "SANDBOX_TERMINATED":
-                    # Confirmed container termination stops its tools as well;
-                    # preserve the cause instead of replacing it during stop.
-                    native.terminal = True
-                    return status
-                unknown_since = unknown_since or monotonic()
-                if monotonic() - unknown_since >= self.budgets.read_recovery:
-                    return status
-            else:
-                unknown_since = None
-                if status["running"] is False:
-                    native.terminal = True
-                    rc = status["return_code"]
-                    if type(rc) is not int:
-                        return Failure("EXIT_CODE_MISSING", "job", native.command_id)
-                    # Preserve the observed exit even if logs or requested
-                    # artifacts fail to arrive after the command has ended.
-                    job.return_code = rc
-                    output = await native.commands.get_command_output(native.command_id)
-                    if isinstance(output, Failure):
-                        return output
-                    native.output = output
-                    for stream, content in output.items():
-                        (self.ctx.output_dir / f"job-{job.id}.{stream}").write_text(content)
-                    return rc
-            await asyncio.sleep(0.2)
-
-    @observed_phase("tools/stop_native", failure=Failure)
-    async def _stop_native(self, job: _JobRecord, *, timeout: float) -> Failure | None:
-        native = job.native
-        assert native is not None
-        if native.terminal:
-            return None
-        try:
-            async with asyncio.timeout(timeout):
-                command_id = native.command_id or await asyncio.shield(native.launch)
-                if isinstance(command_id, Failure):
-                    return command_id
-                native.command_id = command_id
-                await native.commands.interrupt_command(command_id)
-                while True:
-                    status = await native.commands.get_command_status(command_id)
-                    if isinstance(status, Failure) and status.code == "SANDBOX_TERMINATED":
-                        native.terminal = True
-                        return None
-                    if not isinstance(status, Failure) and status["running"] is False:
-                        native.terminal = True
-                        return None
-                    await asyncio.sleep(0.2)
-        except TimeoutError:
-            return Failure("STOP_UNCONFIRMED", "stop", job.id)
-
-
-class _JobObserver:
-    """Adapt narrow platform I/O to the existing #2333 observation policy."""
-
-    def __init__(self, runtime: SandboxRuntime, job: _JobRecord) -> None:
-        self.runtime = runtime
-        self.job = job
-
-    async def is_pid_running(self, pid: int) -> bool:
-        result = await self.runtime._is_pid_alive(self.job.resource, pid, timeout=self.runtime.budgets.request)
-        if isinstance(result, Failure):
-            raise httpx.RemoteProtocolError(result.detail)
-        return result
-
-    async def read_rc(self) -> int | None:
-        result = await self.runtime.client.download(
-            self.job.resource, self.job.directory + "/rc", timeout=self.runtime.budgets.request
-        )
-        if isinstance(result, Failure):
-            raise httpx.RemoteProtocolError(result.detail)
-        if result is None:
-            return None
-        try:
-            return int(result)
-        except ValueError as exc:
-            raise httpx.RemoteProtocolError("invalid exit code") from exc
+                done, _ = await asyncio.wait({waiting}, timeout=1.0)
+                if done:
+                    return waiting.result()
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)

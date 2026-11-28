@@ -2,6 +2,8 @@
 
 本模块用进程独立的 JSONL 记录关联 Attempt、CPU Trial、沙箱、作业、模型请求与训练准入。统计按唯一 `(run_id, session_id)` 计数，保留过滤前的结果；执行、解题、准入、过期和清理使用各自的分母。
 
+诊断出口只对序列化与写入的 TypeError/ValueError/OSError 有限降级，每个目录输出一次有界日志；业务计算和异常保持原样。Span/Attempt 的上下文始终在退出时恢复，进入失败也不遗留父关系。规范 Job 事实和每份已下载产物在到达时保存；worker 可选 metadata 不参与核心报告合法性或评分。对应公开回归为 `test_rollout_observability.py` 和 Runtime 的已知 rc/部分产物用例。
+
 ```mermaid
 flowchart LR
     A["父端 Attempt / TITO / 准入"] --> E["每进程 JSONL"]

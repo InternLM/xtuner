@@ -28,3 +28,13 @@ PYTHONPATH="$PWD/plugins" pytest --confcutdir=tests/plugins tests/plugins/mini_a
 - 配置 `tool_user` 后使用 worker 自带 Python 设置 `no_new_privs`、切换用户并启动工具，首轮模型调用前检查身份和工作区可写。CLI 的公开配置置于该用户可读的独立 HOME；模型密钥与 worker 控制文件保留在 `/private`。
 
 worker 成功输出只证明沙箱内执行已收口；模型会话结算、私有验证器投放、真实任务评分和资源删除由宿主 Runtime 负责。
+
+## 协议契约与回归
+
+- `protocol.py` 是标准库边界。worker wire 只接受 Submitted/MaxTurns/ContextLimit、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
+- 采样映射按实际上游协议选择，Responses 先转换为 Chat。Anthropic 将显式布尔 enable_thinking 映射为原生 thinking，覆盖 CLI 默认；无法表达的显式模板设置明确拒绝。未指定时保留协议语义。
+- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。
+- `/v1/messages/count_tokens` 使用同一鉴权、模型/会话身份、版本头和模板；绕过生成锁、失败锁存、采样覆写和 ID/trace 记录。上游失败原样返回，未知路径404。
+- `test_protocol.py` 验证 `python -S` 和坏 wire；`test_bridge.py` 验证完整回复与计数隔离；`tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出。
+
+CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。

@@ -104,6 +104,32 @@ def record_artifact(output_dir: Path, job, name: str, content: bytes) -> None:
         job.artifact_errors[name] = f"{type(exc).__name__}: {exc}"
 
 
+def job_finished(output_dir: Path, job, error) -> None:
+    observation = current_observation()
+    if observation is None:
+        return
+    paths = {
+        name + "_path": str(path) if path.is_file() else None
+        for name, path in {
+            "stdout": output_dir / f"job-{job.id}.stdout",
+            "stderr": output_dir / f"job-{job.id}.stderr",
+            "diagnostic": output_dir / f"job-{job.id}.json",
+        }.items()
+    }
+    observation.emit(
+        "job_finished",
+        job_id=job.id,
+        kind=job.kind,
+        sandbox_id=job.resource.id,
+        native_command_id=job.command_id,
+        return_code=job.return_code,
+        error=error,
+        artifact_paths=job.artifact_paths,
+        artifact_errors=job.artifact_errors,
+        **paths,
+    )
+
+
 def observe_job(fn):
     @functools.wraps(fn)
     async def run(self, job, *args, **kwargs):
@@ -124,23 +150,6 @@ def observe_job(fn):
             error = exception_fields(exc)
             raise
         finally:
-            paths = {
-                name + "_path": str(path) if path.is_file() else None
-                for name, path in {
-                    "stdout": self.ctx.output_dir / f"job-{job.id}.stdout",
-                    "stderr": self.ctx.output_dir / f"job-{job.id}.stderr",
-                    "diagnostic": self.ctx.output_dir / f"job-{job.id}.json",
-                }.items()
-            }
-            observation.emit(
-                "job_finished",
-                **identity,
-                native_command_id=job.native.command_id if job.native else None,
-                return_code=job.return_code,
-                error=error,
-                artifact_paths=job.artifact_paths,
-                artifact_errors=job.artifact_errors,
-                **paths,
-            )
+            job_finished(self.ctx.output_dir, job, error)
 
     return run

@@ -27,3 +27,15 @@ flowchart LR
 - 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾，再关闭 RolloutController 的后端、SessionServer 与代理路由，最后断开 Ray；重复信号不会跳过清理。训练异常优先保留，独立关闭失败仍对外报错。
 
 宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。
+
+## 维护接缝与验证
+
+| 模块 | 成功保证 / 预期失败 | 所有权、取消与公开测试 |
+| --- | --- | --- |
+| `sandbox_client.py` | 外部 JSON/形状错误返回 SANDBOX_RESPONSE_INVALID；创建429返回 RESOURCE_RATE_LIMITED；未知状态不当作 Failed | 只解释平台，创建/清理由 Runtime 登记；`test_sandbox_runtime_v3.py` 的 readiness、创建、删除与控制面用例 |
+| `jobs.py` | 一次启动，保留原回执与已知 rc；日志和产物失败不抹去 rc；坏 PID 返回 Failure | 只拥有单命令，不持有 Runtime/Controller/Store。取消仍等待原 ID，中断后确认终态；Runtime 的 late ID、重复取消、部分产物和真实 shell 用例 |
+| `sandbox_runtime.py` | 启动/等待/收集共用阶段预算；明确服务容器失败才联动终止主命令；评分前停止工具并结算模型 | 拥有全部资源和服务政策，cleanup 独立；`test_trial_ray.py`、`test_session_finish_integration.py`、Runtime 服务 OOM/临时503 用例 |
+| `loop.py` / `attempt.py` | Runner 的 None 表示服务端顺序，空列表不等价；终态区分 ContextLimit、MaxTurns、AgentTimeout、单轮 length | 父端负责 Trial 终态与兜底结算；冷却在原 Trial 收尾后、释放槽前，无创建重试；`test_direct_session_contracts.py`、`test_sandbox_agent_loop_v3.py` |
+| `observation.py` | 消费规范 Job/worker 事实，rc 与产物即时保留，不重新执行或裁决评分 | 可选 metadata 降级不影响核心报告；`test_rollout_observability.py` 和 Runtime 部分产物用例 |
+
+平台字段变化主要修改 client；服务联动政策修改 Runtime；新增命令后端在构造处选择一次，Runtime 不读取实现私有字段。导入检查识别相对路径和重导出；动态构造和真实执行仍由行为测试保证。

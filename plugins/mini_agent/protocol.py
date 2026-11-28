@@ -140,7 +140,7 @@ def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
             ids = data.get("observed_request_ids")
             if not isinstance(ids, list) or any(not isinstance(rid, str) or not rid for rid in ids):
                 raise ValueError("observed_request_ids must be a list of nonempty strings")
-            result = AgentReport(**data)
+            result: AgentReport | Failure = AgentReport(**data)
         else:
             if any(not isinstance(data.get(key), str) for key in ("code", "phase", "detail")):
                 raise ValueError("failure fields must be strings")

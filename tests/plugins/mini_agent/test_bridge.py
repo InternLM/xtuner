@@ -104,6 +104,34 @@ def request(url, **limits):
     )
 
 
+@pytest.mark.parametrize("template", [{}, {"unsupported": True}])
+def test_anthropic_preserves_unspecified_thinking_and_rejects_unrepresentable_template(template):
+    from dataclasses import replace
+
+    from mini_agent import Failure
+
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            return web.json_response({"id": "native", "type": "message", "stop_reason": "end_turn"})
+
+        async with model_server(model, "/v1/messages") as url:
+            req = request(url)
+            req = replace(req, model=replace(req.model, template=template))
+            async with SessionBridge(req, "anthropic") as bridge:
+                reply = await bridge.generate({"messages": [], "thinking": {"type": "disabled"}})
+                if template:
+                    assert isinstance(reply, Failure) and reply.code == "PROTOCOL_UNSUPPORTED"
+                    assert calls == [] and bridge.observed_request_ids == []
+                else:
+                    assert isinstance(reply, dict)
+                    assert calls[0]["thinking"] == {"type": "disabled"}
+
+    asyncio.run(scenario())
+
+
 def test_chat_enforces_experiment_settings_and_observes_only_completed_response():
     async def scenario():
         calls = []

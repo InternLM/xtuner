@@ -128,6 +128,40 @@ def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("phase", ["upload", "delete", "command"])
+@pytest.mark.parametrize("body", ["{", "[]", '{"ok": "true"}'])
+def test_gateway_malformed_operation_response_is_explicit_failure(tmp_path, phase, body):
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import EnvGatewayClient
+
+    async def scenario():
+        async def platform(req):
+            return web.Response(text=body, content_type="application/json")
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            client = EnvGatewayClient(
+                SandboxConfig(backend="env_gateway", endpoint=url, project="test", credential_file=str(key))
+            )
+            handle = ResourceHandle("main", "known", url=url + "/env?token=public-test")
+            try:
+                if phase == "upload":
+                    result = await client.upload(handle, "/tmp/test", b"test", timeout=1)
+                elif phase == "delete":
+                    result = await client.delete(handle.id, timeout=1)
+                else:
+                    result = await client.exec(handle, "true", cwd="/tmp", timeout=1)
+                assert isinstance(result, Failure)
+                assert result.code in {"SANDBOX_RESPONSE_INVALID", "COMMAND_UNKNOWN"}
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("failure_mode", ["missing", "http_error", "cancelled"])
 def test_verify_retains_partial_artifacts_when_later_download_fails(tmp_path, failure_mode):
     from mini_agent import Failure
