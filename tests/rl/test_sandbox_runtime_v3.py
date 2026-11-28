@@ -384,7 +384,7 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
                     if part.name == "metadata":
                         uploads.append(json.loads(await part.read())["path"])
                 return web.json_response({"ok": True})
-            if req.path.endswith("/command"):
+            if req.method == "POST" and req.path.endswith("/command"):
                 body = await req.json()
                 event = (
                     {"type": "init", "text": "native-id", "timestamp": 0}
@@ -512,7 +512,7 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
         launches, deleted, events = [], [], []
 
         async def platform(req):
-            if req.path.endswith("/command"):
+            if req.method == "POST" and req.path.endswith("/command"):
                 body = await req.json()
                 if body.get("background"):
                     launches.append(body)
@@ -522,8 +522,8 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
                 else:
                     event = {"type": "execution_complete", "timestamp": 0}
                 return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
-            if req.path.endswith("/interrupt"):
-                assert req.path.endswith("/original-id/interrupt")
+            if req.method == "DELETE" and req.path.endswith("/command"):
+                assert req.query["id"] == "original-id"
                 events.append("interrupt")
                 interrupted.set()
                 return web.Response(status=204)
@@ -691,7 +691,7 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
             if req.path.endswith("/files/upload"):
                 await req.read()
                 return web.json_response({"ok": True})
-            if req.path.endswith("/command"):
+            if req.method == "POST" and req.path.endswith("/command"):
                 data = await req.json()
                 if data.get("background"):
                     launched = True
@@ -703,7 +703,7 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
             if "/command/status/" in req.path:
                 polls.append(req.path)
                 return web.Response(status=409, text=captured["calls"][2]["body"])
-            if req.path.endswith("/interrupt"):
+            if req.method == "DELETE" and req.path.endswith("/command"):
                 interrupts.append(req.path)
                 return web.Response(status=409)
             if req.path.endswith("/ping"):
@@ -744,5 +744,137 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
         assert cleanup["remaining_ids"] == [] and cleanup["errors"] == []
         report = read_report(tmp_path)
         assert report["resources"]["runtime_failures"]["by_cause"] == {"OOMKilled": 1}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("service_failed", [True, False])
+def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_unknown(tmp_path, service_failed):
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import cmd
+    from xtuner.v1.rl.observability import Observation, read_report
+
+    captured = json.loads(
+        (Path(__file__).parent / "fixtures/opensandbox/service_oom_while_main_running.json").read_text()
+    )
+    service = next(item for item in captured if item["resource_name"] == "task-server")
+    main = next(item for item in captured if item["resource_name"] == "main")
+
+    async def scenario():
+        launched, deleted, interrupted = [], set(), []
+        main_polls = 0
+
+        async def platform(req):
+            nonlocal main_polls
+            if req.path.endswith("/files/upload"):
+                await req.read()
+                return web.json_response({"ok": True})
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if "/endpoints/" in req.path:
+                return web.json_response({"endpoint": "/service"})
+            if req.method == "POST" and req.path.endswith("/command"):
+                body = await req.json()
+                if body.get("background"):
+                    kind = "service" if service["sandbox_id"] in req.path else "main"
+                    launched.append(kind)
+                    event = {"type": "init", "text": kind + "-command", "timestamp": 0}
+                else:
+                    event = {"type": "execution_complete", "timestamp": 0}
+                return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
+            if "/command/status/service-command" in req.path:
+                return web.Response(status=503, text="inactive route")
+            if "/command/status/main-command" in req.path:
+                main_polls += 1
+                running = not interrupted and (service_failed or main_polls < 2)
+                return web.json_response({"running": running, "exit_code": None if running else 7})
+            if req.method == "DELETE" and req.path.endswith("/command"):
+                interrupted.append("main" if main["sandbox_id"] in req.path else "service")
+                return web.Response(status=204)
+            if req.path.endswith("/logs"):
+                return web.Response(text="command output")
+            if req.method == "POST":
+                body = await req.json()
+                resource = service if body["image"]["uri"] == "service-image" else main
+                return web.json_response({"id": resource["sandbox_id"]})
+            if req.method == "DELETE":
+                deleted.add(req.path.rsplit("/", 1)[-1])
+                return web.Response(status=204)
+            sid = req.path.rsplit("/", 1)[-1]
+            if sid in deleted:
+                return web.Response(status=404)
+            if sid == service["sandbox_id"] and "main" in launched and service_failed:
+                return web.json_response({"state": service["state"], "status": service["status"]})
+            return web.json_response({"state": "running"})
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        observation = Observation(tmp_path / "observability", {"run_id": "service-oom", "session_id": "attempt-1"})
+        async with platform_server(platform) as url:
+            with observation.activate():
+                async with SandboxRuntime(
+                    ctx=context(tmp_path, verifier=0.8, read_recovery=300, cleanup=1),
+                    sandbox_cfg=SandboxConfig(
+                        endpoint=url, project="test", credential_file=str(key), command_mode="native"
+                    ),
+                    default_resources=ResourceSpec(),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as sb:
+                    resource = await sb.acquire("task-server", image="service-image")
+                    endpoint = await sb.start_service(resource, command=cmd("service"), port=9111, ready=["ready"])
+                    assert not isinstance(endpoint, Failure), endpoint
+                    resource = await sb.acquire("main", image="main-image")
+                    result = await sb.verify(resource, command=cmd("main"), outputs=[])
+                    if service_failed:
+                        assert isinstance(result, Failure) and result.code == "SANDBOX_TERMINATED", result
+                        assert service["sandbox_id"] in result.detail and "OOMKilled" in result.detail
+                    else:
+                        assert result.return_code == 7 and result.files == {}, result
+        assert launched == ["service", "main"]
+        assert deleted == {service["sandbox_id"], main["sandbox_id"]}
+        assert interrupted == (["main"] if service_failed else [])
+        cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+        assert cleanup["remaining_ids"] == [] and cleanup["errors"] == []
+        failures = read_report(tmp_path)["resources"]["runtime_failures"]
+        assert failures["confirmed"] == int(service_failed)
+        assert failures["by_resource_name"] == ({"task-server": 1} if service_failed else {})
+
+    asyncio.run(scenario())
+
+
+def test_native_interrupt_uses_execd_delete_command_contract(tmp_path):
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient, OpenSandboxCommands
+
+    async def scenario():
+        calls = []
+
+        async def platform(req):
+            calls.append((req.method, req.path, dict(req.query)))
+            # Execd's generated SDK operation uses DELETE /command?id=...;
+            # the unused adapter constant names a nonexistent POST endpoint.
+            if req.method == "DELETE" and req.path.endswith("/proxy/44772/command"):
+                assert req.query["id"] == "26a7fb50efc7409e832534e043b7960c"
+                return web.Response(status=200)
+            return web.Response(status=404)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            client = OpenSandboxClient(
+                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+            )
+            try:
+                commands = OpenSandboxCommands(client, ResourceHandle("main", "owned-main", token="exec-token"), 1)
+                assert await commands.interrupt_command("26a7fb50efc7409e832534e043b7960c") is None
+            finally:
+                await client.aclose()
+        assert calls == [
+            ("DELETE", "/v1/sandboxes/owned-main/proxy/44772/command", {"id": "26a7fb50efc7409e832534e043b7960c"})
+        ]
 
     asyncio.run(scenario())

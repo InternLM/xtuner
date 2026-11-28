@@ -494,6 +494,7 @@ class OpenSandboxCommands:
                                 observation.emit(
                                     "sandbox_failed",
                                     sandbox_id=self.handle.id,
+                                    resource_name=self.handle.name,
                                     native_command_id=command_id,
                                     state="failed",
                                     reason=reason,
@@ -527,8 +528,9 @@ class OpenSandboxCommands:
 
     async def interrupt_command(self, command_id: str) -> Failure | None:
         response = await self.client._req(
-            "POST",
-            self.path + "/command/" + quote(command_id, safe="") + "/interrupt",
+            "DELETE",
+            self.path + "/command",
+            params={"id": command_id},
             headers=self.headers,
             timeout=min(5.0, self.request_seconds),
         )

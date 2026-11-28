@@ -1012,7 +1012,32 @@ class SandboxRuntime:
         native = job.native
         assert native is not None and native.command_id is not None
         unknown_since: float | None = None
+        next_service_poll = 0.0
         while True:
+            if monotonic() >= next_service_poll:
+                # A service can lose its container while the Agent's sandbox
+                # keeps generating. Observe its original command too, and stop
+                # this job only when the control plane confirms termination.
+                for service in self._jobs:
+                    watched = service.native
+                    if service.kind != "service" or watched is None or watched.terminal or watched.command_id is None:
+                        continue
+                    health = await watched.commands.get_command_status(watched.command_id)
+                    if isinstance(health, Failure) and health.code == "SANDBOX_TERMINATED":
+                        watched.terminal = True
+                        observation = current_observation()
+                        if observation:
+                            observation.emit(
+                                "job_finished",
+                                job_id=service.id,
+                                kind="service",
+                                sandbox_id=service.resource.id,
+                                native_command_id=watched.command_id,
+                                return_code=None,
+                                error=asdict(health),
+                            )
+                        return health
+                next_service_poll = monotonic() + 1.0
             status = await native.commands.get_command_status(native.command_id)
             if isinstance(status, Failure):
                 if status.code == "SANDBOX_TERMINATED":

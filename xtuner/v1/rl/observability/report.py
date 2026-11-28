@@ -307,8 +307,15 @@ def summarize(
             artifacts["indexed_jobs"] += "artifact_paths" in job
             artifacts["recorded_files"] += len(job.get("artifact_paths", {}))
             artifacts["write_failures"] += len(job.get("artifact_errors", {}))
+        resource_names = {item["sandbox_id"]: item["resource_name"] for item in row["resources"]}
         runtime_failures.extend(
-            {"run_id": key[0], "session_id": key[1], **data} for data in row["runtime_failures"].values()
+            {
+                "run_id": key[0],
+                "session_id": key[1],
+                "resource_name": data.get("resource_name") or resource_names.get(data["sandbox_id"], "unknown"),
+                **data,
+            }
+            for data in row["runtime_failures"].values()
         )
         summary = row["http_summary"]
         summarized += summary is not None
@@ -385,6 +392,7 @@ def summarize(
             "cleanup": {"attempts": dict(cleanup_attempts), "resources": dict(cleanup_resources)},
             "runtime_failures": {
                 "confirmed": len(runtime_failures),
+                "by_resource_name": dict(Counter(item["resource_name"] for item in runtime_failures)),
                 "by_cause": dict(
                     Counter("OOMKilled" if "OOMKilled" in item["reason"] else "Failed" for item in runtime_failures)
                 ),
