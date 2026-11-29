@@ -113,7 +113,8 @@ class MiniSweEnvironment(LocalEnvironment):
         # The host supplies the task's complete environment before deploying
         # control code. Never reconstruct it from the SDK's private HOME/PATH.
         self.tool_env = dict(os.environ if tool_env is None else tool_env)
-        self.config.env.update(self.tool_env)
+        # Like the native executor, profile settings override the task baseline.
+        self.config.env = self.tool_env | self.config.env
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         command = action.get("command", "")

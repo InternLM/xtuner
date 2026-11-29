@@ -49,7 +49,9 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
             body = await req.json()
             calls.append(body)
             command = (
-                "printf actual-tool > marker" if len(calls) == 1 else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+                "printf actual-tool > marker; printf '%s\\n' \"$PAGER\" > pager"
+                if len(calls) == 1
+                else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
             )
             return web.json_response(
                 {
@@ -85,7 +87,7 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
                 HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
                 ModelSettings(url, "attempt-1", "test", {"temperature": 1.0}, SequenceLimits(4096, 4096, 100)),
                 HarnessLimits(30, 5, command_seconds=2, max_turns=turns),
-                tool_env=dict(os.environ),
+                tool_env={**os.environ, "PAGER": "task-pager"},
             )
             request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
             request_file.write_text(json.dumps(asdict(req)))
@@ -111,6 +113,7 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
             assert report.terminal == terminal
             assert report.observed_request_ids == [f"turn-{i + 1}" for i in range(expected_calls)]
             assert (tmp_path / "marker").read_text() == "actual-tool"
+            assert (tmp_path / "pager").read_text().strip() == "cat"
             assert len(calls) == expected_calls
             assert all(call["max_tokens"] == 100 and call["session_id"] == "attempt-1" for call in calls)
             assert not (tmp_path / "fatal.txt").exists()

@@ -21,7 +21,7 @@ class _MiniSweDriverConfig(TypedDict):
     tool_env: dict[str, str]
     agent: JsonObject
     model: JsonObject
-    environment: dict[str, str | int]
+    environment: JsonObject
 
 
 class _MiniSweRunResult(TypedDict, total=False):
@@ -48,7 +48,7 @@ class MiniSweHarness(HarnessAdapter):
         )
         cfg_path: Path = ctx.work_dir / "mini_swe_config.json"
         out_path: Path = ctx.work_dir / "mini_swe_output.json"
-        env_cfg: dict[str, str | int] = {"cwd": ctx.workspace}
+        env_cfg: JsonObject = {**profile["environment"], "cwd": ctx.workspace}
         if ctx.limits.command_seconds is not None:
             env_cfg["timeout"] = max(1, int(ctx.limits.command_seconds))
 
