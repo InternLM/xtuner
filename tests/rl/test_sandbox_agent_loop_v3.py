@@ -52,17 +52,10 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
     from test_sandbox_runtime_v3 import platform_server
 
     from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
-        RESULT_DIR,
-        WORKSPACE,
-        AttemptCtx,
-        Budgets,
-        SandboxAgentLoopConfig,
-        SandboxConfig,
-        SandboxRunnerConfig,
-        TaskInput,
-        cmd,
-    )
+    from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, TaskInput
+    from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
+    from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
+    from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
     async def scenario():
         calls = []

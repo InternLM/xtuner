@@ -457,7 +457,7 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
 def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_tokenizer, tmp_path):
     from mini_agent import ModelSettings, SequenceLimits
 
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import AttemptCtx, Budgets
+    from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets
 
     async def scenario():
         @ray.remote(num_cpus=0, num_gpus=0)
@@ -491,17 +491,10 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
     from sandbox_http_fixture import SandboxPlatform
     from test_sandbox_runtime_v3 import platform_server
 
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
-        RESULT_DIR,
-        WORKSPACE,
-        AttemptCtx,
-        Budgets,
-        SandboxConfig,
-        SandboxRunnerConfig,
-        TaskInput,
-        cmd,
-    )
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.trial_ray import dispatch_attempt
+    from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, TaskInput
+    from xtuner.v1.rl.mini_agent_loop.execution import dispatch_attempt
+    from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
+    from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
     async def scenario():
         calls = []

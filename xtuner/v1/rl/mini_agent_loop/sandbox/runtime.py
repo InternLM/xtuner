@@ -16,25 +16,21 @@ from uuid import uuid4
 import mini_agent as ma
 from mini_agent import Failure
 
-from xtuner.v1.rl.observability import current_observation, observed_phase
-from xtuner.v1.rl.utils.async_utils import finish_owned
-
-from .attempt import (
+from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, ResourceSpec, resolve_resources
+from xtuner.v1.rl.mini_agent_loop.observation import job_finished, observe_job, worker_report
+from xtuner.v1.rl.mini_agent_loop.sandbox.client import EnvGatewayClient, OpenSandboxClient, make_sandbox_client
+from xtuner.v1.rl.mini_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from xtuner.v1.rl.mini_agent_loop.sandbox.types import (
     AgentResult,
-    AttemptCtx,
-    Budgets,
     CmdArg,
     CommandSpec,
     GradeEvidence,
     PreparedWorkspace,
     ResourceHandle,
-    ResourceSpec,
     SandboxConfig,
-    resolve_resources,
 )
-from .jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
-from .observation import job_finished, observe_job, worker_report
-from .sandbox_client import EnvGatewayClient, OpenSandboxClient, make_sandbox_client
+from xtuner.v1.rl.observability import current_observation, observed_phase
+from xtuner.v1.rl.utils.async_utils import finish_owned
 
 
 logger = logging.getLogger(__name__)
@@ -706,9 +702,7 @@ class SandboxRuntime:
             limits=ma.HarnessLimits(
                 agent_seconds=self.budgets.agent,
                 request_seconds=(
-                    self.budgets.model_request
-                    if self.budgets.model_request is not None
-                    else self.budgets.request
+                    self.budgets.model_request if self.budgets.model_request is not None else self.budgets.request
                 ),
                 command_seconds=self.budgets.command,
                 max_turns=self.max_turns,

@@ -13,12 +13,12 @@ from typing import Literal, Mapping, Sequence, TypeAlias
 import httpx
 from mini_agent import Failure
 
+from xtuner.v1.rl.mini_agent_loop.attempt import Budgets
+from xtuner.v1.rl.mini_agent_loop.observation import record_artifact
+from xtuner.v1.rl.mini_agent_loop.sandbox.client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands
+from xtuner.v1.rl.mini_agent_loop.sandbox.process_monitor import observe_process
+from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
 from xtuner.v1.rl.observability import current_observation, observed_phase
-
-from .attempt import Budgets, ResourceHandle
-from .observation import record_artifact
-from .process_monitor import observe_process
-from .sandbox_client import EnvGatewayClient, OpenSandboxClient, OpenSandboxCommands
 
 
 JobKind: TypeAlias = Literal["setup", "service", "agent", "grader"]

@@ -4,9 +4,9 @@
 
 | 修改主题 | 契约与测试入口 |
 | --- | --- |
-| 平台报文、错误与资源状态 | [Trial README](xtuner/v1/rl/agent_loop/sandbox_agent_loop/README.md)；`sandbox_client.py`、`test_sandbox_runtime_v3.py` |
+| 平台报文、错误与资源状态 | [Trial README](xtuner/v1/rl/mini_agent_loop/README.md)；`sandbox/client.py`、`test_sandbox_runtime_v3.py` |
 | 命令生命周期 | 同一 README；`jobs.py`、Runtime 公开行为测试 |
-| 服务失败联动与评分屏障 | 同一 README；`sandbox_runtime.py`、服务 OOM 和 Session finish 测试 |
+| 服务失败联动与评分屏障 | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试 |
 | CLI、模板、worker wire | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试 |
 | 诊断、统计与增量产物 | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py` |
 

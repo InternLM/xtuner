@@ -36,14 +36,8 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
-    AttemptOutcome,
-    AttemptRunner,
-    AttemptRunnerConfig,
-    Budgets,
-    SandboxAgentLoopConfig,
-    TaskInput,
-)
+from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig, Budgets, TaskInput
+from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
 
 
 def model_reply():

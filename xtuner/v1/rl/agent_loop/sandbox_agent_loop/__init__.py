@@ -1,4 +1,4 @@
-"""Public rollout configuration; legacy Lagent components load on demand."""
+"""Legacy Lagent runtime; native Agents use xtuner.v1.rl.mini_agent_loop."""
 
 from importlib import import_module
 
@@ -36,30 +36,6 @@ _EXPORTS = {
     "StageRecord": "schemas",
     "StageResult": "schemas",
     "StageStatus": "schemas",
-    "SandboxAgentLoop": "loop",
-    "SandboxAgentLoopConfig": "loop",
-    "ResourceSpec": "attempt",
-    "TaskInput": "attempt",
-    "resolve_resources": "attempt",
-    "Budgets": "attempt",
-    "AttemptCtx": "attempt",
-    "AttemptOutcome": "attempt",
-    "AttemptRunner": "attempt",
-    "AttemptRunnerConfig": "attempt",
-    "SandboxConfig": "attempt",
-    "ResourceHandle": "attempt",
-    "TASK_DIR": "attempt",
-    "RESULT_DIR": "attempt",
-    "WORKSPACE": "attempt",
-    "PUBLIC_DIR": "attempt",
-    "CommandSpec": "attempt",
-    "cmd": "attempt",
-    "service_url": "attempt",
-    "GradeEvidence": "attempt",
-    "AgentResult": "attempt",
-    "PreparedWorkspace": "attempt",
-    "SandboxRunnerConfig": "sandbox_runner",
-    "SandboxRunner": "sandbox_runner",
 }
 __all__ = list(_EXPORTS)
 

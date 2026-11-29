@@ -55,23 +55,28 @@ for name in graph:
         for dep in reachable(name):
             if dep.split(".")[0] in {"xtuner", "ray", "torch"}:
                 errors.append(f"{name}: worker depends on training runtime: {dep}")
-prefix = "xtuner.v1.rl.agent_loop.sandbox_agent_loop."
-for dep in reachable(prefix + "jobs"):
+prefix = "xtuner.v1.rl.mini_agent_loop."
+for name in graph:
+    if name.startswith(prefix):
+        for dep in reachable(name):
+            if dep.startswith("xtuner.v1.rl.agent_loop.sandbox_agent_loop") or dep.startswith("lagent"):
+                errors.append(f"Native Agent imports a legacy runtime: {name} -> {dep}")
+for dep in reachable(prefix + "sandbox.jobs"):
     if dep in {
-        prefix + "sandbox_runtime",
+        prefix + "sandbox.runtime",
         prefix + "loop",
         "xtuner.v1.rl.rollout.controller",
         "xtuner.v1.rl.rollout.trace_store",
     }:
         errors.append(f"Job depends on its owner: {dep}")
 for dep in reachable(prefix + "loop"):
-    if dep.startswith("mini_agent.harnesses") or dep == prefix + "sandbox_client":
+    if dep.startswith("mini_agent.harnesses") or dep == prefix + "sandbox.client":
         errors.append(f"Loop imports a concrete adapter: {dep}")
 for name in ("xtuner.v1.rl.observability.events", prefix + "observation"):
     for dep in reachable(name):
         if dep in {
-            prefix + "sandbox_runtime",
-            prefix + "sandbox_client",
+            prefix + "sandbox.runtime",
+            prefix + "sandbox.client",
             prefix + "loop",
             "xtuner.v1.rl.rollout.controller",
             "xtuner.v1.rl.rollout.trace_store",

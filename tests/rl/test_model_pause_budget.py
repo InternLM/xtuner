@@ -25,8 +25,9 @@ from test_session_finish_integration import (  # noqa: F401
     session_actor,
 )
 
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop import AttemptCtx, Budgets, ResourceSpec, SandboxConfig
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_runtime import SandboxRuntime
+from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, ResourceSpec
+from xtuner.v1.rl.mini_agent_loop.sandbox.runtime import SandboxRuntime
+from xtuner.v1.rl.mini_agent_loop.sandbox.types import SandboxConfig
 
 
 @pytest.mark.parametrize("model_budget", [None, 6])

@@ -11,7 +11,7 @@ import ray
 from mini_agent import ModelSettings, SequenceLimits
 from ray.util import get_current_placement_group
 
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
+from xtuner.v1.rl.mini_agent_loop.attempt import (
     AttemptCtx,
     AttemptOutcome,
     AttemptRunner,
@@ -19,7 +19,7 @@ from xtuner.v1.rl.agent_loop.sandbox_agent_loop import (
     Budgets,
     TaskInput,
 )
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.trial_ray import dispatch_attempt
+from xtuner.v1.rl.mini_agent_loop.execution import dispatch_attempt
 
 
 class RecordingRunner(AttemptRunner):

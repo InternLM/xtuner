@@ -2,7 +2,23 @@
 
 import json
 
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceSpec, TaskInput, resolve_resources
+from xtuner.v1.rl.mini_agent_loop.attempt import ResourceSpec, TaskInput, resolve_resources
+
+
+def test_native_loop_import_does_not_load_legacy_runtime():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import xtuner.v1.rl.mini_agent_loop.loop; "
+            "assert not any(name.startswith(('lagent', 'xtuner.v1.rl.agent_loop.sandbox_agent_loop')) "
+            "for name in sys.modules)",
+        ],
+        check=True,
+    )
 
 
 def test_task_json_preserves_identity_and_merges_per_field_resources():

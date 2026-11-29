@@ -17,15 +17,22 @@ from pydantic import Field
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
 from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.mini_agent_loop.attempt import (
+    AttemptCtx,
+    AttemptOutcome,
+    AttemptRunnerConfig,
+    Budgets,
+    SerializedTaskInput,
+    TaskInput,
+)
+from xtuner.v1.rl.mini_agent_loop.observation import execution_result, observe_attempt
 from xtuner.v1.rl.observability import admission, current_observation, observed_phase
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
-from .attempt import AttemptCtx, AttemptOutcome, AttemptRunnerConfig, Budgets, SerializedTaskInput, TaskInput
-from .observation import execution_result, observe_attempt
-from .trial_ray import dispatch_attempt
+from .execution import dispatch_attempt
 
 
 class TraceData(TypedDict):

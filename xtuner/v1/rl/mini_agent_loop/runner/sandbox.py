@@ -7,25 +7,26 @@ from typing import Generic, cast
 import mini_agent as ma
 from mini_agent import Failure
 
-from xtuner.v1.rl.observability import observed_phase
-from xtuner.v1.rl.observability.sandbox_http import observe_sandbox_http
-
-from .attempt import (
+from xtuner.v1.rl.mini_agent_loop.attempt import (
     AttemptCtx,
     AttemptOutcome,
     AttemptRunner,
     AttemptRunnerConfig,
+    ResourceSpec,
+    SerializedResourceSpec,
+    TaskInput,
+)
+from xtuner.v1.rl.mini_agent_loop.sandbox.runtime import SandboxRuntime
+from xtuner.v1.rl.mini_agent_loop.sandbox.types import (
     DefaultMainInput,
     DefaultTaskData,
     DefaultVerifierInput,
     GradeDecoder,
     OptsT,
-    ResourceSpec,
     SandboxConfig,
-    SerializedResourceSpec,
-    TaskInput,
 )
-from .sandbox_runtime import SandboxRuntime
+from xtuner.v1.rl.observability import observed_phase
+from xtuner.v1.rl.observability.sandbox_http import observe_sandbox_http
 
 
 class SandboxRunnerConfig(AttemptRunnerConfig, Generic[OptsT]):

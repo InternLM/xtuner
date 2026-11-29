@@ -11,7 +11,7 @@ import httpx
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "xtuner/v1/rl/agent_loop/sandbox_agent_loop/process_monitor.py"
+SOURCE = ROOT / "xtuner/v1/rl/mini_agent_loop/sandbox/process_monitor.py"
 spec = importlib.util.spec_from_file_location("tested_monitor", SOURCE)
 monitor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(monitor)

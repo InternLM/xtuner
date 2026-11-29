@@ -13,10 +13,10 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 from mini_agent import Failure, JsonObject, JsonValue
 
+from xtuner.v1.rl.mini_agent_loop.attempt import ResourceSpec
+from xtuner.v1.rl.mini_agent_loop.sandbox.types import GatewayCluster, ResourceHandle, SandboxConfig
 from xtuner.v1.rl.observability import current_observation, observed_phase
 from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, command_status_observation
-
-from .attempt import GatewayCluster, ResourceHandle, ResourceSpec, SandboxConfig
 
 
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]

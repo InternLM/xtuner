@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop import AttemptOutcome, AttemptRunner, AttemptRunnerConfig
+from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig
 
 
 class SignalTrial(AttemptRunner):

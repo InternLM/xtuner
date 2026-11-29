@@ -1,0 +1,53 @@
+# Sandbox Trial 执行
+
+新接口以 `TaskInput` 表达任务，以可序列化的 `AttemptRunnerConfig` 构造完整 Trial。调用方从符号所属模块显式导入；本包不加载旧Lagent Runner或schemas，也不在根入口聚合所有层的对象。
+
+| 职责 | 模块 |
+| --- | --- |
+| 训练Loop、准入及轨迹交接 | `xtuner.v1.rl.mini_agent_loop.loop` |
+| 共同任务、资源与Runner契约 | `.attempt` |
+| 独立CPU任务与父端所有权 | `.execution` |
+| 默认线性Runner | `.runner.sandbox` |
+| 平台契约、生命周期与I/O | `.sandbox.types`、`.sandbox.runtime`、`.sandbox.jobs`、`.sandbox.client` |
+
+旧链路继续使用 `agent_loop.sandbox_agent_loop` 自己的Runner和Ray适配，不重导出新接口；历史冻结源码保持原样。
+
+```mermaid
+flowchart LR
+    A["TaskInput 与 AttemptCtx"] --> B["独立 CPU Ray task"]
+    B --> C["Runner：服务与工作区准备"]
+    C --> D["worker 与工具树收尾"]
+    D --> E["模型会话结算"]
+    E --> F["私有验证与原始评分"]
+    F --> G["资源删除及 cleanup.json"]
+```
+
+- `SandboxRunnerConfig` 适用于标准线性流程，任务配方提供 `decode_grade`；复杂任务可以覆盖 `run_task`。资源按字段合并：样本配置优先，其余来自任务集默认值。
+- `dispatch_attempt(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问输入和输出路径。
+- `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
+- 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
+- `Budgets.model_request` 控制 worker 单次模型 HTTP 的总等待，包含换权期间的准入等待和后端生成；未指定时沿用 `request`。长训练批次应覆盖这两个服务端预算之和，平台命令、文件和状态 RPC 继续使用 `request`。公开真实 worker/Bridge/SessionServer 回归见 `test_model_pause_budget.py`。
+- 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
+- `run_agent` 成功返回前停止工具、调用 `AttemptCtx.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
+- 门控服务按请求 ID 原子提交真实 token、logprob、权重版本和 MoE 路由。`RolloutTraceStore.export_session(sid, observed_request_ids)` 只导出已观测分支，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
+- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用，相同文本的独立生成通过请求 ID 区分。
+- `SandboxAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Runner、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
+- 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
+- EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
+- SessionServer 按请求模板构造真实 token，只向 TraceStore 提交本轮 delta/response；父链、请求 ID 序列由 Store 唯一组装。导出时正常的观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
+- 分支 RolloutState 先接管共享引用，再释放 Store 会话。组过滤按独立 session 计数，默认至少 2 次有效 Attempt 且奖励有变化；多个叶分支不会增加独立尝试数量。
+- 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾，再关闭 RolloutController 的后端、SessionServer 与代理路由，最后断开 Ray；重复信号不会跳过清理。训练异常优先保留，独立关闭失败仍对外报错。
+
+宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。
+
+## 维护接缝与验证
+
+| 模块 | 成功保证 / 预期失败 | 所有权、取消与公开测试 |
+| --- | --- | --- |
+| `sandbox_client.py` | 外部 JSON/形状错误返回 SANDBOX_RESPONSE_INVALID；创建429返回 RESOURCE_RATE_LIMITED；未知状态不当作 Failed | 只解释平台，创建/清理由 Runtime 登记；`test_sandbox_runtime_v3.py` 的 readiness、创建、删除与控制面用例 |
+| `jobs.py` | 一次启动，保留原回执与已知 rc；日志和产物失败不抹去 rc；坏 PID 返回 Failure | 只拥有单命令，不持有 Runtime/Controller/Store。取消仍等待原 ID，中断后确认终态；Runtime 的 late ID、重复取消、部分产物和真实 shell 用例 |
+| `sandbox_runtime.py` | 启动/等待/收集共用阶段预算；明确服务容器失败才联动终止主命令；评分前停止工具并结算模型 | 拥有全部资源和服务政策，cleanup 独立；`test_trial_ray.py`、`test_session_finish_integration.py`、Runtime 服务 OOM/临时503 用例 |
+| `loop.py` / `attempt.py` | Runner 的 None 表示服务端顺序，空列表不等价；终态区分 ContextLimit、MaxTurns、AgentTimeout、单轮 length | 父端负责 Trial 终态与兜底结算；冷却在原 Trial 收尾后、释放槽前，无创建重试；`test_direct_session_contracts.py`、`test_sandbox_agent_loop_v3.py` |
+| `observation.py` | 消费规范 Job/worker 事实，rc 与产物即时保留，不重新执行或裁决评分 | 可选 metadata 降级不影响核心报告；`test_rollout_observability.py` 和 Runtime 部分产物用例 |
+
+平台字段变化主要修改 client；服务联动政策修改 Runtime；新增命令后端在构造处选择一次，Runtime 不读取实现私有字段。导入检查识别相对路径和重导出；动态构造和真实执行仍由行为测试保证。
