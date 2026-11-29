@@ -482,7 +482,9 @@ def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_toke
     asyncio.run(scenario())
 
 
-def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_upload(cpu_ray_and_tokenizer, tmp_path):
+def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_upload(
+    cpu_ray_and_tokenizer, tmp_path, isolated_worker_python
+):
     import json
     import sys
     from pathlib import Path
@@ -596,7 +598,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
                         harness=HarnessSpec(
                             "mini_swe",
-                            python=sys.executable,
+                            python=isolated_worker_python,
                             options={"prompt_profile": "default"},
                             env={"PYTHONPATH": str(plugins)},
                         ),

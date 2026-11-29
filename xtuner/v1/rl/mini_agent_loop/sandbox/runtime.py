@@ -58,6 +58,7 @@ class SandboxRuntime:
         tool_user: str | None,
         tool_env: dict[str, str],
         fail_fast_on_worker_crash: bool = False,
+        tool_env_command: Sequence[str] = ("env", "-0"),
     ) -> None:
         self.ctx: AttemptCtx = ctx
         ctx.output_dir.mkdir(parents=True, exist_ok=True)
@@ -69,6 +70,7 @@ class SandboxRuntime:
         self.max_turns: int | None = max_turns
         self.tool_user: str | None = tool_user
         self.tool_env: dict[str, str] = dict(tool_env)
+        self.tool_env_command = tuple(tool_env_command)
         self.fail_fast_on_worker_crash: bool = fail_fast_on_worker_crash
         self.client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(sandbox_cfg, ctx.session_id)
         if sandbox_cfg.command_mode == "native" and not isinstance(self.client, OpenSandboxClient):
@@ -700,13 +702,41 @@ class SandboxRuntime:
             return init_out
         return None if init_out.return_code == 0 else Failure("WORKER_SETUP_FAILED", "worker", init_out.stderr)
 
-    async def _run_worker(
+    async def _capture_tool_environment(self, workspace: PreparedWorkspace) -> dict[str, str] | Failure:
+        """Read the task image's environment before SDK installation or private HOME.
+
+        The recipe selects its task environment explicitly. Use a direct client
+        read so full environment values never become stdout artifacts or logs;
+        shell_command removes the platform exec token before the capture.
+        """
+        result = await self.client.exec(
+            workspace.resource,
+            shell_command({}, self.tool_env_command),
+            cwd=workspace.path,
+            timeout=self.budgets.request,
+        )
+        if isinstance(result, Failure):
+            return result
+        if result.return_code:
+            return Failure("TOOL_ENVIRONMENT_FAILED", "prepare", result.stderr[-2000:])
+        try:
+            environment = dict(entry.split("=", 1) for entry in result.stdout.split("\0") if entry)
+        except ValueError as exc:
+            return Failure("TOOL_ENVIRONMENT_INVALID", "prepare", str(exc))
+        return {**environment, **self.tool_env, "PWD": workspace.path}
+
+    async def _prepare_worker_files(
         self,
         job: Job,
         workspace: PreparedWorkspace,
         instruction: str,
-    ) -> ma.AgentReport | Failure:
-        """准备私有目录（及可选降权用户）与请求文件，运行 mini_agent.worker 并收集报告。"""
+        tool_environment: dict[str, str],
+    ) -> tuple[str, str, str] | Failure:
+        """Deploy the offline runtime and private credentials/request once.
+
+        The task environment is already captured. Private model keys remain
+        file-backed and are never part of the environment supplied to tools.
+        """
         res: ResourceHandle = workspace.resource
         if self.harness.runtime_archive is not None:
             installed = await self._unpack_bundle(res, self.harness.runtime_archive, self.harness.runtime_dir)
@@ -753,7 +783,7 @@ class SandboxRuntime:
                 max_turns=self.max_turns,
             ),
             tool_user=self.tool_user,
-            tool_env=self.tool_env,
+            tool_env=tool_environment,
         )
         req_path: str = f"{job.directory}/request.json"
         res_path: str = f"{job.directory}/result.json"
@@ -767,10 +797,26 @@ class SandboxRuntime:
         if isinstance(up_req, Failure):
             return up_req
 
+        return req_path, res_path, fatal_path
+
+    async def _run_worker(
+        self,
+        job: Job,
+        workspace: PreparedWorkspace,
+        instruction: str,
+    ) -> ma.AgentReport | Failure:
+        environment = await self._capture_tool_environment(workspace)
+        if isinstance(environment, Failure):
+            return environment
+        prepared = await self._prepare_worker_files(job, workspace, instruction, environment)
+        if isinstance(prepared, Failure):
+            return prepared
+        req_path, res_path, fatal_path = prepared
         job_out = await self._run_job(
             job,
             (
                 self.harness.python,
+                "-I",
                 "-m",
                 "mini_agent.worker",
                 "--request",

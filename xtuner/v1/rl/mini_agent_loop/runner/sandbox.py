@@ -38,6 +38,8 @@ class SandboxRunnerConfig(AttemptRunnerConfig, Generic[OptsT]):
     max_turns: int | None = 300
     tool_user: str | None = None  # None=免降权直接运行（默认）；安全任务可显式设为 "agent-tools"
     tool_env: dict[str, str] | None = None
+    # Capture in the image before any SDK/control variables are injected.
+    tool_env_command: tuple[str, ...] = ("env", "-0")
     fail_fast_on_worker_crash: bool = False  # 默认 False：单样本 Worker 崩溃转 Failure，不炸停整场多机训练
 
     def build(self) -> SandboxRunner[OptsT]:
@@ -75,6 +77,7 @@ class SandboxRunner(AttemptRunner, Generic[OptsT]):
             max_turns=self.cfg.max_turns,
             tool_user=self.cfg.tool_user,
             tool_env=self.tool_env,
+            tool_env_command=self.cfg.tool_env_command,
             fail_fast_on_worker_crash=self.cfg.fail_fast_on_worker_crash,
         ) as sb:
             return await self.run_task(task, sb)

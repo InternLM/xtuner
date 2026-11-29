@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -31,7 +30,9 @@ from xtuner.v1.rl.mini_agent_loop.sandbox.types import SandboxConfig
 
 
 @pytest.mark.parametrize("model_budget", [None, 6])
-def test_model_can_wait_for_publication_beyond_platform_rpc_budget(cpu_ray_and_tokenizer, tmp_path, model_budget):  # noqa: F811
+def test_model_can_wait_for_publication_beyond_platform_rpc_budget(  # noqa: F811
+    cpu_ray_and_tokenizer, tmp_path, model_budget, isolated_worker_python  # noqa: F811
+):  # noqa: F811
     async def scenario():
         arrived = asyncio.Event()
         calls = []
@@ -129,7 +130,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(cpu_ray_and_t
                         default_resources=ResourceSpec(),
                         harness=HarnessSpec(
                             "mini_swe",
-                            python=sys.executable,
+                            python=isolated_worker_python,
                             options={"prompt_profile": "default"},
                             env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
                         ),

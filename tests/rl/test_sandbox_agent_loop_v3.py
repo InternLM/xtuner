@@ -41,7 +41,9 @@ from test_session_finish_integration import (  # noqa: F401
         "context",
     ],
 )
-def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ray_and_tokenizer, tmp_path, mode):  # noqa: F811
+def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # noqa: F811
+    cpu_ray_and_tokenizer, tmp_path, mode, isolated_worker_python  # noqa: F811
+):  # noqa: F811
     import json
     import shlex
     import sys
@@ -211,7 +213,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(cpu_ra
                         sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
                         harness=HarnessSpec(
                             "mini_swe",
-                            python=sys.executable,
+                            python=isolated_worker_python,
                             options={"prompt_profile": "default"},
                             env={"PYTHONPATH": str(plugins)},
                         ),
