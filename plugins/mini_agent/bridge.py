@@ -58,6 +58,95 @@ def apply_template(body: JsonObject, template: dict, protocol: str) -> Failure |
     return None
 
 
+def prepare_generation_request(
+    req: WorkerRequest,
+    protocol: ProtocolName,
+    native_req: JsonObject,
+    history: dict,
+) -> JsonObject | Failure:
+    """Normalize the native protocol and apply experiment-owned sampling once."""
+    if not isinstance(native_req, dict):
+        return Failure("PROTOCOL_UNSUPPORTED", "bridge", "request body must be a JSON object")
+    body = responses_to_chat(native_req, history) if protocol == "responses" else dict(native_req)
+    if isinstance(body, Failure):
+        return body
+    for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
+        body.pop(key, None)
+    body.update(
+        model=req.model.name, session_id=req.model.session_id, stream=False, max_tokens=resolve_max_tokens(req.model)
+    )
+    upstream_protocol = "anthropic" if protocol == "anthropic" else "chat"
+    error = apply_template(body, req.model.template, upstream_protocol)
+    if error is not None:
+        return error
+    body.pop("stop_sequences", None)
+    for key, wire in _SAMPLING_FIELDS[upstream_protocol].items():
+        if key in req.model.sampling and req.model.sampling[key] is not None:
+            body[wire] = req.model.sampling[key]
+    return body
+
+
+async def forward_model_once(
+    http: httpx.AsyncClient,
+    body: JsonObject,
+    protocol: ProtocolName,
+    timeout: float,
+) -> httpx.Response | Failure:
+    """One upstream request shares its total HTTP budget; no generation replay."""
+    try:
+        async with asyncio.timeout(timeout):
+            return await http.post(
+                "/v1/messages" if protocol == "anthropic" else "/v1/chat/completions",
+                json=body,
+                headers={"anthropic-version": "2023-06-01"} if protocol == "anthropic" else {},
+                timeout=timeout,
+            )
+    except (httpx.HTTPError, TimeoutError) as exc:
+        return Failure("MODEL_REQUEST_FAILED", "model", type(exc).__name__)
+
+
+def decode_generation_reply(
+    response: httpx.Response, protocol: ProtocolName
+) -> JsonObject | Failure | ContextLimitReached:
+    """Only complete replies with real request IDs may enter the observed history."""
+    if response.status_code == 400 and _CONTEXT_LIMIT.search(response.text):
+        return ContextLimitReached()
+    try:
+        response.raise_for_status()
+        reply = response.json()
+        if isinstance(reply, dict) and reply.get("error") and _CONTEXT_LIMIT.search(response.text):
+            return ContextLimitReached()
+        if not isinstance(reply, dict) or reply.get("error") or reply.get("type") == "error":
+            raise ValueError("upstream error payload")
+        if protocol == "anthropic":
+            complete = reply.get("stop_reason") in {"end_turn", "max_tokens", "tool_use", "stop_sequence"}
+        else:
+            choices = reply.get("choices")
+            complete = bool(choices) and all(
+                c.get("finish_reason") in {"stop", "length", "tool_calls"} for c in choices
+            )
+        if not complete:
+            raise ValueError("upstream response has no complete terminal")
+        if not isinstance(reply.get("id"), str) or not reply["id"]:
+            raise ValueError("upstream response missing request id")
+        return reply
+    except (httpx.HTTPStatusError, ValueError, TypeError, AttributeError) as exc:
+        return Failure("MODEL_REQUEST_FAILED", "model", str(exc))
+
+
+def encode_protocol_error(reply: Failure | ContextLimitReached, protocol: ProtocolName) -> web.Response:
+    """Keep native Chat and Messages error shapes without involving token counts."""
+    if isinstance(reply, ContextLimitReached):
+        status, code = 400, "context_length_exceeded"
+    else:
+        status = 400 if reply.code.startswith("PROTOCOL_") else 502
+        code = reply.code.lower()
+    error = {"message": reply.detail, "type": "invalid_request_error" if status == 400 else "api_error"}
+    if protocol == "anthropic":
+        return web.json_response({"type": "error", "error": error}, status=status)
+    return web.json_response({"error": {**error, "code": code}}, status=status)
+
+
 class SessionBridge:
     def __init__(self, req: WorkerRequest, protocol: ProtocolName, *, token: str | None = None) -> None:
         self.req = req
@@ -132,76 +221,19 @@ class SessionBridge:
         async with self.lock:
             if self.stop is not None:
                 return self.stop
-            if not isinstance(native_req, dict):
-                self.stop = Failure("PROTOCOL_UNSUPPORTED", "bridge", "request body must be a JSON object")
-                return self.stop
-            body = (
-                responses_to_chat(native_req, self.responses_history)
-                if self.protocol == "responses"
-                else dict(native_req)
-            )
+            body = prepare_generation_request(self.req, self.protocol, native_req, self.responses_history)
             if isinstance(body, Failure):
                 self.stop = body
                 return body
-            for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
-                body.pop(key, None)
-            body.update(
-                model=self.req.model.name,
-                session_id=self.req.model.session_id,
-                stream=False,
-                max_tokens=resolve_max_tokens(self.req.model),
-            )
-            upstream_protocol = "anthropic" if self.protocol == "anthropic" else "chat"
-            error = apply_template(body, self.req.model.template, upstream_protocol)
-            if error is not None:
-                self.stop = error
-                return error
-            wire_keys = _SAMPLING_FIELDS[upstream_protocol]
-            body.pop("stop_sequences", None)
-            for key, wire in wire_keys.items():
-                if key in self.req.model.sampling and self.req.model.sampling[key] is not None:
-                    body[wire] = self.req.model.sampling[key]
-            try:
-                async with asyncio.timeout(self.req.limits.request_seconds):
-                    response = await self.http.post(
-                        "/v1/messages" if self.protocol == "anthropic" else "/v1/chat/completions",
-                        json=body,
-                        headers={"anthropic-version": "2023-06-01"} if upstream_protocol == "anthropic" else {},
-                        timeout=self.req.limits.request_seconds,
-                    )
-            except (httpx.HTTPError, TimeoutError) as exc:
-                self.stop = Failure("MODEL_REQUEST_FAILED", "model", type(exc).__name__)
-                return self.stop
-            if response.status_code == 400 and _CONTEXT_LIMIT.search(response.text):
-                self.stop = ContextLimitReached()
-                return self.stop
-            try:
-                response.raise_for_status()
-                reply = response.json()
-                if isinstance(reply, dict) and reply.get("error") and _CONTEXT_LIMIT.search(response.text):
-                    self.stop = ContextLimitReached()
-                    return self.stop
-                if not isinstance(reply, dict) or reply.get("error") or reply.get("type") == "error":
-                    raise ValueError("upstream error payload")
-                if self.protocol == "anthropic":
-                    complete = reply.get("stop_reason") in {"end_turn", "max_tokens", "tool_use", "stop_sequence"}
-                else:
-                    choices = reply.get("choices")
-                    complete = bool(choices) and all(
-                        c.get("finish_reason") in {"stop", "length", "tool_calls"} for c in choices
-                    )
-                if not complete:
-                    raise ValueError("upstream response has no complete terminal")
-                if not isinstance(reply.get("id"), str) or not reply["id"]:
-                    raise ValueError("upstream response missing request id")
-            except (httpx.HTTPStatusError, ValueError, TypeError, AttributeError) as exc:
-                self.stop = Failure("MODEL_REQUEST_FAILED", "model", str(exc))
-                return self.stop
+            response = await forward_model_once(self.http, body, self.protocol, self.req.limits.request_seconds)
+            reply = response if isinstance(response, Failure) else decode_generation_reply(response, self.protocol)
+            if isinstance(reply, (Failure, ContextLimitReached)):
+                self.stop = reply
+                return reply
             self.observed_request_ids.append(reply["id"])
             if self.protocol == "responses":
                 response, history = chat_to_responses(reply, body["messages"])
-                # Responses instructions are per request, not inherited through
-                # previous_response_id (unlike ordinary conversation messages).
+                # Responses instructions apply only to the current request.
                 self.responses_history[reply["id"]] = history[1:] if native_req.get("instructions") else history
                 return response
             return reply
@@ -264,17 +296,8 @@ class SessionBridge:
                     reply = self.stop
             else:
                 reply = await self.generate(payload)
-            if isinstance(reply, ContextLimitReached):
-                error = {"type": "invalid_request_error", "message": reply.detail}
-                if self.protocol == "anthropic":
-                    return web.json_response({"type": "error", "error": error}, status=400)
-                return web.json_response({"error": {**error, "code": "context_length_exceeded"}}, status=400)
-            if isinstance(reply, Failure):
-                status = 400 if reply.code.startswith("PROTOCOL_") else 502
-                error = {"message": reply.detail, "type": "invalid_request_error" if status == 400 else "api_error"}
-                if self.protocol == "anthropic":
-                    return web.json_response({"type": "error", "error": error}, status=status)
-                return web.json_response({"error": {**error, "code": reply.code.lower()}}, status=status)
+            if isinstance(reply, (Failure, ContextLimitReached)):
+                return encode_protocol_error(reply, self.protocol)
             if payload.get("stream"):
                 return web.Response(body=encode_sse(self.protocol, reply), content_type="text/event-stream")
             return web.json_response(reply)
