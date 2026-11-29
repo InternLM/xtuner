@@ -167,28 +167,8 @@ class SandboxRuntime:
         try:
             # 创建交接与所有删除共用一个范围，不逐项重新计时或分配剩余秒数。
             async with asyncio.timeout(self.budgets.cleanup):
-                in_flight = []
-                for e in self._creates.values():
-                    if e.task is None or e.task.done():
-                        continue
-                    if e.sandbox_id is not None:
-                        e.task.cancel()  # 已有 ID，不必继续等待 ready。
-                    else:
-                        in_flight.append(e.task)
-                if in_flight:
-                    await asyncio.wait(in_flight, timeout=self.budgets.create_rpc)
-                for task in creates:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*creates, return_exceptions=True)
-
-                # 并发删除，单个慢资源不占尽其他资源的清理机会。
-                deletions = {
-                    e.sandbox_id: asyncio.create_task(self.client.delete(e.sandbox_id, timeout=self.budgets.cleanup))
-                    for e in self._creates.values()
-                    if e.sandbox_id is not None
-                }
-                await asyncio.gather(*deletions.values(), return_exceptions=True)
+                await self._drain_pending_creates(creates)
+                await self._delete_known_resources(deletions)
         except TimeoutError:
             errors.append("sandbox cleanup timed out")
         finally:
@@ -204,6 +184,48 @@ class SandboxRuntime:
             except Exception as exc:
                 errors.append(f"aclose: {type(exc).__name__}: {exc}")
 
+        self._report_cleanup(deletions, errors)
+
+    async def _drain_pending_creates(self, creates) -> None:
+        """Wait for late IDs before deleting; never replay a creation POST.
+
+        Known IDs no longer need readiness polling. Unknown creations get only
+        their handoff budget inside the same outer cleanup deadline; cancelled
+        originals remain in the ledger for the unresolved-operation report.
+        """
+        in_flight = []
+        for e in self._creates.values():
+            if e.task is None or e.task.done():
+                continue
+            if e.sandbox_id is not None:
+                e.task.cancel()  # 已有 ID，不必继续等待 ready。
+            else:
+                in_flight.append(e.task)
+        if in_flight:
+            await asyncio.wait(in_flight, timeout=self.budgets.create_rpc)
+        for task in creates:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*creates, return_exceptions=True)
+
+    async def _delete_known_resources(self, deletions) -> None:
+        """Record every deletion task before awaiting the concurrent batch.
+
+        The caller owns this dictionary even if the outer deadline cancels this
+        wait, so partial receipts cannot disappear from the final cleanup facts.
+        """
+        # 并发删除，单个慢资源不占尽其他资源的清理机会。
+        deletions.update(
+            {
+                e.sandbox_id: asyncio.create_task(self.client.delete(e.sandbox_id, timeout=self.budgets.cleanup))
+                for e in self._creates.values()
+                if e.sandbox_id is not None
+            }
+        )
+        await asyncio.gather(*deletions.values(), return_exceptions=True)
+
+    def _report_cleanup(self, deletions, errors) -> None:
+        """Only confirmed deletes enter deleted_ids; client close cannot certify them."""
         confirmed: set[str] = set()
         for sid, task in deletions.items():
             if task.cancelled():
@@ -424,6 +446,19 @@ class SandboxRuntime:
         public_dir: str | None,
         services: Mapping[str, str],
     ) -> tuple[list[str], str, dict[str, str]] | Failure:
+        resolved = self.resolve_command(job, command, workspace=workspace, public_dir=public_dir, services=services)
+        failure = await self.stage_command_materials(job, command)
+        return failure if isinstance(failure, Failure) else resolved
+
+    def resolve_command(
+        self,
+        job: Job,
+        command: CommandSpec,
+        *,
+        workspace: str | None,
+        public_dir: str | None,
+        services: Mapping[str, str],
+    ) -> tuple[list[str], str, dict[str, str]] | Failure:
         task_dir: str = f"{job.directory}/task"
         result_dir: str = f"{job.directory}/results"
         raw_argv: list[CmdArg] = command["argv"]
@@ -466,6 +501,16 @@ class SandboxRuntime:
             for k, v in command["env"].items()
         }
 
+        return argv, cwd, env
+
+    async def stage_command_materials(self, job: Job, command: CommandSpec) -> Failure | None:
+        """Stage once after all RuntimeRefs resolve; failed uploads are not replayed.
+
+        Private grader callers still own the tool/model barrier before invoking
+        this method. It does not grant permission to upload private materials.
+        """
+        task_dir = f"{job.directory}/task"
+        result_dir = f"{job.directory}/results"
         all_dirs: list[str] = list(
             dict.fromkeys(
                 (
@@ -497,7 +542,7 @@ class SandboxRuntime:
             if isinstance(up, Failure):
                 return up
 
-        return argv, cwd, env
+        return None
 
     @observed_phase("runtime/upload_unpack", failure=Failure)
     async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
