@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from builtins import BaseExceptionGroup
 from contextlib import nullcontext
 from dataclasses import asdict
 from logging import Logger
@@ -30,9 +29,8 @@ from xtuner.v1.rl.observability import admission, current_observation, observed_
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
-from xtuner.v1.rl.utils.async_utils import finish_owned
 
-from .execution import dispatch_attempt
+from .execution import execute_attempt
 
 
 class TraceData(TypedDict):
@@ -143,7 +141,13 @@ class SandboxAgentLoop(AgentLoop):
             fatal_err: BaseException | None = None
             segments: list[RolloutState] = []
             try:
-                outcome = await self.execute_attempt(task, ctx)
+                outcome = await execute_attempt(
+                    self.config.runner_cfg,
+                    task,
+                    ctx,
+                    dispatch_mode=self.config.dispatch_mode,
+                    trial_cpus=self.config.trial_cpus,
+                )
                 # Preserve execution and score before a trace/pack rejection can
                 # turn the returned training sample into a Failure.
                 execution_result(outcome)
@@ -215,57 +219,6 @@ class SandboxAgentLoop(AgentLoop):
                 model_version_max=max(versions) if versions else None,
             )
         return exported
-
-    @observed_phase("dispatch/total", failure=Failure)
-    async def execute_attempt(self, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure:
-        """父端控制含排队的总超时；远程 Trial 终态后再完成父端兜底模型收尾。"""
-        work = asyncio.create_task(
-            dispatch_attempt(
-                self.config.runner_cfg,
-                task,
-                ctx,
-                dispatch_mode=self.config.dispatch_mode,
-                trial_cpus=self.config.trial_cpus,
-            )
-        )
-        timeout_result: Failure | None = None
-        outer_err: BaseException | None = None
-        try:
-            # 一次等待覆盖整个 Trial（含 Ray 排队），不在每次查询时重置总预算。
-            done, _ = await asyncio.wait({work}, timeout=ctx.budgets.attempt)
-            if work not in done:
-                timeout_result = Failure("ATTEMPT_TIMEOUT", "attempt", ctx.session_id)
-        except BaseException as exc:
-            outer_err = exc
-        finally:
-            if not work.done():
-                work.cancel()
-            # Ray 路径必须等原任务清理后才执行父端兜底退休；不能取消 ObjectRef 后立即丢弃它。
-            # worker 内 run_agent 已在判分前调用同一幂等 finish_session，正常路径仍有评前屏障。
-            model_close = asyncio.create_task(ctx.finish_session()) if self.config.dispatch_mode == "local" else None
-            work_res = await finish_owned(work)
-            if model_close is None:
-                model_close = asyncio.create_task(ctx.finish_session())
-            model_res = await finish_owned(model_close)
-
-        work_val: AttemptOutcome | Failure | BaseException = work_res[0]
-        work_cancel: asyncio.CancelledError | None = work_res[1]
-        model_val: None | BaseException = model_res[0]
-        model_cancel: asyncio.CancelledError | None = model_res[1]
-
-        errors: list[BaseException] = [
-            e for e in (outer_err, work_cancel, model_val, model_cancel) if isinstance(e, BaseException)
-        ]
-        if isinstance(work_val, BaseException):
-            # 若是超时或外层主动取消导致的内部 CancelledError，不重复包装为未知崩溃；其余异常原样保留。
-            if not isinstance(work_val, asyncio.CancelledError) or (timeout_result is None and outer_err is None):
-                errors.append(work_val)
-
-        if errors:
-            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("attempt cleanup failed", errors)
-        if timeout_result is not None:
-            return timeout_result
-        return cast(AttemptOutcome | Failure, work_val)
 
     async def generate_group(
         self,

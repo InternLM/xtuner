@@ -294,7 +294,10 @@ def asyncio_run(coro: Coroutine, loop: Optional[AbstractEventLoop] = None) -> An
 
 
 async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyncio.CancelledError | None]:
-    """受保护等待收尾协程：即使外层重复发送 CancelledError，也先等收尾跑完再还原取消信号。"""
+    """等待独占Future真实终态，重复取消不会打断原执行。
+
+    返回的第一个值属于原执行（结果或异常），第二个值属于等待期间的调用方取消；
+    调用方须在完成其他收尾后统一处理二者，不能把延后取消误当作原执行失败。"""
     deferred_cancel: asyncio.CancelledError | None = None
     while not task.done():
         try:

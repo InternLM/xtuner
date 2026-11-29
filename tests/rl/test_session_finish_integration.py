@@ -492,7 +492,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
     from test_sandbox_runtime_v3 import platform_server
 
     from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, TaskInput
-    from xtuner.v1.rl.mini_agent_loop.execution import dispatch_attempt
+    from xtuner.v1.rl.mini_agent_loop.execution import start_trial
     from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
     from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
@@ -634,7 +634,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         ModelSettings(url, sid, "test", {}, SequenceLimits(4096, 4096, 100)),
                         controller,
                     )
-                    outcome = await asyncio.wait_for(dispatch_attempt(cfg, task, ctx, trial_cpus=0.5), 30)
+                    outcome = await asyncio.wait_for(start_trial(cfg, task, ctx, trial_cpus=0.5), 30)
                     assert not isinstance(outcome, Failure), outcome
                     assert outcome.score == 1 and outcome.terminal == "Submitted"
                     assert len(outcome.observed_request_ids) == len(calls) == 2
