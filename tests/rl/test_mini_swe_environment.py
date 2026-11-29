@@ -12,6 +12,41 @@ pytest.importorskip("minisweagent")
 from mini_agent.harnesses.mini_swe_env import MiniSweEnvironment
 
 
+def test_task_environment_survives_control_injection_without_sdk_leakage(tmp_path, monkeypatch):
+    import os
+
+    task_path = tmp_path / "task-python"
+    task_path.mkdir()
+    (task_path / "task_dependency.py").write_text("value = 123\n")
+    baseline = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(task_path),
+        "CONDA_PREFIX": "/original/task",
+        "OMP_NUM_THREADS": "2",
+    }
+    monkeypatch.setenv("HOME", "/sdk/private")
+    monkeypatch.setenv("PYTHONPATH", "/sdk/packages")
+    monkeypatch.setenv("MINI_AGENT_CONTROL_ONLY", "private")
+    environment = MiniSweEnvironment(cwd=str(tmp_path), tool_env=baseline)
+    program = (
+        "import json,os,task_dependency; print(json.dumps({'home':os.environ['HOME'],"
+        "'pythonpath':os.environ['PYTHONPATH'],'prefix':os.environ['CONDA_PREFIX'],"
+        "'threads':os.environ['OMP_NUM_THREADS'],'value':task_dependency.value,"
+        "'leaked':'MINI_AGENT_CONTROL_ONLY' in os.environ}))"
+    )
+    result = environment.execute({"command": shlex.join([sys.executable, "-c", program])})
+    assert result["returncode"] == 0, result
+    assert json.loads(result["output"]) == {
+        "home": str(tmp_path),
+        "pythonpath": str(task_path),
+        "prefix": "/original/task",
+        "threads": "2",
+        "value": 123,
+        "leaked": False,
+    }
+
+
 def test_large_output_keeps_head_tail_and_finishes_command(tmp_path):
     env = MiniSweEnvironment(cwd=str(tmp_path), tool_user=None, tool_env={"TEST_TOOL_ENV": "present"})
     code = (

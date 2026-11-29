@@ -52,6 +52,7 @@ def restricted_argv(tool_user: str, env: Mapping[str, str], inner_argv: Sequence
     """以受限工具用户身份启动进程，隔离 /private 下的模型密钥与控制文件。"""
     return (
         sys.executable,
+        "-I",
         "-m",
         "mini_agent.tool_exec",
         tool_user,
@@ -163,7 +164,7 @@ class HarnessContext:
         return Invocation(
             argv=tuple(argv),
             cwd=self.workspace,
-            env={**os.environ, **self.env, **merged},
+            env={**self.env, **merged},
         )
 
 

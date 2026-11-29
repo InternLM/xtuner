@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import shutil
-import sys
 from dataclasses import asdict
 
 import pytest
@@ -29,7 +28,9 @@ from test_bridge import model_server
         ("codex", "codex", "/v1/chat/completions"),
     ],
 )
-def test_installed_cli_worker_uses_its_native_protocol_and_finishes(tmp_path, harness, binary, endpoint):
+def test_installed_cli_worker_uses_its_native_protocol_and_finishes(
+    tmp_path, harness, binary, endpoint, isolated_worker_python
+):
     executable = shutil.which(binary)
     if executable is None:
         pytest.skip(f"{binary} CLI is not installed")
@@ -99,11 +100,13 @@ def test_installed_cli_worker_uses_its_native_protocol_and_finishes(tmp_path, ha
                 ),
                 ModelSettings(url, "attempt", "actual-model", {}, SequenceLimits(16384, 16384, 100)),
                 HarnessLimits(45, 10, max_turns=2),
+                tool_env=dict(os.environ),
             )
             source, result = tmp_path / "request.json", tmp_path / "result.json"
             source.write_text(json.dumps(asdict(req)))
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
+                isolated_worker_python,
+                "-I",
                 "-m",
                 "mini_agent.worker",
                 "--request",

@@ -33,7 +33,7 @@ def test_worker_selects_registered_harnesses_only():
 @pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
 @pytest.mark.parametrize("repository_package", [None, "requests"])
 def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
-    tmp_path, turns, terminal, expected_calls, repository_package
+    tmp_path, turns, terminal, expected_calls, repository_package, isolated_worker_python
 ):
     if repository_package:
         # The task repository may share a name with a harness dependency.
@@ -85,11 +85,13 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
                 HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
                 ModelSettings(url, "attempt-1", "test", {"temperature": 1.0}, SequenceLimits(4096, 4096, 100)),
                 HarnessLimits(30, 5, command_seconds=2, max_turns=turns),
+                tool_env=dict(os.environ),
             )
             request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
             request_file.write_text(json.dumps(asdict(req)))
             process = await asyncio.create_subprocess_exec(
-                sys.executable,
+                isolated_worker_python,
+                "-I",
                 "-m",
                 "mini_agent.worker",
                 "--request",
@@ -117,7 +119,7 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel", "normal"])
-def test_worker_timeout_reaps_setsid_descendants_and_preserves_stderr(tmp_path, stop):
+def test_worker_timeout_reaps_setsid_descendants_and_preserves_stderr(tmp_path, stop, isolated_worker_python):
     import psutil
 
     async def scenario():
@@ -153,7 +155,8 @@ time.sleep(60)
             "MINI_AGENT_OBSERVABILITY": "1",
         }
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,
+            isolated_worker_python,
+            "-I",
             "-m",
             "mini_agent.worker",
             "--request",
@@ -231,7 +234,7 @@ def test_worker_startup_dependency_failure_writes_fatal_diagnostic(tmp_path):
     assert "ModuleNotFoundError" in fatal.read_text()
 
 
-def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp_path):
+def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp_path, isolated_worker_python):
     import subprocess
 
     binary = tmp_path / "failed-codex"
@@ -250,7 +253,8 @@ def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp
     request.write_text(json.dumps(asdict(req)))
     process = subprocess.run(
         [
-            sys.executable,
+            isolated_worker_python,
+            "-I",
             "-m",
             "mini_agent.worker",
             "--request",
@@ -271,7 +275,7 @@ def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp
     assert "actual child diagnostic" in failure.detail
 
 
-def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_path):
+def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_path, isolated_worker_python):
     from mini_agent import Failure
 
     async def scenario():
@@ -294,7 +298,8 @@ def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_pa
             request_file, result_file = tmp_path / "request.json", tmp_path / "result.json"
             request_file.write_text(json.dumps(asdict(req)))
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
+                isolated_worker_python,
+                "-I",
                 "-m",
                 "mini_agent.worker",
                 "--request",

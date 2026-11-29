@@ -64,11 +64,11 @@ class HarnessLimits:
 @dataclass(frozen=True)
 class HarnessSpec:
     module: Literal["mini_swe", "claude_code", "codex", "opencode"]
-    python: str = "/opt/mini-agent/bin/python"
+    python: str = "/opt/mini-agent-runtime/bin/python3.11"
     options: dict[str, JsonScalar] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
     runtime_archive: str | None = None
-    runtime_dir: str = "/opt/mini-agent"
+    runtime_dir: str = "/opt/mini-agent-runtime"
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,7 @@ class WorkerRequest:
     model: ModelSettings
     limits: HarnessLimits
     tool_user: str | None = None
+    # Complete task environment captured before control/SDK variables are injected.
     tool_env: dict[str, str] = field(default_factory=dict)
 
     @classmethod

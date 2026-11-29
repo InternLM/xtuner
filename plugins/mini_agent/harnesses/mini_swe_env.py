@@ -32,6 +32,11 @@ class _ToolOutput:
 
 
 def _capture(command: str, cwd: str, env: dict[str, str], timeout: int) -> _ToolOutput:
+    """Drain bounded UTF-8 head/tail output under one command deadline.
+
+    Full pipes must not block the child, and an escaped writer cannot extend an
+    expired deadline. Truncation changes diagnostic length, never the exit code.
+    """
     # Match text=True's UTF-8 replacement and universal newline handling even
     # when a multibyte character or CRLF pair crosses an OS read boundary.
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), translate=True)
@@ -105,17 +110,19 @@ class MiniSweEnvironment(LocalEnvironment):
     def __init__(self, *, tool_user: str | None = None, tool_env: dict[str, str] | None = None, **kwargs: Any):
         super().__init__(**kwargs)
         self.tool_user = tool_user
-        self.tool_env = dict(tool_env or {})
-        if tool_user is None:
-            self.config.env.update(self.tool_env)
+        # The host supplies the task's complete environment before deploying
+        # control code. Never reconstruct it from the SDK's private HOME/PATH.
+        self.tool_env = dict(os.environ if tool_env is None else tool_env)
+        self.config.env.update(self.tool_env)
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         command = action.get("command", "")
+        execution_env = self.tool_env | self.config.env
         if self.tool_user is not None:
             command = shlex.join(
                 restricted_argv(
                     self.tool_user,
-                    self.tool_env,
+                    execution_env,
                     ("bash", "--noprofile", "--norc", "-c", command),
                 )
             )
@@ -125,7 +132,7 @@ class MiniSweEnvironment(LocalEnvironment):
             captured = _capture(
                 command,
                 cwd or self.config.cwd or os.getcwd(),
-                os.environ | self.config.env,
+                execution_env,
                 timeout or self.config.timeout,
             )
             output = {
