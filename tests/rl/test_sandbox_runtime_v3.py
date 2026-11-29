@@ -40,6 +40,38 @@ def context(path, **budgets):
     )
 
 
+def test_platform_rpc_uses_requested_deadline_beyond_httpx_default(tmp_path):
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient
+
+    async def scenario():
+        async def platform(req):
+            await req.read()
+            # Exercise the real former 20s deadline, within the caller's 25s.
+            await asyncio.sleep(20.2 if req.method == "POST" else 0.2)
+            return web.Response(body=b"complete")
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            client = OpenSandboxClient(
+                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "rpc-budget"
+            )
+            try:
+                handle = ResourceHandle("main", "test-id", token="exec-token")
+                uploaded = await client.upload(handle, "/tmp/request", b"payload", timeout=25)
+                assert uploaded is None
+                # A larger HTTP allowance must still respect a short RPC budget.
+                downloaded = await client.download(handle, "/tmp/request", timeout=0.02)
+                assert isinstance(downloaded, Failure) and downloaded.code == "SANDBOX_IO"
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("backend", ["opensandbox", "env_gateway"])
 @pytest.mark.parametrize("invalid", ["json", "array", "field"])
 def test_malformed_readiness_is_failure_and_known_resource_is_deleted(tmp_path, backend, invalid):

@@ -83,6 +83,9 @@ class OpenSandboxClient:
                     headers=headers,
                     params=params,
                     files=files,
+                    # The caller's total RPC budget owns cancellation; HTTPX's
+                    # client default must not impose an earlier read deadline.
+                    timeout=None,
                 )
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {path}: {type(exc).__name__}")
