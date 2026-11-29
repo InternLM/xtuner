@@ -8,6 +8,7 @@ from torch import Tensor
 from typing_extensions import Annotated
 
 from xtuner.v1.optim import AdamW, Muon, Optimizer, SwapAdamW
+from xtuner.v1.optim.muon import muon_state_bytes
 from xtuner.v1.utils import get_logger
 
 
@@ -109,6 +110,13 @@ class MuonConfig(OptimConfig):
     swap_optimizer: Annotated[
         bool, Parameter(help="Keep Muon momentum and AdamW momentum and variance in pinned host memory")
     ] = False
+    swap_optimizer_bytes: Annotated[
+        Optional[int],
+        Parameter(
+            help="With swap_optimizer, keep on the host only the state of the largest parameters until it adds up "
+            "to at least this many bytes; the rest stays on the device. None keeps all of it on the host"
+        ),
+    ] = None
     moe_gate_up_joint: Annotated[
         bool,
         Parameter(help="Orthogonalize each expert's fused gate and up projections as one matrix (default: two)"),
@@ -315,7 +323,14 @@ class MuonConfig(OptimConfig):
             remainder_strategy=self.remainder_strategy,
             muon_split_sizes=muon_split_sizes,
             swap_optimizer=self.swap_optimizer,
+            swap_optimizer_bytes=self.swap_optimizer_bytes,
         )
+        if self.swap_optimizer and dist.get_rank() == 0:
+            # Each rank's own share: the budget applies to the local shards.
+            params = [(group["algorithm"], p) for group in optimizer.param_groups for p in group["params"]]
+            on_host = sum(muon_state_bytes(p, algo) for algo, p in params if optimizer.keeps_state_on_host(p))
+            total = sum(muon_state_bytes(p, algo) for algo, p in params)
+            logger.info(f"Optimizer state in pinned host memory: {on_host / 2**30:.2f} GiB of {total / 2**30:.2f} GiB")
 
         return optimizer
 

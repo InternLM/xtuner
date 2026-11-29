@@ -29,6 +29,10 @@ def _get_bool_env(name: str, default: bool = False) -> bool:
     return os.environ.get(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
 
 
+def _get_gib_env(name: str) -> int | None:
+    return None if name not in os.environ else round(float(os.environ[name]) * 2**30)
+
+
 DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
 ALPACA_PATH = os.environ["ALPACA_PATH"]
 
@@ -89,6 +93,9 @@ if optimizer == "muon":
         lm_head_weight_decay=0.0,
         moe_gate_up_joint=True,
         swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+        # With SWAP_OPTIMIZER: how many GiB of state per rank go to the host, the largest parameters
+        # first; unset swaps all of it.
+        swap_optimizer_bytes=_get_gib_env("SWAP_OPTIMIZER_GIB"),
     )
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
