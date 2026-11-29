@@ -394,6 +394,88 @@ class RequestRecord:
     finish_reason: Literal["stop", "length"] = "stop"
 
 
+def select_observed_requests(records: dict[str, RequestRecord], observed_request_ids, session_id: str):
+    """Validate observed IDs without conflating None, empty or missing ancestors."""
+    from mini_agent import Failure
+
+    if not records:
+        return Failure("TRACE_INCOMPLETE", "trace", f"empty committed session {session_id}")
+    if observed_request_ids is not None:
+        if len(set(observed_request_ids)) != len(observed_request_ids):
+            return Failure("TRACE_INCOMPLETE", "trace", "repeated observed request ID")
+        if not set(observed_request_ids) <= set(records):
+            return Failure("TRACE_INCOMPLETE", "trace", "missing observed request records")
+        records = {rid: records[rid] for rid in observed_request_ids}
+    if not records:
+        return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
+    if any(record.parent_id is not None and record.parent_id not in records for record in records.values()):
+        return Failure("TRACE_INCOMPLETE", "trace", "trace contains an unobserved ancestor")
+
+    return records
+
+
+def assemble_trainable_leaves(
+    records: dict[str, RequestRecord],
+    session_id: str,
+    *,
+    enable_last_assistant_rollback: bool,
+    require_routed_experts: bool,
+):
+    """Choose leaves before rollback filtering and supervise shared ancestors once.
+
+    Missing observations are an expected Failure; corrupt committed provenance
+    is an internal error. Actual tokens, logprobs, versions and routing refs are
+    assembled without reconstructing generation from assistant text.
+    """
+    from mini_agent import Failure
+
+    # Missing recorder observations are an expected incomplete sample.
+    # Broken committed nodes are framework errors and must propagate.
+    ordered = list(records.values())
+    _, selection = _select_train_trace_segments(
+        [record.trace for record in ordered],
+        enabled=enable_last_assistant_rollback,
+    )
+    retained = {ordered[index].request_id for index in selection["retained_segment_indices"]}
+    # Determine leaves in the original graph: removing a child must not
+    # turn its ancestor into a new, independent training path.
+    parents = {record.parent_id for record in records.values() if record.parent_id is not None}
+    leaves = [record for rid, record in records.items() if rid not in parents and rid in retained]
+    leaves.sort(key=lambda record: len(record.nodes), reverse=True)
+    claimed: set[str] = set()
+    exported = []
+    for leaf in leaves:
+        assembled = _assemble_trace(leaf.nodes, session_id)
+        versions, request_ids = [], []
+        offset = 0
+        for node in leaf.nodes:
+            segment = node.value
+            if not isinstance(segment, TokenizedSegment) or segment.model_step is None or not segment.request_id:
+                raise RuntimeError("committed trace segment is missing sampling provenance")
+            if segment.request_id not in records:
+                raise RuntimeError("committed trace contains an unrelated request")
+            if segment.request_id not in request_ids:
+                request_ids.append(segment.request_id)
+            versions.extend([segment.model_step] * len(segment.token_ids))
+            if segment.request_id in claimed:
+                assembled["labels"][offset : offset + len(segment.token_ids)] = [-100] * len(segment.token_ids)
+            offset += len(segment.token_ids)
+        if require_routed_experts and assembled["routed_experts"] is None:
+            return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
+        # Claim once per complete leaf, never mask the assistant merely
+        # because its prompt delta carries the same request ID.
+        claimed.update(request_ids)
+        exported.append(
+            {
+                **assembled,
+                "request_ids": request_ids,
+                "response_model_steps": versions[len(assembled["prompt_ids"]) :],
+                "finish_reason": leaf.finish_reason,
+            }
+        )
+    return exported
+
+
 @ray.remote(num_cpus=0)
 class RolloutTraceStore:
     """Actor for managing trace stores (Tries) across different rollout
@@ -458,65 +540,15 @@ class RolloutTraceStore:
     ):
         from mini_agent import Failure
 
-        records = self.requests.get(session_id, {})
-        if not records:
-            return Failure("TRACE_INCOMPLETE", "trace", f"empty committed session {session_id}")
-        if observed_request_ids is not None:
-            if len(set(observed_request_ids)) != len(observed_request_ids):
-                return Failure("TRACE_INCOMPLETE", "trace", "repeated observed request ID")
-            if not set(observed_request_ids) <= set(records):
-                return Failure("TRACE_INCOMPLETE", "trace", "missing observed request records")
-            records = {rid: records[rid] for rid in observed_request_ids}
-        if not records:
-            return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
-        if any(record.parent_id is not None and record.parent_id not in records for record in records.values()):
-            return Failure("TRACE_INCOMPLETE", "trace", "trace contains an unobserved ancestor")
-
-        # Missing recorder observations are an expected incomplete sample.
-        # Broken committed nodes are framework errors and must propagate.
-        ordered = list(records.values())
-        _, selection = _select_train_trace_segments(
-            [record.trace for record in ordered],
-            enabled=enable_last_assistant_rollback,
+        records = select_observed_requests(self.requests.get(session_id, {}), observed_request_ids, session_id)
+        if isinstance(records, Failure):
+            return records
+        return assemble_trainable_leaves(
+            records,
+            session_id,
+            enable_last_assistant_rollback=enable_last_assistant_rollback,
+            require_routed_experts=require_routed_experts,
         )
-        retained = {ordered[index].request_id for index in selection["retained_segment_indices"]}
-        # Determine leaves in the original graph: removing a child must not
-        # turn its ancestor into a new, independent training path.
-        parents = {record.parent_id for record in records.values() if record.parent_id is not None}
-        leaves = [record for rid, record in records.items() if rid not in parents and rid in retained]
-        leaves.sort(key=lambda record: len(record.nodes), reverse=True)
-        claimed: set[str] = set()
-        exported = []
-        for leaf in leaves:
-            assembled = _assemble_trace(leaf.nodes, session_id)
-            versions, request_ids = [], []
-            offset = 0
-            for node in leaf.nodes:
-                segment = node.value
-                if not isinstance(segment, TokenizedSegment) or segment.model_step is None or not segment.request_id:
-                    raise RuntimeError("committed trace segment is missing sampling provenance")
-                if segment.request_id not in records:
-                    raise RuntimeError("committed trace contains an unrelated request")
-                if segment.request_id not in request_ids:
-                    request_ids.append(segment.request_id)
-                versions.extend([segment.model_step] * len(segment.token_ids))
-                if segment.request_id in claimed:
-                    assembled["labels"][offset : offset + len(segment.token_ids)] = [-100] * len(segment.token_ids)
-                offset += len(segment.token_ids)
-            if require_routed_experts and assembled["routed_experts"] is None:
-                return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
-            # Claim once per complete leaf, never mask the assistant merely
-            # because its prompt delta carries the same request ID.
-            claimed.update(request_ids)
-            exported.append(
-                {
-                    **assembled,
-                    "request_ids": request_ids,
-                    "response_model_steps": versions[len(assembled["prompt_ids"]) :],
-                    "finish_reason": leaf.finish_reason,
-                }
-            )
-        return exported
 
     def get_or_create(self, session_id: str) -> Trie:
         """Get the Trie for a session, or create one if it doesn't exist.
