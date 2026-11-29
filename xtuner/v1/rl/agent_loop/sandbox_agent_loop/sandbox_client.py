@@ -576,7 +576,11 @@ class OpenSandboxCommands:
 
     async def get_command_output(self, command_id: str) -> dict[str, str] | Failure:
         response = await self.client._req(
-            "GET", self.path + "/command/" + quote(command_id, safe="") + "/logs", headers=self.headers, timeout=5
+            "GET",
+            self.path + "/command/" + quote(command_id, safe="") + "/logs",
+            headers=self.headers,
+            # This is a terminal log read, rather than a short status poll.
+            timeout=self.request_seconds,
         )
         if isinstance(response, Failure):
             return response

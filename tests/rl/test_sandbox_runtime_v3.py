@@ -40,17 +40,18 @@ def context(path, **budgets):
     )
 
 
-def test_platform_rpc_uses_requested_deadline_beyond_httpx_default(tmp_path):
+def test_platform_rpc_and_native_logs_use_requested_deadline(tmp_path):
     from mini_agent import Failure
 
     from xtuner.v1.rl.agent_loop.sandbox_agent_loop import ResourceHandle
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox_client import OpenSandboxClient, OpenSandboxCommands
 
     async def scenario():
         async def platform(req):
             await req.read()
             # Exercise the real former 20s deadline, within the caller's 25s.
-            await asyncio.sleep(20.2 if req.method == "POST" else 0.2)
+            delay = 20.2 if req.method == "POST" else 5.2 if req.path.endswith("/logs") else 0.2
+            await asyncio.sleep(delay)
             return web.Response(body=b"complete")
 
         key = tmp_path / "key"
@@ -63,6 +64,8 @@ def test_platform_rpc_uses_requested_deadline_beyond_httpx_default(tmp_path):
                 handle = ResourceHandle("main", "test-id", token="exec-token")
                 uploaded = await client.upload(handle, "/tmp/request", b"payload", timeout=25)
                 assert uploaded is None
+                logs = await OpenSandboxCommands(client, handle, request_seconds=6).get_command_output("known-command")
+                assert logs == {"stdout": "complete", "stderr": ""}
                 # A larger HTTP allowance must still respect a short RPC budget.
                 downloaded = await client.download(handle, "/tmp/request", timeout=0.02)
                 assert isinstance(downloaded, Failure) and downloaded.code == "SANDBOX_IO"
