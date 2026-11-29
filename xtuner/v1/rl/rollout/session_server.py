@@ -4,6 +4,7 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from functools import cached_property, partial, reduce
 from http import HTTPStatus
 from operator import add
@@ -276,7 +277,9 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
     return {"role": "assistant", "content": normalized}
 
 
-def _anthropic_request_to_openai(req_body: dict, *, merge_inline_system: bool) -> tuple[list[dict], Optional[list[dict]]]:
+def _anthropic_request_to_openai(
+    req_body: dict, *, merge_inline_system: bool
+) -> tuple[list[dict], Optional[list[dict]]]:
     """Anthropic request body → OpenAI (messages, tools).
 
     Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` /
@@ -323,6 +326,157 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
         thinking = body.get("thinking")
         return {"enable_thinking": thinking["type"] != "disabled"} if thinking is not None else {}
     return body.get("chat_template_kwargs") or {}
+
+
+@dataclass
+class _PreparedTraceCommit:
+    session_id: str
+    parent_id: str | None
+    entries: list[tuple[str, TokenizedSegment]]
+    full_text: str
+    messages: list
+    tools: Any
+    finish_reason: str | None
+
+
+@dataclass
+class _PreparedForwarding:
+    fmt: str
+    body: bytes
+    data: dict | None
+    original: dict | None
+    trace_active: bool
+    headers: dict
+    target_url: str
+    is_stream: bool
+    clean_data: Any
+    prepare_s: float
+
+
+@dataclass
+class _TraceCompletion:
+    data: dict | None
+    skip_done: bool
+    error: str | None
+    trace_s: float
+
+
+async def forward_stream_and_drain(request, resp, *, trace_response: bool, is_success_response: bool, clean_data):
+    """Drain upstream after client disconnect; retain chunks only for a trace.
+
+    DONE waits until trace commit. Non-traced streams are forwarded without
+    accumulating their full bodies, and closed downstream sockets cannot stop
+    backend consumption or turn a partial stream into a completed generation.
+    """
+    response_chunks: list[bytes] = []
+    response = web.StreamResponse(
+        status=resp.status,
+        headers={
+            k: v
+            for k, v in resp.headers.items()
+            if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
+        },
+    )
+    # If the downstream client closes the socket mid-stream
+    # (e.g. AsyncAPIClient bails out on a finish_reason=='error'
+    # chunk after the prompt overflowed the session window),
+    # keep draining the upstream so the trace is still recorded
+    # in full but stop attempting to write to the closed socket.
+    try:
+        await response.prepare(request)
+    except (ConnectionError, ClientConnectionResetError):
+        client_alive = False
+    else:
+        client_alive = True
+    skip_blank_after_done = False
+    async for line in resp.content:
+        # Only retain chunks when we'll actually need to parse
+        # them for tracing; evaluate-mode requests skip this
+        # so memory does not grow with stream length.
+        if trace_response:
+            response_chunks.append(line)
+
+        if (
+            is_success_response
+            and clean_data is not None
+            and line.startswith(b"data: ")
+            and line.strip() != b"data: [DONE]"
+        ):
+            try:
+                text = line.decode("utf-8")
+                data = json.loads(text[6:])
+                if isinstance(data, dict) and not _is_error_payload(data) and clean_data(data):
+                    line = ("data: " + json.dumps(data) + "\n").encode("utf-8")
+            except Exception:
+                pass
+
+        # Delay [DONE] only while a training trace still needs to be exported.
+        if trace_response and skip_blank_after_done:
+            if not line.strip():
+                continue
+            skip_blank_after_done = False
+        if line.strip() == b"data: [DONE]":
+            if trace_response:
+                skip_blank_after_done = True
+                continue
+        if client_alive:
+            try:
+                await response.write(line)
+            except (ConnectionError, ClientConnectionResetError):
+                client_alive = False
+
+    raw_response = b"".join(response_chunks) if trace_response else b""
+    return response, raw_response, client_alive
+
+
+def record_request_settlement(lease, prepared, completed, *, upstream_status, raw_response, forward_s, request_start):
+    """Record backend and trace receipts separately, after real terminal handling.
+
+    A completed HTTP transfer alone cannot reopen the gate. The receipt is
+    published only after these facts and metrics are recorded for this lease.
+    """
+    response_data, fmt, request_data = completed.data, prepared.fmt, prepared.data
+    session_error_msg = completed.error
+    prepare_s, trace_s = prepared.prepare_s, completed.trace_s
+    # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
+    # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
+    # streaming, HTTP-status and error-payload checks that used to be repeated here.
+    complete = _extract_turn_finish_reason(response_data, fmt) is not None
+    # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
+    # ambiguous in-flight request.
+    rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
+    terminal = "trace_committed" if complete and not session_error_msg else "failed"
+    backend_ended = complete or rejected_before_generation
+    metrics = current_model_request()
+    if metrics is not None:
+        choices = response_data.get("choices", []) if response_data else []
+        outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
+        output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+        metrics.data.update(
+            backend_ended=backend_ended,
+            trace_committed=terminal == "trace_committed",
+            input_tokens=len(request_data["input_ids"]) if "input_ids" in request_data else None,
+            generated_tokens=sum(len(ids) for ids in output_ids)
+            if output_ids and all(isinstance(ids, list) for ids in output_ids)
+            else None,
+            error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
+            if session_error_msg
+            else None,
+            timing={"prepare_s": prepare_s, "forward_s": forward_s, "trace_s": trace_s},
+        )
+    get_logger().info(
+        f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
+        f"session={lease.session_id} version={lease.model_step}"
+    )
+    get_logger().info(
+        f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
+        f"forward_s={forward_s:.6f} trace_s={trace_s:.6f} "
+        f"total_s={time.perf_counter() - request_start:.6f}"
+    )
+    # The receipt is assigned only after the terminal outcome above is handled; its presence means
+    # "terminal recorded", so only the backend outcome needs to be judged by the gate.
+    lease.settlement = SettlementReceipt(backend_ended=backend_ended, outcome=terminal)
+    return terminal
 
 
 class SessionServer:
@@ -540,8 +694,55 @@ class SessionServer:
 
         return worker_req
 
-    @observed_phase("model/trace")
-    async def on_response(
+    async def validate_and_split_routed_experts(
+        self,
+        raw_routed_expert,
+        *,
+        prefix_nodes,
+        prefix_len: int,
+        delta_len: int,
+        output_tokens: int,
+        routed_experts_start_len: int,
+        require_routed_experts: bool,
+    ):
+        """Validate offsets and the unchanged prefix before publishing real R3 refs.
+
+        Full and incremental replies share the original row-count/padding rules.
+        Missing routes are a framework error when required; no empty placeholder
+        is written to the Store and no routing rows are reconstructed from text.
+        """
+        delta_expert: Any = None
+        response_expert: Any = None
+        if raw_routed_expert is not None:
+            raw_routed_expert = await self._decode_routed_experts(raw_routed_expert)
+            expected_len = routed_expert_row_count(prefix_len + delta_len + output_tokens) - routed_experts_start_len
+            if len(raw_routed_expert) != expected_len:
+                raise ValueError("R3 response length does not match the requested offset")
+            if routed_experts_start_len:
+                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
+                    node.value.expert_key is not None for node in prefix_nodes
+                ):
+                    raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+                route_base = 0
+            else:
+                route_base = prefix_len
+            if not routed_experts_start_len and len(raw_routed_expert) > 0:
+                num_layers = raw_routed_expert.shape[1]
+                topk_experts = raw_routed_expert.shape[2]
+                dummy_expert = np.full((1, num_layers, topk_experts), 0, dtype=raw_routed_expert.dtype)
+                raw_routed_expert = np.concatenate([dummy_expert, raw_routed_expert], axis=0)
+            if delta_len > 0:
+                delta_expert = ray.put(raw_routed_expert[route_base : route_base + delta_len])
+            response_expert = ray.put(raw_routed_expert[route_base + delta_len :])
+        elif require_routed_experts:
+            raise RuntimeError(
+                "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
+                " The upstream worker may encounter an LLM call error."
+            )
+
+        return delta_expert, response_expert
+
+    async def prepare_trace_commit(
         self,
         worker_resp: dict,
         fmt: str,
@@ -549,26 +750,12 @@ class SessionServer:
         *,
         routed_experts_start_len: int = 0,
         lease: RequestLease | None = None,
-    ) -> dict:
-        """Trace the assistant turn into ``trace_store`` (always in OpenAI
-        shape).
+    ):
+        """Render boundaries and validate token/logprob/R3 data before Store writes.
 
-        Args:
-            worker_resp (dict): The parsed upstream response (still in
-                ``fmt`` shape).
-            fmt (str): The request format that produced this response.
-            orig_req_body (dict): The original client request body, before
-                ``on_request`` rewrote it. Needed to reconstruct the full
-                conversation for OpenAI-shape tracing because the wire body
-                forwarded to the worker no longer carries ``messages`` /
-                ``system`` / ``tools``.
-            routed_experts_start_len (int): Expanded routing rows skipped by the worker.
-            lease (RequestLease | None): Admission lease of this request. Its identity is written to every
-                trace node; a non-``None`` lease makes routed-expert refs shared with sibling segments.
-
-        Returns:
-            dict: The (possibly trimmed) response — currently unused by the
-            caller but kept for symmetry.
+        Rendered text defines the cache boundary; original generated IDs and
+        logprobs define supervision. Prepared segments own the actual routing
+        refs before the awaited commit, so no partial record can escape.
         """
         turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
         if lease is not None and turn_finish is None:
@@ -649,38 +836,16 @@ class SessionServer:
         prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
         delta_len = len(delta_ids)
 
-        delta_expert: Any = None
-        response_expert: Any = None
-        if raw_routed_expert is not None:
-            raw_routed_expert = await self._decode_routed_experts(raw_routed_expert)
-            expected_len = (
-                routed_expert_row_count(prefix_len + delta_len + len(output_token_ids)) - routed_experts_start_len
-            )
-            if len(raw_routed_expert) != expected_len:
-                raise ValueError("R3 response length does not match the requested offset")
-            if routed_experts_start_len:
-                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
-                    node.value.expert_key is not None for node in prefix_nodes
-                ):
-                    raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
-                route_base = 0
-            else:
-                route_base = prefix_len
-            if not routed_experts_start_len and len(raw_routed_expert) > 0:
-                num_layers = raw_routed_expert.shape[1]
-                topk_experts = raw_routed_expert.shape[2]
-                dummy_expert = np.full((1, num_layers, topk_experts), 0, dtype=raw_routed_expert.dtype)
-                raw_routed_expert = np.concatenate([dummy_expert, raw_routed_expert], axis=0)
-            if delta_len > 0:
-                delta_expert = ray.put(raw_routed_expert[route_base : route_base + delta_len])
-            response_expert = ray.put(raw_routed_expert[route_base + delta_len :])
-        elif self.enable_return_routed_experts and (
-            lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)
-        ):
-            raise RuntimeError(
-                "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
-                " The upstream worker may encounter an LLM call error."
-            )
+        delta_expert, response_expert = await self.validate_and_split_routed_experts(
+            raw_routed_expert,
+            prefix_nodes=prefix_nodes,
+            prefix_len=prefix_len,
+            delta_len=delta_len,
+            output_tokens=len(output_token_ids),
+            routed_experts_start_len=routed_experts_start_len,
+            require_routed_experts=self.enable_return_routed_experts
+            and (lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)),
+        )
 
         # Single-phase write: nodes are persisted only now, already carrying their
         # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
@@ -698,10 +863,7 @@ class SessionServer:
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
             )
-            if lease is not None and self.request_gate is not None:
-                segments.append(delta_segment)
-            else:
-                await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
+            segments.append((old_prompt, delta_segment))
         response_segment = TokenizedSegment(
             text=new_prompt[len(old_prompt) :],
             token_ids=output_token_ids,
@@ -714,24 +876,44 @@ class SessionServer:
             routed_experts_shared=lease is not None,
             length=len(output_token_ids),
         )
+        segments.append((new_prompt, response_segment))
+        parent_id = prefix_nodes[-1].value.request_id if prefix_nodes else None
+        return _PreparedTraceCommit(session_id, parent_id, segments, new_prompt, full_messages, tools, turn_finish)
+
+    @observed_phase("model/trace")
+    async def on_response(
+        self,
+        worker_resp: dict,
+        fmt: str,
+        orig_req_body: dict,
+        *,
+        routed_experts_start_len: int = 0,
+        lease: RequestLease | None = None,
+    ) -> dict:
+        """Prepare validated segments, then commit the complete request explicitly."""
+        prepared = await self.prepare_trace_commit(
+            worker_resp,
+            fmt,
+            orig_req_body,
+            routed_experts_start_len=routed_experts_start_len,
+            lease=lease,
+        )
         if lease is not None and self.request_gate is not None:
-            # Commit the complete response atomically by request identity. A text
-            # key alone would overwrite a separate generation of the same reply.
-            segments.append(response_segment)
-            parent_id = prefix_nodes[-1].value.request_id if prefix_nodes else None
             await self.store.commit_request.remote(
-                session_id,
+                prepared.session_id,
                 lease.request_id,
-                parent_id,
-                segments,
-                full_text=new_prompt,
-                messages=full_messages,
-                tools=tools,
-                finish_reason=turn_finish,
+                prepared.parent_id,
+                [segment for _, segment in prepared.entries],
+                full_text=prepared.full_text,
+                messages=prepared.messages,
+                tools=prepared.tools,
+                finish_reason=prepared.finish_reason,
             )
         else:
-            await self.store.insert.remote(session_id, key=new_prompt, value=response_segment)
-
+            # Retain legacy non-leased text-key insertion, without mixing it
+            # into validation or the request-identity commit used for training.
+            for key, segment in prepared.entries:
+                await self.store.insert.remote(prepared.session_id, key=key, value=segment)
         return worker_resp
 
     @property
@@ -807,27 +989,20 @@ class SessionServer:
             return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
 
     @observed_phase("model/request")
-    async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
-        """Proxy handler: detect format, run hooks, forward, stream back."""
-        request_start = time.perf_counter()
-        prepare_s = forward_s = trace_s = 0.0
+    async def _prepare_forward_request(
+        self,
+        request: web.Request,
+        req_path: str,
+        fmt: str,
+        is_generation_endpoint: bool,
+        lease: RequestLease | None,
+    ):
+        """Normalize the wire request without sending anything to the backend.
 
-        req_path = request.get("xtuner_path", request.match_info["path"])
-        is_generation_endpoint = _is_generation_endpoint(request.method, req_path)
-        fmt = _detect_format(req_path)
-
-        # Reject /v1/responses outright — upstream worker doesn't implement it.
-        if req_path.endswith("/responses") or "/v1/responses" in req_path:
-            return web.json_response(
-                _error_payload(
-                    fmt,
-                    "/v1/responses is not supported by SessionServer (upstream worker has no responses endpoint).",
-                    status=HTTPStatus.NOT_IMPLEMENTED,
-                    error_type="not_implemented",
-                ),
-                status=HTTPStatus.NOT_IMPLEMENTED,
-            )
-
+        Non-generation bytes remain opaque. A failed generation hook records a
+        never-started receipt; native template and sampling semantics stay local.
+        """
+        prepare_s = 0.0
         # Read the request body
         request_body = (
             json.dumps(request["xtuner_body"]).encode() if "xtuner_body" in request else await request.read()
@@ -928,97 +1103,38 @@ class SessionServer:
             else None
         )
 
-        forward_start = time.perf_counter()
-        async with self._forwarding_client(lease) as client:
-            async with client.request(
-                method=request.method, url=target_url, headers=forward_headers, data=request_body
-            ) as resp:
-                upstream_status = resp.status
-                is_success_response = HTTPStatus.OK <= upstream_status < HTTPStatus.MULTIPLE_CHOICES
-                trace_response = trace_active and is_success_response
-                if is_stream:
-                    response_chunks: list[bytes] = []
-                    response = web.StreamResponse(
-                        status=resp.status,
-                        headers={
-                            k: v
-                            for k, v in resp.headers.items()
-                            if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
-                        },
-                    )
-                    # If the downstream client closes the socket mid-stream
-                    # (e.g. AsyncAPIClient bails out on a finish_reason=='error'
-                    # chunk after the prompt overflowed the session window),
-                    # keep draining the upstream so the trace is still recorded
-                    # in full but stop attempting to write to the closed socket.
-                    try:
-                        await response.prepare(request)
-                    except (ConnectionError, ClientConnectionResetError):
-                        client_alive = False
-                    else:
-                        client_alive = True
-                    skip_blank_after_done = False
-                    async for line in resp.content:
-                        # Only retain chunks when we'll actually need to parse
-                        # them for tracing; evaluate-mode requests skip this
-                        # so memory does not grow with stream length.
-                        if trace_response:
-                            response_chunks.append(line)
+        return _PreparedForwarding(
+            fmt,
+            request_body,
+            request_data,
+            orig_req_body,
+            trace_active,
+            forward_headers,
+            target_url,
+            is_stream,
+            clean_data,
+            prepare_s,
+        )
 
-                        if (
-                            is_success_response
-                            and clean_data is not None
-                            and request_data is not None
-                            and line.startswith(b"data: ")
-                            and line.strip() != b"data: [DONE]"
-                        ):
-                            try:
-                                text = line.decode("utf-8")
-                                data = json.loads(text[6:])
-                                if isinstance(data, dict) and not _is_error_payload(data) and clean_data(data):
-                                    line = ("data: " + json.dumps(data) + "\n").encode("utf-8")
-                            except Exception:
-                                pass
+    async def _complete_response_trace(
+        self,
+        raw_response: bytes,
+        prepared,
+        trace_response: bool,
+        lease: RequestLease | None,
+    ):
+        """Validate a complete upstream response before the explicit trace commit.
 
-                        # Delay [DONE] only while a training trace still needs to be exported.
-                        if trace_response and skip_blank_after_done:
-                            if not line.strip():
-                                continue
-                            skip_blank_after_done = False
-                        if line.strip() == b"data: [DONE]":
-                            if trace_response:
-                                skip_blank_after_done = True
-                                continue
-                        if client_alive:
-                            try:
-                                await response.write(line)
-                            except (ConnectionError, ClientConnectionResetError):
-                                client_alive = False
-
-                    raw_response = b"".join(response_chunks) if trace_response else b""
-                else:
-                    raw_response = await resp.read()
-                    final_raw_response = raw_response
-
-                    if is_success_response and clean_data is not None and request_data is not None:
-                        try:
-                            parsed = json.loads(raw_response)
-                            if isinstance(parsed, dict) and not _is_error_payload(parsed) and clean_data(parsed):
-                                final_raw_response = json.dumps(parsed).encode("utf-8")
-                        except Exception:
-                            pass
-
-                    response = web.Response(
-                        status=resp.status,
-                        headers={
-                            k: v
-                            for k, v in resp.headers.items()
-                            if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
-                        },
-                        body=final_raw_response,
-                    )
-
-        forward_s = time.perf_counter() - forward_start
+        HTTP/backend completion and trace success remain separate facts. Error
+        terminals cannot create trainable nodes, and a stream gets no early DONE.
+        """
+        is_stream, request_data, orig_req_body, fmt = (
+            prepared.is_stream,
+            prepared.data,
+            prepared.original,
+            prepared.fmt,
+        )
+        trace_s = 0.0
         # Apply abstract on_response processing
         response_data: Optional[dict] = None
         skip_done = bool(is_stream and not trace_response)
@@ -1063,45 +1179,89 @@ class SessionServer:
                 except Exception as exc:
                     session_error_msg = f"SessionServer response hook failed: {type(exc).__name__}: {exc}"
 
+        return _TraceCompletion(response_data, skip_done, session_error_msg, trace_s)
+
+    async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
+        """Proxy handler: detect format, run hooks, forward, stream back."""
+        request_start = time.perf_counter()
+
+        req_path = request.get("xtuner_path", request.match_info["path"])
+        is_generation_endpoint = _is_generation_endpoint(request.method, req_path)
+        fmt = _detect_format(req_path)
+
+        # Reject /v1/responses outright — upstream worker doesn't implement it.
+        if req_path.endswith("/responses") or "/v1/responses" in req_path:
+            return web.json_response(
+                _error_payload(
+                    fmt,
+                    "/v1/responses is not supported by SessionServer (upstream worker has no responses endpoint).",
+                    status=HTTPStatus.NOT_IMPLEMENTED,
+                    error_type="not_implemented",
+                ),
+                status=HTTPStatus.NOT_IMPLEMENTED,
+            )
+
+        prepared = await self._prepare_forward_request(request, req_path, fmt, is_generation_endpoint, lease)
+        if isinstance(prepared, web.Response):
+            return prepared
+        is_stream = prepared.is_stream
+
+        forward_start = time.perf_counter()
+        async with self._forwarding_client(lease) as client:
+            async with client.request(
+                method=request.method, url=prepared.target_url, headers=prepared.headers, data=prepared.body
+            ) as resp:
+                upstream_status = resp.status
+                is_success_response = HTTPStatus.OK <= upstream_status < HTTPStatus.MULTIPLE_CHOICES
+                trace_response = prepared.trace_active and is_success_response
+                if is_stream:
+                    response, raw_response, client_alive = await forward_stream_and_drain(
+                        request,
+                        resp,
+                        trace_response=trace_response,
+                        is_success_response=is_success_response,
+                        clean_data=prepared.clean_data,
+                    )
+                else:
+                    raw_response = await resp.read()
+                    final_raw_response = raw_response
+
+                    if is_success_response and prepared.clean_data is not None:
+                        try:
+                            parsed = json.loads(raw_response)
+                            if (
+                                isinstance(parsed, dict)
+                                and not _is_error_payload(parsed)
+                                and prepared.clean_data(parsed)
+                            ):
+                                final_raw_response = json.dumps(parsed).encode("utf-8")
+                        except Exception:
+                            pass
+
+                    response = web.Response(
+                        status=resp.status,
+                        headers={
+                            k: v
+                            for k, v in resp.headers.items()
+                            if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
+                        },
+                        body=final_raw_response,
+                    )
+
+        forward_s = time.perf_counter() - forward_start
+        completed = await self._complete_response_trace(raw_response, prepared, trace_response, lease)
+        session_error_msg, skip_done = completed.error, completed.skip_done
+
         if lease is not None:
-            # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
-            # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
-            # streaming, HTTP-status and error-payload checks that used to be repeated here.
-            complete = _extract_turn_finish_reason(response_data, fmt) is not None
-            # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
-            # ambiguous in-flight request.
-            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
-            terminal = "trace_committed" if complete and not session_error_msg else "failed"
-            backend_ended = complete or rejected_before_generation
-            metrics = current_model_request()
-            if metrics is not None:
-                choices = response_data.get("choices", []) if response_data else []
-                outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
-                output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
-                metrics.data.update(
-                    backend_ended=backend_ended,
-                    trace_committed=terminal == "trace_committed",
-                    input_tokens=len(request_data["input_ids"]) if "input_ids" in request_data else None,
-                    generated_tokens=sum(len(ids) for ids in output_ids)
-                    if output_ids and all(isinstance(ids, list) for ids in output_ids)
-                    else None,
-                    error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
-                    if session_error_msg
-                    else None,
-                    timing={"prepare_s": prepare_s, "forward_s": forward_s, "trace_s": trace_s},
-                )
-            get_logger().info(
-                f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
-                f"session={lease.session_id} version={lease.model_step}"
+            terminal = record_request_settlement(
+                lease,
+                prepared,
+                completed,
+                upstream_status=upstream_status,
+                raw_response=raw_response,
+                forward_s=forward_s,
+                request_start=request_start,
             )
-            get_logger().info(
-                f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
-                f"forward_s={forward_s:.6f} trace_s={trace_s:.6f} "
-                f"total_s={time.perf_counter() - request_start:.6f}"
-            )
-            # The receipt is assigned only after the terminal outcome above is handled; its presence means
-            # "terminal recorded", so only the backend outcome needs to be judged by the gate.
-            lease.settlement = SettlementReceipt(backend_ended=backend_ended, outcome=terminal)
             if terminal == "trace_committed":
                 payload = json.loads(response.body)
                 payload["id"] = lease.request_id
