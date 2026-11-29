@@ -6,13 +6,12 @@ import argparse
 import asyncio
 import json
 import os
-import signal
 import traceback
-from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .harness_api import HarnessAdapter, HarnessContext, Invocation, restricted_argv
+from .async_utils import run_with_signals
+from .harness_api import HarnessAdapter, HarnessContext, Invocation, ProcessOutput, restricted_argv
 from .observability import observe_worker, phase, worker_metrics
 from .protocol import AgentReport, Failure, WorkerRequest, encode_worker_result
 
@@ -22,25 +21,21 @@ if TYPE_CHECKING:
 
 
 def load_harness(module_or_name: str) -> HarnessAdapter:
-    path = (
-        f"mini_agent.harnesses.{module_or_name}"
-        if module_or_name in {"mini_swe", "claude_code", "opencode", "codex"}
-        else module_or_name
-    )
-    adapter = import_module(path).HARNESS
-    if not isinstance(adapter, HarnessAdapter):
-        raise TypeError(f"{path} must export HARNESS: HarnessAdapter")
-    return adapter
+    from .harnesses.registry import HARNESSES
+
+    if module_or_name not in HARNESSES:
+        raise ValueError(f"Unknown Harness: {module_or_name!r}; register a built-in key explicitly")
+    return HARNESSES[module_or_name]
 
 
-async def _run_harness_in_bridge(
-    adapter: HarnessAdapter,
+async def check_tool_environment(
     req: WorkerRequest,
     ctx: HarnessContext,
     bridge: SessionBridge,
     work_dir: Path,
-) -> AgentReport | Failure:
-    from .process_tree import AgentStopUnconfirmed, run_process_tree
+) -> Failure | None:
+    """Reject invalid tool identity/workspace before generating any on-policy text."""
+    from .process_tree import run_process_tree
 
     if req.tool_user is not None:
         # Infrastructure must work before the first generation. Otherwise a
@@ -55,6 +50,29 @@ async def _run_harness_in_bridge(
             return checked
         if checked.exit_code != 0:
             return Failure("TOOL_USER_INVALID", "prepare", checked.stderr.decode(errors="replace")[-2000:])
+    return None
+
+
+def diagnose_harness_outcome(report: AgentReport | Failure, proc_out: ProcessOutput) -> AgentReport | Failure:
+    """Keep the real child exit/stderr even when no complete report was written."""
+    if isinstance(report, Failure):
+        detail = (
+            f"{report.detail}; harness_exit={proc_out.exit_code}\n"
+            f"stderr_tail:\n{proc_out.stderr.decode(errors='replace')[-2000:]}\n"
+            f"stdout_tail:\n{proc_out.stdout.decode(errors='replace')[-2000:]}"
+        )
+        return Failure(report.code, report.phase, detail)
+    return report
+
+
+async def _run_harness_in_bridge(
+    adapter: HarnessAdapter, req: WorkerRequest, ctx: HarnessContext, bridge: SessionBridge, work_dir: Path
+) -> AgentReport | Failure:
+    from .process_tree import AgentStopUnconfirmed, run_process_tree
+
+    environment_error = await check_tool_environment(req, ctx, bridge, work_dir)
+    if environment_error is not None:
+        return environment_error
 
     with phase("worker/harness/prepare"):
         invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
@@ -66,17 +84,22 @@ async def _run_harness_in_bridge(
         return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
     if isinstance(proc_out, Failure):
         return proc_out
-    report = bridge.finalize_report(adapter.interpret(proc_out, ctx))
-    if isinstance(report, Failure):
-        # The worker can return a valid failure envelope after its Harness
-        # crashed. Preserve the child diagnostics before the VM is deleted.
-        detail = (
-            f"{report.detail}; harness_exit={proc_out.exit_code}\n"
-            f"stderr_tail:\n{proc_out.stderr.decode(errors='replace')[-2000:]}\n"
-            f"stdout_tail:\n{proc_out.stdout.decode(errors='replace')[-2000:]}"
-        )
-        return Failure(report.code, report.phase, detail)
-    return report
+    return diagnose_harness_outcome(bridge.finalize_report(adapter.interpret(proc_out, ctx)), proc_out)
+
+
+def publish_worker_result(result: AgentReport | Failure, result_file: Path) -> None:
+    """Publish the core envelope and optional telemetry atomically after cleanup.
+
+    Readers must never see a partial JSON document. Observation metadata keeps
+    its existing optional status; it cannot change the business score/report.
+    """
+    payload = encode_worker_result(result)
+    observation = worker_metrics()
+    if observation is not None:
+        payload = json.dumps({**json.loads(payload), "observation": observation}).encode()
+    tmp = result_file.with_suffix(".tmp")
+    tmp.write_bytes(payload)
+    tmp.replace(result_file)
 
 
 @observe_worker
@@ -114,15 +137,7 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
 
         bridge.raise_if_crashed()
 
-    tmp: Path = result_file.with_suffix(".tmp")
-    payload = encode_worker_result(result)
-    observation = worker_metrics()
-    if observation is not None:
-        # Optional envelope metadata keeps AgentReport's three fields and older
-        # host decoders compatible; no new WorkerRequest field is required.
-        payload = json.dumps({**json.loads(payload), "observation": observation}).encode()
-    tmp.write_bytes(payload)
-    tmp.replace(result_file)
+    publish_worker_result(result, result_file)
 
 
 def main() -> None:
@@ -132,21 +147,8 @@ def main() -> None:
     parser.add_argument("--fatal", type=Path, required=True)
     args = parser.parse_args()
 
-    async def run() -> None:
-        task = asyncio.create_task(run_worker(args.request, args.result))
-        loop = asyncio.get_running_loop()
-
-        def cancel() -> None:
-            # Repeated supervisor signals must not interrupt owned cleanup.
-            if not task.cancelling():
-                task.cancel()
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, cancel)
-        await task
-
     try:
-        asyncio.run(run())
+        run_with_signals(run_worker(args.request, args.result))
     except Exception:
         args.fatal.write_text(traceback.format_exc())
         raise

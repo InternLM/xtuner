@@ -63,7 +63,7 @@ class HarnessLimits:
 
 @dataclass(frozen=True)
 class HarnessSpec:
-    module: str
+    module: Literal["mini_swe", "claude_code", "codex", "opencode"]
     python: str = "/opt/mini-agent/bin/python"
     options: dict[str, JsonScalar] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)

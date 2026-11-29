@@ -21,6 +21,15 @@ from mini_agent import (
 from test_bridge import model_server
 
 
+def test_worker_selects_registered_harnesses_only():
+    from mini_agent.worker import load_harness
+
+    for key in ("mini_swe", "claude_code", "codex", "opencode"):
+        assert load_harness(key).protocol in ("chat", "responses", "anthropic")
+    with pytest.raises(ValueError, match="register a built-in key"):
+        load_harness("unregistered.module")
+
+
 @pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
 @pytest.mark.parametrize("repository_package", [None, "requests"])
 def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
@@ -124,16 +133,15 @@ time.sleep(60)
         if stop == "normal":
             script = script.removesuffix("time.sleep(60)\n")
             script = script.replace("stdout=subprocess.DEVNULL, ", "")
-        (tmp_path / "timeout_harness.py").write_text(
-            "from mini_agent.harness_api import HarnessAdapter, HarnessOutcome, Invocation\nimport sys, os\n"
-            "class Harness(HarnessAdapter):\n    protocol = 'chat'\n"
-            f"    def prepare(self, options, ctx):\n        return Invocation((sys.executable, '-c', {script!r}), ctx.workspace, dict(os.environ))\n"
-            "    def interpret(self, proc, ctx):\n        return HarnessOutcome('Submitted')\nHARNESS = Harness()\n"
-        )
+        binary = tmp_path / "external-codex"
+        if stop == "normal":
+            script += "print('{' + '\"type\":\"turn.completed\"' + '}')\n"
+        binary.write_text("#!" + sys.executable + "\n" + script)
+        binary.chmod(0o755)
         req = WorkerRequest(
             str(tmp_path),
             "timeout",
-            HarnessSpec("timeout_harness"),
+            HarnessSpec("codex", options={"codex_bin": str(binary)}),
             ModelSettings("http://127.0.0.1:1", "attempt-1", "test", {}, SequenceLimits(100, 100, 10)),
             HarnessLimits(0.5 if stop == "timeout" else (2 if stop == "normal" else 30), 5),
         )
@@ -226,20 +234,15 @@ def test_worker_startup_dependency_failure_writes_fatal_diagnostic(tmp_path):
 def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp_path):
     import subprocess
 
-    (tmp_path / "failed_harness.py").write_text(
-        "from mini_agent.harness_api import HarnessAdapter, Invocation\n"
-        "from mini_agent import Failure\nimport sys, os\n"
-        "class Harness(HarnessAdapter):\n    protocol = 'chat'\n"
-        "    def prepare(self, options, ctx):\n"
-        "        return Invocation((sys.executable, '-c', \"import sys; print('actual child diagnostic', file=sys.stderr); sys.exit(7)\"), ctx.workspace, dict(os.environ))\n"
-        "    def interpret(self, proc, ctx):\n"
-        "        return Failure('RESULT_INCOMPLETE', 'interpret', 'output file missing')\n"
-        "HARNESS = Harness()\n"
+    binary = tmp_path / "failed-codex"
+    binary.write_text(
+        "#!" + sys.executable + "\nimport sys\nprint('actual child diagnostic', file=sys.stderr)\nsys.exit(7)\n"
     )
+    binary.chmod(0o755)
     req = WorkerRequest(
         str(tmp_path),
         "unused",
-        HarnessSpec("failed_harness"),
+        HarnessSpec("codex", options={"codex_bin": str(binary)}),
         ModelSettings("http://127.0.0.1:1", "failed-child", "test", {}, SequenceLimits(100, 100, 10)),
         HarnessLimits(10, 2),
     )
@@ -263,7 +266,7 @@ def test_worker_retains_child_exit_and_stderr_when_harness_report_is_missing(tmp
     )
     assert process.returncode == 0, process.stderr.decode()
     failure = decode_worker_result(result.read_bytes())
-    assert failure.code == "RESULT_INCOMPLETE"
+    assert failure.code == "HARNESS_EXIT"
     assert "harness_exit=7" in failure.detail
     assert "actual child diagnostic" in failure.detail
 
