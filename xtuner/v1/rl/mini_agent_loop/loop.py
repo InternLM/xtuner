@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from logging import Logger
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
@@ -155,17 +155,14 @@ class SandboxAgentLoop(AgentLoop):
                     exported: list[TraceData] | Failure = await self._export_trace(sid, outcome.observed_request_ids)
                     if isinstance(exported, Failure):
                         outcome = exported
-                    elif any(len(item["input_ids"]) > self.config.limits.pack for item in exported):
-                        # 当实验显式配置 pack < context 时，在导出边界拦住超长轨迹，避免污染训练打包。
-                        outcome = Failure("SEQUENCE_LIMIT", "trace", f"trace exceeds pack={self.config.limits.pack}")
                     else:
-                        rollout_state.reward = {"score": outcome.score}
-                        rollout_state.extra_fields["agent_session_id"] = rollout_state.session_id
-                        rollout_state.extra_fields["agent_terminal"] = outcome.terminal
-                        segments = [
-                            _trace_to_state(rollout_state, item, idx, len(exported), attempt_terminal=outcome.terminal)
-                            for idx, item in enumerate(exported)
-                        ]
+                        ready = materialize_training_segments(
+                            rollout_state, outcome, exported, pack=self.config.limits.pack
+                        )
+                        if isinstance(ready, Failure):
+                            outcome = ready
+                        else:
+                            segments = ready
             except BaseException as exc:
                 fatal_err = exc
             finally:
@@ -179,11 +176,7 @@ class SandboxAgentLoop(AgentLoop):
                 if fatal_err is not None:
                     raise fatal_err
                 assert isinstance(outcome, Failure)
-                rollout_state.status = Status.FAILED
-                rollout_state.reward = None
-                rollout_state.error_msg = f"{outcome.code}/{outcome.phase}: {outcome.detail}"
-                rollout_state.extra_fields["agent_failure"] = asdict(outcome)
-                admission([rollout_state], stage="trace", accepted=False, reason=outcome.code)
+                apply_attempt_failure(rollout_state, outcome)
                 if outcome.code == "RESOURCE_RATE_LIMITED":
                     # The original Trial and all owned resources are already
                     # settled. Retain this sample's concurrency slot during the
@@ -259,81 +252,139 @@ class SandboxAgentLoop(AgentLoop):
 
     @observed_phase("admission/group", states=True)
     async def _filter_trainable_attempts(
-        self,
-        samples: list[RolloutState],
-        *,
-        check_group: bool = True,
+        self, samples: list[RolloutState], *, check_group: bool = True
     ) -> list[RolloutState]:
-        by_session: dict[int, list[RolloutState]] = {}
-        for s in samples:
-            assert s.session_id is not None
-            by_session.setdefault(s.session_id, []).append(s)
+        decision = assess_attempt_admission(
+            samples,
+            check_group=check_group,
+            min_valid_attempts=self.config.min_valid_attempts,
+            require_reward_variation=self.config.require_reward_variation,
+        )
+        return await apply_admission_decision(samples, decision, check_group=check_group)
 
-        valid_sids: set[int] = {
-            sid
-            for sid, parts in by_session.items()
-            if all(p.status == Status.COMPLETED for p in parts)
-            and any(p.train_meta.supervised_tokens > 0 for p in parts)
-        }
-        # Admission and its observation must use the same rejection decision.
-        reject_reason: str | None = None
-        if not valid_sids:
-            reject_reason = "no_trainable_attempt"
-        elif check_group:
-            if len(valid_sids) < self.config.min_valid_attempts:
-                reject_reason = "too_few_attempts"
-            elif self.config.require_reward_variation:
-                if len({by_session[sid][0].reward["score"] for sid in valid_sids}) < 2:
-                    reject_reason = "same_reward"
-        for sid, parts in by_session.items():
-            if sid not in valid_sids:
-                reason = parts[0].extra_fields.get("agent_failure", {}).get("code")
-                reason = reason or (
-                    "no_supervised_tokens"
-                    if all(p.status == Status.COMPLETED for p in parts)
-                    else parts[0].status.value
-                )
-            elif reject_reason is not None:
-                reason = reject_reason
-            else:
-                reason = "accepted"
-            accepted = reason == "accepted"
-            # A failed member is removed before the final group check. Persist
-            # its own cause here so the retained group cannot hide that Attempt.
-            admission(
-                parts, stage="group" if check_group or not accepted else "sample", accepted=accepted, reason=reason
+
+def materialize_training_segments(
+    source: RolloutState,
+    outcome: AttemptOutcome,
+    exported: list[TraceData],
+    *,
+    pack: int,
+) -> list[RolloutState] | Failure:
+    """Transfer real routing refs to samples before the Store can release its last ref."""
+    if any(len(item["input_ids"]) > pack for item in exported):
+        return Failure("SEQUENCE_LIMIT", "trace", f"trace exceeds pack={pack}")
+    source.reward = {"score": outcome.score}
+    source.extra_fields["agent_session_id"] = source.session_id
+    source.extra_fields["agent_terminal"] = outcome.terminal
+    segments = [
+        _trace_to_state(source, item, idx, len(exported), attempt_terminal=outcome.terminal)
+        for idx, item in enumerate(exported)
+    ]
+    return segments
+
+
+def apply_attempt_failure(state: RolloutState, failure: Failure) -> None:
+    """A Failure has no score; retain its cause separately from legal zero rewards."""
+    state.status = Status.FAILED
+    state.reward = None
+    state.error_msg = f"{failure.code}/{failure.phase}: {failure.detail}"
+    state.extra_fields["agent_failure"] = asdict(failure)
+    admission([state], stage="trace", accepted=False, reason=failure.code)
+
+
+@dataclass
+class _AttemptAdmission:
+    by_session: dict[int, list[RolloutState]]
+    valid_sids: set[int]
+    reject_reason: str | None
+
+
+def assess_attempt_admission(
+    samples: list[RolloutState],
+    *,
+    check_group: bool,
+    min_valid_attempts: int,
+    require_reward_variation: bool,
+) -> _AttemptAdmission:
+    """Count independent SIDs, never TITO leaves, for validity and reward variation."""
+    by_session: dict[int, list[RolloutState]] = {}
+    for s in samples:
+        assert s.session_id is not None
+        by_session.setdefault(s.session_id, []).append(s)
+
+    valid_sids: set[int] = {
+        sid
+        for sid, parts in by_session.items()
+        if all(p.status == Status.COMPLETED for p in parts) and any(p.train_meta.supervised_tokens > 0 for p in parts)
+    }
+    # Admission and its observation must use the same rejection decision.
+    reject_reason: str | None = None
+    if not valid_sids:
+        reject_reason = "no_trainable_attempt"
+    elif check_group:
+        if len(valid_sids) < min_valid_attempts:
+            reject_reason = "too_few_attempts"
+        elif require_reward_variation:
+            if len({by_session[sid][0].reward["score"] for sid in valid_sids}) < 2:
+                reject_reason = "same_reward"
+    return _AttemptAdmission(by_session, valid_sids, reject_reason)
+
+
+async def apply_admission_decision(
+    samples: list[RolloutState], decision: _AttemptAdmission, *, check_group: bool
+) -> list[RolloutState]:
+    """Use the same decision for observations, placeholders and route-ref release.
+
+    The first pass drops untrainable Attempts before scoring; the second checks
+    the resulting group. Rejected Attempts retain their real terminal causes,
+    and released Store-owned routing refs are disconnected before discard.
+    """
+    by_session, valid_sids, reject_reason = decision.by_session, decision.valid_sids, decision.reject_reason
+    for sid, parts in by_session.items():
+        if sid not in valid_sids:
+            reason = parts[0].extra_fields.get("agent_failure", {}).get("code")
+            reason = reason or (
+                "no_supervised_tokens" if all(p.status == Status.COMPLETED for p in parts) else parts[0].status.value
             )
-        if reject_reason is not None:
-            status: Status = Status.FAILED if all(s.status == Status.FAILED for s in samples) else Status.FILTERED
-            placeholders: list[RolloutState] = [
-                RolloutState(
-                    message=parts[0].message,
-                    group_id=parts[0].group_id,
-                    rollout_id=parts[0].rollout_id,
-                    session_id=sid,
-                    task_name=parts[0].task_name,
-                    status=status,
-                    error_msg=parts[0].error_msg,
-                    reward=parts[0].reward,
-                    extra_fields={k: v for k, v in parts[0].extra_fields.items() if k != "agent_segments"},
-                )
-                for sid, parts in by_session.items()
-            ]
-            await await_owned_operation(release_and_discard_rollout_groups([samples]))
-            return placeholders
+        elif reject_reason is not None:
+            reason = reject_reason
+        else:
+            reason = "accepted"
+        accepted = reason == "accepted"
+        # A failed member is removed before the final group check. Persist
+        # its own cause here so the retained group cannot hide that Attempt.
+        admission(parts, stage="group" if check_group or not accepted else "sample", accepted=accepted, reason=reason)
+    if reject_reason is not None:
+        status: Status = Status.FAILED if all(s.status == Status.FAILED for s in samples) else Status.FILTERED
+        placeholders: list[RolloutState] = [
+            RolloutState(
+                message=parts[0].message,
+                group_id=parts[0].group_id,
+                rollout_id=parts[0].rollout_id,
+                session_id=sid,
+                task_name=parts[0].task_name,
+                status=status,
+                error_msg=parts[0].error_msg,
+                reward=parts[0].reward,
+                extra_fields={k: v for k, v in parts[0].extra_fields.items() if k != "agent_segments"},
+            )
+            for sid, parts in by_session.items()
+        ]
+        await await_owned_operation(release_and_discard_rollout_groups([samples]))
+        return placeholders
 
-        dropped: list[RolloutState] = [s for s in samples if s.session_id not in valid_sids]
-        await await_owned_operation(release_and_discard_rollout_groups([dropped]))
-        kept: list[RolloutState] = []
-        for sid, parts in by_session.items():
-            if sid not in valid_sids:
-                continue
-            for part in parts:
-                if part.train_meta.supervised_tokens > 0:
-                    kept.append(part)
-                else:
-                    discard_rollout_state(part)
-        return kept
+    dropped: list[RolloutState] = [s for s in samples if s.session_id not in valid_sids]
+    await await_owned_operation(release_and_discard_rollout_groups([dropped]))
+    kept: list[RolloutState] = []
+    for sid, parts in by_session.items():
+        if sid not in valid_sids:
+            continue
+        for part in parts:
+            if part.train_meta.supervised_tokens > 0:
+                kept.append(part)
+            else:
+                discard_rollout_state(part)
+    return kept
 
 
 _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(

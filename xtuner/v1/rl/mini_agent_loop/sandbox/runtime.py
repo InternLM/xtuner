@@ -667,6 +667,7 @@ class SandboxRuntime:
         cwd: str,
         env: Mapping[str, str],
     ) -> str | Failure:
+        """Repeat readiness reads only; service launch remains owned and runs once."""
         """解析对外服务地址并轮询服务容器内的就绪探测命令。"""
         try:
             async with asyncio.timeout(self.budgets.attempt):
@@ -926,6 +927,11 @@ class SandboxRuntime:
         return outcome
 
     async def _wait_job(self, job: Job, timeout: float) -> int | Failure:
+        """Runtime owns cross-service health; Job owns its original command.
+
+        A failed service can end this wait. Cancelling a waiter does not certify
+        that its command stopped; the lifecycle owner still performs cleanup.
+        """
         """Runtime owns service linkage; a Job only observes its own command."""
         waiting = asyncio.create_task(job.wait(timeout))
         try:

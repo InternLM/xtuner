@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 - `SandboxRunnerConfig` 适用于标准线性流程，任务配方提供 `decode_grade`；复杂任务可以覆盖 `run_task`。资源按字段合并：样本配置优先，其余来自任务集默认值。
-- `dispatch_attempt(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问输入和输出路径。
+- `execute_attempt(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问输入和输出路径。
 - `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
 - 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
 - `Budgets.model_request` 控制 worker 单次模型 HTTP 的总等待，包含换权期间的准入等待和后端生成；未指定时沿用 `request`。长训练批次应覆盖这两个服务端预算之和，平台命令、文件和状态 RPC 继续使用 `request`。公开真实 worker/Bridge/SessionServer 回归见 `test_model_pause_budget.py`。
@@ -44,10 +44,41 @@ flowchart LR
 
 | 模块 | 成功保证 / 预期失败 | 所有权、取消与公开测试 |
 | --- | --- | --- |
-| `sandbox_client.py` | 外部 JSON/形状错误返回 SANDBOX_RESPONSE_INVALID；创建429返回 RESOURCE_RATE_LIMITED；未知状态不当作 Failed | 只解释平台，创建/清理由 Runtime 登记；`test_sandbox_runtime_v3.py` 的 readiness、创建、删除与控制面用例 |
-| `jobs.py` | 一次启动，保留原回执与已知 rc；日志和产物失败不抹去 rc；坏 PID 返回 Failure | 只拥有单命令，不持有 Runtime/Controller/Store。取消仍等待原 ID，中断后确认终态；Runtime 的 late ID、重复取消、部分产物和真实 shell 用例 |
-| `sandbox_runtime.py` | 启动/等待/收集共用阶段预算；明确服务容器失败才联动终止主命令；评分前停止工具并结算模型 | 拥有全部资源和服务政策，cleanup 独立；`test_trial_ray.py`、`test_session_finish_integration.py`、Runtime 服务 OOM/临时503 用例 |
+| `sandbox/client.py` | 外部 JSON/形状错误返回 SANDBOX_RESPONSE_INVALID；创建429返回 RESOURCE_RATE_LIMITED；未知状态不当作 Failed | 只解释平台，创建/清理由 Runtime 登记；`test_sandbox_runtime_v3.py` 的 readiness、创建、删除与控制面用例 |
+| `sandbox/jobs.py` | 一次启动，保留原回执与已知 rc；日志和产物失败不抹去 rc；坏 PID 返回 Failure | 只拥有单命令，不持有 Runtime/Controller/Store。取消仍等待原 ID，中断后确认终态；Runtime 的 late ID、重复取消、部分产物和真实 shell 用例 |
+| `sandbox/runtime.py` | 启动/等待/收集共用阶段预算；明确服务容器失败才联动终止主命令；评分前停止工具并结算模型 | 拥有全部资源和服务政策，cleanup 独立；`test_attempt_ray.py`、`test_session_finish_integration.py`、Runtime 服务 OOM/临时503 用例 |
 | `loop.py` / `attempt.py` | Runner 的 None 表示服务端顺序，空列表不等价；终态区分 ContextLimit、MaxTurns、AgentTimeout、单轮 length | 父端负责 Trial 终态与兜底结算；冷却在原 Trial 收尾后、释放槽前，无创建重试；`test_direct_session_contracts.py`、`test_sandbox_agent_loop_v3.py` |
 | `observation.py` | 消费规范 Job/worker 事实，rc 与产物即时保留，不重新执行或裁决评分 | 可选 metadata 降级不影响核心报告；`test_rollout_observability.py` 和 Runtime 部分产物用例 |
 
 平台字段变化主要修改 client；服务联动政策修改 Runtime；新增命令后端在构造处选择一次，Runtime 不读取实现私有字段。导入检查识别相对路径和重导出；动态构造和真实执行仍由行为测试保证。
+
+## 主要步骤与特殊处理的归属
+
+主流程只编排实际步骤；原生启动、只读恢复、协议及所有权由下列工具承担。原失败分类和评分政策保持不变。
+
+| 边界 | 工具与不变量 |
+| --- | --- |
+| 执行 | `execution.execute_attempt`串起start/wait/settle/resolve；`run_trial`直接声明独立CPU Ray任务；队列与执行共用一次总预算 |
+| 取消 | `cancel_trial`请求原执行停止；`finish_owned`分别返回原结果/异常和延后的调用方取消；Ray先清理Trial再退休路由，local并发结算以解除在途等待 |
+| 资源 | `_drain_pending_creates`、`_delete_known_resources`、`_report_cleanup`共用cleanup预算；晚到ID仍在账本，只有确认删除才计入deleted |
+| 材料 | `resolve_command`先校验所有引用，`stage_command_materials`再上传；私有评分屏障仍由Runner显式持有，不增加副作用重试 |
+| worker部署 | `_capture_tool_environment`在部署SDK前选择题目环境，`_prepare_worker_files`部署离线解释器、私有凭据和请求；绝对解释器加`-I`启动 |
+| 平台 | client中的create/event/status解码各自处理外部报文；短状态读取与完整RPC/日志预算分开，409/503不等于容器已终止 |
+| Job | Native/Detached各自拥有原命令；wait要求真实rc，stop要求实际停止。两者共享client读取与observe_process，保留不同的完成条件 |
+| 轨迹 | `materialize_training_segments`先接管真实R3引用；`apply_attempt_failure`不赋分；Store释放与通用discard保持原所有权工具 |
+| 准入 | `assess_attempt_admission`和`apply_admission_decision`共用按SID作出的决定；前后两次准入分别服务评分前有效性和最终组过滤 |
+| 观测 | `decode_worker_observation`只校验可选metadata；span/context在finally恢复，诊断写失败不改写业务成绩 |
+
+```mermaid
+flowchart LR
+    A["generate_sample"] --> B["execute_attempt：一次预算与收尾"]
+    B --> C["local / 独立CPU run_trial"]
+    C --> D["Runner：服务、workspace、Agent"]
+    D --> E["工具停止、模型结算"]
+    E --> F["私有评分"]
+    F --> G["真实轨迹交接、按SID准入"]
+```
+
+SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`prepare_trace_commit`完成模板、token/logprob和R3校验后，`on_response`才显式提交Store。`select_observed_requests`保留None与空列表的区别，`assemble_trainable_leaves`按原图选择叶子并对共享祖先只监督一次。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
+
+原生mini-swe及工具环境的独立解释器、静态Harness注册和CLI信号策略见 [插件说明](../../../../../plugins/mini_agent/README.md)。使用完整离线运行包时，不向题目Python安装SDK，不用控制环境的PYTHONPATH加载工具。最终维护依据仍是公开行为、真实CPU Trial与实际集群配方的结果。

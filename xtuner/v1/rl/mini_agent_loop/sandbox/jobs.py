@@ -119,6 +119,8 @@ class NativeJob(Job):
 
     async def wait(self, timeout: float) -> int | Failure:
         assert self.command_id is not None
+        # Recover reads of this original ID only. A terminal status needs an
+        # actual rc for execution evidence; capture it before any log download.
         unknown_since: float | None = None
         while True:
             status = await self._commands.get_command_status(self.command_id)
@@ -158,6 +160,12 @@ class NativeJob(Job):
 
     @observed_phase("tools/stop_native", failure=Failure)
     async def stop(self, timeout: float) -> Failure | None:
+        """Interrupt once, then certify this command stopped within its stop budget.
+
+        Unlike wait(), stopping may be confirmed without a readable exit code.
+        These loops intentionally share the client's read/decoding boundary,
+        rather than hiding their different completion rules behind poll flags.
+        """
         if self.terminal or self._launch is None:
             return None
         try:
@@ -238,6 +246,11 @@ class DetachedJob(Job):
             return Failure("JOB_LOST", "monitor", "invalid PID")
 
     async def wait(self, timeout: float) -> int | Failure:
+        """Recover the original PID/rc files; observe_process owns bounded read recovery.
+
+        Missing rc, unreadable rc and a dead sandbox remain different facts.
+        No receipt failure starts a replacement command or changes backend.
+        """
         async with asyncio.timeout(self.budgets.read_recovery):
             while True:
                 pid = await self._read_pid()

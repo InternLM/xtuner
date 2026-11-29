@@ -60,14 +60,8 @@ def execution_result(outcome) -> None:
         }
 
 
-def worker_report(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
-    """Project optional worker timings separately from the validated business report."""
-    observation = current_observation()
-    if observation is None:
-        return
-    if metadata is None:
-        observation.emit("worker_observation_missing", job_id=job_id, reason="not_in_result")
-        return
+def decode_worker_observation(metadata: dict) -> list[dict] | None:
+    """Validate optional timing metadata without changing the core worker report."""
     phases = metadata.get("phases")
     if (
         metadata.get("schema_version") != 1
@@ -79,6 +73,20 @@ def worker_report(metadata: dict | None, *, job_id: str, sandbox_id: str) -> Non
             for item in phases
         )
     ):
+        return None
+    return phases
+
+
+def worker_report(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
+    """Project optional worker timings separately from the validated business report."""
+    observation = current_observation()
+    if observation is None:
+        return
+    if metadata is None:
+        observation.emit("worker_observation_missing", job_id=job_id, reason="not_in_result")
+        return
+    phases = decode_worker_observation(metadata)
+    if phases is None:
         observation.emit("worker_observation_missing", job_id=job_id, reason="invalid_metadata")
         return
     for item in phases:

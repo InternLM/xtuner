@@ -52,6 +52,49 @@ class ExecOutput:
     stderr: str
 
 
+def decode_create_response(resp: httpx.Response, op_id: str) -> tuple[str, str] | Failure:
+    """Preserve rejected, rate-limited and unknown create outcomes for the ledger."""
+    if resp.status_code >= 500:
+        return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
+    if resp.status_code == 429:
+        return Failure("RESOURCE_RATE_LIMITED", "create", "429")
+    if not resp.is_success:
+        return Failure("CREATE_REJECTED", "create", str(resp.status_code))
+    try:
+        body: JsonObject = resp.json()
+        sid: JsonValue = body["id"]
+        if not isinstance(sid, str):
+            raise TypeError("sandbox id must be str")
+        return sid, ""
+    except (ValueError, KeyError, TypeError) as exc:
+        return Failure("CREATE_FAILED", "create", f"{op_id}: invalid create response: {type(exc).__name__}: {exc}")
+
+
+def decode_execd_event(line: str) -> JsonObject | None:
+    """Decode one SSE data event; completion still belongs to the stream owner."""
+    if not line or line.startswith((":", "event:", "id:", "retry:")):
+        return None
+    event = json.loads(line[5:].strip() if line.startswith("data:") else line)
+    if not isinstance(event, dict):
+        raise TypeError("execd event must be an object")
+    return event
+
+
+def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) -> dict[str, bool | int | None]:
+    """Decode bool running and an optional real rc; missing/negative rc stays visible."""
+    running, rc = status["running"], status.get("exit_code")
+    if type(running) is not bool or (rc is not None and type(rc) is not int):
+        command_status_observation(sandbox_id, command_id, "invalid_status", status)
+        raise ValueError("invalid command status")
+    if not running and rc is None:
+        command_status_observation(sandbox_id, command_id, "not_running_without_exit_code", status)
+    elif not running and rc < 0:
+        # Preserve provider timing for unexplained worker exits such
+        # as -1; the original value still reaches the job owner.
+        command_status_observation(sandbox_id, command_id, "negative_exit_code", status)
+    return {"running": running, "return_code": rc}
+
+
 class OpenSandboxClient:
     def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
         self.cfg: SandboxConfig = cfg
@@ -125,20 +168,7 @@ class OpenSandboxClient:
         )
         if isinstance(resp, Failure):
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
-        if resp.status_code >= 500:
-            return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
-        if resp.status_code == 429:
-            return Failure("RESOURCE_RATE_LIMITED", "create", "429")
-        if not resp.is_success:
-            return Failure("CREATE_REJECTED", "create", str(resp.status_code))
-        try:
-            body: JsonObject = resp.json()
-            sid: JsonValue = body["id"]
-            if not isinstance(sid, str):
-                raise TypeError("sandbox id must be str")
-            return sid, ""
-        except (ValueError, KeyError, TypeError) as exc:
-            return Failure("CREATE_FAILED", "create", f"{op_id}: invalid create response: {type(exc).__name__}: {exc}")
+        return decode_create_response(resp, op_id)
 
     @observed_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
@@ -201,9 +231,9 @@ class OpenSandboxClient:
                     # execd emits one JSON object per data line. The terminal
                     # event is mandatory; a dropped stream never implies rc=0.
                     async for line in response.aiter_lines():
-                        if not line or line.startswith((":", "event:", "id:", "retry:")):
+                        event = decode_execd_event(line)
+                        if event is None:
                             continue
-                        event = json.loads(line[5:].strip() if line.startswith("data:") else line)
                         kind = event["type"]
                         if kind == "stdout":
                             stdout.append(event["text"])
@@ -512,9 +542,9 @@ class OpenSandboxCommands:
                 ) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():
-                        if not line or line.startswith((":", "event:", "id:", "retry:")):
+                        event = decode_execd_event(line)
+                        if event is None:
                             continue
-                        event = json.loads(line[5:].strip() if line.startswith("data:") else line)
                         if event["type"] == "init" and isinstance(event.get("text"), str) and event["text"]:
                             return event["text"]
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
@@ -560,17 +590,7 @@ class OpenSandboxCommands:
             status = _response_object(response, "monitor")
             if isinstance(status, Failure):
                 return status
-            running, rc = status["running"], status.get("exit_code")
-            if type(running) is not bool or (rc is not None and type(rc) is not int):
-                command_status_observation(self.handle.id, command_id, "invalid_status", status)
-                raise ValueError("invalid command status")
-            if not running and rc is None:
-                command_status_observation(self.handle.id, command_id, "not_running_without_exit_code", status)
-            elif not running and rc < 0:
-                # Preserve provider timing for unexplained worker exits such
-                # as -1; the original value still reaches the job owner.
-                command_status_observation(self.handle.id, command_id, "negative_exit_code", status)
-            return {"running": running, "return_code": rc}
+            return decode_command_status(status, self.handle.id, command_id)
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("COMMAND_UNKNOWN", "monitor", str(exc))
 
