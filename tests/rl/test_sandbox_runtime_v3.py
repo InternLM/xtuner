@@ -41,6 +41,49 @@ def context(path, **budgets):
     )
 
 
+@pytest.mark.parametrize("status", [400, 429, 503])
+def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path, status):
+    from dataclasses import asdict
+
+    from mini_agent import Failure
+
+    from xtuner.v1.rl.observability import Attempt, Observation, read_report
+
+    async def scenario():
+        calls = []
+
+        async def platform(req):
+            calls.append(req.method)
+            return web.json_response({"detail": {"code": "QUOTA_EXCEEDED"}}, status=status)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
+        async with platform_server(platform) as url:
+            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            with Attempt(observation) as attempt:
+                async with SandboxRuntime(
+                    ctx=context(tmp_path),
+                    sandbox_cfg=cfg,
+                    default_resources=ResourceSpec(cpus=1, memory_mb=64),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ) as runtime:
+                    result = await runtime.acquire("main", image="test")
+                    assert isinstance(result, Failure)
+                    attempt.result = {"status": "failed", "error": asdict(result), "score": None}
+        assert calls == ["POST"]  # Neither replay a rejected POST nor delete an unknown ID.
+        cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+        assert len(cleanup["unresolved_creates"]) == int(status == 503)
+        assert cleanup["remaining_ids"] == [] and cleanup["errors"] == []
+        report = read_report(tmp_path)
+        assert report["resources"]["cleanup"]["resources"]["unknown_creates"] == int(status == 503)
+
+    asyncio.run(scenario())
+
+
 def test_platform_rpc_and_native_logs_use_requested_deadline(tmp_path):
     from mini_agent import Failure
 

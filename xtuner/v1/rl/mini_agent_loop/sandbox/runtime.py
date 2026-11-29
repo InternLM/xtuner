@@ -240,28 +240,34 @@ class SandboxRuntime:
         remaining_ids = [
             e.sandbox_id for e in self._creates.values() if e.sandbox_id is not None and e.sandbox_id not in confirmed
         ]
+        # A definitive rejection cannot have created a sandbox. Keep true
+        # transport/5xx uncertainty visible in both JSON and the event journal.
+        rejected = {
+            e.op_id
+            for e in self._creates.values()
+            if e.task is not None
+            and e.task.done()
+            and not e.task.cancelled()
+            and e.task.exception() is None
+            and isinstance(e.task.result(), Failure)
+            and e.task.result().code in {"CREATE_REJECTED", "RESOURCE_RATE_LIMITED"}
+        }
         (self.ctx.output_dir / "cleanup.json").write_text(
             json.dumps(
                 {
                     "applied_resources": {name: e.resources.to_dict() for name, e in self._creates.items()},
                     "remaining_ids": remaining_ids,
-                    "unresolved_creates": {name: e.op_id for name, e in self._creates.items() if e.sandbox_id is None},
+                    "unresolved_creates": {
+                        name: e.op_id
+                        for name, e in self._creates.items()
+                        if e.sandbox_id is None and e.op_id not in rejected
+                    },
                     "errors": errors,
                 }
             )
         )
         observation = current_observation()
         if observation:
-            rejected = {
-                e.op_id
-                for e in self._creates.values()
-                if e.task is not None
-                and e.task.done()
-                and not e.task.cancelled()
-                and e.task.exception() is None
-                and isinstance(e.task.result(), Failure)
-                and e.task.result().code == "CREATE_REJECTED"
-            }
             observation.emit(
                 "cleanup_finished",
                 deleted_ids=sorted(confirmed),

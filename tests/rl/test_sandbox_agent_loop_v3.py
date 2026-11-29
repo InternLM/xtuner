@@ -42,7 +42,10 @@ from test_session_finish_integration import (  # noqa: F401
     ],
 )
 def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # noqa: F811
-    cpu_ray_and_tokenizer, tmp_path, mode, isolated_worker_python  # noqa: F811
+    cpu_ray_and_tokenizer,  # noqa: F811
+    tmp_path,
+    mode,
+    isolated_worker_python,  # noqa: F811
 ):  # noqa: F811
     import json
     import shlex
@@ -375,6 +378,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         report = read_report(tmp_path / "loop")
                         assert len(create_calls) == 2  # new Attempts; never replay either POST
                         assert report["execution"]["attempts"]["failed"] == 2
+                        assert report["resources"]["cleanup"]["resources"]["unknown_creates"] == 0
                         wait = report["timing"]["dispatch/rate_limit_backoff"]
                         assert wait["count"] == 2 and wait["min_s"] >= 5
                         return
