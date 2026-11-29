@@ -104,6 +104,9 @@ class Budgets:
     create_rpc: float = 20.0
     read_recovery: float = 300.0
     sandbox_ttl: float = 10800.0
+    # A model HTTP call includes admission waiting across a weight update.
+    # None preserves the existing request budget; platform RPCs use request.
+    model_request: float | None = None
 
 
 @dataclass(frozen=True)

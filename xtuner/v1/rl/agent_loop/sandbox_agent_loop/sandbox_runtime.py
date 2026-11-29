@@ -705,7 +705,11 @@ class SandboxRuntime:
             model=model_cfg,
             limits=ma.HarnessLimits(
                 agent_seconds=self.budgets.agent,
-                request_seconds=self.budgets.request,
+                request_seconds=(
+                    self.budgets.model_request
+                    if self.budgets.model_request is not None
+                    else self.budgets.request
+                ),
                 command_seconds=self.budgets.command,
                 max_turns=self.max_turns,
             ),
