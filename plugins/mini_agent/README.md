@@ -25,6 +25,7 @@ PYTHONPATH="$PWD/plugins" pytest --confcutdir=tests/plugins tests/plugins/mini_a
 - 第三方模块导出 `HARNESS: HarnessAdapter`，实现 `prepare` 与 `interpret`。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
 - Claude Code 使用 Anthropic Messages；OpenCode 使用 Chat Completions；Codex 使用 Responses。桥接先等待完整上游响应提交，再按 CLI 要求输出原生 SSE；连接中断不会重放生成。Responses 的普通文本、函数调用和连续轮次映射至 Chat，未支持的服务端工具明确失败。
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
+- mini-swe 控制进程在私有工作目录启动，避免题目目录中的同名包（如 `requests`）遮蔽其 SDK 依赖；工具命令仍由原生环境在题目 workspace 执行。
 - 配置 `tool_user` 后使用 worker 自带 Python 设置 `no_new_privs`、切换用户并启动工具，首轮模型调用前检查身份和工作区可写。CLI 的公开配置置于该用户可读的独立 HOME；模型密钥与 worker 控制文件保留在 `/private`。
 
 worker 成功输出只证明沙箱内执行已收口；模型会话结算、私有验证器投放、真实任务评分和资源删除由宿主 Runtime 负责。

@@ -22,7 +22,17 @@ from test_bridge import model_server
 
 
 @pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
-def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(tmp_path, turns, terminal, expected_calls):
+@pytest.mark.parametrize("repository_package", [None, "requests"])
+def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
+    tmp_path, turns, terminal, expected_calls, repository_package
+):
+    if repository_package:
+        # The task repository may share a name with a harness dependency.
+        # It must remain visible to tools, while the native agent uses its SDK.
+        project = tmp_path / repository_package
+        project.mkdir()
+        (project / "__init__.py").write_text("raise RuntimeError('task repository imported by harness')\n")
+
     async def scenario():
         calls = []
 

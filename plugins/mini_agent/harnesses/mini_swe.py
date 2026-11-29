@@ -81,7 +81,9 @@ class MiniSweHarness(HarnessAdapter):
         cfg_path.write_text(json.dumps(driver_cfg))
         return Invocation(
             argv=(sys.executable, "-m", "mini_agent.harnesses.mini_swe", str(cfg_path), str(out_path)),
-            cwd=ctx.workspace,
+            # Keep SDK imports outside the task repository (e.g. its requests
+            # package). MiniSweEnvironment still runs tools in ctx.workspace.
+            cwd=str(ctx.work_dir),
             env={
                 **os.environ,
                 **ctx.env,
