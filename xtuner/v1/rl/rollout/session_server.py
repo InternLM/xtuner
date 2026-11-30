@@ -1028,6 +1028,7 @@ class SessionServer:
         drops = {
             "output_token_logprobs": not orig_return_logprob,
             "output_ids": not orig_return_token_ids,
+            "prompt_token_ids": not orig_return_token_ids,
             "routed_experts": not orig_return_routed_experts,
         }
 
