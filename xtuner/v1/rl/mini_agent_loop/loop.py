@@ -19,6 +19,7 @@ from xtuner.v1.rl.mini_agent_loop.attempt import (
     AttemptCtx,
     AttemptOutcome,
     AttemptRunnerConfig,
+    AttemptTerminal,
     Budgets,
     SerializedTaskInput,
     TaskInput,
@@ -48,6 +49,9 @@ class SandboxAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     """在既有 AgentLoopConfig 上增补声明式 runner_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
 
     requires_rollout_proxy: bool = True
+    mode: Literal["train", "eval"] = "train"
+    train_on_timeout: bool = False
+    timeout_reward: float = Field(default=-1.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
@@ -149,10 +153,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     # Execution owns model settlement (including route retirement).
                     # Record its original score before training conversion can fail.
                     execution_result(execution_outcome)
-                    if isinstance(execution_outcome, Failure):
-                        training_result = execution_outcome
-                    else:
-                        training_result = await self._build_rollout_states(rollout_state, execution_outcome)
+                    training_result = await self._build_rollout_states(rollout_state, execution_outcome)
                 finally:
                     # A completed list owns its R3 refs before this first release
                     # await; conversion still owns any list it has not returned.
@@ -160,6 +161,8 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
                 if isinstance(training_result, Failure):
                     apply_attempt_failure(rollout_state, training_result)
+                    if self.config.mode == "train":
+                        admission([rollout_state], stage="trace", accepted=False, reason=training_result.code)
                     if training_result.code == "RESOURCE_RATE_LIMITED":
                         # Trial and Store are settled; keep the original slot
                         # during cooldown to avoid flooding resource creation.
@@ -169,7 +172,17 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     return [rollout_state]
 
                 assert training_result, "successful Attempt must export at least one training segment"
-                admission(training_result, stage="trace", accepted=True, reason="accepted")
+                if self.config.mode == "train":
+                    if isinstance(execution_outcome, Failure):
+                        admission(
+                            training_result,
+                            stage="timeout",
+                            accepted=True,
+                            reason="agent_timeout_recovered",
+                            training_score=self.config.timeout_reward,
+                            execution_failure=asdict(execution_outcome),
+                        )
+                    admission(training_result, stage="trace", accepted=True, reason="accepted")
                 return training_result
             except BaseException:
                 # Until return, this layer owns the complete list, including when
@@ -180,24 +193,52 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 raise
 
     async def _build_rollout_states(
-        self, state: RolloutState, execution_outcome: AttemptOutcome
+        self, state: RolloutState, execution_outcome: AttemptOutcome | Failure
     ) -> list[RolloutState] | Failure:
+        # Evaluation consumes execution truth, independently of training traces,
+        # pack limits and timeout reward policy. Settlement and Store cleanup are shared.
+        if self.config.mode == "eval":
+            if isinstance(execution_outcome, Failure):
+                return execution_outcome
+            state.status = Status.COMPLETED
+            state.reward = {"score": execution_outcome.score}
+            state.finish_reason = {"ContextLimit": "length", "AgentTimeout": "timeout"}.get(
+                execution_outcome.terminal, "stop"
+            )
+            state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
+            return [state]
+
+        timeout_failure = None
+        if isinstance(execution_outcome, Failure):
+            if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
+                return execution_outcome
+            timeout_failure = execution_outcome
+            score = self.config.timeout_reward
+            terminal: AttemptTerminal = "AgentTimeout"
+            request_ids = None  # Only server-committed requests; never invent client observations.
+        else:
+            score = execution_outcome.score
+            terminal = execution_outcome.terminal
+            request_ids = execution_outcome.observed_request_ids
         observation = current_observation()
         with observation.phase("trace/export") if observation else nullcontext() as span:
             exported: list[TraceData] | Failure = await self.trace_store.export_session.remote(
                 str(state.session_id),
-                execution_outcome.observed_request_ids,
+                request_ids,
                 enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
             )
             if isinstance(exported, Failure) and span is not None:
                 span.fail(exported)
         if isinstance(exported, Failure):
+            if timeout_failure is not None:
+                admission([state], stage="timeout", accepted=False, reason=exported.code, detail=exported.detail)
+                return timeout_failure
             return exported
         if observation:
             versions = [version for part in exported for version in part["response_model_steps"]]
             observation.emit(
                 "trace_exported",
-                observed_request_ids=execution_outcome.observed_request_ids,
+                observed_request_ids=request_ids,
                 request_ids=list(dict.fromkeys(rid for part in exported for rid in part["request_ids"])),
                 segments=len(exported),
                 trace_input_tokens=sum(len(part["input_ids"]) for part in exported),
@@ -205,7 +246,18 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 model_version_min=min(versions) if versions else None,
                 model_version_max=max(versions) if versions else None,
             )
-        return materialize_training_segments(state, execution_outcome, exported, pack=self.config.limits.pack)
+        parts = materialize_training_segments(
+            state,
+            exported,
+            score=score,
+            terminal=terminal,
+            pack=self.config.limits.pack,
+            timeout_failure=timeout_failure,
+        )
+        if isinstance(parts, Failure) and timeout_failure is not None:
+            admission([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
+            return timeout_failure
+        return parts
 
     async def generate_group(
         self,
@@ -221,6 +273,8 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             parts = await self.generate_sample(state, enable_partial_rollout=enable_partial_rollout)
             # Own every segment before Teacher can raise or be cancelled.
             owned.extend(parts)
+            if self.config.mode == "eval":
+                return parts
             for idx, part in enumerate(parts):
                 if part.status != Status.COMPLETED:
                     continue
@@ -234,6 +288,9 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 for state in rollout_state:
                     tasks.append(group.create_task(_run_one(state)))
             samples: list[RolloutState] = [part for t in tasks for part in t.result()]
+            if self.config.mode == "eval":
+                handed_off = True
+                return samples
             samples = await self._retain_trainable_attempts(samples)
             if self.judger is not None and self.enable_batch_judge and get_group_status(samples) == Status.COMPLETED:
                 samples = await self.run_judger(samples)
@@ -309,18 +366,21 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
 def materialize_training_segments(
     source: RolloutState,
-    outcome: AttemptOutcome,
     exported: list[TraceData],
     *,
+    score: float,
+    terminal: AttemptTerminal,
     pack: int,
+    timeout_failure: Failure | None = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its last ref."""
     if any(len(item["input_ids"]) > pack for item in exported):
         return Failure("SEQUENCE_LIMIT", "trace", f"trace exceeds pack={pack}")
-    source.reward = {"score": outcome.score}
+    source.reward = {"score": score}
     source.extra_fields["agent_session_id"] = source.session_id
-    source.extra_fields["agent_terminal"] = outcome.terminal
+    source.extra_fields["agent_terminal"] = terminal
     segments: list[RolloutState] = []
+    supervised_tokens = 0
     try:
         for index, item in enumerate(exported):
             part = source.model_copy(deep=False)
@@ -332,7 +392,7 @@ def materialize_training_segments(
             part.routed_experts = item["routed_experts"]
             part.status = Status.COMPLETED
             # Preserve the terminal consumed by OverlongRLOO for every leaf.
-            is_overlong = outcome.terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
+            is_overlong = terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
             part.finish_reason = "length" if is_overlong else "stop"
             part.prompt_ids = item["prompt_ids"]
             part.response_ids = item["response_ids"]
@@ -342,7 +402,16 @@ def materialize_training_segments(
                 agent_trace_segment_count=len(exported),
                 request_ids=item["request_ids"],
             )
+            if timeout_failure is not None:
+                part.finish_reason = "timeout"
+                part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
+            assert part.train_meta is not None
+            supervised_tokens += part.train_meta.supervised_tokens
+        if timeout_failure is not None and supervised_tokens == 0:
+            for part in segments:
+                discard_rollout_state(part)
+            return Failure("TRACE_INCOMPLETE", "trace", "timeout trace has no supervised tokens")
         return segments
     except BaseException:
         for part in segments:
@@ -356,7 +425,6 @@ def apply_attempt_failure(state: RolloutState, failure: Failure) -> None:
     state.reward = None
     state.error_msg = f"{failure.code}/{failure.phase}: {failure.detail}"
     state.extra_fields["agent_failure"] = asdict(failure)
-    admission([state], stage="trace", accepted=False, reason=failure.code)
 
 
 async def _discard_training_group(samples: list[RolloutState]) -> list[RolloutState]:

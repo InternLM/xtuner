@@ -81,7 +81,7 @@ flowchart LR
 
 SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`prepare_trace_commit`完成模板、token/logprob和R3校验后，`on_response`才显式提交Store。`select_observed_requests`保留None与空列表的区别，`assemble_trainable_leaves`按原图选择叶子并对共享祖先只监督一次。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 
-`SandboxAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。训练直接展平列表；评测从首段读取Attempt级状态和评分，每个SID只记录一次结果，并在finally中释放全部分段。
+`SandboxAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：训练成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。评测模式返回单个轻量结果，每个SID只记录一次真实执行成绩。
 
 SID由调用方分配：训练Sampler为每个新Attempt分配UUID整数，确定性模式继续使用rollout_id；复用ReplayBuffer中的尝试时保留原SID。评测入口主动分配UUID。Sandbox入口在等待并发槽、解码任务和执行之前要求非空SID，缺失时抛出`ValueError("SandboxAgentLoop requires session_id")`。观测开启或关闭都不生成身份；已有SID（包括0）及全部TITO分段保持一致。其他Loop仍可使用全局RolloutState的可选SID字段。
 
@@ -99,6 +99,24 @@ flowchart LR
 ```
 
 身份回归见`test_sampler_session_identity.py`及`test_segmented_agent_loop.py`；分阶段所有权回归见`test_sample_ownership.py`。后者使用真实HTTP模型轨迹、Store和共享Ray引用；只在外部Ray RPC提交边界控制等待或损坏报文，不替换Store、转换、校验与回收实现。
+
+`SandboxAgentLoopConfig.mode`在构建时选择`train`（默认）或`eval`。两者共用执行、路由退休、请求排空及Store释放；评测在转换入口直接保留Runner的score和terminal，不调用训练导出，不持有训练字段或R3，不受训练pack、监督token及组准入影响。评测组在Teacher之前跳过训练处理，展平后直接交接；合法0分保持完成，Failure仍无分数，内部异常继续抛出。mini_crg评测入口复制配置并设置`mode="eval"`、`train_on_timeout=False`，保留原训练配置和采样参数。
+
+训练默认`train_on_timeout=False`；显式开启后，仅已完成执行和模型结算的`AGENT_TIMEOUT`可恢复。转换边界按SID导出服务端已提交的完整TITO分支（`observed_request_ids=None`），沿用真实token、logprob、模型版本、共享祖先去重、R3、回滚与pack校验。至少一个有效监督token才恢复为完成样本，奖励使用有限的`timeout_reward`（默认-1），`finish_reason="timeout"`、`agent_terminal="AgentTimeout"`，并在`agent_timeout`保留原Failure。
+
+原执行仍记超时、无评分；恢复或拒绝单独记录`admission/timeout`。无轨迹、无监督或pack拒绝回收半成品并保留原超时Failure；字段损坏、结算失败及取消清理后继续抛出。`ATTEMPT_TIMEOUT`和其他失败不恢复，正常Runner评分不改写。恢复样本继续通过Teacher、任务校验和按SID组准入，因此全组相同固定奖励仍会被过滤。
+
+```mermaid
+flowchart LR
+    A["执行、模型结算与原始事实"] --> B{"构建模式"}
+    B -->|"eval"| C["单个真实成绩或无分数Failure"]
+    B -->|"train"| D["正常轨迹或显式Agent超时恢复"]
+    D --> E["完整训练分段；原组准入"]
+    C --> F["等待Store释放后交接"]
+    E --> F
+```
+
+上述模式与超时边界由`test_timeout_eval_loop.py`通过真实CPU执行、HTTP、Session/Store和共享Ray引用验证；评测不需要为精度恢复工具统计，未知统计不改写评分。
 
 `BaseAgentLoop[SampleT]`、配置、Actor与Router显式传递单次返回类型；既有单样本Loop继续使用`AgentLoop`及其默认组编排。Manager仅使用组接口，保留具体配置实例，避免Pydantic将泛型子类重新校验成基类并丢失Runner字段。
 

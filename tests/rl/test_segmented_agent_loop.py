@@ -257,21 +257,21 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                     target_config=TeacherTargetConfig(mode="sampled_token"),
                 )
 
-                def build(mode="local", *, scoring=False, recording=False, **options):
+                def build(build_mode="local", *, scoring=False, recording=False, **options):
                     config_cls = RecordingLoopConfig if recording else SandboxAgentLoopConfig
                     config = config_cls(
                         hf_checkpoint=str(model_path),
-                        runner_cfg=ForkRunnerConfig(),
+                        runner_cfg=options.pop("runner_cfg", ForkRunnerConfig()),
                         model_name="test",
                         model_url=url,
                         work_dir=tmp_path,
-                        limits=SequenceLimits(4096, 4096, 100),
-                        budgets=Budgets(attempt=30, request=5),
+                        limits=options.pop("limits", SequenceLimits(4096, 4096, 100)),
+                        budgets=options.pop("budgets", Budgets(attempt=30, request=5)),
                         sample_params=SampleParams(max_tokens=100, sampling_seed=42),
                         cpu_resources=None
-                        if mode == "local"
+                        if build_mode == "local"
                         else CPUResourcesConfig(
-                            num_workers=2 if mode == "router" else 1,
+                            num_workers=2 if build_mode == "router" else 1,
                             num_cpus_per_worker=0.25,
                         ),
                         **options,
@@ -281,10 +281,10 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                         is_valid_sample_fn=validate if scoring and policy != "immediate" else None,
                         rollout_teacher_scorer_config=teacher_config if scoring else None,
                     )
-                    if mode == "local":
+                    if build_mode == "local":
                         local_loops.append(loop)
                     else:
-                        actors.extend(loop.workers if mode == "router" else [loop])
+                        actors.extend(loop.workers if build_mode == "router" else [loop])
                     return loop, config
 
                 yield SimpleNamespace(
