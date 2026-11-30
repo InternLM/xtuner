@@ -83,6 +83,8 @@ SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`
 
 `SandboxAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。训练直接展平列表；评测从首段读取Attempt级状态和评分，每个SID只记录一次结果，并在finally中释放全部分段。
 
+SID由调用方分配：训练Sampler为每个新Attempt分配UUID整数，确定性模式继续使用rollout_id；复用ReplayBuffer中的尝试时保留原SID。评测入口主动分配UUID。Sandbox入口在等待并发槽、解码任务和执行之前要求非空SID，缺失时抛出`ValueError("SandboxAgentLoop requires session_id")`。观测开启或关闭都不生成身份；已有SID（包括0）及全部TITO分段保持一致。其他Loop仍可使用全局RolloutState的可选SID字段。
+
 `BaseAgentLoop[SampleT]`、配置、Actor与Router显式传递单次返回类型；既有单样本Loop继续使用`AgentLoop`及其默认组编排。Manager仅使用组接口，保留具体配置实例，避免Pydantic将泛型子类重新校验成基类并丢失Runner字段。
 
 Teacher时机只由scorer的`defers_to_filter`决定，本地与Ray构建路径保持一致。Loop在任何Teacher等待前登记全部分段所有权，只对完成且有监督token的分段调用sample hook；没有任务校验时立即评分，有任务校验时sample hook直接透传，group hook只评分通过校验的完成组。

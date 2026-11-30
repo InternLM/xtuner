@@ -312,6 +312,33 @@ def test_failure_returns_one_unscored_state(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("observability", [False, True])
+def test_missing_session_id_is_rejected_before_task_decoding_or_execution(tmp_path, observability):
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build(observability=observability)
+            invalid = state(21).model_copy(update={"session_id": None, "extra_fields": {}})
+            with pytest.raises(ValueError, match="SandboxAgentLoop requires session_id"):
+                await loop.generate_sample(invalid)
+            assert invalid.session_id is None and invalid.extra_fields == {}
+            assert not rig.model_calls
+            assert not (tmp_path / "attempts").exists()
+            assert not (tmp_path / "observability").exists()
+            assert not await get_store().list_sessions.remote()
+            valid = state(21).model_copy(update={"session_id": 0})
+            parts = await loop.generate_sample(valid)
+            assert valid.session_id == 0 and len(parts) == 2
+            assert all(part.session_id == 0 for part in parts)
+            if observability:
+                assert set(read_report(tmp_path)["attempts"]) == {"0"}
+            else:
+                assert not (tmp_path / "observability").exists()
+            for part in parts:
+                discard_rollout_state(part)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("mode", ["local", "actor"])
 @pytest.mark.parametrize("policy", ["immediate", "deferred", "rejected", "teacher_failed"])
 def test_teacher_scores_each_segment_once_at_the_configured_stage(tmp_path, mode, policy):

@@ -8,7 +8,6 @@ from dataclasses import asdict
 from logging import Logger
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
-from uuid import uuid4
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from pydantic import Field
@@ -107,11 +106,11 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
         *,
         enable_partial_rollout: bool = False,
     ) -> list[RolloutState]:
+        if rollout_state.session_id is None:
+            raise ValueError("SandboxAgentLoop requires session_id")
         async with self._semaphore:
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
             task: TaskInput = TaskInput.from_dict(raw_task)
-            if rollout_state.session_id is None:
-                rollout_state.session_id = uuid4().int
             sid: str = str(rollout_state.session_id)
 
             params: SampleParams = self.sample_params.model_copy(deep=True)

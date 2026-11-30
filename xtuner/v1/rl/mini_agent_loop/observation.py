@@ -7,7 +7,6 @@ from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
-from uuid import uuid4
 
 from mini_agent import Failure
 
@@ -25,10 +24,8 @@ def observe_attempt(fn: SampleFn) -> SampleFn:
     @functools.wraps(fn)
     async def run(self: SandboxAgentLoop, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
         state = rollout_state
-        if not getattr(self.config, "observability", True):
+        if state.session_id is None or not self.config.observability:
             return await fn(self, state, **kwargs)
-        if state.session_id is None:
-            state.session_id = uuid4().int
         identity = {
             "run_id": self.config.model_name,
             "session_id": str(state.session_id),
