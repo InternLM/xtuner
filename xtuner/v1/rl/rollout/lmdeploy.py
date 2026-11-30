@@ -46,9 +46,8 @@ def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_t
         "prefill_save_last_only": config.prefill_save_last_only,
         "prefix_cache_decode_save_first": config.prefix_cache_decode_save_first,
         "prefix_cache_decode_state_interval": config.prefix_cache_decode_state_interval,
+        "prefix_cache_state_budget": config.prefix_cache_state_budget,
     }
-    if "prefix_cache_state_budget" in config.model_fields_set:
-        options["prefix_cache_state_budget"] = config.prefix_cache_state_budget
     ssm_config = {}
     missing = []
     for name, value in options.items():

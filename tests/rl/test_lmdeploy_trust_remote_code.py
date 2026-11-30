@@ -46,7 +46,7 @@ class _LegacyPytorchEngineConfig:
 
 @dataclass(kw_only=True)
 class _PartialPytorchEngineConfig(_LegacyPytorchEngineConfig):
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int
     prefill_save_alignment: int = 256
 
 
