@@ -1,0 +1,93 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Decoding of the released DeepSeek-V4.1 weight formats: FP8 blocks, packed FP4 and FP8 rows."""
+
+import pytest
+import torch
+
+from xtuner.v1.ops.weight_dequant import dequantize_released_weight
+
+
+FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def e8m0(exponents):
+    """Build E8M0 scales, which are powers of two, from their exponents."""
+    return (exponents + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
+
+
+def expand_scales(scale, rows, columns, row_block):
+    """Grow a scale grid to one scale per matrix element."""
+    return scale.float().repeat_interleave(row_block, 0).repeat_interleave(32, 1)[:rows, :columns]
+
+
+def test_fp8_blocks_cover_32_by_32_and_a_partial_edge():
+    torch.manual_seed(0)
+    rows, columns = 70, 96  # two row blocks with a partial one, three column blocks
+    weight = (torch.randn(rows, columns) * 8).to(torch.float8_e4m3fn)
+    scale = e8m0(torch.randint(-6, 3, (3, 3)))
+    decoded = dequantize_released_weight(weight, scale)
+    assert decoded.dtype == torch.bfloat16 and decoded.shape == (rows, columns)
+    expected = weight.float() * expand_scales(scale, rows, columns, 32)
+    torch.testing.assert_close(decoded.float(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        dequantize_released_weight(weight, scale, dtype=torch.float32), expected, rtol=0, atol=0
+    )
+
+
+def test_fp8_rows_cover_32_columns():
+    torch.manual_seed(0)
+    rows, columns = 5, 40
+    weight = (torch.randn(rows, columns) * 8).to(torch.float8_e4m3fn)
+    scale = e8m0(torch.randint(-6, 3, (rows, 2)))
+    decoded = dequantize_released_weight(weight, scale, rowwise=True)
+    expected = weight.float() * expand_scales(scale, rows, columns, 1)
+    torch.testing.assert_close(decoded.float(), expected, rtol=0, atol=0)
+
+
+def test_packed_fp4_keeps_the_even_column_in_the_low_nibble():
+    # Byte i carries code i in its low nibble and code i + 8 in its high nibble.
+    codes = torch.arange(8)
+    weight = (codes | ((codes + 8) << 4)).to(torch.uint8).view(1, 8).view(torch.int8)
+    scale = e8m0(torch.zeros(1, 1, dtype=torch.int64))
+    decoded = dequantize_released_weight(weight, scale, dtype=torch.float32)
+    assert decoded.shape == (1, 16)
+    positive, negative = torch.tensor(FP4_VALUES[:8]), torch.tensor(FP4_VALUES[8:])
+    assert decoded[0].tolist() == torch.stack((positive, negative), dim=-1).flatten().tolist()
+    # Code 8 is negative zero in E2M1; it decodes to plain zero.
+    assert float(decoded[0, 1]) == 0.0 and not bool(torch.signbit(decoded[0, 1]))
+
+
+def test_packed_fp4_uses_one_scale_per_row_and_32_columns():
+    torch.manual_seed(0)
+    rows, columns = 9, 100
+    codes = torch.randint(0, 256, (rows, columns // 2), dtype=torch.uint8)
+    weight = codes.view(torch.int8)
+    scale = e8m0(torch.randint(-20, 3, (rows, 4)))
+    decoded = dequantize_released_weight(weight, scale)
+    values = torch.tensor(FP4_VALUES)
+    even, odd = values[(codes & 15).long()], values[(codes >> 4).long()]
+    expected = torch.stack((even, odd), dim=-1).flatten(1) * expand_scales(scale, rows, columns, 1)
+    torch.testing.assert_close(decoded.float(), expected, rtol=0, atol=0)
+
+
+def test_decoding_runs_in_row_slices():
+    torch.manual_seed(0)
+    rows, columns = 1_000_003, 8  # more rows than one slice holds, with a partial last slice
+    weight = (torch.randn(rows, columns) * 8).to(torch.float8_e4m3fn)
+    scale = e8m0(torch.randint(-3, 3, ((rows + 31) // 32, 1)))
+    decoded = dequantize_released_weight(weight, scale, dtype=torch.float32)
+    rows_per_block = torch.arange(rows) // 32
+    expected = weight.float() * scale.float()[rows_per_block]
+    torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+
+
+def test_scales_must_cover_the_blocks_of_the_weight():
+    weight = torch.zeros(40, 64).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="does not cover"):
+        dequantize_released_weight(weight, e8m0(torch.zeros(1, 2, dtype=torch.int64)))  # 40 rows need two blocks
+    with pytest.raises(ValueError, match="does not cover"):
+        dequantize_released_weight(weight, e8m0(torch.zeros(2, 2, dtype=torch.int64)), rowwise=True)  # one per row
+    with pytest.raises(ValueError, match="must be 2-D"):
+        dequantize_released_weight(weight[0], e8m0(torch.zeros(1, dtype=torch.int64)))
+    with pytest.raises(TypeError, match="float8_e4m3fn"):
+        dequantize_released_weight(torch.zeros(40, 64), e8m0(torch.zeros(2, 2, dtype=torch.int64)))
