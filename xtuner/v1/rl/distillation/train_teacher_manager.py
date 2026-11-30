@@ -5,15 +5,17 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterator, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence, cast
 
 import torch
 import torch.distributed as dist
+from torch.distributed._tensor import DTensor
 
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.loss import LogProbConfig, LogProbContext, TopKLogProbConfig, TopKLogProbContext
 from xtuner.v1.loss.utils import sp_gather, sp_split
-from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.base import BaseModel as XtunerBaseModel
+from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.rl.model_utils import (
     FrozenModel,
     _precompute_float8_dynamic_scale,
@@ -36,6 +38,7 @@ except ImportError:  # pragma: no cover - depends on the installed PyTorch inter
 
 if TYPE_CHECKING:
     from xtuner.v1.rl.loss.base_loss import BaseRLLossContext
+    from xtuner.v1.rl.trainer.train_batch import FullPack, TrainBatch
 
 
 DEVICE = get_device()
@@ -137,6 +140,12 @@ class TrainTeacherManager:
         }
         self._teacher_names = [teacher_config.name for teacher_config in config.teachers]
         self._teacher_process_groups: list[list[Any]] = [[] for _ in config.teachers]
+        # Frozen Teacher weights never change, so their FP8 dynamic scales are
+        # constant across train steps. Cache them on CPU and reattach after
+        # every onload instead of redoing the full amax pass each step.
+        self._fp8_scale_cache: list[list[tuple[tuple[int, ...], torch.Tensor]] | None] = [
+            None for _ in config.teachers
+        ]
         self._prefetch_executor: ThreadPoolExecutor | None = None
         self._prefetch_future: Future[tuple[FrozenModel, Any]] | None = None
         self._prefetch_teacher_index: int | None = None
@@ -149,8 +158,6 @@ class TrainTeacherManager:
     def _build_disk_teacher(self, teacher_index: int, device: torch.device | str) -> FrozenModel:
         teacher_config = self._teacher_configs[teacher_index]
         fsdp_cfg = teacher_config.fsdp_cfg
-        if fsdp_cfg is not None:
-            fsdp_cfg = fsdp_cfg.model_copy(update={"cpu_offload": False})
         logger.info(f"[TrainTeacher] load start: teacher={teacher_config.name}, device={device}")
         load_begin = time.monotonic()
         process_groups_before = self._snapshot_process_groups()
@@ -161,6 +168,9 @@ class TrainTeacherManager:
                 fsdp_cfg,
                 target_device=device,
                 load_device=device,
+                # Skip the in-build amax pass when cached scales are available;
+                # ``_onload_fp8_scales`` reattaches them after this build.
+                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
             )
         except BaseException:
             self._destroy_process_groups(self._new_process_groups(process_groups_before))
@@ -172,7 +182,7 @@ class TrainTeacherManager:
         )
         return teacher
 
-    def _start_teacher_prefetch_exact(self, teacher_index: int) -> None:
+    def _start_teacher_prefetch(self, teacher_index: int) -> None:
         """Prefetch one known-to-be-used disk Teacher."""
         if not self._prefetch_enabled or self._prefetch_executor is None or self._prefetch_future is not None:
             return
@@ -182,8 +192,6 @@ class TrainTeacherManager:
         self._prefetch_teacher_index = teacher_index
         logger.info(f"[TrainTeacher] prefetch scheduled: teacher={self._teacher_names[teacher_index]}")
         fsdp_cfg = teacher_config.fsdp_cfg
-        if fsdp_cfg is not None:
-            fsdp_cfg = fsdp_cfg.model_copy(update={"cpu_offload": False})
         process_groups_before = self._snapshot_process_groups()
         try:
             model = build_frozen_model_shell(teacher_config.model_cfg, fsdp_cfg)
@@ -207,7 +215,11 @@ class TrainTeacherManager:
         wait_begin = time.monotonic()
         try:
             model, prepared = future.result()
-            teacher = materialize_frozen_model(model, prepared)
+            teacher = materialize_frozen_model(
+                model,
+                prepared,
+                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
+            )
         except NotImplementedError:
             self._release_teacher_process_groups(teacher_index)
             logger.info(
@@ -239,6 +251,95 @@ class TrainTeacherManager:
             self._prefetch_executor.shutdown(wait=True)
             self._prefetch_executor = None
 
+    @torch.no_grad()
+    def compute_teacher_outputs_for_batch(
+        self,
+        *,
+        batch: TrainBatch,
+        pack_indices: Sequence[Sequence[int]],
+        loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext],
+        build_loss_ctx: Callable[[FullPack], BaseRLLossContext],
+        resolve_refs: Callable[[SequenceContext], None],
+        sp_mesh=None,
+        pack_max_length: int,
+    ) -> TrainTeacherTimings:
+        """Scan original training packs, regroup samples by Teacher, and fill
+        loss contexts."""
+        from xtuner.v1.rl.trainer.pack import get_lpt_pack_infos
+        from xtuner.v1.rl.trainer.train_batch import iter_cpu_packs
+
+        # Step 1: 扫描原始 pack,记录原始 pack 与 Teacher repack 的对应关系,
+        # Teacher 输出通过该映射 scatter 回原始 pack。
+        # teacher_sample_indices: teacher_index -> sample ids belonging to it.
+        teacher_sample_indices: dict[int, list[int]] = {}
+        # sample_lengths: sample id -> its token length in the original pack.
+        sample_lengths: dict[int, int] = {}
+        # sample_locations: sample id -> (original pack sample ids, start, end
+        # token offsets) for scattering outputs back.
+        sample_locations: dict[int, tuple[tuple[int, ...], int, int]] = {}
+
+        for full_pack in iter_cpu_packs(batch, pack_indices, resolve_refs):
+            loss_ctx_by_pack[full_pack.indices] = build_loss_ctx(full_pack)
+            teacher_indices = full_pack.full_data["teacher_indices"]
+            offset = 0
+            for sample_index, sample_length in zip(full_pack.indices, full_pack.lengths):
+                sample_teacher_indices = teacher_indices[..., offset : offset + sample_length]
+                if sample_teacher_indices.numel() == 0 or not bool(
+                    torch.all(sample_teacher_indices == sample_teacher_indices[..., :1])
+                ):
+                    raise ValueError("Each sample must have one uniform training Teacher index")
+                teacher_index = int(sample_teacher_indices.flatten()[0])
+                teacher_sample_indices.setdefault(teacher_index, []).append(sample_index)
+                sample_lengths[sample_index] = sample_length
+                sample_locations[sample_index] = (
+                    full_pack.indices,
+                    offset,
+                    offset + sample_length,
+                )
+                offset += sample_length
+
+        # Step 2: 按 Teacher 分组,把各 Teacher 的样本用 LPT 重新装箱成逻辑 pack。
+        teacher_packs: dict[int, list[TrainTeacherPack]] = {}
+        for teacher_index in range(self.teacher_count):
+            indices = teacher_sample_indices.get(teacher_index, [])
+            lengths = [sample_lengths[index] for index in indices]
+            logical_chunks = get_lpt_pack_infos(
+                indices,
+                lengths,
+                pack_max_length,
+                num_bins=1,
+                dp_size=1,
+            )
+            teacher_packs[teacher_index] = []
+            for chunk_indices in logical_chunks:
+                if not chunk_indices:
+                    continue
+                for full_pack in iter_cpu_packs(batch, [chunk_indices], resolve_refs):
+                    data = full_pack.full_data
+                    teacher_packs[teacher_index].append(
+                        TrainTeacherPack(
+                            # Keep regrouped packs on CPU; the manager
+                            # moves one chunk at a time before forward.
+                            seq_ctx=data["seq_ctx"].copy(),
+                            shifted_labels=data["shifted_labels"],
+                            sample_indices=full_pack.indices,
+                            sample_lengths=full_pack.lengths,
+                        )
+                    )
+
+        # Step 3: 按 Teacher 依次前向,并把输出 scatter 回原始 pack 的 loss ctx。
+        try:
+            return self.compute_teacher_outputs_grouped(
+                teacher_packs,
+                loss_ctx_by_pack,
+                sample_locations,
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
+        finally:
+            teacher_packs.clear()
+
+    @torch.no_grad()
     def compute_teacher_outputs_grouped(
         self,
         teacher_packs: dict[int, list[TrainTeacherPack]],
@@ -261,6 +362,7 @@ class TrainTeacherManager:
         4. The global result is split again and stored in the original pack's
            loss context for the Actor update.
         """
+        # 为每个原始 pack 预分配输出缓冲区;top-k 模式额外分配 target_token_ids。
         sp_enabled = sp_mesh is not None and sp_mesh.size() > 1
         uses_topk = self.target_config.uses_topk_targets
         output_buffers: dict[tuple[int, ...], dict[str, torch.Tensor | None]] = {}
@@ -295,10 +397,9 @@ class TrainTeacherManager:
                 "target_token_ids": target_ids_buffer,
             }
 
-        # Determine the active Teacher schedule globally before starting any
-        # prefetch.  Empty Teachers must not be prefetched: grouped execution
-        # skips them, so their futures would otherwise remain unconsumed until
-        # the final cleanup and make the training step appear to hang.
+        # 全局判定本次 batch 命中了哪些 Teacher,跳过未命中的:未命中
+        # (空 pack)的 Teacher 不 prefetch,否则其 future 无人消费,直到
+        # 末尾清理前训练会表现为挂住。
         active_teacher_indices: list[int] = []
         active_pack_counts: dict[int, int] = {}
         for teacher_index in range(self.teacher_count):
@@ -318,7 +419,7 @@ class TrainTeacherManager:
                     max_workers=1,
                     thread_name_prefix="train-teacher-prefetch",
                 )
-                self._start_teacher_prefetch_exact(active_teacher_indices[0])
+                self._start_teacher_prefetch(active_teacher_indices[0])
 
             for active_pos, teacher_index in enumerate(active_teacher_indices):
                 teacher_name = self._teacher_names[teacher_index]
@@ -360,6 +461,8 @@ class TrainTeacherManager:
                                     (dummy_input_ids,),
                                     device=DEVICE,
                                 )
+                                if sp_enabled:
+                                    seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
                                 shifted_labels = torch.full((1, dummy_length), -100, dtype=torch.long, device=DEVICE)
 
                             loss_ctx: LogProbContext | TopKLogProbContext
@@ -565,6 +668,49 @@ class TrainTeacherManager:
         self._release_teacher_process_groups(teacher_index)
         self._empty_device_cache()
 
+    def _onload_fp8_scales(self, teacher: FrozenModel, teacher_index: int) -> None:
+        # ``parameters()`` follows module registration order, which stays
+        # stable across ``to_device`` round-trips, so cache indices line up.
+        if not isinstance(teacher, (BaseComposeModel, XtunerBaseModel)):
+            return
+        target = teacher.language_model if isinstance(teacher, BaseComposeModel) else teacher
+        tensors = []
+        for param in target.parameters():
+            tensor = param._local_tensor if isinstance(param, DTensor) else param
+            if hasattr(tensor, "_precomputed_scale"):
+                tensors.append(tensor)
+        if not tensors:
+            return
+        if all(tensor._precomputed_scale is not None for tensor in tensors):
+            # Freshly built Teachers already carry scales from the build path:
+            # snapshot them into the cache if not cached yet.
+            if self._fp8_scale_cache[teacher_index] is None:
+                self._fp8_scale_cache[teacher_index] = [
+                    (tuple(tensor.shape), tensor._precomputed_scale.detach().to("cpu", copy=True))
+                    for tensor in tensors
+                ]
+            return
+        cached = self._fp8_scale_cache[teacher_index]
+        if (
+            cached is not None
+            and len(cached) == len(tensors)
+            and all(tuple(tensor.shape) == shape for tensor, (shape, _) in zip(tensors, cached, strict=True))
+        ):
+            for tensor, (_, scale) in zip(tensors, cached, strict=True):
+                tensor._precomputed_scale = scale.to(DEVICE)
+            return
+        # Should not happen in normal flows (either the build path computed the
+        # scales or a valid cache serves them); this is a safety fallback, so
+        # log loudly whenever the amax pass has to run here.
+        logger.warning(
+            f"[TrainTeacher] FP8 scale cache miss, recomputing amax: teacher={self._teacher_names[teacher_index]}"
+        )
+        _precompute_float8_dynamic_scale(teacher)
+        if all(tensor._precomputed_scale is not None for tensor in tensors):
+            self._fp8_scale_cache[teacher_index] = [
+                (tuple(tensor.shape), tensor._precomputed_scale.detach().to("cpu", copy=True)) for tensor in tensors
+            ]
+
     def _collect_and_log_release(self, teacher_name: str) -> None:
         gc.collect()
         self._empty_device_cache()
@@ -607,21 +753,23 @@ class TrainTeacherManager:
                 teacher_config.model_cfg,
                 teacher_config.model_path,
                 teacher_config.fsdp_cfg,
+                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
             )
         if teacher is None:
             raise RuntimeError(f"Failed to materialize Teacher {teacher_config.name!r}")
         self._teachers[teacher_index] = teacher
         h2d_begin = time.monotonic()
         teacher.to_device(DEVICE)
-        # ``to_device`` can recreate FP8 parameter wrappers.  Recompute scales
-        # after every onload so the subsequent Teacher forward can unshard them.
-        _precompute_float8_dynamic_scale(teacher)
+        # ``to_device`` recreates FP8 parameter wrappers without the cached
+        # dynamic scales. The Teacher is frozen, so reattach the scales cached
+        # from the first onload instead of recomputing them every step.
+        self._onload_fp8_scales(teacher, teacher_index)
         h2d_elapsed = time.monotonic() - h2d_begin
         # The grouped caller passes the next *active* Teacher explicitly.
         # Do not fall back to ``teacher_index + 1``: a configured Teacher may
         # have no samples in this batch and must not be prefetched.
         if teacher_config.residency == "disk" and prefetch_next_teacher_index is not None:
-            self._start_teacher_prefetch_exact(prefetch_next_teacher_index)
+            self._start_teacher_prefetch(prefetch_next_teacher_index)
         onload_elapsed = time.perf_counter() - onload_begin
         timings.onload += onload_elapsed
         if teacher_timing is not None:

@@ -193,6 +193,8 @@ class Dense(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
         self._init_device_mesh(fsdp_config)
@@ -297,7 +299,7 @@ class Dense(BaseModel):
         self.set_modules_to_forward_prefetch([self.embed_tokens, self.layers["0"]])  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
 
         # Make sure it works properly when using fsdp
         if self.config.tie_word_embeddings:

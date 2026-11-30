@@ -1409,6 +1409,8 @@ class MoE(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         if fsdp_config.hsdp_sharding_size is not None and self.config.expert_tp_size > 1:
             raise NotImplementedError("HSDP with ExpertTP is not supported")
@@ -1548,7 +1550,7 @@ class MoE(BaseModel):
                 module.forward = types.MethodType(self.patched_emb_forward, module)  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
         return self
 
     @property

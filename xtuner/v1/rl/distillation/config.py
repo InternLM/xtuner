@@ -92,6 +92,23 @@ class TrainTeacherConfig(BaseModel):
     fsdp_cfg: FSDPConfig | None = None
     residency: Literal["cpu", "disk"] = "cpu"
 
+    @model_validator(mode="after")
+    def enforce_frozen_fsdp_config(self) -> TrainTeacherConfig:
+        # Teachers built on the train engine are always frozen: default FSDPConfig
+        # disables recompute and cpu_offload, and requires_grad is forced to False.
+        # Disk-resident Teachers also drop cpu_offload so weights go straight to GPU.
+        if self.fsdp_cfg is None:
+            self.fsdp_cfg = FSDPConfig(recompute_ratio=0, cpu_offload=False, requires_grad=False)
+            return self
+        updates: dict[str, bool] = {}
+        if self.fsdp_cfg.requires_grad:
+            updates["requires_grad"] = False
+        if self.residency == "disk" and self.fsdp_cfg.cpu_offload:
+            updates["cpu_offload"] = False
+        if updates:
+            self.fsdp_cfg = self.fsdp_cfg.model_copy(update=updates)
+        return self
+
 
 TeacherConfig = RolloutTeacherConfig | TrainTeacherConfig
 

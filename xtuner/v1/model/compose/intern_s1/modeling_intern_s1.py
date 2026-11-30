@@ -67,9 +67,9 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
-        self.language_model.fully_shard(self.fsdp_config)
-        self.vision_tower.fully_shard(self.fsdp_config)
-        self.multi_modal_projector.fully_shard(self.fsdp_config)
+        self.language_model.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.vision_tower.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.multi_modal_projector.fully_shard(self.fsdp_config, materialize_device=materialize_device)
         # TODO: 判断其余模块是否已经被 fsdp 切分了
 
         # NOTE: 暂时只能在这个地方进行 checkpoint_wrapper

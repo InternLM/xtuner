@@ -1028,6 +1028,8 @@ class BaseModel(nn.Module):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         """Fully shard the model parameters."""
         self.fsdp_config = fsdp_config
@@ -1053,7 +1055,7 @@ class BaseModel(nn.Module):
             if module is self:
                 continue
             if isinstance(module, BaseModel):
-                module.fully_shard(fsdp_config)
+                module.fully_shard(fsdp_config, materialize_device=materialize_device)
 
         self._fully_shard(
             mesh=self.fsdp_mesh,
@@ -2542,10 +2544,12 @@ class BaseModel(nn.Module):
 
     def _to_empty_meta(self, device: torch.device | str | None = None):
         materialize_device = self.device if device is None else torch.device(device)
+        if materialize_device.type == "meta":
+            return
         for module in self.modules():
             if self._has_meta_param(module):
                 module.to_empty(device=materialize_device, recurse=False)
-        if materialize_device.type != "cpu":
+        if materialize_device.type != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
             DEVICE_MODULE.synchronize()
         return
 
