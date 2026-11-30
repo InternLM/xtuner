@@ -85,7 +85,9 @@ class MoEDecoderLayerMicroBatchOutput(TypedDict):
 
 
 class MoEActFnProtocol(Protocol):
-    def __call__(self, fused_x: torch.Tensor, split_dim: int = -1) -> torch.Tensor: ...
+    def __call__(
+        self, fused_x: torch.Tensor, split_dim: int = -1, router_weights: torch.Tensor | None = None
+    ) -> torch.Tensor: ...
 
 
 class MoEActFnConfig(BaseModel):
@@ -94,7 +96,8 @@ class MoEActFnConfig(BaseModel):
     Args:
         act_type (Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"]): The
             formula; ``clamped_swiglu_fp32`` is ``clamped_swiglu`` computed in float32 and rounded
-            once, the arithmetic of DeepSeek-V4's reference ``Expert.forward``.
+            once, the arithmetic of DeepSeek-V4's reference ``Expert.forward``. It alone takes the
+            routing weight of every row (``router_weights``) into the activation.
         clip_alpha (float | None): Slope of GPT-OSS's clipped SwiGLU.
         clip_limit (float | None): The clamp of every clipped or clamped variant.
     """
@@ -274,9 +277,14 @@ class MoEBlock(nn.Module):
         )
         self.moe_act = moe_act_fn_cfg.build()
 
-    def forward(self, x, tokens_per_expert, decoding):
+    def forward(self, x, tokens_per_expert, decoding, router_weights: torch.Tensor | None = None):
         gate_up_out = self.fused_w1w3(x, tokens_per_expert, decoding)
-        out = self.moe_act(gate_up_out, split_dim=-1)
+        if router_weights is None:
+            out = self.moe_act(gate_up_out, split_dim=-1)
+        else:
+            # One routing weight per row: the dispatcher hands them over to have them applied here,
+            # before the down projection, instead of when the experts' outputs are combined.
+            out = self.moe_act(gate_up_out, split_dim=-1, router_weights=router_weights)
         res = self.fused_w2(out, tokens_per_expert, decoding)
         return res
 
@@ -296,6 +304,7 @@ class MoEDecoderLayer(nn.Module):
         hidden_act: str,
         swiglu_limit: float | None = None,
         act_in_fp32: bool = False,
+        router_weight_in_activation: bool = False,
         rms_norm_eps: float = 1e-6,
         rms_norm_type: Literal["default", "zero_centered"] = "default",
         num_experts_per_tok: int,
@@ -325,6 +334,9 @@ class MoEDecoderLayer(nn.Module):
         self.n_routed_experts = n_routed_experts
         self.n_shared_experts = n_shared_experts
         self.hidden_factor = hidden_factor
+        # The routing weights go with the tokens to the experts and into the activation there
+        # (float32), and the experts' outputs are added in float32 when they come back.
+        self.router_weight_in_activation = router_weight_in_activation
 
         self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
             attention_config.build(
@@ -394,6 +406,7 @@ class MoEDecoderLayer(nn.Module):
             ep_tp_group=ep_tp_group,
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
+            router_weight_in_activation=router_weight_in_activation,
         )
         # Set by the owning model for the duration of a train step; receives this rank's grouped-GEMM row count
         # (routed token copies landing on its local experts) after every dispatch.
@@ -445,6 +458,8 @@ class MoEDecoderLayer(nn.Module):
             "position_embeddings should be a list of tuples with the same length as hidden_states"
         )
 
+        if self.router_weight_in_activation:
+            raise NotImplementedError("router_weight_in_activation is not implemented for a list of hidden states")
         return self._micro_batch_forward(
             hidden_states_list=hidden_states,
             seq_ctx_list=seq_ctx,
@@ -542,6 +557,7 @@ class MoEDecoderLayer(nn.Module):
             post_dispatched["hidden_states"],
             post_dispatched["tokens_per_expert"],
             decoding=False,
+            router_weights=post_dispatched.get("router_weights"),
         )
         # ProberList.before_combine(
         #     self.layer_idx,
