@@ -39,7 +39,42 @@ def native_clamped_swiglu(fused_x: torch.Tensor, split_dim=-1, limit=10.0) -> to
     return F.silu(gate) * up
 
 
-def get_gated_act_fn(hidden_act: str, swiglu_limit: float | None = None) -> Callable[..., torch.Tensor]:
+def native_clamped_swiglu_fp32(
+    fused_x: torch.Tensor,
+    split_dim: int = -1,
+    limit: float = 10.0,
+    router_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The clamped SwiGLU computed in float32 and rounded once, as
+    DeepSeek-V4's reference ``Expert.forward``.
+
+    Same formula as :func:`native_clamped_swiglu`. That one clamps, activates and multiplies in the
+    activation's dtype, so in bfloat16 ``silu`` and the product each round to eight mantissa bits;
+    the reference upcasts ``gate`` and ``up`` first and rounds only the result.
+
+    Args:
+        fused_x (torch.Tensor): ``[..., 2 * intermediate]``, the gate before the up along ``split_dim``.
+        split_dim (int): Dimension along which the gate and the up projections are concatenated.
+        limit (float): The gate is clamped at ``limit`` from above, the up to ``[-limit, limit]``.
+        router_weights (torch.Tensor | None): The routing weight of every row, ``[rows]``. Given, it
+            is multiplied into the activation in float32, before the down projection, as the
+            reference does.
+
+    Returns:
+        torch.Tensor: The activated intermediate, in the dtype of ``fused_x``.
+    """
+    gate, up = torch.chunk(fused_x, 2, dim=split_dim)
+    gate = gate.float().clamp(max=limit)
+    up = up.float().clamp(min=-limit, max=limit)
+    activated = F.silu(gate) * up
+    if router_weights is not None:
+        activated = activated * router_weights.to(torch.float32).unsqueeze(-1)
+    return activated.to(fused_x.dtype)
+
+
+def get_gated_act_fn(
+    hidden_act: str, swiglu_limit: float | None = None, act_in_fp32: bool = False
+) -> Callable[..., torch.Tensor]:
     """Build the gated activation for MLPs that keep gate/up in **separate**
     projections.
 
@@ -53,6 +88,8 @@ def get_gated_act_fn(hidden_act: str, swiglu_limit: float | None = None) -> Call
         swiglu_limit (float | None): ``None`` gives the plain ``act_fn(gate) * up`` every model
             uses. A float selects GLM-5.3-Flash's clamped SwiGLU,
             ``act_fn(clamp_max(gate, limit)) * clamp(up, -limit, limit)``.
+        act_in_fp32 (bool): With a limit, clamp, activate and multiply in float32 and round once,
+            as DeepSeek-V4's reference does (:func:`native_clamped_swiglu_fp32`).
 
     Returns:
         Callable[..., torch.Tensor]: ``(gate, up) -> activated``.
@@ -60,6 +97,10 @@ def get_gated_act_fn(hidden_act: str, swiglu_limit: float | None = None) -> Call
     act_fn = get_act_fn(hidden_act)
     if swiglu_limit is None:
         return lambda gate, up: act_fn(gate) * up
+    if act_in_fp32:
+        return lambda gate, up: (
+            act_fn(gate.float().clamp(max=swiglu_limit)) * up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        ).to(gate.dtype)
     return lambda gate, up: act_fn(gate.clamp(max=swiglu_limit)) * up.clamp(min=-swiglu_limit, max=swiglu_limit)
 
 
@@ -89,6 +130,7 @@ act_fn_type_map_cuda = {
     "swiglu": native_swiglu,
     "clipped_swiglu": native_clipped_swiglu,
     "clamped_swiglu": native_clamped_swiglu,
+    "clamped_swiglu_fp32": native_clamped_swiglu_fp32,
     "gelu": native_gelu,
     "gelu_pytorch_tanh": partial(native_gelu, approximate="tanh"),
     "silu": native_silu,
@@ -97,6 +139,7 @@ act_fn_type_map_npu = {
     "swiglu": npu_swiglu,
     "clipped_swiglu": npu_clipped_swiglu,
     "clamped_swiglu": native_clamped_swiglu,
+    "clamped_swiglu_fp32": native_clamped_swiglu_fp32,
     "gelu": npu_gelu,
     "gelu_pytorch_tanh": partial(npu_gelu, approximate="tanh"),
     "silu": native_silu,

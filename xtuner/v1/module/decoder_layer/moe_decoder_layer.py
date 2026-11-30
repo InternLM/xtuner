@@ -89,8 +89,18 @@ class MoEActFnProtocol(Protocol):
 
 
 class MoEActFnConfig(BaseModel):
+    """Activation of the routed experts, applied to the fused gate-up output.
+
+    Args:
+        act_type (Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"]): The
+            formula; ``clamped_swiglu_fp32`` is ``clamped_swiglu`` computed in float32 and rounded
+            once, the arithmetic of DeepSeek-V4's reference ``Expert.forward``.
+        clip_alpha (float | None): Slope of GPT-OSS's clipped SwiGLU.
+        clip_limit (float | None): The clamp of every clipped or clamped variant.
+    """
+
     model_config = ConfigDict(extra="forbid")
-    act_type: Literal["clipped_swiglu", "clamped_swiglu", "swiglu"] = "swiglu"
+    act_type: Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"] = "swiglu"
 
     clip_alpha: float | None = None
     clip_limit: float | None = None
@@ -99,21 +109,40 @@ class MoEActFnConfig(BaseModel):
     def _check_clip_limit(self) -> "MoEActFnConfig":
         # Without it the activation reaches `clamp(max=None)`, whose RuntimeError says nothing
         # about the misconfiguration; fail where the mistake was made.
-        if self.act_type in ("clipped_swiglu", "clamped_swiglu") and self.clip_limit is None:
+        if self.act_type in ("clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32") and self.clip_limit is None:
             raise ValueError(f"act_type={self.act_type!r} requires clip_limit")
         return self
 
     def build(self) -> MoEActFnProtocol:
+        """Build the activation.
+
+        Returns:
+            MoEActFnProtocol: ``(fused_x, split_dim) -> activated``, with the clamp bound in.
+        """
         act_fn = get_act_fn(self.act_type)
 
         if self.act_type == "clipped_swiglu":
             act_fn = partial(act_fn, alpha=self.clip_alpha, limit=self.clip_limit)
-        elif self.act_type == "clamped_swiglu":
+        elif self.act_type in ("clamped_swiglu", "clamped_swiglu_fp32"):
             act_fn = partial(act_fn, limit=self.clip_limit)
         return act_fn
 
 
 class MoEMLP(nn.Module):
+    """The shared experts: ``n_shared_experts`` gated MLPs as one.
+
+    Args:
+        hidden_size (int): Width of the block.
+        n_shared_experts (int): How many experts are stacked into the one MLP.
+        moe_intermediate_size (int): Intermediate width of one expert.
+        hidden_act (str): Elementwise activation applied to the gate.
+        mlp_bias (bool): Whether the projections carry a bias.
+        swiglu_limit (float | None): Clamp of the SwiGLU; ``None`` leaves it unclamped.
+        act_in_fp32 (bool): With a limit, clamp, activate and multiply in float32 and round once,
+            as DeepSeek-V4's reference does.
+        float8_cfg (Float8Config | None): FP8 recipe of the projections.
+    """
+
     def __init__(
         self,
         *,
@@ -123,6 +152,7 @@ class MoEMLP(nn.Module):
         hidden_act: str,
         mlp_bias: bool = False,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
         float8_cfg: Float8Config | None = None,
     ):
         super().__init__()
@@ -131,7 +161,7 @@ class MoEMLP(nn.Module):
         self.gate_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.up_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.down_proj = build_linear(self.intermediate_size, self.hidden_size, bias=mlp_bias, float8_cfg=float8_cfg)
-        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit)
+        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit, act_in_fp32)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_proj(x), self.up_proj(x)))
@@ -265,6 +295,7 @@ class MoEDecoderLayer(nn.Module):
         moe_bias: bool = False,
         hidden_act: str,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
         rms_norm_eps: float = 1e-6,
         rms_norm_type: Literal["default", "zero_centered"] = "default",
         num_experts_per_tok: int,
@@ -320,6 +351,7 @@ class MoEDecoderLayer(nn.Module):
                 hidden_act=hidden_act,
                 mlp_bias=mlp_bias,
                 swiglu_limit=swiglu_limit,
+                act_in_fp32=act_in_fp32,
                 float8_cfg=float8_cfg,
             )
             if with_shared_expert_gate:
