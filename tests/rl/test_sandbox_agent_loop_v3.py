@@ -36,6 +36,12 @@ from test_session_finish_integration import (  # noqa: F401
         "model_error",
         "pack",
         "same_reward",
+        "same_reward_allowed",
+        "batch_judge",
+        "invalid_group",
+        "teacher_failed",
+        "all_failed",
+        "min_attempts",
         "queued",
         "length",
         "context",
@@ -46,6 +52,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
     tmp_path,
     mode,
     isolated_worker_python,  # noqa: F811
+    monkeypatch,
 ):  # noqa: F811
     import json
     import shlex
@@ -62,10 +69,17 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
     from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
     from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
+    if mode == "teacher_failed":
+        monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+        monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+        monkeypatch.setenv("XTUNER_USE_VLLM", "0")
+
     async def scenario():
         calls = []
         create_calls = []
         turns = {}
+        judge_calls = []
+        teacher_calls = []
 
         async def backend(request):
             calls.append(await request.json())
@@ -85,8 +99,12 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                 )
             seed = calls[-1]["seed"]
             turns[seed] = turns.get(seed, 0) + 1
-            value = "confirmed" if mode != "zero" and (seed == 42 or mode == "same_reward") else "incorrect"
-            if mode == "partial_grade" and seed == 44:
+            value = (
+                "confirmed"
+                if mode != "zero" and (seed == 42 or mode in {"same_reward", "same_reward_allowed", "batch_judge"})
+                else "incorrect"
+            )
+            if (mode in {"partial_grade", "batch_judge"} and seed == 44) or mode == "all_failed":
                 value = "missing"
             if mode == "too_few" and seed == 43:
                 value = "missing"
@@ -125,8 +143,20 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                 }
             )
 
+        async def batch_reward(request):
+            payloads = await request.json()
+            judge_calls.append(payloads)
+            assert len(payloads) == 2 and all(payload["status"] == "completed" for payload in payloads)
+            return web.json_response([{"score": 0}, {"score": 1}])
+
+        async def teacher_unavailable(request):
+            teacher_calls.append(await request.json())
+            return web.Response(status=503)
+
         app = web.Application()
         app.router.add_post("/v1/chat/completions", backend)
+        app.router.add_post("/judge", batch_reward)
+        app.router.add_post("/generate", teacher_unavailable)
         async with (
             TestServer(app) as upstream,
             session_actor(
@@ -158,6 +188,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
             await controller.retire_route_sessions.remote([])
             sid = "complete-cpu-trial"
             events = []
+            loop = None
 
             async def on_upload(path):
                 if path.endswith("/private-verifier.py"):
@@ -255,6 +286,35 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         ModelSettings(url, sid, "test", {}, SequenceLimits(4096, 4096, 100)),
                         controller,
                     )
+                    judger = teacher_config = None
+                    if mode == "batch_judge":
+                        from xtuner.v1.rl.judger import Judger
+
+                        class HTTPBatchJudger(Judger):
+                            async def judge_payload(self, payload):
+                                payload = [{**item, "status": item["status"].value} for item in payload]
+                                async with ClientSession(trust_env=False) as client:
+                                    response = await client.post(upstream.make_url("/judge"), json=payload)
+                                    response.raise_for_status()
+                                    return await response.json()
+
+                        judger = HTTPBatchJudger()
+                    if mode == "teacher_failed":
+                        from xtuner.v1.rl.distillation.config import (
+                            RolloutTeacherConfig,
+                            RolloutTeacherScorerConfig,
+                            TeacherTargetConfig,
+                        )
+
+                        teacher_config = RolloutTeacherScorerConfig(
+                            teachers=[
+                                RolloutTeacherConfig(
+                                    name="test", endpoints=[str(upstream.make_url(""))], max_retry_per_sample=0
+                                )
+                            ],
+                            data_source_teacher_map={"test": "test"},
+                            target_config=TeacherTargetConfig(mode="sampled_token"),
+                        )
                     loop = SandboxAgentLoopConfig(
                         hf_checkpoint=cpu_ray_and_tokenizer,
                         runner_cfg=cfg,
@@ -267,12 +327,22 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         dispatch_mode="ray_task",
                         trial_cpus=0.5,
                         max_concurrent_samples=1,
-                    ).build(controller)
+                        min_valid_attempts=3 if mode == "min_attempts" else 2,
+                        require_reward_variation=mode != "same_reward_allowed",
+                        enable_batch_judge=mode == "batch_judge",
+                    ).build(
+                        controller,
+                        judger=judger,
+                        is_valid_sample_fn=(lambda group: mode != "invalid_group")
+                        if mode in {"invalid_group", "teacher_failed"}
+                        else None,
+                        rollout_teacher_scorer_config=teacher_config,
+                    )
                     state = RolloutState(
                         group_id=1,
                         rollout_id=0,
                         message=[{"role": "user", "content": task.instruction}],
-                        extra_fields={"task": task.to_dict()},
+                        extra_fields={"task": task.to_dict(), "origin_data_source": "test"},
                         session_id=123,
                     )
                     # The new loop owns session identity, not a fixed Runner-level SID.
@@ -316,13 +386,85 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         # the native worker process tests, including SIGTERM.
                         assert not await get_store().list_sessions.remote()
                         return
-                    if mode in {"group", "same_reward", "partial_grade", "too_few"}:
+                    if mode in {
+                        "group",
+                        "same_reward",
+                        "partial_grade",
+                        "too_few",
+                        "same_reward_allowed",
+                        "batch_judge",
+                        "invalid_group",
+                        "teacher_failed",
+                        "all_failed",
+                        "min_attempts",
+                    }:
                         other = state.model_copy(deep=True, update={"session_id": 124, "rollout_id": 1})
                         inputs = [state, other]
-                        if mode == "partial_grade":
+                        if mode in {"partial_grade", "batch_judge"}:
                             inputs.append(state.model_copy(deep=True, update={"session_id": 125, "rollout_id": 2}))
                         group = await asyncio.wait_for(loop.generate_group(inputs), 90)
                         assert len(group) == (1 if mode == "too_few" else 2)
+                        if mode in {"invalid_group", "teacher_failed", "all_failed", "min_attempts"}:
+                            from xtuner.v1.rl.observability import read_report
+
+                            expected_status = (
+                                Status.FAILED if mode in {"teacher_failed", "all_failed"} else Status.FILTERED
+                            )
+                            assert all(item.status == expected_status and item.train_meta is None for item in group)
+                            assert {item.session_id for item in group} == {123, 124}
+                            report = read_report(tmp_path / "loop")
+                            reason = {
+                                "invalid_group": "filtered",
+                                "teacher_failed": "failed",
+                                "all_failed": "RESULT_MISSING",
+                                "min_attempts": "too_few_attempts",
+                            }[mode]
+                            assert report["admission"]["group"] == {
+                                "accepted": 0,
+                                "rejected": 2,
+                                "reasons": {reason: 2},
+                            }
+                            if mode == "all_failed":
+                                assert all(
+                                    item.reward is None and "RESULT_MISSING" in item.error_msg for item in group
+                                )
+                                assert report["execution"]["attempts"]["failed"] == 2
+                            else:
+                                assert {item.reward["score"] for item in group} == {0, 1}
+                                assert report["execution"]["attempts"]["completed"] == 2
+                            if mode == "teacher_failed":
+                                assert len(teacher_calls) == 2
+                                assert all("Teacher 'test'" in item.error_msg for item in group)
+                            assert platform.deleted and not await get_store().list_sessions.remote()
+                            return
+                        if mode == "same_reward_allowed":
+                            assert all(
+                                item.status == Status.COMPLETED and item.train_meta is not None for item in group
+                            )
+                            assert {item.reward["score"] for item in group} == {1}
+                            assert not await get_store().list_sessions.remote()
+                            return
+                        if mode == "batch_judge":
+                            from xtuner.v1.rl.observability import read_report
+
+                            assert len(judge_calls) == 1
+                            assert {item.reward["score"] for item in group} == {0, 1}
+                            assert all(
+                                item.status == Status.COMPLETED and item.train_meta is not None for item in group
+                            )
+                            report = read_report(tmp_path / "loop")
+                            assert report["execution"]["attempts"]["started"] == 3
+                            assert report["execution"]["attempts"]["completed"] == 2
+                            assert report["execution"]["attempts"]["failed"] == 1
+                            assert report["solution"]["before_admission"] == {"scored": 2, "solved": 2, "rate": 1}
+                            assert report["admission"]["group"] == {
+                                "accepted": 2,
+                                "rejected": 1,
+                                "reasons": {"accepted": 2, "RESULT_MISSING": 1},
+                            }
+                            assert len(events) == 3 and platform.deleted
+                            assert not await get_store().list_sessions.remote()
+                            return
                         if mode == "partial_grade":
                             from xtuner.v1.rl.observability import read_report
 
@@ -491,6 +633,8 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                 assert platform.deleted
                 assert events == ["private-upload-after-model-settlement"] * (2 if mode == "group" else 1)
             finally:
+                if loop is not None:
+                    await loop._teacher_scorer.aclose()
                 ray.kill(controller, no_restart=True)
                 ray.kill(worker, no_restart=True)
 

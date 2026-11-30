@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from logging import Logger
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
@@ -238,29 +238,77 @@ class SandboxAgentLoop(AgentLoop):
                 for state in rollout_state:
                     tasks.append(group.create_task(_run_one(state)))
             samples: list[RolloutState] = [part for t in tasks for part in t.result()]
-            samples = await self._filter_trainable_attempts(samples, check_group=False)
+            samples = await self._retain_trainable_attempts(samples)
             if self.judger is not None and self.enable_batch_judge and get_group_status(samples) == Status.COMPLETED:
                 samples = await self.run_judger(samples)
             samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
             samples = await self._teacher_scorer.on_group_ready(samples)
-            samples = await self._filter_trainable_attempts(samples, check_group=True)
+            # Postprocessing can fail or filter a previously trainable Attempt.
+            samples = await self._retain_trainable_attempts(samples)
+            samples = await self._filter_training_group(samples)
             handed_off = True
             return samples
         finally:
             if not handed_off:
                 await await_owned_operation(release_and_discard_rollout_groups([rollout_state, owned]))
 
+    @observed_phase("admission/sample", states=True)
+    async def _retain_trainable_attempts(self, samples: list[RolloutState]) -> list[RolloutState]:
+        """Keep complete SIDs with supervision; retain terminal placeholders when none survive."""
+        by_session: dict[int, list[RolloutState]] = {}
+        for sample in samples:
+            assert sample.session_id is not None
+            by_session.setdefault(sample.session_id, []).append(sample)
+
+        kept: list[RolloutState] = []
+        rejected: list[RolloutState] = []
+        unsupervised: list[RolloutState] = []
+        for parts in by_session.values():
+            first = parts[0]
+            if any(part.status != Status.COMPLETED for part in parts):
+                admission(
+                    parts,
+                    stage="group",
+                    accepted=False,
+                    reason=first.extra_fields.get("agent_failure", {}).get("code") or first.status.value,
+                )
+                rejected.extend(parts)
+                continue
+            if not any(part.train_meta.supervised_tokens > 0 for part in parts):
+                admission(parts, stage="group", accepted=False, reason="no_supervised_tokens")
+                rejected.extend(parts)
+                continue
+            admission(parts, stage="sample", accepted=True, reason="accepted")
+            kept.extend(part for part in parts if part.train_meta.supervised_tokens > 0)
+            unsupervised.extend(part for part in parts if part.train_meta.supervised_tokens == 0)
+
+        if not kept:
+            return await _discard_training_group(samples)
+        await await_owned_operation(release_and_discard_rollout_groups([rejected]))
+        # These leaves share their SID with surviving leaves: discard their
+        # own refs without retiring the surviving Attempt's session.
+        for part in unsupervised:
+            discard_rollout_state(part)
+        return kept
+
     @observed_phase("admission/group", states=True)
-    async def _filter_trainable_attempts(
-        self, samples: list[RolloutState], *, check_group: bool = True
-    ) -> list[RolloutState]:
-        decision = assess_attempt_admission(
-            samples,
-            check_group=check_group,
-            min_valid_attempts=self.config.min_valid_attempts,
-            require_reward_variation=self.config.require_reward_variation,
-        )
-        return await apply_admission_decision(samples, decision, check_group=check_group)
+    async def _filter_training_group(self, samples: list[RolloutState]) -> list[RolloutState]:
+        """Check group policy after member filtering and all score/state changes."""
+        if get_group_status(samples) != Status.COMPLETED:
+            return samples
+        # A SID may have several TITO leaves; count it and its reward once.
+        attempts: dict[int, RolloutState] = {}
+        for sample in samples:
+            assert sample.session_id is not None
+            attempts.setdefault(sample.session_id, sample)
+        if len(attempts) < self.config.min_valid_attempts:
+            admission(samples, stage="group", accepted=False, reason="too_few_attempts")
+            return await _discard_training_group(samples)
+        if self.config.require_reward_variation and len({part.reward["score"] for part in attempts.values()}) < 2:
+            admission(samples, stage="group", accepted=False, reason="same_reward")
+            return await _discard_training_group(samples)
+        admission(samples, stage="group", accepted=True, reason="accepted")
+        return samples
 
 
 def materialize_training_segments(
@@ -292,99 +340,28 @@ def apply_attempt_failure(state: RolloutState, failure: Failure) -> None:
     admission([state], stage="trace", accepted=False, reason=failure.code)
 
 
-@dataclass
-class _AttemptAdmission:
-    by_session: dict[int, list[RolloutState]]
-    valid_sids: set[int]
-    reject_reason: str | None
-
-
-def assess_attempt_admission(
-    samples: list[RolloutState],
-    *,
-    check_group: bool,
-    min_valid_attempts: int,
-    require_reward_variation: bool,
-) -> _AttemptAdmission:
-    """Count independent SIDs, never TITO leaves, for validity and reward variation."""
-    by_session: dict[int, list[RolloutState]] = {}
-    for s in samples:
-        assert s.session_id is not None
-        by_session.setdefault(s.session_id, []).append(s)
-
-    valid_sids: set[int] = {
-        sid
-        for sid, parts in by_session.items()
-        if all(p.status == Status.COMPLETED for p in parts) and any(p.train_meta.supervised_tokens > 0 for p in parts)
-    }
-    # Admission and its observation must use the same rejection decision.
-    reject_reason: str | None = None
-    if not valid_sids:
-        reject_reason = "no_trainable_attempt"
-    elif check_group:
-        if len(valid_sids) < min_valid_attempts:
-            reject_reason = "too_few_attempts"
-        elif require_reward_variation:
-            if len({by_session[sid][0].reward["score"] for sid in valid_sids}) < 2:
-                reject_reason = "same_reward"
-    return _AttemptAdmission(by_session, valid_sids, reject_reason)
-
-
-async def apply_admission_decision(
-    samples: list[RolloutState], decision: _AttemptAdmission, *, check_group: bool
-) -> list[RolloutState]:
-    """Use the same decision for observations, placeholders and route-ref release.
-
-    The first pass drops untrainable Attempts before scoring; the second checks
-    the resulting group. Rejected Attempts retain their real terminal causes,
-    and released Store-owned routing refs are disconnected before discard.
-    """
-    by_session, valid_sids, reject_reason = decision.by_session, decision.valid_sids, decision.reject_reason
-    for sid, parts in by_session.items():
-        if sid not in valid_sids:
-            reason = parts[0].extra_fields.get("agent_failure", {}).get("code")
-            reason = reason or (
-                "no_supervised_tokens" if all(p.status == Status.COMPLETED for p in parts) else parts[0].status.value
-            )
-        elif reject_reason is not None:
-            reason = reject_reason
-        else:
-            reason = "accepted"
-        accepted = reason == "accepted"
-        # A failed member is removed before the final group check. Persist
-        # its own cause here so the retained group cannot hide that Attempt.
-        admission(parts, stage="group" if check_group or not accepted else "sample", accepted=accepted, reason=reason)
-    if reject_reason is not None:
-        status: Status = Status.FAILED if all(s.status == Status.FAILED for s in samples) else Status.FILTERED
-        placeholders: list[RolloutState] = [
-            RolloutState(
-                message=parts[0].message,
-                group_id=parts[0].group_id,
-                rollout_id=parts[0].rollout_id,
-                session_id=sid,
-                task_name=parts[0].task_name,
-                status=status,
-                error_msg=parts[0].error_msg,
-                reward=parts[0].reward,
-                extra_fields={k: v for k, v in parts[0].extra_fields.items() if k != "agent_segments"},
-            )
-            for sid, parts in by_session.items()
-        ]
-        await await_owned_operation(release_and_discard_rollout_groups([samples]))
-        return placeholders
-
-    dropped: list[RolloutState] = [s for s in samples if s.session_id not in valid_sids]
-    await await_owned_operation(release_and_discard_rollout_groups([dropped]))
-    kept: list[RolloutState] = []
-    for sid, parts in by_session.items():
-        if sid not in valid_sids:
+async def _discard_training_group(samples: list[RolloutState]) -> list[RolloutState]:
+    """Preserve one terminal placeholder per SID before releasing all training refs."""
+    status = Status.FAILED if all(sample.status == Status.FAILED for sample in samples) else Status.FILTERED
+    placeholders: dict[int, RolloutState] = {}
+    for sample in samples:
+        sid = sample.session_id
+        assert sid is not None
+        if sid in placeholders:
             continue
-        for part in parts:
-            if part.train_meta.supervised_tokens > 0:
-                kept.append(part)
-            else:
-                discard_rollout_state(part)
-    return kept
+        placeholders[sid] = RolloutState(
+            message=sample.message,
+            group_id=sample.group_id,
+            rollout_id=sample.rollout_id,
+            session_id=sid,
+            task_name=sample.task_name,
+            status=status,
+            error_msg=sample.error_msg,
+            reward=sample.reward,
+            extra_fields={k: v for k, v in sample.extra_fields.items() if k != "agent_segments"},
+        )
+    await await_owned_operation(release_and_discard_rollout_groups([samples]))
+    return list(placeholders.values())
 
 
 _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(

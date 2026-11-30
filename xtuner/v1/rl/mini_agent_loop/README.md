@@ -66,7 +66,7 @@ flowchart LR
 | 平台 | client中的create/event/status解码各自处理外部报文；短状态读取与完整RPC/日志预算分开，409/503不等于容器已终止 |
 | Job | Native/Detached各自拥有原命令；wait要求真实rc，stop要求实际停止。两者共享client读取与observe_process，保留不同的完成条件 |
 | 轨迹 | `materialize_training_segments`先接管真实R3引用；`apply_attempt_failure`不赋分；Store释放与通用discard保持原所有权工具 |
-| 准入 | `assess_attempt_admission`和`apply_admission_decision`共用按SID作出的决定；前后两次准入分别服务评分前有效性和最终组过滤 |
+| 准入 | `_retain_trainable_attempts`在可选Judger前及后处理后过滤成员，`_filter_training_group`只检查独立SID数量及奖励差异；整组丢弃集中构造占位并释放引用 |
 | 观测 | `decode_worker_observation`只校验可选metadata；span/context在finally恢复，诊断写失败不改写业务成绩 |
 
 ```mermaid
@@ -80,5 +80,17 @@ flowchart LR
 ```
 
 SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`prepare_trace_commit`完成模板、token/logprob和R3校验后，`on_response`才显式提交Store。`select_observed_requests`保留None与空列表的区别，`assemble_trainable_leaves`按原图选择叶子并对共享祖先只监督一次。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
+
+成员过滤要求同一SID的全部分段完成、且至少一个分段有监督token；同一SID的TITO分段只算一次Attempt。生成时沙箱私有评分已完成，第一次过滤服务于后续可选批量Judger。Judger、任务校验或Teacher可能改变奖励或状态，因此后处理后再次过滤成员，最后才检查`min_valid_attempts`与可选的奖励差异要求。`admission/sample`与`admission/group`分别记录两个操作的耗时；拒绝原因在相应分支记录，不用原因字符串决定是否接受。
+
+```mermaid
+flowchart LR
+    A["生成及沙箱私有评分"] --> B["保留可训Attempt"]
+    B --> C["可选Judger、任务校验、Teacher"]
+    C --> D["再次保留可训Attempt"]
+    D --> E["检查训练组数量和奖励差异"]
+```
+
+整组没有可训成员或不满足组条件时，先为每个SID保留不含训练张量的占位，再释放原样本。Attempt执行Failure保持无分数，已完成评分的合法0分或1分在占位中保留；有效SID中的无监督分段只丢弃该分段，不释放其他分段仍持有的会话资源。
 
 原生mini-swe及工具环境的独立解释器、静态Harness注册和CLI信号策略见 [插件说明](../../../../../plugins/mini_agent/README.md)。使用完整离线运行包时，不向题目Python安装SDK，不用控制环境的PYTHONPATH加载工具。最终维护依据仍是公开行为、真实CPU Trial与实际集群配方的结果。
