@@ -145,6 +145,7 @@ def _validate_rubrics(
         local_id = raw.get("local_id")
         criterion = raw.get("criterion")
         orig_type = raw.get("orig_type")
+        kind: Any
         if orig_type_mapping is not None and isinstance(orig_type, str) and orig_type in orig_type_mapping:
             kind = orig_type_mapping[orig_type]
         else:
@@ -159,6 +160,7 @@ def _validate_rubrics(
             raise ValueError(f"Rubric {local_id!r} has unsupported type {kind!r}.")
 
         severity = raw.get("severity")
+        weight: Any
         if kind == "dodged_bullet":
             if (
                 dodged_bullet_severity_weights is not None
