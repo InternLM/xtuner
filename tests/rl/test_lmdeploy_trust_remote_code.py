@@ -10,6 +10,7 @@ import pytest
 
 from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker, _model_dir_declares_custom_code
 from xtuner.v1.rl.rollout.worker import RolloutConfig
+from xtuner.v1.utils import get_logger
 
 
 pytest.importorskip("lmdeploy")
@@ -107,6 +108,16 @@ def test_trust_remote_code_override_wins_both_ways(tmp_path):
 
 
 class TestLMDeployPrefixCaching:
+    @pytest.fixture
+    def logged_warnings(self):
+        messages = []
+        logger = get_logger()
+        sink = logger.add(messages.append, level="WARNING", format="{message}")
+        try:
+            yield messages
+        finally:
+            logger.remove(sink)
+
     @pytest.fixture(autouse=True)
     def _stub_ray_placement(self, monkeypatch):
         monkeypatch.setattr("ray.get_runtime_context", lambda: Namespace(namespace="test"))
@@ -135,10 +146,18 @@ class TestLMDeployPrefixCaching:
         )
         assert server.backend_config.enable_prefix_caching is True
 
-    def test_legacy_engine_rejects_explicit_alignment(self, tmp_path, monkeypatch):
+    def test_legacy_engine_warns_about_all_five_ignored_options(self, tmp_path, monkeypatch, logged_warnings):
         monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _LegacyPytorchEngineConfig)
-        with pytest.raises(RuntimeError, match="requested SSM prefix-checkpoint controls prefill_save_alignment"):
-            _server_config(tmp_path, False, {"lmdeploy_backend": "pytorch"}, prefill_save_alignment=1024)
+        server = _server_config(
+            tmp_path, False, {"lmdeploy_backend": "pytorch"}, enable_prefix_caching=True, prefill_save_alignment=1024
+        )
+        assert server.backend_config.enable_prefix_caching is True
+        (warning,) = logged_warnings
+        assert "prefill_save_alignment=1024 (explicit)" in warning
+        assert "prefill_save_last_only=True (rollout default)" in warning
+        assert "prefix_cache_decode_save_first=True (rollout default)" in warning
+        assert "prefix_cache_decode_state_interval=1024 (rollout default)" in warning
+        assert "prefix_cache_state_budget=0 (rollout default)" in warning
 
     def test_partial_engine_accepts_supported_ssm_setting(self, tmp_path, monkeypatch):
         monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _PartialPytorchEngineConfig)
@@ -148,20 +167,26 @@ class TestLMDeployPrefixCaching:
         assert server.backend_config.prefix_cache_state_budget == 3
         assert server.backend_config.prefill_save_alignment == 64
 
-    def test_partial_engine_rejects_requested_unsupported_field(self, tmp_path, monkeypatch):
+    def test_partial_engine_warns_only_about_ignored_options(self, tmp_path, monkeypatch, logged_warnings):
         monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _PartialPytorchEngineConfig)
-        with pytest.raises(
-            RuntimeError, match="requested SSM prefix-checkpoint controls prefix_cache_decode_save_first"
-        ):
-            _server_config(
-                tmp_path,
-                with_auto_map=False,
-                extra={"lmdeploy_backend": "pytorch"},
-                prefix_cache_decode_save_first=True,
-            )
+        server = _server_config(
+            tmp_path,
+            False,
+            {"lmdeploy_backend": "pytorch"},
+            prefix_cache_state_budget=3,
+            prefix_cache_decode_save_first=True,
+            prefix_cache_decode_state_interval=0,
+        )
+        assert server.backend_config.prefix_cache_state_budget == 3
+        (warning,) = logged_warnings
+        assert "prefix_cache_decode_save_first=True (explicit)" in warning
+        assert "prefix_cache_decode_state_interval=0 (explicit)" in warning
+        assert "prefill_save_last_only=True (rollout default)" in warning
+        assert "prefix_cache_state_budget" not in warning
+        assert "prefill_save_alignment" not in warning
 
     @pytest.mark.parametrize("enabled", [False, True])
-    def test_supported_engine_receives_rollout_defaults(self, tmp_path, monkeypatch, enabled):
+    def test_supported_engine_receives_rollout_defaults(self, tmp_path, monkeypatch, enabled, logged_warnings):
         monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _SupportedPytorchEngineConfig)
         server = _server_config(
             tmp_path, with_auto_map=False, extra={"lmdeploy_backend": "pytorch"}, enable_prefix_caching=enabled
@@ -173,6 +198,7 @@ class TestLMDeployPrefixCaching:
         assert cfg.prefix_cache_decode_state_interval == 1024
         assert cfg.prefix_cache_state_budget == 0
         assert cfg.enable_prefix_caching is enabled
+        assert not logged_warnings
 
     def test_supported_engine_receives_all_five_settings(self, tmp_path, monkeypatch):
         monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _SupportedPytorchEngineConfig)

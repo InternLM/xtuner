@@ -12,6 +12,7 @@ from ray.util.placement_group import placement_group_table
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
+from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .worker import RolloutConfig, RolloutWorker
@@ -39,7 +40,7 @@ SHARED_STORE_NAMESPACE = "lmdeploy"
 
 
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
-    """Apply supported rollout defaults and validate explicit SSM requests."""
+    """Forward supported SSM options and warn about ignored settings."""
     supported = {field.name for field in fields(engine_config_type) if field.init}
     options = {
         "prefill_save_alignment": config.prefill_save_alignment,
@@ -49,17 +50,15 @@ def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_t
         "prefix_cache_state_budget": config.prefix_cache_state_budget,
     }
     ssm_config = {}
-    missing = []
+    ignored = []
     for name, value in options.items():
         if name in supported:
             ssm_config[name] = value
-        elif name in config.model_fields_set and (name == "prefill_save_alignment" or value):
-            missing.append(name)
-    if missing:
-        raise RuntimeError(
-            "The installed LMDeploy PyTorch backend does not support the requested SSM prefix-checkpoint controls "
-            f"{', '.join(missing)}. Install an LMDeploy version that exposes these fields in PytorchEngineConfig."
-        )
+        else:
+            source = "explicit" if name in config.model_fields_set else "rollout default"
+            ignored.append(f"{name}={value!r} ({source})")
+    if ignored:
+        get_logger().warning(f"LMDeploy PyTorch ignored unsupported SSM prefix-cache options: {', '.join(ignored)}")
     return ssm_config
 
 
