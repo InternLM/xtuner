@@ -1,6 +1,6 @@
 ---
 name: glm53-rl-alignment
-description: 在 XTuner v1 和 LMDeploy PyTorch 之间迁移或核验 GLM-5.3-Flash 的文本 RL 配置。涵盖原版 BF16 训练、rollout 侧 MoE-only FP8、KPool Top-K、FP32 LM head 和路由回放，适用于 XTuner main 与 agent-sandboox-rl-preview。
+description: 在 XTuner v1 和 LMDeploy PyTorch 之间迁移或核验 GLM-5.3-Flash 的文本 RL 配置。涵盖原版 BF16 权重与 SFT 权重的训练精度选择、rollout 侧 MoE-only FP8、KPool Top-K、FP32 LM head 和路由回放，适用于 XTuner main 与 agent-sandboox-rl-preview。
 ---
 
 # GLM-5.3-Flash 训推对齐
@@ -9,7 +9,7 @@ description: 在 XTuner v1 和 LMDeploy PyTorch 之间迁移或核验 GLM-5.3-Fl
 
 ## 训练精度与路由回放
 
-在创建 trainer 之前，设置传给训练 worker、rollout worker 和训练 agent loop 的配置对象。下面的 `model_cfg` 是文本模型配置，FSDP 使用 BF16 参数计算类型，rollout 使用 LMDeploy PyTorch 后端。
+从原版 BF16 权重启动 RL 时，在创建 trainer 之前设置以下字段。`model_cfg` 是训练 worker 的文本模型配置，FSDP 使用 BF16 参数计算类型，rollout 使用 LMDeploy PyTorch 后端。
 
 ```python
 import torch
@@ -32,6 +32,29 @@ export FP8=0 ROLLOUT_FP8=1
 export TRAIN_FP32_LM_HEAD=1 ROLLOUT_FP32_LM_HEAD=1
 export ENABLE_RETURN_ROUTED_EXPERTS=1
 ```
+
+### 从 SFT 权重启动 RL
+
+要用 FP8 加速 SFT 权重的 RL 训练，将 `MODEL_PATH` 指向 SFT 导出的 Hugging Face checkpoint，并在启动实验 launcher 前设置以下变量。训练和 rollout 分别读取各自的开关。
+
+```bash
+export MODEL_PATH=/path/to/glm53-flash-sft
+export FP8=1 FP8_MOE_ONLY=1
+export ROLLOUT_FP8=1 LMDEPLOY_FP8_MOE_ONLY=1
+```
+
+`FP8=1` 让实验配置创建训练侧的 `Float8Config`。`FP8_MOE_ONLY=1` 将 FP8 限于 routed experts 的 grouped GEMM。直接编写 Python 配置时，将上面原版配方中的 `model_cfg.float8_cfg = None` 换成以下赋值。
+
+```python
+from xtuner.v1.float8.config import Float8Config, ScalingGranularity
+
+model_cfg.float8_cfg = Float8Config(
+    scaling_granularity_gemm=None,
+    scaling_granularity_grouped_gemm=ScalingGranularity.TILEWISE,
+)
+```
+
+构建训练模型后，routed experts 应使用 `TileWiseFloat8GroupedLinear`，普通线性层沿用 BF16 路径，LM head 由 `fsdp_cfg.fp32_lm_head` 单独控制。若通过 BF16 同步权重给 LMDeploy，可在训练 worker 启动前设置 `export XTUNER_RL_FP8_QUANTIZE_IN_BF16=1`，让 XTuner 先将权重舍入到 BF16，再计算 FP8 的 scale 和量化值。
 
 ## 两个训练分支的 KPool
 

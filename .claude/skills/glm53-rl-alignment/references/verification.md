@@ -21,7 +21,7 @@
 
 同批验证还覆盖了以下配置。
 
-- 两个 XTuner 分支在 `model_cfg.float8_cfg=None` 时均为 routed experts 构造 `GroupedLinear`。
+- 两个 XTuner 分支在 `model_cfg.float8_cfg=None` 时均为 routed experts 构造 `GroupedLinear`。按 SFT 权重的 RL 配方仅为 grouped GEMM 设置 `TILEWISE`，两支均构造 `TileWiseFloat8GroupedLinear`。该检查验证了算子选择，SFT 权重的端到端吞吐和 mismatch K3 KL 尚未测量。
 - 调用两个分支的 rollout worker 配置转换函数，提供测试用 Ray placement 元数据后，均构造出 LMDeploy PyTorch 引擎参数 `model_format="fp8"`、`enable_return_routed_experts=True`、`hf_overrides["fp32_lm_head"]=True`。训练请求的路由返回开关也已开启。LMDeploy 模型配置解析得到 `fp8_quant_scope="moe_only"`，KPool 缓存为 BF16。
 - mHC BF16 stream 前向与梯度用例在每个 XTuner 分支各通过 4 项。LMDeploy 的 prefill 分派及 KPool 精度用例通过 43 项。两组上游测试的选择条件列于下方。
 
