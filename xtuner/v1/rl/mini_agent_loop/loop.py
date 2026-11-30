@@ -136,72 +136,68 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
-            outcome: AttemptOutcome | Failure | None = None
-            fatal_err: BaseException | None = None
-            segments: list[RolloutState] = []
+            training_result: list[RolloutState] | Failure = []
             try:
-                outcome = await execute_attempt(
-                    self.config.runner_cfg,
-                    task,
-                    ctx,
-                    dispatch_mode=self.config.dispatch_mode,
-                    trial_cpus=self.config.trial_cpus,
-                )
-                # Preserve execution and score before a trace/pack rejection can
-                # turn the returned training sample into a Failure.
-                execution_result(outcome)
-                if isinstance(outcome, AttemptOutcome):
-                    exported: list[TraceData] | Failure = await self._export_trace(sid, outcome.observed_request_ids)
-                    if isinstance(exported, Failure):
-                        outcome = exported
+                try:
+                    execution_outcome = await execute_attempt(
+                        self.config.runner_cfg,
+                        task,
+                        ctx,
+                        dispatch_mode=self.config.dispatch_mode,
+                        trial_cpus=self.config.trial_cpus,
+                    )
+                    # Execution owns model settlement (including route retirement).
+                    # Record its original score before training conversion can fail.
+                    execution_result(execution_outcome)
+                    if isinstance(execution_outcome, Failure):
+                        training_result = execution_outcome
                     else:
-                        ready = materialize_training_segments(
-                            rollout_state, outcome, exported, pack=self.config.limits.pack
-                        )
-                        if isinstance(ready, Failure):
-                            outcome = ready
-                        else:
-                            segments = ready
-            except BaseException as exc:
-                fatal_err = exc
-            finally:
-                # Construct RolloutStates first so they own shared R3 refs before
-                # the first await that can release the Store's last reference.
-                await await_owned_operation(self.trace_store.release_sessions.remote([sid]))
+                        training_result = await self._build_rollout_states(rollout_state, execution_outcome)
+                finally:
+                    # A completed list owns its R3 refs before this first release
+                    # await; conversion still owns any list it has not returned.
+                    await await_owned_operation(self.trace_store.release_sessions.remote([sid]))
 
-            if fatal_err is not None or isinstance(outcome, Failure):
-                for part in segments:
-                    discard_rollout_state(part)
-                if fatal_err is not None:
-                    raise fatal_err
-                assert isinstance(outcome, Failure)
-                apply_attempt_failure(rollout_state, outcome)
-                if outcome.code == "RESOURCE_RATE_LIMITED":
-                    # The original Trial and all owned resources are already
-                    # settled. Retain this sample's concurrency slot during the
-                    # cooldown so immediate replenishment cannot flood create.
-                    observation = current_observation()
-                    with observation.phase("dispatch/rate_limit_backoff") if observation else nullcontext():
-                        await asyncio.sleep(self.config.rate_limit_backoff_s)
-                return [rollout_state]
+                if isinstance(training_result, Failure):
+                    apply_attempt_failure(rollout_state, training_result)
+                    if training_result.code == "RESOURCE_RATE_LIMITED":
+                        # Trial and Store are settled; keep the original slot
+                        # during cooldown to avoid flooding resource creation.
+                        observation = current_observation()
+                        with observation.phase("dispatch/rate_limit_backoff") if observation else nullcontext():
+                            await asyncio.sleep(self.config.rate_limit_backoff_s)
+                    return [rollout_state]
 
-            assert segments, "successful Attempt must export at least one training segment"
-            admission(segments, stage="trace", accepted=True, reason="accepted")
-            return segments
+                assert training_result, "successful Attempt must export at least one training segment"
+                admission(training_result, stage="trace", accepted=True, reason="accepted")
+                return training_result
+            except BaseException:
+                # Until return, this layer owns the complete list, including when
+                # Store release or admission raises, or cancellation is deferred.
+                if isinstance(training_result, list):
+                    for part in training_result:
+                        discard_rollout_state(part)
+                raise
 
-    async def _export_trace(self, sid: str, request_ids: list[str] | None) -> list[TraceData] | Failure:
+    async def _build_rollout_states(
+        self, state: RolloutState, execution_outcome: AttemptOutcome
+    ) -> list[RolloutState] | Failure:
         observation = current_observation()
         with observation.phase("trace/export") if observation else nullcontext() as span:
-            exported = await self.trace_store.export_session.remote(
-                sid, request_ids, enable_last_assistant_rollback=self.config.enable_last_assistant_rollback
+            exported: list[TraceData] | Failure = await self.trace_store.export_session.remote(
+                str(state.session_id),
+                execution_outcome.observed_request_ids,
+                enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
             )
             if isinstance(exported, Failure) and span is not None:
                 span.fail(exported)
-        if observation and not isinstance(exported, Failure):
+        if isinstance(exported, Failure):
+            return exported
+        if observation:
             versions = [version for part in exported for version in part["response_model_steps"]]
             observation.emit(
                 "trace_exported",
-                observed_request_ids=request_ids,
+                observed_request_ids=execution_outcome.observed_request_ids,
                 request_ids=list(dict.fromkeys(rid for part in exported for rid in part["request_ids"])),
                 segments=len(exported),
                 trace_input_tokens=sum(len(part["input_ids"]) for part in exported),
@@ -209,7 +205,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 model_version_min=min(versions) if versions else None,
                 model_version_max=max(versions) if versions else None,
             )
-        return exported
+        return materialize_training_segments(state, execution_outcome, exported, pack=self.config.limits.pack)
 
     async def generate_group(
         self,
@@ -324,11 +320,34 @@ def materialize_training_segments(
     source.reward = {"score": outcome.score}
     source.extra_fields["agent_session_id"] = source.session_id
     source.extra_fields["agent_terminal"] = outcome.terminal
-    segments = [
-        _trace_to_state(source, item, idx, len(exported), attempt_terminal=outcome.terminal)
-        for idx, item in enumerate(exported)
-    ]
-    return segments
+    segments: list[RolloutState] = []
+    try:
+        for index, item in enumerate(exported):
+            part = source.model_copy(deep=False)
+            part.extra_fields = dict(source.extra_fields)
+            part.routed_experts_shared = True
+            # Register before attaching refs and validating fields: both the
+            # current half-built part and previous parts belong to this scope.
+            segments.append(part)
+            part.routed_experts = item["routed_experts"]
+            part.status = Status.COMPLETED
+            # Preserve the terminal consumed by OverlongRLOO for every leaf.
+            is_overlong = outcome.terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
+            part.finish_reason = "length" if is_overlong else "stop"
+            part.prompt_ids = item["prompt_ids"]
+            part.response_ids = item["response_ids"]
+            part.response_model_steps = item["response_model_steps"]
+            part.extra_fields.update(
+                agent_trace_segment_index=index,
+                agent_trace_segment_count=len(exported),
+                request_ids=item["request_ids"],
+            )
+            part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
+        return segments
+    except BaseException:
+        for part in segments:
+            discard_rollout_state(part)
+        raise
 
 
 def apply_attempt_failure(state: RolloutState, failure: Failure) -> None:
@@ -369,31 +388,3 @@ _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(
         "ContextLimit",
     }
 )
-
-
-def _trace_to_state(
-    source: RolloutState,
-    data: TraceData,
-    index: int,
-    count: int,
-    *,
-    attempt_terminal: str,
-) -> RolloutState:
-    state: RolloutState = source.model_copy(deep=False)
-    state.extra_fields = dict(source.extra_fields)
-    state.status = Status.COMPLETED
-    # 轨迹触及上下文上限或叶分支末轮被 LMDeploy 以 length 截断时保留 "length"，确保 OverlongRLOO 真实生效。
-    is_overlong: bool = attempt_terminal in _OVERLONG_ATTEMPT_TERMINALS or data["finish_reason"] == "length"
-    state.finish_reason = "length" if is_overlong else "stop"
-    state.prompt_ids = data["prompt_ids"]
-    state.response_ids = data["response_ids"]
-    state.response_model_steps = data["response_model_steps"]
-    state.routed_experts = data["routed_experts"]
-    state.routed_experts_shared = True
-    state.extra_fields.update(
-        agent_trace_segment_index=index,
-        agent_trace_segment_count=count,
-        request_ids=data["request_ids"],
-    )
-    state.set_training_fields(input_ids=data["input_ids"], labels=data["labels"], logprobs=data["logprobs"])
-    return state

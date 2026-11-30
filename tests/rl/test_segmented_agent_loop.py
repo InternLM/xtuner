@@ -31,6 +31,7 @@ from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, 
 from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoop, SandboxAgentLoopConfig
 from xtuner.v1.rl.observability import read_report
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
+from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry
 from xtuner.v1.rl.utils import (
@@ -61,7 +62,47 @@ class ForkRunner(AttemptRunner):
                     return response
                 if task.instruction == "failure":
                     return Failure("TASK_FAILED", "score", "fixture task failed after model settlement")
-        return AttemptOutcome(task.data.get("score", 1.0), observed_request_ids=bridge.observed_request_ids)
+        fault = task.data.get("trace_fault")
+        request_ids = bridge.observed_request_ids
+        if fault == "limited":
+            return Failure("RESOURCE_RATE_LIMITED", "create", "fixture resource quota")
+        if fault == "missing":
+            request_ids = []
+        if fault == "corrupt":
+            # Start from real committed model tokens and shared routes, then
+            # commit one malformed later branch through the Store's public API.
+            await ctx.finish_session()
+            traces = await get_store().export_session.remote(ctx.session_id, request_ids)
+            trace = traces[0]
+            rid = ctx.session_id + "-corrupt"
+            prompt = TokenizedSegment(
+                text="P",
+                token_ids=trace["prompt_ids"],
+                request_id=rid,
+                model_step=0,
+                expert_key=trace["routed_experts"][0],
+                routed_experts_shared=True,
+            )
+            response = TokenizedSegment(
+                text="A",
+                token_ids=trace["response_ids"],
+                labels=trace["response_ids"],
+                logprobs=trace["logprobs"][len(trace["prompt_ids"]) :],
+                request_id=rid,
+                model_step=0,
+                expert_key=trace["routed_experts"][1],
+                routed_experts_shared=True,
+            ).model_copy(update={"labels": []})
+            await get_store().commit_request.remote(
+                ctx.session_id,
+                rid,
+                None,
+                [prompt, response],
+                full_text="PA",
+                messages=[{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}],
+            )
+            request_ids = [*request_ids, rid]
+        return AttemptOutcome(task.data.get("score", 1.0), observed_request_ids=request_ids)
 
 
 class ForkRunnerConfig(AttemptRunnerConfig):

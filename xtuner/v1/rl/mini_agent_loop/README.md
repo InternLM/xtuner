@@ -85,6 +85,21 @@ SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`
 
 SID由调用方分配：训练Sampler为每个新Attempt分配UUID整数，确定性模式继续使用rollout_id；复用ReplayBuffer中的尝试时保留原SID。评测入口主动分配UUID。Sandbox入口在等待并发槽、解码任务和执行之前要求非空SID，缺失时抛出`ValueError("SandboxAgentLoop requires session_id")`。观测开启或关闭都不生成身份；已有SID（包括0）及全部TITO分段保持一致。其他Loop仍可使用全局RolloutState的可选SID字段。
 
+单次生成保持两个含义稳定的结果：`execution_outcome`记录执行事实，`training_result`只表示完整分段列表或Failure。`_build_rollout_states`集中导出、原有轨迹统计和转换；纯转换函数在挂接共享R3及校验前登记每个新分段，构造异常时回收已完成与正在校验的分段，不再经过单段转发helper。
+
+完整列表赋给`training_result`后由Loop接管；内层finally等待Store释放，外层except回收尚未返回的完整列表并直接抛出。取消、重复取消或释放异常都不能跳过该边界，清理失败保留Python异常链。业务Failure仍返回单元素列表且无分数，原始执行成绩继续保留；限流退避在Trial和Store收尾后开始，并持有原并发槽。路由退休及请求排空继续由执行层模型结算承担，Loop不重复调用。
+
+```mermaid
+flowchart LR
+    A["执行并记录原始事实"] --> B["转换层构建或回收半成品"]
+    B --> C["Loop接管完整列表"]
+    C --> D["finally等待Store释放"]
+    D --> E["交接或Failure占位/退避"]
+    D -.->|"异常或取消"| F["回收尚未交接的完整列表并抛出"]
+```
+
+身份回归见`test_sampler_session_identity.py`及`test_segmented_agent_loop.py`；分阶段所有权回归见`test_sample_ownership.py`。后者使用真实HTTP模型轨迹、Store和共享Ray引用；只在外部Ray RPC提交边界控制等待或损坏报文，不替换Store、转换、校验与回收实现。
+
 `BaseAgentLoop[SampleT]`、配置、Actor与Router显式传递单次返回类型；既有单样本Loop继续使用`AgentLoop`及其默认组编排。Manager仅使用组接口，保留具体配置实例，避免Pydantic将泛型子类重新校验成基类并丢失Runner字段。
 
 Teacher时机只由scorer的`defers_to_filter`决定，本地与Ray构建路径保持一致。Loop在任何Teacher等待前登记全部分段所有权，只对完成且有监督token的分段调用sample hook；没有任务校验时立即评分，有任务校验时sample hook直接透传，group hook只评分通过校验的完成组。
