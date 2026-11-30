@@ -1,0 +1,129 @@
+"""Supervised fine-tuning of the DeepSeek-V4.1-Flash text backbone.
+
+The configuration is read from the released ``config.json`` (the pinned transformers has no
+``deepseek_v41``), and the FP8 and FP4 weights of the checkpoint are decoded while they are loaded.
+Only the text backbone is trained; the vision tower, the draft layers and the MTP module of the
+checkpoint are left alone.
+
+What is not validated yet on GPU: expert parallelism, torch.compile, FP8 training and sequence
+parallelism, none of which this configuration enables. The sparse attention runs in the torch
+implementation; ``SPARSE_ATTN_BACKEND`` selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or
+``muon``.
+
+Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``ALPACA_PATH``.
+
+Packed rows are aligned to the compression groups inside the model, so any pack length works.
+"""
+
+import os
+
+from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
+from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
+from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
+from xtuner.v1.loss import CELossConfig
+from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.train import TrainerConfig
+
+
+def _get_bool_env(name: str, default: bool = False) -> bool:
+    return os.environ.get(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
+
+
+DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
+ALPACA_PATH = os.environ["ALPACA_PATH"]
+
+work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
+global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
+sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
+pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
+total_step = int(os.environ.get("TOTAL_STEP", "10"))
+
+loss_cfg = CELossConfig(
+    mode=os.environ.get("LOSS_MODE", "chunk"),
+    chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
+)
+
+model_cfg = get_model_config_from_hf(DEEPSEEK_V41_MODEL_PATH)
+model_cfg.lm_loss_cfg = loss_cfg
+model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
+
+dataset_config = [
+    {
+        "dataset": DatasetConfig(
+            name="alpaca",
+            anno_path=ALPACA_PATH,
+            sample_ratio=1.0,
+            cache_dir=os.path.join(work_dir, "jsonl_cache"),
+            cache_tag=f"deepseek_v41_{sample_max_length}",
+        ),
+        "tokenize_fn": OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=sample_max_length),
+    }
+]
+
+dataloader_config = DataloaderConfig(
+    dataset_config_list=dataset_config,
+    pack_level=os.environ.get("PACK_LEVEL", "soft"),
+    pack_max_length=pack_max_length,
+    pack_chunk_size=int(os.environ.get("PACK_CHUNK_SIZE", "10000")),
+    pack_workers=int(os.environ.get("PACK_WORKERS", "4")),
+    global_pack=_get_bool_env("GLOBAL_PACK", True),
+    group_by_length=_get_bool_env("GROUP_BY_LENGTH", True),
+    num_workers=int(os.environ.get("DATALOADER_NUM_WORKERS", "4")),
+)
+
+lr = float(os.environ.get("LR", "1e-6"))
+optimizer = os.environ.get("OPTIMIZER", "adamw").lower()
+if optimizer == "muon":
+    # Every group is clipped and the head takes lr / sqrt(hidden_size), as the GLM-5.3-Flash example
+    # sets it. The other settings are AutoModel's Muon conventions, which this model's numerical
+    # alignment with AutoModel settled on: the fused projections are orthogonalized whole rather than
+    # in the blocks the modules declare, the embedding and the head are not decayed, and each expert's
+    # gate and up projections form one matrix. The Engram table and its gains still take AdamW
+    # (``get_muon_excluded_params``). ``LR`` defaults to AdamW's value; Muon needs a larger one.
+    optim_cfg = MuonConfig(
+        lr=lr,
+        clip_grad_mode="all",
+        lm_head_lr=lr / (model_cfg.hidden_size**0.5),
+        split_fused_projections=False,
+        embed_weight_decay=0.0,
+        lm_head_weight_decay=0.0,
+        moe_gate_up_joint=True,
+        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+    )
+elif optimizer == "adamw":
+    optim_cfg = AdamWConfig(
+        lr=lr,
+        foreach=_get_bool_env("ADAMW_FOREACH", False),
+        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+    )
+else:
+    raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
+lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
+fsdp_cfg = FSDPConfig(
+    cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=_get_bool_env("TORCH_COMPILE", False)
+)
+
+trainer = TrainerConfig(
+    model_cfg=model_cfg,
+    load_from=DEEPSEEK_V41_MODEL_PATH,
+    tokenizer_path=DEEPSEEK_V41_MODEL_PATH,
+    strict_load=True,
+    optim_cfg=optim_cfg,
+    dataloader_cfg=dataloader_config,
+    lr_cfg=lr_cfg,
+    loss_cfg=loss_cfg,
+    fsdp_cfg=fsdp_cfg,
+    global_batch_size=global_batch_size,
+    total_step=total_step,
+    # Intra-layer micro-batches are not supported by this model.
+    intra_layer_micro_batch=1,
+    sp_size=1,
+    checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
+    checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
+    hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
+    hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
+    work_dir=work_dir,
+    profile_time=_get_bool_env("PROFILE_TIME", False),
+    profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
+    debug_skip_save=_get_bool_env("DEBUG_SKIP_SAVE", False),
+)
