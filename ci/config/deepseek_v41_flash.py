@@ -55,7 +55,7 @@ model_cfg = DeepseekV41Config(
     moe_intermediate_size=2304,
     rms_norm_eps=1e-20,
     swiglu_limit=10.0,
-    moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu", clip_limit=10.0),
+    moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=10.0),
     attention=CSA2Config(
         num_attention_heads=64,
         head_dim=512,

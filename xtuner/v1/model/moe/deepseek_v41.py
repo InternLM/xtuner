@@ -667,6 +667,13 @@ class DeepseekV41Config(MoEConfig):
         attention = self.attention
         if len(attention.compress_ratios) < self.num_hidden_layers:
             raise ValueError("compress_ratios must cover every backbone layer")
+        if self.moe_act_fn_cfg.act_type != "clamped_swiglu_fp32":
+            # The layers multiply the routing weight into the experts' activation, which only this
+            # activation takes; any other one fails inside the experts' forward, with a TypeError.
+            raise ValueError(
+                "DeepSeek-V4.1 multiplies the routing weight into the experts' activation, which only "
+                f"act_type='clamped_swiglu_fp32' takes; got moe_act_fn_cfg.act_type={self.moe_act_fn_cfg.act_type!r}"
+            )
         engram = self.engram
         if engram is not None:
             if len(engram.layer_ids) != len(engram.num_embeddings):
