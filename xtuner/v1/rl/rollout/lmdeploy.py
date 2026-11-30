@@ -39,7 +39,7 @@ SHARED_STORE_NAMESPACE = "lmdeploy"
 
 
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
-    """Apply rollout defaults where supported and validate explicit SSM requests."""
+    """Apply supported rollout defaults and validate explicit SSM requests."""
     supported = {field.name for field in fields(engine_config_type) if field.init}
     options = {
         "prefill_save_alignment": config.prefill_save_alignment,
