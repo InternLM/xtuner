@@ -1,13 +1,17 @@
 """Qwen3.6-35B-A3B（VL MoE）+ GDP agentic 多轮工具 smoke 配置（E2 行为闭环）。
 
-模板：glm53-rubric-process-reward/configs/qwen35_35b_moe_rubric_ppo.py（PRM 线验证过，
-policy 同为 35B-A3B VL MoE，与文本 agentic RL（CyberGym）同族参考配置）。
+模板：glm53-rubric-process-reward/configs/qwen35_35b_moe_rubric_ppo.py（历史由 PRM 线验证过，
+policy 同为 35B-A3B VL MoE，与文本 agentic RL（CyberGym）同族参考配置；本 recipe 运行时不依赖
+PRM 服务或 prm.py / prm_server.py，仅使用通用 RubricJudger，保留 process 分支映射键）。
 适配：
 - SingleTurnAgentLoop → GdpToolAgentLoopConfig（recipe/gdp_pdf_agentic/agent_loop.py，model_family=qwen35_vl）：
   多轮工具调用（get_doc_meta/get_page_text/get_page_image），wrapper 与 Qwen3.5
   chat_template 实测渲染对齐（<|im_end|>\n<|im_start|>user\n<tool_response>...）。
 - 数据：gdp_agentic_qwen_smoke_v2.jsonl（qwen JSON <tool_call> 指令变体）。
-- judger：RubricJudger 单分支（process），judge 用 Qwen3.5-9B（小 VL，能看页图透传）。
+- judger：RubricJudger 单分支（process），judge 用 Qwen3.5-9B（小 VL，能看页图透传）；
+  本 GDP recipe 默认采用已实测 v2 口径（PI 1.0/0.6/0.3，DB 统一 0.6 仅扣分，Scalar 维持二值）与
+  on_failure="zero"（重试耗尽记 0 分并标 judge_failed 参与现有组统计；all_pass 独立于训练 reward），
+  通用 RubricJudgerConfig 仍保持默认 on_failure="raise"。
 目的：用有能力的 VL policy 验证行为闭环——自主工具调用（tool_calls/mean>0）、
 多轮、判分有区分度；这是 GLM 减层 policy（输出乱码）无法判别的部分。
 """
@@ -203,17 +207,17 @@ if "max_evidence_chars" in _rubric_fields and os.environ.get("JUDGE_MAX_EVIDENCE
 if "max_rubrics_per_request" in _rubric_fields and os.environ.get("JUDGE_MAX_RUBRICS_PER_REQ"):
     _max_rubrics = int(os.environ["JUDGE_MAX_RUBRICS_PER_REQ"])
     rubric_judger_kwargs["max_rubrics_per_request"] = _max_rubrics if _max_rubrics > 0 else None
-if "on_failure" in _rubric_fields and os.environ.get("JUDGE_ON_FAILURE"):
-    rubric_judger_kwargs["on_failure"] = os.environ["JUDGE_ON_FAILURE"]
+if "on_failure" in _rubric_fields:
+    rubric_judger_kwargs["on_failure"] = os.environ.get("JUDGE_ON_FAILURE", "zero")
 if "evidence_match_mode" in _rubric_fields and os.environ.get("JUDGE_EVIDENCE_MATCH_MODE"):
     rubric_judger_kwargs["evidence_match_mode"] = os.environ["JUDGE_EVIDENCE_MATCH_MODE"]
 if "evidence_min_overlap" in _rubric_fields and os.environ.get("JUDGE_EVIDENCE_MIN_OVERLAP"):
     rubric_judger_kwargs["evidence_min_overlap"] = float(os.environ["JUDGE_EVIDENCE_MIN_OVERLAP"])
-_rubric_policy = os.environ.get("JUDGE_RUBRIC_POLICY", "").strip()
-if _rubric_policy:
+_rubric_policy = os.environ.get("JUDGE_RUBRIC_POLICY", "v2").strip()
+if _rubric_policy and _rubric_policy.lower() != "none":
     if _rubric_policy not in _GDP_RUBRIC_POLICIES:
         raise ValueError(
-            f"Unsupported JUDGE_RUBRIC_POLICY={_rubric_policy!r}; expected one of {sorted(_GDP_RUBRIC_POLICIES)}."
+            f"Unsupported JUDGE_RUBRIC_POLICY={_rubric_policy!r}; expected one of {sorted(_GDP_RUBRIC_POLICIES)} or 'none'."
         )
     for _key, _value in _GDP_RUBRIC_POLICIES[_rubric_policy].items():
         if _key in _rubric_fields:
