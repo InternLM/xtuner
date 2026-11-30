@@ -18,7 +18,15 @@ GDP 专用的工具、数据与配置。
 - xtuner：包含本 recipe 的分支（`feat/multi-turn-tool-agent-loop` 或统一 preview）。
 - lmdeploy：官方 main（rollout 后端）。
 - 数据：`GDP_DATA_DIR`（默认指向工作区 `data/gdp_pdf`），页图与 PDF 必须在训练 pod 可读。
-- judge：Qwen3.5-9B（共卡）或兼容的 OpenAI chat completions 服务。
+- judge：Qwen3.5-9B（共卡）或兼容的 OpenAI chat completions 服务。本 recipe 运行时不依赖 PRM 服务（`prm.py` / `prm_server.py`），直接走通用 `RubricJudger`（保留 `process` 分支映射键）。
+
+## 默认判分基线（v2）
+
+`configs/qwen35_vl_gdp_agentic_smoke.py` 默认固定以下已实测口径（均可通过环境变量覆写；通用 `RubricJudgerConfig` 仍保持默认 `on_failure="raise"`）：
+
+- `JUDGE_RUBRIC_POLICY=v2`：Primary Intent（`answer_coverage`）按 `1.0 / 0.6 / 0.3` 进分子与分母；Dodged Bullet（`dodged_bullet`）统一 `0.6` 仅扣分不进分母；Scalar 类维持逐条 `met` / `unmet` 二值（传 `JUDGE_RUBRIC_POLICY=none` 可关闭运行时覆盖，直接读取样本内预存权重）。
+- `JUDGE_ON_FAILURE=zero`：judge 重试耗尽记 `score=0.0` 并标注 `judge_failed=True`，按工程基线参与现有 GRPO 组内归一化（已知偏差：存在判分失败样本时会拉低组内均值，本阶段不做组内剔除）。
+- `all_pass` 仅作日志/观测指标，独立于训练 reward。
 
 ## 数据准备
 
