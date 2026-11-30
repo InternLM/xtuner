@@ -160,6 +160,72 @@ def _(
     return torch.empty_like(q), torch.empty_like(kv)
 
 
+@torch.library.custom_op("sparse_mla::cudnn_dsa_sparse_mla_backward_with_sink", mutates_args=(), device_types="cuda")
+def _cudnn_dsa_sparse_mla_backward_with_sink_op(
+    q: Tensor,
+    kv: Tensor,
+    raw_output: Tensor,
+    grad_output: Tensor,
+    indices: Tensor,
+    softmax_lse: Tensor,
+    scaling: float,
+    attn_sink: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Backward of the sparse attention whose softmax carries the attention
+    sink.
+
+    ``raw_output`` and ``softmax_lse`` are the forward's: the output already weighs the sink, and the
+    LSE covers the keys only. Returns ``dq``, ``dkv`` and the gradient of the sink.
+    """
+    if XTUNER_DETERMINISTIC:
+        raise RuntimeError("The deterministic cuDNN sparse attention backward does not support an attention sink.")
+    if kv.shape[1] != 1 or indices.shape[1] != 1:
+        raise RuntimeError("cuDNN DSA SparseMLA backward currently supports kv_group=1 only.")
+
+    topk_idxs, topk_length = _compact_cudnn_topk_indices(indices[:, 0, :])
+    # The kernel does not return on a query row without a single valid slot, which is what the padding
+    # of a packed row produces. Run it on the rows that have one, and leave the others a zero gradient.
+    rows = torch.nonzero(topk_length > 0).flatten()
+    dq = torch.zeros_like(q)
+    if rows.numel() == 0:
+        return dq, torch.zeros_like(kv), torch.zeros_like(attn_sink)
+    if rows.numel() < q.shape[0]:
+        q, raw_output, grad_output, softmax_lse, topk_idxs, topk_length = (
+            tensor.index_select(0, rows)
+            for tensor in (q, raw_output, grad_output, softmax_lse, topk_idxs, topk_length)
+        )
+
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import sparse_attention_backward_wrapper
+
+    outputs = sparse_attention_backward_wrapper(
+        q,
+        kv[:, 0, :].contiguous(),
+        raw_output.contiguous(),
+        grad_output,
+        softmax_lse.contiguous(),
+        attn_sink.to(torch.float32).contiguous(),
+        topk_idxs,
+        softmax_scale=scaling,
+        topk_length=topk_length,
+    )
+    dq.index_copy_(0, rows, outputs["dq"])
+    return dq, outputs["dkv"].unsqueeze(1), outputs["d_sink"]
+
+
+@_cudnn_dsa_sparse_mla_backward_with_sink_op.register_fake
+def _(
+    q: Tensor,
+    kv: Tensor,
+    raw_output: Tensor,
+    grad_output: Tensor,
+    indices: Tensor,
+    softmax_lse: Tensor,
+    scaling: float,
+    attn_sink: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink)
+
+
 def _compact_cudnn_topk_indices(indices: Tensor) -> tuple[Tensor, Tensor]:
     valid = indices != -1
     topk_length = valid.sum(dim=-1, dtype=torch.int32).contiguous()
