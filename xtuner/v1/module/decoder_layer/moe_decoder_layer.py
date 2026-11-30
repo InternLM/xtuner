@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Callable, Literal, Protocol, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -27,6 +27,7 @@ from xtuner.v1.module import (
     RMSNorm,
     RouterResults,
 )
+from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.dispatcher import (
     CombineResult,
     DispatchResult,
@@ -42,6 +43,10 @@ from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils import ForwardState
 
 from ..linear import build_linear
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.module.attention.csa2.attention import CSA2Attention
 
 
 RouterLogits: TypeAlias = torch.Tensor
@@ -312,7 +317,7 @@ class MoEDecoderLayer(nn.Module):
         n_shared_experts: int,
         with_shared_expert_gate: bool = False,
         hidden_factor: float = 1.0,
-        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig,
+        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig | CSA2Config,
         rope_scaling_cfg: RopeScalingConfig | None = None,
         layer_type: Literal["full_attention", "sliding_attention"] | None = None,
         generate_config: GenerateConfig | None = None,
@@ -338,15 +343,15 @@ class MoEDecoderLayer(nn.Module):
         # (float32), and the experts' outputs are added in float32 when they come back.
         self.router_weight_in_activation = router_weight_in_activation
 
-        self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
-            attention_config.build(
-                hidden_size=hidden_size,
-                layer_idx=layer_idx,
-                generate_config=generate_config,
-                rope_scaling_cfg=rope_scaling_cfg,
-                layer_type=layer_type,
-                float8_cfg=float8_cfg,
-            )
+        self.self_attn: (
+            MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention | "CSA2Attention"
+        ) = attention_config.build(
+            hidden_size=hidden_size,
+            layer_idx=layer_idx,
+            generate_config=generate_config,
+            rope_scaling_cfg=rope_scaling_cfg,
+            layer_type=layer_type,
+            float8_cfg=float8_cfg,
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
         self.layer_idx = layer_idx

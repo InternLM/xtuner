@@ -1,0 +1,88 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Compression alignment of a packed row for the DeepSeek-V4.1 CSA² attention."""
+
+import pytest
+import torch
+
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row
+
+
+def row(lengths, padding=0):
+    """One packed row of documents of the given lengths, right-padded with ``padding`` tokens."""
+    ids = torch.arange(sum(lengths) + padding).view(1, -1)
+    segments = [*lengths[:-1], lengths[-1] + padding] if padding else list(lengths)
+    cu_seq_lens = torch.tensor([0, *torch.cumsum(torch.tensor(segments), 0).tolist()], dtype=torch.int32)
+    return SequenceContext(
+        input_ids=ids,
+        cu_seq_lens_q=cu_seq_lens,
+        cu_seq_lens_k=cu_seq_lens,
+        cu_seq_lens_q_cpu=cu_seq_lens,
+        max_length_q=max(segments),
+        max_length_k=max(segments),
+        num_padding=padding,
+        device="cpu",
+    )
+
+
+@pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 3), ([6, 2, 8], 5)])
+def test_a_row_whose_documents_start_on_boundaries_is_left_alone(lengths, padding):
+    assert compression_aligned_row(row(lengths, padding), alignment=2) is None
+
+
+def test_every_compression_ratio_of_one_needs_no_alignment():
+    assert compression_aligned_row(row([3, 5]), alignment=1) is None
+
+
+def test_padding_is_inserted_after_a_document_that_leaves_the_next_one_off_a_boundary():
+    layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
+    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7]]
+    assert layout.target.tolist() == [[0, 1, 2, 4, 5, 6, 7, 8, -1, -1, -1]]
+    assert layout.state.doc_offsets == (0, 4, 9)
+    assert layout.state.token_valid.tolist() == [[True] * 3 + [False] + [True] * 5]
+    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5]
+    # The inserted padding belongs to the document before it, and the row lost its own tail padding.
+    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 9]
+    assert layout.context.position_ids.tolist() == [[0, 1, 2, 0, 0, 1, 2, 3, 4]]
+    assert layout.context.input_ids.tolist() == [[0, 1, 2, 0, 3, 4, 5, 6, 7]]
+    assert layout.context.num_padding == 0 and layout.context.mask.all()
+
+
+def test_only_documents_with_an_odd_span_push_the_next_one():
+    layout = compression_aligned_row(row([3, 5, 4], padding=3), alignment=2)
+    assert layout.state.doc_offsets == (0, 4, 10, 14)
+    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5 + [0] + [3] * 4]
+    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11]]
+    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 10, 14]
+
+
+def test_gather_and_restore_round_trip_keeps_real_tokens_and_their_gradients():
+    layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
+    values = torch.randn(1, 11, 4, 3, requires_grad=True)
+    gathered = layout.gather(values)
+    assert gathered.shape == (1, 9, 4, 3)
+    assert torch.equal(gathered[0, 3], torch.zeros(4, 3))
+    assert torch.equal(gathered[0, [0, 1, 2, 4, 5, 6, 7, 8]], values[0, :8])
+    restored = layout.restore(gathered)
+    assert torch.equal(restored[0, :8], values[0, :8]) and torch.equal(restored[0, 8:], torch.zeros(3, 4, 3))
+    restored.sum().backward()
+    assert torch.equal(values.grad[0, :8], torch.ones(8, 4, 3)) and torch.equal(
+        values.grad[0, 8:], torch.zeros(3, 4, 3)
+    )
+
+
+def test_token_tensors_and_positions_map_between_the_rows():
+    layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
+    tokens = torch.randn(9, 7)
+    restored = layout.restore_tokens(tokens)
+    assert restored.shape == (11, 7)
+    assert torch.equal(restored[[0, 1, 2, 3, 4, 5, 6, 7]], tokens[[0, 1, 2, 4, 5, 6, 7, 8]])
+    assert torch.equal(restored[8:], torch.zeros(3, 7))
+    assert layout.aligned_positions(torch.tensor([0, 2, 7])).tolist() == [0, 2, 8]
+
+
+def test_longer_alignments_insert_more_than_one_token():
+    layout = compression_aligned_row(row([5, 4]), alignment=4)
+    # 5 tokens leave the next document 1 past a boundary of 4: three tokens bring it to 8.
+    assert layout.source.tolist() == [[0, 1, 2, 3, 4, -1, -1, -1, 5, 6, 7, 8]]
+    assert layout.state.doc_offsets == (0, 8, 12)
