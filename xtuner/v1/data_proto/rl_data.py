@@ -66,6 +66,8 @@ class MultimodalInfo(TypedDict):
     num_img_tokens: NotRequired[list[int]]
     pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
     video_grid_thw: NotRequired[np.ndarray | None]
+    # (1, prompt_len) 仅 prompt，或 (1, train_seq_len) 全序列；
+    # 全序列与 TrainBatch 的 input_ids（state.input_ids[:-1]）逐位对齐。
     mm_token_type_ids: NotRequired[np.ndarray | None]
 
 
