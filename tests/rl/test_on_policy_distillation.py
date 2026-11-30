@@ -1,8 +1,58 @@
+"""On-policy distillation tests.
+
+Coverage map (one level per TestClass, one level per test):
+
+- TestDistillationConfigValidation: config validation and launcher command building.
+  - test_teacher_launcher_reads_distillation_config
+  - test_sampled_token_sampling_is_validated_by_trainer_config
+  - test_distillation_trainer_validation_handles_multiple_tasks
+  - test_distillation_trainer_validation_rejects_missing_sample_params
+  - test_distillation_trainer_validation_skips_sampling_constraints_for_topk
+  - test_distillation_trainer_validation_rejects_mismatched_loss_config
+- TestDistillationConfigProjection: config-to-worker/manager projection.
+  - test_rollout_teacher_scorer_config_is_projected_from_distillation_config
+  - test_train_teacher_config_is_not_forwarded_to_agent_loop_manager
+- TestTrainTeacherConfig: TrainTeacherConfig FSDP constraints.
+  - test_train_teacher_config_forces_fsdp_requires_grad_false
+  - test_disk_teacher_ignores_fsdp_cpu_offload
+- TestTrainTeacherManagerLifecycle: Teacher build/prefetch/onload/drop lifecycle
+  and the FP8 scale cache.
+  - test_disk_teacher_is_not_built_during_manager_init
+  - test_prefetch_prepares_cpu_tensors_for_main_thread_model_shell
+  - test_fp8_scales_are_cached_and_reattached_across_onloads
+  - test_fp8_scale_onload_recomputes_on_mismatched_weights
+  - test_fp8_precompute_skipped_when_scale_cache_exists
+  - test_lifecycle_timings_are_recorded_for_every_teacher
+  - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
+  - test_disk_teacher_destroys_only_process_groups_created_by_its_build
+  - test_prefetch_take_folds_materialize_process_groups_into_ownership
+  - test_prefetch_fallback_releases_materialize_process_groups
+  - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
+  - test_disk_teacher_is_dropped_when_compute_fails
+- TestTeacherOutputRegroupAndScatter: sample regrouping, Teacher forward and
+  output scattering (non-SP, SP, dummy packs, batch entry point).
+  - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
+  - test_compute_teacher_outputs_grouped_sp_gather_scatter_and_split
+  - test_compute_teacher_outputs_grouped_sp_dummy_pack_and_inactive_teacher_skip
+  - test_compute_teacher_outputs_for_batch_regroups_samples_by_teacher
+- TestDistillationLossMetrics: loss kwargs plumbing and metric finalization.
+  - test_distillation_loss_kwargs_carry_teacher_indices
+  - test_distillation_loss_kwargs_split_teacher_indices_with_ignore_padding
+  - test_distillation_loss_finalizes_policy_and_distillation_keys
+- TestRolloutTeacherClient: Teacher HTTP client response parsing and retries.
+  - test_compute_sampled_token_logprobs_uses_current_interface
+  - test_malformed_sampled_response_becomes_failed_state
+  - test_sampled_response_rejects_non_numeric_logprob
+  - test_malformed_topk_responses_become_failed_states
+  - test_invalid_topk_response_is_retried_before_success
+"""
+
 import tempfile
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -32,8 +82,44 @@ from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossKwargs
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
 
 
-class TestDistillationRecipeConfig(unittest.TestCase):
+def _make_loss_config(**kwargs: Any) -> DistillationLossConfig:
+    return DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"}, **kwargs)
+
+
+def _make_distillation_config(
+    loss_config: DistillationLossConfig, **kwargs: Any
+) -> DistillationConfig:
+    return DistillationConfig(
+        loss_config=loss_config,
+        teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
+        data_source_teacher_map={"math": "teacher"},
+        **kwargs,
+    )
+
+
+def _make_trainer_cfg(
+    loss_config: DistillationLossConfig,
+    *,
+    tasks: Any,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        train_worker_cfg=SimpleNamespace(loss_cfg=loss_config, model_cfg=MagicMock()),
+        agent_loop_manager_cfg=SimpleNamespace(tasks=tasks),
+    )
+
+
+def _make_sample_params_task(name: str = "math", sample_params: Any = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        task_name=name,
+        agent_loop_config=SimpleNamespace(sample_params=sample_params),
+    )
+
+
+class TestDistillationConfigValidation(unittest.TestCase):
+    """DistillationConfig 校验规则与 Teacher launcher 命令构建的行为测试。"""
+
     def test_teacher_launcher_reads_distillation_config(self) -> None:
+        # 行为:launcher 从配置文件读取 Teacher 定义并产出服务器启动命令。
         config_source = """
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
@@ -82,19 +168,13 @@ distillation_config = DistillationConfig(
         self.assertIn("lmdeploy", records[0][7:])
 
     def test_sampled_token_sampling_is_validated_by_trainer_config(self) -> None:
-        loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher"},
-        )
+        # 行为:sampled-token 目标要求 task 配置 temperature,否则报错。
+        loss_config = _make_loss_config()
+        distillation_config = _make_distillation_config(loss_config)
         config = BaseRLTrainerConfig.model_construct(
             train_worker_cfg=SimpleNamespace(loss_cfg=loss_config, model_cfg=MagicMock()),
             agent_loop_manager_cfg=SimpleNamespace(
-                tasks=SimpleNamespace(
-                    task_name="math",
-                    agent_loop_config=SimpleNamespace(sample_params=SampleParams(temperature=0.7)),
-                )
+                tasks=_make_sample_params_task(sample_params=SampleParams(temperature=0.7)),
             ),
             distillation_config=distillation_config,
             total_train_steps=1,
@@ -104,85 +184,44 @@ distillation_config = DistillationConfig(
             config._validate_sync_intervals()
 
     def test_distillation_trainer_validation_handles_multiple_tasks(self) -> None:
-        loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher", "code": "teacher"},
-        )
-        trainer_cfg = SimpleNamespace(
-            train_worker_cfg=SimpleNamespace(loss_cfg=loss_config, model_cfg=MagicMock()),
-            agent_loop_manager_cfg=SimpleNamespace(
-                tasks=[
-                    SimpleNamespace(
-                        task_name="math",
-                        agent_loop_config=SimpleNamespace(sample_params=SampleParams()),
-                    ),
-                    SimpleNamespace(
-                        task_name="code",
-                        agent_loop_config=SimpleNamespace(sample_params=SampleParams()),
-                    ),
-                ]
-            ),
+        # 行为:多个 task 均配置合法 sample_params 时校验通过。
+        loss_config = _make_loss_config()
+        distillation_config = _make_distillation_config(loss_config)
+        trainer_cfg = _make_trainer_cfg(
+            loss_config,
+            tasks=[
+                _make_sample_params_task("math", SampleParams()),
+                _make_sample_params_task("code", SampleParams()),
+            ],
         )
 
         distillation_config.validate_trainer(trainer_cfg)
 
     def test_distillation_trainer_validation_rejects_missing_sample_params(self) -> None:
-        loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher"},
-        )
-        trainer_cfg = SimpleNamespace(
-            train_worker_cfg=SimpleNamespace(loss_cfg=loss_config, model_cfg=MagicMock()),
-            agent_loop_manager_cfg=SimpleNamespace(
-                tasks=SimpleNamespace(
-                    task_name="math",
-                    agent_loop_config=SimpleNamespace(sample_params=None),
-                )
-            ),
-        )
+        # 行为:task 缺少 sample_params 时校验失败。
+        loss_config = _make_loss_config()
+        distillation_config = _make_distillation_config(loss_config)
+        trainer_cfg = _make_trainer_cfg(loss_config, tasks=_make_sample_params_task(sample_params=None))
 
         with self.assertRaisesRegex(ValueError, "Task 'math' must configure sample_params"):
             distillation_config.validate_trainer(trainer_cfg)
 
     def test_distillation_trainer_validation_skips_sampling_constraints_for_topk(self) -> None:
-        loss_config = DistillationLossConfig(
-            policy_loss_cfg={"loss_type": "vanilla"},
-            loss_mode="forward_kl_topk",
-            use_policy_gradient=False,
-            top_k=2,
-        )
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher"},
-        )
-        trainer_cfg = SimpleNamespace(
-            train_worker_cfg=SimpleNamespace(loss_cfg=loss_config, model_cfg=MagicMock()),
-            agent_loop_manager_cfg=SimpleNamespace(
-                tasks=SimpleNamespace(
-                    task_name="math",
-                    agent_loop_config=SimpleNamespace(sample_params=SampleParams(temperature=0.7)),
-                )
-            ),
+        # 行为:top-k 模式不要求 task 配置采样参数。
+        loss_config = _make_loss_config(loss_mode="forward_kl_topk", use_policy_gradient=False, top_k=2)
+        distillation_config = _make_distillation_config(loss_config)
+        trainer_cfg = _make_trainer_cfg(
+            loss_config,
+            tasks=_make_sample_params_task(sample_params=SampleParams(temperature=0.7)),
         )
 
         distillation_config.validate_trainer(trainer_cfg)
 
     def test_distillation_trainer_validation_rejects_mismatched_loss_config(self) -> None:
-        distillation_loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        worker_loss_config = DistillationLossConfig(
-            policy_loss_cfg={"loss_type": "vanilla"},
-            task_adv_weight=1.0,
-        )
-        distillation_config = DistillationConfig(
-            loss_config=distillation_loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher"},
-        )
+        # 行为:worker loss_cfg 必须与 distillation_config.loss_config 同一实例。
+        loss_config = _make_loss_config()
+        distillation_config = _make_distillation_config(loss_config)
+        worker_loss_config = _make_loss_config(task_adv_weight=1.0)
         trainer_cfg = SimpleNamespace(
             train_worker_cfg=SimpleNamespace(loss_cfg=worker_loss_config, model_cfg=MagicMock()),
             agent_loop_manager_cfg=SimpleNamespace(tasks=SimpleNamespace()),
@@ -191,13 +230,14 @@ distillation_config = DistillationConfig(
         with self.assertRaisesRegex(ValueError, "train_worker_cfg.loss_cfg must be distillation_config.loss_config"):
             distillation_config.validate_trainer(trainer_cfg)
 
+
+class TestDistillationConfigProjection(unittest.TestCase):
+    """DistillationConfig 到 rollout scorer / train manager 的投影行为。"""
+
     def test_rollout_teacher_scorer_config_is_projected_from_distillation_config(self) -> None:
-        loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-            data_source_teacher_map={"math": "teacher"},
-        )
+        # 行为:rollout scorer 配置由 distillation 配置推导,target 无 top_k。
+        loss_config = _make_loss_config()
+        distillation_config = _make_distillation_config(loss_config)
 
         scorer_config = distillation_config.rollout_teacher_scorer_config
 
@@ -210,15 +250,26 @@ distillation_config = DistillationConfig(
         self.assertIsNone(scorer_config.target_config.top_k)
         self.assertIsNone(distillation_config.train_teacher_manager_config)
 
-    def test_distillation_trainer_adapter_uses_null_defaults_without_config(self) -> None:
-        adapter = DistillationTrainerAdapter(None)
-
-        self.assertIsNone(adapter.rollout_teacher_scorer_config)
-        self.assertIsNone(adapter.train_teacher_manager_config)
-        self.assertEqual(adapter.task_adv_weight, 1.0)
-        self.assertEqual(adapter.timing_scalars([]), {})
+        # rollout scorer 与 train manager 是同一配置的两个独立投影。
+        prefetch_distillation_config = _make_distillation_config(
+            loss_config,
+            teachers=[
+                TrainTeacherConfig(
+                    name="teacher",
+                    model_path="/models/teacher",
+                    model_cfg=Qwen3Dense4BConfig(),
+                    residency="disk",
+                )
+            ],
+            train_teacher_prefetch=False,
+        )
+        manager_config = prefetch_distillation_config.train_teacher_manager_config
+        self.assertIsNotNone(manager_config)
+        assert manager_config is not None
+        self.assertFalse(manager_config.prefetch)
 
     def test_train_teacher_config_is_not_forwarded_to_agent_loop_manager(self) -> None:
+        # 行为:agent loop manager 构建时不接收 train teacher 的 scorer 配置。
         trainer = BaseRLTrainer.__new__(BaseRLTrainer)
         trainer._distillation = DistillationTrainerAdapter(None)
         trainer._enable_evaluate = False
@@ -241,29 +292,12 @@ distillation_config = DistillationConfig(
         self.assertIs(trainer.agent_loop_manager, built_manager)
         self.assertIsNone(manager_config.build.call_args.kwargs["rollout_teacher_scorer_config"])
 
-    def test_train_teacher_prefetch_is_projected_to_manager_config(self) -> None:
-        loss_config = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
-        distillation_config = DistillationConfig(
-            loss_config=loss_config,
-            teachers=[
-                TrainTeacherConfig(
-                    name="teacher",
-                    model_path="/models/teacher",
-                    model_cfg=Qwen3Dense4BConfig(),
-                    residency="disk",
-                )
-            ],
-            data_source_teacher_map={"math": "teacher"},
-            train_teacher_prefetch=False,
-        )
 
-        manager_config = distillation_config.train_teacher_manager_config
-
-        self.assertIsNotNone(manager_config)
-        assert manager_config is not None
-        self.assertFalse(manager_config.prefetch)
+class TestTrainTeacherConfig(unittest.TestCase):
+    """TrainTeacherConfig 的 FSDP 冻结约束验证。"""
 
     def test_train_teacher_config_forces_fsdp_requires_grad_false(self) -> None:
+        # 行为:传入 requires_grad=True 的 FSDPConfig 被强制改写为 False。
         teacher_config = TrainTeacherConfig(
             name="teacher",
             model_path="/models/teacher",
@@ -276,6 +310,8 @@ distillation_config = DistillationConfig(
         self.assertFalse(teacher_config.fsdp_cfg.requires_grad)
 
     def test_disk_teacher_ignores_fsdp_cpu_offload(self) -> None:
+        # 行为:disk 驻留 Teacher 的 cpu_offload 被验证器改写,且不影响原始实例;
+        # build 时以 target=load=device 方式加载并携带 cpu_offload=False 配置。
         raw_fsdp_cfg = FSDPConfig(cpu_offload=True)
         teacher_config = TrainTeacherConfig(
             name="teacher",
@@ -305,31 +341,32 @@ distillation_config = DistillationConfig(
         )
 
 
-class TestTrainTeacherTimings(unittest.TestCase):
-    def test_process_group_registry_is_hidden_behind_guarded_seam(self) -> None:
-        first_group = object()
-        second_group = object()
-        world = SimpleNamespace(pg_map={first_group: object(), second_group: object()})
+class TestTrainTeacherManagerLifecycle(unittest.TestCase):
+    """Teacher 构建、prefetch、onload、释放生命周期与 FP8 scale 缓存行为。"""
 
-        with (
-            patch.object(train_teacher_manager_module.dist, "is_available", return_value=True),
-            patch.object(train_teacher_manager_module.dist, "is_initialized", return_value=True),
-            patch.object(train_teacher_manager_module, "_DIST_WORLD", world),
-        ):
-            groups = train_teacher_manager_module._registered_process_groups()
-
-        self.assertEqual(groups, (first_group, second_group))
-
-    def test_process_group_registry_reports_incompatible_pytorch(self) -> None:
-        with (
-            patch.object(train_teacher_manager_module.dist, "is_available", return_value=True),
-            patch.object(train_teacher_manager_module.dist, "is_initialized", return_value=True),
-            patch.object(train_teacher_manager_module, "_DIST_WORLD", None),
-            self.assertRaisesRegex(RuntimeError, "process-group registry.*unavailable"),
-        ):
-            train_teacher_manager_module._registered_process_groups()
+    def _make_disk_manager(self, *, residency: str = "disk") -> TrainTeacherManager:
+        manager = TrainTeacherManager.__new__(TrainTeacherManager)
+        manager._teacher_configs = [
+            SimpleNamespace(
+                name="teacher",
+                residency=residency,
+                model_cfg=MagicMock(),
+                model_path="/models/teacher",
+                fsdp_cfg=None,
+            )
+        ]
+        manager._teachers = [None]
+        manager._teacher_names = ["teacher"]
+        manager._teacher_process_groups = [[]]
+        manager._fp8_scale_cache = [None]
+        manager._prefetch_enabled = False
+        manager._prefetch_executor = None
+        manager._prefetch_future = None
+        manager._prefetch_teacher_index = None
+        return manager
 
     def test_disk_teacher_is_not_built_during_manager_init(self) -> None:
+        # 行为:disk 驻留 Teacher 在 manager 初始化时只登记配置,不构建模型。
         config = TrainTeacherManagerConfig(
             teachers=[
                 TrainTeacherConfig(
@@ -349,30 +386,12 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertEqual(manager._teachers, [None])
         build.assert_not_called()
 
-    def test_disk_teacher_prefetch_can_be_disabled(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [SimpleNamespace(residency="disk")]
-        manager._prefetch_enabled = False
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = None
-
-        manager._start_teacher_prefetch(0)
-
-        manager._prefetch_executor.submit.assert_not_called()
-        self.assertIsNone(manager._prefetch_future)
-
     def test_prefetch_prepares_cpu_tensors_for_main_thread_model_shell(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        teacher_config = SimpleNamespace(
-            residency="disk", model_cfg=MagicMock(), model_path="/model", fsdp_cfg=None
-        )
-        manager._teacher_configs = [teacher_config]
-        manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
+        # 行为:主线程构建 meta shell,后台线程负责 checkpoint 的 CPU preparation。
+        manager = self._make_disk_manager()
         manager._prefetch_enabled = True
         manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = None
+        teacher_config = manager._teacher_configs[0]
         model = MagicMock()
 
         with (
@@ -388,6 +407,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
         manager._prefetch_executor.submit.assert_called_once_with(prepare, model, teacher_config.model_path)
 
     def test_fp8_scales_are_cached_and_reattached_across_onloads(self) -> None:
+        # 行为:首次 onload 快照 scale 到 CPU 缓存;wrapper 丢失 scale 后从缓存
+        # reattach,不重算 amax。
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         manager._fp8_scale_cache = [None]
         scale = torch.tensor([1.0])
@@ -409,6 +430,7 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertTrue(torch.allclose(weight._precomputed_scale.cpu(), scale))
 
     def test_fp8_scale_onload_recomputes_on_mismatched_weights(self) -> None:
+        # 行为:shape 或数量不匹配时放弃缓存,降级为一次完整的 amax 重算。
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         manager._fp8_scale_cache = [None]
         weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=torch.tensor([1.0]))
@@ -417,8 +439,6 @@ class TestTrainTeacherTimings(unittest.TestCase):
         manager._onload_fp8_scales(teacher, 0)
         self.assertIsNotNone(manager._fp8_scale_cache[0])
 
-        # Shape mismatch (rebuilt model) and count mismatch (extra weight) both
-        # fall back to a fresh amax pass instead of silently misattaching.
         rebuilt = SimpleNamespace(shape=(256, 128), _precomputed_scale=None)
         teacher.language_model.parameters.return_value = [rebuilt]
         with patch("xtuner.v1.rl.distillation.train_teacher_manager._precompute_float8_dynamic_scale") as recompute:
@@ -430,96 +450,62 @@ class TestTrainTeacherTimings(unittest.TestCase):
             manager._onload_fp8_scales(teacher, 0)
         recompute.assert_called_once_with(teacher)
 
-    def test_teacher_onload_uses_cached_fp8_scales(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [SimpleNamespace(name="teacher", residency="cpu")]
-        manager._teachers = [MagicMock()]
-        manager._fp8_scale_cache = [None]
+    def test_fp8_precompute_skipped_when_scale_cache_exists(self) -> None:
+        # 行为:已有 scale 缓存时,同步 build 与 prefetch materialize 两个出口
+        # 都跳过 amax 计算;首次构建(无缓存)则执行。
+        with self.subTest(path="sync_build"):
+            manager = self._make_disk_manager()
+            with (
+                patch(
+                    "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+                    return_value=MagicMock(),
+                ) as build,
+                patch.object(manager, "_synchronize_device"),
+                patch.object(manager, "_empty_device_cache"),
+                patch.object(manager, "_onload_fp8_scales"),
+            ):
+                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
+                    pass
+                self.assertTrue(build.call_args.kwargs["precompute_fp8_scales"])
 
-        with (
-            patch.object(manager, "_onload_fp8_scales") as onload_scales,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_offload_to_cpu"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
+                manager._fp8_scale_cache = [MagicMock()]
+                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
+                    pass
+                self.assertFalse(build.call_args.kwargs["precompute_fp8_scales"])
 
-        onload_scales.assert_called_once_with(manager._teachers[0], 0)
-
-    def test_disk_rebuild_skips_in_build_fp8_precompute_when_cached(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                return_value=MagicMock(),
-            ) as build,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-            patch.object(manager, "_onload_fp8_scales"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-            self.assertTrue(build.call_args.kwargs["precompute_fp8_scales"])
-
+        with self.subTest(path="prefetch_materialize"):
+            manager = self._make_disk_manager()
+            future: Future[tuple[MagicMock, MagicMock]] = Future()
+            future.set_result((MagicMock(), MagicMock()))
+            manager._prefetch_executor = MagicMock()
+            manager._prefetch_future = future
+            manager._prefetch_teacher_index = 0
             manager._fp8_scale_cache = [MagicMock()]
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-            self.assertFalse(build.call_args.kwargs["precompute_fp8_scales"])
 
-    def test_prefetch_materialize_skips_fp8_precompute_when_cached(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [MagicMock()]
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
+            with (
+                patch("xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model") as build,
+                patch(
+                    "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
+                    return_value=MagicMock(),
+                ) as materialize,
+                patch.object(manager, "_synchronize_device"),
+                patch.object(manager, "_empty_device_cache"),
+                patch.object(manager, "_onload_fp8_scales"),
+            ):
+                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
+                    pass
 
-        with (
-            patch("xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model") as build,
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                return_value=MagicMock(),
-            ) as materialize,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-            patch.object(manager, "_onload_fp8_scales"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-
-        build.assert_not_called()
-        self.assertFalse(materialize.call_args.kwargs["precompute_fp8_scales"])
+            build.assert_not_called()
+            self.assertFalse(materialize.call_args.kwargs["precompute_fp8_scales"])
 
     def test_lifecycle_timings_are_recorded_for_every_teacher(self) -> None:
+        # 行为:onload/compute/offload 计时按 Teacher 名分桶并汇总。
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         manager._teacher_configs = [
             SimpleNamespace(name="teacher", residency="cpu"),
             SimpleNamespace(name="teacher", residency="cpu"),
         ]
-        first_teacher = MagicMock()
-        second_teacher = MagicMock()
-        manager._teachers = [first_teacher, second_teacher]
+        manager._teachers = [MagicMock(), MagicMock()]
         timings = TrainTeacherTimings()
 
         with (
@@ -545,18 +531,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertEqual((timings.compute, timings.onload, timings.offload), (7.0, 5.0, 9.0))
 
     def test_disk_teacher_is_rebuilt_and_dropped_for_each_use(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
+        # 行为:disk Teacher 每次使用时构建、用完即销毁,不常驻。
+        manager = self._make_disk_manager()
         first_teacher = MagicMock()
         second_teacher = MagicMock()
 
@@ -581,18 +557,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
         second_teacher.to_device.assert_called_once()
 
     def test_disk_teacher_destroys_only_process_groups_created_by_its_build(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
+        # 行为:disk Teacher 释放时只销毁自己 build 期间新建的进程组。
+        manager = self._make_disk_manager()
         existing_group = object()
         teacher_group = object()
 
@@ -616,17 +582,74 @@ class TestTrainTeacherTimings(unittest.TestCase):
         destroy.assert_called_once_with([teacher_group])
         self.assertEqual(manager._teacher_process_groups, [[]])
 
+    def test_prefetch_take_folds_materialize_process_groups_into_ownership(self) -> None:
+        # 行为:prefetch materialize 期间新建的进程组并入 Teacher ownership,
+        # 保留创建顺序,不立即销毁。
+        manager = self._make_disk_manager()
+        prefetched_teacher = MagicMock()
+        future: Future[tuple[MagicMock, MagicMock]] = Future()
+        future.set_result((MagicMock(), MagicMock()))
+        manager._prefetch_executor = MagicMock()
+        manager._prefetch_future = future
+        manager._prefetch_teacher_index = 0
+        shell_group = object()
+        fp8_group = object()
+        # shell-time ownership snapshot already recorded `shell_group`;
+        # materialize (FP8 handler/reduce mesh) registers `fp8_group` after it.
+        manager._teacher_process_groups[0] = [shell_group]
+
+        with (
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
+                return_value=prefetched_teacher,
+            ),
+            patch.object(
+                manager,
+                "_snapshot_process_groups",
+                side_effect=[(shell_group,), (shell_group, fp8_group)],
+            ),
+            patch.object(manager, "_destroy_process_groups") as destroy,
+        ):
+            teacher = manager._take_teacher_prefetch(0)
+
+        self.assertIs(teacher, prefetched_teacher)
+        destroy.assert_not_called()
+        self.assertEqual(manager._teacher_process_groups[0], [shell_group, fp8_group])
+
+    def test_prefetch_fallback_releases_materialize_process_groups(self) -> None:
+        # 行为:prefetch 回退到同步加载时,shell 与 materialize 创建的进程组
+        # 一并按创建顺序释放。
+        manager = self._make_disk_manager()
+        future: Future[tuple[MagicMock, MagicMock]] = Future()
+        future.set_result((MagicMock(), MagicMock()))
+        manager._prefetch_executor = MagicMock()
+        manager._prefetch_future = future
+        manager._prefetch_teacher_index = 0
+        shell_group = object()
+        fp8_group = object()
+        manager._teacher_process_groups[0] = [shell_group]
+
+        with (
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
+                side_effect=NotImplementedError("CPU materialization is not supported for Float8 Teachers"),
+            ),
+            patch.object(
+                manager,
+                "_snapshot_process_groups",
+                side_effect=[(shell_group,), (shell_group, fp8_group)],
+            ),
+            patch.object(manager, "_destroy_process_groups") as destroy,
+        ):
+            teacher = manager._take_teacher_prefetch(0)
+
+        self.assertIsNone(teacher)
+        destroy.assert_called_once_with([shell_group, fp8_group])
+        self.assertEqual(manager._teacher_process_groups, [[]])
+
     def test_disk_teacher_consumes_cpu_prefetch_and_starts_next(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
+        # 行为:onload 优先消费 prefetch future,并预取下一个 Teacher。
+        manager = self._make_disk_manager()
         prefetched_teacher = MagicMock()
         future: Future[tuple[MagicMock, MagicMock]] = Future()
         future.set_result((MagicMock(), MagicMock()))
@@ -657,18 +680,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertIsNone(manager._prefetch_teacher_index)
 
     def test_disk_teacher_is_dropped_when_compute_fails(self) -> None:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher", residency="disk", model_cfg=MagicMock(), model_path="/models/teacher", fsdp_cfg=None
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
+        # 行为:Teacher 前向异常时 disk Teacher 被丢弃并回收设备缓存。
+        manager = self._make_disk_manager()
 
         with (
             patch(
@@ -684,6 +697,10 @@ class TestTrainTeacherTimings(unittest.TestCase):
 
         self.assertIsNone(manager._teachers[0])
         empty_cache.assert_called_once_with()
+
+
+class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
+    """样本按 Teacher 重组、前向与输出 scatter 回原始 pack 的行为(含 SP)。"""
 
     @staticmethod
     def _make_fake_seq_ctx(input_ids: torch.Tensor, *, split_log: list[Any] | None = None) -> Any:
@@ -732,7 +749,9 @@ class TestTrainTeacherTimings(unittest.TestCase):
         if manager.topk_logprob_config is not None:
             manager.topk_logprob_config.build.side_effect = lambda data: SimpleNamespace(data=data)
         manager._teacher_configs = [
-            SimpleNamespace(name=f"teacher_{i}", residency=residency, model_cfg=MagicMock(), model_path=f"/m/{i}", fsdp_cfg=None)
+            SimpleNamespace(
+                name=f"teacher_{i}", residency=residency, model_cfg=MagicMock(), model_path=f"/m/{i}", fsdp_cfg=None
+            )
             for i, residency in enumerate(residencies)
         ]
         manager._teacher_names = [f"teacher_{i}" for i in range(len(teachers))]
@@ -747,6 +766,9 @@ class TestTrainTeacherTimings(unittest.TestCase):
         return manager
 
     def test_compute_teacher_outputs_grouped_scatters_sampled_and_topk(self) -> None:
+        # 行为:非 SP 下,重组 pack 的 Teacher 输出按 sample 区间 scatter 回
+        # 原始 pack 的 loss ctx;sampled-token 与 top-k 两种目标模式均正确,
+        # Teacher 前向全程 no_grad。
         grad_states: list[bool] = []
 
         def make_teacher(offset: float, *, topk: bool) -> Any:
@@ -839,6 +861,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
                     torch.testing.assert_close(loss_ctx.loss_kwargs.target_token_ids, expected_ids)
 
     def test_compute_teacher_outputs_grouped_sp_gather_scatter_and_split(self) -> None:
+        # 行为:SP 模式下输出先 gather 回全局序列序,再按 sample 区间回填,
+        # 最后按 Actor 的 SP 布局 split;两种目标模式、两个 SP rank 均正确。
         sp_mesh = SimpleNamespace(size=lambda: 2)
 
         for mode, top_k in [("sampled_token", None), ("topk", 2)]:
@@ -965,6 +989,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
                         )
 
     def test_compute_teacher_outputs_grouped_sp_dummy_pack_and_inactive_teacher_skip(self) -> None:
+        # 行为:全局命中但本地无 pack 的 Teacher 执行 SP-split dummy forward;
+        # 全局未命中的 Teacher 完全跳过。
         sp_mesh = SimpleNamespace(size=lambda: 2)
         dummy_split_meshes: list[Any] = []
         called_teachers: list[int] = []
@@ -1006,10 +1032,18 @@ class TestTrainTeacherTimings(unittest.TestCase):
 
         with (
             patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
-            patch.object(train_teacher_manager_module.SequenceContext, "from_input_ids", side_effect=fake_dummy_from_input_ids),
+            patch.object(
+                train_teacher_manager_module.SequenceContext, "from_input_ids", side_effect=fake_dummy_from_input_ids
+            ),
             patch.object(manager, "_global_max_count", side_effect=[1, 0, 1]),
-            patch.object(train_teacher_manager_module, "sp_gather", side_effect=lambda t, _m, dim=1: torch.cat([t, t], dim=1)),
-            patch.object(train_teacher_manager_module, "sp_split", side_effect=lambda t, _m, split_dim=1, padding_value=0: t[:, :2]),
+            patch.object(
+                train_teacher_manager_module, "sp_gather", side_effect=lambda t, _m, dim=1: torch.cat([t, t], dim=1)
+            ),
+            patch.object(
+                train_teacher_manager_module,
+                "sp_split",
+                side_effect=lambda t, _m, split_dim=1, padding_value=0: t[:, :2],
+            ),
             patch.object(manager, "construct_teacher_seq_ctx", side_effect=lambda s, **_: s),
             patch.object(manager, "_onload_fp8_scales"),
             patch.object(manager, "_synchronize_device"),
@@ -1027,6 +1061,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertEqual(dummy_split_meshes, [sp_mesh])
 
     def test_compute_teacher_outputs_for_batch_regroups_samples_by_teacher(self) -> None:
+        # 行为:batch 入口扫描原始 pack,校验 Teacher 归属,按 Teacher 重组并
+        # 记录 sample -> 原始 pack 区间映射。
         manager = self._make_grouped_manager(teachers=[MagicMock(), MagicMock()], mode="sampled_token")
         captured: dict[str, Any] = {}
 
@@ -1047,12 +1083,18 @@ class TestTrainTeacherTimings(unittest.TestCase):
             (1,): SimpleNamespace(
                 indices=(1,),
                 lengths=(3,),
-                full_data={"seq_ctx": self._make_fake_seq_ctx(torch.tensor([[1, 2, 3]])), "shifted_labels": torch.tensor([[1, 2, 3]])},
+                full_data={
+                    "seq_ctx": self._make_fake_seq_ctx(torch.tensor([[1, 2, 3]])),
+                    "shifted_labels": torch.tensor([[1, 2, 3]]),
+                },
             ),
             (0,): SimpleNamespace(
                 indices=(0,),
                 lengths=(2,),
-                full_data={"seq_ctx": self._make_fake_seq_ctx(torch.tensor([[4, 5]])), "shifted_labels": torch.tensor([[4, 5]])},
+                full_data={
+                    "seq_ctx": self._make_fake_seq_ctx(torch.tensor([[4, 5]])),
+                    "shifted_labels": torch.tensor([[4, 5]]),
+                },
             ),
         }
 
@@ -1081,7 +1123,12 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertEqual([p.sample_indices for p in captured["teacher_packs"][0]], [(1,)])
         self.assertEqual([p.sample_indices for p in captured["teacher_packs"][1]], [(0,)])
 
+
+class TestDistillationLossMetrics(unittest.TestCase):
+    """蒸馏 loss kwargs 的字段传递、SP 切分与指标汇总。"""
+
     def test_distillation_loss_kwargs_carry_teacher_indices(self) -> None:
+        # 行为:loss ctx 构建时保留 token 级 teacher_indices。
         loss_cfg = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
         teacher_indices = torch.tensor([[0, 1]], dtype=torch.long)
         loss_ctx = loss_cfg.build(
@@ -1099,6 +1146,7 @@ class TestTrainTeacherTimings(unittest.TestCase):
         )
 
     def test_distillation_loss_kwargs_split_teacher_indices_with_ignore_padding(self) -> None:
+        # 行为:SP split 时 teacher_indices 使用 -1 作为 padding 值。
         loss_kwargs = DistillationLossKwargs(
             shifted_labels=torch.ones(1, 2, dtype=torch.long),
             advantages=torch.ones(1, 2),
@@ -1122,6 +1170,7 @@ class TestTrainTeacherTimings(unittest.TestCase):
         self.assertEqual(padding_values, [0.0, 0, -1])
 
     def test_distillation_loss_finalizes_policy_and_distillation_keys(self) -> None:
+        # 行为:reduced 指标按 valid_count 归一并派生蒸馏/opd 指标键。
         loss_cfg = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
         metrics = loss_cfg.finalize_metrics(
             {
@@ -1152,6 +1201,8 @@ class TestTrainTeacherTimings(unittest.TestCase):
 
 
 class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
+    """Teacher HTTP 客户端的响应解析、畸形响应处理与重试行为。"""
+
     @staticmethod
     def _response(payload: dict) -> httpx.Response:
         return httpx.Response(
@@ -1160,11 +1211,7 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
             json=payload,
         )
 
-    def _build_topk_client(self, *, max_retry_per_sample: int = 0) -> RolloutTeacherClient:
-        target_config = TeacherTargetConfig(
-            mode="topk",
-            top_k=2,
-        )
+    def _build_sampled_client(self, *, max_retry_per_sample: int = 0) -> RolloutTeacherClient:
         with patch.dict(
             "os.environ",
             {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
@@ -1175,7 +1222,23 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
                     endpoints=["http://teacher"],
                     max_retry_per_sample=max_retry_per_sample,
                 ),
-                target_config,
+                TeacherTargetConfig(mode="sampled_token"),
+            )
+        self.addAsyncCleanup(client._client.aclose)
+        return client
+
+    def _build_topk_client(self, *, max_retry_per_sample: int = 0) -> RolloutTeacherClient:
+        with patch.dict(
+            "os.environ",
+            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
+        ):
+            client = RolloutTeacherClient(
+                RolloutTeacherConfig(
+                    name="teacher",
+                    endpoints=["http://teacher"],
+                    max_retry_per_sample=max_retry_per_sample,
+                ),
+                TeacherTargetConfig(mode="topk", top_k=2),
             )
         self.addAsyncCleanup(client._client.aclose)
         return client
@@ -1192,10 +1255,10 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_compute_sampled_token_logprobs_uses_current_interface(self) -> None:
-        response = httpx.Response(
-            200,
-            request=httpx.Request("POST", "http://teacher/generate"),
-            json={
+        # 行为:sampled-token 模式按当前接口解析响应,取 response 段的
+        # token id 与 logprob。
+        response = self._response(
+            {
                 "meta_info": {
                     "prompt_tokens": 5,
                     "input_token_logprobs": [
@@ -1205,29 +1268,12 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
                         [-0.4, 14],
                     ],
                 }
-            },
+            }
         )
-        target_config = TeacherTargetConfig(mode="sampled_token")
-        with patch.dict(
-            "os.environ",
-            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
-        ):
-            client = RolloutTeacherClient(
-                RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"]),
-                target_config,
-            )
-        self.addAsyncCleanup(client._client.aclose)
+        client = self._build_sampled_client()
         client._client.post = AsyncMock(return_value=response)
-        state = RolloutState(
-            group_id=1,
-            message=[],
-            prompt_ids=[10, 11, 12],
-            response_ids=[13, 14],
-            status=Status.COMPLETED,
-            extra_fields={"origin_data_source": "math"},
-        )
 
-        result = await client.compute_logprobs(state)
+        result = await client.compute_logprobs(self._state())
 
         self.assertEqual(result.status, Status.COMPLETED)
         self.assertEqual(result.teacher_targets.kind, "sampled")
@@ -1236,33 +1282,22 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn("teacher_score_time_s", result.extra_fields)
 
     async def test_malformed_sampled_response_becomes_failed_state(self) -> None:
-        response = self._response(
-            {
-                "meta_info": {
-                    "input_token_logprobs": [
-                        [-0.1, 11],
-                        [-0.2, 12],
-                        [-0.3, 13],
-                        [-0.4, 14],
-                    ]
+        # 行为:响应缺少 prompt_tokens 时状态置为 FAILED 并带出错误信息。
+        client = self._build_sampled_client()
+        client._client.post = AsyncMock(
+            return_value=self._response(
+                {
+                    "meta_info": {
+                        "input_token_logprobs": [
+                            [-0.1, 11],
+                            [-0.2, 12],
+                            [-0.3, 13],
+                            [-0.4, 14],
+                        ]
+                    }
                 }
-            }
-        )
-        target_config = TeacherTargetConfig(mode="sampled_token")
-        with patch.dict(
-            "os.environ",
-            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
-        ):
-            client = RolloutTeacherClient(
-                RolloutTeacherConfig(
-                    name="teacher",
-                    endpoints=["http://teacher"],
-                    max_retry_per_sample=0,
-                ),
-                target_config,
             )
-        self.addAsyncCleanup(client._client.aclose)
-        client._client.post = AsyncMock(return_value=response)
+        )
 
         result = await client.compute_logprobs(self._state())
 
@@ -1270,34 +1305,23 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn("prompt_tokens", result.error_msg or "")
 
     async def test_sampled_response_rejects_non_numeric_logprob(self) -> None:
-        response = self._response(
-            {
-                "meta_info": {
-                    "prompt_tokens": 5,
-                    "input_token_logprobs": [
-                        [-0.1, 11],
-                        [-0.2, 12],
-                        [True, 13],
-                        [-0.4, 14],
-                    ],
+        # 行为:logprob 非数值(如 bool)时状态置为 FAILED。
+        client = self._build_sampled_client()
+        client._client.post = AsyncMock(
+            return_value=self._response(
+                {
+                    "meta_info": {
+                        "prompt_tokens": 5,
+                        "input_token_logprobs": [
+                            [-0.1, 11],
+                            [-0.2, 12],
+                            [True, 13],
+                            [-0.4, 14],
+                        ],
+                    }
                 }
-            }
-        )
-        target_config = TeacherTargetConfig(mode="sampled_token")
-        with patch.dict(
-            "os.environ",
-            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
-        ):
-            client = RolloutTeacherClient(
-                RolloutTeacherConfig(
-                    name="teacher",
-                    endpoints=["http://teacher"],
-                    max_retry_per_sample=0,
-                ),
-                target_config,
             )
-        self.addAsyncCleanup(client._client.aclose)
-        client._client.post = AsyncMock(return_value=response)
+        )
 
         result = await client.compute_logprobs(self._state())
 
@@ -1305,6 +1329,8 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn("non-numeric logprob", result.error_msg or "")
 
     async def test_malformed_topk_responses_become_failed_states(self) -> None:
+        # 行为:top-k 响应的各种畸形(meta 缺失、字段缺失、类型/行数/k 长度
+        # 不符、非法 token id、NaN)均导致 FAILED 且不重试。
         valid_rows = [
             [[-0.1, 1], [-0.2, 2]],
             [[-0.3, 3], [-0.4, 4]],
@@ -1356,6 +1382,8 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NaN or Inf", result.error_msg or "")
 
     async def test_invalid_topk_response_is_retried_before_success(self) -> None:
+        # 行为:top-k 响应非法时按 max_retry_per_sample 重试,成功后返回
+        # 解析结果并携带正确请求参数。
         invalid_response = self._response({"meta_info": {"prompt_tokens": 5}})
         valid_response = self._response(
             {

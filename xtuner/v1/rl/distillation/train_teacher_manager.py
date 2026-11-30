@@ -213,6 +213,8 @@ class TrainTeacherManager:
         self._prefetch_teacher_index = None
         teacher_name = self._teacher_names[teacher_index]
         wait_begin = time.monotonic()
+        groups_before_materialize = self._snapshot_process_groups()
+        teacher: FrozenModel | None = None
         try:
             model, prepared = future.result()
             teacher = materialize_frozen_model(
@@ -221,15 +223,19 @@ class TrainTeacherManager:
                 precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
             )
         except NotImplementedError:
-            self._release_teacher_process_groups(teacher_index)
             logger.info(
                 f"[TrainTeacher] prefetch unavailable, falling back to GPU load: teacher={teacher_name}, "
                 f"wait={time.monotonic() - wait_begin:.3f}s"
             )
+        finally:
+            # Fold process groups created by materialize (FP8 handler setup)
+            # into this teacher's ownership; release all of them when the
+            # prefetch failed or fell back.
+            self._teacher_process_groups[teacher_index].extend(self._new_process_groups(groups_before_materialize))
+            if teacher is None:
+                self._release_teacher_process_groups(teacher_index)
+        if teacher is None:
             return None
-        except BaseException:
-            self._release_teacher_process_groups(teacher_index)
-            raise
         logger.info(
             f"[TrainTeacher] prefetch ready: teacher={teacher_name}, wait={time.monotonic() - wait_begin:.3f}s"
         )

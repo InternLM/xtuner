@@ -192,7 +192,12 @@ class HFLoadPlan(BaseModel):
         cropped = canonical_tensor
         for dim, (start, end) in enumerate(zip(source_min, source_max, strict=True)):
             cropped = cropped.narrow(dim, start, end - start)
-        cropped = cropped.contiguous()
+        # contiguous() would keep the full checkpoint storage alive for a
+        # contiguous narrow view; only cropped tensors need a compact copy.
+        if tuple(cropped.shape) != tuple(canonical_tensor.shape):
+            cropped = cropped.clone(memory_format=torch.contiguous_format)
+        else:
+            cropped = cropped.contiguous()
         localized_regions = [
             region.model_copy(
                 update={

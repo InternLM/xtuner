@@ -1,3 +1,10 @@
+"""Compose model two-stage HF loading tests.
+
+Coverage map:
+- TestComposeHFLoading
+  - test_materialize_prepared_hf_forwards_device_to_every_submodel
+"""
+
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock
@@ -6,7 +13,11 @@ from xtuner.v1.model.compose.base import BaseComposeModel
 
 
 class TestComposeHFLoading(TestCase):
+    """BaseComposeModel 两阶段加载的子模型转发行为。"""
+
     def test_materialize_prepared_hf_forwards_device_to_every_submodel(self) -> None:
+        # 行为:materialize_prepared_hf 将 device 与各子模型专属的 prepared
+        # 数据转发给全部三个子模型。
         compose = SimpleNamespace(
             language_model=MagicMock(),
             vision_tower=MagicMock(),
