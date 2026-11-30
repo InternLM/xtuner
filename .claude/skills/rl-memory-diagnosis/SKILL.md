@@ -27,7 +27,12 @@ Resolve the active run paths once (matches `run_rl.sh` layout, or `driver.log` /
 
 ```bash
 DRIVER_LOG=$(ls -t "$RUN"/training_log_*.txt "$RUN"/driver.log 2>/dev/null | head -1)
-RAY_LOG_DIR=$(ls -td "$RUN"/ray_*/session_*/logs "$RUN"/nodes/0/ray/session_*/logs 2>/dev/null | head -1)
+# Pair with the Ray session of the same run: derive the timestamp from the chosen training log
+# (e.g. training_log_20261127_020202.txt -> ray_20261127_020204), so mixed leftover runs cannot
+# cross-match. For custom layouts, set RAY_LOG_DIR explicitly.
+RUN_TS=$(basename "$DRIVER_LOG" | grep -oE '[0-9]{14}')
+RAY_LOG_DIR=$(ls -td "$RUN"/ray_${RUN_TS:-*}/session_*/logs 2>/dev/null | head -1)
+[ -n "$RAY_LOG_DIR" ] || RAY_LOG_DIR=$(ls -td "$RUN"/nodes/0/ray/session_*/logs 2>/dev/null | head -1)
 ```
 
 ## Step 1: Hung or slow?
@@ -44,7 +49,7 @@ tail -5 "$DRIVER_LOG"              # last timestamp vs now
 ## Step 2: LocalGC statistics
 
 ```bash
-awk '/core_worker.cc:454: Event stats/{ts=$1" "$2} /grpc_server.LocalGC - /{print ts" || "$0}' \
+awk '/core_worker\.cc:[0-9]+: Event stats/{ts=$1" "$2} /grpc_server.LocalGC - /{print ts" || "$0}' \
     "$RAY_LOG_DIR"/python-core-driver-*.log | tail -10
 ```
 
