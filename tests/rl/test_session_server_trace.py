@@ -178,6 +178,19 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"data: [DONE]\n\n", body)
         self.session_server.on_response.assert_awaited_once()
 
+    def test_data_cleaner_strips_prompt_token_ids_unless_requested(self):
+        for fmt in (session_server_module.FMT_OPENAI, session_server_module.FMT_ANTHROPIC):
+            for orig_return_token_ids in (False, True):
+                cleaner = self.session_server._build_data_cleaner(
+                    fmt,
+                    orig_return_logprob=False,
+                    orig_return_token_ids=orig_return_token_ids,
+                    orig_return_routed_experts=False,
+                )
+                data = {"prompt_token_ids": [11, 12, 13], "choices": [{"output_ids": [71]}]}
+                cleaner(data)
+                self.assertEqual("prompt_token_ids" in data, orig_return_token_ids)
+
     async def test_upstream_error_json_is_returned_unchanged(self):
         self.upstream_body = b'{"object":"error","message":"upstream failed"}'
 
