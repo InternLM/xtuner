@@ -1,0 +1,718 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""DeepSeek-V4.1-Flash text model: CSA² blocks with single-pass mHC, Engram and
+MoE.
+
+The residual stream is ``hc_mult`` streams wide from the embedding to the final norm. Each block
+takes the ``pre`` mixing weights the previous site left and returns its own for the next block.
+The main KV, the indexer keys, the selection and the Engram hash rows travel the same way through
+:class:`~xtuner.v1.module.attention.csa2.state.CSA2State`. Only the decoder-stack loop and the
+layer construction differ from the generic :class:`~xtuner.v1.model.moe.moe.MoE`.
+
+Out of scope for the text model: the vision tower and image delimiters (``vision.*``,
+``aligner.*``, ``image_*``) and the DSpark draft (``mtp.*``).
+"""
+
+import json
+import math
+import os
+import re
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import CPUOffloadPolicy
+from torch.distributed.tensor import DTensor
+from typing_extensions import Self, override
+
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.loss import BalancingLossContext, ZLossContext
+from xtuner.v1.model.base import HeadLoadPlan, TorchCompileOption
+from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig
+from xtuner.v1.model.utils import module_dict_repr
+from xtuner.v1.module.attention.csa2.config import CSA2Config
+from xtuner.v1.module.attention.csa2.sequence import AlignedRow, compression_aligned_row, initial_state
+from xtuner.v1.module.attention.csa2.state import CSA2State
+from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import (
+    DeepseekV41DecoderLayer,
+    DeepseekV41DecoderLayerOutput,
+)
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+    DeepseekV41Engram,
+    EngramConfig,
+    EngramNgramHash,
+    EngramTable,
+    load_token_map,
+    shard_row_range,
+)
+from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_collapse
+from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
+from xtuner.v1.module.mtp import MTPConfig
+from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+from xtuner.v1.ops.weight_dequant import dequantize_released_weight
+from xtuner.v1.utils.device import get_device
+from xtuner.v1.utils.load_spec import LoadSpec
+from xtuner.v1.utils.loader import HFCheckpointLoader
+
+
+DEVICE = get_device()
+
+
+# Attention schedule of the released Flash configuration. The last three zeros are the DSpark
+# draft layers, not backbone layers.
+FLASH_ATTENTION: dict = {
+    "num_attention_heads": 64,
+    "head_dim": 512,
+    "qk_rope_head_dim": 64,
+    "q_lora_rank": 1280,
+    "o_lora_rank": 1024,
+    "o_groups": 8,
+    "sliding_window": 128,
+    "rms_norm_eps": 1e-20,
+    "rope_theta": 10000.0,
+    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
+    "compress_rope_theta": 160000.0,
+    "kv_source_layer_ids": [2, 8, 14, 20],
+    "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_topk": 512,
+    "candidate_source_layer_id": 20,
+    "candidate_topk_blocks": 2048,
+    "candidate_block_size": 8,
+}
+
+FLASH_ENGRAM: dict = {
+    "layer_ids": [1, 14],
+    "num_embeddings": [384006168, 384016682],
+    "max_ngram_size": 4,
+    "vocab_size": 16000000,
+    "n_heads": 8,
+    "head_dim": 256,
+    "pad_token_id": 2,
+    "compressed_vocab_size": 99092,
+    "initializer_range": 0.02,
+}
+
+# Checkpoint tensors without a counterpart in the text backbone: the vision tower, the aligner, the
+# image tokens, the DSpark draft and the router bias that only image tokens use.
+_UNBUILT_CHECKPOINT_KEY = re.compile(
+    r"^(?:vision\.|aligner\.|mtp\.|image_(?:start|end|newline)$|layers\.\d+\.ffn\.gate\.bias_vl$)"
+)
+
+
+class DeepseekV41(MoE):
+    """DeepSeek-V4.1-Flash text backbone."""
+
+    # The layer constructor takes the mHC and Engram configurations on top of the generic MoE
+    # decoder-layer arguments, so `build_layers` below is overridden rather than reused.
+    moe_decoder_layer_cls = DeepseekV41DecoderLayer  # type: ignore[assignment]
+
+    config: "DeepseekV41Config"
+    # Annotation on purpose, no class-level default: `nn.Module` keeps submodules outside the
+    # instance `__dict__`, so a class attribute of the same name would shadow the registered
+    # hash module and silently disable Engram.
+    engram_hash: EngramNgramHash | None
+    # The mesh the Engram tables are split over, set once by `_shard_engram_tables`.
+    engram_mesh: DeviceMesh | None
+    engram_tables_split: bool
+
+    @property
+    @override
+    def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
+        # The reference path runs eagerly; compiled regions are validated one by one later.
+        return {}
+
+    @override
+    def _configure_model_specific_layers(self) -> None:
+        self.engram_mesh = None
+        self.engram_tables_split = False
+        engram = self.config.engram
+        self.engram_hash = None
+        if engram is not None and any(layer_idx < self.config.num_hidden_layers for layer_idx in engram.layer_ids):
+            token_map, _ = load_token_map(engram)
+            self.engram_hash = EngramNgramHash(engram, token_map)
+
+    @override
+    def build_layers(self, config: "DeepseekV41Config") -> nn.ModuleDict:  # type: ignore[override]
+        layers = nn.ModuleDict()
+        for layer_idx in range(config.num_hidden_layers):
+            layer = self.moe_decoder_layer_cls(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                moe_intermediate_size=config.moe_intermediate_size,
+                mlp_bias=config.mlp_bias,
+                gate_bias=config.gate_bias,
+                moe_bias=config.moe_bias,
+                hidden_act=config.hidden_act,
+                swiglu_limit=config.swiglu_limit,
+                act_in_fp32=True,
+                router_weight_in_activation=True,
+                rms_norm_eps=config.rms_norm_eps,
+                rms_norm_type=config.rms_norm_type,
+                num_experts_per_tok=config.num_experts_per_tok,
+                n_routed_experts=config.n_routed_experts,
+                n_shared_experts=config.n_shared_experts,
+                with_shared_expert_gate=config.with_shared_expert_gate,
+                hidden_factor=config.hidden_factor,
+                layer_type="full_attention",
+                attention_config=config.attention,
+                rope_scaling_cfg=config.rope_scaling_cfg,
+                generate_config=config.generate_config,
+                router_config=config.router,
+                router_compute_dtype=config.router_compute_dtype,
+                moe_act_fn_cfg=config.moe_act_fn_cfg,
+                float8_cfg=config.float8_cfg,
+                layer_idx=layer_idx,
+                dispatcher=config.dispatcher,
+                ep_mesh=self.ep_mesh,
+                expert_tp_mesh=self.expert_tp_mesh,
+                ep_tp_mesh=self.ep_tp_mesh,
+                hc_cfg=config.hc,
+                engram_cfg=config.engram,
+                initializer_range=config.initializer_range,
+            )
+            if config.freeze_routers:
+                gate = cast(nn.Module, layer.gate)
+                gate.requires_grad_(False)
+                gate.eval()
+            if config.freeze_engram_tables and layer.engram is not None:
+                layer.engram.embed.requires_grad_(False)
+            layers[str(layer_idx)] = layer
+        layers.__class__.__repr__ = module_dict_repr  # type: ignore[method-assign]
+        return layers
+
+    def _compression_alignment(self) -> int:
+        """The alignment of a packed row: the least common multiple of the compression ratios."""
+        ratios = [ratio for ratio in self.config.attention.compress_ratios[: self.config.num_hidden_layers] if ratio]
+        return math.lcm(*ratios)
+
+    def _row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None) -> CSA2State:
+        """Build the per-forward state of the row the stack runs on, including
+        the Engram hash rows.
+
+        Args:
+            seq_ctx (SequenceContext): Context of the caller's row.
+            row (AlignedRow | None): The aligned row the stack runs on, if it was re-laid out.
+
+        Returns:
+            CSA2State: Token validity, document IDs, document offsets and Engram hash rows.
+        """
+        if row is None:
+            state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
+        else:
+            state, input_ids = row.state, row.context.input_ids
+        if self.engram_hash is None:
+            return state
+        assert state.token_valid is not None and input_ids is not None
+        hash_ids = self.engram_hash(input_ids, token_mask=state.token_valid, sequence_ids=state.seq_ids)
+        return replace(state, engram_hash_ids=hash_ids)
+
+    @override
+    def _decoder_stack(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        seq_ctx: SequenceContext,
+        output: dict,
+        keep_router: bool,
+        balancing_ctx: BalancingLossContext | None,
+        z_ctx: ZLossContext | None,
+        nonpad_indices: torch.Tensor,
+        non_pad_token: int,
+        num_tokens_global: torch.Tensor | None,
+        z_world_size: int,
+    ) -> torch.Tensor:
+        hc_mult = self.config.hc.hc_mult
+        streams = (
+            hidden_states.unsqueeze(-2)
+            .expand(*hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1])
+            .contiguous()
+        )
+        # The stack runs on the aligned row; only what leaves it goes back to the caller's row.
+        row = compression_aligned_row(seq_ctx, self._compression_alignment())
+        previous: DeepseekV41DecoderLayerOutput = cast(
+            DeepseekV41DecoderLayerOutput, {"pre_mix": None, "csa2_state": self._row_state(seq_ctx, row)}
+        )
+        if row is not None:
+            streams = row.gather(streams)
+            seq_ctx = row.context
+            nonpad_indices = row.aligned_positions(nonpad_indices)
+        pre_mix = None
+        for idx, decoder_layer in self.layers.items():
+            layer_results = cast(
+                DeepseekV41DecoderLayerOutput,
+                self._call_decoder_layer(
+                    decoder_layer=decoder_layer,
+                    layer_idx=int(idx),
+                    hidden_states=streams,
+                    position_embeddings=position_embeddings,
+                    seq_ctx=seq_ctx,
+                    previous_layer_results=previous,
+                ),
+            )
+            previous = layer_results
+            streams = layer_results["hidden_states"]
+            pre_mix = layer_results["pre_mix"]
+            if keep_router:
+                router_logits, router_weights = layer_results["router_logits"], layer_results["router_weights"]
+                if row is not None:
+                    router_logits, router_weights = (
+                        row.restore_tokens(router_logits),
+                        row.restore_tokens(router_weights),
+                    )
+                output["router_logits"][f"layer{idx}"] = self._maybe_offload_router(router_logits)
+                output["router_weights"][f"layer{idx}"] = self._maybe_offload_router(router_weights)
+            streams = self.aux_loss.accumulate(
+                selected_router_weights=layer_results["router_weights"]
+                .index_select(0, nonpad_indices)
+                .contiguous()
+                .float(),
+                selected_router_logits=layer_results["router_logits"]
+                .index_select(0, nonpad_indices)
+                .contiguous()
+                .float(),
+                selected_experts=layer_results["router_topk_ids"].index_select(0, nonpad_indices).contiguous(),
+                hidden_states=streams,
+                balancing_ctx=balancing_ctx,
+                z_ctx=z_ctx,
+                num_tokens_local=non_pad_token,
+                num_tokens_global=num_tokens_global,
+                world_size=z_world_size,
+            )
+        # The final norm reads one stream: collapse with the last site's pre.
+        assert pre_mix is not None
+        hidden_states = hc_collapse(streams, pre_mix)
+        return hidden_states if row is None else row.restore(hidden_states)
+
+    @override
+    def _micro_batch_decoder_stack(self, **kwargs) -> list[torch.Tensor]:
+        raise NotImplementedError("DeepSeek-V4.1 does not support intra-layer micro-batches yet")
+
+    @override
+    def _call_decoder_layer(
+        self,
+        *,
+        decoder_layer: nn.Module,
+        layer_idx: int,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        seq_ctx: SequenceContext | list[SequenceContext],
+        previous_layer_results,
+    ) -> DeepseekV41DecoderLayerOutput:
+        """Hand the previous site's ``pre`` and the CSA² state to one decoder
+        layer."""
+        assert not isinstance(hidden_states, list), "DeepSeek-V4.1 does not support intra-layer micro-batches yet"
+        assert isinstance(seq_ctx, SequenceContext)
+        previous = cast(DeepseekV41DecoderLayerOutput, previous_layer_results)
+        offload_tensors = [hidden_states] if int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1 else []
+        offload_block_idx = sum(
+            self.config.first_k_dense_replace <= int(previous_idx) < layer_idx for previous_idx in self.layers
+        )
+        with self._saved_tensors_offload_ctx(offload_block_idx, offload_tensors):
+            layer = cast(DeepseekV41DecoderLayer, decoder_layer)
+            return layer(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                seq_ctx=seq_ctx,
+                pre_mix=previous["pre_mix"],
+                csa2_state=previous["csa2_state"],
+            )
+
+    def _engram_tables(self) -> list[EngramTable]:
+        """The Engram tables of the built layers."""
+        tables = []
+        for module in self.layers.values():
+            engram = getattr(module, "engram", None)
+            if isinstance(engram, DeepseekV41Engram):
+                tables.append(engram.embed)
+        return tables
+
+    def _shard_engram_tables(self, device: str = DEVICE) -> None:
+        """Split every Engram table by rows over the ranks, once.
+
+        Each rank keeps its rows as a ``Shard(0)`` DTensor on a mesh of all the ranks, and the tables
+        leave FSDP (see :meth:`_fsdp_ignored_params`). A table that is trained keeps the master dtype
+        and is cast row by row on lookup, like the parameters FSDP manages. A table that is not
+        trained is stored in the dtype of the forward.
+
+        Args:
+            device (str): Device of the mesh the tables are split over.
+        """
+        if self.engram_tables_split:
+            return
+        self.engram_tables_split = True
+        config = self.config.engram
+        tables = self._engram_tables() if config is not None and config.shard_rows else []
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if not tables or world_size == 1:
+            return
+        self.engram_mesh = init_device_mesh(
+            device, (world_size,), mesh_dim_names=(f"{self.config.mesh_prefix}.engram",)
+        )
+        frozen_dtype = self.fsdp_config.param_dtype if self.fsdp_config is not None else None
+        for table in tables:
+            table.shard_rows(self.engram_mesh, dtype=frozen_dtype)
+        # The mesh of the tables is the one to keep, not the one built above: in a process that built a
+        # model already, torch attaches a DTensor given a mesh of a name that is taken to the mesh of
+        # that name, over the same ranks.
+        self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
+
+    @override
+    def _fully_shard(
+        self,
+        mesh: DeviceMesh,
+        reshard_after_forward: bool,
+        offload_policy: CPUOffloadPolicy | None,
+        module: nn.Module | None = None,
+    ) -> None:
+        # The tables have to be split before the first `fully_shard` call reads the layers.
+        self._shard_engram_tables()
+        super()._fully_shard(mesh, reshard_after_forward, offload_policy, module)
+
+    @override
+    def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+        """Leave the split Engram tables to the model.
+
+        Each rank reads its own rows through all-to-all, so FSDP must neither shard them again nor
+        cast them for the forward. Their gradient is a shard on the mesh of the tables, which the
+        gradient norm covers on its own.
+
+        Args:
+            module (nn.Module): Module about to be passed to ``fully_shard``.
+
+        Returns:
+            set[nn.Parameter]: The split Engram tables inside ``module``.
+        """
+        split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
+        return {parameter for parameter in module.parameters() if id(parameter) in split}
+
+    def _model_hf_keys(self, key: str) -> list[str]:
+        if key == "embed_tokens.weight":
+            return ["embed.weight"]
+        if key == "norm.weight":
+            return ["norm.weight"]
+        if key == "lm_head.weight":
+            return ["head.weight"]
+        match = re.fullmatch(r"layers\.(\d+)\.(.+)", key)
+        if match is None:
+            raise ValueError(f"Unexpected DeepSeek-V4.1 key: {key}")
+        layer_idx, tail = match.group(1), match.group(2)
+        if tail == "input_layernorm.weight":
+            tail = "attn_norm.weight"
+        elif tail == "post_attention_layernorm.weight":
+            tail = "ffn_norm.weight"
+        elif tail.startswith("self_attn."):
+            tail = "attn." + tail[len("self_attn.") :]
+        elif tail == "gate.weight":
+            tail = "ffn.gate.weight"
+        elif tail == "gate.router.e_score_correction_bias":
+            tail = "ffn.gate.bias"
+        elif tail.startswith("shared_experts."):
+            # XTuner names the shared expert like a gated MLP; the release names the projections
+            # w1 (gate), w3 (up) and w2 (down).
+            tail = "ffn." + tail
+            for xtuner_name, released_name in (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")):
+                tail = tail.replace(f".{xtuner_name}.", f".{released_name}.")
+        elif tail.startswith("experts."):
+            tail = "ffn." + tail
+        elif not tail.startswith(("hc_", "engram.")):
+            raise ValueError(f"Unexpected DeepSeek-V4.1 layer key: {key}")
+        prefix = f"layers.{layer_idx}."
+        n_routed_experts = self.config.n_routed_experts
+        if tail == "ffn.experts.fused_w1w3.weight":
+            return [
+                f"{prefix}ffn.experts.{expert}.w{projection}.weight"
+                for expert in range(n_routed_experts)
+                for projection in (1, 3)
+            ]
+        if tail == "ffn.experts.fused_w2.weight":
+            return [f"{prefix}ffn.experts.{expert}.w2.weight" for expert in range(n_routed_experts)]
+        return [prefix + tail]
+
+    @override
+    def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
+        """Let strict loading accept the checkpoint tensors that are read
+        indirectly or not built.
+
+        The scale of a quantized weight is read together with that weight, so it is not a key of any load
+        spec. The vision tower, the aligner, the image tokens, the draft module and the image-token
+        router bias have no counterpart in the text backbone.
+
+        Args:
+            checkpoint_loader (HFCheckpointLoader): Loader of the checkpoint.
+
+        Returns:
+            HeadLoadPlan: The head exemptions of the base class, with the keys above added to the
+            tolerated extra keys.
+        """
+        head_load = super()._prepare_head_load(checkpoint_loader)
+        expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
+        tolerated = {
+            key
+            for key in checkpoint_loader.weight_map
+            if _UNBUILT_CHECKPOINT_KEY.match(key)
+            or (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in expected)
+        }
+        return HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | tolerated)
+
+    @override
+    def _load_hf_param(
+        self, param: torch.Tensor, load_spec: LoadSpec, checkpoint_loader: HFCheckpointLoader
+    ) -> list[str]:
+        mesh = self.engram_mesh
+        if mesh is None or not load_spec.name.endswith(".engram.embed.weight"):
+            return super()._load_hf_param(param, load_spec, checkpoint_loader)
+        # The table is split by rows: this rank reads its own rows only, 12 GB of a released table
+        # of 98 GB on eight ranks instead of the whole table.
+        start, end = shard_row_range(mesh.get_local_rank(), param.shape[0], mesh.size())
+        (hf_key,) = load_spec.global_hf_keys
+        loaded = self._read_hf_tensor(hf_key, checkpoint_loader, rows=(start, end))
+        if loaded is None:
+            return [hf_key]
+        with torch.no_grad():
+            cast(DTensor, param).to_local().copy_(loaded)
+        return []
+
+    @override
+    def _read_hf_tensor(
+        self,
+        hf_key: str,
+        checkpoint_loader: HFCheckpointLoader,
+        rows: tuple[int, int] | None = None,
+    ) -> torch.Tensor | None:
+        """Read one released tensor, decoding it when the checkpoint stores it
+        quantized.
+
+        The released checkpoint keeps the projections, the experts and the Engram tables quantized, with
+        the scales in a companion tensor that ends in ``.scale`` instead of the ``_scale_inv`` of the
+        base class.
+
+        Args:
+            hf_key (str): Key of the tensor in the checkpoint.
+            checkpoint_loader (HFCheckpointLoader): Loader of the checkpoint.
+            rows (tuple[int, int] | None): Range of rows to read, for a tensor of which this rank
+                holds a slice. The rows of the scale are read with them.
+
+        Returns:
+            torch.Tensor | None: The tensor in BF16, decoded when it was quantized; ``None`` when the
+                checkpoint has neither the tensor nor its scale.
+
+        Raises:
+            ValueError: If a quantized weight has no scale tensor in the checkpoint.
+        """
+        if rows is None:
+            tensor = super()._read_hf_tensor(hf_key, checkpoint_loader)
+        else:
+            tensor = checkpoint_loader.load_rows(hf_key, *rows)
+        if tensor is None or not hf_key.endswith(".weight"):
+            return tensor
+        scale_key = hf_key.removesuffix(".weight") + ".scale"
+        if not checkpoint_loader.is_key_exist(scale_key):
+            if tensor.dtype in (torch.float8_e4m3fn, torch.int8):
+                raise ValueError(f"Quantized checkpoint tensor {hf_key} has no scale tensor {scale_key}")
+            return tensor
+        if rows is None:
+            scale = checkpoint_loader.load(scale_key)
+        else:
+            scale = checkpoint_loader.load_rows(scale_key, *rows)
+        if scale is None:
+            return None
+        return dequantize_released_weight(tensor, scale, rowwise=".engram.embed." in hf_key)
+
+
+class DeepseekV41Config(MoEConfig):
+    """Configuration of the DeepSeek-V4.1-Flash text backbone.
+
+    Defaults are the released Flash configuration.
+
+    Args:
+        swiglu_limit (float): Clamp of every SwiGLU, dense and routed alike.
+        moe_act_fn_cfg (MoEActFnConfig): Activation of the routed experts; the same clamp. The default
+            computes it in float32 and rounds once, as the reference ``Expert.forward`` does, and the
+            shared experts do the same.
+        attention (CSA2Config): CSA² attention schedule.
+        router (NoAuxRouterConfig): ``sqrtsoftplus`` router whose correction bias stays frozen.
+        balancing_loss_cfg (BalancingLossConfig | None): The model is auxiliary-loss free.
+        mtp_config (MTPConfig | None): Always ``None``; DSpark replaces MTP and is out of scope.
+        hc (SinglePassHCConfig): Single-pass mHC residual streams.
+        engram (EngramConfig | None): Engram conditional memory; ``None`` disables it.
+        freeze_engram_tables (bool): Leave the Engram tables out of training. The tables of the release
+            have 384 million rows each; the rest of the Engram modules is trained as usual. A table
+            that is not trained is stored in the dtype of the forward.
+        initializer_range (float): Standard deviation of the initialized projections.
+    """
+
+    model_type: str = "deepseek_v41"
+    vocab_size: int = 129280
+    max_position_embeddings: int = 1048576
+    pad_token_id: int | None = 2
+    eos_token_id: int = 1
+    num_hidden_layers: int = 40
+    first_k_dense_replace: int = 0
+    hidden_size: int = 5120
+    intermediate_size: int = 2304
+    rms_norm_eps: float = 1e-20
+    hidden_act: str = "silu"
+    swiglu_limit: float = 10.0
+    moe_act_fn_cfg: MoEActFnConfig = MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=10.0)
+    attention: CSA2Config = CSA2Config(**FLASH_ATTENTION)
+    tie_word_embeddings: bool = False
+    n_routed_experts: int = 384
+    n_shared_experts: int = 1
+    num_experts_per_tok: int = 6
+    hidden_factor: float = 1.0
+    moe_intermediate_size: int = 2304
+    router: NoAuxRouterConfig = NoAuxRouterConfig(
+        n_group=1,
+        topk_group=1,
+        scoring_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        router_scaling_factor=1.5,
+        router_bias_update_speed=0.0,
+    )
+    balancing_loss_cfg: BalancingLossConfig | None = None
+    mtp_config: MTPConfig | None = None
+    hc: SinglePassHCConfig = SinglePassHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=20)
+    engram: EngramConfig | None = EngramConfig(**FLASH_ENGRAM)
+    freeze_engram_tables: bool = False
+    initializer_range: float = 0.02
+
+    @property
+    def layers_type(self) -> list[str]:  # type: ignore[override]
+        """Every backbone layer is an attention layer; the window is part of
+        the attention."""
+        return ["full_attention"] * self.num_hidden_layers
+
+    def build(self) -> DeepseekV41:
+        """Validate the layer schedule and build the model.
+
+        Returns:
+            DeepseekV41: The text backbone.
+
+        Raises:
+            ValueError: If the schedules do not cover every backbone layer, or if Engram is
+                enabled without a tokenizer source.
+            NotImplementedError: If per-layer hidden states are requested; they are four-stream.
+        """
+        attention = self.attention
+        if len(attention.compress_ratios) < self.num_hidden_layers:
+            raise ValueError("compress_ratios must cover every backbone layer")
+        engram = self.engram
+        if engram is not None:
+            if len(engram.layer_ids) != len(engram.num_embeddings):
+                raise ValueError("engram.num_embeddings must contain one row count per engram.layer_ids entry")
+            if engram.tokenizer_path is None and engram.token_map is None:
+                raise ValueError(
+                    "Engram hashes tokens with the checkpoint's tokenizer: set engram.tokenizer_path "
+                    "(from_hf does) or engram.token_map, or pass engram=None for a model without Engram"
+                )
+        if self.return_hidden_states:
+            raise NotImplementedError("DeepSeek-V4.1 does not return per-layer hidden states")
+        return DeepseekV41(self)
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the released ``config.json``.
+
+        The checkpoint's ``model_type`` is unknown to the pinned transformers, so the file is
+        parsed directly instead of going through ``AutoConfig``.
+
+        Args:
+            hf_path (str | Path): Model directory.
+
+        Returns:
+            Self: The configuration of the checkpoint.
+
+        Raises:
+            ValueError: If the checkpoint is not a DeepSeek-V4.1 text model or uses an
+                unsupported router.
+        """
+        with open(Path(hf_path) / "config.json", encoding="utf-8") as file:
+            raw = json.load(file)
+        if raw.get("model_type") != "deepseek_v41":
+            raise ValueError(f"Not a DeepSeek-V4.1 checkpoint: model_type={raw.get('model_type')!r}")
+        text = raw.get("text_config", raw)
+        if text.get("scoring_func") != "sqrtsoftplus" or text.get("topk_method", "noaux_tc") != "noaux_tc":
+            raise ValueError("DeepSeek-V4.1 requires the sqrtsoftplus noaux_tc router")
+        engram_layer_ids = list(text.get("engram_layer_ids") or [])
+        engram = None
+        if engram_layer_ids:
+            engram = EngramConfig(
+                layer_ids=engram_layer_ids,
+                num_embeddings=list(text["engram_num_embeddings"]),
+                max_ngram_size=text["engram_max_ngram_size"],
+                vocab_size=text["engram_vocab_size"],
+                n_heads=text["engram_n_heads"],
+                head_dim=text["engram_head_dim"],
+                pad_token_id=text["engram_pad_token_id"],
+                compressed_vocab_size=text["engram_compressed_vocab_size"],
+                initializer_range=text["initializer_range"],
+                tokenizer_path=str(hf_path),
+            )
+        return cls(
+            vocab_size=text["vocab_size"],
+            max_position_embeddings=text["max_position_embeddings"],
+            pad_token_id=raw.get("pad_token_id", text.get("pad_token_id")),
+            eos_token_id=raw.get("eos_token_id", text.get("eos_token_id")),
+            num_hidden_layers=text["num_hidden_layers"],
+            hidden_size=text["hidden_size"],
+            intermediate_size=text["moe_intermediate_size"],
+            rms_norm_eps=text["rms_norm_eps"],
+            model_type=raw["model_type"],
+            swiglu_limit=text["swiglu_limit"],
+            moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=text["swiglu_limit"]),
+            attention=CSA2Config(
+                num_attention_heads=text["num_attention_heads"],
+                num_key_value_heads=text.get("num_key_value_heads", 1),
+                head_dim=text["head_dim"],
+                qk_rope_head_dim=text["qk_rope_head_dim"],
+                q_lora_rank=text["q_lora_rank"],
+                o_lora_rank=text["o_lora_rank"],
+                o_groups=text["o_groups"],
+                sliding_window=text["sliding_window"],
+                rms_norm_eps=text["rms_norm_eps"],
+                rope_theta=text["rope_theta"],
+                rope_scaling=text.get("rope_scaling"),
+                compress_ratios=text["compress_ratios"],
+                compress_rope_theta=text["compress_rope_theta"],
+                kv_source_layer_ids=text["kv_source_layer_ids"],
+                index_source_layer_ids=text["index_source_layer_ids"],
+                index_n_heads=text["index_n_heads"],
+                index_head_dim=text["index_head_dim"],
+                index_topk=text["index_topk"],
+                candidate_source_layer_id=text["candidate_source_layer_id"],
+                candidate_topk_blocks=text["candidate_topk_blocks"],
+                candidate_block_size=text["candidate_block_size"],
+            ),
+            tie_word_embeddings=text["tie_word_embeddings"],
+            n_routed_experts=text["n_routed_experts"],
+            n_shared_experts=text["n_shared_experts"],
+            num_experts_per_tok=text["num_experts_per_tok"],
+            moe_intermediate_size=text["moe_intermediate_size"],
+            router=NoAuxRouterConfig(
+                n_group=1,
+                topk_group=1,
+                scoring_func="sqrtsoftplus",
+                norm_topk_prob=text["norm_topk_prob"],
+                router_scaling_factor=text["routed_scaling_factor"],
+                router_bias_update_speed=0.0,
+            ),
+            balancing_loss_cfg=None,
+            hc=SinglePassHCConfig(
+                hc_mult=text["hc_mult"],
+                hc_eps=text["hc_eps"],
+                hc_sinkhorn_iters=text["hc_sinkhorn_iters"],
+            ),
+            engram=engram,
+            initializer_range=text["initializer_range"],
+        )
+
+    @property
+    def hf_config(self):
+        """The released configuration is copied verbatim when saving."""
+        return None

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from transformers import AutoConfig
@@ -23,6 +24,7 @@ from .dense.dense import Dense
 from .dense.qwen2 import Qwen2Dense7BConfig, Qwen2DenseConfig
 from .dense.qwen3 import Qwen3Dense0P6BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
 from .moe.deepseek_v3 import DeepSeekV3Config
+from .moe.deepseek_v41 import DeepseekV41Config
 from .moe.glm52 import Glm52MoEConfig
 from .moe.glm53 import Glm53TextMoEConfig
 from .moe.gpt_oss import GptOss21BA3P6Config, GptOss117BA5P8Config, GptOssConfig
@@ -43,6 +45,7 @@ model_mapping = {
     "internvl-3.5-30b-a3b-hf": InternVL3P5MoE30BA3Config(),
     "qwen3.5-vl-4b": Qwen3_5_VLDense4BConfig(),
     "glm-5.2": Glm52MoEConfig(),
+    "deepseek-v4.1-flash": DeepseekV41Config(),
 }
 
 
@@ -51,8 +54,23 @@ def get_model_config(model_alias: str):
     return lower_key_mapping.get(model_alias.lower().replace("-", "_"))
 
 
+def _checkpoint_model_type(model_path: Path) -> str | None:
+    """Return ``model_type`` from a checkpoint's ``config.json`` without
+    ``AutoConfig``."""
+    config_file = Path(model_path) / "config.json"
+    if not config_file.is_file():
+        return None
+    with open(config_file, encoding="utf-8") as file:
+        return json.load(file).get("model_type")
+
+
 def get_model_config_from_hf(model_path: Path):
     """Convert HuggingFace config to XTuner."""
+    # DeepSeek-V4.1's `model_type` is unknown to the pinned transformers, so it is dispatched on
+    # `config.json` before `AutoConfig` gets a chance to reject it.
+    if _checkpoint_model_type(model_path) == "deepseek_v41":
+        return DeepseekV41Config.from_hf(model_path)
+
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
     if cfg.model_type == "qwen3_moe":
@@ -90,6 +108,7 @@ __all__ = [
     "Qwen3MoE30BA3Config",
     "Glm52MoEConfig",
     "Glm53TextMoEConfig",
+    "DeepseekV41Config",
     "InternS1Config",
     "InternS1MiniConfig",
     "InternS1BaseConfig",
