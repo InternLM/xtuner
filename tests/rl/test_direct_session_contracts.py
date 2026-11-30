@@ -141,7 +141,9 @@ def test_direct_session_contract(cpu_ray_and_tokenizer, tmp_path, observability,
                     message=[{"role": "user", "content": "hi"}],
                     extra_fields={"task": task.to_dict()},
                 )
-                result = await loop.generate_sample(state)
+                parts = await loop.generate_sample(state)
+                assert len(parts) == 1
+                result = parts[0]
                 assert result.reward == (None if selection == "empty" else {"score": 1.0})
                 assert len(calls) == 1
                 if observability and selection != "empty":

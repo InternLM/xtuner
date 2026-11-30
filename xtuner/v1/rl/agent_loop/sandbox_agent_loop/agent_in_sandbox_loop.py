@@ -25,7 +25,7 @@ from ...rollout.trace_selection import (
     _trace_message_key as _trace_message_key,
 )
 from ...rollout.trace_store import get_store
-from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from ..agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from .schemas import AgentRolloutItem, RolloutStatus
 from .trial_ray import build_trial_executor
 
@@ -116,8 +116,6 @@ def _trim_to_last_assistant_turn(messages: list[dict[str, Any]]) -> list[dict[st
     return []
 
 
-
-
 def _load_train_trace_segments(
     artifacts: dict[str, Any], *, require_turn_provenance: bool = False
 ) -> list[TraceRecord]:
@@ -137,10 +135,6 @@ def _load_train_trace_segments(
             raise ValueError("Provenance requires a unique messages/tools record")
         segments.append({"messages": messages, "tools": tools, "request_ids": segment.get("request_ids", [])})
     return segments
-
-
-
-
 
 
 def _load_eval_trace_segment(artifacts: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
@@ -232,7 +226,7 @@ def _extract_reward_payload(item: AgentRolloutItem) -> dict[str, Any] | None:
     return None
 
 
-class AgentInSandboxLoopConfig(AgentLoopConfig):
+class AgentInSandboxLoopConfig(AgentLoopConfig[list[RolloutState]]):
     """Run a sandbox agent runner from ``RolloutState.extra_fields``.
 
     The tb2-rl tokenize function stores an :class:`AgentRolloutItem` in
@@ -296,7 +290,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
         )
 
 
-class AgentInSandboxLoop(AgentLoop):
+class AgentInSandboxLoop(BaseAgentLoop[list[RolloutState]]):
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
 
@@ -361,12 +355,7 @@ class AgentInSandboxLoop(AgentLoop):
         super().canonicalize_train_fields(full_sequence_states)
         return group
 
-    # NOTE: A single sandbox session may yield multiple trainable segments, so this returns a list
-    # rather than the base class's single RolloutState. The base contract is never exercised for
-    # this loop (generate_group is the only entry point), so we override the return type here.
-    async def generate_sample(  # type: ignore[override]
-        self, rollout_state: RolloutState, **kwargs
-    ) -> list[RolloutState]:
+    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
         try:
             rollout_item = rollout_state.extra_fields["rollout_item"].model_copy(deep=True)
             if rollout_state.session_id is None:

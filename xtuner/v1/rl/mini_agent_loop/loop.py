@@ -14,7 +14,7 @@ from mini_agent import Failure, ModelSettings, SequenceLimits
 from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
-from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.mini_agent_loop.attempt import (
     AttemptCtx,
@@ -45,7 +45,7 @@ class TraceData(TypedDict):
     finish_reason: Literal["stop", "length"]
 
 
-class SandboxAgentLoopConfig(AgentLoopConfig):
+class SandboxAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     """在既有 AgentLoopConfig 上增补声明式 runner_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
 
     requires_rollout_proxy: bool = True
@@ -77,8 +77,8 @@ class SandboxAgentLoopConfig(AgentLoopConfig):
         return SandboxAgentLoop(self, rollout_controller, judger, logger)
 
 
-class SandboxAgentLoop(AgentLoop):
-    """继承既有 AgentLoop，统一接管并发控制、Attempt 总超时、模型会话结算与真实轨迹组装。"""
+class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
+    """返回一次 Attempt 的全部分段，接管并发、总超时、会话结算及真实轨迹组装。"""
 
     def __init__(
         self,
@@ -106,7 +106,7 @@ class SandboxAgentLoop(AgentLoop):
         rollout_state: RolloutState,
         *,
         enable_partial_rollout: bool = False,
-    ) -> RolloutState:
+    ) -> list[RolloutState]:
         async with self._semaphore:
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
             task: TaskInput = TaskInput.from_dict(raw_task)
@@ -184,12 +184,11 @@ class SandboxAgentLoop(AgentLoop):
                     observation = current_observation()
                     with observation.phase("dispatch/rate_limit_backoff") if observation else nullcontext():
                         await asyncio.sleep(self.config.rate_limit_backoff_s)
-                return rollout_state
+                return [rollout_state]
 
-            first: RolloutState = segments[0]
-            first.extra_fields["agent_segments"] = segments[1:]
+            assert segments, "successful Attempt must export at least one training segment"
             admission(segments, stage="trace", accepted=True, reason="accepted")
-            return first
+            return segments
 
     async def _export_trace(self, sid: str, request_ids: list[str] | None) -> list[TraceData] | Failure:
         observation = current_observation()
@@ -224,13 +223,15 @@ class SandboxAgentLoop(AgentLoop):
         handed_off: bool = False
 
         async def _run_one(state: RolloutState) -> list[RolloutState]:
-            ready = await self.generate_sample(state, enable_partial_rollout=enable_partial_rollout)
-            parts: list[RolloutState] = [ready, *ready.extra_fields.pop("agent_segments", [])]
+            parts = await self.generate_sample(state, enable_partial_rollout=enable_partial_rollout)
+            # Own every segment before Teacher can raise or be cancelled.
             owned.extend(parts)
-            if self.is_valid_sample_fn is None:
-                for idx, part in enumerate(parts):
-                    if part.status == Status.COMPLETED and part.train_meta.supervised_tokens > 0:
-                        parts[idx] = await self._teacher_scorer.on_sample_ready(part)
+            for idx, part in enumerate(parts):
+                if part.status != Status.COMPLETED:
+                    continue
+                assert part.train_meta is not None  # Completed segments own their training fields.
+                if part.train_meta.supervised_tokens > 0:
+                    parts[idx] = await self._teacher_scorer.on_sample_ready(part)
             return parts
 
         try:
@@ -358,7 +359,7 @@ async def _discard_training_group(samples: list[RolloutState]) -> list[RolloutSt
             status=status,
             error_msg=sample.error_msg,
             reward=sample.reward,
-            extra_fields={k: v for k, v in sample.extra_fields.items() if k != "agent_segments"},
+            extra_fields=dict(sample.extra_fields),
         )
     await await_owned_operation(release_and_discard_rollout_groups([samples]))
     return list(placeholders.values())

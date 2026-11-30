@@ -81,6 +81,25 @@ flowchart LR
 
 SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`prepare_trace_commit`完成模板、token/logprob和R3校验后，`on_response`才显式提交Store。`select_observed_requests`保留None与空列表的区别，`assemble_trainable_leaves`按原图选择叶子并对共享祖先只监督一次。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 
+`SandboxAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。训练直接展平列表；评测从首段读取Attempt级状态和评分，每个SID只记录一次结果，并在finally中释放全部分段。
+
+`BaseAgentLoop[SampleT]`、配置、Actor与Router显式传递单次返回类型；既有单样本Loop继续使用`AgentLoop`及其默认组编排。Manager仅使用组接口，保留具体配置实例，避免Pydantic将泛型子类重新校验成基类并丢失Runner字段。
+
+Teacher时机只由scorer的`defers_to_filter`决定，本地与Ray构建路径保持一致。Loop在任何Teacher等待前登记全部分段所有权，只对完成且有监督token的分段调用sample hook；没有任务校验时立即评分，有任务校验时sample hook直接透传，group hook只评分通过校验的完成组。
+
+```mermaid
+flowchart LR
+    A["返回完整分段列表"] --> B["登记全部分段所有权"]
+    B --> C["可训分段调用sample hook"]
+    C --> D["成员过滤、Judger与任务校验"]
+    D --> E["group hook按延后策略评分"]
+    E --> F["最终准入、交接或回收全部引用"]
+```
+
+公开行为回归见`test_segmented_agent_loop.py`：真实Session/Store多分支轨迹、本地/Actor/Router返回、Teacher HTTP评分次数与顺序、失败/无监督分段跳过，以及Teacher异常或取消期间的共享R3引用回收。评测按SID计数与全部分段释放在mini_crg的`test_evaluate_integration.py`中验证。
+
+`mypy --follow-imports=silent tests/rl/typecheck_agent_loop.py`检查公开的本地、Actor、Router及配置构建返回类型，已纳入既有mypy入口。Actor方法显式声明共用的`enable_partial_rollout`参数，避免未声明类型的`**kwargs`使Ray装饰器丢失返回类型。
+
 成员过滤要求同一SID的全部分段完成、且至少一个分段有监督token；同一SID的TITO分段只算一次Attempt。生成时沙箱私有评分已完成，第一次过滤服务于后续可选批量Judger。Judger、任务校验或Teacher可能改变奖励或状态，因此后处理后再次过滤成员，最后才检查`min_valid_attempts`与可选的奖励差异要求。`admission/sample`与`admission/group`分别记录两个操作的耗时；拒绝原因在相应分支记录，不用原因字符串决定是否接受。
 
 ```mermaid

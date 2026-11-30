@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, model_validator
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import Status
@@ -91,7 +91,8 @@ class TaskSpecConfig(BaseModel):
 
     task_name: str
     weight: float = Field(default=1.0, ge=0.0)
-    agent_loop_config: AgentLoopConfig
+    # Preserve the concrete config; generic revalidation would erase Runner fields.
+    agent_loop_config: InstanceOf[AgentLoopConfig[Any]]
     judger_config: JudgerConfig | ComposedJudgerConfig | None = None
     is_valid_sample_fn: IsValidSampleFn | None = None
     produce_strategy_config: ProduceStrategyConfig = SyncProduceStrategyConfig()

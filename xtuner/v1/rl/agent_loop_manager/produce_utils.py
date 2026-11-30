@@ -136,7 +136,7 @@ class ShouldContinueFn(Protocol):
 class BaseProduceContext:
     """共卡/非共卡共享的 sample、generate、put 能力。"""
 
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     sampler: Sampler
     replay_buffer: ReplayBuffer
     task_batch_size: int
@@ -351,7 +351,7 @@ class ProduceBatchResult:
 @dataclass(frozen=True)
 class _TaskRunner:
     task_name: str
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     produce_strategy: Any
     sampler: Sampler
     weight: float = 1.0

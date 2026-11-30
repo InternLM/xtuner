@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import uuid4
 
 from mini_agent import Failure
@@ -12,9 +14,16 @@ from mini_agent import Failure
 from xtuner.v1.rl.observability import Attempt, Observation, current_attempt, current_observation, exception_fields
 
 
-def observe_attempt(fn):
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.rl_data import RolloutState
+    from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoop
+
+SampleFn = TypeVar("SampleFn", bound="Callable[..., Coroutine[Any, Any, list[RolloutState]]]")
+
+
+def observe_attempt(fn: SampleFn) -> SampleFn:
     @functools.wraps(fn)
-    async def run(self, rollout_state, **kwargs):
+    async def run(self: SandboxAgentLoop, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
         state = rollout_state
         if not getattr(self.config, "observability", True):
             return await fn(self, state, **kwargs)
@@ -35,10 +44,11 @@ def observe_attempt(fn):
         with Attempt(observation) as attempt:
             attempt.sample["diagnostic_dir"] = str(self.config.work_dir / "attempts" / str(state.session_id))
             result = await fn(self, state, **kwargs)
-            attempt.sample.update(sample_status=result.status.value, sample_error=result.error_msg)
-            return result
+            first = result[0]
+            attempt.sample.update(sample_status=first.status.value, sample_error=first.error_msg)
+        return result
 
-    return run
+    return cast(SampleFn, run)
 
 
 def execution_result(outcome) -> None:

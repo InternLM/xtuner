@@ -510,7 +510,9 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         assert all(item.status == Status.COMPLETED for item in group)
                         ready = group[0]
                     else:
-                        ready = await asyncio.wait_for(loop.generate_sample(state), 45)
+                        parts = await asyncio.wait_for(loop.generate_sample(state), 45)
+                        assert len(parts) == 1
+                        ready = parts[0]
                     if mode == "create_limited":
                         from xtuner.v1.rl.observability import read_report
 
