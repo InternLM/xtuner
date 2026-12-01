@@ -10,6 +10,7 @@ TestMultiTurnExecution
     - test_default_config_runs_per_sample_judger_when_batch_judge_disabled
     - test_stop_token_only_generation_fails_cleanly
     - test_text_only_checkpoint_without_vision_processor_runs_text_tools
+    - test_turn_state_sample_params_follow_public_entry_contract
 TestMultimodalToolImages
     - test_image_tool_expands_train_tokens_and_aligns_with_train_batch
     - test_image_tool_merges_ray_object_ref_pixel_values
@@ -29,6 +30,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
@@ -53,7 +55,8 @@ def _make_png_data_uri(color: tuple[int, int, int] = (255, 0, 0)) -> str:
 
 
 class _FakeTokenizer:
-    """Minimal byte-level + special-token tokenizer matching GLM/Qwen control tokens."""
+    """Minimal byte-level + special-token tokenizer matching GLM/Qwen control
+    tokens."""
 
     _SPECIALS = (
         "<|observation|>",
@@ -318,16 +321,58 @@ class TestMultiTurnExecution:
         assert out.status == Status.COMPLETED
         assert out.response == "done"
 
+    @pytest.mark.parametrize("entry", ["generate_sample", "generate_group"])
+    @pytest.mark.parametrize(
+        "explicit_params",
+        [pytest.param(None, id="unset"), pytest.param(SampleParams(max_tokens=32), id="explicit")],
+    )
+    def test_turn_state_sample_params_follow_public_entry_contract(
+        self, entry: str, explicit_params: SampleParams | None
+    ) -> None:
+        # 验证直接入口继承或覆盖采样配置，group 沿用基类配置，且不改写 loop 参数
+        tok = _FakeTokenizer()
+        ans_ids = tok.encode("done")
+        ctl = _FakeRolloutCtl([(ans_ids, [-0.1] * len(ans_ids), "stop")])
+        executor = _RecordingToolExecutor({})
+        loop = _build_loop(tok, None, ctl, executor)
+
+        if explicit_params is None:
+            state = RolloutState(message=[], prompt_ids=tok.encode("q"))
+        else:
+            state = RolloutState(message=[], prompt_ids=tok.encode("q"), sample_params=explicit_params)
+        if entry == "generate_sample":
+            out = asyncio.run(loop.generate_sample(state))
+        else:
+            out = asyncio.run(loop.generate_group([state]))[0]
+
+        assert out.status == Status.COMPLETED
+        assert loop.sample_params.max_tokens == 256
+        expected = 256 if entry == "generate_group" or explicit_params is None else 32
+        assert ctl.generate.seen_states[0].sample_params.max_tokens == expected
+        assert out.sample_params.max_tokens == expected
+        assert executor.closed is True
+
 
 class TestMultimodalToolImages:
     """工具返回图片时的双空间展开、mm_info 扩展及与 TrainBatch 联调的行为测试。"""
 
-    def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(self) -> None:
-        # 验证图片工具返回在 train 空间展开 N 个 token、rollout 保持单占位符，且 mm_token_type_ids 与 TrainBatch 对齐
+    @pytest.mark.parametrize("model_family", ["glm53", "qwen35_vl"])
+    def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(self, model_family: str) -> None:
+        # 验证图片工具返回在 train 空间展开 N 个 token、rollout 保持单占位符，且 mm_info 与 TrainBatch 对齐
         tok = _FakeTokenizer()
-        img_id = tok.convert_tokens_to_ids("<|image|>")
+        if model_family == "glm53":
+            # GLM：XML 工具调用，image markup 为 begin_of_image/image/end_of_image
+            img_id = tok.convert_tokens_to_ids("<|image|>")
+            turn1_ids = tok.encode("<tool_call>render<arg_key>idx</arg_key><arg_value>1</arg_value></tool_call>")
+            image_rollout = "<|begin_of_image|><|image|><|end_of_image|>"
+            image_train = "<|begin_of_image|><|image|><|image|><|end_of_image|>"
+        else:
+            # Qwen：JSON 工具调用（idx 为字符串 "1"），image markup 为 vision_start/image_pad/vision_end
+            img_id = tok.convert_tokens_to_ids("<|image_pad|>")
+            turn1_ids = tok.encode('<tool_call>{"name": "render", "arguments": {"idx": "1"}}</tool_call>')
+            image_rollout = "<|vision_start|><|image_pad|><|vision_end|>"
+            image_train = "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>"
         proc = _FakeProcessor(image_token_id=img_id)
-        turn1_ids = tok.encode("<tool_call>render<arg_key>idx</arg_key><arg_value>1</arg_value></tool_call>")
         turn2_ids = tok.encode("answer")
         ctl = _FakeRolloutCtl(
             [
@@ -339,11 +384,10 @@ class TestMultimodalToolImages:
         executor = _RecordingToolExecutor(
             {"render": ToolResult(text="img:", image_data=uri, metadata={"source": "unit"})}
         )
-        loop = _build_loop(tok, proc, ctl, executor, max_turns=4)
+        loop = _build_loop(tok, proc, ctl, executor, max_turns=4, model_family=model_family)
 
-        prompt_rollout = tok.encode("<|begin_of_image|><|image|><|end_of_image|>q")
-        prompt_train = tok.encode("<|begin_of_image|><|image|><|image|><|end_of_image|>q")
-        prompt_flags = np.array([[0, 1, 1, 0, 0]], dtype=np.int64)
+        prompt_rollout = tok.encode(image_rollout + "q")
+        prompt_train = tok.encode(image_train + "q")
         state = RolloutState(
             message=[],
             prompt_ids=prompt_rollout,
@@ -351,10 +395,13 @@ class TestMultimodalToolImages:
             mm_info={
                 "pixel_values": np.zeros((8, 3), dtype=np.float32),
                 "image_grid_thw": np.array([[1, 2, 4]], dtype=np.int64),
-                "num_img_tokens": [2],
-                "mm_token_type_ids": prompt_flags,
+                "num_img_tokens": [8],
             },
         )
+        if model_family == "glm53":
+            # 仅 GLM 数据集记录 prompt 段的 mm_token_type_ids：begin/image/image/end/q
+            assert state.mm_info is not None
+            state.mm_info["mm_token_type_ids"] = np.array([[0, 1, 1, 0, 0]], dtype=np.int64)
         out = asyncio.run(loop.generate_group([state]))[0]
 
         assert out.status == Status.COMPLETED
@@ -364,11 +411,10 @@ class TestMultimodalToolImages:
         # train 空间应展开为 4 个 image token（2 prompt + 2 tool）
         assert out.input_ids is not None and out.input_ids.count(img_id) == 4
         assert out.mm_info is not None
-        assert out.mm_info["mm_token_type_ids"].shape == (1, len(out.input_ids) - 1)
-        assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 4
         assert out.mm_info["pixel_values"].shape == (16, 3)
         assert out.mm_info["image_grid_thw"].shape == (2, 3)
-        assert out.mm_info["num_img_tokens"] == [2, 2]
+        # num_img_tokens 记录合并前 patch 数（grid.prod），两张图各为 8
+        assert out.mm_info["num_img_tokens"] == [8, 8]
         assert out.extra_fields["agent_tool_images"] == [
             {"tool": "render", "arguments": {"idx": "1"}, "image_data": uri, "source": "unit"}
         ]
@@ -385,7 +431,16 @@ class TestMultimodalToolImages:
         )
         batch.set_advantages([1.0])
         packed = batch.materialize((0,)).full_data
-        assert packed["seq_ctx"].mm_token_type_ids.tolist() == out.mm_info["mm_token_type_ids"].tolist()
+        assert packed["seq_ctx"].num_img_tokens == [[8, 8]]
+        if model_family == "glm53":
+            # GLM 记录全序列 mm_token_type_ids：4 个 image token，且与 TrainBatch 逐位一致
+            assert out.mm_info["mm_token_type_ids"].shape == (1, len(out.input_ids) - 1)
+            assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 4
+            assert packed["seq_ctx"].mm_token_type_ids.tolist() == out.mm_info["mm_token_type_ids"].tolist()
+        else:
+            # Qwen 不产出 mm_token_type_ids，materialize 后该字段仍为空
+            assert "mm_token_type_ids" not in out.mm_info
+            assert packed["seq_ctx"].mm_token_type_ids is None
 
     def test_image_tool_merges_ray_object_ref_pixel_values(self) -> None:
         # 验证 base pixel_values 为 RayObjectRef 时，能先 ray.get 合并再通过 put_to_ray 回存
@@ -404,7 +459,7 @@ class TestMultimodalToolImages:
             mm_info={
                 "pixel_values": fake_ref,
                 "image_grid_thw": np.array([[1, 2, 2]], dtype=np.int64),
-                "num_img_tokens": [1],
+                "num_img_tokens": [4],
                 "mm_token_type_ids": np.array([[0, 1, 0]], dtype=np.int64),
             },
         )
@@ -428,7 +483,7 @@ class TestMultimodalToolImages:
                 tail_flags=[1, 0],
                 tail_pixels=[new_pixels],
                 tail_grids=[np.array([1, 2, 2], dtype=np.int64)],
-                tail_num_tokens=[1],
+                tail_num_tokens=[4],
             )
 
         mock_get.assert_called_once_with(fake_ref)

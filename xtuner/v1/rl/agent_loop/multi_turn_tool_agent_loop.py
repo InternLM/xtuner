@@ -170,7 +170,8 @@ def _parse_forced_call(spec: str) -> tuple[str, dict[str, str]]:
 
 
 def process_tool_image(processor: Any, merge_unit: int, data_uri: str) -> tuple[np.ndarray, np.ndarray, int]:
-    """Decode an image data URI and run the vision processor to match dataset expansion."""
+    """Decode an image data URI and run the vision processor to match dataset
+    expansion."""
     image = load_image_data_uri(data_uri)
     output = processor.image_processor(images=[image], return_tensors="pt")
     pixel_values = output["pixel_values"]
@@ -329,7 +330,8 @@ class MultiTurnToolAgentLoopConfig(AgentLoopConfig):
 
 
 class MultiTurnToolAgentLoop(AgentLoop):
-    """Run a sandbox-free multi-turn tool-calling rollout and assemble training fields."""
+    """Run a sandbox-free multi-turn tool-calling rollout and assemble training
+    fields."""
 
     def __init__(
         self,
@@ -401,8 +403,7 @@ class MultiTurnToolAgentLoop(AgentLoop):
         if self.final_turn_hint and turn == self.max_turns and self.max_turns >= 2:
             turn_state.tools = None
             turn_state.tool_choice = None
-        sample_params = turn_state.sample_params or self.sample_params
-        turn_state.sample_params = sample_params
+        sample_params = turn_state.sample_params
         if self.max_total_tokens is not None:
             remaining = self.max_total_tokens - buf.train_len
             if remaining < _MIN_TURN_TOKENS:
@@ -475,7 +476,8 @@ class MultiTurnToolAgentLoop(AgentLoop):
             self._check_wrapper_budget(buf, len(wrapper_ids), turn)
             buf.tail_pixels.append(pixel_values)
             buf.tail_grids.append(grid)
-            buf.tail_num_tokens.append(num_tokens)
+            # Match dataset statistics: count patches before spatial merging.
+            buf.tail_num_tokens.append(int(np.prod(grid)))
             buf.tool_images.append(
                 {"tool": name, "arguments": dict(args), "image_data": result.image_data, **result.metadata}
             )
@@ -523,6 +525,8 @@ class MultiTurnToolAgentLoop(AgentLoop):
 
     async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> RolloutState:
         state = rollout_state
+        if "sample_params" not in state.model_fields_set:
+            state.sample_params = self.sample_params
         train_prompt = state.extra_fields.get("train_prompt_ids") or state.prompt_ids
         if not train_prompt or not state.prompt_ids:
             return self._fail(state, "prompt_ids missing")
