@@ -121,6 +121,7 @@ class CSA2Indexer(nn.Module):
         state: CSA2State,
         positions: torch.Tensor,
         offsets: tuple[int, ...],
+        query_start: int = 0,
     ) -> CSA2State:
         """Publish the index keys of a Full layer, then replace the selection.
 
@@ -133,8 +134,13 @@ class CSA2Indexer(nn.Module):
             compressed_angles (torch.Tensor): Rotary angles of the main-KV positions of shape
                 ``[batch, main_width, rotary_pairs]``.
             state (CSA2State): State published by the preceding layers.
-            positions (torch.Tensor): Global physical positions of shape ``[sequence]``.
+            positions (torch.Tensor): Physical positions of the queries on the row, of shape
+                ``[sequence]``.
             offsets (tuple[int, ...]): Cumulative starts of the documents, padding excluded.
+            query_start (int): Position of the first query on the row. Under sequence parallelism
+                the keys, the document offsets and the validity cover the whole row and the rank
+                scores the queries of its own stretch of every document; the selection of a query
+                is the same as if one rank held the row.
 
         Returns:
             CSA2State: The state with the index keys this layer produced (or reused) and the new
@@ -176,7 +182,8 @@ class CSA2Indexer(nn.Module):
         # Only real tokens are queries. On an aligned row the padding that follows a document closes
         # its span; counting it would widen the score tensor and change how top-k breaks ties.
         assert state.token_valid is not None
-        real_prefix = torch.cat((state.token_valid.new_zeros(1, dtype=torch.long), state.token_valid[0].cumsum(0)))
+        row_valid = state.row_token_valid if state.row_token_valid is not None else state.token_valid
+        real_prefix = torch.cat((row_valid.new_zeros(1, dtype=torch.long), row_valid[0].cumsum(0)))
         real_before = [int(count) for count in real_prefix.tolist()]
         for begin, end in zip(offsets[:-1], offsets[1:]):
             end = begin + real_before[end] - real_before[begin]
@@ -187,6 +194,10 @@ class CSA2Indexer(nn.Module):
                 )
             if key_end == key_begin:
                 continue
+            # The queries of this rank's stretch of the document.
+            first, last = max(begin, query_start), min(end, query_start + sequence)
+            if last <= first:
+                continue
             key_ids = torch.arange(key_begin, key_end, device=hidden_states.device)
             document_keys = keys[:, key_begin:key_end]
             document_valid = None
@@ -195,16 +206,17 @@ class CSA2Indexer(nn.Module):
             # Keep the whole document key width: top-k tie-breaking depends on it. Only the query
             # axis is tiled, bounding the score storage on long documents.
             tile = max(128, 1024 * 1024 // key_ids.numel())
-            for query_begin in range(begin, end, tile):
-                query_end = min(query_begin + tile, end)
-                visible = (positions[query_begin:query_end] + 1) // ratio
+            for query_begin in range(first, last, tile):
+                query_end = min(query_begin + tile, last)
+                local = slice(query_begin - query_start, query_end - query_start)
+                visible = (positions[local] + 1) // ratio
                 allowed = key_ids.unsqueeze(0) < visible.unsqueeze(1)
                 if document_valid is not None:
                     allowed = allowed & document_valid.unsqueeze(1)
                 scores = indexer_scores(
-                    queries[:, query_begin:query_end],
+                    queries[:, local],
                     document_keys,
-                    weights[:, query_begin:query_end],
+                    weights[:, local],
                     allowed,
                 )
                 if self.is_candidate_source:
@@ -216,13 +228,13 @@ class CSA2Indexer(nn.Module):
                         topk_blocks=self.candidate_topk_blocks,
                         block_size=self.candidate_block_size,
                     )
-                    candidates[0, query_begin:query_end, : keep.shape[-1]] = keep[0]
+                    candidates[0, local, : keep.shape[-1]] = keep[0]
                 elif self.uses_candidates:
                     assert candidates is not None, "checked above for a consumer of the candidate pool"
                     block_ids = torch.arange(key_ids.numel(), device=hidden_states.device)
                     block_ids = block_ids // self.candidate_block_size
-                    keep = candidates[0, query_begin:query_end][:, block_ids]
+                    keep = candidates[0, local][:, block_ids]
                     scores = scores.masked_fill(~keep.unsqueeze(0), float("-inf"))
                 chosen = select_topk(scores, key_ids, self.topk)
-                indices[0, query_begin:query_end, : chosen.shape[-1]] = chosen[0]
+                indices[0, local, : chosen.shape[-1]] = chosen[0]
         return replace(state, index_keys=keys, topk_indices=indices, candidates=candidates)

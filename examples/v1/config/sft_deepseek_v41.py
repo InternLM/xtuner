@@ -2,13 +2,15 @@
 
 The configuration is read from the released ``config.json`` (the pinned transformers has no
 ``deepseek_v41``), and the FP8 and FP4 weights of the checkpoint are decoded while they are loaded.
-Only the text backbone is trained; the vision tower, the draft layers and the MTP module of the
+Only the text backbone is trained; the vision tower, the aligner and the DSpark draft module of the
 checkpoint are left alone.
 
-What is not validated yet on GPU: expert parallelism, torch.compile, FP8 training and sequence
-parallelism, none of which this configuration enables. The sparse attention runs in the torch
-implementation; ``SPARSE_ATTN_BACKEND`` selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or
-``muon``.
+``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs the layers
+on its stretch of the row, and the window K/V and the main K/V that the stretches share are gathered
+over the GPUs. The global batch size counts the rows the GPUs hold at once, the world size over
+``SP_SIZE``. What is not validated yet on GPU: torch.compile and FP8 training, neither of which this
+configuration enables. The sparse attention runs in the torch implementation; ``SPARSE_ATTN_BACKEND``
+selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
 
 Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``ALPACA_PATH``.
 
@@ -124,7 +126,7 @@ trainer = TrainerConfig(
     total_step=total_step,
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
-    sp_size=1,
+    sp_size=int(os.environ.get("SP_SIZE", "1")),
     checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
     hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
