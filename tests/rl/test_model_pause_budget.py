@@ -30,8 +30,8 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, Resourc
 
 
 @pytest.mark.parametrize("model_budget", [None, 6])
-def test_model_can_wait_for_publication_beyond_platform_rpc_budget(  # noqa: F811
-    cpu_ray_and_tokenizer,
+def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
+    cpu_ray_and_tokenizer,  # noqa: F811
     tmp_path,
     model_budget,
     isolated_worker_python,  # noqa: F811

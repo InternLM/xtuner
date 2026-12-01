@@ -4,7 +4,7 @@ Ordinary rollout pauses can cancel pending Agent executions. The opt-in complete
 
 ## Ownership and publication
 
-The producer's existing `_PendingTasks` owns each live Agent task. The replay buffer owns training record_admission_decision and consumption. Disaggregated sampling uses the native persistent loop. Colocated sampling and retained Agent tasks share the fit's single asyncio event loop. Blocking training, saving and weight transfer run through owned `asyncio.to_thread` operations, so tools and waiting clients can progress; GPU inference does not run during training and no second pending queue is introduced.
+The producer's existing `_PendingTasks` owns each live Agent task. The replay buffer owns training admission and consumption. Disaggregated sampling uses the native persistent loop. Colocated sampling and retained Agent tasks share the fit's single asyncio event loop. Blocking training, saving and weight transfer run through owned `asyncio.to_thread` operations, so tools and waiting clients can progress; GPU inference does not run during training and no second pending queue is introduced.
 
 Publication order is: freeze worker recovery, seal every entrypoint, drain admitted model requests, pause inference, train/synchronize, install the new version at every sealed entrypoint, clear backend pause flags, then reopen. Forwarding must certify both backend completion and terminal trace recording. Unknown backend/trace outcomes prevent publication; HTTP cancellation alone is insufficient. Recognized pre-generation context-limit rejection and a connection timeout proven to precede sending can settle as failures without a generated training trace.
 
@@ -33,7 +33,7 @@ Each admitted request fixes its model version. Trace export retains historical p
 
 Affinity binds a session to one concrete DP entrypoint, not merely an EP group. The binding survives training pauses and fails closed if that backend disappears. Terminal success, failure or cancellation retires the binding; tombstones reject late requests and have a finite router capacity. There is no automatic POST retry or reassignment. Affinity does not make old-weight KV valid after a weight update. Trace references retire according to training ownership separately from session routing; completion must not free R3 storage still borrowed by training.
 
-Checkpoint quiescence stops new groups and lets existing Agents finish while gates are still open, then seals/drains and saves. A checkpoint does not serialize live tools, sandboxes or client coroutine stacks. Cold restore starts with closed record_admission_decision until restored weights and the actual saved version are ready. HF warm-start and DCP optimizer/sampler restore are distinct operations. For diagnostics, collect actual `debug_rollout_N.pt` files before using train-only replay; ordinary rollout JSONL is not replay PT data.
+Checkpoint quiescence stops new groups and lets existing Agents finish while gates are still open, then seals/drains and saves. A checkpoint does not serialize live tools, sandboxes or client coroutine stacks. Cold restore starts with closed admission until restored weights and the actual saved version are ready. HF warm-start and DCP optimizer/sampler restore are distinct operations. For diagnostics, collect actual `debug_rollout_N.pt` files before using train-only replay; ordinary rollout JSONL is not replay PT data.
 
 ## Verification and remaining work
 
@@ -43,7 +43,7 @@ The main-adapted path still needs real Agent tool progress through synchronous t
 
 ## Sources and scope
 
-The record_admission_decision-accounting concept references [matrix72c/sandbox_rl](https://github.com/matrix72c/sandbox_rl), `src/sandbox_rl/agents/request_gate.py` before commit `fd76fba`. The native implementation here uses condition-protected leases and explicit settlement/version publication rather than copying that HTTP gate's forwarding implementation. The inspected reference snapshot contains third-party Apache notices for listed XTuner-derived files, but no root license declaration for unrelated files; this is not presented as a blanket license grant for the reference repository. Maintainers should retain this provenance and resolve any further source-permission requirements before merging.
+The admission-accounting concept references [matrix72c/sandbox_rl](https://github.com/matrix72c/sandbox_rl), `src/sandbox_rl/agents/request_gate.py` before commit `fd76fba`. The native implementation here uses condition-protected leases and explicit settlement/version publication rather than copying that HTTP gate's forwarding implementation. The inspected reference snapshot contains third-party Apache notices for listed XTuner-derived files, but no root license declaration for unrelated files; this is not presented as a blanket license grant for the reference repository. Maintainers should retain this provenance and resolve any further source-permission requirements before merging.
 
 External frozen MTP configuration and transport are a separate change, [PR #2289](https://github.com/InternLM/xtuner/pull/2289); this lifecycle patch contains no frozen-source hook or LMDeploy modification. Generation-cancellation/resume, online MTP training, new sampling policy and performance claims are outside this change.
 
@@ -61,4 +61,4 @@ unclassified failure still prevents publication. Failed requests do not become s
 This recovery is entered from the pause/drain path. It does not add a retry or a new sampling-time recovery loop,
 and does not promise that an incomplete batch will reach that pause. Unknown cancellation, control-RPC/drain wait
 timeouts, topology changes, failed sleep and failed cleanup remain errors. Other backends do not gain a simulated
-sleep acknowledgement. Native level-2 sleep discards weights: restore/synchronize them before reopening record_admission_decision.
+sleep acknowledgement. Native level-2 sleep discards weights: restore/synchronize them before reopening admission.

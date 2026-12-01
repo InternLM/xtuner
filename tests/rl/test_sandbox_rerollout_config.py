@@ -4,14 +4,14 @@ import pytest
 from mini_agent import HarnessSpec, SequenceLimits
 
 from xtuner.v1.datasets.config import DataloaderConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.agent_loop_manager import TaskSpecConfig
 from xtuner.v1.rl.agent_loop_manager.disagg_agent_loop_manager import DisaggTaskSpecConfig
 from xtuner.v1.rl.agent_loop_manager.disagg_producer import DisaggAsyncProduceStrategyConfig
 from xtuner.v1.rl.agent_loop_manager.producer import AsyncProduceStrategyConfig
 from xtuner.v1.rl.agent_loop_manager.sampler import SamplerConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
 
 
 @pytest.mark.parametrize("disagg", [False, True])

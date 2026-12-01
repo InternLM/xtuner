@@ -20,7 +20,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
-from xtuner.v1.rl.observability import record_admission_decision, observe_phase
+from xtuner.v1.rl.observability import observe_phase, record_admission_decision
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (

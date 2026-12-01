@@ -31,7 +31,7 @@ python -m xtuner.v1.rl.observability "$RUN_DIR" --details --ray-address "$RAY_AD
 | --- | --- |
 | `execution` | 独立 Attempt 的 started/finished/completed/failed/timeout/cancelled/失联/在途；完成率分母为已观测终态，另列在途；按任务、镜像、错误阶段和错误码汇总 |
 | `solution` | `before_admission` 为有合法评分的尝试；`after_group` 为通过组检查；`admitted` 仅计训练字段检查通过的尝试；合法 0 分计入评分分母 |
-| `record_admission_decision` | trace、sample、group、producer、buffer、expiry、train 的接收/拒绝及原因，多个 segment 同 SID 只计一次 |
+| `admission` | trace、sample、group、producer、buffer、expiry、train 的接收/拒绝及原因，多个 segment 同 SID 只计一次 |
 | `expiry` | 累计新过期尝试与转换次数，重复版本刷新不重复发出事件；与原有 buffer 当前 EXPIRED 组数 gauge 分开 |
 | `resources/creation` | 操作级 known/failed/unknown/in_flight，按镜像统计；失败率分母只含明确成功或失败，未知与在途单列 |
 | `resources/cleanup` | 有清理记录的尝试、确认删除、剩余 ID、未知创建、未报告清理的已知资源；不能代替执行成功率 |
@@ -61,7 +61,8 @@ HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚�
 - `events.py` 管理关联上下文、阶段区间与进程独立写入；`report.py` 负责统计，CLI 负责只读诊断。模块不创建 Ray 服务或修改超时、重试、权重门控与训练准入规则。
 - `sandbox_http.py` 用 HTTPX hooks 在现有客户端边界采集，整个 Trial 共用一个汇总上下文；不增加网络请求或重放创建。
 - `TrialAgentLoopConfig.observability` 默认开启 Attempt 记录。模型侧由 `SessionServer(observation_dir, run_id)` 开启；RolloutWorker 在 cross-weight 模式提供日志目录。
-- `sandbox_agent_loop/observation.py` 是 V3 适配层，原阶段拥有者负责打点。作业索引关联 sandbox/native command ID、退出码和实际存在的本地诊断路径。
+- `agent_loop/trial_agent_loop/observation.py` 是原生适配层，原阶段拥有者负责打点。作业索引关联 sandbox/native command ID、退出码和实际存在的本地诊断路径。
+- `record_*` 只保存已有执行结果、准入决定、worker 观测或命令状态；`observe_*` 包装原业务调用并附加观测。`TrialObservation` 管理父端观测作用域，不拥有 Trial 资源。事件名称和报告的 `admission`、`attempts` 等字段保持原样。
 - worker 只增加标准库计时，将可选 `observation` 放在结果 envelope 中，并把最终计时写入原生命令输出。`WorkerRequest` 和三字段 `AgentReport` 不变；旧 runtime 仍可运行，缺少计时会记录为观测缺口。
 - 事件按 hostname/PID/writer ID 分文件、逐行刷新，不依赖 Ray 去重后的终端日志。进程崩溃可留下末行不完整，读取器会统计并跳过。
 

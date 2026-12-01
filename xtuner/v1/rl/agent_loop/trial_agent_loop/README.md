@@ -43,6 +43,7 @@ flowchart LR
 - `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
 - OpenSandbox明确创建429仍返回`RESOURCE_RATE_LIMITED`、无分数并沿用占槽退避，保留至多2048字符的服务端响应正文用于区分配额或限流原因；不重放创建、不把它误报为未知创建。正文缺失的历史429保留原因未知，不能用后来的配额快照反推具体维度。
 - HBox直连接口使用`backend="opensandbox"`、`platform="hbox"`、`command_mode="native"`，endpoint为`https://h.pjlab.org.cn/brainbox`。平台适配只在XTuner客户端内完成，不修改OpenSandbox SDK：控制面附加项目查询参数，代理面使用服务端SAT且不附加project，状态由`status.state`归一化；资源使用`resources`、TTL转为`lifecycleMinutes`。默认`platform="dbox"`保留原连接行为。真实HBox已验证文件往返、原生命令非零退出与日志、SWE私有评分和删除。
+- HBox返回的裸`PodIP:port`业务地址使用HTTP，不继承控制面的HTTPS；显式协议、带路径的代理地址和DBox行为保留。真实Gym双沙箱复现确认仅改scheme即可使原setup成功；公开地址契约见`test_service_endpoint.py`。
 - 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
 - `Budgets.model_request` 控制 worker 单次模型 HTTP 的总等待，包含换权期间的准入等待和后端生成；未指定时沿用 `request`。长训练批次应覆盖这两个服务端预算之和，平台命令、文件和状态 RPC 继续使用 `request`。公开真实 worker/Bridge/SessionServer 回归见 `test_model_pause_budget.py`。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
@@ -66,7 +67,7 @@ flowchart LR
 | `sandbox/client.py` | 外部 JSON/形状错误返回 SANDBOX_RESPONSE_INVALID；创建429返回 RESOURCE_RATE_LIMITED；未知状态不当作 Failed | 只解释平台，创建/清理由 Runtime 登记；`test_sandbox_runtime_v3.py` 的 readiness、创建、删除与控制面用例 |
 | `sandbox/jobs.py` | 一次启动，保留原回执与已知 rc；日志和产物失败不抹去 rc；坏 PID 返回 Failure | 只拥有单命令，不持有 Runtime/Controller/Store。取消仍等待原 ID，中断后确认终态；Runtime 的 late ID、重复取消、部分产物和真实 shell 用例 |
 | `sandbox/runtime.py` | 启动/等待/收集共用阶段预算；明确服务容器失败才联动终止主命令；评分前停止工具并结算模型 | 拥有全部资源和服务政策，cleanup 独立；`test_attempt_ray.py`、`test_session_finish_integration.py`、Runtime 服务 OOM/临时503 用例 |
-| `trial_agent_loop.py` / `trial/base.py` | Runner 的 None 表示服务端顺序，空列表不等价；终态区分 ContextLimit、MaxTurns、AgentTimeout、单轮 length | 父端负责 Trial 终态与兜底结算；冷却在原 Trial 收尾后、释放槽前，无创建重试；`test_direct_session_contracts.py`、`test_sandbox_agent_loop_v3.py` |
+| `trial_agent_loop.py` / `trial/base.py` | TrialResult 的 observed_request_ids 为 None 表示服务端顺序，空列表不等价；终态区分 ContextLimit、MaxTurns、AgentTimeout、单轮 length | 父端负责 Trial 终态与兜底结算；冷却在原 Trial 收尾后、释放槽前，无创建重试；`test_direct_session_contracts.py`、`test_sandbox_agent_loop_v3.py` |
 | `observation.py` | 消费规范 Job/worker 事实，rc 与产物即时保留，不重新执行或裁决评分 | 可选 metadata 降级不影响核心报告；`test_rollout_observability.py` 和 Runtime 部分产物用例 |
 
 平台字段变化主要修改 client；服务联动政策修改 Runtime；新增命令后端在构造处选择一次，Runtime 不读取实现私有字段。导入检查识别相对路径和重导出；动态构造和真实执行仍由行为测试保证。
@@ -154,7 +155,7 @@ flowchart LR
 
 `mypy --follow-imports=silent tests/rl/typecheck_agent_loop.py`检查公开的本地、Actor、Router及配置构建返回类型，已纳入既有mypy入口。Actor方法显式声明共用的`enable_partial_rollout`参数，避免未声明类型的`**kwargs`使Ray装饰器丢失返回类型。
 
-成员过滤要求同一SID的全部分段完成、且至少一个分段有监督token；同一SID的TITO分段只算一次Attempt。生成时沙箱私有评分已完成，第一次过滤服务于后续可选批量Judger。Judger、任务校验或Teacher可能改变奖励或状态，因此后处理后再次过滤成员，最后才检查`min_valid_attempts`与可选的奖励差异要求。`record_admission_decision/sample`与`record_admission_decision/group`分别记录两个操作的耗时；拒绝原因在相应分支记录，不用原因字符串决定是否接受。
+成员过滤要求同一SID的全部分段完成、且至少一个分段有监督token；同一SID的TITO分段只算一次Attempt。生成时沙箱私有评分已完成，第一次过滤服务于后续可选批量Judger。Judger、任务校验或Teacher可能改变奖励或状态，因此后处理后再次过滤成员，最后才检查`min_valid_attempts`与可选的奖励差异要求。`admission/sample`与`admission/group`分别记录两个操作的耗时；拒绝原因在相应分支记录，不用原因字符串决定是否接受。
 
 ```mermaid
 flowchart LR

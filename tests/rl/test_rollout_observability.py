@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
+from xtuner.v1.rl.observability import Observation, TrialObservation, read_report
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 
 
