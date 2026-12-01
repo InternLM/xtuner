@@ -357,19 +357,24 @@ class TestMultimodalToolImages:
     """工具返回图片时的双空间展开、mm_info 扩展及与 TrainBatch 联调的行为测试。"""
 
     @pytest.mark.parametrize("model_family", ["glm53", "qwen35_vl"])
-    def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(self, model_family: str) -> None:
+    @pytest.mark.parametrize("argument", ["idx", "page"])
+    def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(
+        self, model_family: str, argument: str
+    ) -> None:
         # 验证图片工具返回在 train 空间展开 N 个 token、rollout 保持单占位符，且 mm_info 与 TrainBatch 对齐
         tok = _FakeTokenizer()
         if model_family == "glm53":
             # GLM：XML 工具调用，image markup 为 begin_of_image/image/end_of_image
             img_id = tok.convert_tokens_to_ids("<|image|>")
-            turn1_ids = tok.encode("<tool_call>render<arg_key>idx</arg_key><arg_value>1</arg_value></tool_call>")
+            turn1_ids = tok.encode(
+                f"<tool_call>render<arg_key>{argument}</arg_key><arg_value>1</arg_value></tool_call>"
+            )
             image_rollout = "<|begin_of_image|><|image|><|end_of_image|>"
             image_train = "<|begin_of_image|><|image|><|image|><|end_of_image|>"
         else:
             # Qwen：JSON 工具调用（idx 为字符串 "1"），image markup 为 vision_start/image_pad/vision_end
             img_id = tok.convert_tokens_to_ids("<|image_pad|>")
-            turn1_ids = tok.encode('<tool_call>{"name": "render", "arguments": {"idx": "1"}}</tool_call>')
+            turn1_ids = tok.encode(f'<tool_call>{{"name": "render", "arguments": {{"{argument}": "1"}}}}</tool_call>')
             image_rollout = "<|vision_start|><|image_pad|><|vision_end|>"
             image_train = "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>"
         proc = _FakeProcessor(image_token_id=img_id)
@@ -381,9 +386,7 @@ class TestMultimodalToolImages:
             ]
         )
         uri = _make_png_data_uri()
-        executor = _RecordingToolExecutor(
-            {"render": ToolResult(text="img:", image_data=uri, metadata={"source": "unit"})}
-        )
+        executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=uri)})
         loop = _build_loop(tok, proc, ctl, executor, max_turns=4, model_family=model_family)
 
         prompt_rollout = tok.encode(image_rollout + "q")
@@ -415,9 +418,10 @@ class TestMultimodalToolImages:
         assert out.mm_info["image_grid_thw"].shape == (2, 3)
         # num_img_tokens 记录合并前 patch 数（grid.prod），两张图各为 8
         assert out.mm_info["num_img_tokens"] == [8, 8]
-        assert out.extra_fields["agent_tool_images"] == [
-            {"tool": "render", "arguments": {"idx": "1"}, "image_data": uri, "source": "unit"}
-        ]
+        expected_image = {"tool": "render", "arguments": {argument: "1"}, "image_data": uri}
+        if argument == "page":
+            expected_image["page"] = "1"
+        assert out.extra_fields["agent_tool_images"] == [expected_image]
         # 端到端通过 TrainBatch.materialize，验证 PR #2346 全序列契约逐位透传
         batch = TrainBatch(
             [out],

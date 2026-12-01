@@ -53,13 +53,10 @@ class ToolResult:
         text (str): Text returned to the policy.
         image_data (str | None): Optional canonical image data URI
             (``data:image/<subtype>;base64,<payload>``).
-        metadata (dict[str, Any]): Optional task-specific metadata forwarded into
-            ``extra_fields["agent_tool_images"]`` when ``image_data`` is set.
     """
 
     text: str
     image_data: str | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class ToolExecutor(Protocol):
@@ -478,9 +475,10 @@ class MultiTurnToolAgentLoop(AgentLoop):
             buf.tail_grids.append(grid)
             # Match dataset statistics: count patches before spatial merging.
             buf.tail_num_tokens.append(int(np.prod(grid)))
-            buf.tool_images.append(
-                {"tool": name, "arguments": dict(args), "image_data": result.image_data, **result.metadata}
-            )
+            image_record = {"tool": name, "arguments": dict(args), "image_data": result.image_data}
+            if "page" in args:
+                image_record["page"] = args["page"]
+            buf.tool_images.append(image_record)
         else:
             wrapper_ids = self.tokenizer.encode(self._fmt.tool_wrap.format(tool_text), add_special_tokens=False)
             rollout_wrapper_ids = wrapper_ids
