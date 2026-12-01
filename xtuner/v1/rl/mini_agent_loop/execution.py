@@ -132,12 +132,6 @@ def cancel_trial(original: asyncio.Future | ray.ObjectRef) -> None:
         original.cancel()
 
 
-async def wait_trial(work: asyncio.Future, *, deadline: float, session_id: str) -> Failure | None:
-    """One deadline covers submission, Ray queueing and execution without reset."""
-    done, _ = await asyncio.wait({work}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
-    return None if work in done else Failure("ATTEMPT_TIMEOUT", "attempt", session_id)
-
-
 async def settle_attempt(work: asyncio.Task, ctx: AttemptCtx, dispatch_mode: Literal["local", "ray_task"]):
     """Retain both execution and model settlement through repeated cancellation.
 
@@ -145,23 +139,35 @@ async def settle_attempt(work: asyncio.Task, ctx: AttemptCtx, dispatch_mode: Lit
     must first finish the original remote Trial and its finally before the
     parent performs fallback route retirement. Neither path drops true errors.
     """
-    model_close = asyncio.create_task(ctx.finish_session()) if dispatch_mode == "local" else None
-    work_result = await finish_owned(work)
-    if model_close is None:
+    if dispatch_mode == "local":
         model_close = asyncio.create_task(ctx.finish_session())
-    return work_result, await finish_owned(model_close)
+        work_result = await finish_owned(work)
+    else:  # start_trial has already validated ray_task dispatch.
+        work_result = await finish_owned(work)
+        model_close = asyncio.create_task(ctx.finish_session())
+
+    model_result = await finish_owned(model_close)
+    return work_result, model_result
 
 
 def resolve_attempt_result(work_result, model_result, outer_error, timeout_result) -> AttemptOutcome | Failure:
     """Keep deferred caller cancellation distinct from the original work outcome."""
-    work_value, work_cancel = work_result
-    model_value, model_cancel = model_result
-    errors = [e for e in (outer_error, work_cancel, model_value, model_cancel) if isinstance(e, BaseException)]
-    if isinstance(work_value, BaseException):
-        # Internally requested cancellation already has a timeout/caller cause;
-        # unexpected worker and cleanup failures must retain their real type.
-        if not isinstance(work_value, asyncio.CancelledError) or (timeout_result is None and outer_error is None):
-            errors.append(work_value)
+    work_value, work_wait_cancel = work_result
+    # finish_session succeeds with None; its first result is otherwise an error.
+    model_error, model_wait_cancel = model_result
+
+    work_error = work_value if isinstance(work_value, BaseException) else None
+    cancellation_expected = timeout_result is not None or outer_error is not None
+    if cancellation_expected and isinstance(work_error, asyncio.CancelledError):
+        # Timeout/caller interruption already records this requested work cancel.
+        # Deferred waiter cancellation and true cleanup errors remain distinct.
+        work_error = None
+
+    errors = [
+        error
+        for error in (outer_error, work_wait_cancel, model_error, model_wait_cancel, work_error)
+        if isinstance(error, BaseException)
+    ]
     if errors:
         raise errors[0] if len(errors) == 1 else BaseExceptionGroup("attempt cleanup failed", errors)
     return timeout_result if timeout_result is not None else cast(AttemptOutcome | Failure, work_value)
@@ -177,12 +183,16 @@ async def execute_attempt(
     trial_cpus: float,
 ) -> AttemptOutcome | Failure:
     """Submit, wait once, settle original owners, then resolve the Attempt result."""
-    deadline = asyncio.get_running_loop().time() + ctx.budgets.attempt
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ctx.budgets.attempt
     work = start_trial(runner_cfg, task, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)
     timeout_result = None
     outer_error = None
     try:
-        timeout_result = await wait_trial(work, deadline=deadline, session_id=ctx.session_id)
+        # Submission, Ray queueing and execution share the original deadline.
+        done, _ = await asyncio.wait({work}, timeout=max(0, deadline - loop.time()))
+        if work not in done:
+            timeout_result = Failure("ATTEMPT_TIMEOUT", "attempt", ctx.session_id)
     except BaseException as exc:
         outer_error = exc
     finally:
