@@ -1,8 +1,8 @@
 """Execute a complete sandbox Runner in a CPU Ray task.
 
-The parent retains trace assembly, model services and route retirement. Workers
-must have the pipeline's imports, environment and task paths through the Ray job
-runtime environment; live Runner/client instances cannot cross this interface.
+The parent retains trace assembly, model services and route retirement. Workers must have the pipeline's imports,
+environment and task paths through the Ray job runtime environment; live Runner/client instances cannot cross this
+interface.
 """
 
 from __future__ import annotations
@@ -93,9 +93,8 @@ async def _run_ray(item: AgentRolloutItem, *, num_cpus: float) -> AgentRolloutIt
 def build_trial_executor(mode: Literal["local", "ray_task"], num_cpus: float = 1) -> Callable:
     """Select execution once; both adapters accept and return AgentRolloutItem.
 
-    Ray CPU credits must be available outside the model placement group. The
-    default local adapter also supports existing preconstructed Runner objects.
-    Cooperative cancellation waits for cleanup without force-killing workers;
+    Ray CPU credits must be available outside the model placement group. The default local adapter also supports
+    existing preconstructed Runner objects. Cooperative cancellation waits for cleanup without force-killing workers;
     abrupt worker/node failure cannot guarantee remote sandbox deletion.
     """
     if mode == "local":
