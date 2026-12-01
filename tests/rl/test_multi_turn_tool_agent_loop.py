@@ -114,8 +114,10 @@ class _FakeTokenizer:
 
 class _FakeImageProcessor:
     merge_size = 2
+    size = {"shortest_edge": 4096, "longest_edge": 65536}
 
-    def __call__(self, images, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+    def __call__(self, images, return_tensors: str = "pt", **kwargs) -> dict[str, torch.Tensor]:
+        self.kwargs = kwargs
         # grid (1, 2, 4) -> prod=8, merge_unit=4 -> 2 expanded image tokens
         return {
             "pixel_values": torch.ones((1, 8, 3), dtype=torch.float32),
@@ -406,7 +408,9 @@ class TestMultimodalToolImages:
             # 仅 GLM 数据集记录 prompt 段的 mm_token_type_ids：begin/image/image/end/q
             assert state.mm_info is not None
             state.mm_info["mm_token_type_ids"] = np.array([[0, 1, 1, 0, 0]], dtype=np.int64)
+            state.extra_fields["image_processor_kwargs"] = {"min_image_tokens": 4, "max_image_tokens": 16}
         else:
+            state.extra_fields["image_processor_kwargs"] = {"min_pixels": 4096, "max_pixels": 16384}
             from types import MethodType
 
             Qwen3_5MoeModel = pytest.importorskip(
@@ -417,13 +421,19 @@ class TestMultimodalToolImages:
             stub.get_vision_position_ids = MethodType(Qwen3_5MoeModel.get_vision_position_ids, stub)
             prompt_tensor = torch.tensor([prompt_train])
             prompt_positions, _ = Qwen3_5MoeModel.get_rope_index(
-                stub, input_ids=prompt_tensor, mm_token_type_ids=(prompt_tensor == img_id).long(),
+                stub,
+                input_ids=prompt_tensor,
+                mm_token_type_ids=(prompt_tensor == img_id).long(),
                 image_grid_thw=torch.as_tensor(state.mm_info["image_grid_thw"]),
             )
             state.position_ids = prompt_positions.numpy()
         out = asyncio.run(loop.generate_group([state]))[0]
 
         assert out.status == Status.COMPLETED
+        if model_family == "glm53":
+            assert proc.image_processor.kwargs == {"min_image_tokens": 4, "max_image_tokens": 16}
+        else:
+            assert proc.image_processor.kwargs == {"size": {"shortest_edge": 4096, "longest_edge": 16384}}
         # 第二轮发给推理引擎的 rollout tokens 应包含 2 个单占位符（1 prompt + 1 tool），且携带 2 张 image_data
         assert ctl.generate.seen_states[1].tokens.count(img_id) == 2
         assert len(ctl.generate.seen_states[1].extra_fields["image_data"]) == 2
@@ -463,7 +473,9 @@ class TestMultimodalToolImages:
             assert packed["seq_ctx"].mm_token_type_ids is None
             ids = torch.tensor([out.input_ids[:-1]])
             expected, _ = Qwen3_5MoeModel.get_rope_index(
-                stub, input_ids=ids, mm_token_type_ids=(ids == img_id).long(),
+                stub,
+                input_ids=ids,
+                mm_token_type_ids=(ids == img_id).long(),
                 image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
             )
             torch.testing.assert_close(packed["seq_ctx"].position_ids, expected)
