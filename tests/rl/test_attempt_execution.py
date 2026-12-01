@@ -14,15 +14,15 @@ from aiohttp.test_utils import TestServer
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from test_session_finish_integration import cpu_ray_and_tokenizer, get_store, session_actor  # noqa: F401
 
-from xtuner.v1.rl.mini_agent_loop.attempt import (
-    AttemptCtx,
-    AttemptOutcome,
-    AttemptRunner,
-    AttemptRunnerConfig,
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     Budgets,
     TaskInput,
+    Trial,
+    TrialConfig,
+    TrialContext,
+    TrialResult,
 )
-from xtuner.v1.rl.mini_agent_loop.execution import execute_attempt
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.execution import execute_trial
 
 
 pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer")
@@ -34,7 +34,7 @@ async def wait_for_file(path):
             await asyncio.sleep(0.01)
 
 
-class LifecycleRunner(AttemptRunner):
+class LifecycleRunner(Trial):
     """A third-party Runner with real cleanup barriers shared across processes."""
 
     async def run(self, task, ctx):
@@ -49,7 +49,7 @@ class LifecycleRunner(AttemptRunner):
                 raise ValueError("original Trial failed")
             if task.instruction == "failure":
                 return Failure("TASK_FAILED", "score", "original business failure")
-            return AttemptOutcome(0.5, observed_request_ids=["original-turn"])
+            return TrialResult(0.5, observed_request_ids=["original-turn"])
         finally:
             (ctx.output_dir / "closing").touch()
             if task.instruction == "wait":
@@ -57,7 +57,7 @@ class LifecycleRunner(AttemptRunner):
             (ctx.output_dir / "cleaned").touch()
 
 
-class LifecycleConfig(AttemptRunnerConfig):
+class LifecycleConfig(TrialConfig):
     def build(self):
         return LifecycleRunner()
 
@@ -97,8 +97,8 @@ async def model_session(path, tokenizer, *, attempt_budget=60, request_budget=5,
     app.router.add_post("/v1/chat/completions", backend)
     async with TestServer(app) as upstream, session_actor(str(upstream.make_url("")), tokenizer) as (server, url):
         # The real SessionServer implements the same settlement RPC consumed by
-        # AttemptCtx. Full controller routing is exercised by the Loop regression.
-        ctx = AttemptCtx(
+        # TrialContext. Full controller routing is exercised by the Loop regression.
+        ctx = TrialContext(
             "execution",
             path,
             Budgets(attempt=attempt_budget, request=request_budget),
@@ -131,7 +131,7 @@ def test_execute_returns_original_result_after_trial_and_model_settlement(
 ):
     async def scenario():
         async with model_session(tmp_path, cpu_ray_and_tokenizer) as (ctx, _, probe, _):
-            result = await execute_attempt(
+            result = await execute_trial(
                 LifecycleConfig(),
                 TaskInput(("test", "1"), instruction, {}),
                 ctx,
@@ -139,7 +139,7 @@ def test_execute_returns_original_result_after_trial_and_model_settlement(
                 trial_cpus=0.5,
             )
             expected = (
-                AttemptOutcome(0.5, observed_request_ids=["original-turn"])
+                TrialResult(0.5, observed_request_ids=["original-turn"])
                 if instruction == "complete"
                 else Failure("TASK_FAILED", "score", "original business failure")
             )
@@ -167,7 +167,7 @@ def test_stop_waits_for_original_cleanup_and_preserves_mode_order(
             _,
         ):
             owner = asyncio.create_task(
-                execute_attempt(
+                execute_trial(
                     LifecycleConfig(),
                     TaskInput(("test", "1"), "wait", {}),
                     ctx,
@@ -243,7 +243,7 @@ def test_repeated_cancellation_during_model_settlement_keeps_the_original_reques
             try:
                 await asyncio.wait_for(arrived.wait(), 10)
                 owner = asyncio.create_task(
-                    execute_attempt(
+                    execute_trial(
                         LifecycleConfig(),
                         TaskInput(("test", "1"), "complete", {}),
                         ctx,
@@ -294,7 +294,7 @@ def test_queued_execute_timeout_never_starts_or_replays_the_trial(tmp_path, cpu_
             reserved = placement_group([{"CPU": 2}], strategy="PACK")
             await asyncio.wait_for(reserved.ready(), 10)
             try:
-                result = await execute_attempt(
+                result = await execute_trial(
                     LifecycleConfig(),
                     TaskInput(("test", "1"), "complete", {}),
                     ctx,
@@ -316,7 +316,7 @@ def test_unexpected_local_trial_cancellation_is_propagated_after_model_settlemen
     async def scenario():
         async with model_session(tmp_path, cpu_ray_and_tokenizer) as (ctx, _, probe, _):
             with pytest.raises(asyncio.CancelledError, match="runner cancelled itself"):
-                await execute_attempt(
+                await execute_trial(
                     LifecycleConfig(),
                     TaskInput(("test", "1"), "self_cancel", {}),
                     ctx,
@@ -343,7 +343,7 @@ def test_trial_and_real_model_settlement_errors_both_survive_in_order(tmp_path, 
             await response.read()
             assert len((await server.request_status.remote())["active"]) == 1
             with pytest.raises(ExceptionGroup) as raised:
-                await execute_attempt(
+                await execute_trial(
                     LifecycleConfig(),
                     TaskInput(("test", "1"), "error", {}),
                     ctx,

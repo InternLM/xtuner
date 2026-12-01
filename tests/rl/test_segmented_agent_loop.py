@@ -27,8 +27,8 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state
 from xtuner.v1.rl.distillation.config import RolloutTeacherConfig, RolloutTeacherScorerConfig, TeacherTargetConfig
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig, Budgets, TaskInput
-from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoop, SandboxAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets, TaskInput
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoop, TrialAgentLoopConfig
 from xtuner.v1.rl.observability import read_report
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
@@ -45,7 +45,7 @@ from xtuner.v1.rl.utils import (
 pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer")
 
 
-class ForkRunner(AttemptRunner):
+class ForkRunner(Trial):
     """A real Runner extension which observes two distinct committed model paths."""
 
     async def run(self, task, ctx):
@@ -98,15 +98,15 @@ class ForkRunner(AttemptRunner):
             await get_store().insert.remote(ctx.session_id, "P", prompt)
             await get_store().insert.remote(ctx.session_id, "PA", response)
             request_ids = [*request_ids, rid]
-        return AttemptOutcome(task.data.get("score", 1.0), observed_request_ids=request_ids)
+        return TrialResult(task.data.get("score", 1.0), observed_request_ids=request_ids)
 
 
-class ForkRunnerConfig(AttemptRunnerConfig):
+class ForkRunnerConfig(TrialConfig):
     def build(self):
         return ForkRunner()
 
 
-class RecordingLoop(SandboxAgentLoop):
+class RecordingLoop(TrialAgentLoop):
     """Keep consumer references to public sample results to observe later cleanup."""
 
     def __init__(self, *args, **kwargs):
@@ -122,7 +122,7 @@ class RecordingLoop(SandboxAgentLoop):
         return parts
 
 
-class RecordingLoopConfig(SandboxAgentLoopConfig):
+class RecordingLoopConfig(TrialAgentLoopConfig):
     def build_local(self, rollout_controller=None, judger=None, logger=None) -> RecordingLoop:
         return RecordingLoop(self, rollout_controller, judger, logger)
 
@@ -254,10 +254,10 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                 )
 
                 def build(build_mode="local", *, scoring=False, recording=False, **options):
-                    config_cls = RecordingLoopConfig if recording else SandboxAgentLoopConfig
+                    config_cls = RecordingLoopConfig if recording else TrialAgentLoopConfig
                     config = config_cls(
                         hf_checkpoint=str(model_path),
-                        runner_cfg=options.pop("runner_cfg", ForkRunnerConfig()),
+                        trial_cfg=options.pop("trial_cfg", ForkRunnerConfig()),
                         model_name="test",
                         model_url=url,
                         work_dir=tmp_path,
@@ -355,7 +355,7 @@ def test_missing_session_id_is_rejected_before_task_decoding_or_execution(tmp_pa
         async with services(tmp_path) as rig:
             loop, _ = rig.build(observability=observability)
             invalid = state(21).model_copy(update={"session_id": None, "extra_fields": {}})
-            with pytest.raises(ValueError, match="SandboxAgentLoop requires session_id"):
+            with pytest.raises(ValueError, match="TrialAgentLoop requires session_id"):
                 await loop.generate_sample(invalid)
             assert invalid.session_id is None and invalid.extra_fields == {}
             assert not rig.model_calls

@@ -22,7 +22,7 @@ _files: dict[tuple[str, int], Any] = {}
 _write_errors: set[str] = set()
 _writer_id = uuid4().hex[:12]
 _active: contextvars.ContextVar[Observation | None] = contextvars.ContextVar("rollout_observation", default=None)
-_attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("rollout_attempt", default=None)
+_attempt: contextvars.ContextVar[TrialObservation | None] = contextvars.ContextVar("rollout_attempt", default=None)
 _span: contextvars.ContextVar[Span | None] = contextvars.ContextVar("rollout_span", default=None)
 
 
@@ -168,7 +168,7 @@ def current_phase() -> Span | None:
     return _span.get()
 
 
-def observed_phase(name: str, *, failure: type | None = None, states: bool = False) -> Callable:
+def observe_phase(name: str, *, failure: type | None = None, states: bool = False) -> Callable:
     """Instrument a phase at its existing owner, including returned Failure values."""
 
     def decorate(fn):
@@ -198,7 +198,7 @@ def observed_phase(name: str, *, failure: type | None = None, states: bool = Fal
     return decorate
 
 
-class Attempt:
+class TrialObservation:
     """Only the parent owns the single Attempt terminal; Trial events are separate."""
 
     def __init__(self, observation: Observation):
@@ -206,7 +206,7 @@ class Attempt:
         self.result: dict[str, Any] | None = None
         self.sample: dict[str, Any] = {}
 
-    def __enter__(self) -> Attempt:
+    def __enter__(self) -> TrialObservation:
         self.started = time.perf_counter()
         self.active_token = _active.set(self.observation)
         self.attempt_token = _attempt.set(self)
@@ -241,11 +241,11 @@ class Attempt:
         return False
 
 
-def current_attempt() -> Attempt | None:
+def current_trial_observation() -> TrialObservation | None:
     return _attempt.get()
 
 
-def admission(states, *, stage: str, accepted: bool, reason: str, **attributes: Any) -> None:
+def record_admission_decision(states, *, stage: str, accepted: bool, reason: str, **attributes: Any) -> None:
     """Persist one decision per SID, before states or segments can be discarded."""
     by_session = {}
     for state in states:

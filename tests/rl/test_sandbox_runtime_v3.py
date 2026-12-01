@@ -10,9 +10,9 @@ import pytest
 from aiohttp import web
 from mini_agent import HarnessSpec, ModelSettings, SequenceLimits
 
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, ResourceSpec
-from xtuner.v1.rl.mini_agent_loop.sandbox.runtime import SandboxRuntime
-from xtuner.v1.rl.mini_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, ResourceSpec
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
 
 
 @asynccontextmanager
@@ -32,7 +32,7 @@ async def platform_server(handler):
 
 
 def context(path, **budgets):
-    return AttemptCtx(
+    return TrialContext(
         "attempt-1",
         path,
         Budgets(**budgets),
@@ -42,8 +42,8 @@ def context(path, **budgets):
 
 
 def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxCommands, make_sandbox_client
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxCommands, make_sandbox_client
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         creates, deleted, files = [], [], {}
@@ -180,7 +180,7 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
 
     from mini_agent import Failure
 
-    from xtuner.v1.rl.observability import Attempt, Observation, read_report
+    from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
 
     async def scenario():
         calls = []
@@ -196,7 +196,7 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
         observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
         async with platform_server(platform) as url:
             cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
-            with Attempt(observation) as attempt:
+            with TrialObservation(observation) as attempt:
                 async with SandboxRuntime(
                     ctx=context(tmp_path),
                     sandbox_cfg=cfg,
@@ -225,8 +225,8 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
 def test_platform_rpc_and_native_logs_use_requested_deadline(tmp_path):
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxClient, OpenSandboxCommands
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient, OpenSandboxCommands
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         async def platform(req):
@@ -350,8 +350,8 @@ def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
 def test_gateway_malformed_operation_response_is_explicit_failure(tmp_path, phase, body):
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import EnvGatewayClient
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import EnvGatewayClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         async def platform(req):
@@ -384,7 +384,7 @@ def test_verify_retains_partial_artifacts_when_later_download_fails(tmp_path, fa
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():
@@ -510,8 +510,8 @@ def test_cancel_during_create_retains_late_id_through_repeated_cancel(tmp_path):
 
 
 def test_platform_exec_requires_completion_and_preserves_a_real_nonzero_exit(tmp_path):
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxClient
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         replies = [
@@ -554,7 +554,7 @@ def test_platform_exec_requires_completion_and_preserves_a_real_nonzero_exit(tmp
 def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(tmp_path):
     from sandbox_http_fixture import SandboxPlatform
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():
@@ -607,9 +607,9 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
-    from xtuner.v1.rl.mini_agent_loop.attempt import TaskInput
-    from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
 
     def decode(evidence, options):
         raise AssertionError("failed setup must not be graded")
@@ -621,7 +621,7 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
         private = tmp_path / "private-verifier.py"
         private.write_text("raise AssertionError('must not run')")
         async with platform_server(platform) as url:
-            cfg = SandboxRunnerConfig(
+            cfg = SandboxTrialConfig(
                 sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
                 harness=HarnessSpec("mini_swe"),
                 decode_grade=decode,
@@ -658,10 +658,10 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
-    from xtuner.v1.rl.mini_agent_loop.attempt import TaskInput
-    from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
-    from xtuner.v1.rl.observability import Attempt, Observation, read_report
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
 
     async def scenario():
         async def limited_upload(path):
@@ -671,7 +671,7 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
         key = tmp_path / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxRunnerConfig(
+            cfg = SandboxTrialConfig(
                 sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
                 harness=HarnessSpec("mini_swe"),
                 decode_grade=lambda *_: 1,
@@ -692,7 +692,7 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
                 },
             )
             observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
-            with Attempt(observation) as attempt:
+            with TrialObservation(observation) as attempt:
                 result = await cfg.build().run(task, context(tmp_path, attempt=5, cleanup=2))
                 assert isinstance(result, Failure) and result.code == "UPLOAD_FAILED"
                 attempt.result = {"status": "failed", "error": asdict(result), "score": None}
@@ -712,8 +712,8 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
 def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_missing_file(tmp_path):
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import make_sandbox_client
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import make_sandbox_client
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         calls = []
@@ -749,7 +749,7 @@ def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_mis
 def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_path):
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
 
     async def scenario(exit_code, folder):
         folder.mkdir()
@@ -843,8 +843,8 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
 
 
 def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxClient
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         uploaded = {}
@@ -884,7 +884,7 @@ def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):
 def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(tmp_path, stop):
     import pytest
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():
@@ -1059,7 +1059,7 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
 
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     # Captured by local GETs against the original production sandbox/command.
@@ -1138,7 +1138,7 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
 def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_unknown(tmp_path, service_failed):
     from mini_agent import Failure
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     captured = json.loads(
@@ -1233,8 +1233,8 @@ def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_
 
 
 def test_native_interrupt_uses_execd_delete_command_contract(tmp_path):
-    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxClient, OpenSandboxCommands
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient, OpenSandboxCommands
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
         calls = []
@@ -1273,7 +1273,7 @@ def test_known_job_exit_survives_later_output_read_failure(tmp_path, command_mod
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
     async def scenario():

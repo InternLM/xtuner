@@ -16,7 +16,7 @@ import ray
 from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ConnectionTimeoutError, TraceConfig, web
 
 from transformers import AutoTokenizer
-from xtuner.v1.rl.observability import Observation, observed_phase
+from xtuner.v1.rl.observability import Observation, observe_phase
 from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
 from xtuner.v1.utils import get_logger
 
@@ -417,7 +417,7 @@ class SessionServer:
         )
         return not detect_inline_system_support(template)
 
-    @observed_phase("model/prepare")
+    @observe_phase("model/prepare")
     async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
@@ -542,7 +542,7 @@ class SessionServer:
 
         return worker_req
 
-    @observed_phase("model/trace")
+    @observe_phase("model/trace")
     async def on_response(
         self,
         worker_resp: dict,

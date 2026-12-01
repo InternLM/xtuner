@@ -64,10 +64,10 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
     from test_sandbox_runtime_v3 import platform_server
 
     from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
-    from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, TaskInput
-    from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
-    from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
-    from xtuner.v1.rl.mini_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, TaskInput
+    from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
     if mode == "teacher_failed":
         monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
@@ -244,7 +244,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
 
             try:
                 async with platform_server(sandbox_api) as endpoint:
-                    cfg = SandboxRunnerConfig(
+                    cfg = SandboxTrialConfig(
                         sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
                         harness=HarnessSpec(
                             "mini_swe",
@@ -280,7 +280,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                             "grade_options": {},
                         },
                     )
-                    ctx = AttemptCtx(
+                    ctx = TrialContext(
                         sid,
                         tmp_path / "attempt",
                         Budgets(attempt=30, agent=20, request=10, verifier=5, cleanup=2),
@@ -316,9 +316,9 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                             data_source_teacher_map={"test": "test"},
                             target_config=TeacherTargetConfig(mode="sampled_token"),
                         )
-                    loop = SandboxAgentLoopConfig(
+                    loop = TrialAgentLoopConfig(
                         hf_checkpoint=cpu_ray_and_tokenizer,
-                        runner_cfg=cfg,
+                        trial_cfg=cfg,
                         model_name="test",
                         model_url=url,
                         work_dir=tmp_path / "loop",

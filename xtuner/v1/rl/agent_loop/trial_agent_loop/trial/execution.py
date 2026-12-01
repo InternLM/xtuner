@@ -12,12 +12,12 @@ import ray
 from mini_agent import Failure
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, AttemptOutcome, AttemptRunnerConfig, TaskInput
-from xtuner.v1.rl.observability import Observation, current_observation, observed_phase
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, TrialConfig, TrialContext, TrialResult
+from xtuner.v1.rl.observability import Observation, current_observation, observe_phase
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 
-async def _await_terminal(ref) -> AttemptOutcome | Failure:
+async def _await_terminal(ref) -> TrialResult | Failure:
     future = asyncio.ensure_future(ref)
     try:
         return await asyncio.shield(future)
@@ -40,11 +40,11 @@ async def _await_terminal(ref) -> AttemptOutcome | Failure:
 
 @ray.remote(num_cpus=1, num_gpus=0, max_retries=0, retry_exceptions=False)
 def run_trial(
-    runner_cfg: AttemptRunnerConfig, task: TaskInput, ctx: AttemptCtx, observation: dict | None = None
-) -> AttemptOutcome | Failure:
+    trial_cfg: TrialConfig, task: TaskInput, ctx: TrialContext, observation: dict | None = None
+) -> TrialResult | Failure:
     """Construct stateful Runner/client objects inside this CPU worker's loop."""
 
-    async def run() -> AttemptOutcome | Failure:
+    async def run() -> TrialResult | Failure:
         loop = asyncio.get_running_loop()
         wakeup: asyncio.TimerHandle | None = None
 
@@ -64,7 +64,7 @@ def run_trial(
                         ray_task_id=ray.get_runtime_context().get_task_id(),
                         ray_node_id=ray.get_runtime_context().get_node_id(),
                     )
-                return await runner_cfg.build().run(task, ctx)
+                return await trial_cfg.build().run(task, ctx)
         finally:
             assert wakeup is not None
             wakeup.cancel()
@@ -73,13 +73,13 @@ def run_trial(
 
 
 def start_trial(
-    runner_cfg: AttemptRunnerConfig,
+    trial_cfg: TrialConfig,
     task: TaskInput,
-    ctx: AttemptCtx,
+    ctx: TrialContext,
     *,
     dispatch_mode: Literal["local", "ray_task"] = "ray_task",
     trial_cpus: float = 1,
-) -> asyncio.Task[AttemptOutcome | Failure]:
+) -> asyncio.Task[TrialResult | Failure]:
     """Start once, retaining an owner that waits for the original task's finally.
 
     Runner/client construction stays inside the executing loop. Ray CPU credits
@@ -90,7 +90,7 @@ def start_trial(
     if dispatch_mode == "local":
 
         async def run_local():
-            return await runner_cfg.build().run(task, ctx)
+            return await trial_cfg.build().run(task, ctx)
 
         return asyncio.create_task(run_local())
     if dispatch_mode != "ray_task" or trial_cpus <= 0:
@@ -104,7 +104,7 @@ def start_trial(
                 placement_group=None,
                 placement_group_capture_child_tasks=False,
             ),
-        ).remote(runner_cfg, task, ctx, observation.to_dict() if observation else None)
+        ).remote(trial_cfg, task, ctx, observation.to_dict() if observation else None)
         if observation:
             observation.emit(
                 "trial_submitted", ray_task_id=ref.task_id().hex(), ray_job_id=ray.get_runtime_context().get_job_id()
@@ -132,7 +132,7 @@ def cancel_trial(original: asyncio.Future | ray.ObjectRef) -> None:
         original.cancel()
 
 
-async def settle_attempt(work: asyncio.Task, ctx: AttemptCtx, dispatch_mode: Literal["local", "ray_task"]):
+async def settle_trial(work: asyncio.Task, ctx: TrialContext, dispatch_mode: Literal["local", "ray_task"]):
     """Retain both execution and model settlement through repeated cancellation.
 
     Local model settlement runs concurrently to unblock pending requests. Ray
@@ -150,7 +150,7 @@ async def settle_attempt(work: asyncio.Task, ctx: AttemptCtx, dispatch_mode: Lit
     return work_result, model_result
 
 
-def resolve_attempt_result(work_result, model_result, outer_error, timeout_result) -> AttemptOutcome | Failure:
+def resolve_trial_result(work_result, model_result, outer_error, timeout_result) -> TrialResult | Failure:
     """Keep deferred caller cancellation distinct from the original work outcome."""
     work_value, work_wait_cancel = work_result
     # finish_session succeeds with None; its first result is otherwise an error.
@@ -170,22 +170,22 @@ def resolve_attempt_result(work_result, model_result, outer_error, timeout_resul
     ]
     if errors:
         raise errors[0] if len(errors) == 1 else BaseExceptionGroup("attempt cleanup failed", errors)
-    return timeout_result if timeout_result is not None else cast(AttemptOutcome | Failure, work_value)
+    return timeout_result if timeout_result is not None else cast(TrialResult | Failure, work_value)
 
 
-@observed_phase("dispatch/total", failure=Failure)
-async def execute_attempt(
-    runner_cfg: AttemptRunnerConfig,
+@observe_phase("dispatch/total", failure=Failure)
+async def execute_trial(
+    trial_cfg: TrialConfig,
     task: TaskInput,
-    ctx: AttemptCtx,
+    ctx: TrialContext,
     *,
     dispatch_mode: Literal["local", "ray_task"],
     trial_cpus: float,
-) -> AttemptOutcome | Failure:
+) -> TrialResult | Failure:
     """Submit, wait once, settle original owners, then resolve the Attempt result."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ctx.budgets.attempt
-    work = start_trial(runner_cfg, task, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)
+    work = start_trial(trial_cfg, task, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)
     timeout_result = None
     outer_error = None
     try:
@@ -198,5 +198,5 @@ async def execute_attempt(
     finally:
         if not work.done():
             cancel_trial(work)
-        work_result, model_result = await settle_attempt(work, ctx, dispatch_mode)
-    return resolve_attempt_result(work_result, model_result, outer_error, timeout_result)
+        work_result, model_result = await settle_trial(work, ctx, dispatch_mode)
+    return resolve_trial_result(work_result, model_result, outer_error, timeout_result)

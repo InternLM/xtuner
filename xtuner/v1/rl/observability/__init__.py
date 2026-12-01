@@ -1,25 +1,25 @@
 """Correlated Agent execution journals and independent statistical views."""
 
 from .events import (
-    Attempt,
     Observation,
-    admission,
-    current_attempt,
+    TrialObservation,
     current_observation,
+    current_trial_observation,
     exception_fields,
-    observed_phase,
+    observe_phase,
+    record_admission_decision,
 )
 from .report import read_report, summarize
 
 
 __all__ = [
-    "Attempt",
+    "TrialObservation",
     "Observation",
-    "admission",
-    "current_attempt",
+    "record_admission_decision",
+    "current_trial_observation",
     "current_observation",
     "exception_fields",
-    "observed_phase",
+    "observe_phase",
     "read_report",
     "summarize",
 ]

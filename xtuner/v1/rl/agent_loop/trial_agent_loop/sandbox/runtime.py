@@ -16,11 +16,18 @@ from uuid import uuid4
 import mini_agent as ma
 from mini_agent import Failure
 
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, ResourceSpec, resolve_resources
-from xtuner.v1.rl.mini_agent_loop.observation import job_finished, observe_job, worker_report
-from xtuner.v1.rl.mini_agent_loop.sandbox.client import EnvGatewayClient, OpenSandboxClient, make_sandbox_client
-from xtuner.v1.rl.mini_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
-from xtuner.v1.rl.mini_agent_loop.sandbox.types import (
+from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
+    observe_job,
+    record_job_finished,
+    record_worker_observation,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
+    EnvGatewayClient,
+    OpenSandboxClient,
+    make_sandbox_client,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
     CmdArg,
     CommandSpec,
@@ -29,7 +36,8 @@ from xtuner.v1.rl.mini_agent_loop.sandbox.types import (
     ResourceHandle,
     SandboxConfig,
 )
-from xtuner.v1.rl.observability import current_observation, observed_phase
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
+from xtuner.v1.rl.observability import current_observation, observe_phase
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 
@@ -50,7 +58,7 @@ class SandboxRuntime:
     def __init__(
         self,
         *,
-        ctx: AttemptCtx,
+        ctx: TrialContext,
         sandbox_cfg: SandboxConfig,
         default_resources: ResourceSpec,
         harness: ma.HarnessSpec,
@@ -60,7 +68,7 @@ class SandboxRuntime:
         fail_fast_on_worker_crash: bool = False,
         tool_env_command: Sequence[str] = ("env", "-0"),
     ) -> None:
-        self.ctx: AttemptCtx = ctx
+        self.ctx: TrialContext = ctx
         ctx.output_dir.mkdir(parents=True, exist_ok=True)
         self.budgets: Budgets = ctx.budgets
         # Attempt 总超时由父端控制；本进程只使用阶段时长，退出清理另用 cleanup。
@@ -97,7 +105,7 @@ class SandboxRuntime:
             raise deferred_cancel
         return False
 
-    @observed_phase("sandbox/acquire", failure=Failure)
+    @observe_phase("sandbox/acquire", failure=Failure)
     async def acquire(
         self,
         name: str,
@@ -159,7 +167,7 @@ class SandboxRuntime:
         err = await self.client.wait_ready(handle, timeout=self.budgets.attempt)
         return err if isinstance(err, Failure) else handle
 
-    @observed_phase("sandbox/cleanup")
+    @observe_phase("sandbox/cleanup")
     async def _close(self) -> None:
         """远端清理共用独立 cleanup 超时；连接关闭另限 2 秒，未确认释放的资源交给 TTL。"""
         self._closing = True
@@ -287,7 +295,7 @@ class SandboxRuntime:
                 errors,
             )
 
-    @observed_phase("workspace/prepare", failure=Failure)
+    @observe_phase("workspace/prepare", failure=Failure)
     async def prepare(
         self,
         resource: ResourceHandle,
@@ -331,7 +339,7 @@ class SandboxRuntime:
             return Failure("SETUP_FAILED", "setup", f"{job.id} rc={rc}")
         return PreparedWorkspace(resource, workspace)
 
-    @observed_phase("verification/run", failure=Failure)
+    @observe_phase("verification/run", failure=Failure)
     async def verify(
         self,
         resource: ResourceHandle,
@@ -552,7 +560,7 @@ class SandboxRuntime:
 
         return None
 
-    @observed_phase("runtime/upload_unpack", failure=Failure)
+    @observe_phase("runtime/upload_unpack", failure=Failure)
     async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
         remote_tar: str = f"/tmp/{uuid4().hex}.tar"
         up = await self.client.upload(resource, remote_tar, Path(host_tar).read_bytes(), timeout=self.budgets.request)
@@ -573,7 +581,7 @@ class SandboxRuntime:
             return out
         return None if out.return_code == 0 else Failure("UNPACK_FAILED", "setup", out.stderr)
 
-    @observed_phase("tools/stop", failure=Failure)
+    @observe_phase("tools/stop", failure=Failure)
     async def _stop_jobs(self, *, timeout: float, kinds: set[JobKind] | None = None) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
@@ -632,7 +640,7 @@ class SandboxRuntime:
             return started
         return await self._wait_service_ready(resource, port=port, ready=ready, cwd=cwd, env=env)
 
-    @observed_phase("agent/run", failure=Failure)
+    @observe_phase("agent/run", failure=Failure)
     async def run_agent(
         self,
         workspace: PreparedWorkspace,
@@ -663,7 +671,7 @@ class SandboxRuntime:
             return snapshots
         return AgentResult(report=report, artifacts=snapshots)
 
-    @observed_phase("service/ready", failure=Failure)
+    @observe_phase("service/ready", failure=Failure)
     async def _wait_service_ready(
         self,
         resource: ResourceHandle,
@@ -876,10 +884,10 @@ class SandboxRuntime:
         if payload is None:
             return Failure("RESULT_MISSING", "worker", job.id)
         envelope = ma.decode_worker_envelope(payload)
-        worker_report(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
+        record_worker_observation(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
         return envelope.result
 
-    @observed_phase("artifacts/snapshot", failure=Failure)
+    @observe_phase("artifacts/snapshot", failure=Failure)
     async def _snapshot_outputs(
         self,
         workspace: PreparedWorkspace,
@@ -947,7 +955,7 @@ class SandboxRuntime:
                         continue
                     health = await service.check_health()
                     if isinstance(health, Failure):
-                        job_finished(self.ctx.output_dir, service, asdict(health))
+                        record_job_finished(self.ctx.output_dir, service, asdict(health))
                         return health
                 done, _ = await asyncio.wait({waiting}, timeout=1.0)
                 if done:

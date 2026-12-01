@@ -10,19 +10,25 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mini_agent import Failure
 
-from xtuner.v1.rl.observability import Attempt, Observation, current_attempt, current_observation, exception_fields
+from xtuner.v1.rl.observability import (
+    Observation,
+    TrialObservation,
+    current_observation,
+    current_trial_observation,
+    exception_fields,
+)
 
 
 if TYPE_CHECKING:
     from xtuner.v1.data_proto.rl_data import RolloutState
-    from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoop
+    from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoop
 
 SampleFn = TypeVar("SampleFn", bound="Callable[..., Coroutine[Any, Any, list[RolloutState]]]")
 
 
-def observe_attempt(fn: SampleFn) -> SampleFn:
+def observe_trial(fn: SampleFn) -> SampleFn:
     @functools.wraps(fn)
-    async def run(self: SandboxAgentLoop, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
+    async def run(self: TrialAgentLoop, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
         state = rollout_state
         if state.session_id is None or not self.config.observability:
             return await fn(self, state, **kwargs)
@@ -38,28 +44,28 @@ def observe_attempt(fn: SampleFn) -> SampleFn:
         }
         observation = Observation(self.config.work_dir / "observability", identity)
         state.extra_fields["rollout_observation"] = observation.to_dict()
-        with Attempt(observation) as attempt:
-            attempt.sample["diagnostic_dir"] = str(self.config.work_dir / "attempts" / str(state.session_id))
+        with TrialObservation(observation) as trial_observation:
+            trial_observation.sample["diagnostic_dir"] = str(self.config.work_dir / "attempts" / str(state.session_id))
             result = await fn(self, state, **kwargs)
             first = result[0]
-            attempt.sample.update(sample_status=first.status.value, sample_error=first.error_msg)
+            trial_observation.sample.update(sample_status=first.status.value, sample_error=first.error_msg)
         return result
 
     return cast(SampleFn, run)
 
 
-def execution_result(outcome) -> None:
-    attempt = current_attempt()
-    if attempt is None:
+def record_execution_result(outcome) -> None:
+    trial_observation = current_trial_observation()
+    if trial_observation is None:
         return
     if isinstance(outcome, Failure):
-        attempt.result = {
+        trial_observation.result = {
             "status": "timeout" if outcome.code.endswith("TIMEOUT") else "failed",
             "error": asdict(outcome),
             "score": None,
         }
     else:
-        attempt.result = {
+        trial_observation.result = {
             "status": "completed",
             "score": outcome.score,
             "agent_terminal": outcome.terminal,
@@ -84,7 +90,7 @@ def decode_worker_observation(metadata: dict) -> list[dict] | None:
     return phases
 
 
-def worker_report(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
+def record_worker_observation(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
     """Project optional worker timings separately from the validated business report."""
     observation = current_observation()
     if observation is None:
@@ -119,7 +125,7 @@ def record_artifact(output_dir: Path, job, name: str, content: bytes) -> None:
         job.artifact_errors[name] = f"{type(exc).__name__}: {exc}"
 
 
-def job_finished(output_dir: Path, job, error) -> None:
+def record_job_finished(output_dir: Path, job, error) -> None:
     observation = current_observation()
     if observation is None:
         return
@@ -165,6 +171,6 @@ def observe_job(fn):
             error = exception_fields(exc)
             raise
         finally:
-            job_finished(self.ctx.output_dir, job, error)
+            record_job_finished(self.ctx.output_dir, job, error)
 
     return run

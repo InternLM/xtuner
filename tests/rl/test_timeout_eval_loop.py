@@ -19,19 +19,19 @@ from test_segmented_agent_loop import (  # noqa: F401
 )
 
 from xtuner.v1.data_proto.rl_data import Status, discard_rollout_state
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig, Budgets
-from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
 from xtuner.v1.rl.observability import read_report
 
 
 pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer", "clear_observer")
 
 
-class TimedRunner(AttemptRunner):
+class TimedRunner(Trial):
     async def run(self, task, ctx):
         if task.data.get("empty"):
             if task.data.get("normal"):
-                return AttemptOutcome(task.data.get("score", 0), observed_request_ids=[])
+                return TrialResult(task.data.get("score", 0), observed_request_ids=[])
             return Failure("AGENT_TIMEOUT", "agent", "no request before budget expired")
         request = WorkerRequest(
             str(ctx.output_dir), task.instruction, HarnessSpec("mini_swe"), ctx.model, HarnessLimits(30, 5)
@@ -57,7 +57,7 @@ class TimedRunner(AttemptRunner):
                         if isinstance(reply, Failure):
                             return reply
                     if task.data.get("normal"):
-                        return AttemptOutcome(
+                        return TrialResult(
                             task.data.get("score", 0),
                             terminal="ContextLimit",
                             observed_request_ids=bridge.observed_request_ids,
@@ -69,7 +69,7 @@ class TimedRunner(AttemptRunner):
                 return Failure("AGENT_TIMEOUT", "agent", "real Agent deadline expired")
 
 
-class TimedRunnerConfig(AttemptRunnerConfig):
+class TimedRunnerConfig(TrialConfig):
     def build(self):
         return TimedRunner()
 
@@ -88,7 +88,7 @@ def input_state(sid=21, **data):
 
 
 def build(rig, **options):
-    return rig.build(runner_cfg=TimedRunnerConfig(), budgets=Budgets(attempt=10, agent=2, request=5), **options)
+    return rig.build(trial_cfg=TimedRunnerConfig(), budgets=Budgets(attempt=10, agent=2, request=5), **options)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -174,14 +174,14 @@ def test_timeout_policy_rejects_invalid_traces_and_unrelated_results(tmp_path, r
 @pytest.mark.parametrize("reward", [float("nan"), float("inf"), -float("inf")])
 def test_timeout_reward_must_be_finite(reward):
     with pytest.raises(ValueError, match="finite"):
-        SandboxAgentLoopConfig(timeout_reward=reward)
+        TrialAgentLoopConfig(timeout_reward=reward)
 
 
 def test_outer_attempt_timeout_and_caller_cancel_are_never_recovered(tmp_path):
     async def scenario():
         async with services(tmp_path, r3=True) as rig:
             loop, _ = rig.build(
-                runner_cfg=TimedRunnerConfig(),
+                trial_cfg=TimedRunnerConfig(),
                 budgets=Budgets(attempt=0.5, agent=5, request=5),
                 train_on_timeout=True,
             )
@@ -191,7 +191,7 @@ def test_outer_attempt_timeout_and_caller_cancel_are_never_recovered(tmp_path):
             assert not ObservedState.parts and not await get_store().list_sessions.remote()
 
             loop, _ = rig.build(
-                runner_cfg=TimedRunnerConfig(),
+                trial_cfg=TimedRunnerConfig(),
                 budgets=Budgets(attempt=10, agent=5, request=5),
                 train_on_timeout=True,
             )

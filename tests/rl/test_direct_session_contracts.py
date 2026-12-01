@@ -36,8 +36,8 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig, Budgets, TaskInput
-from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets, TaskInput
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
 
 
 def model_reply():
@@ -56,7 +56,7 @@ def model_reply():
     }
 
 
-class DirectRunner(AttemptRunner):
+class DirectRunner(Trial):
     """A minimal real extension using the documented direct-session contract."""
 
     def __init__(self, selection):
@@ -76,10 +76,10 @@ class DirectRunner(AttemptRunner):
             assert response.status == 200, await response.text()
             reply = await response.json()
         ids = None if self.selection == "server" else [] if self.selection == "empty" else [reply["id"]]
-        return AttemptOutcome(1.0, observed_request_ids=ids)
+        return TrialResult(1.0, observed_request_ids=ids)
 
 
-class DirectRunnerConfig(AttemptRunnerConfig):
+class DirectRunnerConfig(TrialConfig):
     selection: str = "server"
 
     def build(self):
@@ -121,9 +121,9 @@ def test_direct_session_contract(cpu_ray_and_tokenizer, tmp_path, observability,
             try:
                 # Actor import/startup is fixture setup, outside the Attempt budget.
                 await controller.retire_route_sessions.remote([])
-                config = SandboxAgentLoopConfig(
+                config = TrialAgentLoopConfig(
                     hf_checkpoint=cpu_ray_and_tokenizer,
-                    runner_cfg=DirectRunnerConfig(selection=selection),
+                    trial_cfg=DirectRunnerConfig(selection=selection),
                     model_name="test",
                     model_url=url,
                     work_dir=tmp_path,

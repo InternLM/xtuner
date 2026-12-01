@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.rl.observability import Attempt, Observation, read_report
+from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 
 
@@ -35,7 +35,7 @@ def test_diagnostic_serialization_preserves_business_exception_and_span_parent(t
 def test_unwritable_journal_does_not_change_business_result(tmp_path, caplog):
     target = tmp_path / "file"
     target.write_text("cannot be a directory")
-    with Attempt(Observation(target, {"session_id": "io-failure"})) as attempt:
+    with TrialObservation(Observation(target, {"session_id": "io-failure"})) as attempt:
         attempt.result = {"status": "completed", "score": 0.0, "error": None}
     assert "observation" in caplog.text.lower()
 
@@ -97,7 +97,7 @@ def test_cli_distinguishes_missing_terminal_from_failure_and_reads_partial_journ
     queued.emit("attempt_started")
     queued.emit("trial_submitted", ray_task_id="queued-task", ray_job_id="job")
     done = Observation(tmp_path, {"run_id": "run", "session_id": "done", "task_key": ["suite", "task"]})
-    with Attempt(done) as attempt:
+    with TrialObservation(done) as attempt:
         with done.phase("agent/run"):
             pass
         attempt.result = {"status": "completed", "score": 0.0, "error": None}

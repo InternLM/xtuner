@@ -9,7 +9,7 @@ import mini_agent as ma
 from mini_agent import Failure
 from pydantic import BaseModel, ConfigDict
 
-from xtuner.v1.rl.mini_agent_loop.attempt import SerializedResourceSpec
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
 
 
 GatewayCluster: TypeAlias = Literal["pbox", "hbox", "dbox"]

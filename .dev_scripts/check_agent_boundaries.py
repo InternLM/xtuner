@@ -55,7 +55,7 @@ for name in graph:
         for dep in reachable(name):
             if dep.split(".")[0] in {"xtuner", "ray", "torch"}:
                 errors.append(f"{name}: worker depends on training runtime: {dep}")
-prefix = "xtuner.v1.rl.mini_agent_loop."
+prefix = "xtuner.v1.rl.agent_loop.trial_agent_loop."
 for name in graph:
     if name.startswith(prefix):
         for dep in reachable(name):
@@ -64,12 +64,12 @@ for name in graph:
 for dep in reachable(prefix + "sandbox.jobs"):
     if dep in {
         prefix + "sandbox.runtime",
-        prefix + "loop",
+        prefix + "trial_agent_loop",
         "xtuner.v1.rl.rollout.controller",
         "xtuner.v1.rl.rollout.trace_store",
     }:
         errors.append(f"Job depends on its owner: {dep}")
-for dep in reachable(prefix + "loop"):
+for dep in reachable(prefix + "trial_agent_loop"):
     if dep.startswith("mini_agent.harnesses") or dep == prefix + "sandbox.client":
         errors.append(f"Loop imports a concrete adapter: {dep}")
 for name in ("xtuner.v1.rl.observability.events", prefix + "observation"):
@@ -77,7 +77,7 @@ for name in ("xtuner.v1.rl.observability.events", prefix + "observation"):
         if dep in {
             prefix + "sandbox.runtime",
             prefix + "sandbox.client",
-            prefix + "loop",
+            prefix + "trial_agent_loop",
             "xtuner.v1.rl.rollout.controller",
             "xtuner.v1.rl.rollout.trace_store",
         }:

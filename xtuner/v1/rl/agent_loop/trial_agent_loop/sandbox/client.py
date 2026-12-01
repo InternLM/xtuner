@@ -14,10 +14,10 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 from mini_agent import Failure, JsonObject, JsonValue
 
-from xtuner.v1.rl.mini_agent_loop.attempt import ResourceSpec
-from xtuner.v1.rl.mini_agent_loop.sandbox.types import GatewayCluster, ResourceHandle, SandboxConfig
-from xtuner.v1.rl.observability import current_observation, observed_phase
-from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, command_status_observation
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import GatewayCluster, ResourceHandle, SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec
+from xtuner.v1.rl.observability import current_observation, observe_phase
+from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, record_command_status
 
 
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
@@ -87,14 +87,14 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
     """Decode bool running and an optional real rc; missing/negative rc stays visible."""
     running, rc = status["running"], status.get("exit_code")
     if type(running) is not bool or (rc is not None and type(rc) is not int):
-        command_status_observation(sandbox_id, command_id, "invalid_status", status)
+        record_command_status(sandbox_id, command_id, "invalid_status", status)
         raise ValueError("invalid command status")
     if not running and rc is None:
-        command_status_observation(sandbox_id, command_id, "not_running_without_exit_code", status)
+        record_command_status(sandbox_id, command_id, "not_running_without_exit_code", status)
     elif not running and rc < 0:
         # Preserve provider timing for unexplained worker exits such
         # as -1; the original value still reaches the job owner.
-        command_status_observation(sandbox_id, command_id, "negative_exit_code", status)
+        record_command_status(sandbox_id, command_id, "negative_exit_code", status)
     return {"running": running, "return_code": rc}
 
 
@@ -147,7 +147,7 @@ class OpenSandboxClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {path}: {type(exc).__name__}")
 
-    @observed_phase("sandbox/create", failure=Failure)
+    @observe_phase("sandbox/create", failure=Failure)
     async def create(
         self,
         *,
@@ -184,7 +184,7 @@ class OpenSandboxClient:
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
         return decode_create_response(resp, op_id)
 
-    @observed_phase("sandbox/ready", failure=Failure)
+    @observe_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
@@ -342,7 +342,7 @@ class HBoxClient(OpenSandboxClient):
     def proxy_headers(self, handle: ResourceHandle) -> dict[str, str]:
         return {**super().proxy_headers(handle), "X-Sandbox-Access-Token": self._access_tokens[handle.id]}
 
-    @observed_phase("sandbox/create", failure=Failure)
+    @observe_phase("sandbox/create", failure=Failure)
     async def create(
         self,
         *,
@@ -426,7 +426,7 @@ class EnvGatewayClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {url}: {type(exc).__name__}")
 
-    @observed_phase("sandbox/create", failure=Failure)
+    @observe_phase("sandbox/create", failure=Failure)
     async def create(
         self,
         *,
@@ -472,7 +472,7 @@ class EnvGatewayClient:
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("CREATE_FAILED", "create", f"{op_id}: invalid create response: {type(exc).__name__}: {exc}")
 
-    @observed_phase("sandbox/ready", failure=Failure)
+    @observe_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):

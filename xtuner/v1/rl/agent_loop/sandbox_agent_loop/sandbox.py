@@ -458,7 +458,7 @@ class DetachedShellEntry:
         entry: EntryRecord,
         pid: int,
     ) -> EntryOutcome:
-        from xtuner.v1.rl.mini_agent_loop.sandbox.process_monitor import observe_process
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.process_monitor import observe_process
 
         reason, rc, details = await observe_process(
             client,

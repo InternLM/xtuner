@@ -9,17 +9,17 @@ from xtuner.v1.rl.agent_loop_manager.disagg_agent_loop_manager import DisaggTask
 from xtuner.v1.rl.agent_loop_manager.disagg_producer import DisaggAsyncProduceStrategyConfig
 from xtuner.v1.rl.agent_loop_manager.producer import AsyncProduceStrategyConfig
 from xtuner.v1.rl.agent_loop_manager.sampler import SamplerConfig
-from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoopConfig
-from xtuner.v1.rl.mini_agent_loop.runner.sandbox import SandboxRunnerConfig
-from xtuner.v1.rl.mini_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
 
 
 @pytest.mark.parametrize("disagg", [False, True])
 @pytest.mark.parametrize("trigger", [-1, 0, 1])
 def test_task_rejects_expired_sandbox_rerollout_before_starting_resources(tmp_path, disagg, trigger):
-    loop = SandboxAgentLoopConfig(
+    loop = TrialAgentLoopConfig(
         hf_checkpoint="unused",
-        runner_cfg=SandboxRunnerConfig(
+        trial_cfg=SandboxTrialConfig(
             sandbox=SandboxConfig(endpoint="http://unused", project="test", credential_file="unused"),
             harness=HarnessSpec("mini_swe"),
         ),
@@ -37,7 +37,7 @@ def test_task_rejects_expired_sandbox_rerollout_before_starting_resources(tmp_pa
         produce_strategy_config=strategy_type(tail_batch_trigger_size=trigger),
     )
     if trigger >= 0:
-        with pytest.raises(ValueError, match="SandboxAgentLoopConfig requires tail_batch_trigger_size=-1"):
+        with pytest.raises(ValueError, match="TrialAgentLoopConfig requires tail_batch_trigger_size=-1"):
             task_type(**options)
     else:
         assert task_type(**options).agent_loop_config is loop

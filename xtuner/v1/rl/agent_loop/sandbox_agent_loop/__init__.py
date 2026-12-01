@@ -1,4 +1,4 @@
-"""Legacy Lagent runtime; native Agents use xtuner.v1.rl.mini_agent_loop."""
+"""Legacy Lagent runtime; native Agents use xtuner.v1.rl.agent_loop.trial_agent_loop."""
 
 from importlib import import_module
 

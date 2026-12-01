@@ -19,7 +19,7 @@ from xtuner.v1.data_proto.rl_data import (
     update_sample_version,
 )
 from xtuner.v1.data_proto.utils import calculate_seq_staleness
-from xtuner.v1.rl.observability import admission
+from xtuner.v1.rl.observability import record_admission_decision
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
     BetweenNode,
@@ -544,13 +544,13 @@ class ReplayBuffer:
             expired_groups_retryable=expired_groups_retryable,
         )
         staleness = max(item.seq_staleness for item in items)
-        admission(
+        record_admission_decision(
             items,
             stage="buffer",
             accepted=status == Status.COMPLETED,
             reason="accepted" if status == Status.COMPLETED else status.value,
         )
-        admission(
+        record_admission_decision(
             [item for item in items if item.status == Status.EXPIRED and item.session_id not in expired_sids],
             stage="expiry",
             accepted=False,
@@ -624,7 +624,7 @@ class ReplayBuffer:
                         token_stale_threshold=token_stale_thresholds.get(task_name),
                         expired_groups_retryable=retryable,
                     )
-                    admission(
+                    record_admission_decision(
                         [
                             item
                             for item in record.item

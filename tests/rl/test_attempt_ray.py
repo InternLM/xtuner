@@ -11,18 +11,18 @@ import ray
 from mini_agent import ModelSettings, SequenceLimits
 from ray.util import get_current_placement_group
 
-from xtuner.v1.rl.mini_agent_loop.attempt import (
-    AttemptCtx,
-    AttemptOutcome,
-    AttemptRunner,
-    AttemptRunnerConfig,
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     Budgets,
     TaskInput,
+    Trial,
+    TrialConfig,
+    TrialContext,
+    TrialResult,
 )
-from xtuner.v1.rl.mini_agent_loop.execution import start_trial
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.execution import start_trial
 
 
-class RecordingRunner(AttemptRunner):
+class RecordingRunner(Trial):
     def __init__(self, mode):
         self.mode = mode
 
@@ -44,13 +44,13 @@ class RecordingRunner(AttemptRunner):
         try:
             if self.mode == "wait":
                 await asyncio.Event().wait()
-            return AttemptOutcome(0.5, observed_request_ids=["server-turn"])
+            return TrialResult(0.5, observed_request_ids=["server-turn"])
         finally:
             await asyncio.sleep(0.2)
             (ctx.output_dir / "cleaned").write_text(task.instruction)
 
 
-class RecordingConfig(AttemptRunnerConfig):
+class RecordingConfig(TrialConfig):
     mode: str = "complete"
 
     def build(self):
@@ -76,7 +76,7 @@ def cpu_ray():
 
 
 def context(path):
-    return AttemptCtx(
+    return TrialContext(
         "attempt-1",
         path,
         Budgets(attempt=10),
@@ -94,7 +94,7 @@ def test_full_attempt_runs_on_independent_cpu_worker(cpu_ray, tmp_path):
             dispatch_mode="ray_task",
             trial_cpus=0.5,
         )
-        assert outcome == AttemptOutcome(0.5, observed_request_ids=["server-turn"])
+        assert outcome == TrialResult(0.5, observed_request_ids=["server-turn"])
         info = json.loads((tmp_path / "started.json").read_text())
         assert info["pid"] != os.getpid()
         assert info["gpus"] == []

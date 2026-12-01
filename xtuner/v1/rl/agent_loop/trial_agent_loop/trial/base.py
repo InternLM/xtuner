@@ -12,7 +12,7 @@ import mini_agent as ma
 from mini_agent import JsonObject
 from pydantic import BaseModel, ConfigDict, Field
 
-from xtuner.v1.rl.observability import observed_phase
+from xtuner.v1.rl.observability import observe_phase
 
 
 if TYPE_CHECKING:
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 Failure = ma.Failure
 TaskKey: TypeAlias = tuple[str, str]
-AttemptTerminal: TypeAlias = ma.TerminalStatus | Literal["AgentTimeout"]
+TrialTerminal: TypeAlias = ma.TerminalStatus | Literal["AgentTimeout"]
 
 
 class SerializedResourceSpec(TypedDict, total=False):
@@ -31,7 +31,7 @@ class SerializedResourceSpec(TypedDict, total=False):
 
 
 class ResourceSpec(BaseModel):
-    """SandboxRunner 与 HarborRunner 共用的统一数值资源规格（由 Pydantic 原生校验正数）。"""
+    """SandboxTrial 与 HarborTrialAdapter 共用的统一数值资源规格（由 Pydantic 原生校验正数）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     cpus: int | None = Field(default=None, gt=0)  # 逻辑 CPU 核数（如 1 / 2 / 4）
@@ -110,14 +110,14 @@ class Budgets:
 
 
 @dataclass(frozen=True)
-class AttemptCtx:
+class TrialContext:
     session_id: str
     output_dir: Path
     budgets: Budgets
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
 
-    @observed_phase("model/settle")
+    @observe_phase("model/settle")
     async def finish_session(self) -> None:
         # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
         try:
@@ -128,20 +128,20 @@ class AttemptCtx:
 
 
 @dataclass(frozen=True)
-class AttemptOutcome:
+class TrialResult:
     score: float
-    terminal: AttemptTerminal = "Submitted"
+    terminal: TrialTerminal = "Submitted"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
 
 
-class AttemptRunner(ABC):
-    """单次尝试执行器抽象基类：由 AttemptRunnerConfig.build() 在本地或 CPU Ray task 的事件循环内构造。"""
+class Trial(ABC):
+    """单次尝试执行器抽象基类：由 TrialConfig.build() 在本地或 CPU Ray task 的事件循环内构造。"""
 
     @abstractmethod
-    async def run(self, task: TaskInput, ctx: AttemptCtx) -> AttemptOutcome | Failure: ...
+    async def run(self, task: TaskInput, ctx: TrialContext) -> TrialResult | Failure: ...
 
 
-class AttemptRunnerConfig(ABC, BaseModel):
+class TrialConfig(ABC, BaseModel):
     """沿用 XTuner 惯例的 Config.build() 抽象基类：纯声明式 Pydantic 配置，支持 Ray 序列化与统一资源策略。"""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
@@ -151,4 +151,4 @@ class AttemptRunnerConfig(ABC, BaseModel):
         return resolve_resources(task_resources, self.default_resources)
 
     @abstractmethod
-    def build(self) -> AttemptRunner: ...
+    def build(self) -> Trial: ...

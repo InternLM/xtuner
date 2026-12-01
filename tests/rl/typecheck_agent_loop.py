@@ -7,12 +7,12 @@ from ray import ObjectRef
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopActor, AgentLoopSpec, RouterAgentLoop
 from xtuner.v1.rl.agent_loop.single_turn_agent_loop import SingleTurnAgentLoopConfig
-from xtuner.v1.rl.mini_agent_loop.loop import SandboxAgentLoop, SandboxAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoop, TrialAgentLoopConfig
 
 
 async def sample_contracts(
     state: RolloutState,
-    sandbox: SandboxAgentLoop,
+    sandbox: TrialAgentLoop,
     segmented_router: RouterAgentLoop[list[RolloutState]],
     scalar_router: RouterAgentLoop[RolloutState],
     segmented_actor: AgentLoopActor[list[RolloutState]],
@@ -27,6 +27,6 @@ async def sample_contracts(
     assert_type(await sandbox.generate_group([state]), list[RolloutState])
 
 
-def build_contracts(sandbox: SandboxAgentLoopConfig, scalar: SingleTurnAgentLoopConfig) -> None:
+def build_contracts(sandbox: TrialAgentLoopConfig, scalar: SingleTurnAgentLoopConfig) -> None:
     assert_type(sandbox.build(None), AgentLoopSpec[list[RolloutState]])
     assert_type(scalar.build(None), AgentLoopSpec[RolloutState])

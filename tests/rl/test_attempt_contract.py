@@ -2,7 +2,7 @@
 
 import json
 
-from xtuner.v1.rl.mini_agent_loop.attempt import ResourceSpec, TaskInput, resolve_resources
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, TaskInput, resolve_resources
 
 
 def test_native_loop_import_does_not_load_legacy_runtime():
@@ -13,7 +13,7 @@ def test_native_loop_import_does_not_load_legacy_runtime():
         [
             sys.executable,
             "-c",
-            "import sys; import xtuner.v1.rl.mini_agent_loop.loop; "
+            "import sys; import xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop; "
             "assert not any(name.startswith(('lagent', 'xtuner.v1.rl.agent_loop.sandbox_agent_loop')) "
             "for name in sys.modules)",
         ],

@@ -24,9 +24,9 @@ from test_session_finish_integration import (  # noqa: F401
     session_actor,
 )
 
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptCtx, Budgets, ResourceSpec
-from xtuner.v1.rl.mini_agent_loop.sandbox.runtime import SandboxRuntime
-from xtuner.v1.rl.mini_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, ResourceSpec
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
 
 
 @pytest.mark.parametrize("model_budget", [None, 6])
@@ -111,7 +111,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(  # noqa: F81
             workspace.mkdir()
             try:
                 async with TestServer(proxy_app) as routed, platform_server(platform) as endpoint:
-                    ctx = AttemptCtx(
+                    ctx = TrialContext(
                         "paused-model",
                         tmp_path / "attempt",
                         Budgets(attempt=25, agent=20, request=1, model_request=model_budget, cleanup=3),

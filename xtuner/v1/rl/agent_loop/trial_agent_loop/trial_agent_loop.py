@@ -14,23 +14,23 @@ from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
-from xtuner.v1.rl.judger import Judger
-from xtuner.v1.rl.mini_agent_loop.attempt import (
-    AttemptCtx,
-    AttemptOutcome,
-    AttemptRunnerConfig,
-    AttemptTerminal,
+from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial, record_execution_result
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     Budgets,
     SerializedTaskInput,
     TaskInput,
+    TrialConfig,
+    TrialContext,
+    TrialResult,
+    TrialTerminal,
 )
-from xtuner.v1.rl.mini_agent_loop.observation import execution_result, observe_attempt
-from xtuner.v1.rl.observability import admission, current_observation, observed_phase
+from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.observability import current_observation, observe_phase, record_admission_decision
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 
-from .execution import execute_attempt
+from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
@@ -45,8 +45,8 @@ class TraceData(TypedDict):
     finish_reason: Literal["stop", "length"]
 
 
-class SandboxAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
-    """在既有 AgentLoopConfig 上增补声明式 runner_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
+class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
+    """在既有 AgentLoopConfig 上增补声明式 trial_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
 
     requires_rollout_proxy: bool = True
     mode: Literal["train", "eval"] = "train"
@@ -57,7 +57,7 @@ class SandboxAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
-    runner_cfg: AttemptRunnerConfig
+    trial_cfg: TrialConfig
     model_name: str
     model_url: str
     model_api_key_file: str | None = None
@@ -76,16 +76,16 @@ class SandboxAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
         rollout_controller: RolloutControllerProxy | None = None,
         judger: Judger | None = None,
         logger: Logger | None = None,
-    ) -> SandboxAgentLoop:
-        return SandboxAgentLoop(self, rollout_controller, judger, logger)
+    ) -> TrialAgentLoop:
+        return TrialAgentLoop(self, rollout_controller, judger, logger)
 
 
-class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
+class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     """返回一次 Attempt 的全部分段，接管并发、总超时、会话结算及真实轨迹组装。"""
 
     def __init__(
         self,
-        config: SandboxAgentLoopConfig,
+        config: TrialAgentLoopConfig,
         rollout_ctl: RolloutControllerProxy | None,
         judger: Judger | None = None,
         logger: Logger | None = None,
@@ -98,12 +98,12 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             logger,
             enable_batch_judge=config.enable_batch_judge,
         )
-        self.config: SandboxAgentLoopConfig = config
+        self.config: TrialAgentLoopConfig = config
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
         self.trace_store = get_store()
         # 此处只保存声明式配置；每次 Trial 在实际执行进程的事件循环内构建 Runner/client。
 
-    @observe_attempt
+    @observe_trial
     async def generate_sample(
         self,
         rollout_state: RolloutState,
@@ -111,7 +111,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
         enable_partial_rollout: bool = False,
     ) -> list[RolloutState]:
         if rollout_state.session_id is None:
-            raise ValueError("SandboxAgentLoop requires session_id")
+            raise ValueError("TrialAgentLoop requires session_id")
         async with self._semaphore:
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
             task: TaskInput = TaskInput.from_dict(raw_task)
@@ -123,7 +123,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             rollout_state.sample_params = params
 
             sampling_cfg: dict = params.model_dump()
-            ctx = AttemptCtx(
+            ctx = TrialContext(
                 session_id=sid,
                 output_dir=self.config.work_dir / "attempts" / sid,
                 budgets=self.config.budgets,
@@ -143,8 +143,8 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             training_result: list[RolloutState] | Failure = []
             try:
                 try:
-                    execution_outcome = await execute_attempt(
-                        self.config.runner_cfg,
+                    execution_outcome = await execute_trial(
+                        self.config.trial_cfg,
                         task,
                         ctx,
                         dispatch_mode=self.config.dispatch_mode,
@@ -152,7 +152,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     )
                     # Execution owns model settlement (including route retirement).
                     # Record its original score before training conversion can fail.
-                    execution_result(execution_outcome)
+                    record_execution_result(execution_outcome)
                     training_result = await self._build_rollout_states(rollout_state, execution_outcome)
                 finally:
                     # A completed list owns its R3 refs before this first release
@@ -160,9 +160,11 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     await await_owned_operation(self.trace_store.release_sessions.remote([sid]))
 
                 if isinstance(training_result, Failure):
-                    apply_attempt_failure(rollout_state, training_result)
+                    apply_trial_failure(rollout_state, training_result)
                     if self.config.mode == "train":
-                        admission([rollout_state], stage="trace", accepted=False, reason=training_result.code)
+                        record_admission_decision(
+                            [rollout_state], stage="trace", accepted=False, reason=training_result.code
+                        )
                     if training_result.code == "RESOURCE_RATE_LIMITED":
                         # Trial and Store are settled; keep the original slot
                         # during cooldown to avoid flooding resource creation.
@@ -174,7 +176,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 assert training_result, "successful Attempt must export at least one training segment"
                 if self.config.mode == "train":
                     if isinstance(execution_outcome, Failure):
-                        admission(
+                        record_admission_decision(
                             training_result,
                             stage="timeout",
                             accepted=True,
@@ -182,7 +184,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                             training_score=self.config.timeout_reward,
                             execution_failure=asdict(execution_outcome),
                         )
-                    admission(training_result, stage="trace", accepted=True, reason="accepted")
+                    record_admission_decision(training_result, stage="trace", accepted=True, reason="accepted")
                 return training_result
             except BaseException:
                 # Until return, this layer owns the complete list, including when
@@ -193,7 +195,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 raise
 
     async def _build_rollout_states(
-        self, state: RolloutState, execution_outcome: AttemptOutcome | Failure
+        self, state: RolloutState, execution_outcome: TrialResult | Failure
     ) -> list[RolloutState] | Failure:
         # Evaluation consumes execution truth, independently of training traces,
         # pack limits and timeout reward policy. Settlement and Store cleanup are shared.
@@ -214,7 +216,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             timeout_failure = execution_outcome
             score = self.config.timeout_reward
-            terminal: AttemptTerminal = "AgentTimeout"
+            terminal: TrialTerminal = "AgentTimeout"
             request_ids = None  # Only server-committed requests; never invent client observations.
         else:
             score = execution_outcome.score
@@ -231,7 +233,9 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 span.fail(exported)
         if isinstance(exported, Failure):
             if timeout_failure is not None:
-                admission([state], stage="timeout", accepted=False, reason=exported.code, detail=exported.detail)
+                record_admission_decision(
+                    [state], stage="timeout", accepted=False, reason=exported.code, detail=exported.detail
+                )
                 return timeout_failure
             return exported
         if observation:
@@ -255,7 +259,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             timeout_failure=timeout_failure,
         )
         if isinstance(parts, Failure) and timeout_failure is not None:
-            admission([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
+            record_admission_decision([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
             return timeout_failure
         return parts
 
@@ -291,13 +295,13 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             if self.config.mode == "eval":
                 handed_off = True
                 return samples
-            samples = await self._retain_trainable_attempts(samples)
+            samples = await self._retain_trainable_trials(samples)
             if self.judger is not None and self.enable_batch_judge and get_group_status(samples) == Status.COMPLETED:
                 samples = await self.run_judger(samples)
             samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
             samples = await self._teacher_scorer.on_group_ready(samples)
             # Postprocessing can fail or filter a previously trainable Attempt.
-            samples = await self._retain_trainable_attempts(samples)
+            samples = await self._retain_trainable_trials(samples)
             samples = await self._filter_training_group(samples)
             handed_off = True
             return samples
@@ -305,8 +309,8 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             if not handed_off:
                 await await_owned_operation(release_and_discard_rollout_groups([rollout_state, owned]))
 
-    @observed_phase("admission/sample", states=True)
-    async def _retain_trainable_attempts(self, samples: list[RolloutState]) -> list[RolloutState]:
+    @observe_phase("admission/sample", states=True)
+    async def _retain_trainable_trials(self, samples: list[RolloutState]) -> list[RolloutState]:
         """Keep complete SIDs with supervision; retain terminal placeholders when none survive."""
         by_session: dict[int, list[RolloutState]] = {}
         for sample in samples:
@@ -319,7 +323,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
         for parts in by_session.values():
             first = parts[0]
             if any(part.status != Status.COMPLETED for part in parts):
-                admission(
+                record_admission_decision(
                     parts,
                     stage="group",
                     accepted=False,
@@ -328,10 +332,10 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 rejected.extend(parts)
                 continue
             if not any(part.train_meta.supervised_tokens > 0 for part in parts):
-                admission(parts, stage="group", accepted=False, reason="no_supervised_tokens")
+                record_admission_decision(parts, stage="group", accepted=False, reason="no_supervised_tokens")
                 rejected.extend(parts)
                 continue
-            admission(parts, stage="sample", accepted=True, reason="accepted")
+            record_admission_decision(parts, stage="sample", accepted=True, reason="accepted")
             kept.extend(part for part in parts if part.train_meta.supervised_tokens > 0)
             unsupervised.extend(part for part in parts if part.train_meta.supervised_tokens == 0)
 
@@ -344,7 +348,7 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             discard_rollout_state(part)
         return kept
 
-    @observed_phase("admission/group", states=True)
+    @observe_phase("admission/group", states=True)
     async def _filter_training_group(self, samples: list[RolloutState]) -> list[RolloutState]:
         """Check group policy after member filtering and all score/state changes."""
         if get_group_status(samples) != Status.COMPLETED:
@@ -355,12 +359,12 @@ class SandboxAgentLoop(BaseAgentLoop[list[RolloutState]]):
             assert sample.session_id is not None
             attempts.setdefault(sample.session_id, sample)
         if len(attempts) < self.config.min_valid_attempts:
-            admission(samples, stage="group", accepted=False, reason="too_few_attempts")
+            record_admission_decision(samples, stage="group", accepted=False, reason="too_few_attempts")
             return await _discard_training_group(samples)
         if self.config.require_reward_variation and len({part.reward["score"] for part in attempts.values()}) < 2:
-            admission(samples, stage="group", accepted=False, reason="same_reward")
+            record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
             return await _discard_training_group(samples)
-        admission(samples, stage="group", accepted=True, reason="accepted")
+        record_admission_decision(samples, stage="group", accepted=True, reason="accepted")
         return samples
 
 
@@ -369,7 +373,7 @@ def materialize_training_segments(
     exported: list[TraceData],
     *,
     score: float,
-    terminal: AttemptTerminal,
+    terminal: TrialTerminal,
     pack: int,
     timeout_failure: Failure | None = None,
 ) -> list[RolloutState] | Failure:
@@ -419,7 +423,7 @@ def materialize_training_segments(
         raise
 
 
-def apply_attempt_failure(state: RolloutState, failure: Failure) -> None:
+def apply_trial_failure(state: RolloutState, failure: Failure) -> None:
     """A Failure has no score; retain its cause separately from legal zero rewards."""
     state.status = Status.FAILED
     state.reward = None

@@ -3,10 +3,10 @@
 import asyncio
 from pathlib import Path
 
-from xtuner.v1.rl.mini_agent_loop.attempt import AttemptOutcome, AttemptRunner, AttemptRunnerConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig
 
 
-class SignalTrial(AttemptRunner):
+class SignalTrial(Trial):
     async def run(self, task, ctx):
         Path(task.data["started"]).write_text("ready")
         try:
@@ -15,9 +15,9 @@ class SignalTrial(AttemptRunner):
             Path(task.data["closing"]).write_text("closing")
             await asyncio.sleep(0.4)
             Path(task.data["cleaned"]).write_text("original Trial finally completed")
-        return AttemptOutcome(1)
+        return TrialResult(1)
 
 
-class SignalTrialConfig(AttemptRunnerConfig):
+class SignalTrialConfig(TrialConfig):
     def build(self):
         return SignalTrial()

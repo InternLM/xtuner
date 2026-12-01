@@ -118,7 +118,7 @@ def observe_sandbox_http(fn):
     return run
 
 
-def command_status_observation(sandbox_id, command_id, kind, status):
+def record_command_status(sandbox_id, command_id, kind, status):
     observation = current_observation()
     if observation is None:
         return
