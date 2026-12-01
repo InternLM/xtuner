@@ -277,7 +277,12 @@ class OpenSandboxClient:
             return Failure("SERVICE_NOT_READY", "service", str(exc))
         if raw_ep.startswith("/"):
             return urljoin(self.base_url + "/", raw_ep)
-        return raw_ep if "://" in raw_ep else f"{urlsplit(self.base_url).scheme}://{raw_ep}"
+        scheme = urlsplit(self.base_url).scheme
+        # HBox's bare Pod IP ports serve plain HTTP; TLS belongs to its control
+        # and proxy URLs. An explicit scheme or proxy path keeps its own protocol.
+        if self.cfg.platform == "hbox" and "/" not in raw_ep:
+            scheme = "http"
+        return raw_ep if "://" in raw_ep else f"{scheme}://{raw_ep}"
 
     async def upload(self, handle: ResourceHandle, path: str, content: bytes, *, timeout: float) -> Failure | None:
         resp = await self._req(
