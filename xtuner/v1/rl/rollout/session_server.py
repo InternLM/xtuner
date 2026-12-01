@@ -1028,6 +1028,7 @@ class SessionServer:
         drops = {
             "output_token_logprobs": not orig_return_logprob,
             "output_ids": not orig_return_token_ids,
+            "prompt_token_ids": not orig_return_token_ids,
             "routed_experts": not orig_return_routed_experts,
         }
 
@@ -1274,7 +1275,8 @@ class SessionServer:
                         try:
                             current_block["input"] = json.loads(raw) if raw else {}
                         except json.JSONDecodeError:
-                            current_block["input"] = {}
+                            # Keep truncated arguments so trace keys match the agent transcript.
+                            current_block["input"] = raw
                     content_blocks.append(current_block)
                     current_block = None
 
