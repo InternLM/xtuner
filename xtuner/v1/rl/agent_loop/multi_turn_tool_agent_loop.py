@@ -522,7 +522,7 @@ class MultiTurnToolAgentLoop(AgentLoop):
                 tail_num_tokens=buf.tail_num_tokens,
             )
             if self._fmt.name == "qwen35_vl" and state.position_ids is not None and state.position_ids.ndim == 3:
-                assert state.mm_info is not None and self.processor is not None
+                assert state.mm_info is not None and self.processor is not None and self._image_token_id is not None
                 image_grid = state.mm_info.get("image_grid_thw")
                 state.position_ids = get_rope_index_3(
                     torch.tensor([state.input_ids[:-1]]),
