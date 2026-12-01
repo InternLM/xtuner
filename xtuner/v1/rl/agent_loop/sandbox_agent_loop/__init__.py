@@ -1,83 +1,49 @@
-"""Public config surface for RL task rollout.
+"""Legacy Lagent runtime; native Agents use xtuner.v1.rl.mini_agent_loop."""
 
-This module keeps project configs readable:
-
-    from xtuner.v1.rl.agent_loop.sandbox_agent_loop import Runner, SandboxStage
-
-    runner = dict(type=Runner, infer=dict(type=SandboxStage, ...), validate=...)
-"""
-
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop import (
-    AgentInSandboxLoop,
-    AgentInSandboxLoopConfig,
-)
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.hooks import (
-    DownloadHook,
-    ExecHook,
-    InstallLagent,
-    ParseJudgerStdout,
-    PickAgent,
-    ReadFileHook,
-    RunAgentInstallDeps,
-    UploadAgentConfigSource,
-    UploadChosenAgent,
-    UploadHook,
-)
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.judger import Judger
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.runner import Runner
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.sandbox import (
-    DetachedShellEntry,
-    DiagnosticFile,
-    EntryCapture,
-    EntryDiagnostics,
-    EntryFailurePolicy,
-    Hook,
-    SandboxPool,
-    SandboxStage,
-    ShellEntry,
-)
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import (
-    AgentRolloutItem,
-    AgentSpec,
-    RolloutError,
-    RolloutStatus,
-    SandboxSpec,
-    StageRecord,
-    StageResult,
-    StageStatus,
-)
+from importlib import import_module
 
 
-__all__ = [
-    "AgentInSandboxLoop",
-    "AgentInSandboxLoopConfig",
-    "AgentSpec",
-    "AgentRolloutItem",
-    "DiagnosticFile",
-    "DetachedShellEntry",
-    "DownloadHook",
-    "EntryDiagnostics",
-    "EntryCapture",
-    "EntryFailurePolicy",
-    "ExecHook",
-    "Hook",
-    "InstallLagent",
-    "Judger",
-    "ParseJudgerStdout",
-    "PickAgent",
-    "ReadFileHook",
-    "RolloutError",
-    "RolloutStatus",
-    "RunAgentInstallDeps",
-    "Runner",
-    "SandboxPool",
-    "SandboxSpec",
-    "SandboxStage",
-    "ShellEntry",
-    "StageRecord",
-    "StageResult",
-    "StageStatus",
-    "UploadAgentConfigSource",
-    "UploadChosenAgent",
-    "UploadHook",
-]
+_EXPORTS = {
+    "AgentInSandboxLoop": "agent_in_sandbox_loop",
+    "AgentInSandboxLoopConfig": "agent_in_sandbox_loop",
+    "BackgroundShellEntry": "background_entry",
+    "DownloadHook": "hooks",
+    "ExecHook": "hooks",
+    "InstallLagent": "hooks",
+    "ParseJudgerStdout": "hooks",
+    "PickAgent": "hooks",
+    "ReadFileHook": "hooks",
+    "RunAgentInstallDeps": "hooks",
+    "UploadAgentConfigSource": "hooks",
+    "UploadChosenAgent": "hooks",
+    "UploadHook": "hooks",
+    "Judger": "judger",
+    "Runner": "runner",
+    "DetachedShellEntry": "sandbox",
+    "DiagnosticFile": "sandbox",
+    "EntryCapture": "sandbox",
+    "EntryDiagnostics": "sandbox",
+    "EntryFailurePolicy": "sandbox",
+    "Hook": "sandbox",
+    "SandboxPool": "sandbox",
+    "SandboxStage": "sandbox",
+    "ShellEntry": "sandbox",
+    "AgentRolloutItem": "schemas",
+    "AgentSpec": "schemas",
+    "RolloutError": "schemas",
+    "RolloutStatus": "schemas",
+    "SandboxSpec": "schemas",
+    "StageRecord": "schemas",
+    "StageResult": "schemas",
+    "StageStatus": "schemas",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(name)
+    value = getattr(import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value

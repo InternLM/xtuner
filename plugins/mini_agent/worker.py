@@ -1,0 +1,158 @@
+"""One process owns one Harness, its bridge and all tool descendants."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import traceback
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .async_utils import run_with_signals
+from .harness_api import HarnessAdapter, HarnessContext, Invocation, ProcessOutput, restricted_argv
+from .observability import observe_worker, phase, worker_metrics
+from .protocol import AgentReport, Failure, WorkerRequest, encode_worker_result
+
+
+if TYPE_CHECKING:
+    from .bridge import SessionBridge
+
+
+def load_harness(module_or_name: str) -> HarnessAdapter:
+    from .harnesses.registry import HARNESSES
+
+    if module_or_name not in HARNESSES:
+        raise ValueError(f"Unknown Harness: {module_or_name!r}; register a built-in key explicitly")
+    return HARNESSES[module_or_name]
+
+
+async def check_tool_environment(
+    req: WorkerRequest,
+    ctx: HarnessContext,
+    bridge: SessionBridge,
+    work_dir: Path,
+) -> Failure | None:
+    """Reject invalid tool identity/workspace before generating any on-policy text."""
+    from .process_tree import run_process_tree
+
+    if req.tool_user is not None:
+        # Infrastructure must work before the first generation. Otherwise a
+        # missing identity/launcher would look like repeated on-policy tool errors.
+        check = Invocation(
+            restricted_argv(req.tool_user, req.tool_env, ("/bin/sh", "-c", "test -w .")),
+            ctx.workspace,
+            {**os.environ, **ctx.env},
+        )
+        checked = await run_process_tree(check, bridge.crash_signal, stderr_log=work_dir / "tool-user.stderr")
+        if isinstance(checked, Failure):
+            return checked
+        if checked.exit_code != 0:
+            return Failure("TOOL_USER_INVALID", "prepare", checked.stderr.decode(errors="replace")[-2000:])
+    return None
+
+
+def diagnose_harness_outcome(report: AgentReport | Failure, proc_out: ProcessOutput) -> AgentReport | Failure:
+    """Keep the real child exit/stderr even when no complete report was written."""
+    if isinstance(report, Failure):
+        detail = (
+            f"{report.detail}; harness_exit={proc_out.exit_code}\n"
+            f"stderr_tail:\n{proc_out.stderr.decode(errors='replace')[-2000:]}\n"
+            f"stdout_tail:\n{proc_out.stdout.decode(errors='replace')[-2000:]}"
+        )
+        return Failure(report.code, report.phase, detail)
+    return report
+
+
+async def _run_harness_in_bridge(
+    adapter: HarnessAdapter, req: WorkerRequest, ctx: HarnessContext, bridge: SessionBridge, work_dir: Path
+) -> AgentReport | Failure:
+    from .process_tree import AgentStopUnconfirmed, run_process_tree
+
+    environment_error = await check_tool_environment(req, ctx, bridge, work_dir)
+    if environment_error is not None:
+        return environment_error
+
+    with phase("worker/harness/prepare"):
+        invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
+    if isinstance(invocation, Failure):
+        return invocation
+    try:
+        proc_out = await run_process_tree(invocation, bridge.crash_signal, stderr_log=work_dir / "harness.stderr")
+    except AgentStopUnconfirmed as exc:
+        return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
+    if isinstance(proc_out, Failure):
+        return proc_out
+    return diagnose_harness_outcome(bridge.finalize_report(adapter.interpret(proc_out, ctx)), proc_out)
+
+
+def publish_worker_result(result: AgentReport | Failure, result_file: Path) -> None:
+    """Publish the core envelope and optional telemetry atomically after cleanup.
+
+    Readers must never see a partial JSON document. Observation metadata keeps
+    its existing optional status; it cannot change the business score/report.
+    """
+    payload = encode_worker_result(result)
+    observation = worker_metrics()
+    if observation is not None:
+        payload = json.dumps({**json.loads(payload), "observation": observation}).encode()
+    tmp = result_file.with_suffix(".tmp")
+    tmp.write_bytes(payload)
+    tmp.replace(result_file)
+
+
+@observe_worker
+async def run_worker(request_file: Path, result_file: Path) -> None:
+    from .bridge import SessionBridge
+
+    req: WorkerRequest = WorkerRequest.from_json(request_file.read_text())
+    adapter: HarnessAdapter = load_harness(req.harness.module)
+
+    result: AgentReport | Failure
+    if req.limits.agent_seconds <= 0:
+        result = Failure("AGENT_TIMEOUT", "prepare", "budget exhausted before launch")
+    else:
+        work_dir: Path = result_file.parent / "work"
+        work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        async with SessionBridge(req, adapter.protocol) as bridge:
+            ctx = HarnessContext(
+                workspace=req.workspace,
+                instruction=req.instruction,
+                bridge_url=bridge.url,
+                bridge_token=bridge.token,
+                work_dir=work_dir,
+                model=req.model,
+                limits=req.limits,
+                tool_user=req.tool_user,
+                tool_env=dict(req.tool_env),
+                env=dict(req.harness.env),
+            )
+            try:
+                # 一次超时覆盖准备和整个多轮 Harness；请求次数不会重置 Agent 预算。
+                async with asyncio.timeout(req.limits.agent_seconds):
+                    result = await _run_harness_in_bridge(adapter, req, ctx, bridge, work_dir)
+            except TimeoutError:
+                result = Failure("AGENT_TIMEOUT", "harness", "agent execution timed out")
+
+        bridge.raise_if_crashed()
+
+    publish_worker_result(result, result_file)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--result", type=Path, required=True)
+    parser.add_argument("--fatal", type=Path, required=True)
+    args = parser.parse_args()
+
+    try:
+        run_with_signals(run_worker(args.request, args.result))
+    except Exception:
+        args.fatal.write_text(traceback.format_exc())
+        raise
+
+
+if __name__ == "__main__":
+    main()

@@ -848,6 +848,10 @@ class RolloutWorker(SingleAcceleratorWorker):
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,
+                observation_dir=str(self.config.worker_log_dir / "observability")
+                if self.config.cross_weight_update_rollout is not None
+                else None,
+                run_id=self.config.model_name,
             )
         )
         self.session_server_url = ray.get(

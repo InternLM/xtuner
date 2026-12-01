@@ -1,6 +1,6 @@
 import atexit
+import os
 import signal
-import subprocess
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional, cast
 
@@ -115,8 +115,12 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
 
 
 def close_ray():
-    """Clean up the ray resource."""
-    # 1. Shutdown ray if initialized
+    """Disconnect this driver from Ray.
+
+    Ray shuts down a node created by this driver and only disconnects an
+    attaching driver. A host-wide stop would also terminate unrelated jobs
+    and CPU Trial workers.
+    """
     try:
         if ray.is_initialized():
             ray.shutdown()
@@ -124,22 +128,15 @@ def close_ray():
     except Exception as e:
         logger.warning(f"Error during ray.shutdown(): {e}")
 
-    # 2. Stop ray launched by CLI
-    try:
-        result = subprocess.run(["ray", "stop", "--force"], capture_output=True, text=True, timeout=10)
-        if result.returncode != 0:
-            logger.warning(f"Ray stop failed: {result.stderr}")
-    except Exception as e:
-        logger.warning(f"Error stopping ray cluster: {e}")
-
 
 def register_cleanup():
     """Register cleanup handlers for Ray on exit and signals."""
     _cleaned = False
+    owner_pid = os.getpid()
 
     def cleanup_once():
         nonlocal _cleaned
-        if not _cleaned:
+        if os.getpid() == owner_pid and not _cleaned:
             _cleaned = True
             close_ray()
 

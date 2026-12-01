@@ -25,7 +25,7 @@ from .worker import (
     RolloutConfig,
     get_rollout_worker_base_cls,
 )
-from .worker_registry import RolloutWorkerRegistry, WorkerLifecycleState
+from .worker_registry import RolloutWorkerRegistry, WorkerLifecycleState, WorkerSnapshot
 
 
 @dataclass
@@ -304,6 +304,26 @@ class RolloutController:
     def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
         self._broadcast_to_workers("onload_kvcache", target_state)
 
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire routing, then drain the original leases on every SessionServer.
+
+        This actor already runs async generation/recovery methods. Keeping the
+        drain asynchronous lets the existing weight barrier certify known
+        forwarding timeouts while an Attempt is waiting for its session.
+        """
+        try:
+            async with asyncio.timeout(timeout):
+                self.retire_route_sessions([session_id])
+                servers = await asyncio.gather(
+                    *(actor.get_session_server.remote() for actor in self.registry.all_actors())
+                )
+                servers = [server for server in servers if server is not None]
+                if not servers:
+                    raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
+                await asyncio.gather(*(server.finish_agent_session.remote(session_id, timeout) for server in servers))
+        except TimeoutError:
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
         attempt."""
@@ -344,10 +364,50 @@ class RolloutController:
             [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
             timeout=settings.freeze_timeout,
         )
-        ray.get(
-            [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
-            timeout=settings.drain_timeout + settings.freeze_timeout,
+        try:
+            ray.get(
+                [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
+                timeout=settings.drain_timeout + settings.freeze_timeout,
+            )
+        except Exception:
+            if not self._recover_http_timeouts(barrier, workers, settings):
+                raise
+            ray.get(
+                [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
+                timeout=settings.drain_timeout + settings.freeze_timeout,
+            )
+
+    def _recover_http_timeouts(
+        self, barrier: RequestBarrier, workers: tuple[WorkerSnapshot, ...], settings: CrossWeightUpdateRolloutConfig
+    ) -> bool:
+        """Reconcile known HTTP failures under the existing fixed-topology barrier."""
+        states = ray.get(
+            [server.request_status.remote() for server in barrier.servers], timeout=settings.freeze_timeout
         )
+        if not any(state["failures"] for state in states) or any(
+            not set(state["failures"]).issubset(state.get("known_forward_timeouts", [])) for state in states
+        ):
+            return False
+        if tuple(worker.session_url for worker in self.registry.active_entrypoints()) != barrier.endpoints:
+            raise RuntimeError("Fixed rollout topology changed before timeout recovery")
+        receipts = ray.get(
+            [worker.actor.sleep_for_timeout_recovery.remote(barrier.epoch) for worker in workers],
+            timeout=600 + settings.freeze_timeout,
+        )
+        if tuple(worker.session_url for worker in self.registry.active_entrypoints()) != barrier.endpoints:
+            raise RuntimeError("Fixed rollout topology changed during timeout recovery")
+        for worker, receipt in zip(workers, receipts):
+            if receipt.get("backend_url") != worker.url or receipt.get("epoch") != barrier.epoch:
+                raise RuntimeError("Backend timeout recovery receipt identity mismatch")
+        ray.get(
+            [
+                server.settle_after_backend_sleep.remote(barrier.epoch, receipt)
+                for server, receipt in zip(barrier.servers, receipts)
+            ],
+            timeout=60 + settings.freeze_timeout,
+        )
+        self.logger.warning(f"HTTP timeout recovery completed under request barrier epoch={barrier.epoch}")
+        return True
 
     def _resume_with_request_barrier(self, model_step: int) -> None:
         if model_step is None:

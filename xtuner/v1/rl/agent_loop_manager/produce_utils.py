@@ -20,6 +20,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
+from xtuner.v1.rl.observability import admission, observed_phase
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -98,8 +99,8 @@ def calculate_stale_threshold(max_staleness: int, sync_weights_interval: int) ->
     return (max_staleness + 1) * sync_weights_interval
 
 
-def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
-    """Reject timeout training when expired rerollout is enabled.
+def check_expired_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
+    """Reject incompatible session reuse before constructing rollout resources.
 
     ``train_on_timeout`` rebuilds a sample from its session's trace-store chain.
     Expired rerollout reuses that ``session_id``, so the exported chain may
@@ -110,7 +111,14 @@ def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_co
         produce_strategy_config (Any): The same task's produce strategy configuration.
     """
     tail_batch_trigger_size = getattr(produce_strategy_config, "tail_batch_trigger_size", -1)
-    if getattr(agent_loop_config, "train_on_timeout", False) and tail_batch_trigger_size >= 0:
+    if tail_batch_trigger_size < 0:
+        return
+    if not getattr(agent_loop_config, "supports_expired_rerollout", True):
+        raise ValueError(
+            f"{type(agent_loop_config).__name__} requires tail_batch_trigger_size=-1: "
+            "each Attempt retires its session_id; expired rerollout cannot reuse it."
+        )
+    if getattr(agent_loop_config, "train_on_timeout", False):
         raise ValueError(
             "train_on_timeout=True cannot be combined with tail_batch_trigger_size >= 0: expired "
             "rerollout reuses the sample's session_id, so a timed-out sample's exported trace may "
@@ -128,7 +136,7 @@ class ShouldContinueFn(Protocol):
 class BaseProduceContext:
     """共卡/非共卡共享的 sample、generate、put 能力。"""
 
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     sampler: Sampler
     replay_buffer: ReplayBuffer
     task_batch_size: int
@@ -224,6 +232,7 @@ class BaseProduceContext:
             raise
         return await await_owned_operation(self.put_generated_group(group))
 
+    @observed_phase("admission/producer", states=True)
     async def put_generated_group(self, group: list[RolloutState]) -> bool:
         produced_tokens = sum(
             item.extra_fields.get(
@@ -252,12 +261,14 @@ class BaseProduceContext:
             validate_rollout_group(group, task_name=self.task_name)
         except ValueError as exc:
             logger.warning(f"Discard invalid generated group for task={self.task_name!r}: {exc}")
+            admission(group, stage="producer", accepted=False, reason="invalid_rollout_fields", detail=str(exc))
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, Status.FAILED, samples=len(group))
             await release_and_discard_rollout_groups([group])
             return False
 
         if initial_status in (Status.FAILED, Status.FILTERED):
+            admission(group, stage="producer", accepted=False, reason=initial_status.value)
             # 失败样本和业务过滤样本都不进入 replay buffer。
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, initial_status, samples=len(group))
@@ -276,6 +287,12 @@ class BaseProduceContext:
         )
         self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
         final_status = get_group_status(group)
+        admission(
+            group,
+            stage="producer",
+            accepted=final_status == Status.COMPLETED,
+            reason="accepted" if final_status == Status.COMPLETED else final_status.value,
+        )
         return final_status == Status.COMPLETED
 
 
@@ -334,7 +351,7 @@ class ProduceBatchResult:
 @dataclass(frozen=True)
 class _TaskRunner:
     task_name: str
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     produce_strategy: Any
     sampler: Sampler
     weight: float = 1.0
