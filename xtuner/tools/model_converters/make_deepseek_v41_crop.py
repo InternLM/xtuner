@@ -1,0 +1,200 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+#!/usr/bin/env python3
+"""Crop the published DeepSeek-V4.1-Flash checkpoint to its first layers for
+single-node validation.
+
+The release has 40 layers and 748 billion parameters; one node cannot train it. This writes a
+directory that holds the first ``--layers`` layers, the embedding, the final norm and the head,
+with a filtered ``model.safetensors.index.json`` and a ``config.json`` with that many layers, so
+that XTuner loads it as an N-layer model, strictly. The weights are taken as they are published
+(FP8 and FP4 with their scales); nothing is dequantized.
+
+``--mode copy`` writes a directory of its own. A shard whose every tensor is kept is copied byte
+for byte (each Engram table of the release has a shard of its own, 94.6 GiB); the kept tensors of
+a shard that mixes them with dropped ones are written into new shards. ``--mode symlink`` only
+links the files of the release and writes the two small files: it takes no space and needs the
+release to stay where it is. The first four layers hold one Engram table, the one of layer 1;
+the second is in layer 14.
+
+Usage::
+
+    python xtuner/tools/model_converters/make_deepseek_v41_crop.py \\
+        --source /path/to/DeepSeek-V4.1-Flash --save /path/to/DeepSeek-V4.1-Flash-4layer --layers 4
+"""
+
+import argparse
+import json
+import re
+import shutil
+from collections import OrderedDict, defaultdict
+from pathlib import Path
+
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+
+INDEX_NAME = "model.safetensors.index.json"
+LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
+TOP_LEVEL_KEYS = ("embed.weight", "norm.weight", "head.weight")
+SHARD_BYTES = 5 * 2**30
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", type=Path, required=True, help="The released checkpoint, read only")
+    parser.add_argument("--save", type=Path, required=True, help="Directory to write the cropped checkpoint")
+    parser.add_argument("--layers", type=int, default=4, help="How many layers to keep, from layer 0")
+    parser.add_argument(
+        "--mode", choices=("copy", "symlink"), default="copy", help="copy writes a directory of its own"
+    )
+    parser.add_argument(
+        "--shard-bytes", type=int, default=SHARD_BYTES, help="Size of the shards that hold extracted tensors"
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite the output directory if it exists")
+    parser.add_argument("--dry-run", action="store_true", help="Only print what would be written")
+    return parser.parse_args()
+
+
+def kept(key: str, layers: int) -> bool:
+    """Whether a released key is one of the first ``layers`` layers, the
+    embedding, the norm or the head."""
+    match = LAYER_KEY.match(key)
+    if match is None:
+        return key in TOP_LEVEL_KEYS
+    return int(match.group(1)) < layers
+
+
+def tensor_bytes(path: Path) -> dict[str, int]:
+    """The bytes of every tensor of a safetensors file, read from its header
+    alone."""
+    with path.open("rb") as source:
+        length = int.from_bytes(source.read(8), "little")
+        header = json.loads(source.read(length))
+    return {
+        name: item["data_offsets"][1] - item["data_offsets"][0]
+        for name, item in header.items()
+        if name != "__metadata__"
+    }
+
+
+class Crop:
+    """What the first ``layers`` layers of a release take from it."""
+
+    def __init__(self, source: Path, layers: int):
+        self.source, self.layers = source, layers
+        self.index = json.loads((source / INDEX_NAME).read_text())
+        self.weight_map: "OrderedDict[str, str]" = OrderedDict()
+        self.sizes: dict[str, dict[str, int]] = {}
+        self.whole: list[str] = []
+        self.partial: list[str] = []
+        keys_of_shard = defaultdict(list)
+        for key, shard in self.index["weight_map"].items():
+            keys_of_shard[shard].append(key)
+        selected_of_shard = defaultdict(list)
+        for key, shard in self.index["weight_map"].items():
+            if kept(key, layers):
+                selected_of_shard[shard].append(key)
+        for shard, keys in selected_of_shard.items():
+            self.sizes[shard] = tensor_bytes(source / shard)
+            (self.whole if len(keys) == len(keys_of_shard[shard]) else self.partial).append(shard)
+        self.total = sum(self.sizes[shard][key] for shard in selected_of_shard for key in selected_of_shard[shard])
+        self.selected_of_shard = selected_of_shard
+
+    def describe(self) -> str:
+        lines = [
+            f"{sum(len(k) for k in self.selected_of_shard.values())} keys of the first {self.layers} layers, "
+            f"{self.total / 2**30:.1f} GiB; {len(self.whole)} shards copied whole, "
+            f"{len(self.partial)} with tensors extracted:"
+        ]
+        for shard in self.partial:
+            lines.append(
+                f"  {shard}: "
+                + ", ".join(
+                    f"{key} ({self.sizes[shard][key] / 2**20:.0f} MiB)" for key in self.selected_of_shard[shard]
+                )
+            )
+        return "\n".join(lines)
+
+    def copy_small_files(self, target: Path):
+        """The tokenizer and the other small files; not the weights, the index,
+        the configuration (both are written anew), not the reports and not
+        directories."""
+        for path in sorted(self.source.iterdir()):
+            if (
+                not path.is_file()
+                or path.suffix in (".safetensors", ".pdf")
+                or path.name in (INDEX_NAME, "config.json")
+            ):
+                continue
+            shutil.copy2(path, target / path.name)
+
+    def write_index_and_config(self, target: Path):
+        (target / INDEX_NAME).write_text(
+            json.dumps({"metadata": {"total_size": self.total}, "weight_map": self.weight_map})
+        )
+        config = json.loads((self.source / "config.json").read_text())
+        config["text_config"]["num_hidden_layers"] = self.layers
+        (target / "config.json").write_text(json.dumps(config, indent=2))
+
+    def link(self, target: Path):
+        """symlink mode: the files of the release stay where they are."""
+        for path in sorted(self.source.iterdir()):
+            if path.name not in (INDEX_NAME, "config.json"):
+                (target / path.name).symlink_to(path)
+        self.weight_map = OrderedDict(
+            (key, shard) for shard in self.selected_of_shard for key in self.selected_of_shard[shard]
+        )
+
+    def copy(self, target: Path, shard_bytes: int):
+        """copy mode: whole shards byte for byte, the extracted tensors into new shards."""
+        extracted = [(key, shard) for shard in self.partial for key in self.selected_of_shard[shard]]
+        pending: dict[str, str] = {}  # key -> shard, for the index
+        buffers, buffered, written = {}, 0, 0
+
+        def flush():
+            nonlocal buffered, written
+            written += 1
+            name = f"model-crop-{written:05d}.safetensors"
+            save_file(buffers, target / name, metadata={"format": "pt"})
+            self.weight_map.update((key, name) for key in pending)
+            buffers.clear()
+            pending.clear()
+            buffered = 0
+
+        for shard in self.whole:
+            shutil.copyfile(self.source / shard, target / shard)
+            self.weight_map.update((key, shard) for key in self.selected_of_shard[shard])
+        for key, shard in extracted:
+            if buffered and buffered + self.sizes[shard][key] > shard_bytes:
+                flush()
+            with safe_open(self.source / shard, framework="pt") as handle:
+                buffers[key] = handle.get_tensor(key)
+            pending[key] = shard
+            buffered += self.sizes[shard][key]
+        if buffers:
+            flush()
+
+
+def main():
+    args = parse_args()
+    crop = Crop(args.source, args.layers)
+    if args.dry_run:
+        print(crop.describe())
+        return
+    if args.save.exists():
+        if not args.overwrite:
+            raise SystemExit(f"{args.save} exists; give --overwrite or another directory")
+        shutil.rmtree(args.save)
+    args.save.mkdir(parents=True)
+    crop.copy_small_files(args.save)
+    if args.mode == "symlink":
+        crop.link(args.save)
+    else:
+        crop.copy(args.save, args.shard_bytes)
+    crop.write_index_and_config(args.save)
+    print(crop.describe())
+    print(f"{args.save}: {len(crop.weight_map)} keys of the first {args.layers} layers")
+
+
+if __name__ == "__main__":
+    main()
