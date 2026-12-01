@@ -150,3 +150,17 @@ flowchart LR
 整组没有可训成员或不满足组条件时，先为每个SID保留不含训练张量的占位，再释放原样本。Attempt执行Failure保持无分数，已完成评分的合法0分或1分在占位中保留；有效SID中的无监督分段只丢弃该分段，不释放其他分段仍持有的会话资源。
 
 原生mini-swe及工具环境的独立解释器、静态Harness注册和CLI信号策略见 [插件说明](../../../../../plugins/mini_agent/README.md)。使用完整离线运行包时，不向题目Python安装SDK，不用控制环境的PYTHONPATH加载工具。最终维护依据仍是公开行为、真实CPU Trial与实际集群配方的结果。
+
+## 同文本独立采样的后续验收
+
+当前以 #2352 的单值文本 Trie 为边界；不同文本分支、严格来源、回滚选段和引用交接继续由公开测试覆盖。同 SID、同完整文本再次生成会显式拒绝，验证见 `test_repeated_full_text_is_rejected_without_overwriting_the_original` 与真实 HTTP 的 `test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample`。
+
+单轮成功的零token回复若与输入渲染在同一边界，只将终态元数据放在本轮新输入delta上；保留真实输入、版本和R3，不插入同键空value，不覆盖缓存节点。原无监督分段过滤、Teacher跳过及超时恢复校验继续生效；再次独立采样相同文本仍拒绝。
+
+以下扩展验收移到独立存储 PR，保留实施前 `53cae1d5` 的测试与历史 RED/GREEN 作为证据，不把整套轨迹测试跳过：
+
+- 同 SID 两次完整文本相同但 request_id 不同，均成功保存，各自的真实 token/logprob/版本/R3 可独立导出。原用例：`test_repeated_text_keeps_independent_generations_and_uses_latest_parent`。
+- 同文本多版本可按 expected request IDs 精确读取较早采样；旧 partial API 的最近采样语义及共享引用释放仍保持。原用例：`test_legacy_exports_read_committed_request_graph_without_ambiguous_text_lookup`。
+- 通过真实 HTTP 完成两次同文本独立采样和后续续接，不覆盖前一采样，不重放模型请求。原用例：`test_http_commits_distinct_generations_and_exports_the_observed_request_graph`。
+
+显式续接较早的同文本请求、祖先存储布局与内存收益须另行设计和测量；不由本轮恢复 Trie 的冒烟结果推断其已受支持。

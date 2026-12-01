@@ -294,6 +294,58 @@ def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample
     asyncio.run(scenario())
 
 
+def test_http_empty_response_keeps_real_input_and_no_supervised_tokens(cpu_ray_and_tokenizer):
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            return web.json_response(
+                {
+                    "id": "backend-id",
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop",
+                            "output_ids": [],
+                            "output_token_logprobs": [],
+                        }
+                    ],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")), cpu_ray_and_tokenizer) as (actor, url),
+            ClientSession(trust_env=False) as client,
+        ):
+            body = {"model": "test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+            response = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
+            assert response.status == 200, await response.text()
+            rid = (await response.json())["id"]
+            # Only one request's adjacent equal boundaries are folded. A new
+            # independent sample at the same text still has baseline rejection.
+            repeated = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
+            assert repeated.status == 500
+            assert "Conflicting trace write" in await repeated.text()
+            await actor.finish_agent_session.remote("empty-turn", 2)
+            traces = await get_store().export_session.remote("empty-turn", [rid])
+            assert len(traces) == 1
+            assert traces[0]["input_ids"] == calls[0]["input_ids"]
+            assert traces[0]["prompt_ids"] == calls[0]["input_ids"]
+            assert traces[0]["response_ids"] == traces[0]["response_model_steps"] == []
+            assert all(label == -100 for label in traces[0]["labels"])
+            assert traces[0]["request_ids"] == [rid]
+            assert len(calls) == 2
+            await get_store().release_sessions.remote(["empty-turn"])
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("template", [{}, {"enable_thinking": False}, {"enable_thinking": True}])
 def test_bridge_template_controls_real_tokens_and_preserves_multiturn_trace(cpu_ray_and_tokenizer, tmp_path, template):
     from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits, WorkerRequest
