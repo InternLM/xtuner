@@ -192,12 +192,11 @@ class HFLoadPlan(BaseModel):
         cropped = canonical_tensor
         for dim, (start, end) in enumerate(zip(source_min, source_max, strict=True)):
             cropped = cropped.narrow(dim, start, end - start)
-        # contiguous() would keep the full checkpoint storage alive for a
-        # contiguous narrow view; only cropped tensors need a compact copy.
-        if tuple(cropped.shape) != tuple(canonical_tensor.shape):
-            cropped = cropped.clone(memory_format=torch.contiguous_format)
-        else:
-            cropped = cropped.contiguous()
+        # Keep the narrowed view as-is: cloning cropped tensors to compact
+        # storage costs ~8s per disk Teacher per step (measured on H200 host),
+        # while the view only pins the full checkpoint storage until
+        # materialize consumes it — a window of seconds in the prefetch flow.
+        cropped = cropped.contiguous()
         localized_regions = [
             region.model_copy(
                 update={

@@ -198,13 +198,13 @@ class TestLoadSpecSchema:
 
 
 class TestHFLoadPlan:
-    def test_localize_checkpoint_copies_to_compact_storage(
+    def test_localize_checkpoint_loads_equivalently_with_non_zero_offset(
         self,
         single_rank_group: dist.ProcessGroup,
         set_shard_rank: Callable[[int, int], None],
     ) -> None:
-        # 行为:localize_checkpoint 裁剪出的张量拥有独立的紧凑 storage,而非
-        # 保留完整 checkpoint 的 view;数值与直接加载等价。
+        # 行为:localize_checkpoint 裁剪(非 rank-0 offset)后,重定基的 plan
+        # 对裁剪张量 load_into 与原 plan 对完整源 load_into 数值等价。
         set_shard_rank(4, 1)
         spec = LoadSpec(
             name="layers.0.self_attn.q_proj.weight",
@@ -217,12 +217,6 @@ class TestHFLoadPlan:
         source = torch.arange(8192 * 8).reshape(8192, 8)
         localized_plan, localized_tensors = plan.localize_checkpoint([source], lambda _, tensor: tensor)
         localized = localized_tensors[0]
-
-        # A narrow view over dim-0 rows stays contiguous, so the prepared
-        # tensor must own compact storage instead of keeping the full
-        # checkpoint tensor alive.
-        assert localized.data_ptr() != source.data_ptr()
-        assert localized.untyped_storage().nbytes() == 2048 * 8 * source.element_size()
         assert localized.is_contiguous()
 
         target = torch.empty(2048, 8, dtype=source.dtype)
