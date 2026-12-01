@@ -23,10 +23,12 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.execution import start_trial
 
 
 class RecordingRunner(Trial):
-    def __init__(self, mode):
-        self.mode = mode
+    def __init__(self, cfg, ctx):
+        super().__init__(cfg, ctx)
+        self.mode = cfg.mode
 
-    async def run(self, task, ctx):
+    async def run(self):
+        task, ctx = self.ctx.task, self.ctx
         ctx.output_dir.mkdir(parents=True, exist_ok=True)
         with (ctx.output_dir / "starts").open("a") as stream:
             stream.write("started\n")
@@ -53,8 +55,8 @@ class RecordingRunner(Trial):
 class RecordingConfig(TrialConfig):
     mode: str = "complete"
 
-    def build(self):
-        return RecordingRunner(self.mode)
+    def build(self, ctx):
+        return RecordingRunner(self, ctx)
 
 
 @pytest.fixture(scope="module")
@@ -75,8 +77,9 @@ def cpu_ray():
     ray.cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
 
 
-def context(path):
+def context(path, task):
     return TrialContext(
+        task,
         "attempt-1",
         path,
         Budgets(attempt=10),
@@ -89,8 +92,7 @@ def test_full_attempt_runs_on_independent_cpu_worker(cpu_ray, tmp_path):
     async def scenario():
         outcome = await start_trial(
             RecordingConfig(),
-            TaskInput(("test", "1"), "real worker", {}),
-            context(tmp_path),
+            context(tmp_path, task=TaskInput(("test", "1"), "real worker", {})),
             dispatch_mode="ray_task",
             trial_cpus=0.5,
         )
@@ -107,7 +109,9 @@ def test_full_attempt_runs_on_independent_cpu_worker(cpu_ray, tmp_path):
 
 def test_repeated_cancel_waits_for_original_cpu_trials_finally(cpu_ray, tmp_path):
     async def scenario():
-        owner = start_trial(RecordingConfig(mode="wait"), TaskInput(("test", "1"), "cleanup", {}), context(tmp_path))
+        owner = start_trial(
+            RecordingConfig(mode="wait"), context(tmp_path, task=TaskInput(("test", "1"), "cleanup", {}))
+        )
         async with asyncio.timeout(15):
             while not (tmp_path / "started.json").exists():
                 await asyncio.sleep(0.02)
@@ -124,8 +128,8 @@ def test_repeated_cancel_waits_for_original_cpu_trials_finally(cpu_ray, tmp_path
 
 def test_cancel_before_owner_starts_does_not_launch_an_orphan_trial(cpu_ray, tmp_path):
     async def scenario():
-        await start_trial(RecordingConfig(), TaskInput(("test", "warm"), "warm", {}), context(tmp_path / "warm"))
-        owner = start_trial(RecordingConfig(), TaskInput(("test", "1"), "never start", {}), context(tmp_path))
+        await start_trial(RecordingConfig(), context(tmp_path / "warm", task=TaskInput(("test", "warm"), "warm", {})))
+        owner = start_trial(RecordingConfig(), context(tmp_path, task=TaskInput(("test", "1"), "never start", {})))
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await owner
@@ -144,7 +148,9 @@ def test_queue_timeout_cancels_pending_trial_without_starting_it(cpu_ray, tmp_pa
         try:
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.2):
-                    await start_trial(RecordingConfig(), TaskInput(("test", "1"), "queued", {}), context(tmp_path))
+                    await start_trial(
+                        RecordingConfig(), context(tmp_path, task=TaskInput(("test", "1"), "queued", {}))
+                    )
         finally:
             remove_placement_group(reserved)
         await asyncio.sleep(0.4)
@@ -156,7 +162,9 @@ def test_queue_timeout_cancels_pending_trial_without_starting_it(cpu_ray, tmp_pa
 def test_worker_crash_is_reported_without_automatic_task_replay(cpu_ray, tmp_path):
     async def scenario():
         with pytest.raises(ray.exceptions.WorkerCrashedError):
-            await start_trial(RecordingConfig(mode="crash"), TaskInput(("test", "1"), "crash", {}), context(tmp_path))
+            await start_trial(
+                RecordingConfig(mode="crash"), context(tmp_path, task=TaskInput(("test", "1"), "crash", {}))
+            )
         assert (tmp_path / "starts").read_text().splitlines() == ["started"]
 
     asyncio.run(scenario())
@@ -164,9 +172,9 @@ def test_worker_crash_is_reported_without_automatic_task_replay(cpu_ray, tmp_pat
 
 @ray.remote(num_cpus=1, max_restarts=0)
 class PlacementDriver:
-    async def run(self, cfg, task, ctx):
+    async def run(self, cfg, ctx):
         (ctx.output_dir / "parent-started").write_text("parent has entered its PG")
-        return await start_trial(cfg, task, ctx, trial_cpus=1)
+        return await start_trial(cfg, ctx, trial_cpus=1)
 
 
 def test_trial_escapes_a_fully_occupied_parent_placement_group(cpu_ray, tmp_path):
@@ -183,7 +191,7 @@ def test_trial_escapes_a_fully_occupied_parent_placement_group(cpu_ray, tmp_path
     ).remote()
     try:
         outcome = ray.get(
-            actor.run.remote(RecordingConfig(), TaskInput(("test", "1"), "outside group", {}), context(tmp_path)),
+            actor.run.remote(RecordingConfig(), context(tmp_path, TaskInput(("test", "1"), "outside group", {}))),
             timeout=45,
         )
         assert outcome.score == 0.5

@@ -42,17 +42,19 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     tool_env_command: tuple[str, ...] = ("env", "-0")
     fail_fast_on_worker_crash: bool = False  # 默认 False：单样本 Worker 崩溃转 Failure，不炸停整场多机训练
 
-    def build(self) -> SandboxTrial[OptsT]:
-        return SandboxTrial(self)
+    def build(self, ctx: TrialContext) -> SandboxTrial[OptsT]:
+        return SandboxTrial(self, ctx)
 
 
 class SandboxTrial(Trial, Generic[OptsT]):
     """通用内置沙箱执行器：run 管生命周期壳子，run_task 实现默认线性流程（复杂任务在子类覆写 run_task）。"""
 
-    def __init__(self, cfg: SandboxTrialConfig[OptsT]) -> None:
+    cfg: SandboxTrialConfig[OptsT]
+
+    def __init__(self, cfg: SandboxTrialConfig[OptsT], ctx: TrialContext) -> None:
+        super().__init__(cfg, ctx)
         if type(self).run_task is SandboxTrial.run_task and cfg.decode_grade is None:
             raise ValueError("Default SandboxTrial.run_task requires decode_grade")
-        self.cfg: SandboxTrialConfig[OptsT] = cfg
         self._decode_grade: GradeDecoder[OptsT] | None = cfg.decode_grade
         if cfg.tool_env is not None:
             self.tool_env: dict[str, str] = dict(cfg.tool_env)
@@ -67,8 +69,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
 
     @observe_phase("trial/run", failure=Failure)
     @observe_sandbox_http
-    async def run(self, task: TaskInput, ctx: TrialContext) -> TrialResult | Failure:
-        attempt_resources: ResourceSpec = self.cfg.resolve_task_resources(task.resources)
+    async def run(self) -> TrialResult | Failure:
+        ctx = self.ctx
+        attempt_resources: ResourceSpec = self.cfg.resolve_task_resources(ctx.task.resources)
         async with SandboxRuntime(
             ctx=ctx,
             sandbox_cfg=self.cfg.sandbox,
@@ -80,7 +83,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
             tool_env_command=self.cfg.tool_env_command,
             fail_fast_on_worker_crash=self.cfg.fail_fast_on_worker_crash,
         ) as sandbox_runtime:
-            return await self.run_task(task, sandbox_runtime)
+            return await self.run_task(ctx.task, sandbox_runtime)
 
     async def run_task(self, task: TaskInput, sandbox_runtime: SandboxRuntime) -> TrialResult | Failure:
         """覆盖 90% 常规任务的标准顺序：可选服务 -> 主工作区准备 -> Agent 求解 -> 验证判分。"""

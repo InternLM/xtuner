@@ -111,6 +111,9 @@ class Budgets:
 
 @dataclass(frozen=True)
 class TrialContext:
+    """Serializable inputs for one execution; Runtime owns live resources."""
+
+    task: TaskInput
     session_id: str
     output_dir: Path
     budgets: Budgets
@@ -135,14 +138,18 @@ class TrialResult:
 
 
 class Trial(ABC):
-    """单次尝试执行器抽象基类：由 TrialConfig.build() 在本地或 CPU Ray task 的事件循环内构造。"""
+    """Bind one execution's inputs inside the local or CPU Ray event loop."""
+
+    def __init__(self, cfg: TrialConfig, ctx: TrialContext):
+        self.cfg = cfg
+        self.ctx = ctx
 
     @abstractmethod
-    async def run(self, task: TaskInput, ctx: TrialContext) -> TrialResult | Failure: ...
+    async def run(self) -> TrialResult | Failure: ...
 
 
 class TrialConfig(ABC, BaseModel):
-    """沿用 XTuner 惯例的 Config.build() 抽象基类：纯声明式 Pydantic 配置，支持 Ray 序列化与统一资源策略。"""
+    """Reusable static policy; build(ctx) binds one execution without changing it."""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     default_resources: ResourceSpec | None = None  # 任务集默认资源（单样本未指定字段时回退使用）
@@ -151,4 +158,4 @@ class TrialConfig(ABC, BaseModel):
         return resolve_resources(task_resources, self.default_resources)
 
     @abstractmethod
-    def build(self) -> Trial: ...
+    def build(self, ctx: TrialContext) -> Trial: ...

@@ -24,14 +24,17 @@ from test_session_finish_integration import (  # noqa: F401
     session_actor,
 )
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, ResourceSpec
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TaskInput, TrialContext
 
 
 @pytest.mark.parametrize("model_budget", [None, 6])
 def test_model_can_wait_for_publication_beyond_platform_rpc_budget(  # noqa: F811
-    cpu_ray_and_tokenizer, tmp_path, model_budget, isolated_worker_python  # noqa: F811
+    cpu_ray_and_tokenizer,
+    tmp_path,
+    model_budget,
+    isolated_worker_python,  # noqa: F811
 ):  # noqa: F811
     async def scenario():
         arrived = asyncio.Event()
@@ -112,6 +115,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(  # noqa: F81
             try:
                 async with TestServer(proxy_app) as routed, platform_server(platform) as endpoint:
                     ctx = TrialContext(
+                        TaskInput(("test", "pause"), "wait", {}),
                         "paused-model",
                         tmp_path / "attempt",
                         Budgets(attempt=25, agent=20, request=1, model_request=model_budget, cleanup=3),

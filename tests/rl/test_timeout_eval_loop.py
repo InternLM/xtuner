@@ -19,8 +19,8 @@ from test_segmented_agent_loop import (  # noqa: F401
 )
 
 from xtuner.v1.data_proto.rl_data import Status, discard_rollout_state
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, Trial, TrialConfig, TrialResult
 from xtuner.v1.rl.observability import read_report
 
 
@@ -28,7 +28,8 @@ pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer", "clear_observer")
 
 
 class TimedRunner(Trial):
-    async def run(self, task, ctx):
+    async def run(self):
+        task, ctx = self.ctx.task, self.ctx
         if task.data.get("empty"):
             if task.data.get("normal"):
                 return TrialResult(task.data.get("score", 0), observed_request_ids=[])
@@ -70,8 +71,8 @@ class TimedRunner(Trial):
 
 
 class TimedRunnerConfig(TrialConfig):
-    def build(self):
-        return TimedRunner()
+    def build(self, ctx):
+        return TimedRunner(self, ctx)
 
 
 @pytest.fixture(scope="module", autouse=True)

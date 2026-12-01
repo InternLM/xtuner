@@ -37,7 +37,8 @@ async def wait_for_file(path):
 class LifecycleRunner(Trial):
     """A third-party Runner with real cleanup barriers shared across processes."""
 
-    async def run(self, task, ctx):
+    async def run(self):
+        task, ctx = self.ctx.task, self.ctx
         with (ctx.output_dir / "starts").open("a") as stream:
             stream.write(str(os.getpid()) + "\n")
         try:
@@ -58,8 +59,8 @@ class LifecycleRunner(Trial):
 
 
 class LifecycleConfig(TrialConfig):
-    def build(self):
-        return LifecycleRunner()
+    def build(self, ctx):
+        return LifecycleRunner(self, ctx)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -70,7 +71,7 @@ def ship_runner():
 
 
 @asynccontextmanager
-async def model_session(path, tokenizer, *, attempt_budget=60, request_budget=5, reject=False, release=None):
+async def model_session(path, tokenizer, *, task, attempt_budget=60, request_budget=5, reject=False, release=None):
     arrived = asyncio.Event()
 
     async def backend(request):
@@ -99,6 +100,7 @@ async def model_session(path, tokenizer, *, attempt_budget=60, request_budget=5,
         # The real SessionServer implements the same settlement RPC consumed by
         # TrialContext. Full controller routing is exercised by the Loop regression.
         ctx = TrialContext(
+            task,
             "execution",
             path,
             Budgets(attempt=attempt_budget, request=request_budget),
@@ -130,14 +132,13 @@ def test_execute_returns_original_result_after_trial_and_model_settlement(
     instruction,
 ):
     async def scenario():
-        async with model_session(tmp_path, cpu_ray_and_tokenizer) as (ctx, _, probe, _):
-            result = await execute_trial(
-                LifecycleConfig(),
-                TaskInput(("test", "1"), instruction, {}),
-                ctx,
-                dispatch_mode=dispatch_mode,
-                trial_cpus=0.5,
-            )
+        async with model_session(tmp_path, cpu_ray_and_tokenizer, task=TaskInput(("test", "1"), instruction, {})) as (
+            ctx,
+            _,
+            probe,
+            _,
+        ):
+            result = await execute_trial(LifecycleConfig(), ctx, dispatch_mode=dispatch_mode, trial_cpus=0.5)
             expected = (
                 TrialResult(0.5, observed_request_ids=["original-turn"])
                 if instruction == "complete"
@@ -160,20 +161,19 @@ def test_stop_waits_for_original_cleanup_and_preserves_mode_order(
     stop,
 ):
     async def scenario():
-        async with model_session(tmp_path, cpu_ray_and_tokenizer, attempt_budget=5 if stop == "timeout" else 60) as (
+        async with model_session(
+            tmp_path,
+            cpu_ray_and_tokenizer,
+            attempt_budget=5 if stop == "timeout" else 60,
+            task=TaskInput(("test", "1"), "wait", {}),
+        ) as (
             ctx,
             _,
             probe,
             _,
         ):
             owner = asyncio.create_task(
-                execute_trial(
-                    LifecycleConfig(),
-                    TaskInput(("test", "1"), "wait", {}),
-                    ctx,
-                    dispatch_mode=dispatch_mode,
-                    trial_cpus=0.5,
-                )
+                execute_trial(LifecycleConfig(), ctx, dispatch_mode=dispatch_mode, trial_cpus=0.5)
             )
             try:
                 await wait_for_file(tmp_path / "starts")
@@ -232,7 +232,13 @@ def test_repeated_cancellation_during_model_settlement_keeps_the_original_reques
 ):
     async def scenario():
         release = asyncio.Event()
-        async with model_session(tmp_path, cpu_ray_and_tokenizer, request_budget=10, release=release) as (
+        async with model_session(
+            tmp_path,
+            cpu_ray_and_tokenizer,
+            request_budget=10,
+            release=release,
+            task=TaskInput(("test", "1"), "complete", {}),
+        ) as (
             ctx,
             server,
             probe,
@@ -243,13 +249,7 @@ def test_repeated_cancellation_during_model_settlement_keeps_the_original_reques
             try:
                 await asyncio.wait_for(arrived.wait(), 10)
                 owner = asyncio.create_task(
-                    execute_trial(
-                        LifecycleConfig(),
-                        TaskInput(("test", "1"), "complete", {}),
-                        ctx,
-                        dispatch_mode=dispatch_mode,
-                        trial_cpus=0.5,
-                    )
+                    execute_trial(LifecycleConfig(), ctx, dispatch_mode=dispatch_mode, trial_cpus=0.5)
                 )
                 await wait_for_file(tmp_path / "cleaned")
                 # A retired SID with an active lease proves that the real
@@ -290,17 +290,13 @@ def test_queued_execute_timeout_never_starts_or_replays_the_trial(tmp_path, cpu_
     from ray.util.placement_group import placement_group, remove_placement_group
 
     async def scenario():
-        async with model_session(tmp_path, cpu_ray_and_tokenizer, attempt_budget=0.05) as (ctx, _, probe, _):
+        async with model_session(
+            tmp_path, cpu_ray_and_tokenizer, attempt_budget=0.05, task=TaskInput(("test", "1"), "complete", {})
+        ) as (ctx, _, probe, _):
             reserved = placement_group([{"CPU": 2}], strategy="PACK")
             await asyncio.wait_for(reserved.ready(), 10)
             try:
-                result = await execute_trial(
-                    LifecycleConfig(),
-                    TaskInput(("test", "1"), "complete", {}),
-                    ctx,
-                    dispatch_mode="ray_task",
-                    trial_cpus=0.5,
-                )
+                result = await execute_trial(LifecycleConfig(), ctx, dispatch_mode="ray_task", trial_cpus=0.5)
                 assert result == Failure("ATTEMPT_TIMEOUT", "attempt", ctx.session_id)
                 assert not (tmp_path / "starts").exists()
                 assert (await probe("late")).status == 410
@@ -314,15 +310,11 @@ def test_queued_execute_timeout_never_starts_or_replays_the_trial(tmp_path, cpu_
 
 def test_unexpected_local_trial_cancellation_is_propagated_after_model_settlement(tmp_path, cpu_ray_and_tokenizer):  # noqa: F811
     async def scenario():
-        async with model_session(tmp_path, cpu_ray_and_tokenizer) as (ctx, _, probe, _):
+        async with model_session(
+            tmp_path, cpu_ray_and_tokenizer, task=TaskInput(("test", "1"), "self_cancel", {})
+        ) as (ctx, _, probe, _):
             with pytest.raises(asyncio.CancelledError, match="runner cancelled itself"):
-                await execute_trial(
-                    LifecycleConfig(),
-                    TaskInput(("test", "1"), "self_cancel", {}),
-                    ctx,
-                    dispatch_mode="local",
-                    trial_cpus=0.5,
-                )
+                await execute_trial(LifecycleConfig(), ctx, dispatch_mode="local", trial_cpus=0.5)
             assert (tmp_path / "cleaned").exists()
             assert (await probe("late")).status == 410
 
@@ -332,7 +324,13 @@ def test_unexpected_local_trial_cancellation_is_propagated_after_model_settlemen
 @pytest.mark.parametrize("dispatch_mode", ["local", "ray_task"])
 def test_trial_and_real_model_settlement_errors_both_survive_in_order(tmp_path, cpu_ray_and_tokenizer, dispatch_mode):  # noqa: F811
     async def scenario():
-        async with model_session(tmp_path, cpu_ray_and_tokenizer, request_budget=0.5, reject=True) as (
+        async with model_session(
+            tmp_path,
+            cpu_ray_and_tokenizer,
+            request_budget=0.5,
+            reject=True,
+            task=TaskInput(("test", "1"), "error", {}),
+        ) as (
             ctx,
             server,
             probe,
@@ -343,13 +341,7 @@ def test_trial_and_real_model_settlement_errors_both_survive_in_order(tmp_path, 
             await response.read()
             assert len((await server.request_status.remote())["active"]) == 1
             with pytest.raises(ExceptionGroup) as raised:
-                await execute_trial(
-                    LifecycleConfig(),
-                    TaskInput(("test", "1"), "error", {}),
-                    ctx,
-                    dispatch_mode=dispatch_mode,
-                    trial_cpus=0.5,
-                )
+                await execute_trial(LifecycleConfig(), ctx, dispatch_mode=dispatch_mode, trial_cpus=0.5)
             model_error, work_error = raised.value.exceptions
             assert isinstance(model_error, RuntimeError) and "MODEL_UNSETTLED" in str(model_error)
             assert isinstance(work_error, ValueError) and "original Trial failed" in str(work_error)

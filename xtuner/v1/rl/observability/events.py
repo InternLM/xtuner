@@ -199,7 +199,10 @@ def observe_phase(name: str, *, failure: type | None = None, states: bool = Fals
 
 
 class TrialObservation:
-    """Only the parent owns the single Attempt terminal; Trial events are separate."""
+    """Record one parent terminal; own no Trial resources or admission policy.
+
+    Existing attempt_* facts remain distinct from execution-side trial_* events.
+    """
 
     def __init__(self, observation: Observation):
         self.observation = observation

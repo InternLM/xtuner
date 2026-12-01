@@ -36,8 +36,8 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets, TaskInput
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, Trial, TrialConfig, TrialResult
 
 
 def model_reply():
@@ -59,10 +59,12 @@ def model_reply():
 class DirectRunner(Trial):
     """A minimal real extension using the documented direct-session contract."""
 
-    def __init__(self, selection):
-        self.selection = selection
+    def __init__(self, cfg, ctx):
+        super().__init__(cfg, ctx)
+        self.selection = cfg.selection
 
-    async def run(self, task, ctx):
+    async def run(self):
+        task, ctx = self.ctx.task, self.ctx
         async with ClientSession(trust_env=False) as client:
             response = await client.post(
                 ctx.model.url + "/v1/chat/completions",
@@ -82,8 +84,8 @@ class DirectRunner(Trial):
 class DirectRunnerConfig(TrialConfig):
     selection: str = "server"
 
-    def build(self):
-        return DirectRunner(self.selection)
+    def build(self, ctx):
+        return DirectRunner(self, ctx)
 
 
 @pytest.mark.parametrize("observability", [False, True])

@@ -13,6 +13,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
 from transformers import PreTrainedTokenizerFast
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
 from xtuner.v1.rl.rollout.controller import RolloutController
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
@@ -559,7 +560,7 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
 def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_tokenizer, tmp_path):
     from mini_agent import ModelSettings, SequenceLimits
 
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TrialContext
 
     async def scenario():
         @ray.remote(num_cpus=0, num_gpus=0)
@@ -569,6 +570,7 @@ def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_toke
 
         actor = UnresponsiveControlPlane.remote()
         ctx = TrialContext(
+            TaskInput(("test", "settlement"), "settle", {}),
             "attempt",
             tmp_path,
             Budgets(request=0.02),
@@ -595,10 +597,10 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
     from sandbox_http_fixture import SandboxPlatform
     from test_sandbox_runtime_v3 import platform_server
 
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, TaskInput
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, TrialContext
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.execution import start_trial
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
 
     async def scenario():
         calls = []
@@ -732,13 +734,14 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         },
                     )
                     ctx = TrialContext(
+                        task,
                         sid,
                         tmp_path / "attempt",
                         Budgets(attempt=30, agent=20, request=10, verifier=5, cleanup=2),
                         ModelSettings(url, sid, "test", {}, SequenceLimits(4096, 4096, 100)),
                         controller,
                     )
-                    outcome = await asyncio.wait_for(start_trial(cfg, task, ctx, trial_cpus=0.5), 30)
+                    outcome = await asyncio.wait_for(start_trial(cfg, ctx, trial_cpus=0.5), 30)
                     assert not isinstance(outcome, Failure), outcome
                     assert outcome.score == 1 and outcome.terminal == "Submitted"
                     assert len(outcome.observed_request_ids) == len(calls) == 2

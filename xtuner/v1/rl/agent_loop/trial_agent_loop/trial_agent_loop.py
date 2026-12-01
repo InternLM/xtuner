@@ -124,6 +124,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
             sampling_cfg: dict = params.model_dump()
             ctx = TrialContext(
+                task=task,
                 session_id=sid,
                 output_dir=self.config.work_dir / "attempts" / sid,
                 budgets=self.config.budgets,
@@ -145,7 +146,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 try:
                     execution_outcome = await execute_trial(
                         self.config.trial_cfg,
-                        task,
                         ctx,
                         dispatch_mode=self.config.dispatch_mode,
                         trial_cpus=self.config.trial_cpus,

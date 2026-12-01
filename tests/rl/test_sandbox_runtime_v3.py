@@ -10,9 +10,9 @@ import pytest
 from aiohttp import web
 from mini_agent import HarnessSpec, ModelSettings, SequenceLimits
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, ResourceSpec
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TaskInput, TrialContext
 
 
 @asynccontextmanager
@@ -31,8 +31,9 @@ async def platform_server(handler):
             await runner.cleanup()
 
 
-def context(path, **budgets):
+def context(path, task=TaskInput(("test", "runtime"), "lifecycle", {}), **budgets):
     return TrialContext(
+        task,
         "attempt-1",
         path,
         Budgets(**budgets),
@@ -180,7 +181,7 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
 
     from mini_agent import Failure
 
-    from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
+    from xtuner.v1.rl.observability import Observation, TrialObservation, read_report
 
     async def scenario():
         calls = []
@@ -607,9 +608,9 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
 
     def decode(evidence, options):
         raise AssertionError("failed setup must not be graded")
@@ -644,7 +645,7 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
                     "grade_options": {},
                 },
             )
-            result = await cfg.build().run(task, context(tmp_path, attempt=5, request=1))
+            result = await cfg.build(context(tmp_path, attempt=5, request=1, task=task)).run()
             assert isinstance(result, Failure) and result.code == "SETUP_FAILED"
             assert platform.deleted
             assert not list(platform.root.rglob("private-verifier.py"))
@@ -658,10 +659,10 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
     from mini_agent import Failure
     from sandbox_http_fixture import SandboxPlatform
 
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
-    from xtuner.v1.rl.observability import TrialObservation, Observation, read_report
+    from xtuner.v1.rl.observability import Observation, TrialObservation, read_report
 
     async def scenario():
         async def limited_upload(path):
@@ -693,7 +694,7 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
             )
             observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
             with TrialObservation(observation) as attempt:
-                result = await cfg.build().run(task, context(tmp_path, attempt=5, cleanup=2))
+                result = await cfg.build(context(tmp_path, attempt=5, cleanup=2, task=task)).run()
                 assert isinstance(result, Failure) and result.code == "UPLOAD_FAILED"
                 attempt.result = {"status": "failed", "error": asdict(result), "score": None}
             assert platform.deleted

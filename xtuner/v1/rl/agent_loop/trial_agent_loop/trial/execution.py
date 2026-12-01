@@ -12,7 +12,7 @@ import ray
 from mini_agent import Failure
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, TrialConfig, TrialContext, TrialResult
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialConfig, TrialContext, TrialResult
 from xtuner.v1.rl.observability import Observation, current_observation, observe_phase
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
@@ -39,9 +39,7 @@ async def _await_terminal(ref) -> TrialResult | Failure:
 
 
 @ray.remote(num_cpus=1, num_gpus=0, max_retries=0, retry_exceptions=False)
-def run_trial(
-    trial_cfg: TrialConfig, task: TaskInput, ctx: TrialContext, observation: dict | None = None
-) -> TrialResult | Failure:
+def run_trial(trial_cfg: TrialConfig, ctx: TrialContext, observation: dict | None = None) -> TrialResult | Failure:
     """Construct stateful Runner/client objects inside this CPU worker's loop."""
 
     async def run() -> TrialResult | Failure:
@@ -64,7 +62,7 @@ def run_trial(
                         ray_task_id=ray.get_runtime_context().get_task_id(),
                         ray_node_id=ray.get_runtime_context().get_node_id(),
                     )
-                return await trial_cfg.build().run(task, ctx)
+                return await trial_cfg.build(ctx).run()
         finally:
             assert wakeup is not None
             wakeup.cancel()
@@ -74,7 +72,6 @@ def run_trial(
 
 def start_trial(
     trial_cfg: TrialConfig,
-    task: TaskInput,
     ctx: TrialContext,
     *,
     dispatch_mode: Literal["local", "ray_task"] = "ray_task",
@@ -90,7 +87,7 @@ def start_trial(
     if dispatch_mode == "local":
 
         async def run_local():
-            return await trial_cfg.build().run(task, ctx)
+            return await trial_cfg.build(ctx).run()
 
         return asyncio.create_task(run_local())
     if dispatch_mode != "ray_task" or trial_cpus <= 0:
@@ -104,7 +101,7 @@ def start_trial(
                 placement_group=None,
                 placement_group_capture_child_tasks=False,
             ),
-        ).remote(trial_cfg, task, ctx, observation.to_dict() if observation else None)
+        ).remote(trial_cfg, ctx, observation.to_dict() if observation else None)
         if observation:
             observation.emit(
                 "trial_submitted", ray_task_id=ref.task_id().hex(), ray_job_id=ray.get_runtime_context().get_job_id()
@@ -176,7 +173,6 @@ def resolve_trial_result(work_result, model_result, outer_error, timeout_result)
 @observe_phase("dispatch/total", failure=Failure)
 async def execute_trial(
     trial_cfg: TrialConfig,
-    task: TaskInput,
     ctx: TrialContext,
     *,
     dispatch_mode: Literal["local", "ray_task"],
@@ -185,7 +181,7 @@ async def execute_trial(
     """Submit, wait once, settle original owners, then resolve the Attempt result."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ctx.budgets.attempt
-    work = start_trial(trial_cfg, task, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)
+    work = start_trial(trial_cfg, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)
     timeout_result = None
     outer_error = None
     try:

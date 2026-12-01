@@ -64,10 +64,10 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
     from test_sandbox_runtime_v3 import platform_server
 
     from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialContext, Budgets, TaskInput
     from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
     from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, TrialContext
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 
     if mode == "teacher_failed":
         monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
@@ -281,6 +281,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         },
                     )
                     ctx = TrialContext(
+                        task,
                         sid,
                         tmp_path / "attempt",
                         Budgets(attempt=30, agent=20, request=10, verifier=5, cleanup=2),

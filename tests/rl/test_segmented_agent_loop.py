@@ -26,9 +26,9 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state
-from xtuner.v1.rl.distillation.config import RolloutTeacherConfig, RolloutTeacherScorerConfig, TeacherTargetConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult, Trial, TrialConfig, Budgets, TaskInput
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoop, TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, Trial, TrialConfig, TrialResult
+from xtuner.v1.rl.distillation.config import RolloutTeacherConfig, RolloutTeacherScorerConfig, TeacherTargetConfig
 from xtuner.v1.rl.observability import read_report
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
@@ -48,7 +48,8 @@ pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer")
 class ForkRunner(Trial):
     """A real Runner extension which observes two distinct committed model paths."""
 
-    async def run(self, task, ctx):
+    async def run(self):
+        task, ctx = self.ctx.task, self.ctx
         request = WorkerRequest(
             str(ctx.output_dir), task.instruction, HarnessSpec("mini_swe"), ctx.model, HarnessLimits(30, 5)
         )
@@ -102,8 +103,8 @@ class ForkRunner(Trial):
 
 
 class ForkRunnerConfig(TrialConfig):
-    def build(self):
-        return ForkRunner()
+    def build(self, ctx):
+        return ForkRunner(self, ctx)
 
 
 class RecordingLoop(TrialAgentLoop):

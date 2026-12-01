@@ -1,6 +1,6 @@
 # Sandbox Trial 执行
 
-新接口以 `TaskInput` 表达任务，以可序列化的 `TrialConfig` 构造完整 Trial。调用方从符号所属模块显式导入；本包不加载旧Lagent Runner或schemas，也不在根入口聚合所有层的对象。
+`TrialAgentLoopConfig` 是生产入口；可复用的 `TrialConfig` 保存静态策略，`TrialContext` 携带本次 task、SID、模型设置、输出目录、预算与控制面句柄。实际执行进程调用 `cfg.build(ctx).run()`，不再单独传 task，也不把活跃 Trial 或客户端传过 Ray。
 
 | 职责 | 模块 |
 | --- | --- |
@@ -11,6 +11,20 @@
 | 平台契约、生命周期与I/O | `.sandbox.types`、`.sandbox.runtime`、`.sandbox.jobs`、`.sandbox.client` |
 
 旧链路继续使用 `agent_loop.sandbox_agent_loop` 自己的Runner和Ray适配，不重导出新接口；历史冻结源码保持原样。
+
+```python
+from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial import TrialContext
+
+# trial_cfg 可预先创建并复用；task、SID 和采样参数只在每次执行中绑定。
+ctx = TrialContext(
+    task=task, session_id=sid, model=model,
+    output_dir=output_dir, budgets=budgets, rollout_ctl=rollout_ctl,
+)
+result = await trial_cfg.build(ctx).run()
+# 生产侧使用 execute_trial(trial_cfg, ctx, dispatch_mode=..., trial_cpus=...)，
+# 由其保留总期限、原 Trial 取消与模型兜底结算。
+```
 
 ```mermaid
 flowchart LR
