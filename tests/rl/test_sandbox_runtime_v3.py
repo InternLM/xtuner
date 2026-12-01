@@ -41,6 +41,139 @@ def context(path, **budgets):
     )
 
 
+def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
+    from xtuner.v1.rl.mini_agent_loop.sandbox.client import OpenSandboxCommands, make_sandbox_client
+    from xtuner.v1.rl.mini_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        creates, deleted, files = [], [], {}
+
+        async def platform(req):
+            if "/proxy/" in req.path:
+                assert "project" not in req.query
+            else:
+                assert req.query["project"] == "hbox-project"
+            assert req.headers["OPEN-SANDBOX-API-KEY"] == "external-key"
+            if req.path == "/v1/sandboxes":
+                creates.append(await req.json())
+                return web.json_response(
+                    {"id": "hbox-owned", "status": {"state": "Pending"}, "accessToken": "server-sat"},
+                    status=202,
+                )
+            if req.method == "DELETE" and req.path == "/v1/sandboxes/hbox-owned":
+                deleted.append("hbox-owned")
+                return web.Response(status=204)
+            if req.path == "/v1/sandboxes/hbox-owned":
+                return web.Response(status=404) if deleted else web.json_response({"status": {"state": "Running"}})
+            assert req.headers["X-Sandbox-Access-Token"] == "server-sat"
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.path.endswith("/files/upload"):
+                parts = await req.multipart()
+                metadata = json.loads(await (await parts.next()).text())
+                files[metadata["path"]] = bytes(await (await parts.next()).read())
+                return web.Response(status=204)
+            if req.path.endswith("/files/download"):
+                return web.Response(body=files[req.query["path"]])
+            if req.path.endswith("/command"):
+                body = await req.json()
+                events = [{"type": "init", "text": "native-id"}]
+                if not body.get("background"):
+                    events += [{"type": "stdout", "text": "hbox-ok"}, {"type": "execution_complete"}]
+                return web.Response(text="\n".join(json.dumps(event) for event in events))
+            if "/command/status/" in req.path:
+                return web.json_response({"running": False, "exit_code": 7})
+            if req.path.endswith("/logs"):
+                return web.Response(text="native-output")
+            raise AssertionError(req.path)
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            client = make_sandbox_client(
+                SandboxConfig(
+                    backend="opensandbox",
+                    platform="hbox",
+                    endpoint=url,
+                    project="hbox-project",
+                    credential_file=str(key),
+                    command_mode="native",
+                ),
+                "attempt-1",
+            )
+            try:
+                created = await client.create(
+                    image="swe-image",
+                    ports=(),
+                    resources=ResourceSpec(cpus=2, memory_mb=8192),
+                    ttl=45000,
+                    token="execd-token",
+                    op_id="one-create",
+                    timeout=2,
+                )
+                assert created == ("hbox-owned", "")
+                handle = ResourceHandle("main", created[0], token="execd-token")
+                assert await client.wait_ready(handle, timeout=2) is None
+                assert await client.upload(handle, "/tmp/data", b"actual-bytes", timeout=2) is None
+                assert await client.download(handle, "/tmp/data", timeout=2) == b"actual-bytes"
+                execution = await client.exec(handle, "printf hbox-ok", cwd="/tmp", timeout=2)
+                assert execution.return_code == 0 and execution.stdout == "hbox-ok"
+                native = OpenSandboxCommands(client, handle, request_seconds=2)
+                assert await native.start_command("exit 7", "/tmp", 2) == "native-id"
+                assert await native.get_command_status("native-id") == {"running": False, "return_code": 7}
+                assert (await native.get_command_output("native-id"))["stdout"] == "native-output"
+                assert await client.delete(handle.id, timeout=2) is None
+            finally:
+                await client.aclose()
+        assert len(creates) == 1 and deleted == ["hbox-owned"]
+        assert creates[0]["resources"] == {"cpu": "2", "memory": "8192Mi"}
+        assert creates[0]["lifecycleMinutes"] == 750
+        assert creates[0]["env"] == {"EXECD_ACCESS_TOKEN": "execd-token"}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("sat_present", [False, True])
+def test_hbox_failed_or_missing_sat_keeps_known_id_for_cleanup(tmp_path, sat_present):
+    from mini_agent import Failure
+
+    async def scenario():
+        deleted = []
+
+        async def platform(req):
+            assert req.query["project"] == "test"
+            if req.method == "POST":
+                body = {"id": "hbox-failed", "status": {"state": "Pending"}}
+                if sat_present:
+                    body["accessToken"] = "sat"
+                return web.json_response(body, status=202)
+            if req.method == "DELETE":
+                deleted.append("hbox-failed")
+                return web.Response(status=204)
+            return web.Response(status=404) if deleted else web.json_response({"status": {"state": "Failed"}})
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                ctx=context(tmp_path, attempt=2, cleanup=2),
+                sandbox_cfg=SandboxConfig(platform="hbox", endpoint=url, project="test", credential_file=str(key)),
+                default_resources=ResourceSpec(cpus=2, memory_mb=8192),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=None,
+                tool_env={},
+            ) as runtime:
+                result = await runtime.acquire("main", image="swe-image")
+                assert isinstance(result, Failure)
+                assert result.code == ("SANDBOX_NOT_READY" if sat_present else "SANDBOX_RESPONSE_INVALID")
+        assert deleted == ["hbox-failed"]
+        cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+        assert cleanup["remaining_ids"] == [] and cleanup["unresolved_creates"] == {}
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("status", [400, 429, 503])
 def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path, status):
     from dataclasses import asdict

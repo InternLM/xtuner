@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
 from typing import Mapping, Sequence, TypeAlias
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -108,6 +109,17 @@ class OpenSandboxClient:
             headers={"OPEN-SANDBOX-API-KEY": api_key}, timeout=20.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS
         )
 
+    def proxy_headers(self, handle: ResourceHandle) -> dict[str, str]:
+        return {"X-EXECD-ACCESS-TOKEN": handle.token}
+
+    async def get_info(self, sandbox_id: str, *, timeout: float) -> JsonObject | Failure:
+        response = await self._req("GET", f"/v1/sandboxes/{sandbox_id}", timeout=timeout)
+        if isinstance(response, Failure):
+            return response
+        if not response.is_success:
+            return Failure("SANDBOX_IO", "http", f"GET sandbox: HTTP {response.status_code}")
+        return _response_object(response, "monitor")
+
     async def _req(
         self,
         method: str,
@@ -177,12 +189,11 @@ class OpenSandboxClient:
         try:
             async with asyncio.timeout(timeout):
                 while True:
-                    info = await self._req("GET", f"/v1/sandboxes/{handle.id}", timeout=5.0)
-                    if not isinstance(info, Failure) and info.is_success:
-                        body = _response_object(info, "create")
-                        if isinstance(body, Failure):
-                            return body
-                        state = body.get("state")
+                    info = await self.get_info(handle.id, timeout=5.0)
+                    if isinstance(info, Failure) and info.code == "SANDBOX_RESPONSE_INVALID":
+                        return info
+                    if not isinstance(info, Failure):
+                        state = info.get("state")
                         if not isinstance(state, str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "create", "state must be str")
                         if state == "failed":
@@ -191,7 +202,7 @@ class OpenSandboxClient:
                             ping = await self._req(
                                 "GET",
                                 f"/v1/sandboxes/{handle.id}/proxy/44772/ping",
-                                headers={"X-EXECD-ACCESS-TOKEN": handle.token},
+                                headers=self.proxy_headers(handle),
                                 timeout=5.0,
                             )
                             if not isinstance(ping, Failure) and ping.is_success:
@@ -225,7 +236,7 @@ class OpenSandboxClient:
                 async with self.http.stream(
                     "POST",
                     f"{self.base_url}/v1/sandboxes/{handle.id}/proxy/44772/command",
-                    headers={"X-EXECD-ACCESS-TOKEN": handle.token},
+                    headers=self.proxy_headers(handle),
                     json={"command": command, "cwd": cwd, "timeout": max(1, int(timeout * 1000))},
                     timeout=None,
                 ) as response:
@@ -273,7 +284,7 @@ class OpenSandboxClient:
             "POST",
             f"/v1/sandboxes/{handle.id}/proxy/44772/files/upload",
             timeout=timeout,
-            headers={"X-EXECD-ACCESS-TOKEN": handle.token},
+            headers=self.proxy_headers(handle),
             files=[
                 ("metadata", ("metadata", json.dumps({"path": path, "mode": 600}), "application/json")),
                 ("file", (path, content, "application/octet-stream")),
@@ -288,7 +299,7 @@ class OpenSandboxClient:
             "GET",
             f"/v1/sandboxes/{handle.id}/proxy/44772/files/download",
             timeout=timeout,
-            headers={"X-EXECD-ACCESS-TOKEN": handle.token},
+            headers=self.proxy_headers(handle),
             params={"path": path},
         )
         if isinstance(resp, Failure):
@@ -296,6 +307,88 @@ class OpenSandboxClient:
         if resp.status_code == 404:
             return None
         return resp.content if resp.is_success else Failure("DOWNLOAD_FAILED", "download", str(resp.status_code))
+
+
+class HBoxClient(OpenSandboxClient):
+    """HBox's OpenSandbox API: explicit project, nested state and server SAT.
+
+    Execd command/file operations remain shared with OpenSandbox. The SAT
+    authenticates the HBox proxy; the client-generated token authenticates execd.
+    """
+
+    def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
+        super().__init__(cfg, session_id)
+        self._access_tokens: dict[str, str] = {}
+
+    async def _req(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout: float,
+        json_body: JsonObject | None = None,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
+        files: Sequence[UploadFileField] | None = None,
+    ) -> httpx.Response | Failure:
+        # HBox control APIs select a namespace by project. The SAT proxy derives
+        # it from its token; a project query there triggers a different ACL/403.
+        if "/proxy/" not in path:
+            params = {**(params or {}), "project": self.project}
+        return await super()._req(
+            method, path, timeout=timeout, json_body=json_body, headers=headers, params=params, files=files
+        )
+
+    def proxy_headers(self, handle: ResourceHandle) -> dict[str, str]:
+        return {**super().proxy_headers(handle), "X-Sandbox-Access-Token": self._access_tokens[handle.id]}
+
+    @observed_phase("sandbox/create", failure=Failure)
+    async def create(
+        self,
+        *,
+        image: str,
+        ports: tuple[int, ...],
+        resources: ResourceSpec,
+        ttl: float,
+        token: str,
+        op_id: str,
+        timeout: float,
+    ) -> tuple[str, str] | Failure:
+        response = await self._req(
+            "POST",
+            "/v1/sandboxes",
+            timeout=timeout,
+            json_body={
+                "image": {"uri": image},
+                "entrypoint": ["sleep", "inf"],
+                "resources": _format_k8s_resources(resources),
+                "lifecycleMinutes": ceil(ttl / 60),
+                "ratio": 1,
+                "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
+                "env": {"EXECD_ACCESS_TOKEN": token},
+                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+            },
+        )
+        if isinstance(response, Failure):
+            return Failure("CREATE_FAILED", "create", f"{op_id}: {response.code}/{response.phase}: {response.detail}")
+        created = decode_create_response(response, op_id)
+        if not isinstance(created, Failure):
+            sat = response.json().get("accessToken")
+            if isinstance(sat, str) and sat:
+                self._access_tokens[created[0]] = sat
+        # Return a known ID even if SAT is malformed so Runtime can delete it.
+        return created
+
+    async def get_info(self, sandbox_id: str, *, timeout: float) -> JsonObject | Failure:
+        info = await super().get_info(sandbox_id, timeout=timeout)
+        if isinstance(info, Failure):
+            return info
+        status = info.get("status")
+        if not isinstance(status, dict) or not isinstance(status.get("state"), str):
+            return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "status.state must be str")
+        if sandbox_id not in self._access_tokens:
+            return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "create response missing accessToken")
+        return {**info, "state": status["state"].lower()}
 
 
 class EnvGatewayClient:
@@ -514,6 +607,8 @@ class EnvGatewayClient:
 def make_sandbox_client(cfg: SandboxConfig, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
     if cfg.backend == "env_gateway":
         return EnvGatewayClient(cfg)
+    if cfg.platform == "hbox":
+        return HBoxClient(cfg, session_id)
     return OpenSandboxClient(cfg, session_id)
 
 
@@ -525,7 +620,7 @@ class OpenSandboxCommands:
         self.request_seconds = request_seconds
         self.handle = handle
         self.path = f"/v1/sandboxes/{handle.id}/proxy/44772"
-        self.headers = {"X-EXECD-ACCESS-TOKEN": handle.token}
+        self.headers = client.proxy_headers(handle)
 
     async def start_command(self, command: str, cwd: str, timeout_sec: float) -> str | Failure:
         try:
@@ -565,11 +660,10 @@ class OpenSandboxCommands:
                     # An inactive route may be transient, or the container may
                     # already be dead. Only the control plane can distinguish
                     # these; never infer an exit code from a failed proxy read.
-                    info = await self.client._req("GET", f"/v1/sandboxes/{self.handle.id}", timeout=5)
-                    if not isinstance(info, Failure) and info.is_success:
-                        state = _response_object(info, "monitor")
-                        if isinstance(state, Failure):
-                            return state
+                    state = await self.client.get_info(self.handle.id, timeout=5)
+                    if isinstance(state, Failure) and state.code == "SANDBOX_RESPONSE_INVALID":
+                        return state
+                    if not isinstance(state, Failure):
                         if not isinstance(state.get("state"), str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "state must be str")
                         if state.get("state") == "failed":

@@ -28,6 +28,7 @@ class SandboxConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     backend: Literal["opensandbox", "env_gateway"] = "opensandbox"
+    platform: Literal["dbox", "hbox"] = "dbox"  # OpenSandbox API 的平台差异，不改变命令协议。
     command_mode: Literal["detached", "native"] = "detached"
     endpoint: str
     project: str
