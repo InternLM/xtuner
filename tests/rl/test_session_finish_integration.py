@@ -188,7 +188,7 @@ def test_controller_cannot_confirm_settlement_without_any_session_server(cpu_ray
     asyncio.run(scenario())
 
 
-def test_http_commits_distinct_generations_and_exports_the_observed_request_graph(cpu_ray_and_tokenizer):
+def test_http_commits_different_text_branches_and_exports_observed_trie_paths(cpu_ray_and_tokenizer):
     async def scenario():
         calls = []
 
@@ -202,7 +202,7 @@ def test_http_commits_distinct_generations_and_exports_the_observed_request_grap
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
+                            "message": {"role": "assistant", "content": chr(96 + len(calls))},
                             "finish_reason": "length" if len(calls) == 1 else "stop",
                             "output_ids": [token],
                             "output_token_logprobs": [[-0.25, token]],
@@ -221,25 +221,75 @@ def test_http_commits_distinct_generations_and_exports_the_observed_request_grap
             body = {"model": "test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
             ids = []
             for _ in range(2):
-                response = await client.post(url + "/sessions/graph/v1/chat/completions", json=body)
+                response = await client.post(url + "/sessions/branches/v1/chat/completions", json=body)
                 assert response.status == 200, await response.text()
                 ids.append((await response.json())["id"])
-            # Equal rendered text still represents two different sampled token paths.
-            body["messages"] += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]
-            response = await client.post(url + "/sessions/graph/v1/chat/completions", json=body)
+                if len(ids) == 1:
+                    first = await get_store().export_session.remote("branches", ids)
+                    assert first[0]["finish_reason"] == "length"
+            # Resume the first branch: cached sampled token 3 must survive,
+            # rather than choosing the later branch or retokenizing "a".
+            body["messages"] += [{"role": "assistant", "content": "a"}, {"role": "user", "content": "again"}]
+            response = await client.post(url + "/sessions/branches/v1/chat/completions", json=body)
             assert response.status == 200, await response.text()
             ids.append((await response.json())["id"])
-            await actor.finish_agent_session.remote("graph", 2)
-            traces = await get_store().export_session.remote("graph", ids)
+            await actor.finish_agent_session.remote("branches", 2)
+            traces = await get_store().export_session.remote("branches", ids)
             assert isinstance(traces, list), traces
-            assert [trace["request_ids"] for trace in traces] == [[ids[1], ids[2]], [ids[0]]]
+            assert [trace["request_ids"] for trace in traces] == [[ids[0], ids[2]], [ids[0], ids[1]]]
             assert traces[0]["input_ids"][-1] == 5
-            assert 4 in calls[2]["input_ids"]  # Exact cached output of the latest equal-text generation.
-            assert traces[1]["response_ids"] == [3]
-            assert traces[1]["finish_reason"] == "length"
+            assert 3 in calls[2]["input_ids"]
+            assert traces[1]["response_ids"] == [4]
             assert traces[0]["finish_reason"] == "stop"
             assert traces[0]["logprobs"][-1] == -0.25
-            await get_store().release_sessions.remote(["graph"])
+            await get_store().release_sessions.remote(["branches"])
+
+    asyncio.run(scenario())
+
+
+def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample(cpu_ray_and_tokenizer):
+    async def scenario():
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            token = 2 + len(calls)
+            return web.json_response(
+                {
+                    "id": "backend-id",
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                            "output_ids": [token],
+                            "output_token_logprobs": [[-0.25, token]],
+                        }
+                    ],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", backend)
+        async with (
+            TestServer(app) as upstream,
+            session_actor(str(upstream.make_url("")), cpu_ray_and_tokenizer) as (actor, url),
+            ClientSession(trust_env=False) as client,
+        ):
+            body = {"model": "test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+            first = await client.post(url + "/sessions/conflict/v1/chat/completions", json=body)
+            assert first.status == 200, await first.text()
+            rid = (await first.json())["id"]
+            second = await client.post(url + "/sessions/conflict/v1/chat/completions", json=body)
+            assert second.status == 500
+            assert "Conflicting trace write" in await second.text()
+            await actor.finish_agent_session.remote("conflict", 2)
+            traces = await get_store().export_session.remote("conflict", [rid])
+            assert len(traces) == 1
+            assert traces[0]["response_ids"] == [3]
+            assert len(calls) == 2  # A conflict never replays generation.
+            await get_store().release_sessions.remote(["conflict"])
 
     asyncio.run(scenario())
 

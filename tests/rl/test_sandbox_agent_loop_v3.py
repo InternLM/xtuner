@@ -216,7 +216,8 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                 ):
                     create_calls.append(request.path)
                     return web.Response(
-                        status={"create_rejected": 400, "create_unknown": 503, "create_limited": 429}[mode]
+                        status={"create_rejected": 400, "create_unknown": 503, "create_limited": 429}[mode],
+                        text="fixture project quota" if mode == "create_limited" else None,
                     )
                 if mode == "cleanup_failed" and request.method == "DELETE":
                     return web.Response(status=503)
@@ -516,7 +517,12 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                     if mode == "create_limited":
                         from xtuner.v1.rl.observability import read_report
 
-                        assert ready.status == Status.FAILED and ready.extra_fields["agent_failure"]["detail"] == "429"
+                        assert ready.status == Status.FAILED and ready.reward is None
+                        assert ready.extra_fields["agent_failure"] == {
+                            "code": "RESOURCE_RATE_LIMITED",
+                            "phase": "create",
+                            "detail": "429: fixture project quota",
+                        }
                         other = state.model_copy(deep=True, update={"session_id": 124, "rollout_id": 1})
                         await asyncio.wait_for(loop.generate_sample(other), 45)
                         report = read_report(tmp_path / "loop")

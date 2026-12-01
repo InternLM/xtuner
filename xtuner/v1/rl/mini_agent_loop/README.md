@@ -31,12 +31,12 @@ flowchart LR
 - `Budgets.model_request` 控制 worker 单次模型 HTTP 的总等待，包含换权期间的准入等待和后端生成；未指定时沿用 `request`。长训练批次应覆盖这两个服务端预算之和，平台命令、文件和状态 RPC 继续使用 `request`。公开真实 worker/Bridge/SessionServer 回归见 `test_model_pause_budget.py`。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
 - `run_agent` 成功返回前停止工具、调用 `AttemptCtx.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
-- 门控服务按请求 ID 原子提交真实 token、logprob、权重版本和 MoE 路由。`RolloutTraceStore.export_session(sid, observed_request_ids)` 只导出已观测分支，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
-- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用，相同文本的独立生成通过请求 ID 区分。
+- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
+- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
 - `SandboxAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Runner、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
 - 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
 - EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
-- SessionServer 按请求模板构造真实 token，只向 TraceStore 提交本轮 delta/response；父链、请求 ID 序列由 Store 唯一组装。导出时正常的观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
+- SessionServer 按请求模板构造真实 token，校验后写入本轮 delta/response；Trie 父指针保留真实路径。导出时 None 表示选择服务端已提交请求，空列表表示没有观测；显式观测必须覆盖路径上的全部请求来源，不能由节点 ID 补齐。正常观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
 - 分支 RolloutState 先接管共享引用，再释放 Store 会话。组过滤按独立 session 计数，默认至少 2 次有效 Attempt 且奖励有变化；多个叶分支不会增加独立尝试数量。
 - 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾，再关闭 RolloutController 的后端、SessionServer 与代理路由，最后断开 Ray；重复信号不会跳过清理。训练异常优先保留，独立关闭失败仍对外报错。
 
@@ -81,7 +81,7 @@ flowchart LR
     F --> G["真实轨迹交接、按SID准入"]
 ```
 
-SessionServer的请求准备、流排空、轨迹完成和结算分别具名；`prepare_trace_commit`完成模板、token/logprob和R3校验后，`on_response`才显式提交Store。`select_observed_requests`保留None与空列表的区别，`assemble_trainable_leaves`按原图选择叶子并对共享祖先只监督一次。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
+SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入Trie。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 
 `SandboxAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：训练成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。评测模式返回单个轻量结果，每个SID只记录一次真实执行成绩。
 

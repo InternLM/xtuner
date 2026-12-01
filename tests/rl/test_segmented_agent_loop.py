@@ -70,7 +70,7 @@ class ForkRunner(AttemptRunner):
             request_ids = []
         if fault == "corrupt":
             # Start from real committed model tokens and shared routes, then
-            # commit one malformed later branch through the Store's public API.
+            # insert one malformed later branch through the Store's public API.
             await ctx.finish_session()
             traces = await get_store().export_session.remote(ctx.session_id, request_ids)
             trace = traces[0]
@@ -93,14 +93,10 @@ class ForkRunner(AttemptRunner):
                 expert_key=trace["routed_experts"][1],
                 routed_experts_shared=True,
             ).model_copy(update={"labels": []})
-            await get_store().commit_request.remote(
-                ctx.session_id,
-                rid,
-                None,
-                [prompt, response],
-                full_text="PA",
-                messages=[{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}],
-            )
+            response.messages = [{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}]
+            response.finish_reason = "stop"
+            await get_store().insert.remote(ctx.session_id, "P", prompt)
+            await get_store().insert.remote(ctx.session_id, "PA", response)
             request_ids = [*request_ids, rid]
         return AttemptOutcome(task.data.get("score", 1.0), observed_request_ids=request_ids)
 

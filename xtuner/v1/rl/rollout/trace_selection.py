@@ -1,4 +1,4 @@
-"""Conservative #2327 selection, shared by legacy and request-graph exports."""
+"""Conservative #2327 selection, shared by legacy and observed Trie exports."""
 
 import hashlib
 import json
