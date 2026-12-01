@@ -169,11 +169,21 @@ def _parse_forced_call(spec: str) -> tuple[str, dict[str, str]]:
     return match.group(1), args
 
 
-def process_tool_image(processor: Any, merge_unit: int, data_uri: str) -> tuple[np.ndarray, np.ndarray, int]:
+def process_tool_image(
+    processor: Any, merge_unit: int, data_uri: str, image_options: dict[str, int] | None = None
+) -> tuple[np.ndarray, np.ndarray, int]:
     """Decode an image data URI and run the vision processor to match dataset
     expansion."""
     image = load_image_data_uri(data_uri)
-    output = processor.image_processor(images=[image], return_tensors="pt")
+    options: dict[str, Any] = dict(image_options or {})
+    if "min_pixels" in options or "max_pixels" in options:
+        size = dict(processor.image_processor.size)
+        if "min_pixels" in options:
+            size["shortest_edge"] = options.pop("min_pixels")
+        if "max_pixels" in options:
+            size["longest_edge"] = options.pop("max_pixels")
+        options["size"] = size
+    output = processor.image_processor(images=[image], return_tensors="pt", **options)
     pixel_values = output["pixel_values"]
     if pixel_values.ndim == 3 and pixel_values.shape[0] == 1:
         pixel_values = pixel_values[0]
@@ -245,6 +255,7 @@ class _TrajectoryBuffer:
     cumulative: list[int]
     prompt_image_data: list[str]
     forced_queue: list[tuple[str, dict[str, str]]]
+    image_processor_kwargs: dict[str, int] = field(default_factory=dict)
     appended: list[int] = field(default_factory=list)
     labels_tail: list[int] = field(default_factory=list)
     logprobs_tail: list[float] = field(default_factory=list)
@@ -467,7 +478,9 @@ class MultiTurnToolAgentLoop(AgentLoop):
         if result.image_data is not None:
             if self.processor is None or self._image_token_id is None or self._merge_unit is None:
                 raise RuntimeError("Tool returned image_data but this model checkpoint has no vision processor")
-            pixel_values, grid, num_tokens = process_tool_image(self.processor, self._merge_unit, result.image_data)
+            pixel_values, grid, num_tokens = process_tool_image(
+                self.processor, self._merge_unit, result.image_data, buf.image_processor_kwargs
+            )
             prefix_ids = self.tokenizer.encode(self._fmt.img_wrap_prefix.format(tool_text), add_special_tokens=False)
             suffix_ids = self.tokenizer.encode(self._fmt.img_wrap_suffix, add_special_tokens=False)
             wrapper_ids = prefix_ids + [self._image_token_id] * num_tokens + suffix_ids
@@ -555,6 +568,7 @@ class MultiTurnToolAgentLoop(AgentLoop):
             cumulative=list(state.prompt_ids),
             prompt_image_data=list(state.extra_fields.get("image_data") or []),
             forced_queue=list(self._forced_specs),
+            image_processor_kwargs=dict(state.extra_fields.get("image_processor_kwargs") or {}),
         )
         try:
             turn = 0
