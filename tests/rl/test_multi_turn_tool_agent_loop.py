@@ -69,6 +69,7 @@ class _FakeTokenizer:
         "<|vision_start|>",
         "<|vision_end|>",
         "<|image_pad|>",
+        "<|video_pad|>",
         "<tool_response>",
         "</tool_response>",
         "<tool_call>",
@@ -405,6 +406,21 @@ class TestMultimodalToolImages:
             # 仅 GLM 数据集记录 prompt 段的 mm_token_type_ids：begin/image/image/end/q
             assert state.mm_info is not None
             state.mm_info["mm_token_type_ids"] = np.array([[0, 1, 1, 0, 0]], dtype=np.int64)
+        else:
+            from types import MethodType
+
+            Qwen3_5MoeModel = pytest.importorskip(
+                "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"
+            ).Qwen3_5MoeModel
+
+            stub = SimpleNamespace(config=SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2)))
+            stub.get_vision_position_ids = MethodType(Qwen3_5MoeModel.get_vision_position_ids, stub)
+            prompt_tensor = torch.tensor([prompt_train])
+            prompt_positions, _ = Qwen3_5MoeModel.get_rope_index(
+                stub, input_ids=prompt_tensor, mm_token_type_ids=(prompt_tensor == img_id).long(),
+                image_grid_thw=torch.as_tensor(state.mm_info["image_grid_thw"]),
+            )
+            state.position_ids = prompt_positions.numpy()
         out = asyncio.run(loop.generate_group([state]))[0]
 
         assert out.status == Status.COMPLETED
@@ -445,6 +461,12 @@ class TestMultimodalToolImages:
             # Qwen 不产出 mm_token_type_ids，materialize 后该字段仍为空
             assert "mm_token_type_ids" not in out.mm_info
             assert packed["seq_ctx"].mm_token_type_ids is None
+            ids = torch.tensor([out.input_ids[:-1]])
+            expected, _ = Qwen3_5MoeModel.get_rope_index(
+                stub, input_ids=ids, mm_token_type_ids=(ids == img_id).long(),
+                image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
+            )
+            torch.testing.assert_close(packed["seq_ctx"].position_ids, expected)
 
     def test_image_tool_merges_ray_object_ref_pixel_values(self) -> None:
         # 验证 base pixel_values 为 RayObjectRef 时，能先 ray.get 合并再通过 put_to_ray 回存

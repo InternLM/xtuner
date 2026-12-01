@@ -34,10 +34,12 @@ from typing import Any, Protocol
 
 import numpy as np
 import ray
+import torch
 from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import load_image_data_uri
+from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop, AgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.judger import Judger
@@ -519,6 +521,17 @@ class MultiTurnToolAgentLoop(AgentLoop):
                 tail_grids=buf.tail_grids,
                 tail_num_tokens=buf.tail_num_tokens,
             )
+            if self._fmt.name == "qwen35_vl" and state.position_ids is not None and state.position_ids.ndim == 3:
+                assert state.mm_info is not None and self.processor is not None
+                image_grid = state.mm_info.get("image_grid_thw")
+                state.position_ids = get_rope_index_3(
+                    torch.tensor([state.input_ids[:-1]]),
+                    image_grid_thw=torch.as_tensor(image_grid) if image_grid is not None else None,
+                    image_token_id=self._image_token_id,
+                    video_token_id=self.tokenizer.convert_tokens_to_ids("<|video_pad|>"),
+                    vision_start_token_id=self.tokenizer.convert_tokens_to_ids("<|vision_start|>"),
+                    spatial_merge_size=self.processor.image_processor.merge_size,
+                ).numpy()
         return state
 
     async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> RolloutState:
