@@ -54,7 +54,9 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
 
         async def platform(req):
             calls.append(req.method)
-            return web.json_response({"detail": {"code": "QUOTA_EXCEEDED"}}, status=status)
+            return web.json_response(
+                {"detail": {"code": "QUOTA_EXCEEDED", "message": "CPU quota exceeded"}}, status=status
+            )
 
         key = tmp_path / "key"
         key.write_text("external-test-key")
@@ -73,6 +75,9 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
                 ) as runtime:
                     result = await runtime.acquire("main", image="test")
                     assert isinstance(result, Failure)
+                    if status == 429:
+                        assert result.code == "RESOURCE_RATE_LIMITED"
+                        assert "QUOTA_EXCEEDED" in result.detail and "CPU quota exceeded" in result.detail
                     attempt.result = {"status": "failed", "error": asdict(result), "score": None}
         assert calls == ["POST"]  # Neither replay a rejected POST nor delete an unknown ID.
         cleanup = json.loads((tmp_path / "cleanup.json").read_text())

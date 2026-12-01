@@ -57,7 +57,9 @@ def decode_create_response(resp: httpx.Response, op_id: str) -> tuple[str, str] 
     if resp.status_code >= 500:
         return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
     if resp.status_code == 429:
-        return Failure("RESOURCE_RATE_LIMITED", "create", "429")
+        # Preserve the provider's reason for diagnosis without changing the
+        # known rejection/cooldown contract or replaying the create request.
+        return Failure("RESOURCE_RATE_LIMITED", "create", f"429: {resp.text[:2048]}")
     if not resp.is_success:
         return Failure("CREATE_REJECTED", "create", str(resp.status_code))
     try:
