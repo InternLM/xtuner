@@ -368,6 +368,28 @@ class BaseRLTrainerConfig(BaseModel):
     trace_config: TraceConfig = Field(default_factory=TraceConfig)
 
     @model_validator(mode="after")
+    def _validate_rollout_mtp(self):
+        """Ensure training-side MTP is enabled when LMDeploy rollout uses
+        MTP."""
+        if self.rollout_config.rollout_backend != "lmdeploy":
+            return self
+        algorithm = self.rollout_config.extra_rollout_config.get("lmdeploy_speculative_algorithm")
+        if algorithm not in ("deepseek_mtp", "hy3_mtp", "qwen3_5_mtp"):
+            return self
+
+        model_cfg = self.train_worker_cfg.model_cfg
+        text_cfg = getattr(model_cfg, "text_config", model_cfg)
+        mtp_cfg = getattr(text_cfg, "mtp_config", None)
+        if mtp_cfg is None or mtp_cfg.num_layers <= 0:
+            raise ValueError(
+                f"Rollout MTP ({algorithm}) requires training-side mtp_config with num_layers > 0. "
+                "Set train_worker_cfg.model_cfg.mtp_config (or model_cfg.text_config.mtp_config "
+                "for multimodal models). Use MTPConfig(num_layers=1, frozen=True) to retain "
+                "MTP weights for synchronization without training them."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_sync_intervals(self):
         if self.debug_rollout and self.debug_train:
             raise ValueError("debug_rollout and debug_train cannot be enabled at the same time.")

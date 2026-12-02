@@ -999,6 +999,30 @@ class CheckpointEngineWeightTransport(WeightTransport[CheckpointEngineAdapter]):
         )
         return named
 
+    def _validate_checkpoint_keys(self, present_keys: Sequence[str] | set[str] | Any) -> None:
+        """Validate that all required local checkpoint keys are present."""
+        missing = self._local_checkpoint_keys - set(present_keys)
+        mtp_missing = {k for k in missing if k.startswith("mtp.")}
+        vision_missing = {
+            k
+            for k in missing
+            if k.startswith(("vision.", "visual.", "model.visual.", "vision_tower.", "model.vision_tower."))
+        }
+        projector_missing = {
+            k
+            for k in missing
+            if k.startswith(("projector.", "multi_modal_projector.", "model.multi_modal_projector."))
+        }
+        allowed = mtp_missing | vision_missing | projector_missing
+        fatal = missing - allowed
+        if fatal:
+            raise RuntimeError(f"[checkpoint_engine] rank={self.rank}: {len(fatal)} keys missing: {sorted(fatal)}")
+        if allowed:
+            self.logger.warning(
+                f"[checkpoint_engine] rank={self.rank}: optional keys not published "
+                f"(mtp={len(mtp_missing)}, vision={len(vision_missing)}, projector={len(projector_missing)})."
+            )
+
     def _register_checkpoint_from_train_engine(self, weight_iterator: Any) -> None:
         """Register current train engine weights into Checkpoint Engine PS."""
 
@@ -1010,9 +1034,9 @@ class CheckpointEngineWeightTransport(WeightTransport[CheckpointEngineAdapter]):
         # 1. Collect the keys selected for this ParameterServer rank during initialization.
         all_tensors = self._collect_named_tensors(weight_iterator, local_keys=self._local_checkpoint_keys)
 
-        # 2. Register exactly the tensors produced by the train iterator. The HF
-        # index only determines ParameterServer ownership; absent weights are
-        # treated as a partial update, matching the IPC transport semantics.
+        # 2. Validate missing keys: allow optional modules (mtp, vision, projector)
+        # to be absent with a warning, and fail fast on any other missing weights.
+        self._validate_checkpoint_keys(all_tensors.keys())
         shard = all_tensors
 
         # 3. Register checkpoint

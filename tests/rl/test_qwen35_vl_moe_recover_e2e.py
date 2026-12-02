@@ -51,7 +51,7 @@ from xtuner.v1.utils import get_logger
 
 EXPERIMENT_NAME = "qwen35_vl_moe_lmdeploy_checkpoint_engine_recovery_e2e"
 TOTAL_TRAIN_STEPS = 3
-TRAIN_BATCH_SIZE_BY_STEP = {1: 8, 2: 256, 3: 8}
+TRAIN_BATCH_SIZE_BY_STEP = {1: 8, 2: 64, 3: 8}
 PROMPT_REPEAT_K = 2
 MAX_PROMPT_LENGTH = 4096
 MAX_RESPONSE_LENGTH = 2048
