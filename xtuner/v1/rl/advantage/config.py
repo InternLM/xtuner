@@ -78,10 +78,10 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
     """
 
     reward_scope: Annotated[
-        Literal["segment"],
+        Literal["segment", "session"],
         Parameter(
             group=advantage_group,
-            help="Place one reward per sample. Session scope is not supported for decoupled GAE currently.",
+            help="Place one reward per sample, or one reward on the last action of a session.",
         ),
     ] = "segment"
     normalize_actor_advantage: Annotated[
@@ -138,6 +138,7 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
         from xtuner.v1.rl.advantage.gae import DecoupledGAEEstimator
 
         return DecoupledGAEEstimator(
+            reward_scope=self.reward_scope,
             normalize_actor_advantage=self.normalize_actor_advantage,
             actor_gamma=self.actor_gamma,
             actor_lambda=self.actor_lambda,

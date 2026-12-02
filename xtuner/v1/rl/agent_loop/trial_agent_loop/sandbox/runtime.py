@@ -24,7 +24,6 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
     EnvGatewayClient,
     OpenSandboxClient,
-    make_sandbox_client,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
@@ -80,7 +79,7 @@ class SandboxRuntime:
         self.tool_env: dict[str, str] = dict(tool_env)
         self.tool_env_command = tuple(tool_env_command)
         self.fail_fast_on_worker_crash: bool = fail_fast_on_worker_crash
-        self.client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(sandbox_cfg, ctx.session_id)
+        self.client: OpenSandboxClient | EnvGatewayClient = sandbox_cfg.build(ctx.session_id)
         if sandbox_cfg.command_mode == "native" and not isinstance(self.client, OpenSandboxClient):
             raise ValueError("This backend does not provide native command IDs")
         self._job_type = NativeJob if sandbox_cfg.command_mode == "native" else DetachedJob

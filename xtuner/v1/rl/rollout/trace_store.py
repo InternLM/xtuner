@@ -128,6 +128,8 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         trace["input_ids"].extend(node_val.token_ids)
         trace["labels"].extend(node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
+        if node_val.image_data:
+            trace.setdefault("image_data", []).extend(node_val.image_data)
         expert_keys.append(node_val.expert_key)
         if node_val.tool_call_count is not None:
             tool_call_counts.append(node_val.tool_call_count)
@@ -207,6 +209,7 @@ class TokenizedSegment(BaseModel):
     labels: List[int] | None = Field(default=None, repr=False)
     logprobs: List[float] | None = Field(default=None, repr=False)
     expert_key: Any = Field(default=None, repr=False)
+    image_data: list[str] | None = Field(default=None, repr=False)
     # Assistant turns only: number of tool calls in that turn (0 = plain reply).
     # ``None`` on prompt-delta segments and on assistant turns written before
     # the field existed; export reports ``None`` when any assistant turn is
@@ -701,6 +704,7 @@ class RolloutTraceStore:
             "request_ids": path_ids,
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
+            **({"image_data": trace["image_data"]} if "image_data" in trace else {}),
         }
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:

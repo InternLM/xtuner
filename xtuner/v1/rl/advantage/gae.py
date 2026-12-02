@@ -198,10 +198,8 @@ class DecoupledGAEEstimator(TokenAdvantageEstimator):
     implements the paper's Length-Adaptive GAE, replacing the actor lambda with a
     per-trajectory ``clamp(1 - 1 / (alpha * action_length), 0, 1)``.
     ``actor_positive_scale``/``actor_negative_scale`` rescale positive and non-positive
-    actor advantages before normalization. Only segment-scope GAE is supported.
+    actor advantages before normalization.
     """
-
-    reward_scope: Literal["segment"] = "segment"
 
     def __init__(
         self,
@@ -213,7 +211,9 @@ class DecoupledGAEEstimator(TokenAdvantageEstimator):
         actor_length_adaptive_alpha: float | None = None,
         actor_positive_scale: float = 1.0,
         actor_negative_scale: float = 1.0,
+        reward_scope: Literal["segment", "session"] = "segment",
     ) -> None:
+        self.reward_scope = reward_scope
         self.normalize_actor_advantage = normalize_actor_advantage
         self.actor_gamma = actor_gamma
         self.actor_lambda = actor_lambda
@@ -297,8 +297,6 @@ def session_token_targets(
         tuple[list[torch.Tensor], list[torch.Tensor]]: Per-sample advantage and
         return rows, both 1D CPU tensors.
     """
-    if isinstance(estimator, DecoupledGAEEstimator):
-        raise ValueError("Decoupled GAE remains segment-only")
     if len(states) != len(full_values):
         raise ValueError(f"states and values must have the same length, got {len(states)} and {len(full_values)}")
     masks = [torch.tensor(state.labels or [])[1:].ne(-100) for state in states]

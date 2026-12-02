@@ -7,12 +7,14 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from logging import Logger
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
+import torch
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
+from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial, record_execution_result
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
@@ -24,9 +26,11 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialResult,
     TrialTerminal,
 )
+from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.observability import current_observation, observe_phase, record_admission_decision
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+from xtuner.v1.rl.rollout.multimodal import image_training_info
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 
@@ -34,6 +38,7 @@ from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
+    image_data: NotRequired[list[str]]
     input_ids: list[int]
     labels: list[int]
     logprobs: list[float]
@@ -257,6 +262,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             terminal=terminal,
             pack=self.config.limits.pack,
             timeout_failure=timeout_failure,
+            processor=self.processor,
         )
         if isinstance(parts, Failure) and timeout_failure is not None:
             record_admission_decision([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
@@ -376,6 +382,7 @@ def materialize_training_segments(
     terminal: TrialTerminal,
     pack: int,
     timeout_failure: Failure | None = None,
+    processor: Any = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its last ref."""
     if any(len(item["input_ids"]) > pack for item in exported):
@@ -409,6 +416,23 @@ def materialize_training_segments(
             if timeout_failure is not None:
                 part.finish_reason = "timeout"
                 part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
+            # The settled prompt is authoritative, including on retry with a different image history.
+            part.mm_info = None
+            part.position_ids = None
+            part.extra_fields.pop("image_data", None)
+            if images := item.get("image_data"):
+                part.extra_fields["image_data"] = list(images)
+                part.mm_info = image_training_info(processor, images, item["prompt_ids"])
+                if getattr(processor, "vision_start_token_id", None) is not None:
+                    part.position_ids = get_rope_index_3(
+                        torch.tensor([item["prompt_ids"]]),
+                        image_grid_thw=torch.as_tensor(part.mm_info["image_grid_thw"]),
+                        spatial_merge_size=processor.image_processor.merge_size,
+                        image_token_id=processor.image_token_id,
+                        video_token_id=processor.video_token_id,
+                        vision_start_token_id=processor.vision_start_token_id,
+                    ).numpy()
+                put_to_ray(part)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens
