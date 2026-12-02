@@ -1,0 +1,173 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Strict loading of DeepSeek-V4.1 checkpoints in the released layouts, without
+the reference or the released weights.
+
+A tiny XTuner model with random weights is stored the way the release stores it, under the released
+names, next to tensors of the parts XTuner does not build. The model must then load it strictly and hold
+exactly what an independent decoding of the stored tensors says: the decoding here walks one element at a
+time and shares no code with ``xtuner.v1.ops.weight_dequant``. The same checks against the reference
+decoding live in ``test_deepseek_v41_reference_parity.py``; that file is skipped wherever the
+reference is not installed, this one is not.
+"""
+
+from contextlib import nullcontext
+from unittest.mock import patch
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from xtuner._testing.deepseek_v41_checkpoint import released_directory, released_from_xtuner
+from xtuner.v1.model import DeepseekV41Config
+
+
+# The tiny released configuration has a 9-token vocabulary with Engram on (see released_raw).
+VOCAB = 9
+FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def build(config, device="cpu"):
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    model.to(device)
+    model.init_weights()
+    return model
+
+
+def load_on_cpu(model, source):
+    """Load a checkpoint into a model on the CPU: the base class profiles accelerator memory while
+    loading and synchronizes the accelerator afterwards; a CPU-only process has neither."""
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        return model.from_hf(source, strict=True)
+
+
+def decoded(checkpoint, key):
+    """What a model must hold for one released-name tensor, decoded element by
+    element.
+
+    FP8 goes with a power-of-two scale per block of rows (32, or 1 for an Engram table) and 32 columns; packed FP4 goes
+    with one scale per row and 32 columns, the even column in the low nibble.
+    """
+    scale_key = key.removesuffix(".weight") + ".scale"
+    stored = checkpoint[key]
+    if scale_key not in checkpoint:
+        return stored.to(torch.bfloat16)
+    scale = checkpoint[scale_key].to(torch.float32)
+    if stored.dtype == torch.int8:
+        rows, columns = stored.shape[0], stored.shape[1] * 2
+        out = torch.zeros(rows, columns)
+        for r in range(rows):
+            for c in range(columns):
+                code = (int(stored[r, c // 2]) >> (4 * (c % 2))) & 0xF
+                out[r, c] = (-1.0 if code & 8 else 1.0) * FP4_LEVELS[code & 7] * scale[r, c // 32]
+        return out.to(torch.bfloat16)
+    rows, columns = stored.shape
+    row_block = 1 if scale.shape[0] == rows else 32
+    out = torch.zeros(rows, columns)
+    for r in range(rows):
+        for c in range(columns):
+            out[r, c] = stored[r, c].to(torch.float32) * scale[r // row_block, c // 32]
+    return out.to(torch.bfloat16)
+
+
+def checkpoint_of(tmp_path, *, quantized=True):
+    """A checkpoint directory with random weights stored the way the release
+    stores them; the XTuner model they came from; and the stored tensors."""
+    directory = released_directory(tmp_path / "released", vocab_size=VOCAB, with_engram=True)
+    source = build(DeepseekV41Config.from_hf(directory))
+    checkpoint = released_from_xtuner(source, quantized=quantized)
+    save_file(checkpoint, directory / "model.safetensors")
+    return directory, source, checkpoint
+
+
+def expected_value(checkpoint, keys):
+    pieces = [decoded(checkpoint, key) for key in keys]
+    return pieces[0] if len(pieces) == 1 else torch.cat([piece.reshape(piece.shape[0], -1) for piece in pieces])
+
+
+def test_quantized_checkpoint_loads_strictly_and_intact(tmp_path):
+    """Every value of a checkpoint in the released formats reaches the XTuner
+    parameter it stands for; the tensors of the parts XTuner does not build are
+    accepted under strict loading."""
+    directory, source, checkpoint = checkpoint_of(tmp_path)
+    assert any(key.endswith(".scale") for key in checkpoint)
+    assert "vision.blocks.0.attn.wo.weight" in checkpoint and "mtp.0.ffn.experts.0.w1.scale" in checkpoint
+    mine = build(DeepseekV41Config.from_hf(directory))
+    _, unloaded, missing = load_on_cpu(mine, directory)
+    assert not unloaded and not missing, (unloaded, missing)
+    compared = 0
+    for name, parameter in mine.state_dict().items():
+        if name.startswith("engram_hash."):
+            continue
+        keys = mine.to_hf_key_list(name)
+        expected = expected_value(checkpoint, keys)
+        assert torch.equal(
+            parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
+        ), name
+        compared += 1
+    assert compared == len([name for name in mine.state_dict() if not name.startswith("engram_hash.")])
+    # The weights really went through the stored formats: the loaded model is the source model within
+    # what the formats keep.
+    for name, parameter in source.state_dict().items():
+        if name.startswith("engram_hash."):
+            continue
+        stored = parameter.to(torch.bfloat16)
+        assert torch.allclose(mine.state_dict()[name].float(), stored.float(), rtol=0.1, atol=0.1), name
+
+
+def test_a_scale_that_is_missing_is_an_error(tmp_path):
+    """A quantized weight whose scale tensor is missing is an error, not a
+    silently misread weight."""
+    directory, _, checkpoint = checkpoint_of(tmp_path)
+    del checkpoint["layers.2.attn.wq_a.scale"]
+    save_file(checkpoint, directory / "model.safetensors")
+    mine = build(DeepseekV41Config.from_hf(directory))
+    with pytest.raises(ValueError, match="layers.2.attn.wq_a.weight has no scale tensor"):
+        load_on_cpu(mine, directory)
+
+
+def test_a_tensor_nobody_knows_fails_the_strict_load(tmp_path):
+    """Only the tensors of the parts XTuner does not build are tolerated;
+    anything else in the checkpoint is an error under strict loading."""
+    directory, _, checkpoint = checkpoint_of(tmp_path)
+    checkpoint["layers.2.attn.wq_unknown.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+    save_file(checkpoint, directory / "model.safetensors")
+    mine = build(DeepseekV41Config.from_hf(directory))
+    with pytest.raises(RuntimeError, match="wq_unknown"):
+        load_on_cpu(mine, directory)
+
+
+def test_an_orphan_scale_fails_the_strict_load(tmp_path):
+    """A scale of a weight that is not quantized is not tolerated: the scales strict loading
+    accepts are the scales of the weights the model expects to be quantized, and nothing else."""
+    directory, _, checkpoint = checkpoint_of(tmp_path)
+    checkpoint["norm.weight.scale"] = torch.zeros(1, 2, dtype=torch.bfloat16)
+    save_file(checkpoint, directory / "model.safetensors")
+    mine = build(DeepseekV41Config.from_hf(directory))
+    with pytest.raises(RuntimeError, match="norm.weight.scale"):
+        load_on_cpu(mine, directory)
+
+
+def test_unquantized_layout_loads_intact(tmp_path):
+    """A checkpoint of plain tensors under the released names loads the same
+    way.
+
+    This is the
+    layout a fine-tuned model is saved in: no scales, and the parts XTuner does not build may
+    still be present.
+    """
+    directory, _, checkpoint = checkpoint_of(tmp_path, quantized=False)
+    assert not any(key.endswith(".scale") for key in checkpoint)
+    mine = build(DeepseekV41Config.from_hf(directory))
+    _, unloaded, missing = load_on_cpu(mine, directory)
+    assert not unloaded and not missing, (unloaded, missing)
+    for name, parameter in mine.state_dict().items():
+        if name.startswith("engram_hash."):
+            continue
+        expected = expected_value(checkpoint, mine.to_hf_key_list(name))
+        assert torch.equal(
+            parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
+        ), name
