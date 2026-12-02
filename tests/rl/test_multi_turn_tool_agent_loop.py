@@ -520,7 +520,7 @@ class TestMultimodalToolImages:
         tok = _FakeTokenizer()
         call = tok.encode("<tool_call>render</tool_call>")
         answer = tok.encode("answer")
-        ctl = _FakeRolloutCtl([(call, [], "stop"), (answer, [], "stop")])
+        ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.1] * len(answer), "stop")])
         executor = _RecordingToolExecutor({"render": ToolResult(text="text", image_data=images)})
         loop = _build_loop(tok, None, ctl, executor)
         out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
@@ -543,7 +543,7 @@ class TestMultimodalToolImages:
         uri = _make_png_data_uri()
         budget = None
         for count in (1, 3):
-            ctl = _FakeRolloutCtl([(call, [], "stop"), (answer, [], "stop")])
+            ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.1] * len(answer), "stop")])
             executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=[uri] * count)})
             loop = _build_loop(tok, proc, ctl, executor, max_total_tokens=budget)
             out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
@@ -698,3 +698,120 @@ class TestTurnAndTokenGuards:
         assert executor.calls == [("ping", {"id": "1"})]
         assert out.extra_fields["agent_forced_tool_calls"] == 1
         assert out.extra_fields["agent_tool_calls"] == 1
+
+
+class TestAsyncToolExecution:
+    @pytest.mark.parametrize("failure", [False, True])
+    def test_async_execution_and_cleanup(self, failure) -> None:
+        tok = _FakeTokenizer()
+        call, answer = tok.encode("<tool_call>lookup</tool_call>"), tok.encode("answer")
+        ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.2] * len(answer), "stop")])
+
+        class Tools:
+            closed = False
+            calls = []
+
+            async def acall(self, name, args):
+                self.calls.append(name)
+                await asyncio.sleep(0)
+                if failure:
+                    raise OSError("tool transport failed")
+                return ToolResult("found")
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                self.closed = True
+
+        tools = Tools()
+        loop = _build_loop(tok, None, ctl, tools)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == (Status.FAILED if failure else Status.COMPLETED)
+        assert tools.calls == ["lookup"] and tools.closed
+
+    @pytest.mark.parametrize("cancel_during_close", [False, True])
+    def test_cancellation_waits_for_cleanup(self, cancel_during_close) -> None:
+        async def run():
+            tok = _FakeTokenizer()
+            call = tok.encode("<tool_call>lookup</tool_call>")
+            ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop")])
+            entered, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            class Tools:
+                closed = False
+
+                async def acall(self, name, args):
+                    entered.set()
+                    await asyncio.Event().wait()
+
+                async def aclose(self):
+                    closing.set()
+                    await release.wait()
+                    self.closed = True
+
+            tools = Tools()
+            loop = _build_loop(tok, None, ctl, tools)
+            task = asyncio.create_task(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), 5)
+            if cancel_during_close:
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not tools.closed
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert tools.closed
+
+        asyncio.run(run())
+
+
+class TestMultipleToolCalls:
+    @pytest.mark.parametrize("family", ["glm53", "qwen35_vl"])
+    def test_calls_execute_in_order_with_one_observation_round(self, family):
+        tok = _FakeTokenizer()
+        img_id = tok.convert_tokens_to_ids("<|image|>" if family == "glm53" else "<|image_pad|>")
+
+        def call(name):
+            return (
+                f"<tool_call>{name}</tool_call>"
+                if family == "glm53"
+                else f'<tool_call>{{"name":"{name}"}}</tool_call>'
+            )
+
+        first = tok.encode("<think>" + call("pretend") + "</think>" + call("set") + call("get") + "trailing")
+        answer = tok.encode("answer")
+        ctl = _FakeRolloutCtl([(first, [-0.1] * len(first), "stop"), (answer, [-0.2] * len(answer), "stop")])
+        uri = _make_png_data_uri()
+
+        class Tools:
+            calls = []
+            closed = False
+
+            def call(self, name, args):
+                self.calls.append(name)
+                if name == "set":
+                    self.value = 4
+                    return ToolResult("4", image_data=[uri, uri])
+                assert name == "get" and self.value == 4
+                return ToolResult("5", image_data=uri)
+
+            def close(self):
+                self.closed = True
+
+        tools = Tools()
+        loop = _build_loop(tok, _FakeProcessor(img_id), ctl, tools, model_family=family, strict_think_tool_parse=True)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == Status.COMPLETED, out.error_msg
+        assert tools.calls == ["set", "get"] and tools.closed
+        assert out.extra_fields["agent_tool_calls"] == 2
+        request = tok.decode(ctl.generate.seen_states[1].tokens)
+        assert "trailing" not in request
+        assert request.count("<tool_response>") == request.count("</tool_response>") == 2
+        assert request.count("<|assistant|>" if family == "glm53" else "<|im_start|>assistant") == 1
+        assert request.count("<|observation|>" if family == "glm53" else "<|im_start|>user") == 1
+        assert ctl.generate.seen_states[1].extra_fields["image_data"] == [uri] * 3
+        assert len(out.extra_fields["agent_tool_images"]) == 3
+        assert out.mm_info["image_grid_thw"].shape == (3, 3)
+        generated = tok.encode("<think>" + call("pretend") + "</think>" + call("set") + call("get"))
+        assert [x for x in out.labels if x != -100] == generated + answer

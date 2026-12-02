@@ -11,6 +11,7 @@ from .agent_loop import (
     maybe_filter_invalid_sample,
 )
 from .multi_turn_tool_agent_loop import (
+    AsyncToolExecutor,
     MultiTurnToolAgentLoop,
     MultiTurnToolAgentLoopConfig,
     ToolExecutor,
@@ -24,6 +25,7 @@ __all__ = [
     "SingleTurnAgentLoopConfig",
     "MultiTurnToolAgentLoopConfig",
     "ToolExecutor",
+    "AsyncToolExecutor",
     "ToolResult",
     "AgentLoop",
     "AgentLoopSpec",

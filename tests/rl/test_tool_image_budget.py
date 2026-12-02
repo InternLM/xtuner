@@ -151,3 +151,85 @@ def test_real_multiple_tool_images(family):
             image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
         )
         torch.testing.assert_close(ctx.position_ids, positions)
+
+
+@pytest.mark.parametrize("family", ["glm", "qwen"])
+@pytest.mark.parametrize("calls", [1, 2])
+def test_real_grouped_observations_match_official_template(family, calls):
+    from xtuner.v1.rl.agent_loop.multi_turn_tool_agent_loop import (
+        PROFILES,
+        MultiTurnToolAgentLoop,
+        ToolResult,
+        _TrajectoryBuffer,
+    )
+
+    env = "GLM_5_3_FLASH_PATH" if family == "glm" else "QWEN3_5_MOE_PATH"
+    path = os.environ.get(env)
+    if not path:
+        pytest.skip(f"Set {env} to run the real template test")
+    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=True)
+    tokenizer = processor.tokenizer
+    loop = object.__new__(MultiTurnToolAgentLoop)
+    loop.tokenizer, loop.processor = tokenizer, processor
+    loop._fmt = PROFILES["glm53" if family == "glm" else "qwen35_vl"]
+    loop._image_token_id = processor.image_token_id
+    loop._merge_unit = processor.image_processor.merge_size**2
+    loop.final_turn_hint, loop.max_turns, loop.max_total_tokens = False, 4, None
+    data = io.BytesIO()
+    Image.new("RGB", (64, 64), "blue").save(data, format="PNG")
+    uri = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
+    history = [
+        {"role": "user", "content": "Question"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": f"id{i}", "function": {"name": f"render{i}", "arguments": {}}} for i in range(calls)
+            ],
+        },
+    ]
+
+    def render(messages, generation):
+        text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=generation)
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    prefix = render(history, False)
+    if family == "qwen":
+        stop = tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+        assert prefix[-len(stop) :] == stop
+        prefix = prefix[: -len(stop)]
+    messages = history + [
+        {
+            "role": "tool",
+            "tool_call_id": f"id{i}",
+            "content": [
+                {"type": "text", "text": str(i) + ("\n" if family == "qwen" else "")},
+                {"type": "image_url", "image_url": {"url": uri}},
+            ],
+        }
+        for i in range(calls)
+    ]
+    expected = render(messages, True)
+    assert expected[: len(prefix)] == prefix
+    options = (
+        {"min_image_tokens": 4, "max_image_tokens": 16}
+        if family == "glm"
+        else {"min_pixels": 4096, "max_pixels": 16384}
+    )
+    buf = _TrajectoryBuffer(
+        train_prompt=[], cumulative=[], prompt_image_data=[], forced_queue=[], image_processor_kwargs=options
+    )
+    for i in range(calls):
+        loop._append_tool_result(
+            buf,
+            f"render{i}",
+            {},
+            ToolResult(str(i), image_data=uri),
+            1,
+            first_in_turn=i == 0,
+            last_in_turn=i == calls - 1,
+        )
+    assert buf.cumulative == expected[len(prefix) :], (
+        tokenizer.decode(buf.cumulative),
+        tokenizer.decode(expected[len(prefix) :]),
+    )
