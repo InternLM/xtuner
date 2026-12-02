@@ -102,13 +102,20 @@ GPU (H200, done):
   tensors `torch.equal` to the checkpoint and identical key sets.
 - One training-style step on the real model (4-rank FSDP, real agent sample): `lm_loss` 0.245,
   MTP loss 0.381 before the 0.1 scaling, all 15 MTP parameters receive gradients.
-- `examples/v1/config/sft_qwen3p8_dense27b.py`, 8 steps on 8 GPUs with `SP_SIZE=1`,
-  `DEBUG_SKIP_SAVE=1`, compile off, 8192-token packs: text mode (LM loss 0.27–0.80, MTP loss
-  0.033–0.098) and image mode with `babyvision` (LM loss 0.36–0.49, MTP loss 0.049–0.070, ~1900
-  image tokens per pack).
+- `examples/v1/config/sft_qwen3p8_dense27b.py`, 8 steps on 8 GPUs, `DEBUG_SKIP_SAVE=1`, compile off,
+  8192-token packs, with `SP_SIZE` set to 1, 2 and 4: text mode (LM loss 0.27–0.80, MTP loss
+  0.033–0.098) and image mode with `babyvision` for 2 and 4 (LM loss 0.36–0.49, MTP loss
+  0.049–0.070, ~1900 image tokens per pack).
+- Sequence parallelism and the MTP loss: the per-step losses of the runs above cannot be compared
+  with each other, because the sampler hands out different packs once the data-parallel size
+  changes. The comparison was therefore made on fixed input: the same 8 packs (one agent sample
+  each) forwarded once per `sp_size`, with every data-parallel group holding the same pack, so that
+  the reduced loss is the loss of that pack. Against `sp_size=1`, `sp_size=2` and `sp_size=4` agree
+  within 1.0 % on the LM loss and 0.8 % on the MTP loss for every pack, with either sign, and
+  within 0.3 % / 0.1 % on the mean over the 8 packs — the pattern of bf16 reduction-order
+  differences, not of a missing or double-counted piece of the loss.
 
-Not exercised: sequence parallelism with `SP_SIZE > 1` (every run above used `sp_size=1`; the
-example config defaults to 4), a frozen MTP block under FSDP and checkpoint / resume with MTP
-(checked by reading the code only), image data in **tool** messages inside a training step (those
-samples need packs of 90k+ tokens; they are covered up to the tokenize function), `MODEL_COMPILE=1`,
-the `e2e_tv` loss and `share_weights` MTP on GPU, Muon, multi-node, RL weight publication.
+Not exercised: a frozen MTP block under FSDP and checkpoint / resume with MTP (checked by reading
+the code only), image data in **tool** messages inside a training step (those samples need packs of
+90k+ tokens; they are covered up to the tokenize function), `MODEL_COMPILE=1`, the `e2e_tv` loss and
+`share_weights` MTP on GPU, Muon, multi-node, RL weight publication.
