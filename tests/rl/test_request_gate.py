@@ -73,23 +73,32 @@ class TestRequestGate(unittest.IsolatedAsyncioTestCase):
             async with gate.request("session-1"):
                 pass
 
-    async def test_drain_timeout_poisons_barrier(self):
+    async def test_drain_timeout_keeps_gate_sealed_until_original_request_settles(self):
         gate = RequestGate(wait_timeout=5, initially_open=True)
+        entered = asyncio.Event()
         release = asyncio.Event()
 
         async def serve() -> None:
-            async with gate.request("session-0"):
+            async with gate.request("session-0") as lease:
+                entered.set()
                 await release.wait()
+                lease.settlement = SettlementReceipt(True, "trace_committed")
 
         server = asyncio.create_task(serve())
-        await asyncio.sleep(0.05)
+        await entered.wait()
         await gate.seal(1)
         with self.assertRaises(TimeoutError):
             await gate.drain(timeout=0.05)
-        with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
-            await gate.drain(timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "unsettled or failed requests"):
+            await gate.install_version(1, 1)
         release.set()
         await asyncio.wait_for(server, timeout=1)
+        await gate.drain(timeout=1)
+        await gate.install_version(1, 1)
+        await gate.reopen(1)
+        async with gate.request("session-1") as lease:
+            self.assertEqual(lease.model_step, 1)
+            lease.settlement = SettlementReceipt(True, "trace_committed")
 
     async def test_same_session_cannot_generate_concurrently(self):
         gate = RequestGate(wait_timeout=5, initially_open=True)

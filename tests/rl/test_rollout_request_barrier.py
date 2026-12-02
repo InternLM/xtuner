@@ -14,6 +14,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from ray.exceptions import GetTimeoutError
+
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
@@ -37,7 +39,7 @@ class _FakeSessionServer:
         self.url = url
         self.status = status or {"failures": {}}
         self.seal_requests = _remote(None, calls, f"seal:{url}")
-        self.drain_requests = _remote(None, calls, f"drain:{url}")
+        self.drain_requests = _remote({"epoch": 1, "open": False, "active": [], "failures": {}}, calls, f"drain:{url}")
         self.install_request_version = _remote(None, calls, f"install:{url}")
         self.reopen_requests = _remote(None, calls, f"reopen:{url}")
         self.request_status = _remote(self.status, calls, f"status:{url}")
@@ -206,6 +208,32 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
                 self.assertFalse(any(label.startswith("pause_backend:") for label, _ in calls))
                 with self.assertRaisesRegex(RuntimeError, "already exists"):
                     controller.pause_generation()
+                with self.assertRaisesRegex(RuntimeError, "not ready for publication"):
+                    controller.continue_generation(1)
+                self.assertFalse(any(label.startswith("install:") for label, _ in calls))
+
+    def test_late_control_rpc_is_awaited_without_resending(self):
+        controller, calls, _ = self._build(worker_count=2)
+        phases = {"get_server", "seal", "drain", "pause_backend", "install", "continue_backend", "reopen"}
+        submitted = {}
+
+        def resolve(refs, timeout=None):
+            phase = calls[-1][0].partition(":")[0]
+            if phase in phases:
+                if phase not in submitted:
+                    submitted[phase] = refs
+                    raise GetTimeoutError("still running")
+                self.assertIs(refs, submitted[phase])
+            return refs
+
+        with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=resolve):
+            controller.pause_generation()
+            controller.continue_generation(model_step=1)
+
+        self.assertEqual(set(submitted), phases)
+        labels = [label for label, _ in calls]
+        for phase in phases:
+            self.assertEqual(labels.count(f"{phase}:http://s0"), 1)
 
     def test_topology_change_under_barrier_is_rejected(self):
         controller, calls, workers = self._build(worker_count=2)
@@ -217,6 +245,30 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "topology changed"):
                 controller.continue_generation(1)
+
+    def test_drain_snapshot_must_belong_to_current_epoch(self):
+        controller, calls, workers = self._build(worker_count=1)
+        server = workers[0].actor.get_session_server.remote()
+        server.drain_requests = _remote({"epoch": 2, "open": False, "active": [], "failures": {}}, calls, "drain")
+        with (
+            patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs),
+            self.assertRaisesRegex(RuntimeError, "sealed barrier"),
+        ):
+            controller.pause_generation()
+        self.assertFalse(any(label.startswith("pause_backend:") for label, _ in calls))
+
+    def test_worker_replacement_with_same_urls_stops_before_backend_resume(self):
+        controller, calls, _ = self._build(worker_count=1)
+        with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
+            controller.pause_generation()
+            replacement = _FakeWorker("http://s0", calls)
+            controller.registry.register_started_servers(
+                init_results=(RolloutWorkerInitResult(0, "http://s0", "http://s0"),),
+                workers_by_rank=(replacement.actor,),
+            )
+            with self.assertRaisesRegex(RuntimeError, "topology changed"):
+                controller.continue_generation(1)
+        self.assertFalse(any(label.startswith(("install:", "continue_backend:")) for label, _ in calls))
 
     def test_assert_healthy_reports_unsettled_requests(self):
         controller, _, workers = self._build(worker_count=2)
@@ -260,13 +312,13 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs) as ray_get:
             controller.pause_generation()
             ray_get.reset_mock()
-            with patch("xtuner.v1.rl.rollout.controller.monotonic", side_effect=[0, 1, 2, 3]):
+            with patch("xtuner.v1.rl.rollout.controller.monotonic", side_effect=[0, 1, 1, 2, 2, 3, 3]):
                 controller.continue_generation(model_step=1)
         self.assertEqual([call.kwargs["timeout"] for call in ray_get.call_args_list], [4, 3, 2])
 
     def test_expired_control_deadline_does_not_dispatch_the_next_phase(self):
         # Expiration before either backend resume or gate reopen must stop dispatch, not just shorten ray.get.
-        for clock, blocked_prefix in [([0, 1, 6], "continue_backend:"), ([0, 1, 2, 6], "reopen:")]:
+        for clock, blocked_prefix in [([0, 1, 1, 6], "continue_backend:"), ([0, 1, 1, 2, 2, 6], "reopen:")]:
             with self.subTest(blocked_phase=blocked_prefix):
                 controller, calls, _ = self._build(worker_count=1)
                 with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
@@ -280,6 +332,8 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
                     self.assertFalse(any(label.startswith(blocked_prefix) for label, _ in calls))
                     with self.assertRaisesRegex(RuntimeError, "already exists"):
                         controller.pause_generation()
+                    with self.assertRaisesRegex(RuntimeError, "not ready for publication"):
+                        controller.continue_generation(1)
 
 
 if __name__ == "__main__":

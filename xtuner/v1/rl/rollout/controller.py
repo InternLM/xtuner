@@ -34,6 +34,7 @@ class RolloutRequestState:
 
     epoch: int = 0
     barrier: RequestBarrier | None = None
+    ready_to_publish: bool = False
     published_model_step: int | None = None
 
 
@@ -211,11 +212,6 @@ class RolloutController:
         if settings is not None and self._request_state.barrier is not None:
             raise RuntimeError("A request barrier already exists")
         self.health_manager.pause()
-        # TODO(timeout-reconciliation): freeze_timeout also bounds health recovery, SessionServer lookup and seal;
-        # every timeout currently aborts training. Distinguish a slow control RPC from a real failure: ray.get
-        # timeout does not cancel the remote call, and a partial seal must not advance or rerun pause blindly. Keep
-        # the barrier and pending RPCs, poll each entrypoint's state, and continue only after all of them meet the
-        # current stage condition. (PR #2297 review.)
         # Wait for the health manager to finish recovery before pausing generation.
         timeout = settings.freeze_timeout if settings is not None else 600.0
         if not self.health_manager.wait_recovery_done(timeout=timeout):
@@ -224,7 +220,16 @@ class RolloutController:
             self._seal_and_drain_requests(settings)
         active_workers = self.registry.active_workers()
         try:
-            results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
+            barrier = self._request_state.barrier
+            if barrier is None:
+                results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
+            else:
+                self._check_request_topology(barrier)
+                results = self._wait_control(
+                    lambda: [actor.pause_generation.remote() for actor, _, _ in barrier.topology],
+                    monotonic() + ROLLOUT_RAY_GET_TIMEOUT,
+                )
+                self._check_request_topology(barrier)
         except Exception:
             self.logger.exception(
                 f"RolloutController pause_generation failed for {len(active_workers)} active workers."
@@ -238,6 +243,8 @@ class RolloutController:
             if settings is not None:
                 raise RuntimeError("Backend pause failed under request barrier")
             self.logger.warning(f"Abort request failed: worker_urls={failed_worker_urls}")
+        if barrier is not None:
+            self._request_state.ready_to_publish = True
 
     async def shutdown_inactive_workers(self):
         """Shut down failed groups so training can reuse shared rollout
@@ -343,68 +350,106 @@ class RolloutController:
             if self.proxy_manager is not None:
                 self.proxy_manager.close()
 
+    def _request_topology(self) -> tuple[tuple[Any, str, str | None], ...]:
+        return tuple((worker.actor, worker.url, worker.session_url) for worker in self.registry.active_workers())
+
+    def _check_request_topology(self, barrier: RequestBarrier) -> None:
+        if self._request_state.barrier is not barrier or self._request_topology() != barrier.topology:
+            raise RuntimeError("Fixed rollout topology changed or request epoch replaced under barrier")
+
+    @staticmethod
+    def _wait_control(submit: Callable[[], list[Any]], deadline: float) -> list[Any]:
+        refs = None
+        while (remaining := deadline - monotonic()) > 0:
+            if refs is None:
+                refs = submit()
+            try:
+                result = ray.get(refs, timeout=min(remaining, 5.0))
+            except ray.exceptions.GetTimeoutError as exc:
+                if isinstance(exc, ray.exceptions.RayTaskError):
+                    raise
+                # Local Ray wait expiry leaves the originally dispatched RPCs running.
+                continue
+            if monotonic() <= deadline:
+                return result
+            break
+        raise TimeoutError("Rollout control deadline exceeded")
+
     def _seal_and_drain_requests(self, settings: CrossWeightUpdateRolloutConfig) -> None:
+        topology = self._request_topology()
         workers = self.registry.active_entrypoints()
-        servers = ray.get(
-            [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
-            timeout=settings.freeze_timeout,
+        servers = self._wait_control(
+            lambda: [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
+            monotonic() + settings.freeze_timeout,
         )
         if not servers or any(server is None for server in servers):
             raise RuntimeError("Every fixed entrypoint must own a SessionServer")
         state = self._request_state
         state.epoch += 1
-        barrier = RequestBarrier(state.epoch, tuple(str(worker.session_url) for worker in workers), tuple(servers))
+        barrier = RequestBarrier(state.epoch, topology, tuple(servers))
         state.barrier = barrier
-        # TODO(timeout-reconciliation): seal/drain ray.get timeouts abort the run even though the RPCs may still
-        # complete, and a seal may already cover only part of the entrypoints. Record per-entrypoint stage state, keep
-        # waiting or retry from that state within the same barrier, and reserve hard failure for confirmed
-        # unsettled/backend errors. (PR #2297 review.)
+        self._check_request_topology(barrier)
         # 所有入口先 seal 再 drain；已准入请求结算完成后，才允许暂停 backend 和切换权重。
-        ray.get(
-            [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
-            timeout=settings.freeze_timeout,
+        self._wait_control(
+            lambda: [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
+            monotonic() + settings.freeze_timeout,
         )
+
+        def drain() -> None:
+            self._check_request_topology(barrier)
+            deadline = monotonic() + settings.drain_timeout + settings.freeze_timeout
+
+            def submit() -> list[Any]:
+                remaining = deadline - monotonic()
+                return [server.drain_requests.remote(remaining) for server in barrier.servers]
+
+            snapshots = self._wait_control(submit, deadline)
+            self._check_request_topology(barrier)
+            if any(s["epoch"] != barrier.epoch or s["open"] or s["active"] or s["failures"] for s in snapshots):
+                raise RuntimeError("Request drain did not settle the sealed barrier")
+
         try:
-            ray.get(
-                [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
-                timeout=settings.drain_timeout + settings.freeze_timeout,
-            )
+            drain()
+        except TimeoutError:
+            raise
         except Exception:
             if not self._recover_http_timeouts(barrier, workers, settings):
                 raise
-            ray.get(
-                [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
-                timeout=settings.drain_timeout + settings.freeze_timeout,
-            )
+            drain()
 
     def _recover_http_timeouts(
         self, barrier: RequestBarrier, workers: tuple[WorkerSnapshot, ...], settings: CrossWeightUpdateRolloutConfig
     ) -> bool:
         """Reconcile known HTTP failures under the existing fixed-topology barrier."""
-        states = ray.get(
-            [server.request_status.remote() for server in barrier.servers], timeout=settings.freeze_timeout
+        self._check_request_topology(barrier)
+        states = self._wait_control(
+            lambda: [server.request_status.remote() for server in barrier.servers],
+            monotonic() + settings.freeze_timeout,
         )
-        if not any(state["failures"] for state in states) or any(
-            not set(state["failures"]).issubset(state.get("known_forward_timeouts", [])) for state in states
+        if not any(state["failures"] for state in states):
+            return False
+        if any(
+            state["epoch"] != barrier.epoch
+            or state["open"]
+            or not set(state["failures"]).issubset(state.get("known_forward_timeouts", []))
+            for state in states
         ):
             return False
-        if tuple(worker.session_url for worker in self.registry.active_entrypoints()) != barrier.endpoints:
-            raise RuntimeError("Fixed rollout topology changed before timeout recovery")
-        receipts = ray.get(
-            [worker.actor.sleep_for_timeout_recovery.remote(barrier.epoch) for worker in workers],
-            timeout=600 + settings.freeze_timeout,
+        self._check_request_topology(barrier)
+        receipts = self._wait_control(
+            lambda: [worker.actor.sleep_for_timeout_recovery.remote(barrier.epoch) for worker in workers],
+            monotonic() + 600 + settings.freeze_timeout,
         )
-        if tuple(worker.session_url for worker in self.registry.active_entrypoints()) != barrier.endpoints:
-            raise RuntimeError("Fixed rollout topology changed during timeout recovery")
+        self._check_request_topology(barrier)
         for worker, receipt in zip(workers, receipts):
             if receipt.get("backend_url") != worker.url or receipt.get("epoch") != barrier.epoch:
                 raise RuntimeError("Backend timeout recovery receipt identity mismatch")
-        ray.get(
-            [
+        self._wait_control(
+            lambda: [
                 server.settle_after_backend_sleep.remote(barrier.epoch, receipt)
                 for server, receipt in zip(barrier.servers, receipts)
             ],
-            timeout=60 + settings.freeze_timeout,
+            monotonic() + 60 + settings.freeze_timeout,
         )
         self.logger.warning(f"HTTP timeout recovery completed under request barrier epoch={barrier.epoch}")
         return True
@@ -419,33 +464,27 @@ class RolloutController:
             if model_step != state.published_model_step:
                 raise RuntimeError("A different model version requires a pause barrier")
             return
-        endpoints = tuple(worker.session_url for worker in self.registry.active_entrypoints())
-        if endpoints != barrier.endpoints:
-            raise RuntimeError("Fixed rollout topology changed under barrier")
+        if not state.ready_to_publish:
+            raise RuntimeError("Request barrier is not ready for publication")
+        # A failed publication may still have outstanding control RPCs.
+        state.ready_to_publish = False
         settings = cast(CrossWeightUpdateRolloutConfig, self.config.cross_weight_update_rollout)
-        # TODO(timeout-reconciliation): freeze_timeout is also the shared install→resume→reopen budget. A timeout may
-        # leave some entrypoints installed/reopened and others not, while ray.get timeout never cancels the RPCs.
-        # Preserve the barrier and stage, verify each entrypoint before the next stage, and distinguish slow RPCs
-        # from confirmed backend/topology failures instead of aborting training on the first timeout. (PR #2297.)
         deadline = monotonic() + settings.freeze_timeout
 
         def wait_all(submit: Callable[[], list[Any]]) -> list[Any]:
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Request publication deadline exceeded")
-            return ray.get(submit(), timeout=remaining)
+            self._check_request_topology(barrier)
+            return self._wait_control(submit, deadline)
 
         # install、backend resume、reopen 共用一个预算；任一阶段失败都保留 barrier 并停止训练。
         wait_all(
             lambda: [server.install_request_version.remote(barrier.epoch, model_step) for server in barrier.servers]
         )
-        results = self._broadcast_to_workers(
-            "continue_generation", WorkerLifecycleState.ACTIVE, timeout=deadline - monotonic()
-        )
+        results = wait_all(lambda: [actor.continue_generation.remote() for actor, _, _ in barrier.topology])
         if any(result is False for result in results):
             raise RuntimeError("Backend resume failed under request barrier")
         # 多入口 reopen 不是原子操作；部分失败不能声称能够全局回滚。
         wait_all(lambda: [server.reopen_requests.remote(barrier.epoch) for server in barrier.servers])
+        self._check_request_topology(barrier)
         state.published_model_step = model_step
         state.barrier = None
         self.health_manager.resume()
