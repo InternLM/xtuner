@@ -117,13 +117,19 @@ class MiniSweHarness(HarnessAdapter):
 def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
     """受控子进程内调用真实 mini-swe-agent；仅显式配置了 tool_user 时按需降权执行工具命令。"""
     from minisweagent.agents.default import DefaultAgent
-    from minisweagent.models.litellm_model import LitellmModel
+    from minisweagent.environments import get_environment
+    from minisweagent.models import get_model_class
 
     cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
-    model: LitellmModel = LitellmModel(**cfg["model"])
-    from .mini_swe_env import MiniSweEnvironment
-
-    env = MiniSweEnvironment(**cfg["environment"], tool_user=cfg["tool_user"], tool_env=cfg["tool_env"])
+    model_cfg = dict(cfg["model"])
+    model_class = model_cfg.pop("model_class", "litellm")
+    if not isinstance(model_class, str):
+        raise ValueError("model_class must be an import path or mini-swe model name")
+    model = get_model_class(str(model_cfg["model_name"]), model_class)(**model_cfg)
+    env = get_environment(
+        {**cfg["environment"], "tool_user": cfg["tool_user"], "tool_env": cfg["tool_env"]},
+        default_type="mini_agent.harnesses.mini_swe_env.MiniSweEnvironment",
+    )
 
     agent: DefaultAgent = DefaultAgent(model, env, **cfg["agent"])
     run_res: _MiniSweRunResult = {"exit_status": "Error", "submission": None}
