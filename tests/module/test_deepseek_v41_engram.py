@@ -1,0 +1,223 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""DeepSeek-V4.1 Engram token map, N-gram hashing and gated memory, against
+hand-written loops."""
+
+import pytest
+import torch
+from tokenizers import Tokenizer, models
+
+from transformers import PreTrainedTokenizerFast
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+    DeepseekV41Engram,
+    EngramConfig,
+    EngramNgramHash,
+    EngramTable,
+    _engram_gate,
+    compressed_token_map,
+    load_token_map,
+    shard_row_range,
+)
+from xtuner.v1.utils import default_init_weights
+
+
+VOCAB = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
+
+
+def tiny_engram_config(**overrides):
+    values = dict(
+        layer_ids=[1, 14],
+        num_embeddings=[113, 253],
+        max_ngram_size=4,
+        vocab_size=11,
+        n_heads=2,
+        head_dim=4,
+        pad_token_id=2,
+        compressed_vocab_size=6,
+    )
+    values.update(overrides)
+    return EngramConfig(**values)
+
+
+def tiny_tokenizer():
+    return PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel(VOCAB, unk_token="[UNK]")), unk_token="[UNK]"
+    )
+
+
+def test_token_map_collapses_case_and_accents():
+    token_map, size = compressed_token_map(tiny_tokenizer())
+    assert size == 6
+    assert token_map[1] == token_map[2] == token_map[3]  # " The" / "the" / "THE"
+    assert token_map[4] == token_map[5]  # "é" / "E"
+    assert len({token_map[0], token_map[1], token_map[4], token_map[6], token_map[7], token_map[8]}) == 6
+
+
+def test_config_without_a_token_source_is_rejected():
+    with pytest.raises(ValueError, match="tokenizer path"):
+        load_token_map(tiny_engram_config())
+
+
+def test_mismatched_compressed_vocabulary_is_rejected():
+    token_map, _ = compressed_token_map(tiny_tokenizer())
+    with pytest.raises(ValueError, match="vocabulary mismatch"):
+        EngramNgramHash(tiny_engram_config(compressed_vocab_size=5), token_map)
+    assert EngramNgramHash(tiny_engram_config(compressed_vocab_size=6), token_map).pad_id == token_map[2]
+
+
+def _hash_loop(hash_module, input_ids, token_mask, sequence_ids):
+    """The hash formula written as plain loops over Python ints."""
+    token_map = hash_module.token_map.tolist()
+    primes = hash_module.primes.tolist()
+    offsets = hash_module.offsets.tolist()
+    multipliers = hash_module.multipliers.tolist()
+    pad_id = token_map[2]
+    batch, sequence = input_ids.shape
+    heads, sizes = hash_module.n_heads, hash_module.max_ngram_size
+    out = torch.zeros(batch, sequence, len(primes), (sizes - 1) * heads, dtype=torch.long)
+    for b in range(batch):
+        for position in range(sequence):
+            for layer in range(len(primes)):
+                for shift in range(1, sizes):
+                    rolling = 0
+                    # Once a token of the N-gram cannot be looked through, every token further
+                    # back in the same N-gram is replaced by the pad token as well.
+                    blocked = sequence_ids is not None and sequence_ids[b, position] == 0
+                    for back in range(shift + 1):
+                        source = position - back
+                        reachable = source >= 0 and bool(token_mask[b, source])
+                        if reachable and sequence_ids is not None:
+                            reachable = sequence_ids[b, source] == sequence_ids[b, position]
+                        blocked = blocked or not reachable
+                        token = token_map[input_ids[b, source].item()] if source >= 0 else 0
+                        rolling ^= (pad_id if blocked else token) * multipliers[layer][back]
+                    head = (shift - 1) * heads
+                    for h in range(heads):
+                        out[b, position, layer, head + h] = (
+                            rolling % primes[layer][head + h] + offsets[layer][head + h]
+                        )
+    return out
+
+
+@pytest.mark.parametrize("with_documents", [False, True])
+def test_hash_matches_a_loop_over_the_formula(with_documents):
+    torch.manual_seed(0)
+    hash_module = EngramNgramHash(tiny_engram_config(), compressed_token_map(tiny_tokenizer())[0])
+    assert hash_module.token_map.device.type == "cpu"
+    input_ids = torch.tensor([[1, 7, 2, 0, 8, 6, 3, 4, 5, 7, 1, 2]])
+    token_mask = torch.ones(1, 12, dtype=torch.bool)
+    token_mask[0, 4] = False  # an image or padding token in the middle
+    sequence_ids = torch.tensor([[1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2]]) if with_documents else None
+    hashed = hash_module(input_ids, token_mask=token_mask, sequence_ids=sequence_ids)
+    assert hashed.shape == (1, 12, 2, 6)  # [batch, sequence, engram_layers, hash_heads]
+    assert torch.equal(hashed, _hash_loop(hash_module, input_ids, token_mask, sequence_ids))
+    if with_documents:
+        # The first token of the second document cannot look back into the padding/document before
+        # it: its 2-gram hash is the one of the same token standing alone at a sequence start.
+        alone = hash_module(torch.tensor([[6, 7]]), sequence_ids=torch.ones(1, 2, dtype=torch.long))
+        assert torch.equal(hashed[0, 5, :, :2], alone[0, 0, :, :2])
+
+
+def test_hash_uses_every_hashed_row_as_a_valid_table_row():
+    hash_module = EngramNgramHash(tiny_engram_config(), compressed_token_map(tiny_tokenizer())[0])
+    input_ids = torch.randint(0, 9, (2, 64))
+    hashed = hash_module(input_ids)
+    assert int(hashed.min()) >= 0
+    assert int(hashed[..., 0, :].max()) < 113 and int(hashed[..., 1, :].max()) < 253
+
+
+def test_table_lookup_is_a_dense_embedding():
+    torch.manual_seed(0)
+    table = EngramTable(7, 3)
+    with torch.no_grad():
+        table.weight.copy_(torch.randn(7, 3))
+    rows = torch.tensor([[5, 0, 6]])
+    assert torch.equal(table(rows), table.weight[rows])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_whole_table_hands_out_rows_in_the_dtype_of_the_activations(dtype):
+    """A table that is trained is stored in its master dtype; the rows leave in
+    the forward dtype."""
+    torch.manual_seed(0)
+    table = EngramTable(7, 3)
+    with torch.no_grad():
+        table.weight.copy_(torch.randn(7, 3))
+    rows = torch.tensor([[5, 0, 6]])
+    looked_up = table(rows, dtype=dtype)
+    assert looked_up.dtype == dtype
+    assert torch.equal(looked_up, table.weight[rows].to(dtype))
+
+
+def test_row_ranges_are_the_chunks_torch_chunk_takes():
+    """The rows a rank owns are the chunk ``Shard(0)`` gives it: the
+    initialization and the checkpoint code of XTuner cut a table with that
+    layout."""
+    for num_embeddings in range(1, 40):
+        for world_size in range(1, 9):
+            chunks = torch.chunk(torch.arange(num_embeddings), world_size)
+            if len(chunks) < world_size:  # `torch.chunk` leaves a rank without a chunk
+                with pytest.raises(ValueError, match="cannot give a row"):
+                    shard_row_range(0, num_embeddings, world_size)
+                continue
+            expected = [(int(chunk[0]), int(chunk[-1]) + 1) for chunk in chunks]
+            actual = [shard_row_range(rank, num_embeddings, world_size) for rank in range(world_size)]
+            assert actual == expected, (num_embeddings, world_size)
+
+
+def test_row_ranges_reject_a_rank_outside_the_group():
+    with pytest.raises(ValueError, match="outside a group"):
+        shard_row_range(3, 10, 3)
+
+
+def test_the_released_tables_split_over_eight_ranks():
+    """The first table of the release divides by eight; the second leaves the
+    last rank with six rows fewer than the others."""
+    first = [shard_row_range(rank, 384_006_168, 8) for rank in range(8)]
+    second = [shard_row_range(rank, 384_016_682, 8) for rank in range(8)]
+    assert [end - start for start, end in first] == [48_000_771] * 8
+    assert [end - start for start, end in second] == [48_002_086] * 7 + [48_002_080]
+    for ranges in (first, second):
+        assert ranges[0][0] == 0 and ranges[-1][1] in (384_006_168, 384_016_682)
+        assert all(before[1] == after[0] for before, after in zip(ranges, ranges[1:]))
+
+
+def test_gate_matches_the_loop_formula():
+    torch.manual_seed(0)
+    hidden_states = torch.randn(1, 6, 2, 8).bfloat16()
+    key = torch.randn(1, 6, 16)
+    value = torch.randn(1, 6, 8)
+    q_weight, k_weight = torch.rand(2, 8) + 0.5, torch.rand(2, 8) + 0.5
+    token_mask = torch.ones(1, 6, dtype=torch.bool)
+    token_mask[0, 3] = False
+    out = _engram_gate(hidden_states, key, value, q_weight, k_weight, 1e-20, token_mask)
+    assert out.shape == hidden_states.shape and out.dtype == torch.bfloat16
+    expected = torch.zeros(1, 6, 2, 8)
+    for stream in range(2):
+        stream_hidden = hidden_states[0, :, stream].float()
+        stream_key = key[0, :, stream * 8 : (stream + 1) * 8].float()
+        rstd = torch.rsqrt(stream_hidden.square().mean(-1) + 1e-20) * torch.rsqrt(stream_key.square().mean(-1) + 1e-20)
+        dot = (stream_hidden * q_weight[stream] * k_weight[stream] * stream_key).sum(-1) * rstd * 8**-0.5
+        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
+        gate = gate.masked_fill(~token_mask[0], 0.0)
+        expected[0, :, stream] = stream_hidden + gate[:, None] * value[0].float()
+    # The output is BF16: compare within one unit in the last place.
+    torch.testing.assert_close(out.float(), expected, rtol=2**-7, atol=1e-6)
+    # A masked position keeps its streams unchanged.
+    torch.testing.assert_close(out[0, 3].float(), hidden_states[0, 3].float(), rtol=0, atol=0)
+
+
+def test_module_splits_the_projection_into_per_stream_keys_and_one_value():
+    torch.manual_seed(0)
+    module = DeepseekV41Engram(8, 2, layer_idx=1, config=tiny_engram_config(), rms_norm_eps=1e-20)
+    module.init_weights()
+    default_init_weights(module)  # the table and the projection, as the model initializes them
+    assert module.layer_hash_index == 0 and module.hash_heads == 6
+    assert module.embed.weight.shape == (113, 4)
+    assert module.wkv.weight.shape == (8 * 3, 6 * 4)
+    assert torch.equal(module.q_weight, torch.ones(2, 8)) and torch.equal(module.k_weight, torch.ones(2, 8))
+    hashes = torch.randint(0, 113, (1, 5, 6))
+    out = module(torch.randn(1, 5, 2, 8), hashes)
+    assert out.shape == (1, 5, 2, 8)
+    out.sum().backward()
+    for name, parameter in module.named_parameters():
+        assert parameter.grad is not None and bool(torch.isfinite(parameter.grad).all()), name
