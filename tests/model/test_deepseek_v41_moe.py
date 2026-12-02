@@ -16,7 +16,6 @@ tests split in two:
 
 import json
 import sys
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -732,17 +731,6 @@ def test_intra_layer_micro_batches_are_rejected():
     ctx, _ = seq_ctx()
     with pytest.raises(NotImplementedError, match="micro-batches"):
         model([ctx, ctx], [{}, {}])
-
-
-def test_a_row_split_over_gpus_is_refused():
-    """``sp_size`` makes the trainer split every row over the GPUs; the model
-    does not read a split row and says so, instead of attending to part of
-    every document."""
-    model = build()
-    ctx, _ = seq_ctx()
-    ctx.sequence_parallel_mesh = SimpleNamespace(size=lambda: 2)
-    with torch_moe_path(), pytest.raises(NotImplementedError, match="sp_size=1"):
-        model(ctx, None)
 
 
 # --------------------------------------------------------------------------- expert parallelism (CPU, two processes)

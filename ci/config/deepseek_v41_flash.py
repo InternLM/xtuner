@@ -44,6 +44,8 @@ EP_SIZE = int(os.environ.get("EP_SIZE", "1"))
 # Optional fixed row count of the FP32 projections that decide routing and mixing (zero: the release's
 # arithmetic); the SFT example documents it.
 BLOCK = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
+# With SP_SIZE > 1 every row is split over that many GPUs (sequence parallelism).
+SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
 
 model_cfg = DeepseekV41Config(
     vocab_size=129280,
@@ -145,7 +147,7 @@ trainer = TrainerConfig(
     global_batch_size=8,
     total_step=int(os.environ.get("TOTAL_STEP", "20")),
     intra_layer_micro_batch=1,
-    sp_size=1,
+    sp_size=SP_SIZE,
     work_dir=os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_flash_smoke"),
     seed=0,
     profile_step=3,

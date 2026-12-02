@@ -6,10 +6,11 @@ Only the text backbone is trained; the vision tower, the aligner and the DSpark 
 checkpoint are left alone.
 
 ``EP_SIZE`` splits the routed experts over that many GPUs; eight is what one node needs for the
-release. ``SP_SIZE`` above one is refused: this model does not read a packed row split over GPUs yet,
-and the trainer would otherwise train on part of every row's documents. The sparse attention runs in
-the torch implementation; ``SPARSE_ATTN_BACKEND`` selects it. ``OPTIMIZER`` selects ``adamw`` (the
-default) or ``muon``.
+release. ``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs
+the layers on its stretch of the row, and the window K/V and the main K/V that the stretches share
+are gathered over the GPUs. The global batch size counts the rows the GPUs hold at once, the world
+size over ``SP_SIZE``. The sparse attention runs in the torch implementation; ``SPARSE_ATTN_BACKEND``
+selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
 
 ``FREEZE_ENGRAM_TABLES`` (1 by default) leaves the two Engram tables out of training: trained, a
 table keeps float32 master weights and two moments on every rank, which does not fit a node; frozen,
@@ -50,11 +51,8 @@ def _get_gib_env(name: str) -> int | None:
 
 DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
 ALPACA_PATH = os.environ["ALPACA_PATH"]
-# With SP_SIZE > 1 the trainer splits every row over that many GPUs. The model does not read a split
-# row yet (the docstring): refused here, before any weight is loaded.
+# With SP_SIZE above one the trainer splits every row over that many GPUs (the docstring).
 SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
-if SP_SIZE != 1:
-    raise NotImplementedError(f"SP_SIZE={SP_SIZE}: this model does not read a split row yet; keep SP_SIZE at 1")
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
