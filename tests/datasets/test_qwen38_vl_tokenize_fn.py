@@ -16,6 +16,7 @@ from PIL import Image
 
 from transformers import AutoTokenizer
 from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
+from xtuner.v1.datasets.rl_tokenize_fn import RLQwen3VLTokenizeFnConfig
 
 
 QWEN3_8_27B_PATH = os.environ.get("QWEN3_8_27B_PATH")
@@ -207,3 +208,25 @@ class TestQwen38VLTokenizeFn(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self._build(chat_template="qwen3.5-vl", **options)
+
+    def test_rl_config_forwards_the_rendering_options(self):
+        # ``RLQwen3VLTokenizeFnConfig.build`` lists its arguments one by one; the options it inherits
+        # have to be in that list, or a setting would be accepted and silently ignored.
+        tokenize_fn = RLQwen3VLTokenizeFnConfig(
+            processor_path=QWEN3_8_27B_PATH,
+            add_vision_id=True,
+            chat_template="qwen3.8-vl",
+            reasoning_effort="high",
+            preserve_thinking=False,
+            literal_special_tokens=False,
+            keep_mid_system_messages=False,
+        ).build(self.tok)
+        self.assertEqual(
+            (
+                tokenize_fn.reasoning_effort,
+                tokenize_fn.preserve_thinking,
+                tokenize_fn.literal_special_tokens,
+                tokenize_fn.keep_mid_system_messages,
+            ),
+            ("high", False, False, False),
+        )
