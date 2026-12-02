@@ -520,6 +520,7 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             )
 
     @parametrize.parametrize("use_triton", [False, True])
+    @pytest.mark.gpu
     def test_swap_optimizer_matches_device_state_and_loads_pinned(self, use_triton: bool) -> None:
         """Keep nonzero momentum and identical next updates across swap and DCP
         resume."""
