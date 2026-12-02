@@ -63,7 +63,9 @@ class HarnessLimits:
 
 @dataclass(frozen=True)
 class HarnessSpec:
-    module: Literal["mini_swe", "claude_code", "codex", "opencode"]
+    # Built-in alias, or installed "package.module:ConfigClass" whose build()
+    # creates a HarnessAdapter. Module-only paths export a class named HarnessConfig.
+    module: str
     python: str = "/opt/mini-agent-runtime/bin/python3.11"
     options: dict[str, JsonScalar] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)

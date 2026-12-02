@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -21,20 +22,42 @@ from mini_agent import (
 from test_bridge import model_server
 
 
-def test_worker_selects_registered_harnesses_only():
+def test_worker_keeps_builtin_harness_names():
     from mini_agent.worker import load_harness
 
     for key in ("mini_swe", "claude_code", "codex", "opencode"):
         assert load_harness(key).protocol in ("chat", "responses", "anthropic")
-    with pytest.raises(ValueError, match="register a built-in key"):
+    with pytest.raises(ModuleNotFoundError, match="unregistered"):
         load_harness("unregistered.module")
 
 
 @pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
 @pytest.mark.parametrize("repository_package", [None, "requests"])
+@pytest.mark.parametrize("harness_module", ["mini_swe", "external_swe:HarnessConfig"])
 def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
-    tmp_path, turns, terminal, expected_calls, repository_package, isolated_worker_python
+    tmp_path, turns, terminal, expected_calls, repository_package, harness_module, isolated_worker_python
 ):
+    if harness_module.startswith("external_swe"):
+        # Install a real extension beside the SDK: -I must not use the task's import path.
+        site = (
+            Path(isolated_worker_python).parent.parent
+            / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        )
+        (site / "external_swe.py").write_text("""from dataclasses import dataclass
+from mini_agent.harnesses.mini_swe import MiniSweHarness
+
+@dataclass
+class HarnessConfig:
+    profile: str
+
+    def build(self):
+        profile = self.profile
+        class ExternalSwe(MiniSweHarness):
+            def prepare(self, options, ctx):
+                (ctx.work_dir / "external-config-built").write_text(profile)
+                return super().prepare({"prompt_profile": profile}, ctx)
+        return ExternalSwe()
+""")
     if repository_package:
         # The task repository may share a name with a harness dependency.
         # It must remain visible to tools, while the native agent uses its SDK.
@@ -84,7 +107,12 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
             req = WorkerRequest(
                 str(tmp_path),
                 "Create marker, then submit.",
-                HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
+                HarnessSpec(
+                    harness_module,
+                    options={"profile": "default"}
+                    if harness_module.startswith("external_swe")
+                    else {"prompt_profile": "default"},
+                ),
                 ModelSettings(url, "attempt-1", "test", {"temperature": 1.0}, SequenceLimits(4096, 4096, 100)),
                 HarnessLimits(30, 5, command_seconds=2, max_turns=turns),
                 tool_env={**os.environ, "PAGER": "task-pager"},
@@ -117,6 +145,8 @@ def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(
             assert len(calls) == expected_calls
             assert all(call["max_tokens"] == 100 and call["session_id"] == "attempt-1" for call in calls)
             assert not (tmp_path / "fatal.txt").exists()
+            if harness_module.startswith("external_swe"):
+                assert (tmp_path / "work/external-config-built").read_text() == "default"
 
     asyncio.run(scenario())
 

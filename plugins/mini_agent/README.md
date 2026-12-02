@@ -22,7 +22,8 @@ PYTHONPATH="$PWD/plugins" pytest --confcutdir=tests/plugins tests/plugins/mini_a
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
-- Harness在实现模块导出 `HARNESS: HarnessAdapter`，实现 `prepare` 与 `interpret`，并在`harnesses/registry.py`显式注册。配置只选择mini_swe、claude_code、codex、opencode四个键，不解析任意模块字符串。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
+- 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
+- 外部配置类可使用标准库dataclass或自行携带Pydantic；`build()`返回实现`prepare(options, ctx)`与`interpret(proc, ctx)`的`HarnessAdapter`。构造参数由配置类校验，prepare仍收到原options以保持现有适配接口。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
 
 worker主流程为读取请求、检查工具环境、打开Bridge、执行Harness、解释诊断、原子发布报告。`async_utils.run_with_signals`只在CLI主线程注册信号，取消主任务一次并等待其finally，之后恢复原处理器。worker保留取消异常的非零退出，不写fatal；宿主CLI的128+signal退出策略单独保持。
 

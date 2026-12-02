@@ -7,25 +7,34 @@ import asyncio
 import json
 import os
 import traceback
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 from .async_utils import run_with_signals
 from .harness_api import HarnessAdapter, HarnessContext, Invocation, ProcessOutput, restricted_argv
 from .observability import observe_worker, phase, worker_metrics
-from .protocol import AgentReport, Failure, WorkerRequest, encode_worker_result
+from .protocol import AgentReport, Failure, JsonScalar, WorkerRequest, encode_worker_result
 
 
 if TYPE_CHECKING:
     from .bridge import SessionBridge
 
 
-def load_harness(module_or_name: str) -> HarnessAdapter:
+def load_harness(module_or_name: str, options: Mapping[str, JsonScalar] | None = None) -> HarnessAdapter:
+    """Resolve a built-in alias or build an installed external Harness config."""
     from .harnesses.registry import HARNESSES
 
-    if module_or_name not in HARNESSES:
-        raise ValueError(f"Unknown Harness: {module_or_name!r}; register a built-in key explicitly")
-    return HARNESSES[module_or_name]
+    if module_or_name in HARNESSES:
+        return HARNESSES[module_or_name]
+    # The runtime owns installed code. Import/config errors remain visible;
+    # they never fall back to another Harness or replay an Agent request.
+    module_name, _, config_name = module_or_name.partition(":")
+    config_type = getattr(import_module(module_name), config_name or "HarnessConfig")
+    adapter = config_type(**dict(options or {})).build()
+    if not isinstance(adapter, HarnessAdapter):
+        raise TypeError(f"{module_or_name}.build() must return a HarnessAdapter")
+    return adapter
 
 
 async def check_tool_environment(
@@ -107,7 +116,7 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
     from .bridge import SessionBridge
 
     req: WorkerRequest = WorkerRequest.from_json(request_file.read_text())
-    adapter: HarnessAdapter = load_harness(req.harness.module)
+    adapter: HarnessAdapter = load_harness(req.harness.module, req.harness.options)
 
     result: AgentReport | Failure
     if req.limits.agent_seconds <= 0:

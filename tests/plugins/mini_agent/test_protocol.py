@@ -52,6 +52,8 @@ request = ma.WorkerRequest(
     limits=ma.HarnessLimits(agent_seconds=30, request_seconds=10),
 )
 assert ma.WorkerRequest.from_json(json.dumps(asdict(request))) == request
+external = dict(asdict(request), harness=dict(asdict(request.harness), module="my_package.harness:MyHarnessConfig"))
+assert ma.WorkerRequest.from_json(json.dumps(external)).harness.module == "my_package.harness:MyHarnessConfig"
 report = ma.AgentReport("MaxTurns", None, ["turn-1"])
 assert ma.decode_worker_result(ma.encode_worker_result(report)) == report
 assert set(json.loads(ma.encode_worker_result(report))["report"]) == {"terminal", "submission", "observed_request_ids"}
