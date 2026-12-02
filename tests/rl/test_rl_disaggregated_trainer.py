@@ -76,9 +76,6 @@ class _FakeManager:
     async def prepare_sync(self, checkpoint_due):
         self.calls.append(("prepare_sync", checkpoint_due))
 
-    async def close(self):
-        self.calls.append("close")
-
     async def pause_produce(self):
         self.calls.append("pause_produce")
         return 0.25
@@ -187,6 +184,7 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             weight_update=MagicMock(return_value="update"),
         )
         trainer.rollout_controller = SimpleNamespace(
+            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown_inactive_workers=SimpleNamespace(
                 remote=MagicMock(return_value="rollout_inactive_workers_shutdown")
             ),

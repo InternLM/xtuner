@@ -18,6 +18,10 @@ from typing import Any, AsyncIterator
 from uuid import uuid4
 
 
+class SessionRetiredError(RuntimeError):
+    """A late or queued request belongs to an already retired Attempt."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
     """Evidence that one admitted request reached a terminal state.
@@ -72,6 +76,7 @@ class RequestGate:
         self._model_step = 0
         self._active: dict[str, RequestLease] = {}
         self._failures: dict[str, str] = {}
+        self._retired_sessions: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return dict(
@@ -87,11 +92,15 @@ class RequestGate:
         async with self._condition:
             try:
                 await asyncio.wait_for(
-                    self._condition.wait_for(lambda: self._open or bool(self._failures)),
+                    self._condition.wait_for(
+                        lambda: self._open or bool(self._failures) or session_id in self._retired_sessions
+                    ),
                     timeout=self.wait_timeout,
                 )
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Request admission timed out after {self.wait_timeout}s") from None
+            if session_id in self._retired_sessions:
+                raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
                 raise RuntimeError(f"Request barrier failed: {self._failures}")
             if any(lease.session_id == session_id for lease in self._active.values()):
@@ -110,6 +119,24 @@ class RequestGate:
                 else:
                     self._active.pop(lease.request_id)
                 self._condition.notify_all()
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire admission and await this session's actual request settlement.
+
+        A known HTTP forwarding timeout can still be certified by the existing
+        backend-sleep barrier. Do not clear its lease or fail it before that
+        owner has had a chance to recover it.
+        """
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._condition:
+                    self._retired_sessions.add(session_id)
+                    self._condition.notify_all()
+                    await self._condition.wait_for(
+                        lambda: not any(lease.session_id == session_id for lease in self._active.values())
+                    )
+        except TimeoutError:
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:
@@ -140,6 +167,20 @@ class RequestGate:
                 raise TimeoutError(f"Request drain timed out after {timeout}s") from None
             if self._failures:
                 raise RuntimeError(f"Unsettled requests prevent weight update: {self._failures}")
+            return self.snapshot()
+
+    async def settle_after_backend_sleep(self, epoch: int, request_ids: set[str]) -> dict[str, Any]:
+        """Release only failed leases whose backend and terminal cleanup the caller certified."""
+        async with self._condition:
+            if self._open or epoch != self._epoch or not request_ids:
+                raise RuntimeError("Timeout recovery requires the sealed current barrier")
+            if set(self._failures) != request_ids or set(self._active) != request_ids:
+                raise RuntimeError("Unknown or still-running requests prevent timeout recovery")
+            for request_id in request_ids:
+                self._active[request_id].settlement = SettlementReceipt(True, "failed_after_backend_sleep")
+                del self._active[request_id]
+                del self._failures[request_id]
+            self._condition.notify_all()
             return self.snapshot()
 
     async def install_version(self, epoch: int, model_step: int) -> None:

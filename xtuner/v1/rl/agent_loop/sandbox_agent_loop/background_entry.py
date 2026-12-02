@@ -1,5 +1,4 @@
-"""Command-ID based execution for providers with a public background
-protocol."""
+"""Command-ID based execution for providers with a public background protocol."""
 
 from __future__ import annotations
 

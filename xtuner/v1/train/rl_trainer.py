@@ -35,6 +35,7 @@ from xtuner.v1.rl.agent_loop_manager.produce_utils import default_should_continu
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 from xtuner.v1.rl.evaluator import EvaluatorConfig
 from xtuner.v1.rl.health_manager import RLHealthManager, _NoOpRLHealthManager
+from xtuner.v1.rl.observability import admission
 from xtuner.v1.rl.replay_buffer import (
     AsyncReplayBufferConfig,
     SyncReplayBufferConfig,
@@ -58,6 +59,7 @@ from xtuner.v1.rl.utils import (
     set_cpu_resource_manager,
     sort_rollout_state_for_deterministic,
 )
+from xtuner.v1.rl.utils.async_utils import run_with_signals
 from xtuner.v1.train.trainer import LoadCheckpointConfig, XTunerMeta
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger, is_hf_model_path, set_deterministic, timer
 from xtuner.v1.utils.device import get_device, get_torch_device_module
@@ -609,6 +611,21 @@ class BaseRLTrainer:
     _distillation: DistillationTrainerAdapter
     _distillation_config: DistillationConfig | None
 
+    async def _fit_and_shutdown_rollout(self) -> None:
+        try:
+            await self._fit()
+        finally:
+            # _fit first drains owned Agent Trials. Stop their model services
+            # and withdraw proxy routes while Ray and signal ownership remain live.
+            original_error = sys.exception() is not None
+            if not self._debug_train:
+                try:
+                    await await_owned_operation(self.rollout_controller.shutdown.remote())
+                except (Exception, asyncio.CancelledError):
+                    if not original_error:
+                        raise
+                    self.logger.exception("Rollout shutdown failed; original training error is preserved")
+
     def _init_common(self, cfg: BaseRLTrainerConfig, *, meta_path: str, logger_tag: str) -> None:
         distillation_config = cfg.distillation_config
         if distillation_config is not None and distillation_config.rollout_teachers:
@@ -1017,10 +1034,19 @@ class BaseRLTrainer:
                     f"Discard invalid training group: task={task_name!r}, "
                     f"rollout_ids={[state.rollout_id for state in group]}, reason={exc}"
                 )
+                admission(
+                    group,
+                    stage="train",
+                    accepted=False,
+                    reason="invalid_training_fields",
+                    detail=str(exc),
+                    train_step=train_step,
+                )
                 rejected_groups.append(group)
                 rejected_samples += len(group)
                 continue
 
+            admission(group, stage="train", accepted=True, reason="accepted", train_step=train_step)
             valid_groups.append(group)
 
         if rejected_groups:
@@ -1411,6 +1437,7 @@ class BaseRLTrainer:
                             ),
                             "segment_count": data.extra_fields.get("agent_trace_segment_count"),
                             "artifacts": data.extra_fields.get("agent_artifacts"),
+                            "trace_selection": data.extra_fields.get("agent_trace_selection"),
                             "messages": data.extra_fields.get("agent_messages"),
                             "tools": data.extra_fields.get("agent_tools"),
                         },
@@ -1644,7 +1671,7 @@ class RLColocateTrainer(BaseRLTrainer):
 
     def fit(self):
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()
@@ -1968,7 +1995,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
     def fit(self):
         # 对外同步 fit；内部用 async loop 组织 producer/consumer。
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()

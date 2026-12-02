@@ -1,6 +1,7 @@
 import copy
 from pathlib import Path
 from typing import Iterator, Optional, cast
+from uuid import uuid4
 
 import ray
 import torch
@@ -108,8 +109,8 @@ class _DatasetSampler:
             rollout_id = rollout_id_base + item_idx
             new_data.group_id = group_id
             new_data.rollout_id = rollout_id
-            if XTUNER_DETERMINISTIC:
-                new_data.session_id = rollout_id
+            # A fresh Attempt owns its identity before routing, tracing or observation.
+            new_data.session_id = rollout_id if XTUNER_DETERMINISTIC else uuid4().int
             # Deprecated compatibility field for downstream libraries.
             # TODO: remove after callers migrate to rollout_id.
             new_data.uid = rollout_id

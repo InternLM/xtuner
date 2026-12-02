@@ -6,7 +6,7 @@ import importlib
 import json
 import traceback
 import uuid
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, cast
 
 from lagent.utils import create_object
 from pydantic import Field
@@ -17,8 +17,15 @@ from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.utils import await_cancellable_tasks
 
 from ...rollout.chat_template import canonicalize_messages_for_chat_template
+from ...rollout.trace_selection import (
+    TraceRecord,
+    _select_train_trace_segments,
+)
+from ...rollout.trace_selection import (
+    _trace_message_key as _trace_message_key,
+)
 from ...rollout.trace_store import get_store
-from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from ..agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from .schemas import AgentRolloutItem, RolloutStatus
 from .trial_ray import build_trial_executor
 
@@ -107,13 +114,6 @@ def _trim_to_last_assistant_turn(messages: list[dict[str, Any]]) -> list[dict[st
         if messages[index].get("role") == "assistant":
             return messages[: index + 1]
     return []
-
-
-class TraceRecord(TypedDict):
-    messages: list[dict[str, Any]]
-    tools: Any
-    # Older Agent recorders do not emit request ids; the loader normalizes them to an empty list.
-    request_ids: list[str]
 
 
 def _load_train_trace_segments(
@@ -226,7 +226,7 @@ def _extract_reward_payload(item: AgentRolloutItem) -> dict[str, Any] | None:
     return None
 
 
-class AgentInSandboxLoopConfig(AgentLoopConfig):
+class AgentInSandboxLoopConfig(AgentLoopConfig[list[RolloutState]]):
     """Run a sandbox agent runner from ``RolloutState.extra_fields``.
 
     The tb2-rl tokenize function stores an :class:`AgentRolloutItem` in
@@ -266,6 +266,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
     retire_route_on_completion: bool = False
     # Optional recipe policy; ordinary sandbox filtering keeps upstream semantics.
     min_valid_attempts: int | None = Field(default=None, ge=1)
+    enable_last_assistant_rollback: bool = False
 
     def build_local(
         self, rollout_controller: RolloutController | None = None, judger: Judger | None = None, logger=None
@@ -283,12 +284,13 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
             min_valid_attempts=self.min_valid_attempts,
+            enable_last_assistant_rollback=self.enable_last_assistant_rollback,
             dispatch_mode=self.dispatch_mode,
             trial_cpus=self.trial_cpus,
         )
 
 
-class AgentInSandboxLoop(AgentLoop):
+class AgentInSandboxLoop(BaseAgentLoop[list[RolloutState]]):
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
 
@@ -306,6 +308,7 @@ class AgentInSandboxLoop(AgentLoop):
         require_turn_provenance: bool = False,
         retire_route_on_completion: bool = False,
         min_valid_attempts: int | None = None,
+        enable_last_assistant_rollback: bool = False,
         dispatch_mode: Literal["local", "ray_task"] = "local",
         trial_cpus: float = 1,
     ):
@@ -322,6 +325,7 @@ class AgentInSandboxLoop(AgentLoop):
         if min_valid_attempts is not None and min_valid_attempts < 1:
             raise ValueError("min_valid_attempts must be positive")
         self.min_valid_attempts = min_valid_attempts
+        self.enable_last_assistant_rollback = enable_last_assistant_rollback
         self._execute_trial = build_trial_executor(dispatch_mode, trial_cpus)
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
@@ -351,12 +355,7 @@ class AgentInSandboxLoop(AgentLoop):
         super().canonicalize_train_fields(full_sequence_states)
         return group
 
-    # NOTE: A single sandbox session may yield multiple trainable segments, so this returns a list
-    # rather than the base class's single RolloutState. The base contract is never exercised for
-    # this loop (generate_group is the only entry point), so we override the return type here.
-    async def generate_sample(  # type: ignore[override]
-        self, rollout_state: RolloutState, **kwargs
-    ) -> list[RolloutState]:
+    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
         try:
             rollout_item = rollout_state.extra_fields["rollout_item"].model_copy(deep=True)
             if rollout_state.session_id is None:
@@ -428,6 +427,7 @@ class AgentInSandboxLoop(AgentLoop):
             return [timeout_state or rollout_state]
 
         segments = _load_train_trace_segments(item.artifacts, require_turn_provenance=self.require_turn_provenance)
+        segments, trace_selection = _select_train_trace_segments(segments, enabled=self.enable_last_assistant_rollback)
         if not segments:
             raise ValueError("Agent artifacts must contain at least one trainable messages trace.")
 
@@ -485,6 +485,7 @@ class AgentInSandboxLoop(AgentLoop):
             rollout_states.append(segment_state)
 
         rollout_states[0].extra_fields["agent_artifacts"] = _to_json_safe(item.artifacts)
+        rollout_states[0].extra_fields["agent_trace_selection"] = trace_selection
         return rollout_states
 
     async def _fill_timeout_rollout_state(self, rollout_state: RolloutState) -> RolloutState:
