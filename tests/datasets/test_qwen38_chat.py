@@ -391,8 +391,8 @@ class TestQwen38ChatTemplate(unittest.TestCase):
         _check_labels(self, self.tok, item["input_ids"], item["labels"], assistant_losses=[True, True])
 
     def test_chat_messages_class(self):
-        messages = Qwen38ChatMessages(messages=_multi_turn(), tools=None)
-        tokenized = messages.tokenize(self.tok, CHAT_TEMPLATE_MAP["qwen3.8-vl"], reasoning_effort="max")
+        messages = Qwen38ChatMessages(messages=_multi_turn(), tools=None, reasoning_effort="max")
+        tokenized = messages.tokenize(self.tok, CHAT_TEMPLATE_MAP["qwen3.8-vl"])
         official_text, official_ids = _official(self.tok, _multi_turn(), reasoning_effort="xhigh")
         self.assertEqual(tokenized["input_ids"], official_ids)
         self.assertEqual(self.tok.decode(tokenized["input_ids"], skip_special_tokens=False), official_text)
@@ -445,20 +445,18 @@ class TestQwen38ChatTemplate(unittest.TestCase):
         self.assertEqual(input_ids.count(self.tok.convert_tokens_to_ids("<|im_end|>")), 4)
         _check_labels(self, self.tok, input_ids, labels, assistant_losses=[True])
 
-    def test_text_tokenize_function_discards_rejected_samples_in_cache_state(self):
-        # The strict (official) contract is the opt-out; its rejected samples take the discard channel.
+    def test_text_tokenize_function_raises_on_opt_out_in_both_states(self):
+        # The strict (official) contract is the opt-out. Like the other wrappers, the renderer's
+        # ValueError is not swallowed, neither in the cache stage nor at runtime.
         tokenize_fn = OpenaiTokenizeFunctionConfig(chat_template="qwen3.8-vl", keep_mid_system_messages=False).build(
             self.tok
         )
-        rejected = {"messages": self._mid_system_conversation()}
-        tokenize_fn.set_state("cache")
-        discarded = tokenize_fn(copy.deepcopy(rejected))  # logs a warning and returns num_tokens == 0
-        self.assertEqual(discarded["num_tokens"], 0)  # JsonlDataset filters num_tokens == 0
-        accepted = tokenize_fn({"messages": [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}]})
-        self.assertGreater(accepted["num_tokens"], 0)
-        tokenize_fn.set_state("runtime")
-        with self.assertRaises(RuntimeError):
-            tokenize_fn(copy.deepcopy(rejected))
+        accepted = {"messages": [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}]}
+        for state in ("cache", "runtime"):
+            tokenize_fn.set_state(state)
+            with self.assertRaisesRegex(ValueError, "System message must be at the beginning"):
+                tokenize_fn({"messages": self._mid_system_conversation()})
+            self.assertGreater(tokenize_fn(copy.deepcopy(accepted))["num_tokens"], 0)
 
     # ── literal mode keeps every template-emitted control ──────────────────
     def test_literal_mode_keeps_template_controls(self):

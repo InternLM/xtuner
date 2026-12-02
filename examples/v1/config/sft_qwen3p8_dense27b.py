@@ -40,8 +40,8 @@ if _get_bool_env("USE_MTP"):
 # Chat template options of Qwen3.8. REASONING_EFFORT takes the official levels (xhigh / medium /
 # low) and the labels of the in-house agent data recipes (max / high -> xhigh / medium).
 # KEEP_MID_SYSTEM_MESSAGES=0 and LITERAL_SPECIAL_TOKENS=0 select the strict official contract
-# (a system message after the first turn is rejected and the sample discarded; control-token
-# spellings inside text are tokenized as control tokens).
+# (the renderer raises on a system message after the first turn; control-token spellings
+# inside text are tokenized as control tokens).
 template_options = {
     "reasoning_effort": os.environ.get("REASONING_EFFORT"),
     "preserve_thinking": _get_bool_env("PRESERVE_THINKING", True),

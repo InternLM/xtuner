@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import hashlib
 import inspect
-from typing import Annotated, cast
+from typing import Annotated
 
 from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict
@@ -14,8 +14,8 @@ from xtuner.v1.data_proto.messages import (
     Qwen35ChatMessages,
     Qwen38ChatMessages,
     ReasoningEffort,
+    qwen38_chat,
 )
-from xtuner.v1.data_proto.messages.qwen38_chat import resolve_reasoning_effort
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.data_item import CacheItem, DataItem
 from xtuner.v1.utils import get_logger
@@ -62,17 +62,14 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 "preserve_thinking, literal_special_tokens, keep_mid_system_messages) are not part of it. "
                 "Change the hash and rebuild preprocessing/packing caches after changing them."
             )
-        if reasoning_effort is not None:
-            resolve_reasoning_effort(reasoning_effort)
         if chat_template != "qwen3.8-vl" and (
-            reasoning_effort is not None
-            or not preserve_thinking
-            or not literal_special_tokens
-            or not keep_mid_system_messages
-        ):
+            reasoning_effort,
+            preserve_thinking,
+            literal_special_tokens,
+            keep_mid_system_messages,
+        ) != (None, True, True, True):
             raise ValueError(
-                "The Qwen3.8 rendering options (reasoning_effort, preserve_thinking, literal_special_tokens, "
-                "keep_mid_system_messages) are only supported by chat_template='qwen3.8-vl', got chat_template={chat_template!r}."
+                f"The Qwen3.8 rendering options need chat_template='qwen3.8-vl', got chat_template={chat_template!r}."
             )
         super().__init__(tokenizer)
 
@@ -91,32 +88,23 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             return CacheItem(num_tokens=0)
 
         if self.chat_template_name == "qwen3.8-vl":
-            try:
-                tokenized = Qwen38ChatMessages(messages=cast(list, item), tools=tools).tokenize(
-                    self.tokenizer,
-                    self.chat_template,
-                    reasoning_effort=self.reasoning_effort,
-                    preserve_thinking=self.preserve_thinking,
-                    literal_special_tokens=self.literal_special_tokens,
-                    keep_mid_system_messages=self.keep_mid_system_messages,
-                )
-            except ValueError as e:
-                # The official template rejects some conversations (e.g. a system message after the first
-                # turn). Discard them like other damaged samples instead of killing the cache worker.
-                if self.state != "cache":
-                    raise RuntimeError(f"!!!! ValueError: {e}") from e
-                logger.warning(f"ValueError: {e}. Discard this data.")
-                return CacheItem(num_tokens=0)
+            messages = Qwen38ChatMessages(
+                messages=item,
+                tools=tools,
+                reasoning_effort=self.reasoning_effort,
+                preserve_thinking=self.preserve_thinking,
+                literal_special_tokens=self.literal_special_tokens,
+                keep_mid_system_messages=self.keep_mid_system_messages,
+            )
+        elif self.chat_template_name == "qwen3.5-vl":
+            messages = Qwen35ChatMessages(messages=item, tools=tools)
+        elif self.chat_template_name == "glm5.2":
+            messages = Glm52ChatMessages(messages=item, tools=tools)
+        elif self.chat_template_name == "glm5.3":
+            messages = Glm53ChatMessages(messages=item, tools=tools)
         else:
-            if self.chat_template_name == "qwen3.5-vl":
-                messages = Qwen35ChatMessages(messages=item, tools=tools)
-            elif self.chat_template_name == "glm5.2":
-                messages = Glm52ChatMessages(messages=item, tools=tools)
-            elif self.chat_template_name == "glm5.3":
-                messages = Glm53ChatMessages(messages=item, tools=tools)
-            else:
-                messages = ChatMessages(messages=item, tools=tools)
-            tokenized = messages.tokenize(self.tokenizer, self.chat_template)
+            messages = ChatMessages(messages=item, tools=tools)
+        tokenized = messages.tokenize(self.tokenizer, self.chat_template)
 
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
@@ -152,10 +140,11 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 _source_hash += "_literal_added_tokens_v2"
             if self.chat_template_name == "qwen3.8-vl":
                 # The renderer and its rendering options are not part of the entry-point source.
-                from xtuner.v1.data_proto.messages import qwen38_chat
-
                 _source_hash += hashlib.sha256(inspect.getsource(qwen38_chat).encode()).hexdigest()[:16]
-                _source_hash += f"_effort-{self.reasoning_effort}_preserve-{self.preserve_thinking}_literal-{self.literal_special_tokens}_midsys-{self.keep_mid_system_messages}"
+                _source_hash += (
+                    f"_{self.reasoning_effort}_{self.preserve_thinking}_{self.literal_special_tokens}"
+                    f"_{self.keep_mid_system_messages}"
+                )
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (

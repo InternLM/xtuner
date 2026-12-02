@@ -336,9 +336,20 @@ def qwen38_tokenize_fn_fastspeed(
 
 
 class Qwen38ChatMessages(BaseModel):
+    """One conversation, its tools and the rendering options of the Qwen3.8
+    template.
+
+    ``tokenize`` keeps the signature of the other message wrappers; the rendering options are
+    given when the wrapper is built.
+    """
+
     model_config = ConfigDict(extra="forbid")
     messages: List[dict]
     tools: Optional[List[Dict]] = None
+    reasoning_effort: Optional[ReasoningEffort] = None
+    preserve_thinking: bool = True
+    literal_special_tokens: bool = True
+    keep_mid_system_messages: bool = True
 
     def tokenize(
         self,
@@ -347,10 +358,6 @@ class Qwen38ChatMessages(BaseModel):
         add_vision_id=False,
         add_generation_prompt=False,
         enable_thinking=None,
-        reasoning_effort: Optional[ReasoningEffort] = None,
-        preserve_thinking: bool = True,
-        literal_special_tokens: bool = True,
-        keep_mid_system_messages: bool = True,
         **kwargs,
     ) -> Dict:
         if len(self.messages) == 1 and self.messages[0].get("role") == "pretrain":
@@ -378,9 +385,9 @@ class Qwen38ChatMessages(BaseModel):
             add_vision_id=add_vision_id,
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
-            reasoning_effort=reasoning_effort,
-            preserve_thinking=preserve_thinking,
-            literal_special_tokens=literal_special_tokens,
-            keep_mid_system_messages=keep_mid_system_messages,
+            reasoning_effort=self.reasoning_effort,
+            preserve_thinking=self.preserve_thinking,
+            literal_special_tokens=self.literal_special_tokens,
+            keep_mid_system_messages=self.keep_mid_system_messages,
         )
         return {"input_ids": token_ids, "labels": label_ids}

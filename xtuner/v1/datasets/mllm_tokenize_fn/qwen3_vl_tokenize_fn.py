@@ -19,7 +19,6 @@ import transformers
 from transformers import AutoProcessor, PreTrainedTokenizer
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 from xtuner.v1.data_proto.messages import ChatMessages, Qwen35ChatMessages, Qwen38ChatMessages, ReasoningEffort
-from xtuner.v1.data_proto.messages.qwen38_chat import resolve_reasoning_effort
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP, HybridChatTemplate
 from xtuner.v1.utils import get_logger, log_rank0
 
@@ -365,17 +364,14 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
         self.preserve_thinking = preserve_thinking
         self.literal_special_tokens = literal_special_tokens
         self.keep_mid_system_messages = keep_mid_system_messages
-        if reasoning_effort is not None:
-            resolve_reasoning_effort(reasoning_effort)
         if chat_template != "qwen3.8-vl" and (
-            reasoning_effort is not None
-            or not preserve_thinking
-            or not literal_special_tokens
-            or not keep_mid_system_messages
-        ):
+            reasoning_effort,
+            preserve_thinking,
+            literal_special_tokens,
+            keep_mid_system_messages,
+        ) != (None, True, True, True):
             raise ValueError(
-                "The Qwen3.8 rendering options (reasoning_effort, preserve_thinking, literal_special_tokens, "
-                "keep_mid_system_messages) are only supported by chat_template='qwen3.8-vl', got chat_template={chat_template!r}."
+                f"The Qwen3.8 rendering options need chat_template='qwen3.8-vl', got chat_template={chat_template!r}."
             )
 
         assert self.video_processor.min_frames <= rand_video_max_frames <= self.video_processor.max_frames, (
@@ -414,16 +410,10 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"{self.video_processor.max_frames}_{self.video_processor.fps}_{self.enable_3d_rope}_"
             f"{self.add_vision_id}_{system_message}_{max_length}_{self.rand_video_max_frames}"
         )
-        if (
-            chat_template == "qwen3.8-vl"
-            or reasoning_effort is not None
-            or not preserve_thinking
-            or not literal_special_tokens
-            or not keep_mid_system_messages
-        ):
-            # Qwen3.8 shares the Qwen3.5 tokenizer: keep both templates, and every rendering option that
-            # changes the token count, in separate cache namespaces.
-            _hash_str += f"_{chat_template}_{reasoning_effort}_{preserve_thinking}_{literal_special_tokens}_{keep_mid_system_messages}"
+        if chat_template == "qwen3.8-vl":
+            # Qwen3.8 shares the Qwen3.5 tokenizer: the rendering options change the token count and
+            # get their own cache namespace. (Other templates never get here with other options.)
+            _hash_str += f"_{reasoning_effort}_{preserve_thinking}_{literal_special_tokens}_{keep_mid_system_messages}"
         if chat_template == "qwen3.8-vl" and hash is not None:
             log_rank0.warning(
                 "chat_template='qwen3.8-vl' uses an explicit hash: the rendering options are not part of it. "
@@ -465,23 +455,19 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
     def _chat_messages(self, data_item: dict):
         """Messages of the Qwen3.5 / Qwen3.8 templates: same tokenizer and
         media tokens, different chat template."""
-        chat_messages = Qwen38ChatMessages if self.chat_template_name == "qwen3.8-vl" else Qwen35ChatMessages
-        return chat_messages(messages=data_item["messages"], tools=data_item.get("tools"))
-
-    def _tokenize_chat(self, messages):
-        """Tokenize through the wrapper built by ``_chat_messages``."""
-        if isinstance(messages, Qwen38ChatMessages):
-            return messages.tokenize(
-                self.tokenizer,
-                self.chat_template,
-                add_vision_id=self.add_vision_id,
-                add_generation_prompt=self.add_generation_prompt,
-                enable_thinking=self.enable_thinking,
+        if self.chat_template_name == "qwen3.8-vl":
+            return Qwen38ChatMessages(
+                messages=data_item["messages"],
+                tools=data_item.get("tools"),
                 reasoning_effort=self.reasoning_effort,
                 preserve_thinking=self.preserve_thinking,
                 literal_special_tokens=self.literal_special_tokens,
                 keep_mid_system_messages=self.keep_mid_system_messages,
             )
+        return Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+
+    def _tokenize_chat(self, messages):
+        """Tokenize through the wrapper built by ``_chat_messages``."""
         return messages.tokenize(
             self.tokenizer,
             self.chat_template,
