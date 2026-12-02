@@ -151,7 +151,7 @@ trainer = TrainerConfig(
     total_step=total_step,
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
-    sp_size=1,
+    sp_size=int(os.environ.get("SP_SIZE", "1")),
     checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
     hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
