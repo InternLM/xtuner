@@ -1,6 +1,6 @@
 """Multi-Token Prediction (MTP) Layer implementation."""
 
-from typing import Literal
+from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -158,12 +158,12 @@ class MTPLayer(nn.Module):
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
         )
-        return {
-            "hidden_states": self.final_layernorm(layer_results["hidden_states"]),
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
-        }
+        # Only a MoE decoder layer reports routing; a dense layer has those keys absent.
+        output: dict[str, Any] = {"hidden_states": self.final_layernorm(layer_results["hidden_states"])}
+        for key in ("router_logits", "router_weights", "router_topk_ids"):
+            if key in layer_results:
+                output[key] = layer_results[key]
+        return cast(MoEDecoderLayerOutput, output)
 
     def _micro_batch_forward(
         self,
@@ -189,12 +189,14 @@ class MTPLayer(nn.Module):
             position_embeddings=position_embeddings_list,
             seq_ctx=seq_ctx_list,
         )
-        return {
-            "hidden_states": [self.final_layernorm(hidden) for hidden in layer_results["hidden_states"]],
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
+        # Only a MoE decoder layer reports routing; a dense layer has those keys absent.
+        output: dict[str, Any] = {
+            "hidden_states": [self.final_layernorm(hidden) for hidden in layer_results["hidden_states"]]
         }
+        for key in ("router_logits", "router_weights", "router_topk_ids"):
+            if key in layer_results:
+                output[key] = layer_results[key]
+        return cast(MoEDecoderLayerMicroBatchOutput, output)
 
     def _preprocess(
         self,

@@ -1,6 +1,6 @@
 """Multi-Token Prediction (MTP) Block implementation."""
 
-from typing import Callable, cast
+from typing import Any, Callable, cast
 
 import torch
 import torch.nn as nn
@@ -203,14 +203,12 @@ class MTPBlock(nn.Module):
             )
             previous_layer_results = layer_results
             current_hidden_states = layer_results["hidden_states"]
-            mtp_outputs.append(
-                {
-                    "hidden_states": current_hidden_states,
-                    "router_logits": layer_results["router_logits"],
-                    "router_weights": layer_results["router_weights"],
-                    "router_topk_ids": layer_results["router_topk_ids"],
-                }
-            )
+            # Only a MoE decoder layer reports routing; a dense layer has those keys absent.
+            depth_output: dict[str, Any] = {"hidden_states": current_hidden_states}
+            for key in ("router_logits", "router_weights", "router_topk_ids"):
+                if key in layer_results:
+                    depth_output[key] = layer_results[key]
+            mtp_outputs.append(cast(MTPDepthOutput, depth_output))
 
         if raw_inputs_embeds is not None:
             # Each depth now owns its local future embeddings. Layer checkpoint
@@ -283,14 +281,11 @@ class MTPBlock(nn.Module):
             previous_layer_results = layer_results
 
             for mb_idx in range(n):
-                outputs_per_mb[mb_idx].append(
-                    {
-                        "hidden_states": layer_results["hidden_states"][mb_idx],
-                        "router_logits": layer_results["router_logits"][mb_idx],
-                        "router_weights": layer_results["router_weights"][mb_idx],
-                        "router_topk_ids": layer_results["router_topk_ids"][mb_idx],
-                    }
-                )
+                depth_output: dict[str, Any] = {"hidden_states": layer_results["hidden_states"][mb_idx]}
+                for key in ("router_logits", "router_weights", "router_topk_ids"):
+                    if key in layer_results:
+                        depth_output[key] = layer_results[key][mb_idx]
+                outputs_per_mb[mb_idx].append(cast(MTPDepthOutput, depth_output))
 
             current_hidden_states_list = layer_results["hidden_states"]
 

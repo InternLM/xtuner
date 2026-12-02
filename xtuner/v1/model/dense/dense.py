@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import re
 from pathlib import Path
 from typing import Self, cast
 
@@ -19,6 +20,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.float8_handler import Float8Handler
 from xtuner.v1.loss import BaseLossContext, CELossContext
+from xtuner.v1.loss.mtp_loss import MTPE2ETVLossConfig, MTPE2ETVLossContext, MTPLossConfig, MTPLossContext
 from xtuner.v1.model.base import (
     DEFAULT_FLOAT8_CFG,
     BaseModel,
@@ -35,6 +37,7 @@ from xtuner.v1.module import (
     RMSNorm,
 )
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseDecoderLayer, DenseDecoderLayerOutput
+from xtuner.v1.module.mtp import MTPBlock, MTPLayer
 from xtuner.v1.utils import (
     get_device,
     get_logger,
@@ -52,8 +55,41 @@ DENSE_COMPILE_CFG: dict[str, TorchCompileOption] = {
 }
 
 
+def dense_mtp_hf_keys(key: str) -> list[str] | None:
+    """Map a Dense-model MTP parameter (``mtp_block.*``) onto its HF keys
+    (``mtp.*``).
+
+    Returns ``None`` for every other parameter. This is the ``mtp_block`` branch of the MoE models'
+    ``_model_hf_keys`` without the expert rules: a dense MTP layer keeps the ``self_attn`` / ``mlp``
+    parameter names of the HF checkpoint. Dense subclasses that override ``_model_hf_keys`` must route
+    ``mtp_block.*`` through this helper before their own (prefix-adding) rules.
+    """
+    if not key.startswith("mtp_block."):
+        return None
+    key = key.replace("mtp_block.", "", 1)
+    # xtuner: mtp_block.layers.{idx}.decoder_layer.{param} -> HF: mtp.layers.{idx}.{param}
+    key = re.sub(r"layers\.(\d+)\.decoder_layer\.", r"layers.\1.", key)
+    # xtuner: enorm / hnorm / eh_proj / final_layernorm -> HF: pre_fc_norm_* / fc / norm
+    if ".enorm." in key:
+        key = re.sub(r"layers\.\d+\.enorm\.", "pre_fc_norm_embedding.", key)
+    elif ".hnorm." in key:
+        key = re.sub(r"layers\.\d+\.hnorm\.", "pre_fc_norm_hidden.", key)
+    elif ".final_layernorm." in key:
+        key = re.sub(r"layers\.\d+\.final_layernorm\.", "norm.", key)
+    elif ".eh_proj." in key:
+        key = re.sub(r"layers\.\d+\.eh_proj\.", "fc.", key)
+    return ["mtp." + key]
+
+
+class DenseModelOutputs(ModelOutputs):
+    mtp_loss: torch.Tensor | None = None
+
+
 class Dense(BaseModel):
     config: TransformerConfig
+
+    mtp_layer_cls = MTPLayer
+    mtp_block_cls = MTPBlock
 
     def __init__(self, config: TransformerConfig):
         super().__init__(config)
@@ -63,6 +99,9 @@ class Dense(BaseModel):
         self.layers = self.build_layers(config)
         self.rotary_emb = self.build_rotary_embedding(config)
         self.embed_tokens = self.build_embeddings(config)
+        self.mtp_block = self.build_mtp_block(config) if config.mtp_config is not None else None
+        if self.mtp_block is not None and not self._mtp_training_enabled:
+            self.mtp_block.requires_grad_(False)
 
         # Make sure it works properly when not using fsdp
         if config.tie_head:
@@ -72,6 +111,10 @@ class Dense(BaseModel):
         # _init_load_spec 放到 post init 里
         self._init_load_spec()
         self._maybe_enable_compile(self.compile_cfg)
+
+    @property
+    def _mtp_training_enabled(self) -> bool:
+        return self.mtp_block is not None and self.config.mtp_config is not None and not self.config.mtp_config.frozen
 
     def forward(
         self,
@@ -107,6 +150,8 @@ class Dense(BaseModel):
             if self.config.return_hidden_states:
                 output["hidden_states"].append(hidden_states)
 
+        # The MTP block consumes the last decoder layer's output before the final norm.
+        layer_hidden_states = hidden_states
         hidden_states = self.norm(hidden_states)
 
         if loss_ctx is None:
@@ -119,8 +164,108 @@ class Dense(BaseModel):
             output["loss"] = loss
             output["logits"] = logits
             output["extra_info"] = extra_info
+            if self._mtp_training_enabled:
+                self._mtp_forward(layer_hidden_states, hidden_states, seq_ctx, position_embeddings, loss_ctx, output)
 
-        return ModelOutputs(**output)
+        return DenseModelOutputs(**output)
+
+    def _mtp_forward(
+        self,
+        layer_hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor,
+        seq_ctx: SequenceContext,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        loss_ctx: dict[str, BaseLossContext | list[BaseLossContext]],
+        output: dict,
+    ) -> None:
+        """Run the MTP block and store the scaled MTP loss in
+        ``output["mtp_loss"]``.
+
+        The MTP depths predict tokens one position further than the LM loss, so the block rolls its own copy of the
+        sequence context; the LM loss context is left untouched.
+        """
+        assert seq_ctx.position_ids is not None
+        mtp_loss_ctx_list = loss_ctx.get("mtp")
+        mtp_tv_loss_ctx = loss_ctx.get("mtp_e2e_tv")
+        if not mtp_loss_ctx_list and mtp_tv_loss_ctx is None:
+            return
+        assert self.mtp_block is not None and self.config.mtp_config is not None
+        mtp_seq_ctx = seq_ctx.copy(
+            input_ids=seq_ctx.input_ids.clone() if seq_ctx.input_ids is not None else None,
+            position_ids=seq_ctx.position_ids.clone(),
+            inputs_embeds=seq_ctx.inputs_embeds.clone() if seq_ctx.inputs_embeds is not None else None,
+        )
+        mtp_outputs = self.mtp_block(
+            layer_hidden_states,
+            embed_tokens_fn=self.embed_tokens,
+            position_embeddings=position_embeddings,
+            seq_ctx=mtp_seq_ctx,
+        )
+        draft_hidden_states = [mtp_hidden["hidden_states"] for mtp_hidden in mtp_outputs]
+        if mtp_tv_loss_ctx is not None:
+            # One joint call is required: the acceptance products of the TV loss couple all MTP depths.
+            mtp_losses, _ = self.lm_head(
+                (hidden_states, draft_hidden_states), cast(MTPE2ETVLossContext, mtp_tv_loss_ctx)
+            )
+        else:
+            mtp_losses = torch.tensor(0.0, device=DEVICE)
+            for mtp_hidden_states, mtp_ctx in zip(draft_hidden_states, cast(list[MTPLossContext], mtp_loss_ctx_list)):
+                mtp_loss, _ = self.lm_head(mtp_hidden_states, mtp_ctx)
+                mtp_losses += mtp_loss
+            mtp_losses = mtp_losses / len(mtp_loss_ctx_list)  # type: ignore[arg-type]
+
+        # Both objectives are normalized over the MTP depth internally; scale once.
+        output["mtp_loss"] = mtp_losses * self.config.mtp_config.loss_scaling_factor
+
+    @override
+    def build_loss_ctx_batch(self, data_batch, sp_mesh):
+        res: list[dict] = super().build_loss_ctx_batch(data_batch, sp_mesh)
+        for loss_ctx_dict in res:
+            loss_ctx_dict["mtp"] = None
+            loss_ctx_dict["mtp_e2e_tv"] = None
+        if not self._mtp_training_enabled:
+            return res
+
+        mtp_config = self.config.mtp_config
+        assert mtp_config is not None
+        cu_seq_lens_list = [data["seq_ctx"].cu_seq_lens_k for data in data_batch]
+        if mtp_config.loss_type == "e2e_tv":
+            tv_loss_cfg = MTPE2ETVLossConfig(
+                ignore_idx=self.config.lm_loss_cfg.ignore_idx,
+                mode="chunk",
+                chunk_size=mtp_config.tv_loss_chunk_size,
+                loss_reduction=self.config.lm_loss_cfg.loss_reduction,
+                num_steps=mtp_config.num_layers,
+                detach_mtp_lm_head_weight=mtp_config.detach_mtp_lm_head_weight,
+            )
+            tv_loss_ctx_list = self._build_loss_ctx(tv_loss_cfg, data_batch, sp_mesh)
+            if tv_loss_ctx_list is not None:
+                tv_loss_ctx_list = MTPE2ETVLossContext.build_batches(  # type: ignore[assignment]
+                    cast(list[MTPE2ETVLossContext], tv_loss_ctx_list),  # type: ignore[arg-type]
+                    cu_seq_lens_list=cu_seq_lens_list,
+                    sp_mesh=sp_mesh,
+                )
+                for i, tv_loss_ctx in enumerate(tv_loss_ctx_list):
+                    res[i]["mtp_e2e_tv"] = tv_loss_ctx
+        else:
+            for mtp_idx in range(mtp_config.num_layers):
+                mtp_loss_cfg = MTPLossConfig(
+                    **self.config.lm_loss_cfg.model_dump(),
+                    mtp_depth=mtp_idx + 1,
+                    detach_mtp_lm_head_weight=mtp_config.detach_mtp_lm_head_weight,
+                )
+                mtp_loss_ctx_list = self._build_loss_ctx(mtp_loss_cfg, data_batch, sp_mesh)
+                if mtp_loss_ctx_list is not None:
+                    mtp_loss_ctx_list = MTPLossContext.build_batches(  # type: ignore[assignment]
+                        cast(list[MTPLossContext], mtp_loss_ctx_list),  # type: ignore[arg-type]
+                        cu_seq_lens_list=cu_seq_lens_list,
+                        sp_mesh=sp_mesh,
+                    )
+                    for i, mtp_loss_ctx in enumerate(mtp_loss_ctx_list):
+                        if not res[i]["mtp"]:
+                            res[i]["mtp"] = []
+                        res[i]["mtp"].append(mtp_loss_ctx)
+        return res
 
     def build_embeddings(self, config: TransformerConfig):
         return nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
@@ -159,6 +304,62 @@ class Dense(BaseModel):
             )
         return layers
 
+    @override
+    def to_hf_key_list(self, key: str) -> list[str]:
+        # ``mtp_block.*`` parameters follow the generic MTP layout; the model-family rules of
+        # ``_model_hf_keys`` (prefixes, layer renames) only describe the backbone.
+        mtp_keys = dense_mtp_hf_keys(key)
+        if mtp_keys is not None:
+            return mtp_keys
+        return super().to_hf_key_list(key)
+
+    def build_mtp_block(self, config: TransformerConfig) -> MTPBlock:
+        """Build the MTP block with dense decoder layers of the last decoder
+        layer's type.
+
+        The MTP layers follow the last decoder layer (attention type included), so a checkpoint whose MTP layer is a
+        full-attention layer needs a full-attention last decoder layer, as Qwen3.5 / Qwen3.8 have.
+        """
+        mtp_config = config.mtp_config
+        assert mtp_config is not None, "mtp_config must be provided"
+        last_layer_idx = config.num_hidden_layers - 1
+        layer_type = config.layers_type[last_layer_idx]
+        attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig
+        if layer_type in ("full_attention", "sliding_attention"):
+            attention_config = config.attention
+        else:
+            linear_attention = config.linear_attention
+            assert linear_attention is not None, "linear_attention config must be provided for linear_attention layer"
+            attention_config = linear_attention
+
+        mtp_layers = []
+        num_physical_layer = 1 if mtp_config.share_weights else mtp_config.num_layers
+        for i in range(num_physical_layer):
+            decoder_layer = DenseDecoderLayer(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                mlp_bias=config.mlp_bias,
+                hidden_act=config.hidden_act,
+                rms_norm_eps=config.rms_norm_eps,
+                rms_norm_type=config.rms_norm_type,
+                attention_config=attention_config,
+                generate_config=config.generate_config,
+                rope_scaling_cfg=config.rope_scaling_cfg,
+                float8_cfg=config.float8_cfg,
+                layer_type=layer_type,
+                layer_idx=config.num_hidden_layers + i,
+            )
+            mtp_layers.append(
+                self.mtp_layer_cls(
+                    hidden_size=config.hidden_size,
+                    rms_norm_eps=config.rms_norm_eps,
+                    rms_norm_type=config.rms_norm_type,
+                    decoder_layer=decoder_layer,
+                    float8_cfg=config.float8_cfg,
+                )
+            )
+        return self.mtp_block_cls(mtp_config=mtp_config, mtp_layers=mtp_layers)
+
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
@@ -170,7 +371,7 @@ class Dense(BaseModel):
         self,
         seq_ctx: SequenceContext,
         loss_ctx: dict[str, CELossContext] | None = None,
-    ) -> ModelOutputs: ...
+    ) -> DenseModelOutputs: ...
 
     __call__ = nn.Module.__call__
 
@@ -192,8 +393,7 @@ class Dense(BaseModel):
         self._init_device_mesh(fsdp_config)
 
         if self.config.float8_cfg is not None:
-            # As we modify the shape of the model's parameters,
-            # we need to reinitialize the load spec mapping.
+            # As we modify the shape of the model's parameters, we need to reinitialize the load spec mapping.
             Float8Handler.pad_for_fsdp(self, cast(DeviceMesh, self.fsdp_mesh), callback_after_pad=self._init_load_spec)
 
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
@@ -282,6 +482,32 @@ class Dense(BaseModel):
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
             module=self.lm_head,
         )
+
+        if self.mtp_block is not None:
+            # The MTP layers run after the decoder layers and are the last units of the model. They are
+            # not part of the recompute budget (the last layer is never recomputed); a shared-weight MTP
+            # head must recompute, its single physical layer stands for every depth.
+            last_layer = self.layers[str(self.config.num_hidden_layers - 1)]
+            for mtp_idx, mtp_layer in enumerate(self.mtp_block.layers):
+                if self.config.mtp_config is not None and self.config.mtp_config.share_weights:
+                    mtp_layer = apply_activation_checkpointing(
+                        mtp_layer,
+                        preserve_rng_state=checkpoint_preserve_rng_state,
+                    )
+                self.mtp_block.layers[mtp_idx] = mtp_layer
+                self._fully_shard(
+                    mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+                    reshard_after_forward=mtp_idx != len(self.mtp_block.layers) - 1,
+                    offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
+                    module=mtp_layer,
+                )
+                if mtp_idx == 0:
+                    last_layer.set_modules_to_forward_prefetch([mtp_layer])  # type: ignore
+            for mtp_layer, next_mtp_layer in zip(
+                list(self.mtp_block.layers)[:-1],
+                list(self.mtp_block.layers)[1:],
+            ):
+                mtp_layer.set_modules_to_forward_prefetch([next_mtp_layer])  # type: ignore
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,

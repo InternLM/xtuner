@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from cyclopts import Parameter
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict
 from torch import nn
 from torch.distributed._functional_collectives import all_reduce
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -77,7 +77,7 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     MoEDecoderLayerOutput,
     MoEGate,
 )
-from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
+from xtuner.v1.module.mtp import MTPBlock, MTPLayer
 from xtuner.v1.utils import (
     get_device,
     get_logger,
@@ -174,7 +174,6 @@ class MoEConfig(TransformerConfig):
     router_compute_dtype: Literal["float32", "native"] = "float32"
     moe_bias: bool = False
     moe_act_fn_cfg: MoEActFnConfig = MoEActFnConfig()
-    mtp_config: MTPConfig | None = None
     freeze_routers: bool = False
     router_async_offload: bool = False
     aux_loss_cfg: AuxLossConfig = AuxLossConfig()
@@ -183,13 +182,6 @@ class MoEConfig(TransformerConfig):
     # Compose models call `self.embed_tokens` multiple times per step, so default to
     # keeping it unsharded after forward to avoid repeated all-gathers.
     embed_reshard_after_forward: bool = True
-
-    @model_validator(mode="after")
-    def _validate_critic_head(self) -> Self:
-        """Reject MTP on value-head (critic) models."""
-        if self.head_config.type == "value_head" and self.mtp_config is not None:
-            raise ValueError("head_config.type='value_head' does not support MTP; set mtp_config=None")
-        return self
 
     def build(self) -> "MoE":
         from xtuner.v1.model.moe.moe import MoE
