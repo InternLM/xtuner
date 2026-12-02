@@ -53,12 +53,12 @@ class ToolResult:
 
     Args:
         text (str): Text returned to the policy.
-        image_data (str | None): Optional canonical image data URI
-            (``data:image/<subtype>;base64,<payload>``).
+        image_data (str | list[str] | None): Optional canonical image data URI
+            or ordered list of URIs (``data:image/<subtype>;base64,<payload>``).
     """
 
     text: str
-    image_data: str | None = None
+    image_data: str | list[str] | None = None
 
 
 class ToolExecutor(Protocol):
@@ -474,26 +474,48 @@ class MultiTurnToolAgentLoop(AgentLoop):
         if self.final_turn_hint and turn == self.max_turns - 1:
             tool_text = tool_text + FINAL_TURN_WRAPUP_NOTE
 
-        if result.image_data is not None:
+        images = result.image_data
+        if images is None:
+            images = []
+        elif isinstance(images, str):
+            images = [images]
+        if not isinstance(images, list) or any(not isinstance(image, str) for image in images):
+            raise TypeError("tool image_data must be a data URI string, a list of strings, or None")
+        if images:
             if self.processor is None or self._image_token_id is None or self._merge_unit is None:
                 raise RuntimeError("Tool returned image_data but this model checkpoint has no vision processor")
-            pixel_values, grid, num_tokens = process_tool_image(
-                self.processor, self._merge_unit, result.image_data, buf.image_processor_kwargs
-            )
             prefix_ids = self.tokenizer.encode(self._fmt.img_wrap_prefix.format(tool_text), add_special_tokens=False)
             suffix_ids = self.tokenizer.encode(self._fmt.img_wrap_suffix, add_special_tokens=False)
-            wrapper_ids = prefix_ids + [self._image_token_id] * num_tokens + suffix_ids
-            rollout_wrapper_ids = prefix_ids + [self._image_token_id] + suffix_ids
-            flags = [0] * len(prefix_ids) + [1] * num_tokens + [0] * len(suffix_ids)
+            markup_ids = self.tokenizer.encode(self._fmt.image_markup, add_special_tokens=False)
+            image_index = markup_ids.index(self._image_token_id)
+            # Close the preceding image and open the next within the same tool response.
+            separator_ids = markup_ids[image_index + 1 :] + markup_ids[:image_index]
+            wrapper_ids = list(prefix_ids)
+            rollout_wrapper_ids = list(prefix_ids)
+            flags = [0] * len(prefix_ids)
+            for index, image in enumerate(images):
+                if index:
+                    wrapper_ids.extend(separator_ids)
+                    rollout_wrapper_ids.extend(separator_ids)
+                    flags.extend([0] * len(separator_ids))
+                pixel_values, grid, num_tokens = process_tool_image(
+                    self.processor, self._merge_unit, image, buf.image_processor_kwargs
+                )
+                wrapper_ids.extend([self._image_token_id] * num_tokens)
+                rollout_wrapper_ids.append(self._image_token_id)
+                flags.extend([1] * num_tokens)
+                buf.tail_pixels.append(pixel_values)
+                buf.tail_grids.append(grid)
+                # Match dataset statistics: count patches before spatial merging.
+                buf.tail_num_tokens.append(int(np.prod(grid)))
+                image_record = {"tool": name, "arguments": dict(args), "image_data": image}
+                if "page" in args:
+                    image_record["page"] = args["page"]
+                buf.tool_images.append(image_record)
+            wrapper_ids.extend(suffix_ids)
+            rollout_wrapper_ids.extend(suffix_ids)
+            flags.extend([0] * len(suffix_ids))
             self._check_wrapper_budget(buf, len(wrapper_ids), turn)
-            buf.tail_pixels.append(pixel_values)
-            buf.tail_grids.append(grid)
-            # Match dataset statistics: count patches before spatial merging.
-            buf.tail_num_tokens.append(int(np.prod(grid)))
-            image_record = {"tool": name, "arguments": dict(args), "image_data": result.image_data}
-            if "page" in args:
-                image_record["page"] = args["page"]
-            buf.tool_images.append(image_record)
         else:
             wrapper_ids = self.tokenizer.encode(self._fmt.tool_wrap.format(tool_text), add_special_tokens=False)
             rollout_wrapper_ids = wrapper_ids

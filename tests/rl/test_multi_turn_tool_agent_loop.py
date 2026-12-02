@@ -361,8 +361,9 @@ class TestMultimodalToolImages:
 
     @pytest.mark.parametrize("model_family", ["glm53", "qwen35_vl"])
     @pytest.mark.parametrize("argument", ["idx", "page"])
+    @pytest.mark.parametrize("image_result", ["single", "list_one", "list_three"])
     def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(
-        self, model_family: str, argument: str
+        self, model_family: str, argument: str, image_result: str
     ) -> None:
         # 验证图片工具返回在 train 空间展开 N 个 token、rollout 保持单占位符，且 mm_info 与 TrainBatch 对齐
         tok = _FakeTokenizer()
@@ -388,8 +389,11 @@ class TestMultimodalToolImages:
                 (turn2_ids, [-0.2] * len(turn2_ids), "stop"),
             ]
         )
-        uri = _make_png_data_uri()
-        executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=uri)})
+        uris = [_make_png_data_uri((255, 0, 0))]
+        if image_result == "list_three":
+            uris += [_make_png_data_uri((0, 0, 255)), _make_png_data_uri((255, 255, 0))]
+        image_data = uris[0] if image_result == "single" else uris
+        executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=image_data)})
         loop = _build_loop(tok, proc, ctl, executor, max_turns=4, model_family=model_family)
 
         prompt_rollout = tok.encode(image_rollout + "q")
@@ -434,20 +438,29 @@ class TestMultimodalToolImages:
             assert proc.image_processor.kwargs == {"min_image_tokens": 4, "max_image_tokens": 16}
         else:
             assert proc.image_processor.kwargs == {"size": {"shortest_edge": 4096, "longest_edge": 16384}}
-        # 第二轮发给推理引擎的 rollout tokens 应包含 2 个单占位符（1 prompt + 1 tool），且携带 2 张 image_data
-        assert ctl.generate.seen_states[1].tokens.count(img_id) == 2
-        assert len(ctl.generate.seen_states[1].extra_fields["image_data"]) == 2
-        # train 空间应展开为 4 个 image token（2 prompt + 2 tool）
-        assert out.input_ids is not None and out.input_ids.count(img_id) == 4
+        image_count = 1 + len(uris)
+        assert ctl.generate.seen_states[1].extra_fields["image_data"] == state.extra_fields["image_data"] + uris
+        wrapper_start = len(prompt_train) + len(turn1_ids)
+        wrapper_end = len(out.input_ids) - len(turn2_ids)
+        assert out.labels[wrapper_start:wrapper_end] == [-100] * (wrapper_end - wrapper_start)
+        wrapper_text = tok.decode(ctl.generate.seen_states[1].tokens)
+        assert wrapper_text.count("<tool_response>") == 1
+        assert wrapper_text.count("</tool_response>") == 1
+        # 每张图在 rollout 空间占一个 token，训练空间展开为两个 token。
+        assert ctl.generate.seen_states[1].tokens.count(img_id) == image_count
+        assert len(ctl.generate.seen_states[1].extra_fields["image_data"]) == image_count
+
+        assert out.input_ids is not None and out.input_ids.count(img_id) == 2 * image_count
         assert out.mm_info is not None
-        assert out.mm_info["pixel_values"].shape == (16, 3)
-        assert out.mm_info["image_grid_thw"].shape == (2, 3)
-        # num_img_tokens 记录合并前 patch 数（grid.prod），两张图各为 8
-        assert out.mm_info["num_img_tokens"] == [8, 8]
-        expected_image = {"tool": "render", "arguments": {argument: "1"}, "image_data": uri}
+        assert out.mm_info["pixel_values"].shape == (8 * image_count, 3)
+        assert out.mm_info["image_grid_thw"].shape == (image_count, 3)
+        # num_img_tokens 记录合并前 patch 数（grid.prod）。
+        assert out.mm_info["num_img_tokens"] == [8] * image_count
+        expected_images = [{"tool": "render", "arguments": {argument: "1"}, "image_data": uri} for uri in uris]
         if argument == "page":
-            expected_image["page"] = "1"
-        assert out.extra_fields["agent_tool_images"] == [expected_image]
+            for image in expected_images:
+                image["page"] = "1"
+        assert out.extra_fields["agent_tool_images"] == expected_images
         # 端到端通过 TrainBatch.materialize，验证 PR #2346 全序列契约逐位透传
         batch = TrainBatch(
             [out],
@@ -461,11 +474,11 @@ class TestMultimodalToolImages:
         )
         batch.set_advantages([1.0])
         packed = batch.materialize((0,)).full_data
-        assert packed["seq_ctx"].num_img_tokens == [[8, 8]]
+        assert packed["seq_ctx"].num_img_tokens == [[8] * image_count]
         if model_family == "glm53":
-            # GLM 记录全序列 mm_token_type_ids：4 个 image token，且与 TrainBatch 逐位一致
+            # GLM 全序列模态标记与 TrainBatch 逐位一致。
             assert out.mm_info["mm_token_type_ids"].shape == (1, len(out.input_ids) - 1)
-            assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 4
+            assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 2 * image_count
             assert packed["seq_ctx"].mm_token_type_ids.tolist() == out.mm_info["mm_token_type_ids"].tolist()
         else:
             # Qwen 不产出 mm_token_type_ids，materialize 后该字段仍为空
@@ -479,6 +492,47 @@ class TestMultimodalToolImages:
                 image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
             )
             torch.testing.assert_close(packed["seq_ctx"].position_ids, expected)
+
+    @pytest.mark.parametrize("images", [None, [], 7, [None]])
+    def test_empty_or_invalid_image_results(self, images) -> None:
+        tok = _FakeTokenizer()
+        call = tok.encode("<tool_call>render</tool_call>")
+        answer = tok.encode("answer")
+        ctl = _FakeRolloutCtl([(call, [], "stop"), (answer, [], "stop")])
+        executor = _RecordingToolExecutor({"render": ToolResult(text="text", image_data=images)})
+        loop = _build_loop(tok, None, ctl, executor)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        if images is None or images == []:
+            assert out.status == Status.COMPLETED
+            assert "agent_tool_images" not in out.extra_fields
+            assert "image_data" not in ctl.generate.seen_states[1].extra_fields
+        else:
+            assert out.status == Status.FAILED
+            assert "image_data must be" in out.error_msg
+        assert executor.closed
+
+    def test_multiple_images_share_the_total_token_budget(self) -> None:
+        from xtuner.v1.rl.agent_loop.multi_turn_tool_agent_loop import _MIN_TURN_TOKENS
+
+        tok = _FakeTokenizer()
+        proc = _FakeProcessor(image_token_id=tok.convert_tokens_to_ids("<|image|>"))
+        call = tok.encode("<tool_call>render</tool_call>")
+        answer = tok.encode("answer")
+        uri = _make_png_data_uri()
+        budget = None
+        for count in (1, 3):
+            ctl = _FakeRolloutCtl([(call, [], "stop"), (answer, [], "stop")])
+            executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=[uri] * count)})
+            loop = _build_loop(tok, proc, ctl, executor, max_total_tokens=budget)
+            out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+            if count == 1:
+                assert out.status == Status.COMPLETED
+                budget = len(out.input_ids) - len(answer) + _MIN_TURN_TOKENS
+            else:
+                assert out.status == Status.FAILED
+                assert "tool wrapper" in out.error_msg and "exceeds max_total_tokens" in out.error_msg
+                assert len(ctl.generate.seen_states) == 1
+            assert executor.closed
 
     def test_image_tool_merges_ray_object_ref_pixel_values(self) -> None:
         # 验证 base pixel_values 为 RayObjectRef 时，能先 ray.get 合并再通过 put_to_ray 回存
