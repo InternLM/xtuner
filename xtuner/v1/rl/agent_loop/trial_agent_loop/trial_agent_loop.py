@@ -27,7 +27,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialTerminal,
 )
 from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
-from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.judger import Judger, RemoteJudger
 from xtuner.v1.rl.observability import current_observation, observe_phase, record_admission_decision
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.multimodal import image_training_info
@@ -143,6 +143,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     api_key_file=self.config.model_api_key_file,
                 ),
                 rollout_ctl=self.rollout_ctl,
+                judge_actor=self.judger.actor
+                if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
+                else None,
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 

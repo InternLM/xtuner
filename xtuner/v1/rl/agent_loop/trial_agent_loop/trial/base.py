@@ -16,6 +16,7 @@ from xtuner.v1.rl.observability import observe_phase
 
 
 if TYPE_CHECKING:
+    from xtuner.v1.rl.judger import RayJudgerProxy
     from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 
 
@@ -119,6 +120,7 @@ class TrialContext:
     budgets: Budgets
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
+    judge_actor: RayJudgerProxy | None = None
 
     @observe_phase("model/settle")
     async def finish_session(self) -> None:

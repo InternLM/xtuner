@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import ray
@@ -99,6 +100,24 @@ class TestComposedJudgerUnit(unittest.TestCase):
         rollout_state = FAKE_JUDGER_INPUT_ITEM.model_copy(deep=True)
         rollout_state.data_source = data_source
         return rollout_state
+
+    def test_cancelled_remote_judge_cancels_only_its_request(self):
+        from xtuner.v1.rl.judger import RemoteJudger
+
+        async def scenario():
+            ref = asyncio.get_running_loop().create_future()
+            actor = Mock()
+            actor.judge_payload.remote.return_value = ref
+            judger = RemoteJudger(actor, judger_name="test")
+            with patch("xtuner.v1.rl.judger.native.ray.cancel") as cancel:
+                pending = asyncio.create_task(judger.judge_payload({"response": "answer"}))
+                await asyncio.sleep(0)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                cancel.assert_called_once_with(ref, force=False, recursive=False)
+
+        asyncio.run(scenario())
 
     def test_composed_judger_single_branch_from_data_source(self):
         judger = self._build_composed_judger_config().build()

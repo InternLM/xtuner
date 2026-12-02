@@ -38,6 +38,7 @@ flowchart LR
 
 - `SandboxTrialConfig` 适用于标准线性流程，任务配方提供 `decode_grade`；复杂任务可以覆盖 `run_task`。资源按字段合并：样本配置优先，其余来自任务集默认值。
 - `execute_trial(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问输入和输出路径。
+- 任务配置单个远程 Judge 且关闭组级判分时，`TrialContext.judge_actor` 携带由 manager 构建的共享句柄。Trial 在完成答案后调用同一个 actor，判分客户端和训练轨迹留在各自的执行进程。
 - `execute_trial`在提交前计算总期限，直接用剩余预算等待原任务；超时或外层中断后先请求取消，再完成执行和模型结算。local先发起模型结算，与Trial收尾并行；Ray先等待原远端Trial及其finally，再发起父端兜底结算。
 - 结果归并区分原执行异常、执行等待者取消、模型结算异常和模型等待者取消。仅在已记录总超时或外层中断时忽略原work的预期取消；其他真实异常按原顺序保留。公开`execute_trial`行为见`test_attempt_execution.py`，包括实际HTTP退休顺序、排队超时、重复取消、自行取消及同时失败；不只测试私有归并函数。
 - `SandboxConfig` 只描述平台连接与命令能力。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
