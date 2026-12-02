@@ -1,0 +1,554 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""DeepSeek-V4.1 Engram: compressed-token N-gram hashing and the residual
+memory lookup."""
+
+import math
+from typing import Any, cast
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from pydantic import BaseModel, ConfigDict
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
+from torch.nn import functional as F
+
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.utils.dtensor import is_sharded_placement, materialize_full
+from xtuner.v1.utils.init_weight import init_params
+
+
+class EngramConfig(BaseModel):
+    """Engram conditional memory of DeepSeek-V4.1.
+
+    Args:
+        layer_ids (list[int]): Decoder layers that own an Engram module.
+        num_embeddings (list[int]): Rows of each layer's table; a row count per entry of
+            ``layer_ids``.
+        max_ngram_size (int): Largest N-gram order hashed; the orders 2 .. ``max_ngram_size``
+            are used.
+        vocab_size (int): Lower bound of the prime that sizes each hash bucket.
+        n_heads (int): Hash buckets per N-gram order.
+        head_dim (int): Width of one table row.
+        pad_token_id (int): Token ID whose compressed form replaces blocked lookback.
+        compressed_vocab_size (int): Number of distinct keys of the compressed vocabulary; the
+            hash multipliers depend on it.
+        initializer_range (float): Standard deviation of the initialized projections.
+        tokenizer_path (str | None): Fast tokenizer whose normalized vocabulary builds the
+            compressed token map. Required when ``token_map`` is not given.
+        token_map (list[int] | None): Compressed ID of every tokenizer ID, when it is supplied
+            directly instead of being derived from ``tokenizer_path``.
+        shard_rows (bool): Split each table by rows over the ranks when the model is sharded, and
+            route every lookup to the rank that owns the row. The release has two tables of 384
+            million rows, 98 GB each in BF16, which no rank holds next to the model. ``False``
+            keeps a whole copy of each table wherever the parameters of the model are.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer_ids: list[int]
+    num_embeddings: list[int]
+    max_ngram_size: int = 4
+    vocab_size: int
+    n_heads: int = 8
+    head_dim: int = 256
+    pad_token_id: int = 2
+    compressed_vocab_size: int
+    initializer_range: float = 0.02
+    tokenizer_path: str | None = None
+    token_map: list[int] | None = None
+    shard_rows: bool = True
+
+
+def compressed_token_map(tokenizer: Any) -> tuple[tuple[int, ...], int]:
+    """Normalize a fast tokenizer's vocabulary into the released compressed
+    vocabulary.
+
+    Args:
+        tokenizer (Any): A ``PreTrainedTokenizerFast`` tokenizer.
+
+    Returns:
+        tuple[tuple[int, ...], int]: The compressed ID of every tokenizer ID, and the number of
+        distinct compressed keys.
+    """
+    import tokenizers
+
+    sentinel = "\ue000"
+    normalizers = tokenizers.normalizers
+    normalizer = normalizers.Sequence(
+        [
+            normalizers.NFKC(),
+            normalizers.NFD(),
+            normalizers.StripAccents(),
+            normalizers.Lowercase(),
+            normalizers.Replace(tokenizers.Regex(r"[ \t\r\n]+"), " "),
+            normalizers.Replace(tokenizers.Regex(r"^ $"), sentinel),
+            normalizers.Strip(),
+            normalizers.Replace(sentinel, " "),
+        ]
+    )
+    backend = tokenizer.backend_tokenizer
+    key_to_id: dict[str, int] = {}
+    token_map = []
+    for token_id in range(len(tokenizer)):
+        text = backend.decode([token_id], skip_special_tokens=False)
+        if "\ufffd" in text:
+            key = backend.id_to_token(token_id)
+        else:
+            normalized = normalizer.normalize_str(text)
+            key = normalized if normalized else text
+        if key not in key_to_id:
+            key_to_id[key] = len(key_to_id)
+        token_map.append(key_to_id[key])
+    return tuple(token_map), len(key_to_id)
+
+
+def load_token_map(config: EngramConfig) -> tuple[tuple[int, ...], int]:
+    """Return the compressed token map an Engram configuration describes.
+
+    Args:
+        config (EngramConfig): Engram configuration with ``token_map`` or ``tokenizer_path``.
+
+    Returns:
+        tuple[tuple[int, ...], int]: The compressed ID of every tokenizer ID, and the number of
+        distinct compressed keys. Neither a token map nor a tokenizer path configured raises
+        ``ValueError``; a tokenizer path that resolves to a slow tokenizer, ``TypeError``.
+    """
+    if config.token_map is not None:
+        return tuple(config.token_map), len(set(config.token_map))
+    if config.tokenizer_path is None:
+        raise ValueError("DeepSeek-V4.1 Engram needs a tokenizer path or an explicit token_map")
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_path, trust_remote_code=False, use_fast=True)
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        raise TypeError("DeepSeek-V4.1 Engram requires the checkpoint's original fast tokenizer")
+    return compressed_token_map(tokenizer)
+
+
+def _next_prime(start: int, seen: set[int]) -> int:
+    """Find the first unused prime above ``start``."""
+    candidate = start + 1
+    while True:
+        is_prime = candidate >= 2 and (
+            candidate == 2
+            or (candidate % 2 != 0 and all(candidate % divisor for divisor in range(3, math.isqrt(candidate) + 1, 2)))
+        )
+        if is_prime and candidate not in seen:
+            return candidate
+        candidate += 1
+
+
+class EngramNgramHash(nn.Module):
+    """Hash the N-grams ending at every token into logical rows of each Engram
+    table.
+
+    Lookback never crosses a document, image or padding boundary.
+
+    Args:
+        config (EngramConfig): Engram configuration.
+        token_map (tuple[int, ...]): Compressed ID of every tokenizer ID.
+    """
+
+    # Derived integer buffers, registered in ``__init__`` and rebuilt by ``init_weights``.
+    token_map: torch.Tensor
+    primes: torch.Tensor
+    offsets: torch.Tensor
+    multipliers: torch.Tensor
+
+    def __init__(self, config: EngramConfig, token_map: tuple[int, ...]) -> None:
+        super().__init__()
+        self.max_ngram_size = config.max_ngram_size
+        self.n_heads = config.n_heads
+        self.layer_ids = tuple(config.layer_ids)
+        if not self.layer_ids or self.max_ngram_size < 2 or self.n_heads < 1 or config.vocab_size < 2:
+            raise ValueError(
+                "Engram hashing requires enabled layers, n-gram order >= 2, heads >= 1, and bucket size >= 2"
+            )
+        if len(self.layer_ids) != len(config.num_embeddings) or len(set(self.layer_ids)) != len(self.layer_ids):
+            raise ValueError("Engram requires one table row count for each distinct layer ID")
+        self._token_map_values = tuple(token_map)
+        vocab_size = len(set(token_map))
+        if vocab_size != config.compressed_vocab_size:
+            raise ValueError(
+                "Engram compressed tokenizer vocabulary mismatch: "
+                f"got {vocab_size}, expected {config.compressed_vocab_size}; hash multipliers depend on this size"
+            )
+        if not 0 <= config.pad_token_id < len(self._token_map_values):
+            raise ValueError(f"Engram pad token ID {config.pad_token_id} lies outside the tokenizer vocabulary")
+        self.pad_id = self._token_map_values[config.pad_token_id]
+        primes: list[tuple[int, ...]] = []
+        offsets: list[tuple[int, ...]] = []
+        multipliers: list[tuple[int, ...]] = []
+        seen_primes: set[int] = set()
+        multiplier_bound = max(1, (np.iinfo(np.int64).max // vocab_size) // 2)
+        for layer_id, num_embeddings in zip(self.layer_ids, config.num_embeddings):
+            layer_primes = []
+            for _ in range(self.max_ngram_size - 1):
+                current = config.vocab_size - 1
+                for _ in range(self.n_heads):
+                    current = _next_prime(current, seen_primes)
+                    seen_primes.add(current)
+                    layer_primes.append(current)
+            if sum(layer_primes) > num_embeddings:
+                raise ValueError(
+                    f"Engram layer {layer_id} requires {sum(layer_primes)} rows for its hash buckets, "
+                    f"but num_embeddings specifies {num_embeddings}"
+                )
+            primes.append(tuple(layer_primes))
+            offsets.append(tuple(int(value) for value in np.cumsum([0, *layer_primes[:-1]])))
+            generator = np.random.default_rng(10007 * layer_id)
+            values = generator.integers(0, multiplier_bound, size=(self.max_ngram_size,), dtype=np.int64)
+            multipliers.append(tuple(int(value) for value in values * 2 + 1))
+        self._prime_values = tuple(primes)
+        self._offset_values = tuple(offsets)
+        self._multiplier_values = tuple(multipliers)
+        self._register_buffers(torch.device("cpu"))
+
+    def _register_buffers(self, device: torch.device) -> None:
+        """Register the derived integer buffers on ``device``.
+
+        The buffers are rebuilt from the tokenizer and never loaded from a checkpoint, so they are not persistent.
+        """
+        values = {
+            "token_map": self._token_map_values,
+            "primes": self._prime_values,
+            "offsets": self._offset_values,
+            "multipliers": self._multiplier_values,
+        }
+        for name, raw in values.items():
+            self.register_buffer(name, torch.tensor(raw, dtype=torch.long, device=device), persistent=False)
+
+    def init_weights(self) -> None:
+        """Restore the derived integer buffers after a meta-device
+        materialization."""
+        self._register_buffers(self.token_map.device)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        token_mask: torch.Tensor | None = None,
+        sequence_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Hash the N-grams of a complete input sequence.
+
+        Args:
+            input_ids (torch.Tensor): Token IDs of shape ``[batch, sequence]``.
+            token_mask (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]``; ``False``
+                marks image or padding tokens and blocks all lookback through them.
+            sequence_ids (torch.Tensor | None): Document IDs of shape ``[batch, sequence]``, zero
+                for padding.
+
+        Returns:
+            torch.Tensor: Logical table rows of shape ``[batch, sequence, engram_layers,
+            hash_heads]``, where ``hash_heads`` orders the N-gram sizes from two up.
+        """
+        if input_ids.ndim != 2 or input_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Engram input_ids must be an int32/int64 tensor of shape [batch, sequence]")
+        compressed = self.token_map[input_ids.long()]
+        if token_mask is not None:
+            if token_mask.shape != input_ids.shape or token_mask.dtype != torch.bool:
+                raise ValueError("Engram token_mask must be bool with the same [batch, sequence] shape as input_ids")
+            compressed = torch.where(token_mask, compressed, -1)
+        batch, sequence = input_ids.shape
+        positions = torch.arange(sequence, device=input_ids.device).expand(batch, sequence)
+        if sequence_ids is not None and sequence_ids.shape != input_ids.shape:
+            raise ValueError("Engram sequence_ids must have shape [batch, sequence]")
+        blocked = torch.zeros_like(positions, dtype=torch.bool)
+        tokens = []
+        for shift in range(self.max_ngram_size):
+            source_positions = positions - shift
+            source = compressed.gather(1, source_positions.clamp_min(0))
+            blocked = blocked | (source_positions < 0) | (source == -1)
+            if sequence_ids is not None:
+                source_ids = sequence_ids.gather(1, source_positions.clamp_min(0))
+                blocked = blocked | (source_ids != sequence_ids) | (sequence_ids == 0)
+            tokens.append(torch.where(blocked, self.pad_id, source))
+        products = torch.stack(tokens, dim=-1).unsqueeze(2) * self.multipliers
+        rolling, hashes = products[..., 0], []
+        for shift in range(1, self.max_ngram_size):
+            rolling = torch.bitwise_xor(rolling, products[..., shift])
+            head_start = (shift - 1) * self.n_heads
+            hashes.append(rolling.unsqueeze(-1) % self.primes[:, head_start : head_start + self.n_heads])
+        return torch.cat(hashes, dim=-1) + self.offsets
+
+
+def shard_row_range(rank: int, num_embeddings: int, world_size: int) -> tuple[int, int]:
+    """Rows of an embedding table that one rank owns once the table is split by
+    rows.
+
+    The split is the one ``Shard(0)`` applies, which is ``torch.chunk``: the ranks take ``ceil`` of
+    the rows over the ranks each, and the last rank takes what is left.
+
+    Args:
+        rank (int): Rank inside the group that splits the table.
+        num_embeddings (int): Rows of the whole table.
+        world_size (int): Size of the group that splits the table.
+
+    Returns:
+        tuple[int, int]: The half-open range of the rows the rank owns. A rank outside the group,
+        or rows that do not reach every rank (with four rows over three ranks the last rank would
+        be left without a row), raises ``ValueError``.
+    """
+    if not 0 <= rank < world_size:
+        raise ValueError(f"Rank {rank} lies outside a group of {world_size} ranks")
+    rows_per_rank = -(-num_embeddings // world_size)
+    if (world_size - 1) * rows_per_rank >= num_embeddings:
+        raise ValueError(
+            f"An embedding table of {num_embeddings} rows cannot give a row to each of {world_size} ranks"
+        )
+    start = rank * rows_per_rank
+    return start, min(start + rows_per_rank, num_embeddings)
+
+
+class _OwnerShardedEmbedding(torch.autograd.Function):
+    """Look up rows of an embedding table that a group of ranks has split by
+    rows.
+
+    Every rank asks for the rows its own tokens need. The forward sends the row numbers to the owners, each owner
+    gathers the rows it was asked for, and the rows travel back. The backward routes the row gradients the same way and
+    leaves every owner the mean over the ranks, which is the reduction FSDP gives to the parameters it shards.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        weight: torch.Tensor,
+        rows: torch.Tensor,
+        rows_per_rank: int,
+        dtype: torch.dtype,
+        group: dist.ProcessGroup,
+    ) -> torch.Tensor:
+        world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+        requests = rows.reshape(-1).long()
+        owner = torch.div(requests, rows_per_rank, rounding_mode="floor").clamp_(max=world_size - 1)
+        # Rows grouped by owner; `order` puts the request of this rank's token at its place.
+        order = torch.argsort(owner, stable=True)
+        asked = torch.bincount(owner, minlength=world_size)
+        incoming = torch.empty_like(asked)
+        dist.all_to_all_single(incoming, asked, group=group)
+        asked_sizes, incoming_sizes = asked.tolist(), incoming.tolist()
+        incoming_rows = torch.empty(sum(incoming_sizes), dtype=torch.int64, device=rows.device)
+        dist.all_to_all_single(incoming_rows, requests[order], incoming_sizes, asked_sizes, group=group)
+        values = F.embedding(incoming_rows - rank * rows_per_rank, weight).to(dtype)
+        outgoing = torch.empty((requests.numel(), values.shape[1]), dtype=values.dtype, device=values.device)
+        dist.all_to_all_single(outgoing, values, asked_sizes, incoming_sizes, group=group)
+        looked_up = torch.empty_like(outgoing)
+        looked_up[order] = outgoing
+        ctx.save_for_backward(order, incoming_rows)
+        ctx.group = group
+        ctx.asked_sizes = asked_sizes
+        ctx.incoming_sizes = incoming_sizes
+        ctx.local_rows = rank * rows_per_rank
+        ctx.weight_shape = tuple(weight.shape)
+        ctx.weight_dtype = weight.dtype
+        return looked_up.reshape(*rows.shape, -1)
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
+        order, incoming_rows = ctx.saved_tensors
+        # Back to the asking rank, in the order it asked in: this rank sends `asked_sizes` rows to
+        # each rank and receives the gradients of the `incoming_sizes` rows each rank asked of it.
+        row_gradients = gradient.reshape(-1, gradient.shape[-1]).index_select(0, order)
+        row_gradients = row_gradients.to(ctx.weight_dtype)
+        owned = torch.empty(
+            (incoming_rows.numel(), row_gradients.shape[1]), dtype=ctx.weight_dtype, device=row_gradients.device
+        )
+        dist.all_to_all_single(owned, row_gradients, ctx.incoming_sizes, ctx.asked_sizes, group=ctx.group)
+        weight_gradient = torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=gradient.device).index_add_(
+            0, incoming_rows - ctx.local_rows, owned
+        )
+        weight_gradient.div_(dist.get_world_size(ctx.group))
+        return weight_gradient, None, None, None, None
+
+
+class EngramTable(nn.Module):
+    """One Engram embedding table.
+
+    Whole on every rank until :meth:`shard_rows` splits it by rows over a group of ranks.
+
+    Args:
+        num_embeddings (int): Logical rows of the table.
+        embedding_dim (int): Width of one row.
+    """
+
+    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+        super().__init__()
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
+        # Rows each rank of the group that splits the table takes; the whole table until then.
+        self.rows_per_rank = num_embeddings
+
+    @property
+    def is_sharded(self) -> bool:
+        """Whether the rows of the table are split over the ranks."""
+        weight = self.weight
+        return isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements)
+
+    def shard_rows(self, device_mesh: DeviceMesh, *, dtype: torch.dtype | None = None) -> None:
+        """Split the table by rows over ``device_mesh`` and keep the rows of
+        this rank.
+
+        The parameter becomes a ``Shard(0)`` DTensor on ``device_mesh``, split as :func:`shard_row_range`
+        splits. Whatever shards the model after that has to leave the parameter alone: nothing casts
+        it for the forward and nothing reduces its gradient.
+
+        Args:
+            device_mesh (DeviceMesh): One-dimensional mesh of the ranks that split the table.
+            dtype (torch.dtype | None): Storage dtype of a table that is not trained, which has no
+                master weights. A table that is trained keeps the dtype it has. Rows of the table
+                that do not reach every rank of the mesh raise ``ValueError``.
+        """
+        world_size = device_mesh.size()
+        start, end = shard_row_range(device_mesh.get_local_rank(), self.num_embeddings, world_size)
+        full = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        if dtype is not None and not self.weight.requires_grad:
+            full = full.to(dtype)
+        self.rows_per_rank = -(-self.num_embeddings // world_size)
+        self.register_parameter(
+            "weight",
+            nn.Parameter(
+                DTensor.from_local(
+                    # A copy, not a view: the parameter owns its rows and nothing of the rest.
+                    full[start:end].detach().clone(),
+                    device_mesh=device_mesh,
+                    placements=(Shard(0),),
+                    run_check=False,
+                    shape=(self.num_embeddings, self.embedding_dim),
+                    stride=(self.embedding_dim, 1),
+                ),
+                requires_grad=self.weight.requires_grad,
+            ),
+        )
+
+    def forward(self, rows: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Look up table rows.
+
+        Args:
+            rows (torch.Tensor): Logical row IDs of shape ``[...]``.
+            dtype (torch.dtype | None): Dtype of the activations the rows feed. A table that is
+                trained is stored in its master dtype and its rows are cast on the way out, as the
+                parameters FSDP manages are cast.
+
+        Returns:
+            torch.Tensor: Rows of shape ``[..., embedding_dim]``.
+        """
+        weight = self.weight
+        if isinstance(weight, DTensor) and any(is_sharded_placement(p) for p in weight.placements):
+            return _OwnerShardedEmbedding.apply(
+                weight.to_local(), rows, self.rows_per_rank, dtype or weight.dtype, weight.device_mesh.get_group()
+            )
+        return F.embedding(rows, materialize_full(weight, name="engram.embed")).to(dtype=dtype)
+
+
+def _engram_gate(
+    hidden_states: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    token_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Inject the normalized, signed-square-root-gated memory value into the
+    FP32 streams."""
+    hc_mult, hidden_size = q_weight.shape
+    key = key.float().unflatten(-1, (hc_mult, hidden_size))
+    hidden = hidden_states.float()
+    weights = q_weight.float() * k_weight.float()
+    rstd = torch.rsqrt(hidden.square().mean(-1) + eps) * torch.rsqrt(key.square().mean(-1) + eps)
+    dot = (hidden * weights * key).sum(-1) * rstd * hidden_size**-0.5
+    gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
+    if token_mask is not None:
+        gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
+    return (hidden + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden_states.dtype)
+
+
+class DeepseekV41Engram(nn.Module):
+    """Engram module of one decoder layer: a table read gated into every residual stream.
+
+    Args:
+        hidden_size (int): Model hidden size.
+        hc_mult (int): Number of residual streams the module writes into.
+        layer_idx (int): Decoder layer that owns the module; it must be listed in
+            ``config.layer_ids``.
+        config (EngramConfig): Engram configuration.
+        rms_norm_eps (float): Epsilon of the two RMS rescales of the gate.
+    """
+
+    def __init__(
+        self, hidden_size: int, hc_mult: int, *, layer_idx: int, config: EngramConfig, rms_norm_eps: float
+    ) -> None:
+        super().__init__()
+        self.layer_hash_index = config.layer_ids.index(layer_idx)
+        self.hidden_size = hidden_size
+        self.hc_mult = hc_mult
+        self.hash_heads = (config.max_ngram_size - 1) * config.n_heads
+        self.eps = rms_norm_eps
+        self.embed = EngramTable(config.num_embeddings[self.layer_hash_index], config.head_dim)
+        self.wkv = build_linear(self.hash_heads * config.head_dim, hidden_size * (hc_mult + 1), bias=False)
+        self.q_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
+        self.k_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
+
+    def init_weights(self) -> None:
+        """Start from unit branch-normalization weights."""
+        init_params(self.q_weight, nn.init.ones_)
+        init_params(self.k_weight, nn.init.ones_)
+
+    def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
+        """The row blocks Muon is to treat as separate matrices.
+
+        ``wkv`` reads the same concatenated hash-head rows into a key for every stream and one
+        value; taken whole, Muon would orthogonalize the streams' keys against one another.
+
+        Returns:
+            dict[nn.Parameter, tuple[int, ...]]: ``wkv`` with one block of ``hidden_size`` rows
+            per stream key and one for the value.
+        """
+        return {cast(nn.Parameter, self.wkv.weight): (self.hidden_size,) * (self.hc_mult + 1)}
+
+    def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
+        """The parameters that take AdamW although they are stored in two
+        dimensions.
+
+        Returns:
+            tuple[nn.Parameter, ...]: The table, which is a lookup like the embeddings, and the
+            two gains, which scale the streams channel by channel.
+        """
+        return self.embed.weight, self.q_weight, self.k_weight
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        hash_ids: torch.Tensor,
+        *,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Add the gated memory residual to every stream.
+
+        Args:
+            hidden_states (torch.Tensor): Residual streams of shape ``[batch, sequence, hc_mult,
+                hidden_size]``.
+            hash_ids (torch.Tensor): Logical rows of this layer's table, shape ``[batch, sequence,
+                hash_heads]``.
+            token_mask (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]``;
+                ``False`` for positions that must stay unchanged.
+
+        Returns:
+            torch.Tensor: Tensor of shape ``[batch, sequence, hc_mult, hidden_size]`` in the input
+            dtype. A shape that does not match the module raises ``ValueError``.
+        """
+        if hidden_states.ndim != 4 or hidden_states.shape[-2:] != (self.hc_mult, self.hidden_size):
+            raise ValueError("Engram hidden_states must have shape [batch, sequence, hc_mult, hidden_size]")
+        if hash_ids.shape != (*hidden_states.shape[:2], self.hash_heads):
+            raise ValueError("Engram hash_ids must have shape [batch, sequence, hash_heads] matching hidden_states")
+        embeddings = self.embed(hash_ids, dtype=hidden_states.dtype).flatten(-2)
+        key, value = self.wkv(embeddings).split((self.hc_mult * self.hidden_size, self.hidden_size), dim=-1)
+        # Expert parallelism replicates the parameters on its mesh; the activations stay plain.
+        q_weight = materialize_full(self.q_weight, name="engram.q_weight")
+        k_weight = materialize_full(self.k_weight, name="engram.k_weight")
+        return _engram_gate(hidden_states, key, value, q_weight, k_weight, self.eps, token_mask)
