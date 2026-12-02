@@ -383,8 +383,9 @@ class TestMultimodalToolImages:
 
     @pytest.mark.parametrize("model_family", ["glm53", "qwen35_vl"])
     @pytest.mark.parametrize("argument", ["idx", "page"])
+    @pytest.mark.parametrize("image_result", ["single", "list_one", "list_three"])
     def test_image_tool_expands_train_tokens_and_aligns_with_train_batch(
-        self, model_family: str, argument: str
+        self, model_family: str, argument: str, image_result: str
     ) -> None:
         # 验证图片工具返回在 train 空间展开 N 个 token、rollout 保持单占位符，且 mm_info 与 TrainBatch 对齐
         tok = _FakeTokenizer()
@@ -410,8 +411,11 @@ class TestMultimodalToolImages:
                 (turn2_ids, [-0.2] * len(turn2_ids), "stop"),
             ]
         )
-        uri = _make_png_data_uri()
-        executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=uri)})
+        uris = [_make_png_data_uri((255, 0, 0))]
+        if image_result == "list_three":
+            uris += [_make_png_data_uri((0, 0, 255)), _make_png_data_uri((255, 255, 0))]
+        image_data = uris[0] if image_result == "single" else uris
+        executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=image_data)})
         loop = _build_loop(tok, proc, ctl, executor, max_turns=4, model_family=model_family)
 
         prompt_rollout = tok.encode(image_rollout + "q")
@@ -456,20 +460,29 @@ class TestMultimodalToolImages:
             assert proc.image_processor.kwargs == {"min_image_tokens": 4, "max_image_tokens": 16}
         else:
             assert proc.image_processor.kwargs == {"size": {"shortest_edge": 4096, "longest_edge": 16384}}
-        # 第二轮发给推理引擎的 rollout tokens 应包含 2 个单占位符（1 prompt + 1 tool），且携带 2 张 image_data
-        assert ctl.generate.seen_states[1].tokens.count(img_id) == 2
-        assert len(ctl.generate.seen_states[1].extra_fields["image_data"]) == 2
-        # train 空间应展开为 4 个 image token（2 prompt + 2 tool）
-        assert out.input_ids is not None and out.input_ids.count(img_id) == 4
+        image_count = 1 + len(uris)
+        assert ctl.generate.seen_states[1].extra_fields["image_data"] == state.extra_fields["image_data"] + uris
+        wrapper_start = len(prompt_train) + len(turn1_ids)
+        wrapper_end = len(out.input_ids) - len(turn2_ids)
+        assert out.labels[wrapper_start:wrapper_end] == [-100] * (wrapper_end - wrapper_start)
+        wrapper_text = tok.decode(ctl.generate.seen_states[1].tokens)
+        assert wrapper_text.count("<tool_response>") == 1
+        assert wrapper_text.count("</tool_response>") == 1
+        # 每张图在 rollout 空间占一个 token，训练空间展开为两个 token。
+        assert ctl.generate.seen_states[1].tokens.count(img_id) == image_count
+        assert len(ctl.generate.seen_states[1].extra_fields["image_data"]) == image_count
+
+        assert out.input_ids is not None and out.input_ids.count(img_id) == 2 * image_count
         assert out.mm_info is not None
-        assert out.mm_info["pixel_values"].shape == (16, 3)
-        assert out.mm_info["image_grid_thw"].shape == (2, 3)
-        # num_img_tokens 记录合并前 patch 数（grid.prod），两张图各为 8
-        assert out.mm_info["num_img_tokens"] == [8, 8]
-        expected_image = {"tool": "render", "arguments": {argument: "1"}, "image_data": uri}
+        assert out.mm_info["pixel_values"].shape == (8 * image_count, 3)
+        assert out.mm_info["image_grid_thw"].shape == (image_count, 3)
+        # num_img_tokens 记录合并前 patch 数（grid.prod）。
+        assert out.mm_info["num_img_tokens"] == [8] * image_count
+        expected_images = [{"tool": "render", "arguments": {argument: "1"}, "image_data": uri} for uri in uris]
         if argument == "page":
-            expected_image["page"] = "1"
-        assert out.extra_fields["agent_tool_images"] == [expected_image]
+            for image in expected_images:
+                image["page"] = "1"
+        assert out.extra_fields["agent_tool_images"] == expected_images
         # 端到端通过 TrainBatch.materialize，验证 PR #2346 全序列契约逐位透传
         batch = TrainBatch(
             [out],
@@ -483,11 +496,11 @@ class TestMultimodalToolImages:
         )
         batch.set_advantages([1.0])
         packed = batch.materialize((0,)).full_data
-        assert packed["seq_ctx"].num_img_tokens == [[8, 8]]
+        assert packed["seq_ctx"].num_img_tokens == [[8] * image_count]
         if model_family == "glm53":
-            # GLM 记录全序列 mm_token_type_ids：4 个 image token，且与 TrainBatch 逐位一致
+            # GLM 全序列模态标记与 TrainBatch 逐位一致。
             assert out.mm_info["mm_token_type_ids"].shape == (1, len(out.input_ids) - 1)
-            assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 4
+            assert int((out.mm_info["mm_token_type_ids"] == 1).sum()) == 2 * image_count
             assert packed["seq_ctx"].mm_token_type_ids.tolist() == out.mm_info["mm_token_type_ids"].tolist()
         else:
             # Qwen 不产出 mm_token_type_ids，materialize 后该字段仍为空
@@ -501,6 +514,47 @@ class TestMultimodalToolImages:
                 image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
             )
             torch.testing.assert_close(packed["seq_ctx"].position_ids, expected)
+
+    @pytest.mark.parametrize("images", [None, [], 7, [None]])
+    def test_empty_or_invalid_image_results(self, images) -> None:
+        tok = _FakeTokenizer()
+        call = tok.encode("<tool_call>render</tool_call>")
+        answer = tok.encode("answer")
+        ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.1] * len(answer), "stop")])
+        executor = _RecordingToolExecutor({"render": ToolResult(text="text", image_data=images)})
+        loop = _build_loop(tok, None, ctl, executor)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        if images is None or images == []:
+            assert out.status == Status.COMPLETED
+            assert "agent_tool_images" not in out.extra_fields
+            assert "image_data" not in ctl.generate.seen_states[1].extra_fields
+        else:
+            assert out.status == Status.FAILED
+            assert "image_data must be" in out.error_msg
+        assert executor.closed
+
+    def test_multiple_images_share_the_total_token_budget(self) -> None:
+        from xtuner.v1.rl.agent_loop.multi_turn_tool_agent_loop import _MIN_TURN_TOKENS
+
+        tok = _FakeTokenizer()
+        proc = _FakeProcessor(image_token_id=tok.convert_tokens_to_ids("<|image|>"))
+        call = tok.encode("<tool_call>render</tool_call>")
+        answer = tok.encode("answer")
+        uri = _make_png_data_uri()
+        budget = None
+        for count in (1, 3):
+            ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.1] * len(answer), "stop")])
+            executor = _RecordingToolExecutor({"render": ToolResult(text="img:", image_data=[uri] * count)})
+            loop = _build_loop(tok, proc, ctl, executor, max_total_tokens=budget)
+            out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+            if count == 1:
+                assert out.status == Status.COMPLETED
+                budget = len(out.input_ids) - len(answer) + _MIN_TURN_TOKENS
+            else:
+                assert out.status == Status.FAILED
+                assert "tool wrapper" in out.error_msg and "exceeds max_total_tokens" in out.error_msg
+                assert len(ctl.generate.seen_states) == 1
+            assert executor.closed
 
     def test_image_tool_merges_ray_object_ref_pixel_values(self) -> None:
         # 验证 base pixel_values 为 RayObjectRef 时，能先 ray.get 合并再通过 put_to_ray 回存
@@ -644,3 +698,120 @@ class TestTurnAndTokenGuards:
         assert executor.calls == [("ping", {"id": "1"})]
         assert out.extra_fields["agent_forced_tool_calls"] == 1
         assert out.extra_fields["agent_tool_calls"] == 1
+
+
+class TestAsyncToolExecution:
+    @pytest.mark.parametrize("failure", [False, True])
+    def test_async_execution_and_cleanup(self, failure) -> None:
+        tok = _FakeTokenizer()
+        call, answer = tok.encode("<tool_call>lookup</tool_call>"), tok.encode("answer")
+        ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop"), (answer, [-0.2] * len(answer), "stop")])
+
+        class Tools:
+            closed = False
+            calls = []
+
+            async def acall(self, name, args):
+                self.calls.append(name)
+                await asyncio.sleep(0)
+                if failure:
+                    raise OSError("tool transport failed")
+                return ToolResult("found")
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                self.closed = True
+
+        tools = Tools()
+        loop = _build_loop(tok, None, ctl, tools)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == (Status.FAILED if failure else Status.COMPLETED)
+        assert tools.calls == ["lookup"] and tools.closed
+
+    @pytest.mark.parametrize("cancel_during_close", [False, True])
+    def test_cancellation_waits_for_cleanup(self, cancel_during_close) -> None:
+        async def run():
+            tok = _FakeTokenizer()
+            call = tok.encode("<tool_call>lookup</tool_call>")
+            ctl = _FakeRolloutCtl([(call, [-0.1] * len(call), "stop")])
+            entered, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            class Tools:
+                closed = False
+
+                async def acall(self, name, args):
+                    entered.set()
+                    await asyncio.Event().wait()
+
+                async def aclose(self):
+                    closing.set()
+                    await release.wait()
+                    self.closed = True
+
+            tools = Tools()
+            loop = _build_loop(tok, None, ctl, tools)
+            task = asyncio.create_task(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), 5)
+            if cancel_during_close:
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not tools.closed
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert tools.closed
+
+        asyncio.run(run())
+
+
+class TestMultipleToolCalls:
+    @pytest.mark.parametrize("family", ["glm53", "qwen35_vl"])
+    def test_calls_execute_in_order_with_one_observation_round(self, family):
+        tok = _FakeTokenizer()
+        img_id = tok.convert_tokens_to_ids("<|image|>" if family == "glm53" else "<|image_pad|>")
+
+        def call(name):
+            return (
+                f"<tool_call>{name}</tool_call>"
+                if family == "glm53"
+                else f'<tool_call>{{"name":"{name}"}}</tool_call>'
+            )
+
+        first = tok.encode("<think>" + call("pretend") + "</think>" + call("set") + call("get") + "trailing")
+        answer = tok.encode("answer")
+        ctl = _FakeRolloutCtl([(first, [-0.1] * len(first), "stop"), (answer, [-0.2] * len(answer), "stop")])
+        uri = _make_png_data_uri()
+
+        class Tools:
+            calls = []
+            closed = False
+
+            def call(self, name, args):
+                self.calls.append(name)
+                if name == "set":
+                    self.value = 4
+                    return ToolResult("4", image_data=[uri, uri])
+                assert name == "get" and self.value == 4
+                return ToolResult("5", image_data=uri)
+
+            def close(self):
+                self.closed = True
+
+        tools = Tools()
+        loop = _build_loop(tok, _FakeProcessor(img_id), ctl, tools, model_family=family, strict_think_tool_parse=True)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == Status.COMPLETED, out.error_msg
+        assert tools.calls == ["set", "get"] and tools.closed
+        assert out.extra_fields["agent_tool_calls"] == 2
+        request = tok.decode(ctl.generate.seen_states[1].tokens)
+        assert "trailing" not in request
+        assert request.count("<tool_response>") == request.count("</tool_response>") == 2
+        assert request.count("<|assistant|>" if family == "glm53" else "<|im_start|>assistant") == 1
+        assert request.count("<|observation|>" if family == "glm53" else "<|im_start|>user") == 1
+        assert ctl.generate.seen_states[1].extra_fields["image_data"] == [uri] * 3
+        assert len(out.extra_fields["agent_tool_images"]) == 3
+        assert out.mm_info["image_grid_thw"].shape == (3, 3)
+        generated = tok.encode("<think>" + call("pretend") + "</think>" + call("set") + call("get"))
+        assert [x for x in out.labels if x != -100] == generated + answer

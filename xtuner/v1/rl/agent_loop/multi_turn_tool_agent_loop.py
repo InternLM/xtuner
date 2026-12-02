@@ -23,6 +23,7 @@ Design:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -31,7 +32,7 @@ import uuid
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 import ray
@@ -54,12 +55,12 @@ class ToolResult:
 
     Args:
         text (str): Text returned to the policy.
-        image_data (str | None): Optional canonical image data URI
-            (``data:image/<subtype>;base64,<payload>``).
+        image_data (str | list[str] | None): Optional canonical image data URI
+            or ordered list of URIs (``data:image/<subtype>;base64,<payload>``).
     """
 
     text: str
-    image_data: str | None = None
+    image_data: str | list[str] | None = None
 
 
 class ToolExecutor(Protocol):
@@ -70,7 +71,38 @@ class ToolExecutor(Protocol):
     def close(self) -> None: ...
 
 
-ToolExecutorFactory = Callable[[RolloutState], ToolExecutor]
+@runtime_checkable
+class AsyncToolExecutor(Protocol):
+    """Asynchronous tool execution with per-sample resource cleanup."""
+
+    async def acall(self, name: str, arguments: dict[str, str]) -> ToolResult: ...
+
+    async def aclose(self) -> None: ...
+
+
+ToolExecutorFactory = Callable[[RolloutState], ToolExecutor | AsyncToolExecutor]
+
+
+async def _close_tool_executor(tools: ToolExecutor | AsyncToolExecutor) -> None:
+    if not isinstance(tools, AsyncToolExecutor):
+        tools.close()
+        return
+    closing = asyncio.create_task(tools.aclose())
+    cancelled = False
+    try:
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                if closing.cancelled():
+                    raise
+                cancelled = True
+        closing.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 ToolCallParser = Callable[[str], tuple[str, dict[str, str]] | None]
 
 TOOL_CALL_RE = re.compile(
@@ -79,6 +111,7 @@ TOOL_CALL_RE = re.compile(
 )
 ARG_RE = re.compile(r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>", re.S)
 QWEN_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.S)
 FORCE_CALL_RE = re.compile(r"^([A-Za-z_]\w*)\(([^)]*)\)$")
 
 FINAL_TURN_WRAPUP_NOTE = (
@@ -125,6 +158,7 @@ class _FormatProfile:
     img_wrap_suffix: str
     image_markup: str
     has_mm_flags: bool
+    tool_separator: str
     parser: ToolCallParser
 
 
@@ -137,16 +171,18 @@ PROFILES: dict[str, _FormatProfile] = {
         img_wrap_suffix="<|end_of_image|></tool_response><|assistant|><think>",
         image_markup="<|begin_of_image|><|image|><|end_of_image|>",
         has_mm_flags=True,
+        tool_separator="",
         parser=parse_tool_call,
     ),
     "qwen35_vl": _FormatProfile(
         name="qwen35_vl",
         stop_token="<|im_end|>",
-        tool_wrap="<|im_end|>\n<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+        tool_wrap="<|im_end|>\n<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
         img_wrap_prefix="<|im_end|>\n<|im_start|>user\n<tool_response>\n{}\n<|vision_start|>",
-        img_wrap_suffix="<|vision_end|>\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+        img_wrap_suffix="<|vision_end|>\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
         image_markup="<|vision_start|><|image_pad|><|vision_end|>",
         has_mm_flags=False,
+        tool_separator="\n",
         parser=parse_qwen_tool_call,
     ),
 }
@@ -430,7 +466,7 @@ class MultiTurnToolAgentLoop(AgentLoop):
 
     def _parse_turn_output(
         self, turn_state: RolloutState, buf: _TrajectoryBuffer, turn: int
-    ) -> tuple[list[int], list[float], tuple[str, dict[str, str]] | None]:
+    ) -> tuple[list[int], list[float], list[tuple[str, dict[str, str]]]]:
         gen_ids = list(turn_state.response_ids or [])
         gen_logprobs = list(turn_state.logprobs or [])
         if len(gen_logprobs) != len(gen_ids) or any(not math.isfinite(value) for value in gen_logprobs):
@@ -441,65 +477,105 @@ class MultiTurnToolAgentLoop(AgentLoop):
         if not gen_ids:
             raise ValueError(f"turn {turn}: empty generation")
 
-        call: tuple[str, dict[str, str]] | None = None
+        start = 0
         if self.strict_think_tool_parse and self._think_start_id is not None and self._think_end_id is not None:
-            in_think = (self._think_start_id in buf.cumulative[-3:]) or (self._think_start_id in gen_ids[:3])
-            if in_think and self._think_end_id not in gen_ids:
-                post_think_start = len(gen_ids)
-            elif self._think_end_id in gen_ids:
-                post_think_start = gen_ids.index(self._think_end_id) + 1
-                call = self._parse(self.tokenizer.decode(gen_ids[post_think_start:], skip_special_tokens=False))
-            else:
-                post_think_start = 0
-                call = self._parse(self.tokenizer.decode(gen_ids, skip_special_tokens=False))
-            if call is not None and self._tool_end_id is not None and self._tool_end_id in gen_ids[post_think_start:]:
-                cut = post_think_start + gen_ids[post_think_start:].index(self._tool_end_id) + 1
-                gen_ids = gen_ids[:cut]
-                gen_logprobs = gen_logprobs[:cut]
-        else:
-            call = self._parse(self.tokenizer.decode(gen_ids, skip_special_tokens=False))
-
-        if call is None and buf.forced_queue:
-            call = buf.forced_queue.pop(0)
+            in_think = self._think_start_id in buf.cumulative[-3:] or self._think_start_id in gen_ids[:3]
+            if self._think_end_id in gen_ids:
+                start = gen_ids.index(self._think_end_id) + 1
+            elif in_think:
+                start = len(gen_ids)
+        text = self.tokenizer.decode(gen_ids[start:], skip_special_tokens=False)
+        calls = []
+        last_end = 0
+        for match in TOOL_CALL_BLOCK_RE.finditer(text):
+            call = self._parse(match.group())
+            if call is not None:
+                calls.append(call)
+                last_end = match.end()
+        if calls and self.strict_think_tool_parse and self._tool_end_id is not None:
+            closers = text[:last_end].count("</tool_call>")
+            for index in range(start, len(gen_ids)):
+                if gen_ids[index] == self._tool_end_id:
+                    closers -= 1
+                    if closers == 0:
+                        gen_ids, gen_logprobs = gen_ids[: index + 1], gen_logprobs[: index + 1]
+                        break
+        if not calls and buf.forced_queue:
+            calls.append(buf.forced_queue.pop(0))
             buf.n_forced += 1
             self.logger.info(
                 f"[MultiTurnToolAgentLoop] rollout_id={turn_state.rollout_id} turn {turn}: "
-                f"no parseable tool call, force-injecting {call[0]}({call[1]})"
+                f"no parseable tool call, force-injecting {calls[0][0]}({calls[0][1]})"
             )
-        return gen_ids, gen_logprobs, call
+        return gen_ids, gen_logprobs, calls
 
     def _append_tool_result(
-        self, buf: _TrajectoryBuffer, name: str, args: dict[str, str], result: ToolResult, turn: int
+        self,
+        buf: _TrajectoryBuffer,
+        name: str,
+        args: dict[str, str],
+        result: ToolResult,
+        turn: int,
+        *,
+        first_in_turn: bool = True,
+        last_in_turn: bool = True,
     ) -> None:
         tool_text = result.text
-        if self.final_turn_hint and turn == self.max_turns - 1:
+        if self.final_turn_hint and turn == self.max_turns - 1 and last_in_turn:
             tool_text = tool_text + FINAL_TURN_WRAPUP_NOTE
 
-        if result.image_data is not None:
+        images = result.image_data
+        if images is None:
+            images = []
+        elif isinstance(images, str):
+            images = [images]
+        if not isinstance(images, list) or any(not isinstance(image, str) for image in images):
+            raise TypeError("tool image_data must be a data URI string, a list of strings, or None")
+        prefix = self._fmt.img_wrap_prefix.format(tool_text) if images else self._fmt.tool_wrap.format(tool_text)
+        suffix = self._fmt.img_wrap_suffix if images else ""
+        role_start = self._fmt.tool_wrap.split("<tool_response>")[0]
+        role_end = self._fmt.tool_wrap.split("</tool_response>")[1]
+        if not first_in_turn:
+            prefix = self._fmt.tool_separator + prefix.removeprefix(role_start)
+        if not last_in_turn:
+            if images:
+                suffix = suffix.removesuffix(role_end)
+            else:
+                prefix = prefix.removesuffix(role_end)
+        prefix_ids = self.tokenizer.encode(prefix, add_special_tokens=False)
+        suffix_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
+        wrapper_ids = list(prefix_ids)
+        rollout_wrapper_ids = list(prefix_ids)
+        flags = [0] * len(prefix_ids)
+        if images:
             if self.processor is None or self._image_token_id is None or self._merge_unit is None:
                 raise RuntimeError("Tool returned image_data but this model checkpoint has no vision processor")
-            pixel_values, grid, num_tokens = process_tool_image(
-                self.processor, self._merge_unit, result.image_data, buf.image_processor_kwargs
-            )
-            prefix_ids = self.tokenizer.encode(self._fmt.img_wrap_prefix.format(tool_text), add_special_tokens=False)
-            suffix_ids = self.tokenizer.encode(self._fmt.img_wrap_suffix, add_special_tokens=False)
-            wrapper_ids = prefix_ids + [self._image_token_id] * num_tokens + suffix_ids
-            rollout_wrapper_ids = prefix_ids + [self._image_token_id] + suffix_ids
-            flags = [0] * len(prefix_ids) + [1] * num_tokens + [0] * len(suffix_ids)
-            self._check_wrapper_budget(buf, len(wrapper_ids), turn)
-            buf.tail_pixels.append(pixel_values)
-            buf.tail_grids.append(grid)
-            # Match dataset statistics: count patches before spatial merging.
-            buf.tail_num_tokens.append(int(np.prod(grid)))
-            image_record = {"tool": name, "arguments": dict(args), "image_data": result.image_data}
-            if "page" in args:
-                image_record["page"] = args["page"]
-            buf.tool_images.append(image_record)
-        else:
-            wrapper_ids = self.tokenizer.encode(self._fmt.tool_wrap.format(tool_text), add_special_tokens=False)
-            rollout_wrapper_ids = wrapper_ids
-            flags = [0] * len(wrapper_ids)
-            self._check_wrapper_budget(buf, len(wrapper_ids), turn)
+            markup_ids = self.tokenizer.encode(self._fmt.image_markup, add_special_tokens=False)
+            image_index = markup_ids.index(self._image_token_id)
+            # Close the preceding image and open the next within the same tool response.
+            separator_ids = markup_ids[image_index + 1 :] + markup_ids[:image_index]
+            for index, image in enumerate(images):
+                if index:
+                    wrapper_ids.extend(separator_ids)
+                    rollout_wrapper_ids.extend(separator_ids)
+                    flags.extend([0] * len(separator_ids))
+                pixel_values, grid, num_tokens = process_tool_image(
+                    self.processor, self._merge_unit, image, buf.image_processor_kwargs
+                )
+                wrapper_ids.extend([self._image_token_id] * num_tokens)
+                rollout_wrapper_ids.append(self._image_token_id)
+                flags.extend([1] * num_tokens)
+                buf.tail_pixels.append(pixel_values)
+                buf.tail_grids.append(grid)
+                buf.tail_num_tokens.append(int(np.prod(grid)))
+                image_record = {"tool": name, "arguments": dict(args), "image_data": image}
+                if "page" in args:
+                    image_record["page"] = args["page"]
+                buf.tool_images.append(image_record)
+        wrapper_ids.extend(suffix_ids)
+        rollout_wrapper_ids.extend(suffix_ids)
+        flags.extend([0] * len(suffix_ids))
+        self._check_wrapper_budget(buf, len(wrapper_ids), turn)
         buf.append_wrapper(wrapper_ids, rollout_wrapper_ids, flags)
 
     def _check_wrapper_budget(self, buf: _TrajectoryBuffer, wrapper_len: int, turn: int) -> None:
@@ -587,16 +663,29 @@ class MultiTurnToolAgentLoop(AgentLoop):
                 if buf.last_finish_reason == "length":
                     buf.n_truncated_turns += 1
 
-                gen_ids, gen_logprobs, call = self._parse_turn_output(turn_state, buf, turn)
+                gen_ids, gen_logprobs, calls = self._parse_turn_output(turn_state, buf, turn)
                 buf.append_generation(gen_ids, gen_logprobs)
-                if call is None:
+                if not calls:
                     buf.final_text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
                     break
                 if turn == self.max_turns:
                     break
-                name, args = call
-                buf.n_tool_calls += 1
-                self._append_tool_result(buf, name, args, tools.call(name, args), turn)
+                for index, (name, args) in enumerate(calls):
+                    buf.n_tool_calls += 1
+                    result = (
+                        await tools.acall(name, args)
+                        if isinstance(tools, AsyncToolExecutor)
+                        else tools.call(name, args)
+                    )
+                    self._append_tool_result(
+                        buf,
+                        name,
+                        args,
+                        result,
+                        turn,
+                        first_in_turn=index == 0,
+                        last_in_turn=index == len(calls) - 1,
+                    )
 
             if not buf.final_text:
                 return self._fail(state, f"no final answer within {self.max_turns} turns")
@@ -607,7 +696,7 @@ class MultiTurnToolAgentLoop(AgentLoop):
             )
             return self._fail(state, f"{type(exc).__name__}: {exc}")
         finally:
-            tools.close()
+            await _close_tool_executor(tools)
 
         if self.judger is not None and not self.enable_batch_judge:
             state = await self.run_judger(state)
