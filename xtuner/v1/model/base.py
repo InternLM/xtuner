@@ -45,7 +45,7 @@ from xtuner.v1.float8.fsdp_utils import (
     WeightWithDynamicTilewiseFloat8CastTensor,
 )
 from xtuner.v1.loss import BaseLossConfig, BaseLossContext, CELossConfig
-from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
+from xtuner.v1.module.attention import CSA2Config, GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
 from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0, profile_time_and_memory
 from xtuner.v1.utils.compile import MaybeCompile, is_compiled_function, maybe_compile
@@ -280,7 +280,7 @@ class TransformerConfig(XTunerBaseModelConfig):
     rms_norm_eps: Annotated[float, Parameter(group="model")]
     rms_norm_type: Annotated[Literal["default", "zero_centered"], Parameter(group="model")] = "default"
     hidden_act: Annotated[str, Parameter(group="model")]  # key defined in `transformers.activations.ACT2CLS`
-    attention: MLAConfig | MHAConfig
+    attention: MLAConfig | MHAConfig | CSA2Config
     linear_attention: Annotated[GatedDeltaNetConfig | KDAConfig | None, Parameter(group="model")] = None
     mlp_bias: Annotated[bool, Parameter(group="model")] = False
     tie_word_embeddings: Annotated[bool, Parameter(group="model")] = False
@@ -1082,6 +1082,9 @@ class BaseModel(nn.Module):
 
             traverse(target)
 
+        # Parameters the model shards itself, on a mesh of their own.
+        ignored_params |= self._fsdp_ignored_params(target)
+
         fully_shard(
             target,
             mesh=mesh,
@@ -1092,6 +1095,22 @@ class BaseModel(nn.Module):
             offload_policy=offload_policy,
             ignored_params=ignored_params if ignored_params else None,
         )
+
+    def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
+        """Parameters inside ``module`` that ``fully_shard`` leaves to the
+        model.
+
+        The FP32 parameters pinned by the precision policy are excluded by the caller. This hook
+        is for a model that shards a parameter on a mesh of its own and reads the local shard
+        itself: FSDP must neither shard it again nor cast it for the forward.
+
+        Args:
+            module (nn.Module): Module about to be passed to ``fully_shard``.
+
+        Returns:
+            set[nn.Parameter]: Parameters to add to ``ignored_params``.
+        """
+        return set()
 
     def save_hf(self, hf_dir: Path | str, save_dtype: torch.dtype = torch.bfloat16, safetensors_prefix: str = "model"):
         # Save may be called without `fully_shard`; refresh from the current runtime layout.
