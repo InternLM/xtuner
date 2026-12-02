@@ -5,7 +5,6 @@ import json
 from typing import Any, TypedDict
 
 
-
 class TraceRecord(TypedDict):
     messages: list[dict[str, Any]]
     tools: Any

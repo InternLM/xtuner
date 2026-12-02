@@ -117,19 +117,27 @@ class MiniSweHarness(HarnessAdapter):
 def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
     """受控子进程内调用真实 mini-swe-agent；仅显式配置了 tool_user 时按需降权执行工具命令。"""
     from minisweagent.agents.default import DefaultAgent
-    from minisweagent.environments import get_environment
+    from minisweagent.environments import get_environment_class
     from minisweagent.models import get_model_class
 
+    from .mini_swe_env import MiniSweEnvironment
+
     cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
+    env_cfg = dict(cfg["environment"])
+    env_spec = env_cfg.pop("environment_class", "mini_agent.harnesses.mini_swe_env.MiniSweEnvironment")
+    if not isinstance(env_spec, str):
+        raise ValueError("environment_class must be an import path or mini-swe environment name")
+    env_class = get_environment_class(env_spec)
+    # Even an empty tool_env is a complete baseline, not permission to inherit the SDK environment.
+    if not isinstance(env_class, type) or not issubclass(env_class, MiniSweEnvironment):
+        raise ValueError("environment_class must subclass MiniSweEnvironment to honor tool_user and tool_env")
+    env = env_class(**{**env_cfg, "tool_user": cfg["tool_user"], "tool_env": cfg["tool_env"]})
+
     model_cfg = dict(cfg["model"])
     model_class = model_cfg.pop("model_class", "litellm")
     if not isinstance(model_class, str):
         raise ValueError("model_class must be an import path or mini-swe model name")
     model = get_model_class(str(model_cfg["model_name"]), model_class)(**model_cfg)
-    env = get_environment(
-        {**cfg["environment"], "tool_user": cfg["tool_user"], "tool_env": cfg["tool_env"]},
-        default_type="mini_agent.harnesses.mini_swe_env.MiniSweEnvironment",
-    )
 
     agent: DefaultAgent = DefaultAgent(model, env, **cfg["agent"])
     run_res: _MiniSweRunResult = {"exit_status": "Error", "submission": None}

@@ -15,8 +15,8 @@ from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
 from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
-from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
+from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.mini_agent_loop.attempt import (
     AttemptCtx,

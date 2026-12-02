@@ -3,9 +3,9 @@
 import asyncio
 import base64
 import io
-from uuid import uuid4
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 import ray
@@ -23,8 +23,14 @@ from xtuner.v1.rl.trainer.train_batch import get_train_seq_ctx, resolve_mm_input
 
 @pytest.fixture(scope="module")
 def cpu_ray():
-    ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False,
-             _temp_dir="/tmp/ray-native-images-" + uuid4().hex[:8], log_to_driver=False)
+    ray.init(
+        address="local",
+        num_cpus=1,
+        num_gpus=0,
+        include_dashboard=False,
+        _temp_dir="/tmp/ray-native-images-" + uuid4().hex[:8],
+        log_to_driver=False,
+    )
     yield
     ray.shutdown()
 
