@@ -139,7 +139,7 @@ class _FakeGenerateHandle:
         resp_ids, logprobs, finish_reason = self._turns.pop(0)
         out = state.model_copy(deep=False)
         out.response_ids = list(resp_ids)
-        out.logprobs = list(logprobs)
+        out.logprobs = None if logprobs is None else list(logprobs)
         out.status = Status.COMPLETED
         out.finish_reason = finish_reason
         return out
@@ -292,6 +292,28 @@ class TestMultiTurnExecution:
         assert judger.called_rollout_ids == [7]
         assert out.reward == {"score": 1.0}
 
+    @pytest.mark.parametrize("probabilities", [None, [], [-0.1], [-0.1] * 3, [float("nan")] * 2, [float("inf")] * 2])
+    def test_invalid_generation_probabilities_fail(self, probabilities) -> None:
+        tok = _FakeTokenizer()
+        ctl = _FakeRolloutCtl([(tok.encode("ok"), probabilities, "stop")])
+        executor = _RecordingToolExecutor({})
+        loop = _build_loop(tok, None, ctl, executor)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == Status.FAILED
+        assert "logprobs" in out.error_msg
+        assert executor.closed
+
+    @pytest.mark.parametrize("reason", ["abort", " ABORTED ", "cancelled", "canceled", "timeout", "error"])
+    def test_failed_engine_finish_reason_is_not_a_success(self, reason) -> None:
+        tok = _FakeTokenizer()
+        ctl = _FakeRolloutCtl([(tok.encode("ok"), [-0.1] * 2, reason)])
+        executor = _RecordingToolExecutor({})
+        loop = _build_loop(tok, None, ctl, executor)
+        out = asyncio.run(loop.generate_sample(RolloutState(message=[], prompt_ids=tok.encode("q"))))
+        assert out.status == Status.FAILED
+        assert "engine stopped" in out.error_msg
+        assert executor.closed
+
     def test_stop_token_only_generation_fails_cleanly(self) -> None:
         # 验证模型仅输出单个停止符时，剥离后判定为空生成并标记 FAILED
         tok = _FakeTokenizer()
@@ -417,7 +439,9 @@ class TestMultimodalToolImages:
             stub.get_vision_position_ids = MethodType(Qwen3_5MoeModel.get_vision_position_ids, stub)
             prompt_tensor = torch.tensor([prompt_train])
             prompt_positions, _ = Qwen3_5MoeModel.get_rope_index(
-                stub, input_ids=prompt_tensor, mm_token_type_ids=(prompt_tensor == img_id).long(),
+                stub,
+                input_ids=prompt_tensor,
+                mm_token_type_ids=(prompt_tensor == img_id).long(),
                 image_grid_thw=torch.as_tensor(state.mm_info["image_grid_thw"]),
             )
             state.position_ids = prompt_positions.numpy()
@@ -463,7 +487,9 @@ class TestMultimodalToolImages:
             assert packed["seq_ctx"].mm_token_type_ids is None
             ids = torch.tensor([out.input_ids[:-1]])
             expected, _ = Qwen3_5MoeModel.get_rope_index(
-                stub, input_ids=ids, mm_token_type_ids=(ids == img_id).long(),
+                stub,
+                input_ids=ids,
+                mm_token_type_ids=(ids == img_id).long(),
                 image_grid_thw=torch.as_tensor(out.mm_info["image_grid_thw"]),
             )
             torch.testing.assert_close(packed["seq_ctx"].position_ids, expected)

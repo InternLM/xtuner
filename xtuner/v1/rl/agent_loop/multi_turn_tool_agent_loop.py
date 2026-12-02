@@ -24,6 +24,7 @@ Design:
 from __future__ import annotations
 
 import json
+import math
 import re
 import traceback
 import uuid
@@ -420,9 +421,9 @@ class MultiTurnToolAgentLoop(AgentLoop):
         self, turn_state: RolloutState, buf: _TrajectoryBuffer, turn: int
     ) -> tuple[list[int], list[float], tuple[str, dict[str, str]] | None]:
         gen_ids = list(turn_state.response_ids or [])
-        gen_logprobs = list(turn_state.logprobs or [0.0] * len(gen_ids))
-        if len(gen_logprobs) != len(gen_ids):
-            gen_logprobs = (gen_logprobs + [0.0] * len(gen_ids))[: len(gen_ids)]
+        gen_logprobs = list(turn_state.logprobs or [])
+        if len(gen_logprobs) != len(gen_ids) or any(not math.isfinite(value) for value in gen_logprobs):
+            raise ValueError(f"turn {turn}: missing, misaligned or non-finite generation logprobs")
         if gen_ids and gen_ids[-1] == self._stop_id:
             gen_ids = gen_ids[:-1]
             gen_logprobs = gen_logprobs[:-1]
@@ -566,7 +567,9 @@ class MultiTurnToolAgentLoop(AgentLoop):
                     return self._fail(
                         state, f"turn {turn} generate failed: {turn_state.error_msg or turn_state.status}"
                     )
-                buf.last_finish_reason = turn_state.finish_reason or "stop"
+                buf.last_finish_reason = (turn_state.finish_reason or "stop").strip().lower()
+                if buf.last_finish_reason in {"abort", "aborted", "cancelled", "canceled", "timeout", "error"}:
+                    raise ValueError(f"turn {turn}: engine stopped with {buf.last_finish_reason}")
                 if buf.last_finish_reason == "length":
                     buf.n_truncated_turns += 1
 
