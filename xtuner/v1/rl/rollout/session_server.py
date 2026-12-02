@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import re
 import time
@@ -22,6 +23,7 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from .multimodal import collect_image_data
 from .request_gate import RequestGate, RequestLease, SessionRetiredError, SettlementReceipt
 from .session_routing import bind_session_id, split_session_path
 from .trace_store import TokenizedSegment, get_store
@@ -475,6 +477,26 @@ class SessionServer:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
 
+        if collect_image_data(openai_messages):
+            if req_body.get("stream"):
+                raise ValueError("Multimodal training traces require non-stream generation")
+            if req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
+                raise ValueError("Multimodal training traces currently require default image processing")
+            worker_req = {
+                k: v
+                for k, v in req_body.items()
+                if k
+                not in _SESSION_SERVER_ONLY_KEYS
+                | {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len"}
+            }
+            worker_req.update(
+                return_token_ids=True,
+                return_routed_experts=self.enable_return_routed_experts,
+                return_logprob=True,
+                include_stop_str_in_output=True,
+            )
+            return worker_req
+
         # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
         # the client echoes that block back to us, the chat template would emit
@@ -610,6 +632,73 @@ class SessionServer:
             if isinstance(msg, dict) and "content" in msg:
                 msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
 
+        images = collect_image_data(messages)
+        if images:
+            prompt_ids = worker_resp.get("prompt_token_ids")
+            if (
+                not isinstance(prompt_ids, list)
+                or not prompt_ids
+                or any(type(token) is not int or token < 0 for token in prompt_ids)
+            ):
+                raise RuntimeError("Multimodal traces require actual prompt_token_ids from the inference backend")
+            if output_token_ids is None:
+                raise RuntimeError("Multimodal response is missing output_ids")
+            if routed_experts_start_len:
+                raise ValueError("Native multimodal prompts require complete routing rows")
+            prompt_expert = response_expert = None
+            if raw_routed_expert is not None:
+                routes = await self._decode_routed_experts(raw_routed_expert)
+                if len(routes) != routed_expert_row_count(len(prompt_ids) + len(output_token_ids)):
+                    raise ValueError("R3 response length does not match the native image prompt")
+                routes = np.concatenate([np.zeros((1, *routes.shape[1:]), dtype=routes.dtype), routes], axis=0)
+                prompt_expert = ray.put(routes[:len(prompt_ids)])
+                response_expert = ray.put(routes[len(prompt_ids):])
+            elif self.enable_return_routed_experts:
+                raise RuntimeError("Multimodal response is missing routed_experts")
+            provenance = {
+                "request_id": lease.request_id if lease else None,
+                "model_step": lease.model_step if lease else None,
+                "routed_experts_shared": lease is not None,
+            }
+            # shortcut: native multimodal turns are separate snapshots; reuse prefixes only after token/media validation.
+            prompt_key = "native-mm:" + (lease.request_id + ":" if lease else "") + hashlib.sha256(
+                json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()
+            ).hexdigest()
+            full_messages = [*messages, assistant_msg]
+            full_key = prompt_key + ":" + hashlib.sha256(
+                json.dumps(assistant_msg, ensure_ascii=False, sort_keys=True).encode()
+            ).hexdigest()
+            entries = [
+                (
+                    prompt_key,
+                    TokenizedSegment(
+                        text=prompt_key,
+                        token_ids=prompt_ids,
+                        expert_key=prompt_expert,
+                        image_data=images,
+                        **provenance,
+                    ),
+                ),
+                (
+                    full_key,
+                    TokenizedSegment(
+                        text=full_key[len(prompt_key) :],
+                        token_ids=output_token_ids,
+                        labels=output_token_ids,
+                        logprobs=_extract_output_logprobs(output_token_logprobs, output_token_ids),
+                        expert_key=response_expert,
+                        tool_call_count=len(assistant_msg.get("tool_calls") or []),
+                        messages=full_messages if lease else None,
+                        tools=tools if lease else None,
+                        finish_reason=turn_finish if lease else None,
+                        **provenance,
+                    ),
+                ),
+            ]
+            for key, segment in entries:
+                await self.store.insert.remote(session_id, key, segment)
+            return worker_resp
+
         # Render OpenAI prompts for the prefix-cache key boundary.
         old_prompt = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(messages),
@@ -743,7 +832,7 @@ class SessionServer:
         if self._site is not None:
             return
 
-        self._app = web.Application()
+        self._app = web.Application(client_max_size=64 * 1024 * 1024)
         self._app.router.add_route("*", "/{path:.*}", self._handle_request)
 
         self._runner = web.AppRunner(self._app)
@@ -1219,6 +1308,7 @@ class SessionServer:
         """Return a per-format ``data -> bool`` cleaner stripping injected
         fields."""
         drops = {
+            "prompt_token_ids": not orig_return_token_ids,
             "output_token_logprobs": not orig_return_logprob,
             "output_ids": not orig_return_token_ids,
             "routed_experts": not orig_return_routed_experts,

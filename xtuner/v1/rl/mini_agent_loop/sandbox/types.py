@@ -36,6 +36,11 @@ class SandboxConfig(BaseModel):
     cluster_name: GatewayCluster = "hbox"  # env_gateway 专用：pbox / hbox / dbox
     user: str = "autoolchain"  # env_gateway 专用：用户标识
 
+    def build(self, session_id: str):
+        from .client import make_sandbox_client
+
+        return make_sandbox_client(self, session_id)
+
 
 OptsT = TypeVar("OptsT", bound=Mapping[str, object])
 

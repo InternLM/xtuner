@@ -105,6 +105,9 @@ class OpenSandboxClient:
         self.project: str = cfg.project
         self.session_id: str = session_id
         api_key: str = Path(cfg.credential_file).read_text().strip()
+        if api_key.startswith("{"):
+            credential = json.loads(api_key)
+            api_key = f"{credential['access_key_id']}:{credential['secret_key']}"
         self.http: httpx.AsyncClient = httpx.AsyncClient(
             headers={"OPEN-SANDBOX-API-KEY": api_key}, timeout=20.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS
         )
