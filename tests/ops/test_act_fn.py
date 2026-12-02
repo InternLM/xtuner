@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from pydantic import ValidationError
 
+from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.ops.act_fn import get_gated_act_fn, native_clamped_swiglu, native_clamped_swiglu_fp32
 
 
@@ -108,6 +109,16 @@ class TestActFnSelection:
         out = get_gated_act_fn("silu", LIMIT)(gate, up)
         fused = native_clamped_swiglu(torch.cat([gate, up], dim=-1), limit=LIMIT)
         torch.testing.assert_close(out, fused, rtol=0, atol=0)
+
+    def test_moe_act_fn_config_builds_the_fp32_variant(self):
+        torch.manual_seed(3)
+        fused_x = (torch.randn(19, 2 * 24) * 5).to(torch.bfloat16)
+        out = MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=LIMIT).build()(fused_x, split_dim=-1)
+        torch.testing.assert_close(out, native_clamped_swiglu_fp32(fused_x, limit=LIMIT), rtol=0, atol=0)
+
+    def test_moe_act_fn_config_requires_the_limit(self):
+        with pytest.raises(ValidationError):
+            MoEActFnConfig(act_type="clamped_swiglu_fp32")
 
     def test_gated_act_fn_fp32_needs_the_limit(self):
         # Without a limit there is nothing to compute in float32: an error, not a silently ignored flag.
