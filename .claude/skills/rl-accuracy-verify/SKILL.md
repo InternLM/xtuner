@@ -1,13 +1,13 @@
 ---
 name: rl-accuracy-verify
-description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher MOPD), and disaggregated PPO (Qwen3.5-35B-A3B) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/PPO accuracy checks, or do an RL e2e regression before merging.
+description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher MOPD), disaggregated PPO (Qwen3.5-35B-A3B), and colocated PPO (Qwen3-30B-A3B gsm8k) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/PPO accuracy checks, or do an RL e2e regression before merging.
 ---
 
-# RL Accuracy Verification (GRPO + OPD + disaggregated PPO)
+# RL Accuracy Verification (GRPO + OPD + PPO)
 
-Verify a code change keeps GRPO, OPD, and disaggregated PPO training accuracy aligned with baselines.
+Verify a code change keeps GRPO, OPD, and PPO (disaggregated / colocated) training accuracy aligned with baselines.
 GRPO/OPD need a single 8-GPU node and take ~40 min (GRPO) / up to a few hours (OPD, 50 steps);
-the PPO disagg run also needs a single 8-GPU node (4 train + 4 rollout) and takes ~2 h (32 steps).
+disaggregated PPO (4 train + 4 rollout) takes ~2 h (32 steps), and colocated PPO takes ~35 min (16 steps).
 
 Before launching anything, present an experiment card (目标 / 判读标准 / 最小规模 / 前置条件)
 per the collaboration workflow and wait for confirmation.
@@ -244,7 +244,56 @@ Notes:
 - Reward saturates at 1.0 late in training, so `response/rewards/mean` late-step drift is a weak
   signal; weight step-1/early-step deviations more when diagnosing.
 
-## 4. Interpreting results
+## 4. Colocated PPO accuracy run (Qwen3-30B-A3B, 8 GPUs)
+
+Config: `autotest/config/rl_ppo_qwen3_30b_a3b_colocate.py` (CI job `qwen3-rl-lmdeploy-ppo-colocate` in
+`autotest/config.yaml`). Train (FSDP-EP8, actor + critic) and LMDeploy rollout (EP8, TP1) colocate on
+the same 8 GPUs with IPC weight sync. Data is gsm8k (`train.jsonl` / `test.jsonl`), `total_train_steps = 16`,
+`train_batch_size = 128`, `prompt_repeat_k = 1`, eval at step 0 (~35 min on 8xH200).
+
+```bash
+export WORK_DIR=<work dir for this run>
+export MODEL_PATH=${CI_SHARE_MODEL}/Qwen3-30B-A3B
+export DATA_PATH=${CI_SHARE_DATA}/gsm8k/train.jsonl
+export EVAL_DATA_PATH=${CI_SHARE_DATA}/gsm8k/test.jsonl
+export XTUNER_USE_LMDEPLOY=1
+export XTUNER_DETERMINISTIC=true
+
+bash examples/v1/scripts/run_rl.sh \
+    autotest/config/rl_ppo_qwen3_30b_a3b_colocate.py \
+    lmdeploy \
+    "${MODEL_PATH}" \
+    "${DATA_PATH}" \
+    "${EVAL_DATA_PATH}"
+```
+
+Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl`.
+
+**Baseline** (16-step run 2026-12-02, `work_dirs/qwen3-rl-lmdeploy-ppo-colocated-gsm8k-ipc`; copy its
+`tracker.jsonl` into the e2e baseline store as `qwen3-rl-lmdeploy-ppo-colocate/tracker.jsonl`
+before comparing). Key golden values:
+
+| metric | value |
+|---|---|
+| `response/rewards/mean` step 1 / last | 0.8047 / 0.9766 |
+| `response/raw_rewards/mean` step 1 / last | 0.8047 / 0.9766 |
+| `response/response_len/mean` (mean over steps) | 723.0 |
+| `mismatch/mismatch_k3_kl` (mean over steps) | 0.00072 |
+| `response/critic/value_loss` (mean over steps) | 0.0586 |
+| `time/step` (median) | ~133 s |
+
+**Thresholds**:
+
+| metric | method | threshold |
+|---|---|---|
+| `response/rewards/mean` | absolute | < 0.1 |
+| `response/raw_rewards/mean` | absolute | < 0.1 |
+| `response/response_len/mean` | relative | < 25% |
+| `mismatch/mismatch_k3_kl` | absolute, stepwise | < 0.001 |
+| `response/critic/value_loss` | absolute, aggregate p80 | < 0.03 |
+| `time/step` | relative, aggregate p80 | < 30% (machine-dependent, reference only) |
+
+## 5. Interpreting results
 
 - A metric drifting past threshold at **step 1 / first eval** points to initialization or config
   differences (weight mapping, seed, data order), not the training loop.
