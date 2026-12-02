@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Same launch flow as run_rl.sh, but uses the Probing-enabled RL entry point.
-# PROBING=1 activates probing in the driver and Ray workers; PROBING_PORT
-# enables the driver's Web UI. All arguments are forwarded to run_rl.sh.
+# PROBING=1 activates probing in the driver (telemetry is driver-local);
+# PROBING_PORT enables the driver's Web UI. All arguments are forwarded to
+# run_rl.sh.
+#
+# Requires a probing build with the init_job env-propagation fix: older
+# builds propagate PROBING* vars to Ray actors via the job-level runtime_env
+# and break GPU placement of lmdeploy engine child actors in disaggregated
+# multi-engine setups (all engines collapse onto GPU 0 and OOM).
 set -ex
 
 export PROBING=${PROBING:-1}
