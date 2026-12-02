@@ -11,12 +11,31 @@ from .qwen3vl_text import Qwen3VLTextDense
 
 
 class Qwen3_5_VLTextDense(Qwen3VLTextDense):
+    mtp_decoder_layer_type = "full_attention"
+
     def _model_hf_keys(self, key: str) -> list[str]:
         # Emit the standalone language-model layout (``model.<...>``). The VLM nesting
         # under ``model.language_model.`` is applied by the config's ``hf_key_mapping``
         # so this tower stays unaware of how it is composed into the VLM.
         if self.config.tie_word_embeddings and "lm_head" in key:
             key = key.replace("lm_head", "embed_tokens")
+
+        if key.startswith("mtp_block."):
+            layer_prefix = "mtp_block.layers.0."
+            # HF shares the projections and norms across its MTP decoder layers. XTuner's independent
+            # layers have distinct values for these parameters, which would collide in the HF checkpoint.
+            if not key.startswith(layer_prefix):
+                raise ValueError("Qwen3.5 HF MTP layout requires a single physical MTP layer")
+            name, _, parameter = key.removeprefix(layer_prefix).partition(".")
+            if name == "decoder_layer":
+                return [f"mtp.layers.0.{parameter}"]
+            hf_name = {
+                "enorm": "pre_fc_norm_embedding",
+                "hnorm": "pre_fc_norm_hidden",
+                "eh_proj": "fc",
+                "final_layernorm": "norm",
+            }[name]
+            return [f"mtp.{hf_name}.{parameter}"]
 
         if "layers" in key:
             # HF stores the GatedDeltaNet under ``linear_attn`` while XTuner keeps the
