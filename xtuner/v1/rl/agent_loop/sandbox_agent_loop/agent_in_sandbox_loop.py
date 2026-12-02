@@ -164,7 +164,7 @@ def _trace_arguments_key(arguments: Any) -> tuple[bool, str]:
 def _trace_message_key(message: dict[str, Any], *, ignore_reasoning: bool = False) -> str:
     """Project semantic fields; only terminal echo comparison ignores
     reasoning."""
-    fields = ("role", "content", "tool_calls", "tool_call_id", "name")
+    fields: tuple[str, ...] = ("role", "content", "tool_calls", "tool_call_id", "name")
     if not ignore_reasoning:
         fields += ("reasoning_content", "reasoning")
     projected = {name: message[name] for name in fields if message.get(name) is not None}
