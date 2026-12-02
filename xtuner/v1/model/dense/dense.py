@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from pathlib import Path
-from typing import Self, cast
+from typing import Literal, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -35,6 +35,7 @@ from xtuner.v1.module import (
     RMSNorm,
 )
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseDecoderLayer, DenseDecoderLayerOutput
+from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
 from xtuner.v1.utils import (
     get_device,
     get_logger,
@@ -54,6 +55,7 @@ DENSE_COMPILE_CFG: dict[str, TorchCompileOption] = {
 
 class Dense(BaseModel):
     config: TransformerConfig
+    mtp_decoder_layer_type: Literal["full_attention", "sliding_attention", "linear_attention"] | None = None
 
     def __init__(self, config: TransformerConfig):
         super().__init__(config)
@@ -63,6 +65,11 @@ class Dense(BaseModel):
         self.layers = self.build_layers(config)
         self.rotary_emb = self.build_rotary_embedding(config)
         self.embed_tokens = self.build_embeddings(config)
+        self.mtp_block: MTPBlock | None = None
+        if config.mtp_config is not None:
+            # Register frozen MTP before building the load specs used for checkpoints and rollout.
+            self.mtp_block = self.build_mtp_block(config, config.mtp_config)
+            self.mtp_block.requires_grad_(False)
 
         # Make sure it works properly when not using fsdp
         if config.tie_head:
@@ -129,35 +136,64 @@ class Dense(BaseModel):
         # 让 layers 是一个 nn.ModuleDict 方便做 pipeline parallel 的参数切分，
         # 这样可以保证部分 layer 被切掉后，idx 保持不变
         layers = nn.ModuleDict()
-        attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig | None = None
+        layers_type = config.layers_type
         for layer_idx in range(config.num_hidden_layers):
-            if config.layers_type[layer_idx] in ["full_attention", "sliding_attention"]:
-                attention_config = config.attention
-            elif config.layers_type[layer_idx] == "linear_attention":
-                attention_config = config.linear_attention
-                assert attention_config is not None, (
-                    "linear_attention config must be provided for linear_attention layer"
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported layer type {config.layers_type[layer_idx]} at layer {layer_idx}. Only 'full_attention', 'sliding_attention' and 'linear_attention' are supported."
-                )
+            layers[str(layer_idx)] = self._build_decoder_layer(config, layer_idx, layers_type[layer_idx])
+        return layers
 
-            layers[str(layer_idx)] = DenseDecoderLayer(
+    def _build_decoder_layer(
+        self,
+        config: TransformerConfig,
+        layer_idx: int,
+        layer_type: Literal["full_attention", "sliding_attention", "linear_attention"],
+    ) -> DenseDecoderLayer:
+        attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig
+        if layer_type in ("full_attention", "sliding_attention"):
+            attention_config = config.attention
+        elif layer_type == "linear_attention":
+            assert config.linear_attention is not None, (
+                "linear_attention config must be provided for linear_attention layer"
+            )
+            attention_config = config.linear_attention
+        else:
+            raise ValueError(
+                f"Unsupported layer type {layer_type} at layer {layer_idx}. Only 'full_attention', 'sliding_attention' and 'linear_attention' are supported."
+            )
+
+        return DenseDecoderLayer(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            mlp_bias=config.mlp_bias,
+            hidden_act=config.hidden_act,
+            rms_norm_eps=config.rms_norm_eps,
+            rms_norm_type=config.rms_norm_type,
+            attention_config=attention_config,
+            generate_config=config.generate_config,
+            rope_scaling_cfg=config.rope_scaling_cfg,
+            float8_cfg=config.float8_cfg,
+            layer_type=None if layer_type == "linear_attention" else layer_type,
+            layer_idx=layer_idx,
+        )
+
+    def build_mtp_block(self, config: TransformerConfig, mtp_config: MTPConfig) -> MTPBlock:
+        if not mtp_config.frozen:
+            raise ValueError("Dense MTP requires frozen=True")
+        if mtp_config.num_layers < 1:
+            raise ValueError("Dense MTP requires a positive num_layers")
+
+        layer_type = self.mtp_decoder_layer_type or config.layers_type[-1]
+        num_physical_layers = 1 if mtp_config.share_weights else mtp_config.num_layers
+        mtp_layers = [
+            MTPLayer(
                 hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                mlp_bias=config.mlp_bias,
-                hidden_act=config.hidden_act,
                 rms_norm_eps=config.rms_norm_eps,
                 rms_norm_type=config.rms_norm_type,
-                attention_config=attention_config,
-                generate_config=config.generate_config,
-                rope_scaling_cfg=config.rope_scaling_cfg,
+                decoder_layer=self._build_decoder_layer(config, config.num_hidden_layers + i, layer_type),
                 float8_cfg=config.float8_cfg,
-                layer_type=config.layers_type[layer_idx] if config.layers_type is not None else None,
-                layer_idx=layer_idx,
             )
-        return layers
+            for i in range(num_physical_layers)
+        ]
+        return MTPBlock(mtp_config=mtp_config, mtp_layers=mtp_layers)
 
     @property
     @override
@@ -261,6 +297,15 @@ class Dense(BaseModel):
             list(self.layers.values())[1:],
         ):
             layer_cur.set_modules_to_forward_prefetch([layer_next])  # type: ignore
+
+        if self.mtp_block is not None:
+            # Keep the frozen tensors sharded for export and rollout without gathering them in the backbone forward.
+            self._fully_shard(
+                mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+                reshard_after_forward=self.fsdp_config.reshard_after_forward,
+                offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
+                module=self.mtp_block,
+            )
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
