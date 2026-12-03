@@ -15,19 +15,13 @@ class CrossWeightUpdateRolloutConfig:
 
     Args:
         wait_timeout (float): Maximum time an LLM request may wait for admission to reopen.
-        freeze_timeout (float): Budget for freezing topology and for the install/resume/reopen control batch.
-        drain_timeout (float): Maximum time to wait for already admitted requests to settle.
+        freeze_timeout (float): Budget for each freeze stage and the shared install/resume/reopen slot.
+        drain_timeout (float): Budget for admitted requests, plus freeze_timeout for their control RPCs.
     """
 
     wait_timeout: float = 7200
     freeze_timeout: float = 30
     drain_timeout: float = 3900
-
-    # TODO(timeout-reconciliation): wait_timeout bounds only per-request admission (a timeout fails that Agent
-    # request, not training). freeze_timeout currently bounds both individual pause stages and the shared
-    # install/resume/reopen batch, and a drain timeout becomes a permanent barrier failure. Future work should split
-    # these budgets and keep waiting/observing inside the same sealed barrier instead of terminating training on a
-    # wait timeout. (PR #2297 review.)
 
     def __post_init__(self) -> None:
         for name in ("wait_timeout", "freeze_timeout", "drain_timeout"):
@@ -41,10 +35,10 @@ class RequestBarrier:
 
     Args:
         epoch (int): Monotonic admission epoch.
-        endpoints (tuple[str, ...]): SessionServer URLs captured under the freeze.
-        servers (tuple[Any, ...]): SessionServer actor handles for the same endpoints.
+        topology: Active worker actor, backend URL and session URL tuples captured under the freeze.
+        servers: SessionServer actor handles for the frozen entrypoints.
     """
 
     epoch: int
-    endpoints: tuple[str, ...]
+    topology: tuple[tuple[Any, str, str | None], ...]
     servers: tuple[Any, ...]

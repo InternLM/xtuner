@@ -16,6 +16,7 @@ from xtuner.v1.rl.observability import observe_phase
 
 
 if TYPE_CHECKING:
+    from xtuner.v1.rl.judger import RemoteJudger
     from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 
 
@@ -119,10 +120,11 @@ class TrialContext:
     budgets: Budgets
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
+    judger: RemoteJudger | None = None
 
     @observe_phase("model/settle")
     async def finish_session(self) -> None:
-        # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
+        # 上下文只携带可序列化的远程 proxy；不传捕获父端 self/HTTP client 的闭包。
         try:
             async with asyncio.timeout(self.budgets.request):
                 await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)

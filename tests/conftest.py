@@ -73,6 +73,7 @@ def isolated_worker_python():
     Deployment tests use the complete offline interpreter. CPU tests reuse the
     installed external SDK dependencies through a private development venv.
     """
+    import sysconfig
     import tempfile
     import venv
 
@@ -81,5 +82,7 @@ def isolated_worker_python():
         root.chmod(0o755)
         venv.EnvBuilder(system_site_packages=True, with_pip=False).create(root)
         site = root / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        # Nested venvs inherit the base interpreter's site, not the active test environment's SDK dependencies.
+        (site / "test-sdk-dependencies.pth").write_text(sysconfig.get_path("purelib") + "\n")
         (site / "mini-agent-source.pth").write_text(str(Path(__file__).resolve().parents[1] / "plugins") + "\n")
         yield str(root / "bin/python")

@@ -20,6 +20,10 @@ class OptimConfig(BaseModel):
     skip_grad_norm_threshold: Annotated[
         float | None, Parameter(help="Gradient norm threshold for skipping optimizer step.")
     ] = None
+    offload_non_blocking: Annotated[
+        bool,
+        Parameter(help="Use non-blocking optimizer state copies to CPU. Disable for pageable host memory on CUDA."),
+    ] = True
 
     @abstractmethod
     def build(self, params) -> Optimizer:
@@ -61,9 +65,11 @@ class AdamWConfig(OptimConfig):
                 weight_decay=self.weight_decay,
                 foreach=self.foreach,
             )
-        return AdamW(
+        optimizer = AdamW(
             params, lr=self.lr, betas=self.betas, eps=self.eps, weight_decay=self.weight_decay, foreach=self.foreach
         )
+        optimizer.offload_non_blocking = self.offload_non_blocking
+        return optimizer
 
 
 class MuonConfig(OptimConfig):
@@ -284,7 +290,7 @@ class MuonConfig(OptimConfig):
             muon_split_sizes=muon_split_sizes,
             swap_optimizer=self.swap_optimizer,
         )
-
+        optimizer.offload_non_blocking = self.offload_non_blocking
         return optimizer
 
 

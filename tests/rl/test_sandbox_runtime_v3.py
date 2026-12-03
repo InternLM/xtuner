@@ -42,8 +42,9 @@ def context(path, task=TaskInput(("test", "runtime"), "lifecycle", {}), **budget
     )
 
 
-def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxCommands, make_sandbox_client
+@pytest.mark.parametrize("credential", ["external:key", '{"access_key_id":"external","secret_key":"key"}'])
+def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path, credential):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxCommands
     from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
     async def scenario():
@@ -54,7 +55,7 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
                 assert "project" not in req.query
             else:
                 assert req.query["project"] == "hbox-project"
-            assert req.headers["OPEN-SANDBOX-API-KEY"] == "external-key"
+            assert req.headers["OPEN-SANDBOX-API-KEY"] == "external:key"
             if req.path == "/v1/sandboxes":
                 creates.append(await req.json())
                 return web.json_response(
@@ -89,19 +90,16 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
             raise AssertionError(req.path)
 
         key = tmp_path / "key"
-        key.write_text("external-key")
+        key.write_text(credential)
         async with platform_server(platform) as url:
-            client = make_sandbox_client(
-                SandboxConfig(
-                    backend="opensandbox",
-                    platform="hbox",
-                    endpoint=url,
-                    project="hbox-project",
-                    credential_file=str(key),
-                    command_mode="native",
-                ),
-                "attempt-1",
-            )
+            client = SandboxConfig(
+                backend="opensandbox",
+                platform="hbox",
+                endpoint=url,
+                project="hbox-project",
+                credential_file=str(key),
+                command_mode="native",
+            ).build("attempt-1")
             try:
                 created = await client.create(
                     image="swe-image",

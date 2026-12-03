@@ -181,7 +181,7 @@ class SessionBridge:
 
     async def __aenter__(self) -> SessionBridge:
         self._crash_signal = asyncio.get_running_loop().create_future()
-        app = web.Application()
+        app = web.Application(client_max_size=64 * 1024 * 1024)
         app.router.add_post(
             {"anthropic": "/v1/messages", "chat": "/v1/chat/completions", "responses": "/v1/responses"}[self.protocol],
             self._handle,

@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from logging import Logger
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from pydantic import Field
@@ -24,9 +24,11 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialResult,
     TrialTerminal,
 )
-from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
+from xtuner.v1.rl.judger import Judger, RemoteJudger
 from xtuner.v1.rl.observability import current_observation, observe_phase, record_admission_decision
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+from xtuner.v1.rl.rollout.multimodal import image_training_info
 from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 
@@ -34,6 +36,7 @@ from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
+    image_data: NotRequired[list[str]]
     input_ids: list[int]
     labels: list[int]
     logprobs: list[float]
@@ -138,6 +141,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     api_key_file=self.config.model_api_key_file,
                 ),
                 rollout_ctl=self.rollout_ctl,
+                judger=RemoteJudger(self.judger.actor, self.judger.get_judger_name())
+                if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
+                else None,
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -204,7 +210,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             state.status = Status.COMPLETED
             state.reward = {"score": execution_outcome.score}
-            state.finish_reason = {"ContextLimit": "length", "AgentTimeout": "timeout"}.get(
+            state.finish_reason = {"ContextLimit": "length", "OutputLimit": "length", "AgentTimeout": "timeout"}.get(
                 execution_outcome.terminal, "stop"
             )
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
@@ -257,6 +263,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             terminal=terminal,
             pack=self.config.limits.pack,
             timeout_failure=timeout_failure,
+            processor=self.processor,
         )
         if isinstance(parts, Failure) and timeout_failure is not None:
             record_admission_decision([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
@@ -376,6 +383,7 @@ def materialize_training_segments(
     terminal: TrialTerminal,
     pack: int,
     timeout_failure: Failure | None = None,
+    processor: Any = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its last ref."""
     if any(len(item["input_ids"]) > pack for item in exported):
@@ -409,6 +417,15 @@ def materialize_training_segments(
             if timeout_failure is not None:
                 part.finish_reason = "timeout"
                 part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
+            # The settled prompt is authoritative, including on retry with a different image history.
+            part.mm_info = None
+            part.position_ids = None
+            part.extra_fields.pop("image_data", None)
+            if images := item.get("image_data"):
+                part.extra_fields["image_data"] = list(images)
+                part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
+                part.mm_info, part.position_ids = image_training_info(processor, images, item["prompt_ids"])
+                put_to_ray(part)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens
