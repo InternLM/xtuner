@@ -13,8 +13,9 @@ which does not fit one node; see §4.
 
 ## 1. What the model is
 
-Only the text backbone is integrated. The vision tower, the aligner, the DSpark
-draft layers and the MTP module of the released checkpoint are out of scope.
+Only the text backbone and the optional native DSpark parallel drafter (`mtp.0` .. `mtp.2`) are
+integrated. The vision tower, the aligner, and the image delimiters of the released checkpoint
+are out of scope.
 
 - 40 layers: 20 causal-encoder layers followed by 20 decoder layers, hidden 5120.
 - Attention (CSA²): 64 heads of width 512, one shared 512-wide K/V per token,
@@ -393,6 +394,31 @@ gathered over the ranks within 1e-2 relative; a gradient tensor of norm 1e-3
 or more within 2e-2 of its norm with a cosine above 0.9999, a smaller one
 within 5e-5. §5.9 says how these were settled, on measurement. The results are
 in §5.9.
+
+### 3.14 Native DSpark parallel drafter (`mtp.0` .. `mtp.2`)
+
+`module/decoder_layer/deepseek_v41/dspark.py` implements the released three-stage
+parallel drafter (`DeepseekV41MTPConfig` / `DeepseekV41MTPStage`), enabled via
+`DeepseekV41Config(dspark=...)` or `DeepseekV41Config.from_hf(..., enable_mtp=True)`:
+
+- **Target feature capture.** Each configured `target_layer_ids` block (default
+  `[37, 38, 39]`, with `-1` selecting the embedding output) records the
+  4-stream residual mean immediately after optional Engram and before `attn_hc`
+  collapse, restored from the compression-aligned row back to caller positions.
+  `mtp.0` projects the concatenated features with `main_proj` + `main_norm`.
+- **Stage architecture.** Each stage subclasses `DeepseekV41DecoderLayer` with
+  cache-free SWA-128 MLA (`DeepseekV41DSparkAttention`) over concatenated
+  `[target_kv, draft_kv]` (FP8 block-32 STE quantization + FP32 `attn_sink`),
+  single-pass 4-stream mHC, 1 shared expert, and `dspark_n_routed_experts=128`
+  top-3 routed experts. `mtp.2` adds `norm`, rank-256 `markov_head`
+  (`embed` + `head`, excluded from Muon), and FP32 `confidence_head.proj`.
+- **Training objective & parallelism.** `DeepseekV41DSparkLossConfig` samples
+  document-local packed anchors on the unsplit row (synchronized across `sp_mesh`
+  when `SP_SIZE > 1`), gathers target features across `sp_mesh`, and computes
+  cross-entropy + chunked FP32 probability L1 distance + BCE confidence loss
+  calibrated across microbatches and ranks. `freeze_backbone=True` runs the
+  backbone under `torch.no_grad()` for draft-only training, and `MuonConfig`
+  groups MoE expert weights by each `GroupedLinear.num_routed_experts` (384 vs 128).
 
 ## 4. Deferred — decisions
 
@@ -816,6 +842,32 @@ where NCCL cannot allocate: the peak is 116 GiB and the reserved memory 93 to
 swapping it does not change that moment. What holds the memory outside the
 allocator's account was not located.
 
+### 5.10 Native DSpark parallel drafter (one H200 node)
+
+- **FP32 parity against AutoModel (`tests/model/test_deepseek_v41_mtp.py`).**
+  Single-document and misaligned multi-document packed rows match
+  `HFDSparkTargetModel` + `DeepseekV41DSparkModel` + `compute_dspark_loss`
+  within `1e-5` on `draft_logits`, `confidence_pred`, `ce_loss`, `l1_loss`,
+  `confidence_loss`, and every `mtp.0..2` parameter gradient; `FSDP2 + SP=2`
+  over gloo matches the single-rank run within `2e-4` across all parameters.
+- **Released `mtp.0..2` weights on H200 GPUs.** All 1,223 released tensors
+  (`mtp.0..2`, `embed.weight`, `head.weight`) dequantize bitwise identically to
+  AutoModel (`max |Δ| = 0.0`), with `0.0` future-context and cross-document
+  packing leakage. In BF16, `mtp.0` agrees with AutoModel BF16 to `4.79e-3`
+  with `100%` top-3/128 router set agreement; the production CUDA Grouped-GEMM
+  matches the plain FP32 expert loop within `4.16e-3` across all three stages;
+  and end-to-end 3-stage `draft_logits` cosine similarity reaches `0.9965`
+  (`1.69%` loss difference from 3/20 boundary-token top-3/128 routing flips).
+- **25-step BF16 GPU trajectory & 8-GPU `FSDP2 + EP + SP + Muon`.** Over 25
+  BF16 updates from identical weights and anchor schedules, XTuner and
+  AutoModel stay within `2.26e-4` at step 0 and `1.88e-3` mean relative loss
+  difference. At released width (`hidden_size=5120`), 8-GPU `FSDP2 + EP=8 +
+  SP=8` matches 1-GPU to `3.44e-5` on `lm_loss`, `2.44e-3` on `mtp_loss`, and
+  `1.47e-2` on `grad_norm`. Enabling `FREEZE_BACKBONE=1` lowers 8-GPU peak
+  memory from `37.56 GiB` to `17.27 GiB` per rank and step time from `0.76s` to
+  `0.29s` (`2.58x`). End-to-end greedy 5-token speculative decoding produces
+  `0` token mismatches against autoregressive decoding.
+
 ## 6. Tests
 
 - `tests/ops/test_kv_cache_quant.py`
@@ -868,6 +920,13 @@ allocator's account was not located.
   declared blocks cover the rows of the fused projections exactly, the Engram
   table and its two gains take AdamW, and the experts keep their counts; with
   the example's settings the groups take AutoModel's conventions.
+- `tests/model/test_deepseek_v41_mtp.py`, added (§3.14, §5.10): quantized and
+  plain strict checkpoint round-trips, SWA-128 causal and packed cross-document
+  isolation, stop-gradient boundaries (`detach_target_features`,
+  `detach_embed_and_head`, `freeze_backbone`), activation checkpointing, CPU
+  `FSDP2 + SP=2`, AutoModel single and packed FP32 parity, released safetensors
+  dequantization, single-GPU BF16 production MoE + save/reload, and 2-GPU NCCL
+  `FSDP2 + EP=2 + Muon`.
 
 ## 7. Pitfalls found while integrating
 
@@ -997,3 +1056,7 @@ The integration is four stacked PRs on `main`; each one is checked on its own
    CPU stand-in on the production expert path, the docstrings.
 4. **Sequence parallelism** (`pr_dsv41_04_sequence_parallel`): local queries
    with gathered K/V under `SP_SIZE`, the 8-GPU parity test.
+5. **Native DSpark parallel drafter** (`feat/deepseek-v41-dspark-mtp`):
+   `mtp.0..2` stages, Markov and FP32 confidence heads, `CE + L1 + BCE` loss
+   under `FSDP2 + EP + SP + Muon`, joint and `FREEZE_BACKBONE=1` training modes,
+   and `tests/model/test_deepseek_v41_mtp.py`.

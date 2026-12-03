@@ -1,0 +1,1371 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Native DeepSeek-V4.1-Flash DSpark parallel draft module (``mtp.0`` .. ``mtp.2``).
+
+The released checkpoint stores a three-stage parallel five-token drafter under ``mtp.0`` through
+``mtp.2``. Unlike the sequential autoregressive MTP block used by earlier DeepSeek models, DSpark
+projects multi-layer target features once in ``mtp.0`` (``main_proj`` + ``main_norm``), attends
+parallel ``[anchor, noise, ...]`` draft blocks over a document-local SWA-128 target context window
+and each block's own parallel draft slots, routes tokens through a 128-expert top-3 MoE with
+single-pass 4-stream mHC, and emits final normalized states, rank-factorized first-order Markov
+transition logits, and FP32 conditional acceptance confidence logits in ``mtp.2``.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, NamedTuple, Sequence, cast
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from pydantic import BaseModel, ConfigDict, Field
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.nn.functional import all_reduce as autograd_all_reduce
+from torch.utils.checkpoint import checkpoint
+from typing_extensions import Self, override
+
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.loss.base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
+from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
+from xtuner.v1.module import RouterResults
+from xtuner.v1.module.attention.csa2.attention import CSA2Attention
+from xtuner.v1.module.attention.csa2.config import CSA2Config
+from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
+from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import (
+    DeepseekV41DecoderLayer,
+    _hc_params,
+)
+from xtuner.v1.module.decoder_layer.deepseek_v41.hc import hc_coefficients, hc_collapse
+from xtuner.v1.module.decoder_layer.mhc import hc_post
+from xtuner.v1.module.linear import build_linear
+from xtuner.v1.module.rms_norm import RMSNorm
+from xtuner.v1.ops.kv_cache_quant import quantize_cache
+from xtuner.v1.utils import IGNORE_INDEX, get_device, get_logger
+from xtuner.v1.utils.dtensor import materialize_full
+from xtuner.v1.utils.init_weight import init_params
+
+
+logger = get_logger()
+DEVICE = get_device()
+
+
+class DeepseekV41MTPConfig(BaseModel):
+    """Configuration of the DeepSeek-V4.1-Flash native DSpark drafter (``mtp.*``).
+
+    Defaults match the released ``DeepSeek-V4.1-Flash`` checkpoint ``text_config``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    num_layers: int = Field(default=3, gt=0)
+    block_size: int = Field(default=5, gt=0)
+    noise_token_id: int = Field(default=128799, ge=0)
+    target_layer_ids: list[int] = Field(default_factory=lambda: [37, 38, 39])
+    markov_rank: int = Field(default=256, gt=0)
+    n_routed_experts: int = Field(default=128, gt=0)
+    num_experts_per_tok: int = Field(default=3, gt=0)
+    num_anchors: int = Field(default=16, gt=0)
+    attn_backend: Literal["sdpa", "eager"] = "sdpa"
+    enable_confidence_head: bool = True
+    confidence_head_stop_gradient: bool = False
+    detach_target_features: bool = True
+    detach_embed_and_head: bool = True
+    frozen: bool = False
+    loss_scaling_factor: float = Field(default=1.0, ge=0.0)
+    ce_loss_alpha: float = Field(default=1.0, ge=0.0)
+    l1_loss_alpha: float = Field(default=1.0, ge=0.0)
+    confidence_head_alpha: float = Field(default=1.0, ge=0.0)
+    loss_decay_gamma: float | None = None
+    probability_chunk_tokens: int = Field(default=128, gt=0)
+    anchor_seed: int | None = None
+
+    def validate_for_backbone(
+        self,
+        *,
+        num_hidden_layers: int,
+        compress_ratios: Sequence[int],
+        kv_source_layer_ids: Sequence[int],
+        index_source_layer_ids: Sequence[int],
+        ep_size: int,
+        vocab_size: int,
+    ) -> None:
+        """Validate draft schedule, target capture layers, and expert parallelism."""
+        validate_dspark_target_layer_ids(self.target_layer_ids, num_hidden_layers)
+        if self.noise_token_id >= vocab_size:
+            raise ValueError(f"dspark.noise_token_id ({self.noise_token_id}) must be < vocab_size ({vocab_size})")
+        if self.num_experts_per_tok > self.n_routed_experts:
+            raise ValueError(
+                f"dspark.num_experts_per_tok ({self.num_experts_per_tok}) cannot exceed "
+                f"dspark.n_routed_experts ({self.n_routed_experts})"
+            )
+        if self.n_routed_experts % ep_size != 0:
+            raise ValueError(
+                f"dspark.n_routed_experts ({self.n_routed_experts}) must be divisible by ep_size ({ep_size})"
+            )
+        required_schedule = num_hidden_layers + self.num_layers
+        if len(compress_ratios) < required_schedule:
+            raise ValueError(
+                f"DeepSeek-V4.1 DSpark requires compress_ratios for {required_schedule} "
+                f"backbone and draft layers, got {len(compress_ratios)}"
+            )
+        draft_ratios = compress_ratios[num_hidden_layers:required_schedule]
+        if any(ratio != 0 for ratio in draft_ratios):
+            raise ValueError(f"DeepSeek-V4.1 DSpark layers must have compress_ratio=0, got {list(draft_ratios)}")
+        draft_indices = set(range(num_hidden_layers, required_schedule))
+        if draft_indices.intersection(kv_source_layer_ids) or draft_indices.intersection(index_source_layer_ids):
+            raise ValueError("DeepSeek-V4.1 DSpark layers must be SWA-only without KV compressor or sparse indexer")
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path, **overrides: Any) -> Self:
+        """Read DSpark fields from a released DeepSeek-V4.1 ``config.json``."""
+        with open(Path(hf_path) / "config.json", encoding="utf-8") as file:
+            raw = json.load(file)
+        if raw.get("model_type") != "deepseek_v41":
+            raise ValueError(f"Not a DeepSeek-V4.1 checkpoint: model_type={raw.get('model_type')!r}")
+        text = raw.get("text_config", raw)
+        num_layers = int(text.get("num_nextn_predict_layers", 0))
+        if num_layers <= 0 and "num_layers" not in overrides:
+            raise ValueError("Checkpoint config.json has num_nextn_predict_layers <= 0")
+        fields: dict[str, Any] = {
+            "num_layers": num_layers if num_layers > 0 else 3,
+            "block_size": int(text.get("dspark_block_size", 5)),
+            "noise_token_id": int(text.get("dspark_noise_token_id", 128799)),
+            "target_layer_ids": list(text.get("dspark_target_layer_ids", [37, 38, 39])),
+            "markov_rank": int(text.get("dspark_markov_rank", 256)),
+            "n_routed_experts": int(text.get("dspark_n_routed_experts", 128)),
+            "num_experts_per_tok": int(text.get("dspark_num_experts_per_tok", 3)),
+        }
+        fields.update(overrides)
+        return cls(**fields)
+
+
+DeepseekV41DSparkConfig = DeepseekV41MTPConfig
+
+
+@dataclass(frozen=True)
+class DeepseekV41DSparkBackboneOutput:
+    """Outputs of the 3-stage DSpark backbone before projecting ``lm_head``."""
+
+    normalized_hidden_states: torch.Tensor
+    transition_logits: torch.Tensor | None = None
+    confidence_pred: torch.Tensor | None = None
+    router_logits: dict[str, torch.Tensor] | None = None
+    router_weights: dict[str, torch.Tensor] | None = None
+
+
+class DeepseekV41MTPStageOutput(NamedTuple):
+    """Per-stage state kept PyTree-compatible across FSDP2 & activation checkpointing."""
+
+    streams: torch.Tensor
+    pre_mix: torch.Tensor
+    target_hidden_states: torch.Tensor
+    normalized_hidden_states: torch.Tensor | None = None
+    transition_logits: torch.Tensor | None = None
+    confidence_pred: torch.Tensor | None = None
+    router_logits: torch.Tensor | None = None
+    router_weights: torch.Tensor | None = None
+
+
+@dataclass
+class DeepseekV41DSparkForwardOutput:
+    """Aligned DSpark forward tensors consumed by :func:`compute_dspark_loss`."""
+
+    draft_logits: torch.Tensor  # [batch, num_anchors, block_size, vocab_size]
+    target_ids: torch.Tensor  # [batch, num_anchors, block_size]
+    eval_mask: torch.Tensor  # [batch, num_anchors, block_size]
+    block_keep_mask: torch.Tensor  # [batch, num_anchors]
+    confidence_pred: torch.Tensor | None = None  # [batch, num_anchors, block_size]
+    aligned_target_logits: torch.Tensor | None = None  # [batch, num_anchors, block_size, vocab_size]
+
+
+class _DSparkStageResidual(NamedTuple):
+    """Opaque residual payload carried from ``_pre_moe_forward`` to ``_post_moe_forward``."""
+
+    streams: torch.Tensor
+    post: torch.Tensor
+    comb: torch.Tensor
+
+
+def validate_dspark_target_layer_ids(layer_ids: Sequence[int], num_target_layers: int) -> list[int]:
+    """Validate strictly increasing target capture layer IDs in ``{-1} U [0, num_target_layers - 1]``."""
+    resolved = [int(layer_id) for layer_id in layer_ids]
+    if not resolved:
+        raise ValueError("dspark.target_layer_ids must not be empty")
+    end = int(num_target_layers) - 1
+    previous: int | None = None
+    for layer_id in resolved:
+        if not (layer_id == -1 or 0 <= layer_id <= end):
+            raise ValueError(
+                f"dspark target_layer_id {layer_id} is out of range {{-1}} U [0, {end}] "
+                f"for num_hidden_layers={num_target_layers}"
+            )
+        if previous is not None and layer_id <= previous:
+            raise ValueError(f"dspark.target_layer_ids must be strictly increasing, got {resolved}")
+        previous = layer_id
+    return resolved
+
+
+def context_doc_ids(seq_lens: torch.Tensor, seq_len: int, device: torch.device) -> torch.Tensor:
+    """Per-token document ID ``[batch, seq_len]`` from packed ``seq_lens`` ``[batch, max_docs]``."""
+    boundaries = seq_lens.to(device=device, dtype=torch.long).cumsum(dim=1)
+    positions = torch.arange(seq_len, device=device, dtype=torch.long)
+    return (boundaries.unsqueeze(1) <= positions.view(1, -1, 1)).sum(dim=2)
+
+
+def build_anchor_candidate_mask(
+    *,
+    seq_len: int,
+    loss_mask: torch.Tensor,
+    doc_remaining: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Mask of valid anchor positions whose anchor token and first target are supervised."""
+    num_candidates = max(seq_len - 1, 0)
+    if num_candidates == 0:
+        return loss_mask[:, :0].bool()
+    anchor_valid = loss_mask[:, :num_candidates] > 0.5
+    first_target_valid = loss_mask[:, 1 : num_candidates + 1] > 0.5
+    valid = anchor_valid & first_target_valid
+    if doc_remaining is not None:
+        valid = valid & (doc_remaining[:, :num_candidates] >= 1)
+    return valid
+
+
+def sample_anchor_positions(
+    *,
+    seq_len: int,
+    loss_mask: torch.Tensor,
+    num_anchors: int,
+    device: torch.device,
+    doc_remaining: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Uniformly sample up to ``num_anchors`` sorted anchor positions per row without replacement."""
+    valid = build_anchor_candidate_mask(
+        seq_len=seq_len,
+        loss_mask=loss_mask,
+        doc_remaining=doc_remaining,
+    )
+    valid_counts = valid.sum(dim=1)
+    bsz = loss_mask.shape[0]
+    num_candidates = valid.shape[1]
+    max_n = int(num_anchors)
+    if num_candidates == 0:
+        anchors = torch.zeros(bsz, max_n, dtype=torch.long, device=device)
+        keep_mask = torch.zeros(bsz, max_n, dtype=torch.bool, device=device)
+        return anchors, keep_mask
+
+    indices = torch.arange(num_candidates, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+    masked_indices = torch.where(valid, indices, torch.full_like(indices, seq_len + 1))
+    random_vals = torch.rand(bsz, num_candidates, device=device, generator=generator)
+    random_vals = torch.where(valid, random_vals, torch.full_like(random_vals, 2.0))
+    _, sorted_idx = random_vals.sort(dim=1)
+    gathered = torch.gather(masked_indices, 1, sorted_idx)
+    if num_candidates < max_n:
+        pad = torch.full(
+            (bsz, max_n - num_candidates),
+            seq_len + 1,
+            dtype=gathered.dtype,
+            device=device,
+        )
+        gathered = torch.cat([gathered, pad], dim=1)
+    anchors = gathered[:, :max_n].sort(dim=1).values
+    keep_mask = torch.arange(max_n, device=device).unsqueeze(0) < valid_counts.unsqueeze(1).clamp(max=max_n)
+    anchors = torch.where(keep_mask, anchors, torch.zeros_like(anchors))
+    return anchors, keep_mask
+
+
+def build_eval_mask(
+    *,
+    seq_len: int,
+    loss_mask: torch.Tensor,
+    label_indices: torch.Tensor,
+    safe_label_indices: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    doc_remaining: torch.Tensor | None = None,
+    anchor_positions: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Contiguous prefix mask ``[batch, num_anchors, block_size]`` stopping at document/supervision ends."""
+    target_valid = label_indices < seq_len
+    target_loss_mask = torch.gather(
+        loss_mask.unsqueeze(1).expand(-1, label_indices.size(1), -1),
+        2,
+        safe_label_indices,
+    )
+    eval_mask = target_valid & (target_loss_mask > 0.5) & block_keep_mask.unsqueeze(-1)
+    if doc_remaining is not None:
+        if anchor_positions is None:
+            raise ValueError("anchor_positions is required when doc_remaining is provided")
+        block_size = label_indices.size(-1)
+        step = torch.arange(1, block_size + 1, device=label_indices.device).view(1, 1, -1)
+        anchor_remaining = torch.gather(doc_remaining, 1, anchor_positions).unsqueeze(-1)
+        eval_mask = eval_mask & (step <= anchor_remaining)
+    return eval_mask.to(torch.int32).cumprod(dim=-1).bool()
+
+
+def create_position_ids(
+    anchor_positions: torch.Tensor,
+    block_size: int,
+    context_position_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Draft query RoPE positions ``[batch, num_anchors * block_size]``."""
+    bsz, num_blocks = anchor_positions.shape
+    device = anchor_positions.device
+    offsets = torch.arange(block_size, device=device, dtype=torch.long).view(1, 1, -1)
+    if context_position_ids is None:
+        base = anchor_positions.to(torch.long).unsqueeze(-1)
+    else:
+        base = torch.gather(context_position_ids.to(torch.long), 1, anchor_positions).unsqueeze(-1)
+    return (base + offsets).view(bsz, num_blocks * block_size)
+
+
+def build_dspark_position_ids(
+    anchor_positions: torch.Tensor,
+    context_sequence: int,
+    block_size: int,
+    context_position_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Concatenated ``[context, draft]`` position IDs ``[batch, context_sequence + num_anchors * block_size]``."""
+    if anchor_positions.ndim != 2:
+        raise ValueError("DSpark anchor_positions must have shape [batch, num_anchors]")
+    if context_position_ids is None:
+        context = torch.arange(context_sequence, device=anchor_positions.device, dtype=torch.long).view(1, -1)
+        context = context.expand(anchor_positions.shape[0], -1)
+    else:
+        context = context_position_ids.to(device=anchor_positions.device, dtype=torch.long)
+    draft = create_position_ids(anchor_positions, block_size, context_position_ids)
+    return torch.cat((context, draft), dim=1)
+
+
+def build_dspark_attention_mask(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    *,
+    context_sequence: int,
+    block_size: int,
+    sliding_window: int,
+    dtype: torch.dtype,
+    context_doc_ids_tensor: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build the SWA-128 multi-anchor additive attention mask.
+
+    Every draft slot sees the target window ``[anchor - sliding_window, anchor)`` inside its
+    anchor's packed document plus all ``block_size`` parallel draft slots of its own block.
+    Dummy padding blocks keep their own in-block keys visible so no attention row is all ``-inf``.
+    """
+    if anchor_positions.ndim != 2 or block_keep_mask.shape != anchor_positions.shape:
+        raise ValueError("DSpark anchors and block_keep_mask must have matching [batch, num_anchors] shapes")
+    batch, num_anchors = anchor_positions.shape
+    draft_sequence = num_anchors * block_size
+    kv_sequence = context_sequence + draft_sequence
+    device = anchor_positions.device
+
+    query_index = torch.arange(draft_sequence, device=device).view(1, 1, -1, 1)
+    key_index = torch.arange(kv_sequence, device=device).view(1, 1, 1, -1)
+    query_block = query_index // block_size
+    anchor = anchor_positions.view(batch, 1, num_anchors, 1).repeat_interleave(block_size, dim=2)
+    is_context = key_index < context_sequence
+    context_visible = is_context & (key_index < anchor) & (key_index >= anchor - sliding_window)
+    if context_doc_ids_tensor is not None:
+        anchor_doc = torch.gather(context_doc_ids_tensor, 1, anchor_positions)
+        anchor_doc = anchor_doc.view(batch, 1, num_anchors, 1).repeat_interleave(block_size, dim=2)
+        key_doc = F.pad(context_doc_ids_tensor, (0, draft_sequence), value=-1).view(batch, 1, 1, kv_sequence)
+        context_visible = context_visible & (key_doc == anchor_doc)
+
+    is_draft = key_index >= context_sequence
+    key_block = (key_index - context_sequence) // block_size
+    own_block_visible = is_draft & (query_block == key_block)
+    keep = block_keep_mask.view(batch, 1, num_anchors, 1).repeat_interleave(block_size, dim=2)
+    visible = (context_visible & keep) | own_block_visible
+    return torch.where(
+        visible,
+        torch.tensor(0.0, device=device, dtype=dtype),
+        torch.tensor(float("-inf"), device=device, dtype=dtype),
+    )
+
+
+def create_noise_ids(
+    input_ids: torch.Tensor,
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    *,
+    mask_token_id: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Create ``[batch, num_anchors * block_size]`` draft input token IDs ``[anchor, noise, ...]``."""
+    bsz = input_ids.shape[0]
+    num_blocks = anchor_positions.shape[1]
+    device = input_ids.device
+    noise_ids = torch.full(
+        (bsz, num_blocks * block_size),
+        mask_token_id,
+        dtype=torch.long,
+        device=device,
+    )
+    block_starts = (torch.arange(num_blocks, device=device) * block_size).unsqueeze(0).expand(bsz, -1)
+    anchor_tokens = torch.gather(input_ids.to(torch.long), 1, anchor_positions)
+    flat_batch_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, num_blocks)
+    noise_ids[flat_batch_idx, block_starts] = torch.where(
+        block_keep_mask,
+        anchor_tokens,
+        torch.tensor(mask_token_id, dtype=torch.long, device=device),
+    )
+    return noise_ids
+
+
+def create_noise_embed(
+    embed_tokens: nn.Module,
+    input_ids: torch.Tensor,
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    *,
+    mask_token_id: int,
+    block_size: int,
+    detach_embed: bool = False,
+) -> torch.Tensor:
+    """Embed the parallel ``[anchor, noise, ...]`` blocks using ``embed_tokens``."""
+    noise_ids = create_noise_ids(
+        input_ids,
+        anchor_positions,
+        block_keep_mask,
+        mask_token_id=mask_token_id,
+        block_size=block_size,
+    )
+    embedded = embed_tokens(noise_ids)
+    return embedded.detach() if detach_embed else embedded
+
+
+def derive_packing_and_loss_mask(
+    seq_ctx: SequenceContext,
+    shifted_labels: torch.Tensor,
+    *,
+    ignore_idx: int = IGNORE_INDEX,
+    loss_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive unshifted per-token ``loss_mask`` and packed document metadata from XTuner's ``seq_ctx``.
+
+    In XTuner's SFT/RL collator, ``seq_ctx.input_ids`` is ``raw_input_ids[:, :-1]`` and
+    ``shifted_labels`` is ``raw_labels[:, 1:]`` (with ``cu_seq_lens`` marking document spans and
+    ``num_padding`` marking trailing padding tokens). Therefore, for any non-initial token ``t``
+    inside a packed document ``[doc_start, doc_end)``, ``input_ids[t]`` was supervised in
+    ``raw_labels`` iff ``shifted_labels[t - 1] != ignore_idx``.
+
+    Returns:
+        tuple: ``(input_ids, token_loss_mask, position_ids, doc_remaining, doc_ids)`` all on the
+        device of ``shifted_labels`` with leading shape ``[batch, seq_len]``. Padding tokens receive
+        ``doc_ids = -2`` and ``doc_remaining = 0`` so they never match any anchor or draft key.
+    """
+    if seq_ctx.input_ids is None:
+        raise ValueError("DeepSeek-V4.1 DSpark requires token input_ids in SequenceContext")
+    device = shifted_labels.device
+    input_ids = seq_ctx.input_ids.to(device=device, dtype=torch.long)
+    bsz, seq_len = input_ids.shape
+    if shifted_labels.shape != (bsz, seq_len):
+        raise ValueError(f"shifted_labels shape {tuple(shifted_labels.shape)} must match input_ids {(bsz, seq_len)}")
+
+    cu_seq_lens = seq_ctx.cu_seq_lens_k
+    cu_seq_lens_cpu = getattr(seq_ctx, "cu_seq_lens_q_cpu", None)
+    if cu_seq_lens_cpu is not None and cu_seq_lens is getattr(seq_ctx, "cu_seq_lens_q", None):
+        cu_seq_lens = cu_seq_lens_cpu
+    offsets = cu_seq_lens.to(device="cpu", dtype=torch.long).tolist()
+    real_tokens = max(seq_len - int(seq_ctx.num_padding), 0)
+
+    doc_ids = torch.full((bsz, seq_len), -2, dtype=torch.long, device=device)
+    doc_remaining = torch.zeros((bsz, seq_len), dtype=torch.long, device=device)
+    doc_starts_mask = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
+    derived_positions = torch.zeros((bsz, seq_len), dtype=torch.long, device=device)
+
+    doc_idx = 0
+    for start, end in zip(offsets[:-1], offsets[1:]):
+        clamped_start = min(max(int(start), 0), real_tokens)
+        clamped_end = min(max(int(end), 0), real_tokens)
+        if clamped_end <= clamped_start:
+            continue
+        span_len = clamped_end - clamped_start
+        doc_ids[:, clamped_start:clamped_end] = doc_idx
+        doc_remaining[:, clamped_start:clamped_end] = torch.arange(
+            span_len - 1, -1, -1, device=device, dtype=torch.long
+        )
+        derived_positions[:, clamped_start:clamped_end] = torch.arange(span_len, device=device, dtype=torch.long)
+        doc_starts_mask[:, clamped_start] = True
+        doc_idx += 1
+
+    if (
+        seq_ctx.position_ids is not None
+        and seq_ctx.position_ids.ndim == 2
+        and seq_ctx.position_ids.shape == (bsz, seq_len)
+    ):
+        position_ids = seq_ctx.position_ids.to(device=device, dtype=torch.long)
+    else:
+        position_ids = derived_positions
+
+    if loss_mask is not None:
+        token_loss_mask = loss_mask.to(device=device, dtype=torch.float32)
+    else:
+        prev_supervised = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
+        if seq_len > 1:
+            prev_supervised[:, 1:] = shifted_labels[:, :-1].ne(ignore_idx)
+        valid_real = doc_ids >= 0
+        token_loss_mask = (valid_real & (~doc_starts_mask) & prev_supervised).to(torch.float32)
+
+    return input_ids, token_loss_mask, position_ids, doc_remaining, doc_ids
+
+
+class _GatherSPSequence(torch.autograd.Function):
+    """Gather ``[batch, local_seq, ...]`` along ``dim=1`` across ``sp_mesh`` and slice ``:total_length``."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx,
+        tensor: torch.Tensor,
+        sp_group: dist.ProcessGroup,
+        sp_size: int,
+        total_length: int,
+    ) -> torch.Tensor:
+        ctx.sp_group = sp_group
+        ctx.sp_size = sp_size
+        ctx.local_length = tensor.shape[1]
+        contiguous = tensor.contiguous()
+        shards = [torch.empty_like(contiguous) for _ in range(sp_size)]
+        dist.all_gather(shards, contiguous, group=sp_group)
+        gathered = torch.cat(shards, dim=1)
+        return gathered[:, :total_length]
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:  # type: ignore[override]
+        padded_length = ctx.sp_size * ctx.local_length
+        if grad_output.shape[1] < padded_length:
+            pad_shape = (
+                grad_output.shape[0],
+                padded_length - grad_output.shape[1],
+                *grad_output.shape[2:],
+            )
+            grad_padded = torch.cat([grad_output, grad_output.new_zeros(pad_shape)], dim=1)
+        else:
+            grad_padded = grad_output[:, :padded_length]
+        chunks = [chunk.contiguous() for chunk in grad_padded.chunk(ctx.sp_size, dim=1)]
+        grad_input = torch.empty_like(chunks[0])
+        dist.reduce_scatter(grad_input, chunks, op=dist.ReduceOp.SUM, group=ctx.sp_group)
+        return grad_input, None, None, None
+
+
+def gather_sp_sequence(
+    tensor: torch.Tensor,
+    sp_mesh: DeviceMesh | None,
+    total_length: int,
+) -> torch.Tensor:
+    """Gather sequence shards across ``sp_mesh`` back to ``[batch, total_length, ...]``."""
+    if sp_mesh is None or sp_mesh.size() <= 1:
+        return tensor[:, :total_length]
+    return _GatherSPSequence.apply(tensor, sp_mesh.get_group(), sp_mesh.size(), total_length)
+
+
+class DeepseekV41DSparkAttention(CSA2Attention):
+    """Cache-free SWA-only MLA attention over concatenated ``[target_kv, draft_kv]``."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        layer_idx: int,
+        config: CSA2Config,
+        attn_backend: Literal["sdpa", "eager"] = "sdpa",
+    ) -> None:
+        if attn_backend not in ("sdpa", "eager"):
+            raise ValueError(f"DeepSeek-V4.1 DSpark attention supports 'sdpa' or 'eager', got {attn_backend!r}")
+        super().__init__(hidden_size=hidden_size, layer_idx=layer_idx, config=config)
+        if self.compress_ratio != 0 or self.compressor is not None or self.indexer is not None:
+            raise ValueError("DeepSeek-V4.1 DSpark layers must be SWA-only with compress_ratio=0")
+        self.attn_backend = attn_backend
+
+    def forward(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attend draft queries ``[B, D, H]`` to target context ``[B, C, H]`` and their own draft block."""
+        batch, draft_sequence, _ = hidden_states.shape
+        context_sequence = target_hidden_states.shape[1]
+        if target_hidden_states.shape[0] != batch:
+            raise ValueError("DSpark target and draft hidden states must have the same batch size")
+        if position_ids.shape != (batch, context_sequence + draft_sequence):
+            raise ValueError("DSpark position_ids must cover the concatenated target and draft sequences")
+        expected_mask_shape = (batch, 1, draft_sequence, context_sequence + draft_sequence)
+        if attention_mask.shape != expected_mask_shape:
+            raise ValueError(f"DSpark attention_mask must have shape {expected_mask_shape}")
+
+        target_angles = rope_angles(
+            position_ids[:, :context_sequence],
+            dim=self.config.qk_rope_head_dim,
+            theta=self.rope_theta,
+            scaling=self.rope_scaling,
+        )
+        draft_angles = rope_angles(
+            position_ids[:, context_sequence:],
+            dim=self.config.qk_rope_head_dim,
+            theta=self.rope_theta,
+            scaling=self.rope_scaling,
+        )
+        query_latent = self.q_norm(self.wq_a(hidden_states))
+        query = apply_tail_rope(self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim)), draft_angles)
+
+        target_kv = quantize_cache(
+            apply_tail_rope(self.kv_norm(self.wkv(target_hidden_states)), target_angles),
+            format="fp8",
+            block_size=32,
+        )
+        draft_kv = quantize_cache(
+            apply_tail_rope(self.kv_norm(self.wkv(hidden_states)), draft_angles),
+            format="fp8",
+            block_size=32,
+        )
+        kv = torch.cat((target_kv, draft_kv, target_kv.new_zeros(batch, 1, self.head_dim)), dim=1)
+
+        bias = attention_mask.expand(-1, self.num_heads, -1, -1).float()
+        sink = (
+            materialize_full(self.attn_sink, name="attn_sink")
+            .float()
+            .view(1, self.num_heads, 1, 1)
+            .expand(batch, -1, draft_sequence, -1)
+        )
+        bias = torch.cat((bias, sink), dim=-1)
+
+        if self.attn_backend == "sdpa":
+            with torch.autocast(device_type=query.device.type, enabled=False):
+                attended = (
+                    F.scaled_dot_product_attention(
+                        query.float().transpose(1, 2),
+                        kv.float().unsqueeze(1),
+                        kv.float().unsqueeze(1),
+                        attn_mask=bias,
+                        dropout_p=0.0,
+                        scale=self.head_dim**-0.5,
+                    )
+                    .transpose(1, 2)
+                    .to(query.dtype)
+                )
+        else:
+            with torch.autocast(device_type=query.device.type, enabled=False):
+                logits = torch.einsum("bshd,btd->bhst", query.float(), kv.float()) * self.head_dim**-0.5
+                probabilities = (logits + bias).softmax(dim=-1)
+                attended = torch.einsum("bhst,btd->bshd", probabilities, kv.float()).to(query.dtype)
+
+        rotated = apply_tail_rope(attended, draft_angles, inverse=True)
+        grouped = rotated.reshape(batch, draft_sequence, self.num_groups, -1)
+        return self.wo_b(self.wo_a(grouped).flatten(2))
+
+
+class DeepseekV41MarkovHead(nn.Module):
+    """Rank-factorized first-order token-transition bias ``mtp.2.markov_head``."""
+
+    def __init__(self, vocab_size: int, markov_rank: int, initializer_range: float = 0.02) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.markov_rank = markov_rank
+        self.initializer_range = initializer_range
+        self.embed = nn.Embedding(vocab_size, markov_rank)
+        self.head = build_linear(markov_rank, vocab_size, bias=False)
+
+    def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
+        """Exclude token lookup and vocabulary output tables from Muon orthogonalization."""
+        return (self.embed.weight, cast(nn.Parameter, self.head.weight))
+
+    def init_weights(self) -> None:
+        init_params(self.embed.weight, lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range))
+        init_params(
+            cast(nn.Parameter, self.head.weight),
+            lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range),
+        )
+
+    def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        embedding = self.embed(token_ids)
+        return self.head(embedding), embedding
+
+
+class DeepseekV41ConfidenceHead(nn.Module):
+    """FP32 conditional acceptance predictor ``mtp.2.confidence_head``."""
+
+    def __init__(self, hidden_size: int, markov_rank: int, initializer_range: float = 0.02) -> None:
+        super().__init__()
+        self.initializer_range = initializer_range
+        self.proj = nn.Linear(hidden_size + markov_rank, 1, bias=False, dtype=torch.float32)
+        setattr(self.proj, "fp32_param_names", ("weight",))
+
+    def init_weights(self) -> None:
+        init_params(self.proj.weight, lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range))
+
+    def forward(self, hidden_states: torch.Tensor, markov_embeddings: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[:-1] != markov_embeddings.shape[:-1]:
+            raise ValueError("DSpark hidden states and Markov embeddings must have matching leading dimensions")
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            weight = materialize_full(self.proj.weight, name="confidence_head.proj").float()
+            features = torch.cat((hidden_states.float(), markov_embeddings.float()), dim=-1)
+            return F.linear(features, weight).squeeze(-1)
+
+
+class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
+    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``).
+
+    Subclasses :class:`DeepseekV41DecoderLayer` so routed MoE experts, shared experts, EP/ExpertTP
+    dispatchers, ``NoAuxRouter``, single-pass mHC parameters, and ``torch_moe_path`` CPU testing
+    work identically to the main backbone layers.
+    """
+
+    self_attn: DeepseekV41DSparkAttention  # type: ignore[assignment]
+
+    def __init__(
+        self,
+        *,
+        stage_idx: int,
+        dspark_cfg: DeepseekV41MTPConfig,
+        vocab_size: int,
+        rms_norm_eps: float,
+        rms_norm_type: Literal["default", "zero_centered"] = "default",
+        attention_config: CSA2Config,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            rms_norm_eps=rms_norm_eps,
+            rms_norm_type=rms_norm_type,
+            attention_config=attention_config,
+            engram_cfg=None,
+            **kwargs,
+        )
+        self.stage_idx = stage_idx
+        self.dspark_cfg = dspark_cfg
+        self.self_attn = DeepseekV41DSparkAttention(
+            hidden_size=self.hidden_size,
+            layer_idx=self.layer_idx,
+            config=attention_config,
+            attn_backend=dspark_cfg.attn_backend,
+        )
+        self.main_proj: nn.Module | None = None
+        self.main_norm: RMSNorm | None = None
+        if stage_idx == 0:
+            self.main_proj = build_linear(
+                self.hidden_size * len(dspark_cfg.target_layer_ids),
+                self.hidden_size,
+                bias=False,
+            )
+            self.main_norm = RMSNorm(self.hidden_size, eps=rms_norm_eps, type=rms_norm_type)
+
+        self.norm: RMSNorm | None = None
+        self.markov_head: DeepseekV41MarkovHead | None = None
+        self.confidence_head: DeepseekV41ConfidenceHead | None = None
+        if stage_idx == dspark_cfg.num_layers - 1:
+            self.norm = RMSNorm(self.hidden_size, eps=rms_norm_eps, type=rms_norm_type)
+            self.markov_head = DeepseekV41MarkovHead(
+                vocab_size=vocab_size,
+                markov_rank=dspark_cfg.markov_rank,
+                initializer_range=self.initializer_range,
+            )
+            self.confidence_head = DeepseekV41ConfidenceHead(
+                hidden_size=self.hidden_size,
+                markov_rank=dspark_cfg.markov_rank,
+                initializer_range=self.initializer_range,
+            )
+            if not dspark_cfg.enable_confidence_head:
+                self.confidence_head.requires_grad_(False)
+
+    @override
+    def init_weights(self) -> None:
+        super().init_weights()
+        if self.main_proj is not None:
+            init_params(
+                cast(nn.Parameter, self.main_proj.weight),
+                lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range),
+            )
+        if self.main_norm is not None:
+            init_params(self.main_norm.weight, nn.init.ones_)
+        if self.norm is not None:
+            init_params(self.norm.weight, nn.init.ones_)
+
+    def _run_stage_pre_moe(
+        self,
+        streams: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        target_hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> tuple[_DSparkStageResidual, torch.Tensor, RouterResults, torch.Tensor]:
+        attn_mix = hc_coefficients(
+            streams,
+            *_hc_params(self, "attn"),
+            hc_mult=self.hc_cfg.hc_mult,
+            norm_eps=self.input_layernorm.variance_epsilon,
+            iters=self.hc_cfg.hc_sinkhorn_iters,
+            eps=self.hc_cfg.hc_eps,
+            projection_block_size=self.hc_cfg.projection_block_size,
+        )
+        if pre_mix is None:
+            pre_mix = torch.zeros(
+                *streams.shape[:2],
+                self.hc_cfg.hc_mult,
+                dtype=torch.float32,
+                device=streams.device,
+            )
+            pre_mix[..., 0] = 1.0
+        collapsed = hc_collapse(streams, pre_mix.float())
+        attended = self.self_attn(
+            self.input_layernorm(collapsed),
+            target_hidden_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+        )
+        streams = hc_post(attended, streams, attn_mix.post, attn_mix.comb)
+
+        ffn_mix = hc_coefficients(
+            streams,
+            *_hc_params(self, "ffn"),
+            hc_mult=self.hc_cfg.hc_mult,
+            norm_eps=self.post_attention_layernorm.variance_epsilon,
+            iters=self.hc_cfg.hc_sinkhorn_iters,
+            eps=self.hc_cfg.hc_eps,
+            projection_block_size=self.hc_cfg.projection_block_size,
+        )
+        routed_input = self.post_attention_layernorm(hc_collapse(streams, attn_mix.pre))
+        router_results: RouterResults = self.gate(routed_input, None)
+        return _DSparkStageResidual(streams, ffn_mix.post, ffn_mix.comb), routed_input, router_results, ffn_mix.pre
+
+    def forward(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        target_hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        previous_token_ids: torch.Tensor | None = None,
+        enable_confidence_head: bool = True,
+        confidence_head_stop_gradient: bool = False,
+        keep_router: bool = False,
+    ) -> DeepseekV41MTPStageOutput:
+        """Apply one native DSpark stage."""
+        if self.main_proj is not None and self.main_norm is not None:
+            target_hidden_states = self.main_norm(self.main_proj(target_hidden_states))
+
+        residual, routed_input, router_results, ffn_pre = self._run_stage_pre_moe(
+            hidden_states,
+            pre_mix,
+            target_hidden_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+        )
+        combined_hidden_states = self._routed_experts(routed_input, router_results)
+        shared_out = self._shared_experts_forward(hidden_states=routed_input) if self.n_shared_experts > 0 else None
+        if shared_out is not None:
+            combined_hidden_states = combined_hidden_states + shared_out
+        combined_hidden_states = combined_hidden_states * self.hidden_factor
+        streams = hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb)
+
+        router_logits = router_results["logits"] if keep_router else None
+        router_weights = router_results["topk_weights"] if keep_router else None
+
+        if self.norm is None:
+            return DeepseekV41MTPStageOutput(
+                streams=streams,
+                pre_mix=ffn_pre,
+                target_hidden_states=target_hidden_states,
+                router_logits=router_logits,
+                router_weights=router_weights,
+            )
+
+        collapsed_final = hc_collapse(streams, ffn_pre.float())
+        normalized_hidden_states = self.norm(collapsed_final)
+        transition_logits = None
+        confidence_pred = None
+        if previous_token_ids is not None:
+            assert self.markov_head is not None
+            transition_logits, markov_embeddings = self.markov_head(previous_token_ids)
+            if enable_confidence_head and self.confidence_head is not None:
+                states, embeddings = normalized_hidden_states, markov_embeddings
+                if confidence_head_stop_gradient:
+                    states, embeddings = states.detach(), embeddings.detach()
+                confidence_pred = self.confidence_head(states, embeddings)
+
+        return DeepseekV41MTPStageOutput(
+            streams=streams,
+            pre_mix=ffn_pre,
+            target_hidden_states=target_hidden_states,
+            normalized_hidden_states=normalized_hidden_states,
+            transition_logits=transition_logits,
+            confidence_pred=confidence_pred,
+            router_logits=router_logits,
+            router_weights=router_weights,
+        )
+
+
+def run_dspark_stages(
+    stages: nn.ModuleList,
+    noise_embeddings: torch.Tensor,
+    target_hidden_states: torch.Tensor,
+    *,
+    hc_mult: int,
+    position_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    previous_token_ids: torch.Tensor | None = None,
+    enable_confidence_head: bool = True,
+    confidence_head_stop_gradient: bool = False,
+    keep_router: bool = False,
+) -> DeepseekV41DSparkBackboneOutput:
+    """Run ``mtp.0`` .. ``mtp.{N-1}`` sequentially on prepared draft & target tensors."""
+    streams = noise_embeddings.unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+    pre_mix = torch.zeros(
+        *noise_embeddings.shape[:2],
+        hc_mult,
+        device=noise_embeddings.device,
+        dtype=torch.float32,
+    )
+    pre_mix[..., 0] = 1.0
+    router_logits_dict: dict[str, torch.Tensor] | None = {} if keep_router else None
+    router_weights_dict: dict[str, torch.Tensor] | None = {} if keep_router else None
+
+    stage_output: DeepseekV41MTPStageOutput | None = None
+    for stage_idx, stage in enumerate(stages):
+        stage_output = stage(
+            streams,
+            pre_mix,
+            target_hidden_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            previous_token_ids=previous_token_ids,
+            enable_confidence_head=enable_confidence_head,
+            confidence_head_stop_gradient=confidence_head_stop_gradient,
+            keep_router=keep_router,
+        )
+        streams = stage_output.streams
+        pre_mix = stage_output.pre_mix
+        target_hidden_states = stage_output.target_hidden_states
+        if keep_router and router_logits_dict is not None and router_weights_dict is not None:
+            if stage_output.router_logits is not None:
+                router_logits_dict[f"mtp_layer{stage_idx}"] = stage_output.router_logits
+            if stage_output.router_weights is not None:
+                router_weights_dict[f"mtp_layer{stage_idx}"] = stage_output.router_weights
+
+    if stage_output is None or stage_output.normalized_hidden_states is None:
+        raise RuntimeError("The final DeepSeek-V4.1 DSpark stage did not produce output states")
+    return DeepseekV41DSparkBackboneOutput(
+        normalized_hidden_states=stage_output.normalized_hidden_states,
+        transition_logits=stage_output.transition_logits,
+        confidence_pred=stage_output.confidence_pred,
+        router_logits=router_logits_dict,
+        router_weights=router_weights_dict,
+    )
+
+
+def _build_loss_weight_mask(
+    *,
+    eval_mask: torch.Tensor,
+    block_size: int,
+    device: torch.device,
+    loss_decay_gamma: float | None,
+) -> torch.Tensor:
+    loss_weight_mask = eval_mask.to(device=device, dtype=torch.float32)
+    if loss_decay_gamma is not None and loss_decay_gamma > 0:
+        positions = torch.arange(block_size, device=device, dtype=torch.float32).view(1, 1, -1)
+        loss_weight_mask = loss_weight_mask * torch.exp(-positions / float(loss_decay_gamma))
+    return loss_weight_mask
+
+
+def _l1_probability_distance_chunk(
+    draft_logits: torch.Tensor,
+    target_logits: torch.Tensor,
+) -> torch.Tensor:
+    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
+    target_probs = torch.softmax(target_logits.float(), dim=-1)
+    return (draft_probs - target_probs).abs().sum(dim=-1)
+
+
+def compute_l1_dist_per_token(
+    *,
+    draft_logits: torch.Tensor,
+    aligned_target_logits: torch.Tensor,
+    chunk_size: int = 128,
+) -> torch.Tensor:
+    """Compute exact FP32 probability L1 distances in chunks without full-vocab temporaries."""
+    output_shape = draft_logits.shape[:-1]
+    vocab_size = draft_logits.shape[-1]
+    flat_draft = draft_logits.reshape(-1, vocab_size)
+    flat_target = aligned_target_logits.reshape(-1, vocab_size)
+    distances = []
+    for start in range(0, flat_draft.shape[0], chunk_size):
+        draft_chunk = flat_draft[start : start + chunk_size]
+        target_chunk = flat_target[start : start + chunk_size]
+        if torch.is_grad_enabled() and draft_chunk.requires_grad:
+            distance = checkpoint(
+                _l1_probability_distance_chunk,
+                draft_chunk,
+                target_chunk,
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
+        else:
+            distance = _l1_probability_distance_chunk(draft_chunk, target_chunk)
+        distances.append(distance)
+    return torch.cat(distances, dim=0).reshape(output_shape)
+
+
+def compute_dspark_loss_terms(
+    *,
+    outputs: DeepseekV41DSparkForwardOutput,
+    loss_weight_mask: torch.Tensor,
+    ce_loss_alpha: float,
+    l1_loss_alpha: float,
+    confidence_head_alpha: float,
+    global_denominator: torch.Tensor | None = None,
+    probability_chunk_tokens: int = 128,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute local DSpark loss numerators, normalized scalar loss, and acceptance diagnostics."""
+    draft_logits = outputs.draft_logits
+    target_ids = outputs.target_ids
+    eval_mask = outputs.eval_mask
+    vocab_size = draft_logits.shape[-1]
+
+    flat_logits = draft_logits.reshape(-1, vocab_size)
+    flat_targets = target_ids.reshape(-1)
+    flat_weights = loss_weight_mask.reshape(-1)
+    ce_per_token = F.cross_entropy(flat_logits.float(), flat_targets, reduction="none")
+    ce_loss_num = (ce_per_token * flat_weights).sum()
+    local_den = flat_weights.sum()
+
+    aligned_target_logits = outputs.aligned_target_logits
+    if aligned_target_logits is not None:
+        aligned_target_logits = aligned_target_logits.detach()
+    has_confidence = outputs.confidence_pred is not None
+    if (l1_loss_alpha > 0 or has_confidence) and aligned_target_logits is None:
+        raise ValueError("aligned_target_logits is required when l1_loss_alpha > 0 or confidence_pred is enabled")
+
+    l1_dist_per_token: torch.Tensor | None = None
+    if aligned_target_logits is not None and (l1_loss_alpha > 0 or has_confidence):
+        l1_dist_per_token = compute_l1_dist_per_token(
+            draft_logits=draft_logits,
+            aligned_target_logits=aligned_target_logits,
+            chunk_size=probability_chunk_tokens,
+        )
+    accept_rate_3d = (1.0 - 0.5 * l1_dist_per_token).clamp(0.0, 1.0) if l1_dist_per_token is not None else None
+
+    zero = ce_loss_num.new_zeros(())
+    l1_loss_num = (
+        (l1_dist_per_token * loss_weight_mask).sum() if (l1_loss_alpha > 0 and l1_dist_per_token is not None) else zero
+    )
+    confidence_loss_num = zero
+    if has_confidence and outputs.confidence_pred is not None:
+        assert accept_rate_3d is not None
+        confidence_errors = F.binary_cross_entropy_with_logits(
+            outputs.confidence_pred.float(),
+            accept_rate_3d.detach(),
+            reduction="none",
+        )
+        confidence_loss_num = (confidence_errors * loss_weight_mask).sum()
+
+    den = global_denominator if global_denominator is not None else local_den
+    ce_loss = ce_loss_num / (den + 1e-6)
+    l1_loss = l1_loss_num / (den + 1e-6) if l1_loss_alpha > 0 else zero
+    confidence_loss = confidence_loss_num / (den + 1e-6) if has_confidence else zero
+    combined = (
+        float(ce_loss_alpha) * ce_loss
+        + float(l1_loss_alpha) * l1_loss
+        + float(confidence_head_alpha) * confidence_loss
+    )
+
+    with torch.no_grad():
+        local_ce = ce_loss_num.detach() / (local_den.detach() + 1e-6)
+        local_l1 = l1_loss_num.detach() / (local_den.detach() + 1e-6) if l1_loss_alpha > 0 else zero.detach()
+        local_conf = confidence_loss_num.detach() / (local_den.detach() + 1e-6) if has_confidence else zero.detach()
+        local_total = (
+            float(ce_loss_alpha) * local_ce
+            + float(l1_loss_alpha) * local_l1
+            + float(confidence_head_alpha) * local_conf
+        )
+        eval_float = eval_mask.to(torch.float32)
+        if accept_rate_3d is not None:
+            valid_accept = accept_rate_3d.detach() * eval_float
+            valid_blocks = (outputs.block_keep_mask & eval_mask.any(dim=-1)).to(torch.float32)
+            tau_per_block = valid_accept.cumprod(dim=-1).sum(dim=-1) + 1.0
+            tau = (tau_per_block * valid_blocks).sum() / valid_blocks.sum().clamp_min(1.0)
+            accept_rate = valid_accept.sum() / eval_float.sum().clamp_min(1.0)
+        else:
+            tau = zero.detach()
+            accept_rate = zero.detach()
+        diagnostics: dict[str, torch.Tensor] = {
+            "dspark_local_loss": local_total,
+            "dspark_ce_loss": local_ce,
+            "dspark_l1_loss": local_l1,
+            "dspark_confidence_loss": local_conf,
+            "dspark_accept_rate": accept_rate,
+            "dspark_tau": tau,
+        }
+    return combined, diagnostics
+
+
+class DeepseekV41DSparkHeadInputs(NamedTuple):
+    """Tensors passed into ``self.lm_head(inputs, dspark_loss_ctx)``."""
+
+    normalized_hidden_states: torch.Tensor  # [batch, num_anchors, block_size, hidden_size]
+    transition_logits: torch.Tensor  # [batch, num_anchors, block_size, vocab_size]
+    confidence_pred: torch.Tensor | None  # [batch, num_anchors, block_size]
+    aligned_target_hidden_states: torch.Tensor | None  # [batch, num_anchors, block_size, hidden_size]
+
+
+class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
+    """Prepared per-microbatch anchor & supervision tensors on the full unsplit sequence."""
+
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    doc_ids: torch.Tensor
+    anchor_positions: torch.Tensor
+    block_keep_mask: torch.Tensor
+    target_ids: torch.Tensor
+    safe_label_indices: torch.Tensor
+    previous_token_ids: torch.Tensor
+    eval_mask: torch.Tensor
+    loss_weight_mask: torch.Tensor
+    global_denominator: torch.Tensor | None = None
+    sp_mesh: DeviceMesh | None = None
+
+    def to(self, device: torch.device | str) -> "DeepseekV41DSparkLossKwargs":
+        for field_name in (
+            "input_ids",
+            "position_ids",
+            "doc_ids",
+            "anchor_positions",
+            "block_keep_mask",
+            "target_ids",
+            "safe_label_indices",
+            "previous_token_ids",
+            "eval_mask",
+            "loss_weight_mask",
+        ):
+            setattr(self, field_name, getattr(self, field_name).to(device))
+        if self.global_denominator is not None:
+            self.global_denominator = self.global_denominator.to(device)
+        return self
+
+
+class DeepseekV41DSparkLossConfig(BaseLossConfig):
+    """Loss configuration building :class:`DeepseekV41DSparkLossContext` from unsplit microbatches."""
+
+    dspark: DeepseekV41MTPConfig
+
+    @property
+    def loss_ctx_cls(self) -> type["DeepseekV41DSparkLossContext"]:
+        return DeepseekV41DSparkLossContext
+
+    @property
+    def _loss_kwargs_cls(self) -> type["DeepseekV41DSparkLossKwargs"]:
+        return DeepseekV41DSparkLossKwargs
+
+    def build(
+        self,
+        data: dict,
+        sp_mesh: DeviceMesh | None = None,
+        device: str | torch.device | None = None,
+    ) -> "DeepseekV41DSparkLossContext | None":
+        if "shifted_labels" not in data or "seq_ctx" not in data:
+            return None
+        if device is None:
+            device = DEVICE
+        seq_ctx: SequenceContext = data["seq_ctx"]
+        if seq_ctx.input_ids is None:
+            return None
+        shifted_labels: torch.Tensor = data["shifted_labels"]
+        input_ids, token_loss_mask, position_ids, doc_remaining, doc_ids = derive_packing_and_loss_mask(
+            seq_ctx,
+            shifted_labels,
+            ignore_idx=self.ignore_idx,
+            loss_mask=data.get("loss_mask"),
+        )
+        bsz, seq_len = input_ids.shape
+        dspark = self.dspark
+
+        if "anchor_positions" in data:
+            anchor_positions = data["anchor_positions"].to(device=input_ids.device, dtype=torch.long)
+            block_keep_mask = data.get("block_keep_mask")
+            if block_keep_mask is None:
+                block_keep_mask = torch.ones_like(anchor_positions, dtype=torch.bool)
+            else:
+                block_keep_mask = block_keep_mask.to(device=input_ids.device, dtype=torch.bool)
+        else:
+            generator: torch.Generator | None = None
+            if dspark.anchor_seed is not None:
+                generator = torch.Generator(device=input_ids.device)
+                generator.manual_seed(int(dspark.anchor_seed))
+            anchor_positions, block_keep_mask = sample_anchor_positions(
+                seq_len=seq_len,
+                loss_mask=token_loss_mask,
+                num_anchors=dspark.num_anchors,
+                device=input_ids.device,
+                doc_remaining=doc_remaining,
+                generator=generator,
+            )
+            if sp_mesh is not None and sp_mesh.size() > 1 and dist.is_initialized():
+                sp_group = sp_mesh.get_group()
+                sp_leader = dist.get_process_group_ranks(sp_group)[0]
+                sync_anchors = anchor_positions.to(device)
+                sync_keep = block_keep_mask.to(device)
+                dist.broadcast(sync_anchors, src=sp_leader, group=sp_group)
+                dist.broadcast(sync_keep, src=sp_leader, group=sp_group)
+                anchor_positions = sync_anchors.to(input_ids.device)
+                block_keep_mask = sync_keep.to(input_ids.device)
+
+        num_blocks = anchor_positions.shape[1]
+        block_size = dspark.block_size
+        offsets = torch.arange(1, block_size + 1, device=input_ids.device, dtype=torch.long).view(1, 1, -1)
+        label_indices = anchor_positions.unsqueeze(-1) + offsets
+        safe_label_indices = label_indices.clamp(max=max(seq_len - 1, 0))
+        safe_label_indices = torch.where(
+            block_keep_mask.unsqueeze(-1),
+            safe_label_indices,
+            torch.zeros_like(safe_label_indices),
+        )
+        target_ids = torch.gather(
+            input_ids.unsqueeze(1).expand(-1, num_blocks, -1),
+            2,
+            safe_label_indices,
+        )
+        anchor_token_ids = torch.gather(input_ids, 1, anchor_positions)
+        previous_token_ids = torch.cat((anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]), dim=-1)
+        eval_mask = build_eval_mask(
+            seq_len=seq_len,
+            loss_mask=token_loss_mask,
+            label_indices=label_indices,
+            safe_label_indices=safe_label_indices,
+            block_keep_mask=block_keep_mask,
+            doc_remaining=doc_remaining,
+            anchor_positions=anchor_positions,
+        )
+        loss_weight_mask = _build_loss_weight_mask(
+            eval_mask=eval_mask,
+            block_size=block_size,
+            device=input_ids.device,
+            loss_decay_gamma=dspark.loss_decay_gamma,
+        )
+        kwargs = DeepseekV41DSparkLossKwargs(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            doc_ids=doc_ids,
+            anchor_positions=anchor_positions,
+            block_keep_mask=block_keep_mask,
+            target_ids=target_ids,
+            safe_label_indices=safe_label_indices,
+            previous_token_ids=previous_token_ids,
+            eval_mask=eval_mask,
+            loss_weight_mask=loss_weight_mask,
+            sp_mesh=sp_mesh,
+        ).to(device)
+        return DeepseekV41DSparkLossContext(self, kwargs)
+
+
+class DeepseekV41DSparkLossContext(BaseLossContext):
+    """Loss context consumed via ``self.lm_head(dspark_head_inputs, dspark_loss_ctx)``."""
+
+    loss_cfg: DeepseekV41DSparkLossConfig
+    loss_kwargs: DeepseekV41DSparkLossKwargs
+
+    @staticmethod
+    def build_batches(  # type: ignore[override]
+        loss_ctx_list: list["DeepseekV41DSparkLossContext"],
+        cu_seq_lens_list: Sequence[torch.IntTensor] | None = None,
+        sp_mesh: DeviceMesh | None = None,
+    ) -> list["DeepseekV41DSparkLossContext"]:
+        """Calibrate global token denominator across all microbatches of one step and all ranks."""
+        del cu_seq_lens_list, sp_mesh
+        assert len(loss_ctx_list) > 0, "loss_ctx_list cannot be empty"
+        rank_den = sum(ctx.loss_kwargs.loss_weight_mask.sum() for ctx in loss_ctx_list)
+        global_den = cast(torch.Tensor, rank_den).detach().clone()
+        if dist.is_initialized():
+            dist.all_reduce(global_den, op=dist.ReduceOp.SUM)
+        for ctx in loss_ctx_list:
+            ctx._batch_size = len(loss_ctx_list)
+            ctx.loss_kwargs.global_denominator = global_den
+        return loss_ctx_list
+
+    def forward(  # type: ignore[override]
+        self,
+        head_inputs: DeepseekV41DSparkHeadInputs,
+        head_weight: torch.Tensor,
+        head_bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[None, ModelForwardExtraLogInfo]]:
+        if head_bias is not None:
+            raise NotImplementedError("DeepSeek-V4.1 DSpark loss does not support head_bias")
+        dspark = self.loss_cfg.dspark
+        kwargs = self.loss_kwargs
+        draft_head_weight = head_weight.detach() if dspark.detach_embed_and_head else head_weight
+
+        with torch.autocast(device_type=head_inputs.normalized_hidden_states.device.type, enabled=False):
+            base_logits = F.linear(head_inputs.normalized_hidden_states.float(), draft_head_weight.float())
+            draft_logits = base_logits + head_inputs.transition_logits.float()
+            aligned_target_logits: torch.Tensor | None = None
+            if head_inputs.aligned_target_hidden_states is not None:
+                with torch.no_grad():
+                    aligned_target_logits = F.linear(
+                        head_inputs.aligned_target_hidden_states.detach().float(),
+                        head_weight.detach().float(),
+                    )
+
+        forward_outputs = DeepseekV41DSparkForwardOutput(
+            draft_logits=draft_logits,
+            target_ids=kwargs.target_ids,
+            eval_mask=kwargs.eval_mask,
+            block_keep_mask=kwargs.block_keep_mask,
+            confidence_pred=head_inputs.confidence_pred,
+            aligned_target_logits=aligned_target_logits,
+        )
+        global_den = kwargs.global_denominator
+        if global_den is None:
+            global_den = kwargs.loss_weight_mask.sum().detach().clone()
+            if dist.is_initialized():
+                dist.all_reduce(global_den, op=dist.ReduceOp.SUM)
+
+        loss, diagnostics = compute_dspark_loss_terms(
+            outputs=forward_outputs,
+            loss_weight_mask=kwargs.loss_weight_mask,
+            ce_loss_alpha=dspark.ce_loss_alpha,
+            l1_loss_alpha=dspark.l1_loss_alpha,
+            confidence_head_alpha=dspark.confidence_head_alpha,
+            global_denominator=global_den,
+            probability_chunk_tokens=dspark.probability_chunk_tokens,
+        )
+        if dist.is_initialized():
+            loss = autograd_all_reduce(loss, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
+
+        extra_info = ModelForwardExtraLogInfo(diagnostics)
+        return loss, (None, extra_info)
+
+
+__all__ = [
+    "DeepseekV41MTPConfig",
+    "DeepseekV41DSparkConfig",
+    "DeepseekV41DSparkBackboneOutput",
+    "DeepseekV41MTPStageOutput",
+    "DeepseekV41DSparkForwardOutput",
+    "DeepseekV41DSparkHeadInputs",
+    "DeepseekV41DSparkAttention",
+    "DeepseekV41MarkovHead",
+    "DeepseekV41ConfidenceHead",
+    "DeepseekV41MTPStage",
+    "DeepseekV41DSparkLossConfig",
+    "DeepseekV41DSparkLossKwargs",
+    "DeepseekV41DSparkLossContext",
+    "validate_dspark_target_layer_ids",
+    "context_doc_ids",
+    "build_anchor_candidate_mask",
+    "sample_anchor_positions",
+    "build_eval_mask",
+    "create_position_ids",
+    "create_noise_ids",
+    "create_noise_embed",
+    "build_dspark_position_ids",
+    "build_dspark_attention_mask",
+    "derive_packing_and_loss_mask",
+    "gather_sp_sequence",
+    "run_dspark_stages",
+    "compute_l1_dist_per_token",
+    "compute_dspark_loss_terms",
+]

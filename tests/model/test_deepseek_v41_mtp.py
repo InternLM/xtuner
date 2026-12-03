@@ -1,0 +1,1153 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Tests for the DeepSeek-V4.1-Flash native DSpark parallel drafter (``mtp.0`` .. ``mtp.2``).
+
+Covers:
+1. Configuration validation, ``from_hf(..., enable_mtp=True)``, released HF key mapping, FP32
+   parameter pinning, and Muon mixed-expert-count parameter routing (backbone vs DSpark).
+2. Strict loading of quantized (FP8 + packed FP4) and unquantized ``mtp.0..2`` checkpoints.
+3. Cache-free DSpark MLA attention (``sdpa`` vs ``eager`` in FP32 and BF16), SWA-128 multi-anchor
+   masking, packed document isolation, and ``confidence_head_stop_gradient``.
+4. Joint training, ``detach_target_features=False``, ``freeze_backbone=True`` draft-only training,
+   activation checkpointing, and multi-process CPU ``gloo`` FSDP2 + ``SP_SIZE=2`` parity.
+5. Numerical forward/loss/gradient parity against NVIDIA NeMo AutoModel's
+   ``DeepseekV41ForCausalLM`` + ``HFDSparkTargetModel`` + ``DeepseekV41DSparkModel`` +
+   ``compute_dspark_loss`` on single and packed sequences, plus released-checkpoint dequantization.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from safetensors import safe_open
+from safetensors.torch import save_file
+from torch.distributed.device_mesh import init_device_mesh
+
+from xtuner._testing.deepseek_v41_automodel import (
+    automodel_deepseek_v41_available,
+    load_automodel_deepseek_v41,
+)
+from xtuner._testing.deepseek_v41_checkpoint import (
+    released_directory,
+    released_from_xtuner,
+)
+from xtuner._testing.deepseek_v41_torch_moe import (
+    plain_routed_experts,
+    routed_expert_records,
+    torch_moe_path,
+)
+from xtuner.v1.config import FSDPConfig, MuonConfig
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.datasets.collator import sft_llm_collator
+from xtuner.v1.model import (
+    DeepseekV41Config,
+    DeepseekV41DSparkConfig,
+    DeepseekV41MTPConfig,
+    get_model_config_from_hf,
+)
+from xtuner.v1.model.base import HeadConfig
+from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
+    build_dspark_attention_mask,
+    build_dspark_position_ids,
+)
+from xtuner.v1.ops.weight_dequant import dequantize_released_weight
+
+
+VOCAB = 32
+FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+LOGITS_MAX_RELATIVE_L2 = 1e-4
+GRADIENT_MAX_RELATIVE_L2 = 1e-4
+GRADIENT_NORM_FLOOR = 1e-5
+ROUTED_EXPERTS_MAX_RELATIVE_L2 = 3e-2
+
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+needs_automodel = pytest.mark.skipif(
+    not automodel_deepseek_v41_available(),
+    reason="AutoModel DeepSeek-V4.1 reference is not importable",
+)
+
+TINY_MTP_ATTENTION = dict(
+    num_attention_heads=2,
+    head_dim=8,
+    qk_rope_head_dim=4,
+    q_lora_rank=8,
+    o_lora_rank=8,
+    o_groups=1,
+    sliding_window=4,
+    rms_norm_eps=1e-20,
+    rope_theta=10000.0,
+    rope_scaling=DEFAULT_ROPE_SCALING,
+    compress_ratios=[0, 0, 2, 2, 1, 1, 0, 0, 0],
+    compress_rope_theta=160000.0,
+    kv_source_layer_ids=[2, 4],
+    index_source_layer_ids=[2, 4, 5],
+    index_n_heads=2,
+    index_head_dim=8,
+    index_topk=2,
+    candidate_source_layer_id=4,
+    candidate_topk_blocks=2,
+    candidate_block_size=2,
+)
+
+
+def tiny_dspark_cfg(**overrides) -> DeepseekV41MTPConfig:
+    fields = dict(
+        num_layers=3,
+        block_size=5,
+        noise_token_id=VOCAB - 1,
+        target_layer_ids=[3, 4, 5],
+        markov_rank=4,
+        n_routed_experts=2,
+        num_experts_per_tok=2,
+        num_anchors=2,
+        attn_backend="eager",
+        anchor_seed=7,
+    )
+    fields.update(overrides)
+    return DeepseekV41MTPConfig(**fields)
+
+
+def tiny_mtp_config(**overrides) -> DeepseekV41Config:
+    values = dict(
+        vocab_size=VOCAB,
+        max_position_embeddings=64,
+        pad_token_id=2,
+        eos_token_id=1,
+        num_hidden_layers=6,
+        hidden_size=16,
+        intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-20,
+        attention=CSA2Config(**TINY_MTP_ATTENTION),
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        engram=None,
+        dspark=tiny_dspark_cfg(),
+    )
+    values.update(overrides)
+    return DeepseekV41Config(**values)
+
+
+def build_model(config: DeepseekV41Config | None = None, device: str = "cpu"):
+    with patch("torch.cuda.Stream"):
+        model = (config or tiny_mtp_config()).build()
+    model.to(device)
+    model.init_weights()
+    return model
+
+
+@contextmanager
+def cpu_runtime_devices():
+    """Keep loss/model default ``DEVICE`` constants on CPU when GPUs are visible."""
+    targets = (
+        "xtuner.v1.loss.ce_loss.DEVICE",
+        "xtuner.v1.loss.moe_loss.DEVICE",
+        "xtuner.v1.model.base.DEVICE",
+        "xtuner.v1.model.moe.moe.DEVICE",
+        "xtuner.v1.module.decoder_layer.deepseek_v41.dspark.DEVICE",
+    )
+    with ExitStack() as stack:
+        for target in targets:
+            stack.enter_context(patch(target, "cpu"))
+        yield
+
+
+def load_on_cpu(model, source):
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        return model.from_hf(source, strict=True)
+
+
+def decoded_elementwise(checkpoint: dict[str, torch.Tensor], key: str) -> torch.Tensor:
+    scale_key = key.removesuffix(".weight") + ".scale"
+    stored = checkpoint[key]
+    if scale_key not in checkpoint:
+        return stored.to(torch.bfloat16)
+    scale = checkpoint[scale_key].to(torch.float32)
+    if stored.dtype == torch.int8:
+        rows, columns = stored.shape[0], stored.shape[1] * 2
+        out = torch.zeros(rows, columns)
+        for r in range(rows):
+            for c in range(columns):
+                code = (int(stored[r, c // 2]) >> (4 * (c % 2))) & 0xF
+                out[r, c] = (-1.0 if code & 8 else 1.0) * FP4_LEVELS[code & 7] * scale[r, c // 32]
+        return out.to(torch.bfloat16)
+    rows, columns = stored.shape
+    row_block = 1 if scale.shape[0] == rows else 32
+    out = torch.zeros(rows, columns)
+    for r in range(rows):
+        for c in range(columns):
+            out[r, c] = stored[r, c].to(torch.float32) * scale[r // row_block, c // 32]
+    return out.to(torch.bfloat16)
+
+
+def relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    a, e = actual.detach().float().flatten(), expected.detach().float().flatten()
+    return float((a - e).norm() / e.norm().clamp_min(1e-12))
+
+
+# --------------------------------------------------------------------------- config, keys & Muon
+
+
+def test_dspark_config_validation_and_from_hf(tmp_path: Path):
+    assert DeepseekV41DSparkConfig is DeepseekV41MTPConfig
+    directory = released_directory(tmp_path / "released", vocab_size=9, with_engram=True, with_mtp=True)
+
+    # Default from_hf keeps dspark disabled for backward compatibility with backbone-only crops.
+    cfg_no_mtp = get_model_config_from_hf(directory)
+    assert cfg_no_mtp.dspark is None
+
+    cfg_mtp = get_model_config_from_hf(directory, enable_mtp=True)
+    assert cfg_mtp.dspark is not None
+    assert cfg_mtp.dspark.num_layers == 3
+    assert cfg_mtp.dspark.block_size == 5
+    assert cfg_mtp.dspark.target_layer_ids == [3, 4, 5]
+    assert cfg_mtp.dspark.markov_rank == 4
+    assert cfg_mtp.dspark.n_routed_experts == 2
+    assert cfg_mtp.dspark.num_experts_per_tok == 2
+
+    # Schedule validation: missing trailing draft compress_ratios or non-zero draft ratio fails.
+    short_attn = CSA2Config(**{**TINY_MTP_ATTENTION, "compress_ratios": [0, 0, 2, 2, 1, 1]})
+    with pytest.raises(ValueError, match="compress_ratios"):
+        tiny_mtp_config(attention=short_attn).build()
+
+    nonzero_draft_attn = CSA2Config(**{**TINY_MTP_ATTENTION, "compress_ratios": [0, 0, 2, 2, 1, 1, 0, 1, 0]})
+    with pytest.raises(ValueError, match="compress_ratio=0"):
+        tiny_mtp_config(attention=nonzero_draft_attn).build()
+
+    with pytest.raises(ValueError, match="strictly increasing"):
+        tiny_mtp_config(dspark=tiny_dspark_cfg(target_layer_ids=[4, 3])).build()
+
+    with pytest.raises(ValueError, match="out of range"):
+        tiny_mtp_config(dspark=tiny_dspark_cfg(target_layer_ids=[0, 6])).build()
+
+    with pytest.raises(ValueError, match="divisible by ep_size"):
+        tiny_mtp_config(ep_size=4, dspark=tiny_dspark_cfg(n_routed_experts=2)).build()
+
+    with pytest.raises(ValueError, match="noise_token_id"):
+        tiny_mtp_config(dspark=tiny_dspark_cfg(noise_token_id=VOCAB)).build()
+
+    with pytest.raises(ValueError, match="value_head"):
+        tiny_mtp_config(head_config=HeadConfig(type="value_head")).build()
+
+
+def test_dspark_hf_keys_and_fp32_pinning():
+    model = build_model()
+    assert model.mtp is not None and len(model.mtp) == 3
+
+    hf_keys = [key for name in model.state_dict() for key in model.to_hf_key_list(name)]
+    assert len(hf_keys) == len(set(hf_keys))
+    key_set = set(hf_keys)
+
+    for expected in (
+        "mtp.0.main_proj.weight",
+        "mtp.0.main_norm.weight",
+        "mtp.0.attn_norm.weight",
+        "mtp.0.ffn_norm.weight",
+        "mtp.0.hc_attn_fn",
+        "mtp.0.hc_ffn_scale",
+        "mtp.0.attn.attn_sink",
+        "mtp.0.attn.wq_a.weight",
+        "mtp.0.attn.wo_a.weight",
+        "mtp.0.ffn.gate.weight",
+        "mtp.0.ffn.gate.bias",
+        "mtp.0.ffn.shared_experts.w1.weight",
+        "mtp.0.ffn.experts.0.w1.weight",
+        "mtp.0.ffn.experts.1.w2.weight",
+        "mtp.2.norm.weight",
+        "mtp.2.markov_head.embed.weight",
+        "mtp.2.markov_head.head.weight",
+        "mtp.2.confidence_head.proj.weight",
+    ):
+        assert expected in key_set, expected
+
+    assert not any(key.startswith("mtp.1.main_") for key in key_set)
+    assert not any(key.startswith("mtp.0.norm") or key.startswith("mtp.0.markov_head") for key in key_set)
+    assert "mtp.0.ffn.experts.2.w1.weight" not in key_set
+
+    pinned = model.precision.param_names
+    assert "mtp.0.self_attn.attn_sink" in pinned
+    assert "mtp.0.hc_attn_fn" in pinned
+    assert "mtp.2.hc_ffn_scale" in pinned
+    assert "mtp.2.confidence_head.proj.weight" in pinned
+    assert model.mtp[-1].confidence_head.proj.weight.dtype == torch.float32
+
+
+def test_muon_routes_mixed_expert_counts_and_markov_head():
+    model = build_model()
+    with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
+        MuonConfig(moe_gate_up_joint=False).build(model)
+    groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
+
+    # Backbone has 4 routed experts -> fused_w1w3 gets 8, fused_w2 gets 4.
+    assert groups[id(model.layers["0"].experts.fused_w1w3.weight)]["num_experts"] == 8
+    assert groups[id(model.layers["0"].experts.fused_w2.weight)]["num_experts"] == 4
+    # DSpark has 2 routed experts -> fused_w1w3 gets 4, fused_w2 gets 2.
+    assert groups[id(model.mtp[0].experts.fused_w1w3.weight)]["num_experts"] == 4
+    assert groups[id(model.mtp[0].experts.fused_w2.weight)]["num_experts"] == 2
+
+    # main_proj is a regular 2D matrix -> Muon regular; markov_head & confidence_head -> AdamW.
+    assert "algorithm" not in groups[id(model.mtp[0].main_proj.weight)]
+    assert "num_experts" not in groups[id(model.mtp[0].main_proj.weight)]
+    assert groups[id(model.mtp[2].markov_head.embed.weight)].get("algorithm") == "adamw"
+    assert groups[id(model.mtp[2].markov_head.head.weight)].get("algorithm") == "adamw"
+    assert groups[id(model.mtp[2].confidence_head.proj.weight)].get("algorithm") == "adamw"
+
+    # Draft-only training (`freeze_backbone=True`) builds Muon groups with only `mtp.*` parameters.
+    frozen_backbone_model = build_model(tiny_mtp_config(freeze_backbone=True))
+    with patch("xtuner.v1.config.optim.Muon") as muon_cls_frozen, patch("xtuner.v1.config.optim.dist"):
+        MuonConfig(moe_gate_up_joint=True).build(frozen_backbone_model)
+    frozen_groups = {id(p): group for group in muon_cls_frozen.call_args.args[0] for p in group["params"]}
+    assert id(frozen_backbone_model.layers["0"].experts.fused_w1w3.weight) not in frozen_groups
+    assert frozen_groups[id(frozen_backbone_model.mtp[0].experts.fused_w1w3.weight)]["num_experts"] == 2
+
+
+# --------------------------------------------------------------------------- strict checkpoint I/O
+
+
+def test_quantized_and_unquantized_mtp_checkpoints_load_strictly(tmp_path: Path):
+    for mode, quantized in (("quantized", True), ("plain", False)):
+        directory = released_directory(tmp_path / mode, vocab_size=9, with_engram=True, with_mtp=True)
+        source = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=True))
+        checkpoint = released_from_xtuner(source, quantized=quantized)
+        if quantized:
+            assert "mtp.0.main_proj.scale" in checkpoint
+            assert "mtp.0.ffn.experts.0.w1.scale" in checkpoint
+            assert checkpoint["mtp.0.ffn.experts.0.w1.weight"].dtype == torch.int8
+        assert "mtp.0.ffn.gate.bias_vl" in checkpoint
+        save_file(checkpoint, directory / "model.safetensors")
+
+        loaded = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=True))
+        _, unloaded, missing = load_on_cpu(loaded, directory)
+        assert not unloaded and not missing
+
+        for name, parameter in loaded.state_dict().items():
+            if name.startswith("engram_hash."):
+                continue
+            keys = loaded.to_hf_key_list(name)
+            pieces = [decoded_elementwise(checkpoint, k) for k in keys]
+            expected = pieces[0] if len(pieces) == 1 else torch.cat([p.reshape(p.shape[0], -1) for p in pieces])
+            assert torch.equal(
+                parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16),
+                expected.reshape(expected.shape[0], -1),
+            ), name
+
+        # Backbone-only load (`enable_mtp=False`) on the exact same checkpoint must also succeed strictly.
+        backbone_only = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=False))
+        _, b_unloaded, b_missing = load_on_cpu(backbone_only, directory)
+        assert not b_unloaded and not b_missing
+
+
+def test_missing_mtp_scale_or_unknown_mtp_key_fails_strict_load(tmp_path: Path):
+    directory = released_directory(tmp_path / "strict", vocab_size=9, with_engram=False, with_mtp=True)
+    source = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=True))
+    checkpoint = released_from_xtuner(source, quantized=True)
+
+    missing_scale = dict(checkpoint)
+    del missing_scale["mtp.0.main_proj.scale"]
+    save_file(missing_scale, directory / "model.safetensors")
+    target = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=True))
+    with pytest.raises(ValueError, match="mtp.0.main_proj.weight has no scale tensor"):
+        load_on_cpu(target, directory)
+
+    unknown_mtp = dict(checkpoint)
+    unknown_mtp["mtp.1.main_proj.weight"] = torch.zeros(16, 48, dtype=torch.bfloat16)
+    save_file(unknown_mtp, directory / "model.safetensors")
+    target2 = build_model(DeepseekV41Config.from_hf(directory, enable_mtp=True))
+    with pytest.raises(RuntimeError, match="mtp.1.main_proj.weight"):
+        load_on_cpu(target2, directory)
+
+
+# --------------------------------------------------------------------------- attention, masks & heads
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sdpa_matches_eager_in_fp32_and_bf16(dtype: torch.dtype):
+    torch.manual_seed(23)
+    eager = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="eager"))).eval()
+    sdpa = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="sdpa"))).eval()
+    sdpa.load_state_dict(eager.state_dict())
+
+    for model in (eager, sdpa):
+        pinned = model.precision.param_names
+        for name, param in model.named_parameters():
+            if name not in pinned:
+                param.data = param.data.to(dtype)
+
+    context_seq, draft_seq = 6, 5
+    noise = torch.randn(1, draft_seq, 16, dtype=dtype)
+    target = torch.randn(1, context_seq, 48, dtype=dtype)
+    positions = torch.tensor([[0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6]])
+    mask = torch.zeros(1, 1, draft_seq, context_seq + draft_seq, dtype=dtype)
+    mask[..., 0] = -torch.inf
+
+    with torch_moe_path():
+        out_eager = eager.forward_dspark_backbone(noise, target, position_ids=positions, attention_mask=mask)
+        out_sdpa = sdpa.forward_dspark_backbone(noise, target, position_ids=positions, attention_mask=mask)
+
+    tol = (1e-5, 1e-6) if dtype == torch.float32 else (1e-2, 1e-2)
+    torch.testing.assert_close(
+        out_sdpa.normalized_hidden_states, out_eager.normalized_hidden_states, rtol=tol[0], atol=tol[1]
+    )
+
+
+def test_swa_multi_anchor_mask_and_packed_doc_isolation():
+    anchors = torch.tensor([[1, 6]])
+    keep = torch.tensor([[True, True]])
+    doc_pos = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]])
+    doc_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+
+    positions = build_dspark_position_ids(anchors, context_sequence=8, block_size=5, context_position_ids=doc_pos)
+    assert positions.tolist() == [[0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6]]
+
+    mask = build_dspark_attention_mask(
+        anchors,
+        keep,
+        context_sequence=8,
+        block_size=5,
+        sliding_window=4,
+        dtype=torch.float32,
+        context_doc_ids_tensor=doc_ids,
+    )
+    visible = mask[0, 0] == 0
+    # Block 0 (anchor=1 in doc 0): sees only context key 0 + own block [8..13).
+    assert visible[0, :8].tolist() == [True, False, False, False, False, False, False, False]
+    assert visible[0, 8:13].all() and not visible[0, 13:].any()
+    # Block 1 (anchor=6 in doc 1): window [2, 6) intersects doc 1 [4, 8) -> sees only keys 4, 5 + own block [13..18).
+    assert visible[5, :8].tolist() == [False, False, False, False, True, True, False, False]
+    assert visible[5, 13:18].all() and not visible[5, 8:13].any()
+
+
+@pytest.mark.parametrize("stop_gradient", [False, True])
+def test_confidence_head_stop_gradient(stop_gradient: bool):
+    torch.manual_seed(19)
+    model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(confidence_head_stop_gradient=stop_gradient)))
+    noise = torch.randn(1, 5, 16, requires_grad=True)
+    target = torch.randn(1, 6, 48)
+    positions = torch.tensor([[0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6]])
+    mask = torch.zeros(1, 1, 5, 11)
+    prev_ids = torch.tensor([[1, 2, 3, 4, 5]])
+
+    with torch_moe_path():
+        out = model.forward_dspark_backbone(
+            noise,
+            target,
+            position_ids=positions,
+            attention_mask=mask,
+            previous_token_ids=prev_ids,
+        )
+    assert out.confidence_pred is not None
+    out.confidence_pred.square().mean().backward()
+
+    final = model.mtp[-1]
+    assert final.confidence_head.proj.weight.grad is not None
+    upstream_grads = [
+        noise.grad,
+        model.mtp[0].main_proj.weight.grad,
+        model.mtp[0].experts.fused_w1w3.weight.grad,
+        final.norm.weight.grad,
+        final.markov_head.embed.weight.grad,
+    ]
+    if stop_gradient:
+        assert all(g is None for g in upstream_grads)
+    else:
+        assert all(g is not None for g in upstream_grads)
+
+
+# --------------------------------------------------------------------------- XTuner training modes
+
+
+def _packed_sft_batch(pack_max_length: int = 20):
+    doc1 = {
+        "input_ids": [1, 3, 4, 5, 6, 7, 8, 9],
+        "labels": [-100, -100, 4, 5, 6, 7, 8, 9],
+        "num_tokens": 8,
+    }
+    doc2 = {
+        "input_ids": [1, 10, 11, 12, 13, 14, 15],
+        "labels": [-100, -100, -100, 12, 13, 14, 15],
+        "num_tokens": 7,
+    }
+    return sft_llm_collator(
+        [[doc1, doc2]], pack_max_length=pack_max_length, padding_token_idx=2, pack_to_max_length=True
+    )
+
+
+def test_joint_detached_attached_and_frozen_backbone_training():
+    batch = _packed_sft_batch(pack_max_length=20)
+    seq_ctx = batch[0]["seq_ctx"]
+
+    with cpu_runtime_devices():
+        # 1. Joint training with default detach_target_features=True: mtp_loss alone does not touch backbone.
+        torch.manual_seed(0)
+        joint_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(detach_target_features=True)))
+        loss_ctx_list = joint_model.build_loss_ctx_batch(batch)
+        with torch_moe_path():
+            outputs = joint_model(seq_ctx, loss_ctx_list[0])
+        assert outputs.loss is not None and outputs.mtp_loss is not None
+        assert "dspark_accept_rate" in outputs.extra_info and "dspark_tau" in outputs.extra_info
+
+        outputs.mtp_loss.backward(retain_graph=True)
+        assert all(p.grad is None for p in joint_model.layers.parameters())
+        assert joint_model.mtp[0].main_proj.weight.grad is not None
+        assert joint_model.mtp[2].markov_head.head.weight.grad is not None
+        assert joint_model.mtp[2].confidence_head.proj.weight.grad is not None
+
+        joint_model.zero_grad()
+        (outputs.loss + outputs.mtp_loss).backward()
+        assert joint_model.layers["0"].experts.fused_w1w3.weight.grad is not None
+        assert joint_model.mtp[0].experts.fused_w1w3.weight.grad is not None
+
+        # 2. detach_target_features=False: mtp_loss backpropagates into captured target layers [3, 4, 5].
+        torch.manual_seed(0)
+        attached_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(detach_target_features=False)))
+        loss_ctx_attached = attached_model.build_loss_ctx_batch(batch)
+        with torch_moe_path():
+            out_attached = attached_model(seq_ctx, loss_ctx_attached[0])
+        out_attached.mtp_loss.backward()
+        assert attached_model.layers["3"].experts.fused_w1w3.weight.grad is not None
+
+        # 3. freeze_backbone=True: backbone runs under no_grad, optimizer step lowers mtp_loss cleanly.
+        torch.manual_seed(0)
+        draft_only = build_model(tiny_mtp_config(freeze_backbone=True, dspark=tiny_dspark_cfg(anchor_seed=11)))
+        assert not any(p.requires_grad for p in draft_only.layers.parameters())
+        loss_ctx_draft = draft_only.build_loss_ctx_batch(batch)
+        with torch_moe_path():
+            out_before = draft_only(seq_ctx, loss_ctx_draft[0])
+        assert not out_before.loss.requires_grad
+        assert out_before.mtp_loss.requires_grad
+        (out_before.loss + out_before.mtp_loss).backward()
+        assert all(p.grad is None for p in draft_only.layers.parameters())
+        for name, param in draft_only.mtp.named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None and torch.isfinite(param.grad).all(), name
+        opt = torch.optim.AdamW([p for _, p in draft_only.trainable_parameters()], lr=1e-2)
+        opt.step()
+        opt.zero_grad()
+        loss_ctx_after = draft_only.build_loss_ctx_batch(batch)
+        with torch_moe_path():
+            out_after = draft_only(seq_ctx, loss_ctx_after[0])
+        assert float(out_after.mtp_loss.detach()) < float(out_before.mtp_loss.detach())
+
+
+def test_activation_checkpointing_matches_uncheckpointed_mtp():
+    from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+
+    batch = _packed_sft_batch(pack_max_length=18)
+    seq_ctx = batch[0]["seq_ctx"]
+
+    torch.manual_seed(5)
+    eager_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=13)))
+    ckpt_model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=13)))
+    ckpt_model.load_state_dict(eager_model.state_dict())
+    ckpt_model.fsdp_config = FSDPConfig(recompute_ratio=1.0, torch_compile=False)
+    for idx in list(ckpt_model.layers.keys()):
+        if ckpt_model._should_recompute(int(idx), None):
+            ckpt_model.layers[idx] = apply_activation_checkpointing(ckpt_model.layers[idx])
+    for mtp_idx in range(len(ckpt_model.mtp)):
+        if ckpt_model._should_recompute(None, mtp_idx):
+            ckpt_model.mtp[mtp_idx] = apply_activation_checkpointing(ckpt_model.mtp[mtp_idx])
+
+    with cpu_runtime_devices(), torch_moe_path():
+        out_eager = eager_model(seq_ctx, eager_model.build_loss_ctx_batch(batch)[0])
+        (out_eager.loss + out_eager.mtp_loss).backward()
+
+        out_ckpt = ckpt_model(seq_ctx, ckpt_model.build_loss_ctx_batch(batch)[0])
+        (out_ckpt.loss + out_ckpt.mtp_loss).backward()
+
+    torch.testing.assert_close(out_ckpt.mtp_loss, out_eager.mtp_loss, rtol=1e-6, atol=1e-6)
+    ckpt_grads = {
+        name.replace("_checkpoint_wrapped_module.", ""): p.grad
+        for name, p in ckpt_model.named_parameters()
+        if p.grad is not None
+    }
+    for name, p in eager_model.named_parameters():
+        if p.grad is not None:
+            torch.testing.assert_close(ckpt_grads[name], p.grad, rtol=1e-5, atol=1e-6, msg=name)
+
+
+# --------------------------------------------------------------------------- FSDP2 + SP=2 CPU gloo
+
+
+def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        backend="gloo",
+        store=dist.FileStore(store_path, world_size),
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(42)
+        sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
+        cfg = tiny_mtp_config(
+            dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False),
+        )
+        model = build_model(cfg, device="cpu")
+        state_file = f"{out_path}.init.pt"
+        if rank == 0:
+            torch.save(model.state_dict(), state_file)
+        dist.barrier()
+        model.load_state_dict(torch.load(state_file, weights_only=True))
+
+        fsdp_cfg = FSDPConfig(
+            param_dtype=torch.float32,
+            reduce_dtype=torch.float32,
+            recompute_ratio=1.0,
+            torch_compile=False,
+        )
+        with cpu_runtime_devices():
+            model.fully_shard(fsdp_cfg)
+
+            batch = _packed_sft_batch(pack_max_length=16)
+            loss_ctx_list = model.build_loss_ctx_batch(batch, sp_mesh=sp_mesh)
+            shard_seq_ctx = batch[0]["seq_ctx"].split(sp_mesh)
+            with torch_moe_path():
+                outputs = model(shard_seq_ctx, loss_ctx_list[0])
+                total = outputs.loss + outputs.mtp_loss
+                total.backward()
+            model.scale_and_reduce_grad()
+
+        full_grads: dict[str, torch.Tensor] = {}
+        for name, param in model.named_parameters():
+            if param.grad is not None:
+                clean = model._clean_param_name(name)
+                grad = param.grad.full_tensor() if hasattr(param.grad, "full_tensor") else param.grad
+                full_grads[clean] = grad.detach().cpu().clone()
+
+        if rank == 0:
+            torch.save(
+                {
+                    "loss": outputs.loss.detach().cpu(),
+                    "mtp_loss": outputs.mtp_loss.detach().cpu(),
+                    "grads": full_grads,
+                },
+                out_path,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(tmp_path: Path):
+    world_size = 2
+    store_path = str(tmp_path / "gloo_store")
+    out_path = str(tmp_path / "sp_result.pt")
+    repo_root = str(Path(__file__).resolve().parents[2])
+    worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "sp_worker", str(rank), str(world_size), store_path, out_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=worker_env,
+        )
+        for rank in range(world_size)
+    ]
+    try:
+        stderrs = [p.communicate(timeout=180)[1] for p in procs]
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        raise
+    assert [p.returncode for p in procs] == [0] * world_size, stderrs
+
+    sp_res = torch.load(out_path, weights_only=True)
+    init_state = torch.load(f"{out_path}.init.pt", weights_only=True)
+
+    torch.set_num_threads(1)
+    single = build_model(
+        tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False)),
+        device="cpu",
+    )
+    single.load_state_dict(init_state)
+    batch = _packed_sft_batch(pack_max_length=16)
+    with cpu_runtime_devices():
+        loss_ctx_single = single.build_loss_ctx_batch(batch, sp_mesh=None)
+        with torch_moe_path():
+            out_single = single(batch[0]["seq_ctx"], loss_ctx_single[0])
+            (out_single.loss + out_single.mtp_loss).backward()
+
+    torch.testing.assert_close(sp_res["loss"], out_single.loss.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(sp_res["mtp_loss"], out_single.mtp_loss.detach(), rtol=1e-5, atol=1e-5)
+    for name, param in single.named_parameters():
+        if param.grad is None:
+            continue
+        actual, expected = sp_res["grads"][name], param.grad.detach()
+        denom = max(float(expected.norm()), GRADIENT_NORM_FLOOR)
+        diff = float((actual - expected).norm()) / denom
+        assert diff <= 2e-4, f"{name}: diff={diff:.3e} (norm={float(expected.norm()):.3e})"
+
+
+if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "sp_worker":
+    _sp_fsdp_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
+
+
+# --------------------------------------------------------------------------- AutoModel parity
+
+
+@needs_automodel
+class TestAutoModelDSparkParity:
+    """FP32 forward, loss, and parameter-gradient parity against NVIDIA NeMo AutoModel."""
+
+    def _build_pair(self, *, detach_target: bool = True):
+        from nemo_automodel.components.models.common import BackendConfig
+
+        ref = load_automodel_deepseek_v41()
+        backend = BackendConfig(
+            attn="eager",
+            linear="torch",
+            rms_norm="torch_fp32",
+            experts="torch_mm",
+            dispatcher="torch",
+        )
+        text_cfg = ref.config.DeepseekV41TextConfig(
+            vocab_size=VOCAB,
+            hidden_size=16,
+            moe_intermediate_size=16,
+            num_hidden_layers=6,
+            num_attention_heads=2,
+            head_dim=8,
+            qk_rope_head_dim=4,
+            q_lora_rank=8,
+            o_lora_rank=8,
+            o_groups=1,
+            sliding_window=4,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            compress_ratios=[0, 0, 2, 2, 1, 1, 0, 0, 0],
+            kv_source_layer_ids=[2, 4],
+            index_source_layer_ids=[2, 4, 5],
+            index_n_heads=2,
+            index_head_dim=8,
+            index_topk=2,
+            candidate_source_layer_id=4,
+            candidate_topk_blocks=2,
+            candidate_block_size=2,
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            num_nextn_predict_layers=3,
+            dspark_block_size=5,
+            dspark_noise_token_id=VOCAB - 1,
+            dspark_target_layer_ids=[3, 4, 5],
+            dspark_markov_rank=4,
+            dspark_n_routed_experts=2,
+            dspark_num_experts_per_tok=2,
+            dtype="float32",
+        )
+        top_cfg = ref.config.DeepseekV41Config(
+            text_config=text_cfg,
+            vision_config=ref.config.DeepseekV41VisionConfig(num_hidden_layers=0),
+        )
+        torch.manual_seed(101)
+        ref_target = ref.model.DeepseekV41ForCausalLM(top_cfg, backend=backend)
+        ref_target.initialize_weights(torch.device("cpu"), dtype=torch.float32)
+
+        ref_draft = ref.dspark.DeepseekV41DSparkModel(
+            text_cfg,
+            backend,
+            num_anchors=2,
+            enable_confidence_head=True,
+            confidence_head_stop_gradient=False,
+        )
+        ref_draft.initialize_embeddings_and_head(
+            embed_tokens=ref_target.get_input_embeddings(),
+            lm_head=ref_target.get_output_embeddings(),
+            freeze=True,
+        )
+
+        # Export both AutoModel target and AutoModel DSpark into released HF tensor names (FP32).
+        hf_tensors = {}
+        target_adapter = ref.state_dict_adapter.DeepseekV41StateDictAdapter(
+            top_cfg, ref_target.moe_config, backend, dtype=torch.float32
+        )
+        hf_tensors.update(target_adapter.to_hf(ref_target.state_dict()))
+        draft_hf = ref_draft.state_dict_adapter.to_hf(ref_draft.state_dict())
+        for k, v in draft_hf.items():
+            if k.startswith("mtp."):
+                hf_tensors[k] = v
+
+        xt_cfg = tiny_mtp_config(
+            dspark=tiny_dspark_cfg(
+                num_anchors=2,
+                attn_backend="eager",
+                detach_target_features=detach_target,
+                detach_embed_and_head=True,
+            )
+        )
+        xt_model = build_model(xt_cfg)
+        with torch.no_grad():
+            for name, param in xt_model.state_dict().items():
+                keys = xt_model.to_hf_key_list(name)
+                pieces = [hf_tensors[k].to(param.dtype) for k in keys]
+                merged = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+                param.copy_(merged)
+
+        return ref, ref_target, ref_draft, xt_model
+
+    def test_single_and_packed_forward_loss_and_gradients_match_automodel(self):
+        ref, ref_target, ref_draft, xt_model = self._build_pair()
+        target_wrapper = ref.dspark_target.HFDSparkTargetModel(
+            ref_target,
+            target_layer_ids=[3, 4, 5],
+            packed_forward=ref.dspark_target_v41.dspark_packed_forward,
+        )
+
+        # Case 1: Single unpacked sequence with fixed anchors.
+        raw_ids = torch.tensor([[1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]])
+        raw_labels = torch.tensor([[-100, -100, -100, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]])
+        input_ids = raw_ids[:, :-1]
+        shifted_labels = raw_labels[:, 1:]
+        loss_mask = (raw_labels[:, :-1] != -100).float()
+        anchors = torch.tensor([[3, 6]])
+        keep_mask = torch.tensor([[True, True]])
+
+        ref_batch = target_wrapper.generate_batch(
+            input_ids=input_ids,
+            attention_mask=torch.ones_like(input_ids),
+            loss_mask=loss_mask,
+        )
+
+        seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
+        data_batch = [
+            {
+                "seq_ctx": seq_ctx,
+                "shifted_labels": shifted_labels,
+                "anchor_positions": anchors,
+                "block_keep_mask": keep_mask,
+            }
+        ]
+        with cpu_runtime_devices():
+            loss_ctx_list = xt_model.build_loss_ctx_batch(data_batch)
+            with torch_moe_path():
+                xt_out = xt_model(seq_ctx, loss_ctx_list[0])
+                xt_dspark_out = xt_model.forward_dspark(
+                    input_ids,
+                    ref_batch.target_hidden_states,
+                    loss_mask,
+                    target_last_hidden_states=ref_batch.target_last_hidden_states,
+                    anchor_positions=anchors,
+                    block_keep_mask=keep_mask,
+                )
+
+        with patch.object(ref.dspark, "sample_anchor_positions", return_value=(anchors, keep_mask)):
+            ref_dspark_out = ref_draft(
+                input_ids=ref_batch.input_ids,
+                target_hidden_states=ref_batch.target_hidden_states,
+                loss_mask=ref_batch.loss_mask,
+                target_last_hidden_states=ref_batch.target_last_hidden_states,
+            )
+
+        assert relative_l2(xt_dspark_out.draft_logits, ref_dspark_out.draft_logits) <= LOGITS_MAX_RELATIVE_L2
+        torch.testing.assert_close(xt_dspark_out.confidence_pred, ref_dspark_out.confidence_pred, rtol=1e-5, atol=1e-5)
+        assert torch.equal(xt_dspark_out.eval_mask, ref_dspark_out.eval_mask)
+        assert torch.equal(xt_dspark_out.target_ids, ref_dspark_out.target_ids)
+
+        ref_loss, ref_terms = ref.dspark_loss.compute_dspark_loss(
+            outputs=ref_dspark_out,
+            loss_decay_gamma=None,
+            ce_loss_alpha=1.0,
+            l1_loss_alpha=1.0,
+            confidence_head_alpha=1.0,
+            return_terms=True,
+        )
+        torch.testing.assert_close(xt_out.mtp_loss, ref_loss, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(xt_out.extra_info["dspark_ce_loss"], ref_terms["ce_loss"], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(xt_out.extra_info["dspark_l1_loss"], ref_terms["l1_loss"], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            xt_out.extra_info["dspark_confidence_loss"], ref_terms["confidence_loss"], rtol=1e-5, atol=1e-5
+        )
+
+        xt_model.zero_grad()
+        ref_draft.zero_grad()
+        xt_out.mtp_loss.backward()
+        ref_loss.backward()
+
+        ref_grad_hf = ref_draft.state_dict_adapter.to_hf(
+            {name: p.grad for name, p in ref_draft.named_parameters() if p.grad is not None}
+        )
+        for name, param in xt_model.named_parameters():
+            if not name.startswith("mtp.") or param.grad is None:
+                continue
+            keys = xt_model.to_hf_key_list(name)
+            pieces = [ref_grad_hf[k] for k in keys]
+            expected_grad = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+            denom = max(float(expected_grad.norm()), GRADIENT_NORM_FLOOR)
+            err = float((param.grad - expected_grad).norm()) / denom
+            assert err <= GRADIENT_MAX_RELATIVE_L2, f"{name}: rel_err={err:.3e}"
+
+        # Case 2: Packed multi-document row starting off compression boundaries (lengths 5 and 7).
+        xt_model.zero_grad()
+        ref_draft.zero_grad()
+        packed_ids = torch.tensor([[1, 3, 4, 5, 6, 1, 10, 11, 12, 13, 14, 15]])
+        packed_shifted = torch.tensor([[-100, 4, 5, 6, -100, -100, 11, 12, 13, 14, 15, 20]])
+        packed_loss_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]])
+        packed_pos = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6]])
+        seq_lens = torch.tensor([[5, 7]])
+        doc_remaining = torch.tensor([[4, 3, 2, 1, 0, 6, 5, 4, 3, 2, 1, 0]])
+        packed_anchors = torch.tensor([[2, 7]])
+        packed_keep = torch.tensor([[True, True]])
+
+        ref_packed_batch = target_wrapper.generate_batch(
+            input_ids=packed_ids,
+            attention_mask=torch.ones_like(packed_ids),
+            loss_mask=packed_loss_mask,
+            position_ids=packed_pos,
+            seq_lens=seq_lens,
+            doc_remaining=doc_remaining,
+        )
+        cu_seq_lens = torch.tensor([0, 5, 12], dtype=torch.int32)
+        packed_ctx = SequenceContext(
+            input_ids=packed_ids,
+            cu_seq_lens_q=cu_seq_lens,
+            cu_seq_lens_k=cu_seq_lens,
+            cu_seq_lens_q_cpu=cu_seq_lens,
+            max_length_q=7,
+            max_length_k=7,
+            num_padding=0,
+            device="cpu",
+        )
+        packed_batch = [
+            {
+                "seq_ctx": packed_ctx,
+                "shifted_labels": packed_shifted,
+                "anchor_positions": packed_anchors,
+                "block_keep_mask": packed_keep,
+            }
+        ]
+        with cpu_runtime_devices():
+            packed_loss_ctx = xt_model.build_loss_ctx_batch(packed_batch)[0]
+            with torch_moe_path():
+                xt_packed_out = xt_model(packed_ctx, packed_loss_ctx)
+
+        with patch.object(ref.dspark, "sample_anchor_positions", return_value=(packed_anchors, packed_keep)):
+            ref_packed_dspark = ref_draft(
+                input_ids=ref_packed_batch.input_ids,
+                target_hidden_states=ref_packed_batch.target_hidden_states,
+                loss_mask=ref_packed_batch.loss_mask,
+                target_last_hidden_states=ref_packed_batch.target_last_hidden_states,
+                position_ids=ref_packed_batch.position_ids,
+                seq_lens=ref_packed_batch.seq_lens,
+                doc_remaining=ref_packed_batch.doc_remaining,
+            )
+        ref_packed_loss = ref.dspark_loss.compute_dspark_loss(
+            outputs=ref_packed_dspark,
+            loss_decay_gamma=None,
+            ce_loss_alpha=1.0,
+            l1_loss_alpha=1.0,
+            confidence_head_alpha=1.0,
+        )
+        torch.testing.assert_close(xt_packed_out.mtp_loss, ref_packed_loss, rtol=1e-5, atol=1e-5)
+        xt_packed_out.mtp_loss.backward()
+        ref_packed_loss.backward()
+
+        ref_packed_grad_hf = ref_draft.state_dict_adapter.to_hf(
+            {name: p.grad for name, p in ref_draft.named_parameters() if p.grad is not None}
+        )
+        for name, param in xt_model.named_parameters():
+            if not name.startswith("mtp.") or param.grad is None:
+                continue
+            keys = xt_model.to_hf_key_list(name)
+            pieces = [ref_packed_grad_hf[k] for k in keys]
+            expected_grad = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+            denom = max(float(expected_grad.norm()), GRADIENT_NORM_FLOOR)
+            err = float((param.grad - expected_grad).norm()) / denom
+            assert err <= GRADIENT_MAX_RELATIVE_L2, f"packed {name}: rel_err={err:.3e}"
+
+    def test_released_mtp_tensors_dequantize_bitwise_equal_to_automodel(self):
+        weights_dir = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
+        if not weights_dir or not Path(weights_dir).is_dir():
+            pytest.skip("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS is not set")
+        ref = load_automodel_deepseek_v41()
+        root = Path(weights_dir)
+        weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        sample_keys = (
+            "mtp.0.main_proj.weight",
+            "mtp.0.attn.wq_a.weight",
+            "mtp.0.attn.wo_a.weight",
+            "mtp.0.ffn.shared_experts.w1.weight",
+            "mtp.0.ffn.experts.0.w1.weight",
+            "mtp.2.ffn.experts.127.w2.weight",
+        )
+        for key in sample_keys:
+            scale_key = key.removesuffix(".weight") + ".scale"
+            with safe_open(root / weight_map[key], framework="pt", device="cpu") as f_w:
+                weight = f_w.get_tensor(key)
+            with safe_open(root / weight_map[scale_key], framework="pt", device="cpu") as f_s:
+                scale = f_s.get_tensor(scale_key)
+            actual = dequantize_released_weight(weight, scale)
+            expected = ref.state_dict_adapter.dequantize_checkpoint_weight(weight, scale)
+            assert torch.equal(actual, expected), key
+
+
+# --------------------------------------------------------------------------- GPU production path
+
+
+@pytest.mark.gpu
+@needs_gpu
+def test_gpu_production_mtp_experts_and_save_reload(tmp_path: Path):
+    torch.manual_seed(0)
+    model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="sdpa")), device="cuda")
+    pinned = model.precision.param_names
+    for name, param in model.named_parameters():
+        if name not in pinned:
+            param.data = param.data.to(torch.bfloat16)
+
+    batch = _packed_sft_batch(pack_max_length=16)
+    loss_ctx = model.build_loss_ctx_batch(batch)[0]
+    seq_ctx = batch[0]["seq_ctx"].to("cuda")
+    with routed_expert_records(model) as records:
+        outputs = model(seq_ctx, loss_ctx)
+
+    assert len(records) == len(model.layers) + len(model.mtp)
+    all_layers = list(model.layers.values()) + list(model.mtp)
+    for idx, layer in enumerate(all_layers):
+        hidden_states, router_results, combined = records[idx]
+        plain = plain_routed_experts(layer, hidden_states, router_results)
+        combined_flat = combined.reshape(-1, combined.shape[-1]).float()
+        rel = (combined_flat - plain).flatten(1).norm(dim=-1) / plain.flatten(1).norm(dim=-1).clamp_min(1e-12)
+        assert float(rel.detach().max()) <= ROUTED_EXPERTS_MAX_RELATIVE_L2, f"stage {idx} exceeded tolerance"
+
+    (outputs.loss + outputs.mtp_loss).backward()
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert param.grad is not None and torch.isfinite(param.grad).all(), name
+
+    source_dir = released_directory(tmp_path / "src", vocab_size=VOCAB, with_engram=False, with_mtp=True)
+    saved_dir = tmp_path / "saved"
+    model._hf_path = source_dir
+    model.save_hf(saved_dir)
+
+    reloaded = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="sdpa")), device="cpu")
+    _, unloaded, missing = reloaded.from_hf(saved_dir, strict=True)
+    assert not unloaded and not missing
+    # Confidence head weight is pinned FP32 -> saved and reloaded as exact FP32.
+    assert torch.equal(
+        model.state_dict()["mtp.2.confidence_head.proj.weight"].cpu(),
+        reloaded.state_dict()["mtp.2.confidence_head.proj.weight"],
+    )
+
+
+def _ep_fsdp_muon_gpu_worker(rank: int, world_size: int, store_path: str, out_dir: str) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend="nccl",
+        store=dist.FileStore(store_path, world_size),
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        for freeze_backbone in (False, True):
+            torch.manual_seed(77)
+            cfg = tiny_mtp_config(
+                ep_size=world_size,
+                dispatcher="all2all",
+                freeze_backbone=freeze_backbone,
+                dspark=tiny_dspark_cfg(
+                    n_routed_experts=world_size * 2,
+                    num_experts_per_tok=2,
+                    attn_backend="sdpa",
+                    anchor_seed=31,
+                ),
+            )
+            model = cfg.build().to("cuda")
+            model.init_weights()
+            fsdp_cfg = FSDPConfig(
+                ep_size=world_size,
+                recompute_ratio=1.0,
+                torch_compile=False,
+            )
+            model.fully_shard(fsdp_cfg)
+
+            optim_cfg = MuonConfig(
+                lr=1e-3,
+                clip_grad_mode="all",
+                split_fused_projections=False,
+                moe_gate_up_joint=True,
+                embed_weight_decay=0.0,
+                lm_head_weight_decay=0.0,
+            )
+            optimizer = optim_cfg.build(model)
+
+            batch = _packed_sft_batch(pack_max_length=16)
+            loss_ctx_0 = model.build_loss_ctx_batch(batch)[0]
+            seq_ctx = batch[0]["seq_ctx"].to("cuda")
+            out_0 = model(seq_ctx, loss_ctx_0)
+            total_0 = out_0.loss + out_0.mtp_loss
+            total_0.backward()
+            model.scale_and_reduce_grad()
+            grads = [p.grad for _, p in model.trainable_parameters() if p.grad is not None]
+            grad_norm, _ = model.cal_grad_norm(grads)
+            assert torch.isfinite(grad_norm), f"freeze_backbone={freeze_backbone} non-finite grad_norm"
+            optimizer.step()
+            optimizer.zero_grad()
+
+            loss_ctx_1 = model.build_loss_ctx_batch(batch)[0]
+            out_1 = model(seq_ctx, loss_ctx_1)
+            assert torch.isfinite(out_1.mtp_loss)
+
+            if not freeze_backbone:
+                src_dir = Path(out_dir) / "hf_src"
+                saved_dir = Path(out_dir) / "hf_saved"
+                if rank == 0:
+                    released_directory(src_dir, vocab_size=VOCAB, with_engram=False, with_mtp=True)
+                dist.barrier()
+                model._hf_path = src_dir
+                model.save_hf(saved_dir)
+                dist.barrier()
+        if rank == 0:
+            (Path(out_dir) / "ok.txt").write_text("passed")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least 2 GPUs")
+def test_multi_gpu_fsdp2_ep_and_real_muon_step_with_mtp(tmp_path: Path):
+    world_size = 2
+    store_path = str(tmp_path / "nccl_store")
+    out_dir = tmp_path / "ep_out"
+    out_dir.mkdir()
+    repo_root = str(Path(__file__).resolve().parents[2])
+    worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "ep_gpu_worker", str(rank), str(world_size), store_path, str(out_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=worker_env,
+        )
+        for rank in range(world_size)
+    ]
+    try:
+        stderrs = [p.communicate(timeout=240)[1] for p in procs]
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        raise
+    assert [p.returncode for p in procs] == [0] * world_size, stderrs
+    assert (out_dir / "ok.txt").read_text() == "passed"
+
+    reloaded = build_model(
+        tiny_mtp_config(dspark=tiny_dspark_cfg(n_routed_experts=4, num_experts_per_tok=2, attn_backend="sdpa")),
+        device="cpu",
+    )
+    _, unloaded, missing = load_on_cpu(reloaded, out_dir / "hf_saved")
+    assert not unloaded and not missing
+
+
+if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "ep_gpu_worker":
+    _ep_fsdp_muon_gpu_gpu = _ep_fsdp_muon_gpu_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])

@@ -59,13 +59,16 @@ loss_cfg = CELossConfig(
     chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
 )
 
-model_cfg = get_model_config_from_hf(DEEPSEEK_V41_MODEL_PATH)
+model_cfg = get_model_config_from_hf(DEEPSEEK_V41_MODEL_PATH, enable_mtp=_get_bool_env("ENABLE_MTP", False))
 model_cfg.lm_loss_cfg = loss_cfg
 # Eight-way expert parallelism is what one node needs for the release. The Engram tables stay out of
 # training by default (see above), and the model is not compiled: compile is refused below and FP8
 # where the environment is read.
 model_cfg.ep_size = EP_SIZE
 model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
+if model_cfg.dspark is not None and "MTP_NUM_ANCHORS" in os.environ:
+    model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
 model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 

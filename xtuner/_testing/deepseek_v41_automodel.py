@@ -38,9 +38,17 @@ def _import_reference() -> SimpleNamespace:
     def module(name: str):
         return importlib.import_module(f"nemo_automodel.components.models.deepseek_v41.{name}")
 
+    def spec_module(name: str):
+        return importlib.import_module(f"nemo_automodel.components.speculative.dspark.{name}")
+
     return SimpleNamespace(
         attention=module("attention"),
         config=module("config"),
+        dspark=module("dspark"),
+        dspark_target_v41=module("dspark_target"),
+        dspark_common=spec_module("common"),
+        dspark_loss=spec_module("loss"),
+        dspark_target=spec_module("target"),
         engram=module("engram"),
         layers=module("layers"),
         model=module("model"),
