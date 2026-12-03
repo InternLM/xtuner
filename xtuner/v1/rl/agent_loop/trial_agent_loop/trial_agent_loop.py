@@ -9,12 +9,10 @@ from logging import Logger
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-import torch
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from pydantic import Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
-from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial, record_execution_result
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
@@ -143,9 +141,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     api_key_file=self.config.model_api_key_file,
                 ),
                 rollout_ctl=self.rollout_ctl,
-                judge_actor=self.judger.actor
-                if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
-                else None,
+                judger=self.judger if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge else None,
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -426,16 +422,7 @@ def materialize_training_segments(
             if images := item.get("image_data"):
                 part.extra_fields["image_data"] = list(images)
                 part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
-                part.mm_info = image_training_info(processor, images, item["prompt_ids"])
-                if getattr(processor, "vision_start_token_id", None) is not None:
-                    part.position_ids = get_rope_index_3(
-                        torch.tensor([item["prompt_ids"]]),
-                        image_grid_thw=torch.as_tensor(part.mm_info["image_grid_thw"]),
-                        spatial_merge_size=processor.image_processor.merge_size,
-                        image_token_id=processor.image_token_id,
-                        video_token_id=processor.video_token_id,
-                        vision_start_token_id=processor.vision_start_token_id,
-                    ).numpy()
+                part.mm_info, part.position_ids = image_training_info(processor, images, item["prompt_ids"])
                 put_to_ray(part)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None

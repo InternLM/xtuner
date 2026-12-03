@@ -206,6 +206,9 @@ def test_replay_builds_training_pixels_without_retokenizing(qwen_positions, monk
     if qwen_positions:
         assert state.position_ids.shape == (3, 1, 3)
         assert state.train_meta.position_layout == "mrope_3d"
+    else:
+        assert state.position_ids is None
+        assert state.train_meta.position_layout == "1d"
 
     def respond(request):
         payload = json.loads(request.content)
@@ -263,6 +266,10 @@ def test_replay_builds_training_pixels_without_retokenizing(qwen_positions, monk
     torch.testing.assert_close(packed.pixel_values, torch.from_numpy(state.mm_info["pixel_values"]).repeat(2, 1))
     with pytest.raises(ValueError, match="token count"):
         image_training_info(proc, data["image_data"], [10, 11, 20])
+    with pytest.raises(ValueError, match="require a multimodal HF processor"):
+        materialize_training_segments(
+            RolloutState(message=[]), [data], score=1.0, terminal="Submitted", pack=128, processor=None
+        )
 
 
 def test_text_retry_does_not_inherit_image_fields():

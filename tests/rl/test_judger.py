@@ -119,6 +119,104 @@ class TestComposedJudgerUnit(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_trial_cancels_only_its_shared_remote_judge_request(self):
+        from mini_agent import ModelSettings, SequenceLimits
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial import (
+            Budgets,
+            TaskInput,
+            Trial,
+            TrialConfig,
+            TrialResult,
+        )
+        from xtuner.v1.rl.judger import JudgerPool, RemoteJudger
+
+        async def scenario():
+            actor = Mock()
+            ref = asyncio.get_running_loop().create_future()
+            actor.judge_payload.remote.return_value = ref
+            remote = RemoteJudger(actor, judger_name="shared")
+            store = Mock()
+            rollout_ctl = Mock()
+            released = []
+
+            async def release_sessions(session_ids):
+                released.extend(session_ids)
+
+            async def finish_session(session_id, timeout):
+                return None
+
+            store.release_sessions.remote = release_sessions
+            rollout_ctl.finish_agent_session.remote = finish_session
+
+            class JudgeTrial(Trial):
+                async def run(self):
+                    if self.ctx.task.instruction == "wait":
+                        assert self.ctx.judger is remote
+                        await self.ctx.judger.judge_payload({"response": "answer"})
+                    else:
+                        assert self.ctx.judger is None
+                    return TrialResult(1.0)
+
+            class JudgeTrialConfig(TrialConfig):
+                def build(self, ctx):
+                    return JudgeTrial(self, ctx)
+
+            variants = [
+                ("none", None, False),
+                ("batch", remote, True),
+                ("pool", JudgerPool([remote], judger_name="pool"), False),
+                ("remote", remote, False),
+            ]
+            with (
+                tempfile.TemporaryDirectory() as work_dir,
+                patch("xtuner.v1.rl.agent_loop.agent_loop.load_tokenizer", return_value=Mock()),
+                patch("xtuner.v1.rl.agent_loop.agent_loop.load_processor", return_value=Mock()),
+                patch("xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop.get_store", return_value=store),
+                patch("xtuner.v1.rl.judger.native.ray.cancel") as cancel,
+                patch("xtuner.v1.rl.judger.native.ray.kill") as kill,
+            ):
+                for index, (name, judger, enable_batch_judge) in enumerate(variants):
+                    with self.subTest(judger=name):
+                        loop = TrialAgentLoopConfig(
+                            hf_checkpoint="unused",
+                            mode="eval",
+                            trial_cfg=JudgeTrialConfig(),
+                            model_name="test",
+                            model_url="http://unused",
+                            work_dir=f"{work_dir}/{name}",
+                            limits=SequenceLimits(100, 100, 10),
+                            budgets=Budgets(attempt=5, request=1),
+                            dispatch_mode="local",
+                            enable_batch_judge=enable_batch_judge,
+                            observability=False,
+                        ).build_local(rollout_ctl, judger)
+                        task = TaskInput(("test", name), "wait" if name == "remote" else "return", {})
+                        state = RolloutState(
+                            session_id=index,
+                            message=[],
+                            extra_fields={"task": task.to_dict()},
+                        )
+                        if name != "remote":
+                            result = await loop.generate_sample(state)
+                            self.assertEqual(result[0].reward, {"score": 1.0})
+                            continue
+                        owner = asyncio.create_task(loop.generate_sample(state))
+                        while actor.judge_payload.remote.call_count == 0:
+                            if owner.done():
+                                await owner
+                            await asyncio.sleep(0)
+                        owner.cancel()
+                        with self.assertRaises(BaseException):
+                            await owner
+                        cancel.assert_called_once_with(ref, force=False, recursive=False)
+                        kill.assert_not_called()
+                self.assertEqual(actor.judge_payload.remote.call_count, 1)
+                self.assertEqual(set(released), {str(index) for index in range(len(variants))})
+
+        asyncio.run(scenario())
+
     def test_composed_judger_single_branch_from_data_source(self):
         judger = self._build_composed_judger_config().build()
         rollout_state = asyncio.run(judger.judge(self._make_rollout_state("correctness")))

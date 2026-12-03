@@ -3,9 +3,11 @@
 from typing import Any
 
 import numpy as np
+import torch
 from PIL.ImageOps import exif_transpose
 
 from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import load_image_data_uri
+from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
 
 
 def collect_image_data(messages: list[dict]) -> list[str]:
@@ -26,9 +28,8 @@ def collect_image_data(messages: list[dict]) -> list[str]:
     return images
 
 
-def image_training_info(processor: Any, images: list[str], input_ids: list[int]) -> dict:
-    """Use the loaded HF image processor without retokenizing generated
-    text."""
+def image_training_info(processor: Any, images: list[str], input_ids: list[int]) -> tuple[dict, np.ndarray | None]:
+    """Build image inputs and optional positions without retokenizing generated text."""
     if processor is None:
         raise ValueError("Image training traces require a multimodal HF processor")
     decoded = [exif_transpose(load_image_data_uri(image)) for image in images]
@@ -50,4 +51,14 @@ def image_training_info(processor: Any, images: list[str], input_ids: list[int])
     }
     if hasattr(processor, "create_mm_token_type_ids"):
         info["mm_token_type_ids"] = np.asarray(processor.create_mm_token_type_ids([input_ids]))
-    return info
+    position_ids = None
+    if getattr(processor, "vision_start_token_id", None) is not None:
+        position_ids = get_rope_index_3(
+            torch.tensor([input_ids]),
+            image_grid_thw=torch.as_tensor(info["image_grid_thw"]),
+            spatial_merge_size=processor.image_processor.merge_size,
+            image_token_id=processor.image_token_id,
+            video_token_id=processor.video_token_id,
+            vision_start_token_id=processor.vision_start_token_id,
+        ).numpy()
+    return info, position_ids
