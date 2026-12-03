@@ -27,7 +27,8 @@ def collect_image_data(messages: list[dict]) -> list[str]:
 
 
 def image_training_info(processor: Any, images: list[str], input_ids: list[int]) -> dict:
-    """Use the loaded HF image processor without retokenizing generated text."""
+    """Use the loaded HF image processor without retokenizing generated
+    text."""
     if processor is None:
         raise ValueError("Image training traces require a multimodal HF processor")
     decoded = [exif_transpose(load_image_data_uri(image)) for image in images]
