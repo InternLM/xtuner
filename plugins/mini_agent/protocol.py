@@ -11,7 +11,7 @@ JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 ProtocolName: TypeAlias = Literal["chat", "anthropic", "responses"]
-TerminalStatus: TypeAlias = Literal["Submitted", "MaxTurns", "ContextLimit"]
+TerminalStatus: TypeAlias = Literal["Submitted", "MaxTurns", "ContextLimit", "OutputLimit"]
 
 
 @dataclass(frozen=True)
@@ -136,7 +136,7 @@ def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
         if not isinstance(data, dict):
             raise ValueError("worker report/failure must be an object")
         if raw["ok"]:
-            if data.get("terminal") not in ("Submitted", "MaxTurns", "ContextLimit"):
+            if data.get("terminal") not in ("Submitted", "MaxTurns", "ContextLimit", "OutputLimit"):
                 raise ValueError("invalid worker terminal")
             if data.get("submission") is not None and not isinstance(data["submission"], str):
                 raise ValueError("submission must be a string or null")

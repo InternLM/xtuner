@@ -210,7 +210,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             state.status = Status.COMPLETED
             state.reward = {"score": execution_outcome.score}
-            state.finish_reason = {"ContextLimit": "length", "AgentTimeout": "timeout"}.get(
+            state.finish_reason = {"ContextLimit": "length", "OutputLimit": "length", "AgentTimeout": "timeout"}.get(
                 execution_outcome.terminal, "stop"
             )
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)

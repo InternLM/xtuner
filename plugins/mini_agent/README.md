@@ -19,7 +19,7 @@ PYTHONPATH="$PWD/plugins" pytest --confcutdir=tests/plugins tests/plugins/mini_a
 
 `request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 必须显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "default"})`；默认提示词源于 mini-swe-agent 2.4.6。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
 
-- `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。ZeroBench profile 可通过 `finalize_on_limit` 将最后一次模型请求保留为无工具收尾，把真实回复写入 `answer.txt` 后走原生提交；默认关闭。
+- `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。任务可将明确耗尽单轮输出额度的回复结算为 `OutputLimit`，保留已记录的请求。ZeroBench profile 可通过 `finalize_on_limit` 将最后一次模型请求保留为无工具收尾，把真实回复写入 `answer.txt` 后走原生提交；默认关闭。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
 - 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
@@ -38,7 +38,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 ## 协议契约与回归
 
-- `protocol.py` 是标准库边界。worker wire 只接受 Submitted/MaxTurns/ContextLimit、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
+- `protocol.py` 是标准库边界。worker wire 只接受 Submitted/MaxTurns/ContextLimit/OutputLimit、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
 - 采样映射按实际上游协议选择，Responses 先转换为 Chat。Anthropic 将显式布尔 enable_thinking 映射为原生 thinking，覆盖 CLI 默认；无法表达的显式模板设置明确拒绝。未指定时保留协议语义。
 - SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。
 - `/v1/messages/count_tokens` 使用同一鉴权、模型/会话身份、版本头和模板；绕过生成锁、失败锁存、采样覆写和 ID/trace 记录。上游失败原样返回，未知路径404。

@@ -107,6 +107,8 @@ class MiniSweHarness(HarnessAdapter):
             payload: _MiniSweDriverOutput = json.loads(out_path.read_text())
             res: _MiniSweRunResult = payload["result"]
             exit_status: str = res.get("exit_status", "")
+            if exit_status == "OutputLimit":
+                return HarnessOutcome("OutputLimit", None)
             if exit_status == "Submitted":
                 return HarnessOutcome("Submitted", res.get("submission"))
             if exit_status == "LimitsExceeded":

@@ -1,12 +1,14 @@
 """Task profiles use native mini-swe factories without replacing its driver."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 
 pytest.importorskip("minisweagent")
-from mini_agent.harnesses.mini_swe import run_mini_swe_driver
+from mini_agent import AgentReport, Failure, decode_worker_result, encode_worker_result
+from mini_agent.harnesses.mini_swe import HARNESS, run_mini_swe_driver
 from minisweagent.exceptions import FormatError
 from minisweagent.models.test_models import DeterministicModel
 
@@ -42,6 +44,20 @@ class PlainTextFinalModel(DeterministicModel):
             ]
         }
         raise FormatError({"role": "user", "content": "No tools", "extra": {"response": response, "cost": 0}})
+
+
+def test_output_limit_roundtrips_without_promoting_format_failures(tmp_path):
+    output = tmp_path / "mini_swe_output.json"
+    ctx = SimpleNamespace(work_dir=tmp_path)
+    output.write_text(json.dumps({"result": {"exit_status": "OutputLimit", "submission": None}}))
+    outcome = HARNESS.interpret(None, ctx)
+    assert not isinstance(outcome, Failure)
+    report = AgentReport(outcome.terminal, outcome.submission, ["completed-request"])
+    assert report.terminal == "OutputLimit"
+    assert decode_worker_result(encode_worker_result(report)) == report
+
+    output.write_text(json.dumps({"result": {"exit_status": "RepeatedFormatError"}}))
+    assert HARNESS.interpret(None, ctx) == Failure("HARNESS_TERMINAL", "agent", "RepeatedFormatError")
 
 
 @pytest.mark.parametrize("environment_class", [None, "mini_agent.harnesses.mini_swe_env.MiniSweEnvironment"])
