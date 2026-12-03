@@ -33,11 +33,9 @@ def dequantize_released_weight(
             matrix always does.
 
     Returns:
-        torch.Tensor: Decoded matrix of shape ``[rows, columns]`` in ``dtype``.
-
-    Raises:
-        TypeError: If ``weight`` is neither packed ``int8`` nor ``float8_e4m3fn``.
-        ValueError: If the tensors are not two-dimensional or the scales do not cover the weight's blocks.
+        torch.Tensor: Decoded matrix of shape ``[rows, columns]`` in ``dtype``. A ``weight`` that
+        is neither packed ``int8`` nor ``float8_e4m3fn`` raises ``TypeError``; tensors that are
+        not two-dimensional, or scales that do not cover the weight's blocks, ``ValueError``.
     """
     if weight.ndim != 2 or scale.ndim != 2:
         raise ValueError(f"A released weight {tuple(weight.shape)} and its scales {tuple(scale.shape)} must be 2-D")

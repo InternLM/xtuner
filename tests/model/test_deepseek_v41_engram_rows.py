@@ -1,0 +1,463 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Engram tables split by rows over the ranks, against whole tables.
+
+The release has two tables of 384 million rows. Split, each rank keeps a contiguous range of rows and
+answers the lookups of every rank through all-to-all.
+
+* CPU, one process: the checkpoint loader reads a range of rows.
+* CPU, three fresh interpreters over gloo: a split table and a model with split tables give the
+  outputs and the gradients of whole ones, and a released table is loaded row by row. gloo has
+  ``all_to_all_single`` as well, so the code is the one the GPUs run and only the backend differs.
+* GPU, eight processes (``gpu`` mark): the tables under FSDP and NCCL, without and with expert
+  parallelism.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from contextlib import nullcontext
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import save_file
+from tokenizers import Tokenizer, models
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+
+from transformers import PreTrainedTokenizerFast
+from xtuner._testing import DeterministicDDPTestCase
+from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
+from xtuner.v1.config import FSDPConfig
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
+    EngramConfig,
+    EngramTable,
+    compressed_token_map,
+    shard_row_range,
+)
+from xtuner.v1.ops.weight_dequant import dequantize_released_weight
+from xtuner.v1.utils.loader import HFCheckpointLoader
+
+
+TABLE_KEY = "layers.1.engram.embed.weight"
+TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
+
+
+def _tiny_engram_config(**overrides):
+    values: dict[str, Any] = dict(
+        layer_ids=[1],
+        num_embeddings=[113],  # not a multiple of three or of eight
+        max_ngram_size=4,
+        vocab_size=11,
+        n_heads=2,
+        head_dim=4,
+        pad_token_id=2,
+        compressed_vocab_size=6,
+        token_map=_token_map(),
+    )
+    values.update(overrides)
+    return EngramConfig(**values)
+
+
+def _tiny_config(shard_rows=True):
+    return DeepseekV41Config(
+        vocab_size=64,
+        max_position_embeddings=64,
+        pad_token_id=2,
+        eos_token_id=1,
+        num_hidden_layers=6,
+        hidden_size=16,
+        intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-20,
+        attention=CSA2Config(
+            num_attention_heads=2,
+            head_dim=8,
+            qk_rope_head_dim=4,
+            q_lora_rank=8,
+            o_lora_rank=8,
+            o_groups=1,
+            sliding_window=128,
+            rms_norm_eps=1e-20,
+            rope_theta=10000.0,
+            rope_scaling=DEFAULT_ROPE_SCALING,
+            compress_ratios=[0, 0, 2, 2, 1, 1],
+            compress_rope_theta=160000.0,
+            kv_source_layer_ids=[2, 4],
+            index_source_layer_ids=[2, 4, 5],
+            index_n_heads=2,
+            index_head_dim=8,
+            index_topk=2,
+            candidate_source_layer_id=4,
+            candidate_topk_blocks=2,
+            candidate_block_size=2,
+        ),
+        # Eight experts: expert parallelism over eight ranks needs as many.
+        n_routed_experts=8,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        engram=_tiny_engram_config(shard_rows=shard_rows),
+    )
+
+
+def _token_map():
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel(TOKENS, unk_token="[UNK]")), unk_token="[UNK]"
+    )
+    return list(compressed_token_map(tokenizer)[0])
+
+
+def _build(config):
+    """A whole model on the CPU, initialized from the seed of the caller."""
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    model.to("cpu")
+    model.init_weights()
+    return model
+
+
+def _split_model(config, mesh: DeviceMesh):
+    """A model whose Engram table is split over ``mesh``, on the CPU,
+    initialized."""
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    model._shard_engram_tables("cpu")
+    model.to_empty(device="cpu")
+    model.init_weights()
+    # The model builds a mesh of its own over the ranks of ``mesh``; it is not the same object.
+    assert model.engram_mesh is not None and model.engram_mesh.size() == mesh.size()
+    assert model.layers["1"].engram.embed.weight.device_mesh is model.engram_mesh
+    return model
+
+
+def _seq_ctx(seed, device):
+    generator = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, len(TOKENS), (1, 12), generator=generator)  # every ID has a token map entry
+    return SequenceContext.from_input_ids((ids,), device=device), ids.to(device)
+
+
+def _cross_entropy(logits, ids):
+    logits = _plain(logits)
+    return F.cross_entropy(logits[0, :-1].float(), ids[0, 1:])
+
+
+def _plain(value):
+    """The local tensor of a replicated DTensor, or the value itself."""
+    return value.to_local() if isinstance(value, DTensor) else value
+
+
+def _encode_table(matrix):
+    """Store a table the way the release does: FP8 with one power-of-two scale per 32 columns of a
+    row."""
+    padded = F.pad(matrix.float(), (0, -matrix.shape[1] % 32))
+    groups = padded.unflatten(-1, (-1, 32))
+    scale = torch.exp2(torch.ceil(torch.log2(groups.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448)))
+    weight = (groups / scale).to(torch.float8_e4m3fn).flatten(-2)[:, : matrix.shape[1]].contiguous()
+    return weight, scale.flatten(-2).to(torch.float8_e8m0fnu)
+
+
+def _released_table(directory, rows=10):
+    """A checkpoint directory with one table of ``rows`` rows in the released
+    format."""
+    directory.mkdir(exist_ok=True)
+    torch.manual_seed(1)
+    weight, scale = _encode_table(torch.randn(rows, 5))
+    save_file({"table.weight": weight, "table.scale": scale}, str(directory / "model.safetensors"))
+    return weight, scale
+
+
+# --------------------------------------------------------------------------- loader (CPU, one process)
+
+
+def test_the_loader_reads_a_range_of_rows(tmp_path):
+    weight, scale = _released_table(tmp_path)
+    loader = HFCheckpointLoader(str(tmp_path))
+    assert torch.equal(loader.load_rows("table.weight", 3, 7), weight[3:7])
+    assert torch.equal(loader.load_rows("table.scale", 3, 7), scale[3:7])
+    assert loader.load_rows("table.weight", 10, 10).shape == (0, 5)
+    assert loader.load_rows("missing.weight", 0, 3) is None
+
+
+def test_rows_cannot_be_read_from_a_bin_checkpoint(tmp_path):
+    index = {"weight_map": {"table.weight": "pytorch_model-00001-of-00001.bin"}}
+    (tmp_path / "model.bin.index.json").write_text(json.dumps(index))
+    loader = HFCheckpointLoader(str(tmp_path))
+    with pytest.raises(ValueError, match="cannot be read on their own"):
+        loader.load_rows("table.weight", 0, 3)
+
+
+# --------------------------------------------------------------------------- three processes over gloo (CPU)
+
+
+def _check_split_table(mesh: DeviceMesh):
+    """A split table answers with the rows a whole table has and leaves the
+    gradient of a whole one."""
+    rank, world_size = mesh.get_local_rank(), mesh.size()
+    assert rank is not None
+    torch.manual_seed(0)
+    whole = torch.randn(37, 5)
+    table = EngramTable(37, 5)
+    with torch.no_grad():
+        table.weight.copy_(whole)
+    table.shard_rows(mesh)
+    weight = table.weight
+    start, end = shard_row_range(rank, 37, world_size)
+    assert isinstance(weight, DTensor) and weight.placements == (Shard(0),)
+    assert tuple(weight.shape) == (37, 5) and weight.to_local().shape == (end - start, 5)
+    # The layout the rest of XTuner assumes for a `Shard(0)` is the one the rows were registered with.
+    assert torch.equal(weight.to_local(), whole[start:end])
+    assert torch.equal(weight.full_tensor(), whole)
+
+    generator = torch.Generator().manual_seed(100 + rank)
+    rows = torch.randint(0, 37, (3, 4 + rank), generator=generator)  # the last rank asks for the most
+    upstream = torch.randn(3, 4 + rank, 5, generator=generator)
+    for dtype in (torch.float32, torch.bfloat16):
+        table.weight.grad = None
+        looked_up = table(rows, dtype=dtype)
+        assert looked_up.dtype == dtype and torch.equal(looked_up, whole[rows].to(dtype))
+        looked_up.backward(upstream.to(dtype))
+        # The gradient of the mean loss over the ranks, from a whole table on this rank.
+        reference = whole.clone().requires_grad_()
+        F.embedding(rows, reference).to(dtype).backward(upstream.to(dtype))
+        expected = reference.grad / world_size
+        dist.all_reduce(expected, op=dist.ReduceOp.SUM)
+        gradient = table.weight.grad
+        assert isinstance(gradient, DTensor) and gradient.placements == (Shard(0),)
+        torch.testing.assert_close(gradient.full_tensor(), expected, rtol=1e-5, atol=1e-6)
+        assert torch.equal(gradient.to_local(), gradient.full_tensor()[start:end])
+
+    frozen = EngramTable(37, 5)
+    frozen.requires_grad_(False)
+    frozen.shard_rows(mesh, dtype=torch.bfloat16)
+    assert frozen.weight.dtype == torch.bfloat16 and frozen(rows).dtype == torch.bfloat16
+    assert not frozen(rows).requires_grad
+
+
+def _check_model_with_split_tables(mesh: DeviceMesh):
+    """Inside a model, a split table gives the loss and the table gradient of a
+    whole one."""
+    rank, world_size = mesh.get_local_rank(), mesh.size()
+    assert rank is not None
+    torch.manual_seed(0)
+    whole = _build(_tiny_config())
+    torch.manual_seed(0)
+    split = _split_model(_tiny_config(), mesh)
+    table = split.layers["1"].engram.embed
+    start, end = shard_row_range(rank, table.num_embeddings, world_size)
+    with torch.no_grad():
+        for name, parameter in whole.named_parameters():
+            target = split.get_parameter(name)
+            if isinstance(target, DTensor):
+                assert name == TABLE_KEY and target.placements == (Shard(0),)
+                target.to_local().copy_(parameter[start:end])
+            else:
+                target.copy_(parameter)
+
+    ctx, ids = _seq_ctx(seed=rank, device="cpu")
+    with torch_moe_path():
+        whole_loss = _cross_entropy(whole(ctx, None).logits, ids)
+        split_loss = _cross_entropy(split(ctx, None).logits, ids)
+    assert torch.equal(split_loss, whole_loss)
+    whole_loss.backward()
+    split_loss.backward()
+    with torch.no_grad():
+        expected = whole.layers["1"].engram.embed.weight.grad / world_size
+        dist.all_reduce(expected, op=dist.ReduceOp.SUM)
+        gradient = table.weight.grad
+        assert isinstance(gradient, DTensor) and gradient.placements == (Shard(0),)
+        torch.testing.assert_close(gradient.full_tensor(), expected, rtol=1e-5, atol=1e-6)
+
+        # A shard on the mesh of the table: the gradient norm reduces it over that mesh.
+        norm, grouped = split.cal_grad_norm([gradient])
+        assert float(_plain(norm)) > 0 and torch.isfinite(_plain(norm))
+        assert [key[0] for key in grouped] == [split.engram_mesh]
+
+
+def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
+    """Each rank reads its own rows of a released table, and nothing reads the
+    table whole."""
+    rank, world_size = mesh.get_local_rank(), mesh.size()
+    assert rank is not None
+    torch.manual_seed(0)
+    model = _split_model(_tiny_config(), mesh)
+    table = model.layers["1"].engram.embed
+    start, end = shard_row_range(rank, table.num_embeddings, world_size)
+    with safe_open(checkpoint / "model.safetensors", framework="pt") as file:
+        released = dequantize_released_weight(
+            file.get_tensor(TABLE_KEY), file.get_tensor(TABLE_KEY.removesuffix(".weight") + ".scale"), rowwise=True
+        )
+    whole_reads = []
+    load = HFCheckpointLoader.load
+
+    def guarded(self, key):
+        if key.startswith(TABLE_KEY.removesuffix(".weight")):
+            whole_reads.append(key)
+        return load(self, key)
+
+    with (
+        patch.object(HFCheckpointLoader, "load", guarded),
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        loaded, _, _ = model.from_hf(checkpoint, strict=False)
+    assert TABLE_KEY in loaded and not whole_reads
+    assert torch.equal(table.weight.to_local(), released[start:end].to(torch.float32))
+
+
+def _run_on_cpu(rank, world_size, store, released, output):
+    """One process of three."""
+    # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=180)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        _check_split_table(mesh)
+        _check_model_with_split_tables(mesh)
+        _check_released_table_is_loaded_by_rows(mesh, Path(released))
+        dist.barrier()
+        if rank == 0:
+            Path(output).write_text("ok")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
+    world_size = 3  # 37 and 113 rows do not divide by three: the ranges are uneven
+    released = tmp_path / "released"
+    released.mkdir()
+    torch.manual_seed(3)
+    weight, scale = _encode_table(torch.randn(113, 4))
+    scale_key = TABLE_KEY.removesuffix(".weight") + ".scale"
+    save_file({TABLE_KEY: weight, scale_key: scale}, str(released / "model.safetensors"))
+    store, output = tmp_path / "store", tmp_path / "output"
+    # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
+    # threads can be left waiting on one of their locks.
+    processes = [
+        subprocess.Popen(
+            [sys.executable, __file__, str(rank), str(world_size), str(store), str(released), str(output)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for rank in range(world_size)
+    ]
+    try:
+        outcomes = [process.communicate(timeout=900)[1] for process in processes]
+    except subprocess.TimeoutExpired:
+        for process in processes:
+            process.kill()
+        raise
+    assert [process.returncode for process in processes] == [0] * world_size, outcomes
+    assert output.read_text() == "ok"
+
+
+if __name__ == "__main__" and len(sys.argv) == 6:
+    # A process of the test above:
+    # `python test_deepseek_v41_engram_rows.py RANK WORLD_SIZE STORE RELEASED OUTPUT`.
+    _run_on_cpu(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
+
+
+# --------------------------------------------------------------------------- eight GPUs: FSDP and NCCL
+
+
+def _loss_and_table_gradient(split, ep_size, hooks):
+    """Loss of one rank's batch under FSDP, the table gradient, and what the
+    table was asked."""
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    torch.manual_seed(0)
+    config = _tiny_config(shard_rows=split)
+    config.ep_size = ep_size
+    with torch.device("meta"):
+        model = config.build()
+    model.fully_shard(
+        fsdp_config=FSDPConfig(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.float32, torch_compile=False, ep_size=ep_size
+        )
+    )
+    model.init_weights()
+    table = model.layers["1"].engram.embed
+    weight = table.weight
+    start, end = shard_row_range(rank, table.num_embeddings, world_size)
+    if split:
+        assert isinstance(weight, DTensor) and weight.placements == (Shard(0),)
+        assert weight.device_mesh is model.engram_mesh and weight.device_mesh.size() == world_size
+        # FSDP left the table alone: the master dtype survived a BF16 forward.
+        assert weight.dtype == torch.float32 and weight.to_local().shape == (end - start, table.embedding_dim)
+    seen: dict[str, torch.Tensor] = {}
+    handles = []
+    if hooks:
+        handles = [
+            table.register_forward_hook(lambda module, args, output: seen.update(rows=args[0].detach().clone())),
+            table.register_full_backward_hook(
+                lambda module, grad_input, grad_output: seen.update(upstream=grad_output[0].detach())
+            ),
+        ]
+    ctx, ids = _seq_ctx(seed=rank, device="cuda")
+    loss = _cross_entropy(model(ctx, None).logits, ids)
+    loss.backward()
+    for handle in handles:
+        handle.remove()
+    gradient = weight.grad
+    assert isinstance(gradient, DTensor)
+    return model, float(loss), gradient, seen
+
+
+@pytest.mark.gpu
+class TestEngramRowsUnderFSDP(DeterministicDDPTestCase):
+    """A split table under FSDP gives the loss of a whole one, and the gradient
+    of the formula."""
+
+    @property
+    def world_size(self) -> int:
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8"))
+
+    def _check(self, ep_size):
+        self.create_pg("cuda")
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        whole_model, whole_loss, _, _ = _loss_and_table_gradient(False, ep_size, hooks=False)
+        del whole_model
+        model, loss, gradient, seen = _loss_and_table_gradient(True, ep_size, hooks=True)
+        # The rows a lookup returns are the rows a whole table has; nothing else changes.
+        self.assertEqual(loss, whole_loss)
+
+        # The table gradient is the mean over the ranks of the row gradients of every rank.
+        table = model.layers["1"].engram.embed
+        head_dim = table.embedding_dim
+        expected = torch.zeros(table.num_embeddings, head_dim, dtype=torch.float32, device="cuda")
+        expected.index_add_(0, seen["rows"].reshape(-1), seen["upstream"].reshape(-1, head_dim).float())
+        dist.all_reduce(expected, group=model.engram_mesh.get_group())
+        expected /= world_size
+        assert gradient.placements == (Shard(0),) and gradient.device_mesh is model.engram_mesh
+        torch.testing.assert_close(gradient.full_tensor().float(), expected, rtol=1e-5, atol=1e-7)
+        start, end = shard_row_range(rank, table.num_embeddings, world_size)
+        assert torch.equal(gradient.to_local(), gradient.full_tensor()[start:end])
+
+        # The table gradient is a shard on a mesh of its own inside the gradient norm ...
+        gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+        norm, grouped = model.cal_grad_norm(gradients)
+        assert float(_plain(norm)) > 0 and torch.isfinite(_plain(norm))
+        assert any(mesh is model.engram_mesh for mesh, _ in grouped)
+        # ... and the table is a parameter like the others for the optimizer: SGD takes one step of
+        # its own gradient.
+        with torch.no_grad():
+            rows_before, rows_gradient = table.weight.to_local().clone(), gradient.to_local().clone()
+        torch.optim.SGD(model.parameters(), lr=1e-3).step()
+        torch.testing.assert_close(table.weight.to_local(), rows_before - 1e-3 * rows_gradient, rtol=1e-5, atol=1e-7)
+        dist.barrier()
+
+    def test_split_table_under_fsdp(self):
+        self._check(ep_size=1)
+
+    def test_split_table_under_fsdp_and_expert_parallelism(self):
+        self._check(ep_size=8)
