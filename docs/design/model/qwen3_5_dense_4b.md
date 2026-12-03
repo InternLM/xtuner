@@ -95,6 +95,10 @@ re-emit them. The round-trip test is scoped to non-`mtp.*` keys. Adding MTP to
 the Dense path (mirroring `MoE.build_mtp_block` + forward/loss integration) is a
 follow-up commit.
 
+> Update: Dense MTP has landed with the Qwen3.8-27B integration; see
+> [`qwen3_8_dense_27b.md`](qwen3_8_dense_27b.md) §3. This 4B config keeps
+> `mtp_config=None`, so the statements above still hold for it.
+
 ## 5. Parity result (decoder-layer bitwise)
 
 Verified empirically (single GPU, bf16) against HF `Qwen3_5ForConditionalGeneration`'s

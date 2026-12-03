@@ -18,7 +18,7 @@ from pydantic import ConfigDict
 import transformers
 from transformers import AutoProcessor, PreTrainedTokenizer
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
-from xtuner.v1.data_proto.messages import ChatMessages, Qwen35ChatMessages
+from xtuner.v1.data_proto.messages import ChatMessages, Qwen35ChatMessages, Qwen38ChatMessages, ReasoningEffort
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP, HybridChatTemplate
 from xtuner.v1.utils import get_logger, log_rank0
 
@@ -33,6 +33,7 @@ from .base_mllm_tokenize_fn import (
     load_image,
     replace_image_token,
 )
+from .image_data_uri import is_data_uri, load_image_data_uri
 from .qwen3_vl_utils import Qwen3VLOSSLoader, read_qwen3_vl_video
 from .qwenvl_rope2d import get_rope_index_3
 
@@ -307,6 +308,10 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
         trim_memory_interval: int = 1,
         add_generation_prompt: bool = False,
         enable_thinking: bool | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        preserve_thinking: bool = True,
+        literal_special_tokens: bool = True,
+        keep_mid_system_messages: bool = True,
     ):
         self.oss_loader = None
         self.debug = debug
@@ -355,6 +360,19 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
         self.add_generation_prompt = add_generation_prompt
         self.rand_video_max_frames = rand_video_max_frames
         self.enable_thinking = enable_thinking
+        self.reasoning_effort = reasoning_effort
+        self.preserve_thinking = preserve_thinking
+        self.literal_special_tokens = literal_special_tokens
+        self.keep_mid_system_messages = keep_mid_system_messages
+        if chat_template != "qwen3.8-vl" and (
+            reasoning_effort,
+            preserve_thinking,
+            literal_special_tokens,
+            keep_mid_system_messages,
+        ) != (None, True, True, True):
+            raise ValueError(
+                f"The Qwen3.8 rendering options need chat_template='qwen3.8-vl', got chat_template={chat_template!r}."
+            )
 
         assert self.video_processor.min_frames <= rand_video_max_frames <= self.video_processor.max_frames, (
             f"rand_video_max_frames: {rand_video_max_frames} must be less than {self.video_processor.min_frames} or "
@@ -371,6 +389,10 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"rand_video_max_frames: {self.rand_video_max_frames}"
         )
         self.chat_template_name = chat_template
+        # The Qwen3.5 / Qwen3.8 templates render the media of every role (agent tool results carry
+        # screenshots), so the collector must see every role. The Qwen3-VL template keeps the
+        # user / pretrain default: ``replace_image_token`` only rewrites those two roles.
+        self.allow_all_roles = chat_template in ("qwen3.5-vl", "qwen3.8-vl")
         self.chat_template = copy.deepcopy(CHAT_TEMPLATE_MAP[chat_template])
         if system_message is not None:
             self.chat_template.default_system = system_message
@@ -388,6 +410,15 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"{self.video_processor.max_frames}_{self.video_processor.fps}_{self.enable_3d_rope}_"
             f"{self.add_vision_id}_{system_message}_{max_length}_{self.rand_video_max_frames}"
         )
+        if chat_template == "qwen3.8-vl":
+            # Qwen3.8 shares the Qwen3.5 tokenizer: the rendering options change the token count and
+            # get their own cache namespace. (Other templates never get here with other options.)
+            _hash_str += f"_{reasoning_effort}_{preserve_thinking}_{literal_special_tokens}_{keep_mid_system_messages}"
+        if chat_template == "qwen3.8-vl" and hash is not None:
+            log_rank0.warning(
+                "chat_template='qwen3.8-vl' uses an explicit hash: the rendering options are not part of it. "
+                "Change the hash and rebuild preprocessing/packing caches after changing them."
+            )
 
         self.size = SimpleNamespace(
             **(
@@ -421,19 +452,37 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             trim_memory_interval=trim_memory_interval,
         )
 
-    def calc_num_tokens_pure_text_get_item(self, data_item) -> CacheItem:
-        # It is expected that Qwen35ChatMessages is slightly slower than ChatMessages in the same data and same output.
-        if self.chat_template_name == "qwen3.5-vl":
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
-        else:
-            messages = ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
-        tokenized = messages.tokenize(
+    def _chat_messages(self, data_item: dict):
+        """Messages of the Qwen3.5 / Qwen3.8 templates: same tokenizer and
+        media tokens, different chat template."""
+        if self.chat_template_name == "qwen3.8-vl":
+            return Qwen38ChatMessages(
+                messages=data_item["messages"],
+                tools=data_item.get("tools"),
+                reasoning_effort=self.reasoning_effort,
+                preserve_thinking=self.preserve_thinking,
+                literal_special_tokens=self.literal_special_tokens,
+                keep_mid_system_messages=self.keep_mid_system_messages,
+            )
+        return Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+
+    def _tokenize_chat(self, messages):
+        """Tokenize through the wrapper built by ``_chat_messages``."""
+        return messages.tokenize(
             self.tokenizer,
             self.chat_template,
             add_vision_id=self.add_vision_id,
             add_generation_prompt=self.add_generation_prompt,
             enable_thinking=self.enable_thinking,
         )
+
+    def calc_num_tokens_pure_text_get_item(self, data_item) -> CacheItem:
+        # It is expected that Qwen35ChatMessages is slightly slower than ChatMessages in the same data and same output.
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
+            messages = self._chat_messages(data_item)
+        else:
+            messages = ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+        tokenized = self._tokenize_chat(messages)
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
         input_ids, _ = self._truncated_input_and_labels(input_ids, labels)
@@ -460,8 +509,8 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
 
     def pure_text_get_item(self, data_item: dict) -> QwenVL3DataItem:
         is_pretrain = False
-        if self.chat_template_name == "qwen3.5-vl":
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
+            messages = self._chat_messages(data_item)
             if len(data_item["messages"]) == 1 and data_item["messages"][0]["role"] == "pretrain":
                 is_pretrain = True
         else:
@@ -470,13 +519,7 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 is_pretrain = True
         assert is_pretrain is False, "Text pretrain data should not be processed by this function"
 
-        tokenized = messages.tokenize(
-            self.tokenizer,
-            self.chat_template,
-            add_vision_id=self.add_vision_id,
-            add_generation_prompt=self.add_generation_prompt,
-            enable_thinking=self.enable_thinking,
-        )
+        tokenized = self._tokenize_chat(messages)
         input_ids = tokenized["input_ids"]
         labels: list[int] = tokenized["labels"]
 
@@ -523,17 +566,11 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             return {"num_tokens": 0, "num_img_tokens": [0]}  # type: ignore
 
         is_pretrain = False
-        if self.chat_template_name == "qwen3.5-vl":
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
+            messages = self._chat_messages(data_item)
             if len(data_item["messages"]) == 1 and data_item["messages"][0]["role"] == "pretrain":
                 is_pretrain = True
-            tokenized = messages.tokenize(
-                self.tokenizer,
-                self.chat_template,
-                add_vision_id=self.add_vision_id,
-                add_generation_prompt=self.add_generation_prompt,
-                enable_thinking=self.enable_thinking,
-            )
+            tokenized = self._tokenize_chat(messages)
             replace_qwen35_media_token(
                 tokenized, self.img_context_token_id, sum_media_grid_thw, sum_media_grid_thw.sum()
             )
@@ -569,6 +606,10 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> QwenVL3DataItem:
         image_data_list = []
         for image_file in self._image_path:
+            if is_data_uri(image_file):
+                # Agent data embeds the screenshots returned by tools as base64 data URIs.
+                image_data_list.append(apply_exif_orientation(load_image_data_uri(image_file)))
+                continue
             image_path_ = get_image_path(image_file, media_root)
             if self.oss_loader is not None and "s3://" in image_path_:
                 img_str = self.oss_loader.client.get(image_path_)
@@ -586,17 +627,11 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
         grid_thw_merged = [merged_thw.prod().item() // self.merge_length for merged_thw in grid_thw]  # type: ignore
 
         is_pretrain = False
-        if self.chat_template_name == "qwen3.5-vl":
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
+            messages = self._chat_messages(data_item)
             if len(data_item["messages"]) == 1 and data_item["messages"][0]["role"] == "pretrain":
                 is_pretrain = True
-            tokenized = messages.tokenize(
-                self.tokenizer,
-                self.chat_template,
-                add_vision_id=self.add_vision_id,
-                add_generation_prompt=self.add_generation_prompt,
-                enable_thinking=self.enable_thinking,
-            )
+            tokenized = self._tokenize_chat(messages)
             replace_qwen35_media_token(tokenized, self.img_context_token_id, grid_thw_merged, sum(grid_thw_merged))
         else:
             messages = ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
@@ -834,18 +869,12 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             total_sum_media_grid_thw += sum_media_grid_thw
 
         is_pretrain = False
-        if self.chat_template_name == "qwen3.5-vl":
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
             replace_video_timestamps_and_num_frame(data_item["messages"], num_image_token_list, timestamps_list)
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+            messages = self._chat_messages(data_item)
             if len(data_item["messages"]) == 1 and data_item["messages"][0]["role"] == "pretrain":
                 is_pretrain = True
-            tokenized = messages.tokenize(
-                self.tokenizer,
-                self.chat_template,
-                add_vision_id=self.add_vision_id,
-                add_generation_prompt=self.add_generation_prompt,
-                enable_thinking=self.enable_thinking,
-            )
+            tokenized = self._tokenize_chat(messages)
             replace_qwen35_media_token(
                 tokenized, self.video_context_token_id, num_image_token_list, total_sum_media_grid_thw
             )
@@ -978,18 +1007,12 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             total_sum_media_grid_thw += sum_media_grid_thw
 
         is_pretrain = False
-        if self.chat_template_name == "qwen3.5-vl":
+        if self.chat_template_name in ("qwen3.5-vl", "qwen3.8-vl"):
             replace_video_timestamps_and_num_frame(data_item["messages"], num_image_tokens_list, timestamps_list)
-            messages = Qwen35ChatMessages(messages=data_item["messages"], tools=data_item.get("tools"))
+            messages = self._chat_messages(data_item)
             if len(data_item["messages"]) == 1 and data_item["messages"][0]["role"] == "pretrain":
                 is_pretrain = True
-            tokenized = messages.tokenize(
-                self.tokenizer,
-                self.chat_template,
-                add_vision_id=self.add_vision_id,
-                add_generation_prompt=self.add_generation_prompt,
-                enable_thinking=self.enable_thinking,
-            )
+            tokenized = self._tokenize_chat(messages)
             replace_qwen35_media_token(
                 tokenized, self.video_context_token_id, num_image_tokens_list, total_sum_media_grid_thw
             )
@@ -1074,9 +1097,16 @@ class Qwen3VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     add_vision_id: bool = True
 
     trim_memory_interval: int = 1
-    chat_template: Literal["qwen3-vl", "qwen3-vl-rl", "qwen3.5-vl"] = "qwen3-vl"
+    chat_template: Literal["qwen3-vl", "qwen3-vl-rl", "qwen3.5-vl", "qwen3.8-vl"] = "qwen3-vl"
     add_generation_prompt: bool = False  # for rl
     enable_thinking: bool | None = None  # for rl, if None, will be determined by the messages
+    # Qwen3.8 only (`chat_template="qwen3.8-vl"`); same meaning as in ``OpenaiTokenizeFunctionConfig``.
+    reasoning_effort: ReasoningEffort | None = None
+    preserve_thinking: bool = True
+    # Spellings of control tokens inside caller-supplied text are plain text; system messages after
+    # the first turn are rendered in place (``False`` restores the official contract for each).
+    literal_special_tokens: bool = True
+    keep_mid_system_messages: bool = True
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str = "", **kwargs
@@ -1110,4 +1140,8 @@ class Qwen3VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             trim_memory_interval=self.trim_memory_interval,
             add_generation_prompt=self.add_generation_prompt,
             enable_thinking=self.enable_thinking,
+            reasoning_effort=self.reasoning_effort,
+            preserve_thinking=self.preserve_thinking,
+            literal_special_tokens=self.literal_special_tokens,
+            keep_mid_system_messages=self.keep_mid_system_messages,
         )

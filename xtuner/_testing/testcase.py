@@ -212,13 +212,17 @@ class DeterministicDDPTestCase(DistributedTestBase):
             mod.inv_freq.data = fresh.inv_freq.data.to(device=mod.inv_freq.device, dtype=mod.inv_freq.dtype)
 
         tied = getattr(model, "_tied_weights_keys", None) or {}
+        # A model family lists `lm_head.weight` as tied for every size; the checkpoint only lacks the
+        # key when this checkpoint really ties it (Qwen3.5-4B ties, the 27B checkpoints ship their own
+        # `lm_head.weight`). Redirect only when the checkpoint does not hold the key itself.
+        checkpoint_keys = getattr(loader, "weight_map", None) or {}
         is_xtuner = hasattr(model, "to_hf_key_list")
 
         def key_for_param(param_name: str) -> str:
             full = prefix + param_name
             # HF tied weights (e.g. lm_head.weight -> ...embed_tokens.weight) — the canonical key
             # is the one present in the checkpoint.
-            if full in tied:
+            if full in tied and full not in checkpoint_keys:
                 return tied[full]
             # XTuner BaseModel sub-tower with its own `_hf_prefix` / `to_hf_key_list` (e.g.
             # `vision_tower`, `multi_modal_projector`): use that directly — the deployment prefix is
