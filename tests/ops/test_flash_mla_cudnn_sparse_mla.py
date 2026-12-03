@@ -5,6 +5,12 @@ TestFlashMlaCudnnSparseMLA
     test_forward_backward_matches_torch_reference         前反向与 torch 参考一致
     test_rejects_576_head_dim_without_matching_value_dim  维度白名单不接受错配的 value_dim
     test_accepts_512_head_dim_whitelist_entry             NoPE 的 (512, 512) 在白名单内
+TestFlashMlaCudnnSparseMLASink
+    test_forward_and_backward_with_a_sink_match_torch_reference   带 sink 的前反向与 torch 参考一致（含空行）
+    test_a_sink_of_minus_inf_is_the_path_without_a_sink            sink 为 -inf 时与不带 sink 的路径逐位相同
+    test_rows_without_a_valid_slot_get_zero_gradients               全部为空行时梯度为零且不卡死
+    test_deterministic_mode_rejects_a_sink                          确定性模式下的反向不支持 sink，明确报错
+    test_rejects_a_sink_of_the_wrong_shape                          sink 的形状或类型不对时报错
 TestDeterministicSparseMLABackward
     test_deterministic_mode_backward_bitwise_repeatable   确定性模式下反向逐位可重复
     test_deterministic_mode_multilaunch_bitwise_repeatable 多 launch（含整 chunk 与尾块边界）逐位可重复
@@ -23,6 +29,7 @@ import pytest
 import torch
 
 from xtuner.v1.ops.sparse_mla import sparse_mla
+from xtuner.v1.ops.sparse_mla.flash_mla_cudnn import flash_mla_cudnn_sparse_mla
 
 
 BF16_ATOL = 1e-2
@@ -37,6 +44,11 @@ BF16_RTOL = 1.6e-2
 # forward, softmax_lse, and dQ all match at the tight BF16_ATOL/RTOL above.
 DKV_ATOL = 3e-1
 DKV_RTOL = 3e-1
+# Declared before the first comparison with a sink: the gradient of the sink is a sum over the queries
+# of the same BF16-rounded products as the other gradients, about 4e-3 per element, so it gets a
+# relative L2 limit an order of magnitude above that.
+DSINK_MAX_RELATIVE_L2 = 5e-2
+DKV_REPEATABILITY_MAX_RELATIVE_L2 = 1e-3
 
 
 def _flash_mla_cudnn_available() -> bool:
@@ -122,6 +134,149 @@ class TestFlashMlaCudnnSparseMLA:
         kv = torch.randn(4, 1, 512, device="cuda", dtype=torch.bfloat16)
         indices = torch.zeros(4, 1, 64, device="cuda", dtype=torch.int32)
         validate_sparse_mla_inputs(q, kv, indices, value_dim=512)  # must not raise
+
+
+def _relative_l2(actual, expected):
+    return float((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12))
+
+
+def _sink_reference(q, kv, indices, sink, scaling):
+    """FP32 torch reference with one more logit per head in the softmax and a
+    zero value vector."""
+    flat = indices[:, 0, :]
+    gathered = kv[:, 0][flat.clamp_min(0).long()]
+    logits = torch.einsum("shd,skd->shk", q.float(), gathered.float()) * scaling
+    logits = logits.masked_fill(~(flat != -1)[:, None], float("-inf"))
+    sink_column = sink.float().view(1, -1, 1).expand(logits.shape[0], -1, 1)
+    extended = torch.cat((logits, sink_column), dim=-1)
+    lse = extended.logsumexp(dim=-1)
+    output = torch.einsum("shk,skd->shd", (extended - lse[..., None]).softmax(-1)[..., :-1], gathered.float())
+    return output.to(q.dtype), lse
+
+
+def _window_inputs(seq_len=256, empty_rows=3):
+    """A window of 128 keys followed by absent slots up to 640: the layout of DeepSeek-V4.1."""
+    torch.manual_seed(0)
+    q = torch.randn(seq_len, 64, 512, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(seq_len + 64, 1, 512, device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((seq_len, 1, 640), -1, device="cuda", dtype=torch.int32)
+    for token in range(seq_len):
+        first = max(0, token - 127)
+        indices[token, 0, : token - first + 1] = torch.arange(first, token + 1, device="cuda", dtype=torch.int32)
+    indices[:empty_rows] = -1
+    sink = torch.randn(64, device="cuda", dtype=torch.float32) * 2
+    return q, kv, indices, sink
+
+
+class TestFlashMlaCudnnSparseMLASink:
+    """The attention sink of DeepSeek-V4.1 on the FlashMLA forward + cuDNN
+    backward pair."""
+
+    @pytest.fixture(autouse=True)
+    def stock_backward(self, monkeypatch):
+        # The conftest default is deterministic mode, whose backward does not take a sink.
+        from xtuner.v1.ops.sparse_mla import cudnn_dsa
+
+        monkeypatch.setattr(cudnn_dsa, "XTUNER_DETERMINISTIC", False)
+
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_forward_and_backward_with_a_sink_match_torch_reference(self):
+        q, kv, indices, sink = _window_inputs()
+        scaling = 512**-0.5
+        actual_q, actual_kv, actual_sink = (t.detach().clone().requires_grad_() for t in (q, kv, sink))
+        expected_q, expected_kv, expected_sink = (t.detach().clone().requires_grad_() for t in (q, kv, sink))
+
+        expected_output, expected_lse = _sink_reference(expected_q, expected_kv, indices, expected_sink, scaling)
+        actual = flash_mla_cudnn_sparse_mla(
+            actual_q, actual_kv, indices, scaling=scaling, value_dim=512, attn_sink=actual_sink
+        )
+
+        torch.testing.assert_close(actual.raw_output, expected_output, atol=BF16_ATOL, rtol=BF16_RTOL)
+        torch.testing.assert_close(actual.softmax_lse, expected_lse, atol=BF16_ATOL, rtol=BF16_RTOL)
+        # A query without a single valid slot has nothing but the sink: zero output, LSE equal to the sink.
+        assert torch.equal(actual.raw_output[:3], torch.zeros_like(actual.raw_output[:3]))
+        torch.testing.assert_close(actual.softmax_lse[:3], sink.view(1, -1).expand(3, -1), rtol=0, atol=0)
+
+        grad_output = torch.randn_like(expected_output)
+        expected_output.backward(grad_output)
+        actual.raw_output.backward(grad_output)
+        torch.testing.assert_close(actual_q.grad, expected_q.grad, atol=BF16_ATOL, rtol=BF16_RTOL)
+        torch.testing.assert_close(actual_kv.grad, expected_kv.grad, atol=DKV_ATOL, rtol=DKV_RTOL)
+        sink_error = _relative_l2(actual_sink.grad, expected_sink.grad)
+        print(
+            f"sink: dq {_relative_l2(actual_q.grad, expected_q.grad):.3e}, "
+            f"dkv {_relative_l2(actual_kv.grad, expected_kv.grad):.3e}, d_sink {sink_error:.3e}"
+        )
+        assert sink_error <= DSINK_MAX_RELATIVE_L2
+        assert torch.equal(actual_q.grad[:3], torch.zeros_like(actual_q.grad[:3]))
+
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_a_sink_of_minus_inf_is_the_path_without_a_sink(self):
+        # The path without a sink takes every row to the backward kernel, so this row has no empty one.
+        q, kv, indices, sink = _window_inputs(empty_rows=0)
+        scaling = 512**-0.5
+        without_q, without_kv = q.detach().clone().requires_grad_(), kv.detach().clone().requires_grad_()
+        without = flash_mla_cudnn_sparse_mla(without_q, without_kv, indices, scaling=scaling, value_dim=512)
+        minus_inf = torch.full((64,), float("-inf"), device="cuda", dtype=torch.float32)
+        with_q, with_kv, with_sink = (t.detach().clone().requires_grad_() for t in (q, kv, minus_inf))
+        with_sink_out = flash_mla_cudnn_sparse_mla(
+            with_q, with_kv, indices, scaling=scaling, value_dim=512, attn_sink=with_sink
+        )
+        grad_output = torch.randn_like(without.raw_output)
+        without.raw_output.backward(grad_output)
+        with_sink_out.raw_output.backward(grad_output)
+        assert torch.equal(with_sink_out.raw_output, without.raw_output)
+        assert torch.equal(with_sink_out.softmax_lse, without.softmax_lse)
+        assert torch.equal(with_q.grad, without_q.grad)
+        # cuDNN accumulates dkv with atomics: a second run of the path without a sink differs from the
+        # first by about 2e-5 in relative L2. The limit leaves that two orders of magnitude of room.
+        dkv_error = _relative_l2(with_kv.grad, without_kv.grad)
+        assert dkv_error <= DKV_REPEATABILITY_MAX_RELATIVE_L2, dkv_error
+        assert torch.equal(with_sink.grad, torch.zeros_like(with_sink.grad))
+
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_rows_without_a_valid_slot_get_zero_gradients(self):
+        q, kv, _, sink = _window_inputs(seq_len=64)
+        indices = torch.full((64, 1, 640), -1, device="cuda", dtype=torch.int32)
+        q, kv, sink = (t.detach().clone().requires_grad_() for t in (q, kv, sink))
+        out = flash_mla_cudnn_sparse_mla(q, kv, indices, scaling=512**-0.5, value_dim=512, attn_sink=sink)
+        assert torch.equal(out.raw_output, torch.zeros_like(out.raw_output))
+        out.raw_output.backward(torch.randn_like(out.raw_output))
+        assert torch.equal(q.grad, torch.zeros_like(q.grad))
+        assert torch.equal(kv.grad, torch.zeros_like(kv.grad))
+        assert torch.equal(sink.grad, torch.zeros_like(sink.grad))
+
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_deterministic_mode_rejects_a_sink(self, monkeypatch):
+        from xtuner.v1.ops.sparse_mla import cudnn_dsa
+
+        monkeypatch.setattr(cudnn_dsa, "XTUNER_DETERMINISTIC", True)
+        q, kv, indices, sink = _window_inputs(seq_len=64)
+        out = flash_mla_cudnn_sparse_mla(
+            q, kv, indices, scaling=512**-0.5, value_dim=512, attn_sink=sink.detach().requires_grad_()
+        )
+        with pytest.raises(RuntimeError, match="does not support an attention sink"):
+            out.raw_output.backward(torch.randn_like(out.raw_output))
+
+    def test_rejects_a_sink_of_the_wrong_shape(self):
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        q = torch.randn(64, 64, 512, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(64, 1, 512, device="cuda", dtype=torch.bfloat16)
+        indices = torch.zeros(64, 1, 64, device="cuda", dtype=torch.int32)
+        with pytest.raises(RuntimeError, match="attn_sink must be an FP32 tensor"):
+            flash_mla_cudnn_sparse_mla(
+                q, kv, indices, scaling=1.0, value_dim=512, attn_sink=torch.zeros(32, device="cuda")
+            )
+        with pytest.raises(RuntimeError, match="attn_sink must be an FP32 tensor"):
+            flash_mla_cudnn_sparse_mla(
+                q,
+                kv,
+                indices,
+                scaling=1.0,
+                value_dim=512,
+                attn_sink=torch.zeros(64, device="cuda", dtype=torch.bfloat16),
+            )
 
 
 class TestDeterministicSparseMLABackward:
