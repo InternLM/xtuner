@@ -1,0 +1,82 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""``sqrtsoftplus`` scoring of the NoAux router, used by DeepSeek-V4."""
+
+import pytest
+import torch
+
+from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+
+
+def build(scoring_func="sqrtsoftplus", **overrides):
+    values = dict(
+        n_group=1,
+        topk_group=1,
+        scoring_func=scoring_func,
+        router_scaling_factor=1.5,
+        norm_topk_prob=True,
+        router_bias_update_speed=0.0,
+    )
+    values.update(overrides)
+    config = NoAuxRouterConfig(**values)
+    router = config.build(n_routed_experts=6, num_experts_per_tok=2)
+    # The router puts its bias on the current device; the inputs of these tests are built on the CPU.
+    router.cpu()
+    with torch.no_grad():
+        router.e_score_correction_bias.copy_(torch.tensor([0.0, 0.3, -0.2, 0.0, 0.1, 0.0]))
+    return router
+
+
+def test_sqrtsoftplus_matches_the_formula_and_selects_with_the_bias():
+    torch.manual_seed(0)
+    logits = torch.randn(5, 6)
+    results = build()(logits)
+    scores = torch.sqrt(torch.log1p(torch.exp(logits)))
+    expected_choice = scores + torch.tensor([0.0, 0.3, -0.2, 0.0, 0.1, 0.0])
+    expected_ids = expected_choice.topk(2, dim=-1).indices
+    assert torch.equal(results["topk_ids"], expected_ids)
+    weights = scores.gather(1, expected_ids)
+    weights = weights / weights.sum(dim=-1, keepdim=True) * 1.5
+    torch.testing.assert_close(results["topk_weights"], weights, rtol=1e-6, atol=1e-7)
+
+
+def test_the_bias_only_changes_the_selection():
+    torch.manual_seed(1)
+    logits = torch.randn(64, 6)
+    plain = build()(logits)
+    biased = build()
+    with torch.no_grad():
+        biased.e_score_correction_bias[2] = 5.0
+    shifted = biased(logits)
+    # Expert 2 is always selected once its bias is large, but every selected weight stays the
+    # sqrt-softplus score of the expert, free of the bias.
+    assert bool((shifted["topk_ids"] == 2).any(dim=-1).all())
+    scores = torch.sqrt(torch.log1p(torch.exp(logits)))
+    expected = scores.gather(1, shifted["topk_ids"])
+    expected = expected / expected.sum(dim=-1, keepdim=True) * 1.5
+    torch.testing.assert_close(shifted["topk_weights"], expected, rtol=1e-6, atol=1e-7)
+    assert not torch.equal(plain["topk_ids"], shifted["topk_ids"])
+
+
+def test_score_is_finite_for_extreme_logits():
+    # softplus(-1e4) underflows to 0 and softplus(1e4) stays 1e4: no NaN from sqrt or overflow.
+    logits = torch.tensor([[-1e4, 1e4, 0.0, 0.0, 0.0, 0.0]])
+    results = build()(logits)
+    assert bool(torch.isfinite(results["topk_weights"]).all())
+    assert set(results["topk_ids"][0].tolist()) == {1, 4}  # the huge logit, then the +0.1 bias
+    scores = torch.tensor([100.0, torch.log(torch.tensor(2.0)).sqrt()])  # sqrt(softplus(1e4)), sqrt(softplus(0))
+    expected = scores / scores.sum() * 1.5
+    torch.testing.assert_close(results["topk_weights"][0], expected, rtol=1e-5, atol=1e-7)
+
+
+def test_sigmoid_scoring_is_unchanged():
+    torch.manual_seed(2)
+    logits = torch.randn(4, 6)
+    results = build("sigmoid")(logits)
+    scores = torch.sigmoid(logits)
+    expected_ids = (scores + torch.tensor([0.0, 0.3, -0.2, 0.0, 0.1, 0.0])).topk(2, dim=-1).indices
+    assert torch.equal(results["topk_ids"], expected_ids)
+
+
+def test_softmax_is_still_rejected():
+    with pytest.raises(NotImplementedError):
+        build("softmax")(torch.randn(2, 6))

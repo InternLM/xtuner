@@ -140,3 +140,30 @@ class HFCheckpointLoader:
             weight = self.buffer[key]  # type: ignore
 
         return weight
+
+    def load_rows(self, key: str, start: int, end: int) -> torch.Tensor | None:
+        """Read rows ``[start, end)`` of a checkpoint tensor.
+
+        A tensor that a group of ranks has split by rows is read one slice per rank instead of
+        whole. Only a safetensors file can be read by slice; a ``.bin`` file is loaded into memory
+        as a whole.
+
+        Args:
+            key (str): Key of the tensor in the checkpoint.
+            start (int): First row to read.
+            end (int): Row after the last one to read.
+
+        Returns:
+            torch.Tensor | None: The rows, or ``None`` when the checkpoint has no such key.
+
+        Raises:
+            ValueError: If the checkpoint is not stored in safetensors.
+        """
+        if key not in self.weight_map:
+            return None
+        if not self.use_safetensors:
+            raise ValueError(f"Rows of {key} cannot be read on their own from a .bin checkpoint")
+        path = os.path.join(self.model_path, self.weight_map[key])
+        if path not in self._safetensor_cache:
+            self._safetensor_cache[path] = safe_open(path, framework="pt")
+        return self._safetensor_cache[path].get_slice(key)[start:end]

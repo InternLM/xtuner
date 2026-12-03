@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Callable, Literal, Protocol, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -27,6 +27,7 @@ from xtuner.v1.module import (
     RMSNorm,
     RouterResults,
 )
+from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.dispatcher import (
     CombineResult,
     DispatchResult,
@@ -42,6 +43,10 @@ from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils import ForwardState
 
 from ..linear import build_linear
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.module.attention.csa2.attention import CSA2Attention
 
 
 RouterLogits: TypeAlias = torch.Tensor
@@ -85,12 +90,25 @@ class MoEDecoderLayerMicroBatchOutput(TypedDict):
 
 
 class MoEActFnProtocol(Protocol):
-    def __call__(self, fused_x: torch.Tensor, split_dim: int = -1) -> torch.Tensor: ...
+    def __call__(
+        self, fused_x: torch.Tensor, split_dim: int = -1, router_weights: torch.Tensor | None = None
+    ) -> torch.Tensor: ...
 
 
 class MoEActFnConfig(BaseModel):
+    """Activation of the routed experts, applied to the fused gate-up output.
+
+    Args:
+        act_type (Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"]): The
+            formula; ``clamped_swiglu_fp32`` is ``clamped_swiglu`` computed in float32 and rounded
+            once, the arithmetic of DeepSeek-V4's reference ``Expert.forward``. It alone takes the
+            routing weight of every row (``router_weights``) into the activation.
+        clip_alpha (float | None): Slope of GPT-OSS's clipped SwiGLU.
+        clip_limit (float | None): The clamp of every clipped or clamped variant.
+    """
+
     model_config = ConfigDict(extra="forbid")
-    act_type: Literal["clipped_swiglu", "clamped_swiglu", "swiglu"] = "swiglu"
+    act_type: Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"] = "swiglu"
 
     clip_alpha: float | None = None
     clip_limit: float | None = None
@@ -99,21 +117,40 @@ class MoEActFnConfig(BaseModel):
     def _check_clip_limit(self) -> "MoEActFnConfig":
         # Without it the activation reaches `clamp(max=None)`, whose RuntimeError says nothing
         # about the misconfiguration; fail where the mistake was made.
-        if self.act_type in ("clipped_swiglu", "clamped_swiglu") and self.clip_limit is None:
+        if self.act_type in ("clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32") and self.clip_limit is None:
             raise ValueError(f"act_type={self.act_type!r} requires clip_limit")
         return self
 
     def build(self) -> MoEActFnProtocol:
+        """Build the activation.
+
+        Returns:
+            MoEActFnProtocol: ``(fused_x, split_dim) -> activated``, with the clamp bound in.
+        """
         act_fn = get_act_fn(self.act_type)
 
         if self.act_type == "clipped_swiglu":
             act_fn = partial(act_fn, alpha=self.clip_alpha, limit=self.clip_limit)
-        elif self.act_type == "clamped_swiglu":
+        elif self.act_type in ("clamped_swiglu", "clamped_swiglu_fp32"):
             act_fn = partial(act_fn, limit=self.clip_limit)
         return act_fn
 
 
 class MoEMLP(nn.Module):
+    """The shared experts: ``n_shared_experts`` gated MLPs as one.
+
+    Args:
+        hidden_size (int): Width of the block.
+        n_shared_experts (int): How many experts are stacked into the one MLP.
+        moe_intermediate_size (int): Intermediate width of one expert.
+        hidden_act (str): Elementwise activation applied to the gate.
+        mlp_bias (bool): Whether the projections carry a bias.
+        swiglu_limit (float | None): Clamp of the SwiGLU; ``None`` leaves it unclamped.
+        act_in_fp32 (bool): With a limit, clamp, activate and multiply in float32 and round once,
+            as DeepSeek-V4's reference does.
+        float8_cfg (Float8Config | None): FP8 recipe of the projections.
+    """
+
     def __init__(
         self,
         *,
@@ -123,6 +160,7 @@ class MoEMLP(nn.Module):
         hidden_act: str,
         mlp_bias: bool = False,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
         float8_cfg: Float8Config | None = None,
     ):
         super().__init__()
@@ -131,7 +169,7 @@ class MoEMLP(nn.Module):
         self.gate_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.up_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.down_proj = build_linear(self.intermediate_size, self.hidden_size, bias=mlp_bias, float8_cfg=float8_cfg)
-        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit)
+        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit, act_in_fp32)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_proj(x), self.up_proj(x)))
@@ -244,9 +282,14 @@ class MoEBlock(nn.Module):
         )
         self.moe_act = moe_act_fn_cfg.build()
 
-    def forward(self, x, tokens_per_expert, decoding):
+    def forward(self, x, tokens_per_expert, decoding, router_weights: torch.Tensor | None = None):
         gate_up_out = self.fused_w1w3(x, tokens_per_expert, decoding)
-        out = self.moe_act(gate_up_out, split_dim=-1)
+        if router_weights is None:
+            out = self.moe_act(gate_up_out, split_dim=-1)
+        else:
+            # One routing weight per row: the dispatcher hands them over to have them applied here,
+            # before the down projection, instead of when the experts' outputs are combined.
+            out = self.moe_act(gate_up_out, split_dim=-1, router_weights=router_weights)
         res = self.fused_w2(out, tokens_per_expert, decoding)
         return res
 
@@ -265,6 +308,8 @@ class MoEDecoderLayer(nn.Module):
         moe_bias: bool = False,
         hidden_act: str,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
+        router_weight_in_activation: bool = False,
         rms_norm_eps: float = 1e-6,
         rms_norm_type: Literal["default", "zero_centered"] = "default",
         num_experts_per_tok: int,
@@ -272,7 +317,7 @@ class MoEDecoderLayer(nn.Module):
         n_shared_experts: int,
         with_shared_expert_gate: bool = False,
         hidden_factor: float = 1.0,
-        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig,
+        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig | CSA2Config,
         rope_scaling_cfg: RopeScalingConfig | None = None,
         layer_type: Literal["full_attention", "sliding_attention"] | None = None,
         generate_config: GenerateConfig | None = None,
@@ -294,16 +339,19 @@ class MoEDecoderLayer(nn.Module):
         self.n_routed_experts = n_routed_experts
         self.n_shared_experts = n_shared_experts
         self.hidden_factor = hidden_factor
+        # The routing weights go with the tokens to the experts and into the activation there
+        # (float32), and the experts' outputs are added in float32 when they come back.
+        self.router_weight_in_activation = router_weight_in_activation
 
-        self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
-            attention_config.build(
-                hidden_size=hidden_size,
-                layer_idx=layer_idx,
-                generate_config=generate_config,
-                rope_scaling_cfg=rope_scaling_cfg,
-                layer_type=layer_type,
-                float8_cfg=float8_cfg,
-            )
+        self.self_attn: (
+            MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention | "CSA2Attention"
+        ) = attention_config.build(
+            hidden_size=hidden_size,
+            layer_idx=layer_idx,
+            generate_config=generate_config,
+            rope_scaling_cfg=rope_scaling_cfg,
+            layer_type=layer_type,
+            float8_cfg=float8_cfg,
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
         self.layer_idx = layer_idx
@@ -320,6 +368,7 @@ class MoEDecoderLayer(nn.Module):
                 hidden_act=hidden_act,
                 mlp_bias=mlp_bias,
                 swiglu_limit=swiglu_limit,
+                act_in_fp32=act_in_fp32,
                 float8_cfg=float8_cfg,
             )
             if with_shared_expert_gate:
@@ -362,6 +411,7 @@ class MoEDecoderLayer(nn.Module):
             ep_tp_group=ep_tp_group,
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
+            router_weight_in_activation=router_weight_in_activation,
         )
         # Set by the owning model for the duration of a train step; receives this rank's grouped-GEMM row count
         # (routed token copies landing on its local experts) after every dispatch.
@@ -413,6 +463,8 @@ class MoEDecoderLayer(nn.Module):
             "position_embeddings should be a list of tuples with the same length as hidden_states"
         )
 
+        if self.router_weight_in_activation:
+            raise NotImplementedError("router_weight_in_activation is not implemented for a list of hidden states")
         return self._micro_batch_forward(
             hidden_states_list=hidden_states,
             seq_ctx_list=seq_ctx,
@@ -510,6 +562,7 @@ class MoEDecoderLayer(nn.Module):
             post_dispatched["hidden_states"],
             post_dispatched["tokens_per_expert"],
             decoding=False,
+            router_weights=post_dispatched.get("router_weights"),
         )
         # ProberList.before_combine(
         #     self.layer_idx,
