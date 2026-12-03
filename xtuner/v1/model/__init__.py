@@ -24,7 +24,7 @@ from .dense.dense import Dense
 from .dense.qwen2 import Qwen2Dense7BConfig, Qwen2DenseConfig
 from .dense.qwen3 import Qwen3Dense0P6BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
 from .moe.deepseek_v3 import DeepSeekV3Config
-from .moe.deepseek_v41 import DeepseekV41Config
+from .moe.deepseek_v41 import DeepseekV41Config, DeepseekV41DSparkConfig, DeepseekV41MTPConfig
 from .moe.glm52 import Glm52MoEConfig
 from .moe.glm53 import Glm53TextMoEConfig
 from .moe.gpt_oss import GptOss21BA3P6Config, GptOss117BA5P8Config, GptOssConfig
@@ -63,12 +63,12 @@ def _checkpoint_model_type(model_path: Path) -> str | None:
         return json.load(file).get("model_type")
 
 
-def get_model_config_from_hf(model_path: Path):
+def get_model_config_from_hf(model_path: Path, *, enable_mtp: bool = False):
     """Convert HuggingFace config to XTuner."""
     # DeepSeek-V4.1's `model_type` is unknown to the pinned transformers, so it is dispatched on
     # `config.json` before `AutoConfig` gets a chance to reject it.
     if _checkpoint_model_type(model_path) == "deepseek_v41":
-        return DeepseekV41Config.from_hf(model_path)
+        return DeepseekV41Config.from_hf(model_path, enable_mtp=enable_mtp)
 
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
@@ -108,6 +108,8 @@ __all__ = [
     "Glm52MoEConfig",
     "Glm53TextMoEConfig",
     "DeepseekV41Config",
+    "DeepseekV41MTPConfig",
+    "DeepseekV41DSparkConfig",
     "InternS1Config",
     "InternS1MiniConfig",
     "InternS1BaseConfig",

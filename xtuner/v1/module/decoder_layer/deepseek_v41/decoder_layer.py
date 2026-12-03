@@ -50,6 +50,7 @@ class DeepseekV41DecoderLayerOutput(MoEDecoderLayerOutput):
 
     pre_mix: torch.Tensor  # FP32 [batch, sequence, hc_mult]: the next site collapses with it
     csa2_state: CSA2State  # main KV, index keys and selection the following layers consume
+    dspark_feature: torch.Tensor | None  # optional [batch, sequence, hidden_size] pre-attention stream mean
 
 
 def _register_hc_params(module: torch.nn.Module, *, site: str, hc_cfg: SinglePassHCConfig, hidden_size: int) -> None:
@@ -127,6 +128,8 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
         pre_mix: torch.Tensor | None = None,
         csa2_state: CSA2State | None = None,
+        capture_dspark_feature: bool = False,
+        detach_dspark_feature: bool = True,
     ) -> DeepseekV41DecoderLayerOutput:
         """Run one block.
 
@@ -155,7 +158,12 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         assert not isinstance(position_embeddings, list)
         if self.engram is not None and (csa2_state is None or csa2_state.engram_hash_ids is None):
             raise ValueError("An Engram block requires the Engram hash rows in the CSA2 state")
-        attention_kwargs: dict[str, object] = {"pre_mix": pre_mix, "csa2_state": csa2_state}
+        attention_kwargs: dict[str, object] = {
+            "pre_mix": pre_mix,
+            "csa2_state": csa2_state,
+            "capture_dspark_feature": capture_dspark_feature,
+            "detach_dspark_feature": detach_dspark_feature,
+        }
         return cast(
             DeepseekV41DecoderLayerOutput,
             self._forward(
@@ -180,6 +188,8 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         kwargs = attention_kwargs or {}
         pre_mix = cast("torch.Tensor | None", kwargs.get("pre_mix"))
         csa2_state = cast("CSA2State | None", kwargs.get("csa2_state"))
+        capture_dspark_feature = bool(kwargs.get("capture_dspark_feature", False))
+        detach_dspark_feature = bool(kwargs.get("detach_dspark_feature", True))
 
         streams = hidden_states
         if self.engram is not None:
@@ -189,6 +199,11 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
                 csa2_state.engram_hash_ids[:, :, self.engram.layer_hash_index],
                 token_mask=csa2_state.token_valid,
             )
+
+        dspark_feature: torch.Tensor | None = None
+        if capture_dspark_feature:
+            captured_streams = streams.detach() if detach_dspark_feature else streams
+            dspark_feature = captured_streams.mean(dim=-2)
 
         # ---- attention site: collapse with the previous site's pre, write back with its own post/comb
         attn_mix = hc_coefficients(
@@ -237,7 +252,11 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
 
         # The MoE-site pre belongs to the next site; ride it out next to the attention outputs.
-        outputs: dict[str, Any] = {**attn_outputs, "pre_mix": ffn_mix.pre}
+        outputs: dict[str, Any] = {
+            **attn_outputs,
+            "pre_mix": ffn_mix.pre,
+            "dspark_feature": dspark_feature,
+        }
         return _V41Residual(streams, ffn_mix.post, ffn_mix.comb), hidden_states, router_results, outputs
 
     @override
@@ -271,4 +290,5 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             **output,
             pre_mix=cast(torch.Tensor, extra["pre_mix"]),
             csa2_state=cast(CSA2State, extra["csa2_state"]),
+            dspark_feature=cast("torch.Tensor | None", extra.get("dspark_feature")),
         )
