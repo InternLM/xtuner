@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import io
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 import ray
 import torch
@@ -15,10 +17,17 @@ from PIL import Image
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
+from xtuner.v1.rl.distillation import (
+    DistillationTrainerAdapter,
+    RolloutTeacherClient,
+    RolloutTeacherConfig,
+    TeacherTargetConfig,
+)
 from xtuner.v1.rl.rollout.multimodal import collect_image_data, image_training_info
 from xtuner.v1.rl.rollout.session_server import FMT_ANTHROPIC, FMT_OPENAI, SessionServer
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
-from xtuner.v1.rl.trainer.train_batch import get_train_seq_ctx, resolve_mm_inputs
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import TrainBatch, get_train_seq_ctx, resolve_mm_inputs
 
 
 @pytest.fixture(scope="module")
@@ -146,6 +155,9 @@ def test_missing_backend_prompt_ids_fails_before_commit():
 
 @pytest.mark.parametrize("qwen_positions", [False, True])
 def test_replay_builds_training_pixels_without_retokenizing(qwen_positions, monkeypatch):
+    monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+    monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+    monkeypatch.setenv("XTUNER_USE_VLLM", "0")
     proc = SimpleNamespace(
         image_token_id=99,
         image_processor=ImageProcessor(),
@@ -167,22 +179,66 @@ def test_replay_builds_training_pixels_without_retokenizing(qwen_positions, monk
         "image_data": [image_uri()],
     }
     monkeypatch.setattr(ray, "put", lambda value: value)
-    state = materialize_training_segments(
-        RolloutState(message=[]), [data], score=1.0, terminal="Submitted", pack=128, processor=proc
-    )[0]
+    source = RolloutState(message=[], extra_fields={"train_prompt_ids": [10, 11]})
+    state = materialize_training_segments(source, [data], score=1.0, terminal="Submitted", pack=128, processor=proc)[0]
     assert state.mm_info["pixel_values"].shape == (4, 3)
-    seq_ctx = get_train_seq_ctx(
-        torch.tensor([state.input_ids[:-1]]),
-        state.position_ids,
-        multimodal_train_info=state.mm_info,
-        prompt_length=len(state.prompt_ids),
+    assert state.extra_fields["train_prompt_ids"] == data["prompt_ids"]
+    assert state.train_meta.prompt_length == len(data["prompt_ids"])
+    batch = TrainBatch(
+        [state],
+        RankPlan(global_indices=(0,), steps=(((0,),),)),
+        {
+            "rollout_idx": 0,
+            "use_3d_position_ids": qwen_positions,
+            "pack_loss_keys": [],
+            "has_routed_experts": False,
+        },
+        DistillationTrainerAdapter(None),
+        pack_max_length=8,
+        model_cfg=SimpleNamespace(),
+        teacher_loss_keys=[],
+        distillation_config=None,
     )
+    seq_ctx = batch.materialize((0,)).full_data["seq_ctx"]
     assert state.mm_info["mm_token_type_ids"].tolist() == [[0, 1, 0]]
-    assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0]]
+    assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 0, 0]]
     assert state.extra_fields["image_data"] == data["image_data"]
     if qwen_positions:
         assert state.position_ids.shape == (3, 1, 3)
         assert state.train_meta.position_layout == "mrope_3d"
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert payload["input_ids"] == data["input_ids"]
+        assert payload["logprob_start_len"] == len(data["prompt_ids"]) - 1
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "prompt_tokens": len(data["input_ids"]),
+                    "input_token_logprobs": [[-0.5, 20], [-0.6, 21], [-0.7, 22]],
+                }
+            },
+        )
+
+    async def score():
+        client = RolloutTeacherClient(
+            RolloutTeacherConfig(
+                name="test",
+                endpoints=["http://teacher.test"],
+                enable_prefix_caching=True,
+                max_retry_per_sample=0,
+            ),
+            TeacherTargetConfig(mode="sampled_token"),
+        )
+        await client.aclose()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client._client:
+            return await client.compute_logprobs(state)
+
+    asyncio.run(score())
+    assert state.teacher_targets is not None
+    assert state.teacher_targets.tokens == data["response_ids"]
+    assert state.teacher_targets.logprobs == [-0.5, -0.6, -0.7]
     store = {}
 
     def put(value):
@@ -200,7 +256,7 @@ def test_replay_builds_training_pixels_without_retokenizing(qwen_positions, monk
         torch.tensor([parts[0].input_ids[:-1]]),
         parts[0].position_ids,
         multimodal_train_info=parts[0].mm_info,
-        prompt_length=len(parts[0].prompt_ids),
+        prompt_length=parts[0].train_meta.prompt_length,
     )
     packed = SequenceContext.cat([ctx, ctx])
     resolve_mm_inputs(packed)

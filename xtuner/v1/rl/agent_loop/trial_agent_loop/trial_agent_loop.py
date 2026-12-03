@@ -425,6 +425,7 @@ def materialize_training_segments(
             part.extra_fields.pop("image_data", None)
             if images := item.get("image_data"):
                 part.extra_fields["image_data"] = list(images)
+                part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
                 part.mm_info = image_training_info(processor, images, item["prompt_ids"])
                 if getattr(processor, "vision_start_token_id", None) is not None:
                     part.position_ids = get_rope_index_3(
