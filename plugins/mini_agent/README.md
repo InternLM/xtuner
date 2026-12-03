@@ -19,7 +19,7 @@ PYTHONPATH="$PWD/plugins" pytest --confcutdir=tests/plugins tests/plugins/mini_a
 
 `request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 必须显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "default"})`；默认提示词源于 mini-swe-agent 2.4.6。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
 
-- `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。
+- `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。ZeroBench profile 可通过 `finalize_on_limit` 将最后一次模型请求保留为无工具收尾，把真实回复写入 `answer.txt` 后走原生提交；默认关闭。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
 - 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
@@ -45,3 +45,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 - `test_protocol.py` 验证 `python -S` 和坏 wire；`test_bridge.py` 验证完整回复与计数隔离；`tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出。
 
 CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。
+
+## 版本更新记录
+
+- v1.1（2026-12-03）ZeroBench profile 支持末轮无工具收尾，保持默认 mini-swe 行为不变。
