@@ -219,6 +219,8 @@ class SequenceContext:
         )
 
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
+        """This rank's shard of the row as a new context; the context itself is
+        left as it is, so it can be split again."""
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
         self.sequence_parallel_mesh = sequence_parallel_mesh
@@ -264,6 +266,9 @@ class SequenceContext:
             end = start + sp_input_ids.shape[1]
             sp_num_padding = max(0, min(sp_input_ids.shape[1], end - num_non_padding))
             shard_size = sp_input_ids.shape[1]
+            position_ids = self.position_ids
+            mm_token_type_ids = self.mm_token_type_ids
+            rollout_routed_experts = self.rollout_routed_experts
 
             if self.position_ids is not None:
                 pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
@@ -271,13 +276,12 @@ class SequenceContext:
                     torch.LongTensor,
                     split_for_sequence_parallel(pad_position_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
-                self.position_ids = position_ids
 
             if self.mm_token_type_ids is not None:
                 # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
                 # from a local shard's begin/end tokens alone.
                 pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
-                self.mm_token_type_ids = cast(
+                mm_token_type_ids = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
@@ -290,7 +294,6 @@ class SequenceContext:
                 rollout_routed_experts = split_for_sequence_parallel(
                     pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
                 )
-                self.rollout_routed_experts = rollout_routed_experts
 
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
@@ -300,7 +303,7 @@ class SequenceContext:
                 max_length_q=new_max_length,
                 max_length_k=new_max_length,
                 num_padding=sp_num_padding,
-                position_ids=self.position_ids,
+                position_ids=position_ids,
                 block_table=self.block_table,
                 device=sp_input_ids.device,
                 sequence_parallel_mesh=sequence_parallel_mesh,
@@ -311,8 +314,8 @@ class SequenceContext:
                 num_img_tokens=self.num_img_tokens,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
-                mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=self.rollout_routed_experts,
+                mm_token_type_ids=mm_token_type_ids,
+                rollout_routed_experts=rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,
