@@ -141,7 +141,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     api_key_file=self.config.model_api_key_file,
                 ),
                 rollout_ctl=self.rollout_ctl,
-                judger=self.judger if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge else None,
+                judger=RemoteJudger(self.judger.actor, self.judger.get_judger_name())
+                if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
+                else None,
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 

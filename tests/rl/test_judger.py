@@ -120,6 +120,8 @@ class TestComposedJudgerUnit(unittest.TestCase):
         asyncio.run(scenario())
 
     def test_trial_cancels_only_its_shared_remote_judge_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+
         from mini_agent import ModelSettings, SequenceLimits
 
         from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
@@ -130,13 +132,16 @@ class TestComposedJudgerUnit(unittest.TestCase):
             TrialConfig,
             TrialResult,
         )
-        from xtuner.v1.rl.judger import JudgerPool, RemoteJudger
+        from xtuner.v1.rl.judger import Judger, JudgerPool, RemoteJudger
 
-        async def scenario():
+        async def scenario(executor):
             actor = Mock()
             ref = asyncio.get_running_loop().create_future()
             actor.judge_payload.remote.return_value = ref
-            remote = RemoteJudger(actor, judger_name="shared")
+            preprocessor = Judger()
+            preprocessor.executor = executor
+            remote = RemoteJudger(actor, judger_name="shared", preprocess_judger=preprocessor)
+            serial_remote = RemoteJudger("shared-judge-actor", judger_name="shared", preprocess_judger=preprocessor)
             store = Mock()
             rollout_ctl = Mock()
             released = []
@@ -152,8 +157,16 @@ class TestComposedJudgerUnit(unittest.TestCase):
 
             class JudgeTrial(Trial):
                 async def run(self):
-                    if self.ctx.task.instruction == "wait":
-                        assert self.ctx.judger is remote
+                    if self.ctx.task.instruction == "roundtrip":
+                        ctx = ray.cloudpickle.loads(ray.cloudpickle.dumps(self.ctx))
+                        assert ctx.judger.actor == "shared-judge-actor"
+                        assert ctx.judger.get_judger_name() == "shared"
+                        assert ctx.judger.preprocess_judger is None
+                    elif self.ctx.task.instruction == "wait":
+                        assert self.ctx.judger is not remote
+                        assert self.ctx.judger.actor is remote.actor
+                        assert self.ctx.judger.get_judger_name() == "shared"
+                        assert self.ctx.judger.preprocess_judger is None
                         await self.ctx.judger.judge_payload({"response": "answer"})
                     else:
                         assert self.ctx.judger is None
@@ -167,6 +180,7 @@ class TestComposedJudgerUnit(unittest.TestCase):
                 ("none", None, False),
                 ("batch", remote, True),
                 ("pool", JudgerPool([remote], judger_name="pool"), False),
+                ("roundtrip", serial_remote, False),
                 ("remote", remote, False),
             ]
             with (
@@ -192,7 +206,8 @@ class TestComposedJudgerUnit(unittest.TestCase):
                             enable_batch_judge=enable_batch_judge,
                             observability=False,
                         ).build_local(rollout_ctl, judger)
-                        task = TaskInput(("test", name), "wait" if name == "remote" else "return", {})
+                        instruction = "wait" if name == "remote" else name
+                        task = TaskInput(("test", name), instruction, {})
                         state = RolloutState(
                             session_id=index,
                             message=[],
@@ -215,7 +230,8 @@ class TestComposedJudgerUnit(unittest.TestCase):
                 self.assertEqual(actor.judge_payload.remote.call_count, 1)
                 self.assertEqual(set(released), {str(index) for index in range(len(variants))})
 
-        asyncio.run(scenario())
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            asyncio.run(scenario(executor))
 
     def test_composed_judger_single_branch_from_data_source(self):
         judger = self._build_composed_judger_config().build()
