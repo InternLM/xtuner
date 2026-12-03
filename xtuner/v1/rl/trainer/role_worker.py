@@ -347,7 +347,7 @@ class RoleWorker(ABC):
             for key, value in train_log_item.items()
             if not key.startswith("reduced_train_policy_") and key != "max_ratio" and key not in memory_keys
         ]
-        log_items.append(str(get_device_memory_stats(peak=True, unit="GB", as_str=True)))
+        log_items.append(", ".join(f"{k}: {v:.2f} GB" for k, v in mem_stats.items()))
         log_str = ", ".join(log_items)
         self.logger.info(f"Rank{self.rank} GlobalStep {global_train_step}: {log_str}")
         return train_log_item
