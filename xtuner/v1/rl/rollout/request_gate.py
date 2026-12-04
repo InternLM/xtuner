@@ -22,6 +22,10 @@ class PendingBackendError(RuntimeError):
     """The session's previous request still needs backend stop confirmation."""
 
 
+class SessionRetiredError(RuntimeError):
+    """A late or queued request belongs to an already retired Attempt."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
     """Evidence of local completion and the observed backend outcome.
@@ -76,6 +80,7 @@ class RequestGate:
         self._active: dict[str, RequestLease] = {}
         self._failures: dict[str, str] = {}
         self._pending_backend: dict[str, str] = {}  # Session ID -> original request ID.
+        self._retired_sessions: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return dict(
@@ -93,12 +98,17 @@ class RequestGate:
             try:
                 await asyncio.wait_for(
                     self._condition.wait_for(
-                        lambda: self._open or bool(self._failures) or session_id in self._pending_backend
+                        lambda: self._open
+                        or bool(self._failures)
+                        or session_id in self._pending_backend
+                        or session_id in self._retired_sessions
                     ),
                     timeout=self.wait_timeout,
                 )
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Request admission timed out after {self.wait_timeout}s") from None
+            if session_id in self._retired_sessions:
+                raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
                 raise RuntimeError(f"Request barrier failed: {self._failures}")
             if session_id in self._pending_backend:
@@ -131,6 +141,27 @@ class RequestGate:
                 raise RuntimeError("Offload confirmation requires the drained current barrier")
             self._pending_backend.clear()
             self._condition.notify_all()
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire admission and certify that the session has no unsettled request."""
+        try:
+            async with asyncio.timeout(timeout) as scope:
+                async with self._condition:
+                    self._retired_sessions.add(session_id)
+                    self._condition.notify_all()
+                    await self._condition.wait_for(
+                        lambda: session_id in self._pending_backend
+                        or not any(lease.session_id == session_id for lease in self._active.values())
+                    )
+                    if request_id := self._pending_backend.get(session_id):
+                        # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
+                        raise PendingBackendError(
+                            f"MODEL_UNSETTLED: session {session_id}, request {request_id} awaits ordinary offload"
+                        )
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:
