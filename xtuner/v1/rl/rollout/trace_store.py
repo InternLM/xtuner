@@ -1,12 +1,14 @@
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import ray
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.utils import get_logger
+
+from .trace_selection import _select_train_trace_segments
 
 
 _STORE_NAME = "rollout_trace_store"
@@ -213,6 +215,11 @@ class TokenizedSegment(BaseModel):
     # Shared refs survive this store's release through Ray reference counting; legacy refs are freed explicitly.
     routed_experts_shared: bool = False
     length: int | None = None
+    # Only a committed response stores transcript metadata. Tokens, versions
+    # and routing remain owned by the original Trie nodes on its parent path.
+    messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
+    tools: Any = Field(default=None, repr=False)
+    finish_reason: Literal["stop", "length"] | None = None
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -388,6 +395,109 @@ class RolloutTraceStore:
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
+
+    def export_session(
+        self,
+        session_id: str,
+        observed_request_ids: Sequence[str] | None = None,
+        *,
+        enable_last_assistant_rollback: bool = False,
+        require_routed_experts: bool = False,
+    ):
+        """Select observed Trie branches, then use the baseline strict exporter.
+
+        Request terminals are enumerated only for this export. No second node
+        store, cached ancestry or reconstructed training tokens are retained.
+        """
+        from mini_agent import Failure
+
+        trie = self.sessions.get(session_id)
+        if trie is None:
+            return Failure("TRACE_INCOMPLETE", "trace", f"empty committed session {session_id}")
+        terminals = []
+        stack = [(trie.root, "")]
+        while stack:
+            node, text = stack.pop()
+            value = node.value
+            if isinstance(value, TokenizedSegment) and (value.messages is not None or value.finish_reason is not None):
+                if not value.request_id or value.messages is None or value.finish_reason is None:
+                    raise RuntimeError("committed trace terminal is missing sampling provenance or metadata")
+                terminals.append((text, node))
+            stack.extend((child, text + tail) for tail, child in node.children.items())
+        terminals.sort(key=lambda entry: entry[1].written_at)
+        records = {node.value.request_id: (text, node) for text, node in terminals}
+        if len(records) != len(terminals):
+            raise RuntimeError("committed trace contains duplicate request terminals")
+        if observed_request_ids is not None:
+            if len(set(observed_request_ids)) != len(observed_request_ids):
+                return Failure("TRACE_INCOMPLETE", "trace", "repeated observed request ID")
+            if not set(observed_request_ids) <= records.keys():
+                return Failure("TRACE_INCOMPLETE", "trace", "missing observed request records")
+            selected = {rid: records[rid] for rid in observed_request_ids}
+        else:
+            selected = records
+        if not selected:
+            return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
+
+        # An explicit observation set must cover every real path owner. Node
+        # IDs never fill missing client observations. Corruption still raises.
+        parents, depths = set(), {}
+        for rid, (_, terminal) in selected.items():
+            node, depth = terminal, 0
+            while node is not trie.root:
+                segment = node.value
+                if not isinstance(segment, TokenizedSegment) or not segment.request_id or segment.model_step is None:
+                    raise RuntimeError("committed trace segment is missing sampling provenance")
+                if segment.request_id not in records:
+                    raise RuntimeError("committed trace contains an unrelated request")
+                if segment.request_id not in selected:
+                    return Failure("TRACE_INCOMPLETE", "trace", "trace contains an unobserved ancestor")
+                if node is not terminal and segment.finish_reason is not None:
+                    parents.add(segment.request_id)
+                depth += 1
+                node = node.parent
+            depths[rid] = depth
+
+        ordered = list(selected)
+        _, selection = _select_train_trace_segments(
+            [
+                {
+                    "messages": selected[rid][1].value.messages,
+                    "tools": selected[rid][1].value.tools,
+                    "request_ids": [rid],
+                }
+                for rid in ordered
+            ],
+            enabled=enable_last_assistant_rollback,
+        )
+        retained = {ordered[index] for index in selection["retained_segment_indices"]}
+        # Determine leaves before rollback: deleting a child cannot promote an
+        # ancestor into a fresh training sample.
+        leaves = [rid for rid in ordered if rid not in parents and rid in retained]
+        leaves.sort(key=lambda rid: depths[rid], reverse=True)
+        claimed: set[int] = set()
+        exported = []
+        for rid in leaves:
+            text, terminal = selected[rid]
+            expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
+            trace = self.export_training_trace(session_id, text, expected_request_ids=expected_ids)
+            if require_routed_experts and trace["routed_experts"] is None:
+                return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
+            path, node = [], terminal
+            while node is not trie.root:
+                path.append(node)
+                node = node.parent
+            offset = 0
+            for node in reversed(path):
+                size = len(node.value.token_ids)
+                if id(node) in claimed:
+                    trace["labels"][offset : offset + size] = [-100] * size
+                offset += size
+            # Claim actual shared nodes, not request IDs: another branch may
+            # reuse only a request's prompt while keeping its response unique.
+            claimed.update(id(node) for node in path)
+            exported.append({**trace, "finish_reason": terminal.value.finish_reason})
+        return exported
 
     def get_or_create(self, session_id: str) -> Trie:
         """Get the Trie for a session, or create one if it doesn't exist.
