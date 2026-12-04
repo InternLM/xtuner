@@ -12,13 +12,13 @@ from typing import Any, Literal, TypedDict, cast
 from lagent.utils import create_object
 from pydantic import Field
 
-from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
+from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
-from xtuner.v1.rl.utils import await_cancellable_tasks
+from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
 from ...rollout.chat_template import canonicalize_messages_for_chat_template
-from ...rollout.trace_store import get_store
+from ...rollout.trace_store import get_store, release_and_discard_rollout_groups
 from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
 from .schemas import AgentRolloutItem, RolloutStatus
 from .trial_ray import build_trial_executor
@@ -485,8 +485,23 @@ class AgentInSandboxLoop(AgentLoop):
         # Cancellation must reach every sample and wait for all Runner.finally cleanups before this group ends.
         sample_groups = await await_cancellable_tasks(generate_one(state) for state in rollout_state)
         samples = [sample for sample_group in sample_groups for sample in sample_group]
-        samples = _drop_failed_train_samples(samples, self.mode, self.min_valid_attempts)
-        samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
+        kept = _drop_failed_train_samples(samples, self.mode, self.min_valid_attempts)
+        if kept is not samples:
+            kept_sessions = {sample.session_id for sample in kept if sample.session_id is not None}
+            dropped = []
+            for sample in samples:
+                if sample.status != Status.FAILED:
+                    continue
+                if sample.session_id in kept_sessions:
+                    # 该 SID 的 trace 仍有持有者，只解除失败样本的 routed-expert 引用。
+                    sample.routed_experts = None
+                    discard_rollout_state(sample)
+                else:
+                    dropped.append(sample)
+            # Only sessions with no surviving owner can leave the trace store here.
+            if dropped:
+                await await_owned_operation(release_and_discard_rollout_groups([dropped]))
+        samples = maybe_filter_invalid_sample(kept, self.is_valid_sample_fn, self.logger)
         samples = await self._teacher_scorer.on_group_ready(samples)
         return self.canonicalize_train_fields(samples)
 
