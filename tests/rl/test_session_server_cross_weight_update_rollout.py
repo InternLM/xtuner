@@ -144,7 +144,7 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
     async def test_cross_weight_update_rollout_rejects_untraced_or_streaming_generation(self):
         await self._publish()
 
-        anthropic = await self.proxy_client.post("/v1/messages", json=self._payload())
+        anthropic = await self.proxy_client.post("/v1/messages", json=self._payload(stream=True))
         streaming = await self.proxy_client.post("/v1/chat/completions", json=self._payload(stream=True))
         untraced = await self.proxy_client.post("/v1/chat/completions", json=self._payload(return_token_ids=False))
 
