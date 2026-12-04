@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from . import otel_utils
 from .runtime import (
@@ -35,6 +35,7 @@ def trace_span(
     attributes: Mapping[str, Any] | None = None,
     *,
     parent_carrier: Mapping[str, str] | None = None,
+    exception_mode: Literal["full", "type_only"] = "full",
 ):
     """Create a current trace span.
 
@@ -43,6 +44,8 @@ def trace_span(
     ``xtuner.span_name_path`` attribute for viewer-friendly call chains.
     ``parent_carrier`` accepts the W3C carrier produced by
     ``inject_trace_context`` across a process or request boundary.
+    ``exception_mode="type_only"`` records the type and error status without
+    serializing the exception message or traceback.
     """
 
     span_name, normalized_attributes = _validate_trace_inputs(
@@ -64,8 +67,9 @@ def trace_span(
             with otel_utils.start_span(span_name, attributes=normalized_attributes):
                 try:
                     yield
-                except Exception as exc:
-                    otel_utils.record_failure(exc)
+                except BaseException as exc:
+                    if exception_mode == "type_only" or isinstance(exc, Exception):
+                        otel_utils.record_failure(exc, exception_mode=exception_mode)
                     raise
         finally:
             _CURRENT_SPAN_NAME_PATH.reset(path_token)
@@ -160,13 +164,14 @@ def _attach_parent_carrier(parent_carrier: Mapping[str, str] | None):
 
     parent_context = otel_utils.extract_otel_context(parent_carrier)
     token = otel_utils.attach_otel_context(parent_context)
-    span_name_path = _extract_span_name_path(parent_context, otel_utils=otel_utils)
-    path_token = _CURRENT_SPAN_NAME_PATH.set(span_name_path) if span_name_path else None
     try:
-        yield
-    finally:
-        if path_token is not None:
+        span_name_path = _extract_span_name_path(parent_context, otel_utils=otel_utils)
+        path_token = _CURRENT_SPAN_NAME_PATH.set(span_name_path)
+        try:
+            yield
+        finally:
             _CURRENT_SPAN_NAME_PATH.reset(path_token)
+    finally:
         otel_utils.detach_otel_context(token)
 
 
