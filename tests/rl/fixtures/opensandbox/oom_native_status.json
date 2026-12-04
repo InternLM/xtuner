@@ -1,0 +1,41 @@
+{
+  "at": "2026-11-28T04:03:29.475972+00:00",
+  "run_id": "v3_obs_swe_10step_20261128_0347",
+  "session_id": "235705224469154673298270696689259849771",
+  "task_key": [
+    "swe",
+    "django__django-11740"
+  ],
+  "sandbox_id": "cprod2-0zn9nbzfg5yx23i8h8ng",
+  "native_command_id": "77cd1631ce2f444f8bcf35f740a71b64",
+  "calls": [
+    {
+      "kind": "sandbox",
+      "status": 200,
+      "body": {
+        "id": "cprod2-0zn9nbzfg5yx23i8h8ng",
+        "status": {
+          "state": "Failed",
+          "reason": "pod sandbox-project-ailab-llmit/cprod2-0zn9nbzfg5yx23i8h8ng runtime failed: phase=Running: container sandbox terminated reason=OOMKilled exitCode=137",
+          "message": "pod sandbox-project-ailab-llmit/cprod2-0zn9nbzfg5yx23i8h8ng runtime failed: phase=Running: container sandbox terminated reason=OOMKilled exitCode=137"
+        },
+        "state": "failed",
+        "createdAt": "2026-11-28T03:55:16.891196826Z",
+        "expiresAt": "2026-11-28T16:25:22.756134688Z"
+      }
+    },
+    {
+      "kind": "ping",
+      "status": 409,
+      "body": "sandbox route not active",
+      "request_id": null
+    },
+    {
+      "kind": "command_status",
+      "status": 409,
+      "body": "sandbox route not active",
+      "request_id": null
+    }
+  ],
+  "mutation_count": 0
+}
