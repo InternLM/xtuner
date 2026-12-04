@@ -459,7 +459,7 @@ class DisaggAsyncProduceStrategy(DisaggProduceStrategy):
 
             pending_count = self._pending_tasks.count()
             desired_pending = max(0, scheduled_target - available)
-            if available + pending_count < scheduled_target:
+            if available + pending_count < scheduled_target and ctx.can_refill(pending_count):
                 while await self._pending_tasks.schedule_one(
                     max_pending=desired_pending,
                     should_abort=ctx.should_abort,

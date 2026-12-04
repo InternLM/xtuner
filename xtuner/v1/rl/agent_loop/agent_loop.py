@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast, overload
 
 import ray
 import torch
 from pydantic import BaseModel, ConfigDict
 from ray.actor import ActorClass, ActorProxy
 from ray.util.placement_group import PlacementGroup
+from typing_extensions import TypeVar
 
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
@@ -20,6 +21,7 @@ from xtuner.v1.data_proto.rl_data import (
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.constants import AGENT_LOOP_RAY_GENERATE_MAX_CONCURRENCY
+from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trace.rollout_api import (
     trace_rollout_endpoint,
 )
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 
 AGENT_LOOP_CONCURRENCY_GROUP_GENERATE = "generate"
 IsValidSampleFn: TypeAlias = Callable[[list[RolloutState]], bool]
+SampleT = TypeVar("SampleT", RolloutState, list[RolloutState], default=RolloutState)
 
 
 def maybe_filter_invalid_sample(
@@ -67,7 +70,7 @@ def maybe_filter_invalid_sample(
     return group
 
 
-class AgentLoopConfig(ABC, BaseModel):
+class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     hf_checkpoint: str
     sample_params: SampleParams | None = None
@@ -83,7 +86,7 @@ class AgentLoopConfig(ABC, BaseModel):
         *,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
-    ) -> AgentLoopSpec:
+    ) -> AgentLoopSpec[SampleT]:
         from xtuner.v1.rl.distillation import RolloutTeacherScorer
 
         if self.cpu_resources is None:
@@ -135,7 +138,15 @@ class AgentLoopConfig(ABC, BaseModel):
         rollout_controller,
         judger: Judger | None = None,
         logger=None,
-    ) -> AgentLoop: ...
+    ) -> BaseAgentLoop[SampleT]: ...
+
+    @staticmethod
+    def _ray_actor_class(concurrency: int):
+        options: dict[str, Any] = {"concurrency_groups": {AGENT_LOOP_CONCURRENCY_GROUP_GENERATE: concurrency}}
+        trace_env = get_trace_env_vars()
+        if trace_env:
+            options["runtime_env"] = {"env_vars": trace_env}
+        return ray.remote(**options)(AgentLoopActor)
 
     def _build_ray_actor(
         self,
@@ -147,16 +158,11 @@ class AgentLoopConfig(ABC, BaseModel):
         logger=None,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
-    ) -> RayAgentLoopProxy:
-        ray_agent_loop = ray.remote(
-            concurrency_groups={
-                AGENT_LOOP_CONCURRENCY_GROUP_GENERATE: concurrency,
-            },
-        )(AgentLoopActor)
+    ) -> RayAgentLoopProxy[SampleT]:
         return cast(
-            "RayAgentLoopProxy",
+            "RayAgentLoopProxy[SampleT]",
             CPUActorLauncher.build_actor(
-                ray_agent_loop,
+                self._ray_actor_class(concurrency),
                 self,
                 rollout_controller,
                 judger,
@@ -181,16 +187,11 @@ class AgentLoopConfig(ABC, BaseModel):
         start_bundle_idx: int = 0,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
-    ) -> list[RayAgentLoopProxy]:
-        ray_agent_loop = ray.remote(
-            concurrency_groups={
-                AGENT_LOOP_CONCURRENCY_GROUP_GENERATE: concurrency,
-            },
-        )(AgentLoopActor)
+    ) -> list[RayAgentLoopProxy[SampleT]]:
         return cast(
-            list["RayAgentLoopProxy"],
+            list["RayAgentLoopProxy[SampleT]"],
             CPUActorLauncher.build_actors(
-                ray_agent_loop,
+                self._ray_actor_class(concurrency),
                 self,
                 rollout_controller,
                 judger,
@@ -216,7 +217,7 @@ class AgentLoopConfig(ABC, BaseModel):
         start_bundle_idx: int = 0,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
-    ) -> RouterAgentLoop:
+    ) -> RouterAgentLoop[SampleT]:
         return RouterAgentLoop(
             workers=self._build_ray_actors(
                 rollout_controller=rollout_controller,
@@ -233,7 +234,13 @@ class AgentLoopConfig(ABC, BaseModel):
         )
 
 
-class AgentLoop(ABC):
+class BaseAgentLoop(ABC, Generic[SampleT]):
+    """Common services with an explicit per-Attempt result type.
+
+    Each loop owns its group orchestration. Single-sample loops reuse
+    AgentLoop; segmented loops return lists without changing that contract.
+    """
+
     def __init__(
         self,
         rollout_ctl: RolloutController | None,
@@ -264,32 +271,14 @@ class AgentLoop(ABC):
         self._teacher_scorer = teacher_scorer
 
     @abstractmethod
-    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> RolloutState: ...
+    async def generate_sample(
+        self, rollout_state: RolloutState, *, enable_partial_rollout: bool = False
+    ) -> SampleT: ...
 
-    async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
-        """Generate one rollout group.
-
-        Warning:
-            Subclasses overriding this method must preserve the Teacher/Judger/filter
-            ordering described here. Without a validity check, Teacher scoring should
-            start as soon as each sample finishes generation. With a validity check,
-            only a completed group that passes filtering should be sent to the Teacher.
-        """
-
-        async def generate_one(state: RolloutState) -> RolloutState:
-            state.sample_params = self.sample_params
-            state = await self.generate_sample(state, **kwargs)
-            state = await self._teacher_scorer.on_sample_ready(state)
-            return state
-
-        group = list(await asyncio.gather(*(create_task(generate_one(state)) for state in rollout_state)))
-        if self.judger is not None and self.enable_batch_judge:
-            if all(sample.status == Status.COMPLETED for sample in group):
-                group = await self.run_judger(group)
-
-        group = maybe_filter_invalid_sample(group, self.is_valid_sample_fn, self.logger)
-        group = await self._teacher_scorer.on_group_ready(group)
-        return self.canonicalize_train_fields(group)
+    @abstractmethod
+    async def generate_group(
+        self, rollout_state: list[RolloutState], *, enable_partial_rollout: bool = False
+    ) -> list[RolloutState]: ...
 
     def canonicalize_train_fields(self, group: list[RolloutState]) -> list[RolloutState]:
         """Build full, unshifted training fields and write lightweight
@@ -397,15 +386,44 @@ class AgentLoop(ABC):
             self._judger_pause_event.clear()
 
 
-class RouterAgentLoop:
-    def __init__(self, workers: list[RayAgentLoopProxy], rollout_ctl: RolloutController):
-        self.workers = workers
+class AgentLoop(BaseAgentLoop[RolloutState]):
+    """Default group orchestration for single-sample loops."""
+
+    async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
+        """Generate one rollout group.
+
+        Warning:
+            Subclasses overriding this method must preserve the Teacher/Judger/filter
+            ordering described here. Without a validity check, Teacher scoring should
+            start as soon as each sample finishes generation. With a validity check,
+            only a completed group that passes filtering should be sent to the Teacher.
+        """
+
+        async def generate_one(state: RolloutState) -> RolloutState:
+            state.sample_params = self.sample_params
+            state = await self.generate_sample(state, **kwargs)
+            state = await self._teacher_scorer.on_sample_ready(state)
+            return state
+
+        group = list(await asyncio.gather(*(create_task(generate_one(state)) for state in rollout_state)))
+        if self.judger is not None and self.enable_batch_judge:
+            if all(sample.status == Status.COMPLETED for sample in group):
+                group = await self.run_judger(group)
+
+        group = maybe_filter_invalid_sample(group, self.is_valid_sample_fn, self.logger)
+        group = await self._teacher_scorer.on_group_ready(group)
+        return self.canonicalize_train_fields(group)
+
+
+class RouterAgentLoop(Generic[SampleT]):
+    def __init__(self, workers: list[RayAgentLoopProxy[SampleT]], rollout_ctl: RolloutController):
+        self.workers: list[RayAgentLoopProxy[SampleT]] = workers
         self.rollout_ctl = rollout_ctl
-        self._worker_loads = dict.fromkeys(workers, 0)
+        self._worker_loads: dict[RayAgentLoopProxy[SampleT], int] = dict.fromkeys(workers, 0)
         self._rr_index = 0
         self._lock = asyncio.Lock()
 
-    async def _pick_worker(self) -> RayAgentLoopProxy:
+    async def _pick_worker(self) -> RayAgentLoopProxy[SampleT]:
         async with self._lock:
             min_load = min(self._worker_loads.values())
             candidates = [worker for worker in self.workers if self._worker_loads[worker] == min_load]
@@ -414,11 +432,11 @@ class RouterAgentLoop:
             self._worker_loads[worker] += 1
             return worker
 
-    async def _release_worker(self, worker: RayAgentLoopProxy) -> None:
+    async def _release_worker(self, worker: RayAgentLoopProxy[SampleT]) -> None:
         async with self._lock:
             self._worker_loads[worker] -= 1
 
-    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> RolloutState:
+    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> SampleT:
         worker = await self._pick_worker()
         try:
             return await worker.generate_sample.remote(rollout_state, **kwargs)
@@ -443,7 +461,7 @@ class RouterAgentLoop:
         )
 
 
-async def get_agent_loop_rollout_ctl(agent_loop: AgentLoopSpec) -> RolloutController:
+async def get_agent_loop_rollout_ctl(agent_loop: AgentLoopSpec[Any]) -> RolloutController:
     rollout_ctl = getattr(agent_loop, "rollout_ctl", None)
     if rollout_ctl is not None:
         return rollout_ctl
@@ -454,10 +472,10 @@ async def get_agent_loop_rollout_ctl(agent_loop: AgentLoopSpec) -> RolloutContro
     return await get_rollout_ctl.remote()
 
 
-class AgentLoopActor:
+class AgentLoopActor(Generic[SampleT]):
     def __init__(
         self,
-        agent_loop_config: AgentLoopConfig,
+        agent_loop_config: AgentLoopConfig[SampleT],
         rollout_controller: RolloutController,
         judger: Judger | None = None,
         logger=None,
@@ -467,7 +485,7 @@ class AgentLoopActor:
     ):
         from xtuner.v1.rl.distillation import RolloutTeacherScorer
 
-        self.agent_loop = agent_loop_config.build_local(
+        self.agent_loop: BaseAgentLoop[SampleT] = agent_loop_config.build_local(
             rollout_controller=rollout_controller,
             judger=judger,
             logger=logger,
@@ -482,12 +500,14 @@ class AgentLoopActor:
         )
 
     @ray_method(concurrency_group=AGENT_LOOP_CONCURRENCY_GROUP_GENERATE)
-    async def generate_sample(self, rollout_state: RolloutState, **kwargs) -> RolloutState:
-        return await self.agent_loop.generate_sample(rollout_state, **kwargs)
+    async def generate_sample(self, rollout_state: RolloutState, *, enable_partial_rollout: bool = False) -> SampleT:
+        return await self.agent_loop.generate_sample(rollout_state, enable_partial_rollout=enable_partial_rollout)
 
     @ray_method(concurrency_group=AGENT_LOOP_CONCURRENCY_GROUP_GENERATE)
-    async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
-        return await self.agent_loop.generate_group(rollout_state, **kwargs)
+    async def generate_group(
+        self, rollout_state: list[RolloutState], *, enable_partial_rollout: bool = False
+    ) -> list[RolloutState]:
+        return await self.agent_loop.generate_group(rollout_state, enable_partial_rollout=enable_partial_rollout)
 
     @ray_method
     async def get_rollout_ctl(self):
@@ -499,12 +519,12 @@ class AgentLoopActor:
 
 
 RayAgentLoop = cast(
-    ActorClass[AgentLoopActor],
+    ActorClass[AgentLoopActor[Any]],
     ray.remote(
         concurrency_groups={
             AGENT_LOOP_CONCURRENCY_GROUP_GENERATE: 1000,
         },
     )(AgentLoopActor),
 )
-RayAgentLoopProxy: TypeAlias = ActorProxy[AgentLoopActor]
-AgentLoopSpec: TypeAlias = AgentLoop | RayAgentLoopProxy | RouterAgentLoop
+RayAgentLoopProxy: TypeAlias = ActorProxy[AgentLoopActor[SampleT]]
+AgentLoopSpec: TypeAlias = BaseAgentLoop[SampleT] | RayAgentLoopProxy[SampleT] | RouterAgentLoop[SampleT]
