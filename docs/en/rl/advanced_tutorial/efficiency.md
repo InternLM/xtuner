@@ -52,3 +52,12 @@ dataflow = DataflowConfig(
 
 # Ray actor concurrency and RolloutWorker httpx max connections are handled by Xtuner internals.
 ```
+
+
+## Sharing Mooncake Store across rollout instances
+
+With `rl_share_across_engines=True`, compatible rollout instances share a weight-versioned Store namespace after the first successful coordinated full weight refresh. Loading checkpoint weights at startup does not establish shared identity. A restarted instance uses a private namespace until the next coordinated refresh. This flag controls sharing across instances, not DP-rank communication inside an instance.
+
+Use the top-level `RolloutConfig` fields `prefix_cache_state_budget`, `prefill_save_alignment`, `prefill_save_last_only`, `prefix_cache_decode_state_interval`, and `prefix_cache_decode_save_first` for SSM prefix-cache policy. NCCL sharing requires the matching LMDeploy version-commit support; weights and final commit must both complete before generation resumes.
+
+When a colocated step skips a scheduled weight refresh, XTuner requests level-1 sleep with the last committed `weight_version`. LMDeploy validates that identity and preserves the CPU-offloaded weights and Store namespace; it rejects a mismatched version or an unfinished update. A full refresh publishes a new version instead.

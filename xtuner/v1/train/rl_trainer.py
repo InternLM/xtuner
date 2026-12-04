@@ -1071,7 +1071,27 @@ class BaseRLTrainer:
 
             # 共卡训练前切换资源：检查 rollout -> offload rollout
             if offload_rollout_before_train:
-                ray.get(self.rollout_controller.offload.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+                should_sync_weights = train_step % self._sync_weights_interval == 0
+                needs_rollout_ready = train_step < self._total_train_steps or (
+                    self._enable_evaluate and train_step % self._evaluate_step == 0
+                )
+                transfer = (self._rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
+                extra = (
+                    transfer.get("kv_connector_extra_config")
+                    if isinstance(transfer, dict)
+                    else getattr(transfer, "kv_connector_extra_config", None)
+                )
+                reuse_committed_weights = bool(
+                    needs_rollout_ready
+                    and not should_sync_weights
+                    and (extra or {}).get("rl_share_across_engines", False)
+                )
+                offload_kwargs = (
+                    {"weight_version": self.train_controller.get_committed_weight_version()}
+                    if reuse_committed_weights
+                    else {}
+                )
+                ray.get(self.rollout_controller.offload.remote(**offload_kwargs), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             if resume_train_nccl_before_train and getattr(self, "_train_nccl_suspended", False):
                 with timer("resume_train_nccl", step_timer_dict):
                     self.train_controller.resume_train_nccl_process_groups()
@@ -1580,9 +1600,9 @@ class RLColocateTrainer(BaseRLTrainer):
         # 先释放训练显存，再启动共卡 rollout worker。
         self.train_controller.offload(target="all")
 
-        self.rollout_controller = self._rollout_config.build(self._pg)
         if self._rollout_config.weight_transport_type is None:
             self._rollout_config.weight_transport_type = "ipc"
+        self.rollout_controller = self._rollout_config.build(self._pg)
 
         self.rl_health_manager = RLHealthManager(
             train_controller=self.train_controller,
@@ -1881,13 +1901,12 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             return
         if self._debug_rollout:
             self._rollout_config.skip_load_weights = False
-        self.rollout_controller = self._rollout_config.build(self._rollout_pg)
-
         if self._rollout_config.weight_transport_type != "nccl":
             self.logger.warning(
                 "Currently, disaggregated mode only support nccl as weight update transport. It will use NCCL for weight transport."
             )
             self._rollout_config.weight_transport_type = "nccl"
+        self.rollout_controller = self._rollout_config.build(self._rollout_pg)
         replay_buffer = cfg.replay_buffer_config.build()
         self._build_agent_loop_components(cfg, replay_buffer)
         # 非共卡 producer 不允许早停，否则 consumer 可能永久等不到 batch。

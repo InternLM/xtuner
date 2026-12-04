@@ -15,6 +15,27 @@ RolloutBackend: TypeAlias = Literal["sglang", "vllm", "pytorch", "turbomind"]  #
 WeightTransportType: TypeAlias = Literal["ipc", "nccl", "checkpoint_engine"]  # Supported weight transport types.
 
 
+def normalize_store_options(value: Any) -> dict[str, Any]:
+    """Copy and validate the RL Store connector options.
+
+    Args:
+        value (Any): Connector extra options, or None for defaults.
+
+    Returns:
+        dict[str, Any]: A fresh options mapping with weight versioning enabled.
+    """
+    if value is None:
+        options: dict[str, Any] = {}
+    elif isinstance(value, dict):
+        options = value.copy()
+    else:
+        raise TypeError("kv_connector_extra_config must be a dict or None")
+    if options.get("rl_weight_versioning", True) is not True:
+        raise ValueError("RL Store requires rl_weight_versioning=True")
+    options["rl_weight_versioning"] = True
+    return options
+
+
 def _resolve_rollout_backend(rollout_config: RolloutConfig) -> RolloutBackend:
     # Backend selection follows rollout launcher precedence.
     if os.environ.get("XTUNER_USE_SGLANG", "0") == "1":
