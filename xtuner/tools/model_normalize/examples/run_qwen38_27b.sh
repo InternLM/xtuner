@@ -9,7 +9,7 @@ fi
 MODE="$1"
 : "${SOURCE_DIR:?set SOURCE_DIR to the HF training export}"
 : "${OUTPUT_ROOT:?set OUTPUT_ROOT to a separate release directory}"
-: "${SHARD_SIZE_GB:?set SHARD_SIZE_GB after inspecting the reference release (GiB)}"
+SHARD_SIZE_GB="${SHARD_SIZE_GB:-4}"
 
 require_file() {
   [[ -f "$1" ]] || { echo "error: missing file: $1" >&2; exit 2; }
@@ -22,16 +22,13 @@ if [[ "${MODE}" != bf16 ]]; then
   : "${REFERENCE_DIR:?set REFERENCE_DIR to the verified FP8 reference}"
   require_file "${REFERENCE_DIR}/config.json"
   require_file "${REFERENCE_DIR}/model.safetensors.index.json"
-  : "${DTYPE_MAP:?set DTYPE_MAP to the FP8 reference structure, including BF16 scale entries}"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="${SCRIPT_DIR}/../run_model_normalize.sh"
-EXTRA_ARGS=()
-if [[ -n "${DTYPE_MAP:-}" ]]; then
-  require_file "${DTYPE_MAP}"
-  EXTRA_ARGS+=(--dtype-map "${DTYPE_MAP}")
-fi
+DTYPE_MAP="${DTYPE_MAP:-${SCRIPT_DIR}/reference/qwen38_27b_fp8_dtypes.json}"
+require_file "${DTYPE_MAP}"
+EXTRA_ARGS=(--dtype-map "${DTYPE_MAP}")
 if [[ -n "${BASE_MODEL_DIR:-}" ]]; then
   EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL_DIR}")
 fi

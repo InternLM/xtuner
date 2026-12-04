@@ -79,13 +79,12 @@ hidden size 5120, and one MTP layer. Confirm these against the training export.
 SOURCE_DIR=/path/to/hf-training-export \
 OUTPUT_ROOT=/path/to/separate-release-directory \
 REFERENCE_DIR=/path/to/verified-fp8-reference \
-DTYPE_MAP=/path/to/fp8-reference-structure.json \
 SHARD_SIZE_GB=4 \
 bash xtuner/tools/model_normalize/examples/run_qwen38_27b.sh both
 ```
 
 The shard size above is illustrative, not an official shard-count match.
-`SHARD_SIZE_GB` is required and measured in GiB. Products are written to
+`SHARD_SIZE_GB` defaults to 4 GiB. Products are written to
 `OUTPUT_ROOT/hf_bf16` and `OUTPUT_ROOT/hf_fp8`. The wrapper does not overwrite
 existing products and does not fall back to heuristic quantization.
 
@@ -94,10 +93,8 @@ weights. `BLOCK_SIZE` defaults to 128 and must match the verified reference's
 square `weight_block_size`; `MAX_SAVE_WORKERS` defaults to 4. The existing
 converter emits E4M3FN weights. This wrapper selects
 `--scale-compute-dtype float32`: scales are computed in FP32, weights are divided by the unrounded
-FP32 scales, and scales are then stored as BF16 using `DTYPE_MAP`. FP8 requires
-an explicit map containing the reference's scale entries as well as its other
-tensor dtypes. Pass a full FP8 reference structure
-dump (`{name: [dtype, shape]}`), obtained from its safetensors headers. The same
+FP32 scales, and scales are then stored as BF16 using `DTYPE_MAP`. The wrapper loads the bundled Qwen3.8-27B FP8 dtype map by default. Set
+`DTYPE_MAP` to override it with another local map. The same
 map can be used for both modes because repack ignores FP8 targets and absent
 scale entries. This also aligns the training export's 96 F32 `A_log`/norm
 tensors to BF16. The generic CLI keeps `float64` scale computation as its default
