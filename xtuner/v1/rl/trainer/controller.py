@@ -653,6 +653,21 @@ class TrainingController:
         ray.get(handles, timeout=TRAIN_RAY_GET_TIMEOUT)
         return
 
+    def get_committed_weight_version(self) -> str:
+        """Return a committed version only when every trainer agrees."""
+        versions = ray.get(
+            [worker.get_committed_weight_version.remote() for worker in self.workers],
+            timeout=TRAIN_RAY_GET_TIMEOUT,
+        )
+        if (
+            not versions
+            or not isinstance(versions[0], str)
+            or not versions[0]
+            or any(version != versions[0] for version in versions)
+        ):
+            raise RuntimeError("Rollout reuse requires the same committed weight_version on all trainers")
+        return cast(str, versions[0])
+
     def has_registered_weight_checkpoint(self) -> bool:
         handles = [worker.has_registered_weight_checkpoint.remote() for worker in self.workers]
         return all(ray.get(handles, timeout=TRAIN_RAY_GET_TIMEOUT))

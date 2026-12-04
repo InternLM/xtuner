@@ -291,8 +291,9 @@ class RolloutController:
         self._broadcast_to_workers("continue_generation", WorkerLifecycleState.ACTIVE)
         self.health_manager.resume()
 
-    def offload(self):
-        self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+    def offload(self, weight_version: str | None = None):
+        kwargs = {"weight_version": weight_version} if weight_version is not None else {}
+        self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE, **kwargs)
 
     def onload(self):
         self._broadcast_to_workers("onload_weights", WorkerLifecycleState.ACTIVE)

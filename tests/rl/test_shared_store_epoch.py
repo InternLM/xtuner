@@ -26,9 +26,19 @@ class TestSharedStoreEpoch:
                 endpoint="update_weights", body={"finished": batch.finished}
             ),
         )
+        real_adapter = module.LMDeployIPCBackendAdapter(rollout_tp=1, backend="pytorch", default_ipc_tensor_bytes=8)
+        real_adapter.before_update = t._adapter.before_update
+        real_adapter.after_update_all_groups = t._adapter.after_update_all_groups
+        real_adapter.after_update_per_batch = t._adapter.after_update_per_batch
+        real_adapter.serialize = t._adapter.serialize
+        t._adapter = real_adapter
         t.post_json = Mock()
         monkeypatch.setattr(module, "DEVICE_MODULE", SimpleNamespace(empty_cache=lambda: None))
         monkeypatch.setattr(module.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(module.dist, "get_world_size", lambda **kwargs: 1)
+        monkeypatch.setattr(
+            module.dist, "all_gather_object", lambda values, value, **kwargs: values.__setitem__(0, value)
+        )
         monkeypatch.setattr(module.dist, "barrier", lambda **kwargs: None)
         return t
 
@@ -63,7 +73,9 @@ class TestSharedStoreEpoch:
 
     def test_failed_send_clears_pending_epoch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         t = self.make_transport(monkeypatch)
-        monkeypatch.setattr(module.dist, "broadcast_object_list", lambda *a, **k: None)
+        monkeypatch.setattr(
+            module.dist, "broadcast_object_list", lambda value, **k: value.__setitem__(0, "failed-epoch")
+        )
         t.post_json.side_effect = RuntimeError("injected update failure")
         with pytest.raises(RuntimeError, match="update failure"):
             t.update(SimpleNamespace(iter_batch_groups=lambda: [[WeightUpdateBatch({}, finished=True)]]))
@@ -166,10 +178,11 @@ class TestSharedStoreEpoch:
     def test_full_refresh_failure_keeps_replicas_paused_and_retry_uses_fresh_epoch(
         self, monkeypatch: pytest.MonkeyPatch, failed_replica: int
     ) -> None:
-        """Exercise controller fan-out and transport retry with two receiver doubles.
+        """Exercise controller fan-out and transport retry with two receiver
+        doubles.
 
-        Ray futures, collectives, and receiver loading are synchronous CPU doubles;
-        this checks control flow, not Gloo failure recovery or CUDA IPC lifetime.
+        Ray futures, collectives, and receiver loading are synchronous CPU doubles; this checks control flow, not Gloo
+        failure recovery or CUDA IPC lifetime.
         """
         from xtuner.v1.rl.trainer.controller import TrainingController
         from xtuner.v1.train import rl_trainer
@@ -266,3 +279,59 @@ class TestSharedStoreEpoch:
         assert resumed == [(epochs[1], epochs[1])]
         assert paused == [False, False]
         assert all(transport._shared_store_epoch is None for transport in transports)
+
+    @pytest.mark.parametrize("version", [None, "", 7])
+    def test_shared_update_rejects_invalid_broadcast_before_sending(
+        self, monkeypatch: pytest.MonkeyPatch, version: object
+    ) -> None:
+        transport = self.make_transport(monkeypatch)
+        monkeypatch.setattr(
+            module.dist, "broadcast_object_list", lambda value, **kwargs: value.__setitem__(0, version)
+        )
+        with pytest.raises(ValueError, match="non-empty coordinated weight_version"):
+            transport.update(SimpleNamespace(iter_batch_groups=lambda: [[WeightUpdateBatch({}, finished=True)]]))
+        transport.post_json.assert_not_called()
+        assert transport._shared_store_epoch is None
+
+
+class TestStoreOptionNormalization:
+    @pytest.mark.parametrize("value", [None, {}])
+    def test_defaults(self, value: object) -> None:
+        assert module.normalize_store_options(value) == {"rl_weight_versioning": True}
+
+    @pytest.mark.parametrize("value", [[], "store", 1])
+    def test_wrong_type(self, value: object) -> None:
+        with pytest.raises(TypeError, match="dict or None"):
+            module.normalize_store_options(value)
+
+    def test_disabled_versioning(self) -> None:
+        with pytest.raises(ValueError, match="rl_weight_versioning=True"):
+            module.normalize_store_options({"rl_weight_versioning": False})
+
+
+class TestCommittedVersionState:
+    def test_reuse_requires_a_successful_final_bucket(self) -> None:
+        adapter = module.LMDeployNCCLBackendAdapter()
+        adapter.set_weight_version("v1")
+        assert adapter.get_committed_weight_version() is None
+        with pytest.raises(RuntimeError, match="final versioned bucket"):
+            adapter.mark_committed()
+        body = adapter.build_request({"finished": True}).body
+        assert body["weight_version"] == "v1"
+        adapter.mark_committed()
+        adapter.set_weight_version(None)
+        assert adapter.get_committed_weight_version() == "v1"
+        adapter.invalidate_committed()
+        assert adapter.get_committed_weight_version() is None
+
+    @pytest.mark.parametrize("versions", [[None, None], ["v1", "v2"], ["", ""]])
+    def test_controller_rejects_uncommitted_or_disagreeing_versions(
+        self, monkeypatch: pytest.MonkeyPatch, versions: list[str | None]
+    ) -> None:
+        from xtuner.v1.rl.trainer import controller as controller_module
+
+        controller = controller_module.TrainingController.__new__(controller_module.TrainingController)
+        controller.workers = [SimpleNamespace(get_committed_weight_version=SimpleNamespace(remote=lambda: None))] * 2
+        monkeypatch.setattr(controller_module.ray, "get", lambda *args, **kwargs: versions)
+        with pytest.raises(RuntimeError, match="same committed weight_version"):
+            controller.get_committed_weight_version()

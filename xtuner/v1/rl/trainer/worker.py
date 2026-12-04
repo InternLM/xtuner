@@ -535,6 +535,11 @@ class TrainingWorker(SingleAcceleratorWorker):
         return self.actor.update_weighter.weight_update(**kwargs)
 
     @ray_method
+    def get_committed_weight_version(self) -> str | None:
+        """Read the transport's last successful coordinated refresh version."""
+        return self.actor.update_weighter.get_committed_weight_version()
+
+    @ray_method
     def get_ep_gather_count(self) -> int:
         iterator = self.actor.update_weighter.weight_iterator
         return 0 if iterator is None else iterator.ep_gather_count
