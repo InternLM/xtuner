@@ -848,6 +848,17 @@ class RolloutWorker(SingleAcceleratorWorker):
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,
+                # PyTorch offload drains the engine. A single entrypoint or affinity keeps a pending SID pinned.
+                defer_forward_timeouts=(
+                    self.config.cross_weight_update_rollout is not None
+                    and self.config.health_check_failure_threshold == 0
+                    and self.config.rollout_backend == "lmdeploy"
+                    and self.config.extra_rollout_config.get("lmdeploy_backend", "pytorch") == "pytorch"
+                    and (
+                        len(self.server_launch_spec.placement_group_bundle_idxs) == self.world_size
+                        or (self.config.enable_proxy and self.config.session_affinity)
+                    )
+                ),
             )
         )
         self.session_server_url = ray.get(

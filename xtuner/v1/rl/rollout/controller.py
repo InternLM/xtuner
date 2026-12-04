@@ -15,7 +15,7 @@ from xtuner.v1.rl.weight_update.data import RolloutWeightUpdateTarget
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger
 
 from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
-from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier
+from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
 from .rollout_topology import RolloutTopology
@@ -238,6 +238,8 @@ class RolloutController:
             if settings is not None:
                 raise RuntimeError("Backend pause failed under request barrier")
             self.logger.warning(f"Abort request failed: worker_urls={failed_worker_urls}")
+        if settings is not None:
+            self._require_request_barrier("sealing").phase = "paused"
 
     async def shutdown_inactive_workers(self):
         """Shut down failed groups so training can reuse shared rollout
@@ -292,17 +294,57 @@ class RolloutController:
         self.health_manager.resume()
 
     def offload(self):
-        self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
+            self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+            return
+
+        barrier = self._require_request_barrier("paused")
+        # 任一 offload RPC 失败时保留密封，所有后端成功后才确认待结算请求。
+        barrier.phase = "offloading"
+        self._run_on_barrier_workers(barrier, "offload")
+        if barrier.pending_backend:
+            ray.get(
+                [server.confirm_offload.remote(barrier.epoch) for server in barrier.servers],
+                timeout=settings.freeze_timeout,
+            )
+            barrier.pending_backend = False
+        barrier.phase = "offloaded"
 
     def onload(self):
-        self._broadcast_to_workers("onload_weights", WorkerLifecycleState.ACTIVE)
-        self._broadcast_to_workers("onload_kvcache", WorkerLifecycleState.ACTIVE)
+        self.onload_weights()
+        self.onload_kvcache()
 
     def onload_weights(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
-        self._broadcast_to_workers("onload_weights", target_state)
+        self._onload_barrier_workers("onload_weights", target_state, "offloaded", "weights_loaded")
 
     def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
-        self._broadcast_to_workers("onload_kvcache", target_state)
+        self._onload_barrier_workers("onload_kvcache", target_state, "weights_loaded", "ready")
+
+    def _onload_barrier_workers(
+        self,
+        method: str,
+        target_state: WorkerLifecycleState,
+        expected: RequestBarrierPhase,
+        next_phase: RequestBarrierPhase,
+    ) -> None:
+        if self.config.cross_weight_update_rollout is None:
+            self._broadcast_to_workers(method, target_state)
+            return
+        if target_state is not WorkerLifecycleState.ACTIVE:
+            raise RuntimeError("A request barrier can only onload its fixed active worker cohort")
+        barrier = self._require_request_barrier(expected)
+        self._run_on_barrier_workers(barrier, method)
+        barrier.phase = next_phase
+
+    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str) -> None:
+        results = ray.get(
+            [getattr(worker.actor, method).remote() for worker in barrier.workers],
+            timeout=ROLLOUT_RAY_GET_TIMEOUT,
+        )
+        self._check_barrier_workers(barrier)
+        if any(result is False for result in results):
+            raise RuntimeError(f"Backend {method} failed under request barrier")
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
@@ -324,30 +366,45 @@ class RolloutController:
                 self.proxy_manager.close()
 
     def _seal_and_drain_requests(self, settings: CrossWeightUpdateRolloutConfig) -> None:
-        workers = self.registry.active_entrypoints()
+        workers = self.registry.all_workers()
+        if any(not worker.is_active() for worker in workers):
+            raise RuntimeError("Every rollout worker must be active under a fixed request barrier")
+        entrypoints = [worker for worker in workers if worker.is_request_entrypoint]
         servers = ray.get(
-            [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
+            [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
             timeout=settings.freeze_timeout,
         )
         if not servers or any(server is None for server in servers):
             raise RuntimeError("Every fixed entrypoint must own a SessionServer")
         state = self._request_state
         state.epoch += 1
-        barrier = RequestBarrier(state.epoch, tuple(str(worker.session_url) for worker in workers), tuple(servers))
+        barrier = RequestBarrier(state.epoch, workers, tuple(servers))
         state.barrier = barrier
         # TODO(timeout-reconciliation): seal/drain ray.get timeouts abort the run even though the RPCs may still
         # complete, and a seal may already cover only part of the entrypoints. Record per-entrypoint stage state, keep
         # waiting or retry from that state within the same barrier, and reserve hard failure for confirmed
         # unsettled/backend errors. (PR #2297 review.)
-        # 所有入口先 seal 再 drain；已准入请求结算完成后，才允许暂停 backend 和切换权重。
+        # 所有入口先 seal 再 drain，收到本地结算回执后才暂停后端。
         ray.get(
             [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
             timeout=settings.freeze_timeout,
         )
-        ray.get(
+        drained = ray.get(
             [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
             timeout=settings.drain_timeout + settings.freeze_timeout,
         )
+        barrier.pending_backend = any(status["pending_backend"] for status in drained)
+
+    def _check_barrier_workers(self, barrier: RequestBarrier) -> None:
+        if self.registry.all_workers() != barrier.workers:
+            raise RuntimeError("Fixed rollout topology changed under barrier")
+
+    def _require_request_barrier(self, phase: RequestBarrierPhase) -> RequestBarrier:
+        barrier = self._request_state.barrier
+        if barrier is None or barrier.phase != phase:
+            raise RuntimeError(f"Request barrier must be {phase} before this operation")
+        self._check_barrier_workers(barrier)
+        return barrier
 
     def _resume_with_request_barrier(self, model_step: int) -> None:
         if model_step is None:
@@ -359,9 +416,15 @@ class RolloutController:
             if model_step != state.published_model_step:
                 raise RuntimeError("A different model version requires a pause barrier")
             return
-        endpoints = tuple(worker.session_url for worker in self.registry.active_entrypoints())
-        if endpoints != barrier.endpoints:
-            raise RuntimeError("Fixed rollout topology changed under barrier")
+        self._check_barrier_workers(barrier)
+        # Initial or same-version publication may resume an untouched backend.
+        # A timeout awaiting offload, a failed offload, or a version change needs the full cycle.
+        if barrier.phase != "ready" and not (
+            barrier.phase == "paused"
+            and not barrier.pending_backend
+            and state.published_model_step in (None, model_step)
+        ):
+            raise RuntimeError("Request barrier requires confirmed offload and onload before publication")
         settings = cast(CrossWeightUpdateRolloutConfig, self.config.cross_weight_update_rollout)
         # TODO(timeout-reconciliation): freeze_timeout is also the shared install→resume→reopen budget. A timeout may
         # leave some entrypoints installed/reopened and others not, while ray.get timeout never cancels the RPCs.

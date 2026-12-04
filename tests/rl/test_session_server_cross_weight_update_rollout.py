@@ -13,9 +13,9 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from aiohttp import web
+from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from xtuner.v1.rl.rollout.request_gate import RequestGate
@@ -150,6 +150,44 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
 
         self.assertEqual([anthropic.status, streaming.status, untraced.status], [400, 400, 400])
         self.assertEqual(self.upstream_calls, [])
+
+    async def test_connection_timeout_before_send_does_not_hold_the_session(self):
+        await self._publish()
+        self.session_server.defer_forward_timeouts = True
+        connect = TCPConnector.connect
+
+        async def connect_with_timeout(connector, request, **kwargs):
+            if request.url.port == self.upstream_server.port:
+                raise asyncio.TimeoutError
+            return await connect(connector, request, **kwargs)
+
+        with patch.object(TCPConnector, "connect", connect_with_timeout):
+            timed_out = await self.proxy_client.post("/v1/chat/completions", json=self._payload())
+        self.assertEqual(timed_out.status, 504)
+        self.assertEqual(self.upstream_calls, [])
+        self.on_response.assert_not_awaited()
+        gate = self.session_server.request_gate
+        self.assertEqual(gate.snapshot()["pending_backend"], {})
+
+        retry = await self.proxy_client.post("/v1/chat/completions", json=self._payload())
+        self.assertEqual(retry.status, 200)
+
+    async def test_unsupported_backend_keeps_sent_timeout_as_a_barrier_failure(self):
+        await self._publish()
+        self.session_server.request_timeout = 0.05
+        self.upstream_gate = asyncio.Event()
+        try:
+            timed_out = await self.proxy_client.post("/v1/chat/completions", json=self._payload())
+            self.assertEqual(timed_out.status, 504)
+            self.assertEqual(len(self.upstream_calls), 1)
+            self.on_response.assert_not_awaited()
+            gate = self.session_server.request_gate
+            self.assertEqual(gate.snapshot()["pending_backend"], {})
+            await gate.seal(2)
+            with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
+                await gate.drain(timeout=1)
+        finally:
+            self.upstream_gate.set()
 
     async def test_private_control_fields_are_stripped_from_the_wire_body(self):
         await self._publish()
