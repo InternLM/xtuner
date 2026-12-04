@@ -121,7 +121,16 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
     )
 
 
-def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
+def _retain_trace_routed_experts_lease(trace: dict) -> None:
+    if contains_routed_experts_ref(trace["routed_experts"]):
+        from xtuner.v1.rl.rollout.storage import retain_payload_lease
+
+        lease_owner = f"state:{uuid4().hex}"
+        retain_payload_lease(trace["routed_experts"], owner_id=lease_owner)
+        trace["routed_experts_lease_owner"] = lease_owner
+
+
+def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, retain_lease: bool = True) -> dict:
     """Assemble an exportable trace dict from trie nodes in path order.
 
     Args:
@@ -161,12 +170,6 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
     trace["routed_experts"] = _resolve_routed_experts(expert_keys, session_id)
     # Ownership marker travels with partial/legacy exports too, so timeout states detach instead of freeing.
     trace["routed_experts_shared"] = bool(getattr(nodes[0].value, "routed_experts_shared", False)) if nodes else False
-    if contains_routed_experts_ref(trace["routed_experts"]):
-        from xtuner.v1.rl.rollout.storage import retain_payload_lease
-
-        lease_owner = f"state:{uuid4().hex}"
-        retain_payload_lease(trace["routed_experts"], owner_id=lease_owner)
-        trace["routed_experts_lease_owner"] = lease_owner
     trace["tool_call_count"] = None if None in tool_call_counts else sum(tool_call_counts)
     # The first node holds the session's initial prompt segment (the only segment written
     # before any assistant turn), so everything after it is the contiguous response suffix
@@ -187,6 +190,8 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         prompt_token_count = 0
         trace["prompt_ids"] = []
     trace["response_ids"] = list(trace["input_ids"][prompt_token_count:])
+    if retain_lease:
+        _retain_trace_routed_experts_lease(trace)
     return trace
 
 
@@ -569,7 +574,7 @@ class RolloutTraceStore:
                 requested provenance contract does not hold.
         """
         nodes = self._match_nodes(session_id, prompt_text)
-        trace = _assemble_trace(nodes, session_id)
+        trace = _assemble_trace(nodes, session_id, retain_lease=False)
         input_ids: list[int] = trace["input_ids"]
         versions: list[int | None] = []
         path_ids: list[str] = []
@@ -584,6 +589,7 @@ class RolloutTraceStore:
 
         if expected_request_ids is None:
             # Legacy export keeps its original behavior; the strict suffix fields stay out.
+            _retain_trace_routed_experts_lease(trace)
             return trace
 
         if require_routed_experts and not trace["routed_experts"]:
@@ -629,8 +635,7 @@ class RolloutTraceStore:
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
         }
-        if "routed_experts_lease_owner" in trace:
-            exported["routed_experts_lease_owner"] = trace["routed_experts_lease_owner"]
+        _retain_trace_routed_experts_lease(exported)
         return exported
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:

@@ -99,6 +99,14 @@ MOONCAKE_REPLICA_NUM=${MOONCAKE_REPLICA_NUM:-""}
 MOONCAKE_CHUNK_BYTES=${MOONCAKE_CHUNK_BYTES:-""}
 MOONCAKE_TE_META_DATA_SERVER=${MOONCAKE_TE_META_DATA_SERVER:-""}
 MOONCAKE_KEY_PREFIX=${MOONCAKE_KEY_PREFIX:-""}
+# Export node-local RDMA HCA and data-NIC IP before 'ray start' so each node's
+# raylet preserves its own hardware binding instead of inheriting head-node values.
+if [ -n "${MOONCAKE_DEVICE:-}" ]; then
+  export MOONCAKE_DEVICE
+fi
+if [ -n "${MOONCAKE_LOCAL_HOSTNAME:-}" ]; then
+  export MOONCAKE_LOCAL_HOSTNAME
+fi
 
 MOONCAKE_SPAWNED_PIDS=()
 _cleanup_mooncake_masters() {
@@ -256,6 +264,14 @@ if [ "$RAY_RANK" -eq 0 ]; then
   if [ -n "${MOONCAKE_CONFIG_PATH:-}" ]; then
     MOONCAKE_CONFIG_PATH_JSON_LINE=$(printf '\n    "MOONCAKE_CONFIG_PATH": "%s",' "${MOONCAKE_CONFIG_PATH}")
   fi
+  # Node-local MOONCAKE_DEVICE and MOONCAKE_LOCAL_HOSTNAME are inherited per-node via
+  # 'ray start' above so heterogeneous multi-node NIC/HCA names are not overwritten by
+  # the head node. Set MOONCAKE_CLUSTER_DEVICE only when every node uses identical HCAs
+  # (for example, submitting to a pre-existing homogeneous Ray cluster).
+  MOONCAKE_DEVICE_JSON_LINE=""
+  if [ -n "${MOONCAKE_CLUSTER_DEVICE:-}" ]; then
+    MOONCAKE_DEVICE_JSON_LINE=$(printf '\n    "MOONCAKE_DEVICE": "%s",' "${MOONCAKE_CLUSTER_DEVICE}")
+  fi
   # Keep the runtime env explicit and easy to review. This heredoc intentionally
   # mirrors the common Ray examples; values are expected to be simple paths,
   # flags, or numbers. If a value contains JSON-special characters such as
@@ -296,7 +312,7 @@ if [ "$RAY_RANK" -eq 0 ]; then
     "MOONCAKE_LOCAL_BUFFER_SIZE": "${MOONCAKE_LOCAL_BUFFER_SIZE}",
     "MOONCAKE_REPLICA_NUM": "${MOONCAKE_REPLICA_NUM}",
     "MOONCAKE_CHUNK_BYTES": "${MOONCAKE_CHUNK_BYTES}",
-    "MOONCAKE_TE_META_DATA_SERVER": "${MOONCAKE_TE_META_DATA_SERVER}",${MOONCAKE_CONFIG_PATH_JSON_LINE}
+    "MOONCAKE_TE_META_DATA_SERVER": "${MOONCAKE_TE_META_DATA_SERVER}",${MOONCAKE_CONFIG_PATH_JSON_LINE}${MOONCAKE_DEVICE_JSON_LINE}
     "MOONCAKE_KEY_PREFIX": "${MOONCAKE_KEY_PREFIX}"
   }
 }

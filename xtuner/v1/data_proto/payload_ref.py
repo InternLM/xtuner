@@ -5,11 +5,13 @@ import json
 from typing import Any, Literal, TypeAlias
 
 import ray
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_serializer, model_validator
 
 
 def canonical_lease_key(backend: str, payload: Any) -> str:
     """Build a deterministic identifier for lease reference counting."""
+    if isinstance(payload, ray.ObjectRef):
+        return f"{backend}:{payload.hex()}"
     try:
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     except TypeError:
@@ -41,7 +43,7 @@ PayloadKind: TypeAlias = Literal["routed_experts", "mm_pixel", "trajectory"]
 class PayloadRef(BaseModel):
     """Serializable reference to an externalized rollout/multimodal payload."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     backend: Literal["ray", "mooncake"]
     kind: PayloadKind = "routed_experts"
@@ -54,7 +56,14 @@ class PayloadRef(BaseModel):
     key: str = ""
     session_id: str = ""
     request_id: str = ""
+    run_id: str = ""
     lease_key: str = ""
+
+    @field_serializer("payload", when_used="json")
+    def _serialize_payload_json(self, value: Any) -> Any:
+        if isinstance(value, ray.ObjectRef):
+            return encode_ray_object_ref(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_kind_metadata(self) -> PayloadRef:

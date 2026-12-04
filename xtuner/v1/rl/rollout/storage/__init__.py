@@ -25,6 +25,7 @@ from .lease import (
     release_payload_lease,
     release_payload_owner,
     retain_payload_lease,
+    shutdown_lease_manager,
 )
 from .payload_store import (
     MooncakePayloadStore,
@@ -72,4 +73,5 @@ __all__ = [
     "release_payload_lease",
     "release_payload_owner",
     "retain_payload_lease",
+    "shutdown_lease_manager",
 ]

@@ -693,8 +693,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             self.config.payload_store,
             contribute_segment=True,
         )
-        if self.config.payload_store.backend == "mooncake":
-            configure_lease_manager(self.config.payload_store)
+        configure_lease_manager(self.config.payload_store)
         self.partial_rollout_handler = PartialRolloutHandler(payload_store=self.payload_store)
         self.enable_partial_rollout: bool = False
 

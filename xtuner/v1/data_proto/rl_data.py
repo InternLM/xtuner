@@ -289,13 +289,10 @@ class RolloutState(BaseModel):
         if self.trajectory_ref is not None and self.prompt_ids is None:
             from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
 
-            try:
-                hydrated = hydrate_rollout_state_trajectory(self, inplace=False)
-                self.prompt_ids = hydrated.prompt_ids
-                if hydrated.mm_info is not None:
-                    self.mm_info = hydrated.mm_info
-            except Exception as exc:
-                logger.warning(f"Failed to recover prompt context from trajectory_ref during reset_response: {exc}")
+            hydrated = hydrate_rollout_state_trajectory(self, inplace=False)
+            self.prompt_ids = hydrated.prompt_ids
+            if hydrated.mm_info is not None:
+                self.mm_info = hydrated.mm_info
 
         routed_experts = self.routed_experts
         _release_state_external_routed_experts(self)
@@ -408,7 +405,8 @@ def _release_external_owner_or_refs(refs: list[Any], owner_id: str | None, fallb
     from xtuner.v1.rl.rollout.storage import release_payload_lease, release_payload_owner
 
     if owner_id:
-        release_payload_owner(owner_id)
+        run_id = refs[0].run_id if refs else None
+        release_payload_owner(owner_id, run_id=run_id)
     elif refs and fallback_owner:
         release_payload_lease(refs, owner_id=fallback_owner)
 

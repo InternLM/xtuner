@@ -51,6 +51,7 @@ from xtuner.v1.rl.rollout.storage import (
     create_payload_store,
     release_payload_lease,
     release_payload_owner,
+    shutdown_lease_manager,
 )
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.rollout.worker import RolloutConfig
@@ -218,22 +219,25 @@ def _release_external_payload_leases(groups: list[list[RolloutState]]) -> None:
     """Release lease-managed external payload refs across rollout groups."""
     for group in groups:
         for state in group:
+            rollout_id = getattr(state, "rollout_id", None)
+            default_fallback = f"rollout:{rollout_id}" if rollout_id is not None else None
             for refs, owner_attr, fallback_owner in (
                 (
-                    iter_routed_experts_refs(state.routed_experts),
+                    iter_routed_experts_refs(getattr(state, "routed_experts", None)),
                     "routed_experts_lease_owner",
-                    f"rollout:{state.rollout_id}" if state.rollout_id is not None else None,
+                    default_fallback,
                 ),
                 (
-                    iter_external_refs(state.mm_info),
+                    iter_external_refs(getattr(state, "mm_info", None)),
                     "mm_lease_owner",
-                    f"rollout:{state.rollout_id}" if state.rollout_id is not None else None,
+                    default_fallback,
                 ),
-                (iter_external_refs(state.trajectory_ref), "trajectory_lease_owner", None),
+                (iter_external_refs(getattr(state, "trajectory_ref", None)), "trajectory_lease_owner", None),
             ):
                 owner_id = getattr(state, owner_attr, None)
                 if owner_id:
-                    release_payload_owner(owner_id)
+                    run_id = refs[0].run_id if refs else None
+                    release_payload_owner(owner_id, run_id=run_id)
                     setattr(state, owner_attr, None)
                 elif refs and fallback_owner:
                     release_payload_lease(refs, owner_id=fallback_owner)
@@ -414,25 +418,25 @@ def _align_payload_store_configs(cfg: "BaseRLTrainerConfig") -> None:
             "rollout_config.payload_store.backend and train_worker_cfg.payload_store.backend "
             f"must match when both are explicitly set (got {rollout_store.backend!r} vs {worker_store.backend!r})."
         )
+    r_mc = rollout_store.mooncake
+    w_mc = worker_store.mooncake
+    if r_mc.run_id and w_mc.run_id and r_mc.run_id != w_mc.run_id:
+        raise ValueError(
+            f"payload_store.mooncake.run_id mismatch between rollout and train worker: "
+            f"{r_mc.run_id!r} vs {w_mc.run_id!r}"
+        )
+    shared_run_id = r_mc.run_id or w_mc.run_id or uuid4().hex
+    r_mc.run_id = shared_run_id
+    w_mc.run_id = shared_run_id
     if rollout_store.backend != "mooncake":
         return
 
-    r_mc = rollout_store.mooncake
-    w_mc = worker_store.mooncake
     for field_name in ("master_server_address", "metadata_server", "protocol", "key_prefix"):
         if getattr(r_mc, field_name) != getattr(w_mc, field_name):
             raise ValueError(
                 f"Mooncake payload_store.{field_name} mismatch between rollout and train worker: "
                 f"{getattr(r_mc, field_name)!r} vs {getattr(w_mc, field_name)!r}"
             )
-    if r_mc.run_id and w_mc.run_id and r_mc.run_id != w_mc.run_id:
-        raise ValueError(
-            f"Mooncake payload_store.run_id mismatch between rollout and train worker: "
-            f"{r_mc.run_id!r} vs {w_mc.run_id!r}"
-        )
-    shared_run_id = r_mc.run_id or w_mc.run_id or uuid4().hex
-    r_mc.run_id = shared_run_id
-    w_mc.run_id = shared_run_id
     _warn_shared_kv_mooncake_master(cfg, r_mc.master_server_address)
 
 
@@ -743,8 +747,7 @@ class BaseRLTrainer:
         self._init_train_state(cfg)
         self._init_train_worker_config(cfg, log_dir)
         self._init_rollout_config(cfg, log_dir)
-        if self._rollout_config.payload_store.backend == "mooncake":
-            configure_lease_manager(self._rollout_config.payload_store)
+        configure_lease_manager(self._rollout_config.payload_store)
         self._ensure_rollout_proxy_config(cfg)
         self._init_runtime_flags(cfg)
         self._advantage_estimator = cfg.advantage_estimator_config.build()
@@ -1110,6 +1113,9 @@ class BaseRLTrainer:
         close_shared_payload_stores()
         rollout_cfg = getattr(self, "_rollout_config", None)
         store_cfg = getattr(rollout_cfg, "payload_store", None)
+        run_id_fn = getattr(store_cfg, "resolved_run_id", None)
+        run_id = run_id_fn() if callable(run_id_fn) else None
+        shutdown_lease_manager(run_id=run_id)
         if store_cfg is None or getattr(store_cfg, "backend", None) != "mooncake":
             return
         try:

@@ -371,8 +371,7 @@ class SessionServer:
                 payload_store_config,
                 contribute_segment=True,
             )
-            if payload_store_config.backend == "mooncake":
-                configure_lease_manager(payload_store_config)
+            configure_lease_manager(payload_store_config)
         else:
             self.payload_store = RayPayloadStore()
         self.store = get_store()

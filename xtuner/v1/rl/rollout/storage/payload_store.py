@@ -18,7 +18,6 @@ from xtuner.v1.data_proto.payload_ref import (
     PayloadKind,
     PayloadRef,
     canonical_lease_key,
-    encode_ray_object_ref,
 )
 from xtuner.v1.rl.utils import free_object_refs
 
@@ -235,6 +234,10 @@ class PayloadStoreConfig(BaseModel):
                 self.offload_trajectory = _parse_env_bool("XTUNER_OFFLOAD_TRAJECTORY", env_traj)
         return self
 
+    def resolved_run_id(self) -> str:
+        """Return the run identifier used to isolate external store keys and lease actors."""
+        return self.mooncake.run_id
+
 
 @runtime_checkable
 class PayloadStore(Protocol):
@@ -280,6 +283,25 @@ class RayPayloadStore:
     """Default Ray ObjectStore implementation for rollout payloads."""
 
     backend: Literal["ray"] = "ray"
+    _ready_owner_ids: set[Any] = set()
+
+    def __init__(self, *, run_id: str = "") -> None:
+        self._run_id = run_id
+
+    def _put_owned(self, value: Any) -> ray.ObjectRef:
+        if ray.is_initialized():
+            from .lease import get_lease_manager
+
+            owner = get_lease_manager(run_id=self._run_id or None)
+            actor_id = getattr(owner, "_ray_actor_id", None)
+            if actor_id is not None and actor_id not in self._ready_owner_ids:
+                ray.get(owner.__ray_ready__.remote())
+                self._ready_owner_ids.add(actor_id)
+            try:
+                return ray.put(value, _owner=owner)
+            except TypeError:
+                return ray.put(value)
+        return ray.put(value)
 
     def put(self, array: np.ndarray, *, key: str = "", session_id: str = "", request_id: str = "") -> ray.ObjectRef:
         return ray.put(np.asarray(array))
@@ -294,18 +316,19 @@ class RayPayloadStore:
         request_id: str = "",
     ) -> PayloadRef:
         arr = np.asarray(array)
-        encoded = encode_ray_object_ref(ray.put(arr))
+        obj_ref = self._put_owned(arr)
         return PayloadRef(
             backend="ray",
             kind=kind,
-            payload=encoded,
+            payload=obj_ref,
             nbytes=int(arr.nbytes),
             dtype=str(arr.dtype),
             shape=tuple(int(dim) for dim in arr.shape),
             key=key,
             session_id=session_id,
             request_id=request_id,
-            lease_key=canonical_lease_key(f"ray:{kind}", encoded),
+            run_id=self._run_id,
+            lease_key=canonical_lease_key(f"ray:{kind}", obj_ref),
         )
 
     def put_bundle(
@@ -319,18 +342,19 @@ class RayPayloadStore:
         teacher_kind: Literal["sampled", "topk"] | None = None,
     ) -> PayloadRef:
         arrays = {field: np.asarray(value) for field, value in bundle.items()}
-        encoded = encode_ray_object_ref(ray.put(arrays))
+        obj_ref = self._put_owned(arrays)
         return PayloadRef(
             backend="ray",
             kind=kind,
-            payload=encoded,
+            payload=obj_ref,
             nbytes=sum(int(arr.nbytes) for arr in arrays.values()),
             fields=tuple(arrays.keys()),
             teacher_kind=teacher_kind,
             key=key,
             session_id=session_id,
             request_id=request_id,
-            lease_key=canonical_lease_key(f"ray:{kind}", encoded),
+            run_id=self._run_id,
+            lease_key=canonical_lease_key(f"ray:{kind}", obj_ref),
         )
 
     def get(self, ref: Any) -> np.ndarray:
@@ -582,6 +606,7 @@ class MooncakePayloadStore:
             key=key,
             session_id=session_id,
             request_id=request_id,
+            run_id=self._config.run_id,
             lease_key=canonical_lease_key(f"mooncake:{kind}", exported),
         )
 
@@ -610,6 +635,7 @@ class MooncakePayloadStore:
             key=key,
             session_id=session_id,
             request_id=request_id,
+            run_id=self._config.run_id,
             lease_key=canonical_lease_key(f"mooncake:{kind}", exported),
         )
 
@@ -675,7 +701,7 @@ def create_payload_store(
             zero_local_buffer=zero_local_buffer,
         )
     if resolved.backend == "ray":
-        return RayPayloadStore()
+        return RayPayloadStore(run_id=resolved.resolved_run_id())
     raise ValueError(f"Unsupported payload_store backend: {resolved.backend!r}")
 
 
@@ -683,10 +709,10 @@ def _resolve_read_store(ref: PayloadRef, store: PayloadStore | None) -> PayloadS
     if store is not None:
         return store
     if ref.backend == "ray":
-        return RayPayloadStore()
+        return RayPayloadStore(run_id=ref.run_id)
     from .lease import get_configured_store_config, get_local_lease_manager, get_shared_payload_store
 
-    cfg = get_configured_store_config()
+    cfg = get_configured_store_config(run_id=ref.run_id or None)
     if cfg is not None and cfg.backend == "mooncake":
         return get_shared_payload_store(cfg, contribute_segment=False, zero_local_buffer=True)
     deleter = getattr(get_local_lease_manager(), "_deleter", None)

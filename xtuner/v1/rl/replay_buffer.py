@@ -88,8 +88,8 @@ def _resolve_snapshot_store(
     if payload_store is not None:
         return payload_store, False
     if ref.backend == "ray":
-        return RayPayloadStore(), True
-    cfg = get_configured_store_config()
+        return RayPayloadStore(run_id=ref.run_id), True
+    cfg = get_configured_store_config(run_id=ref.run_id or None)
     if cfg is None or cfg.backend != "mooncake":
         raise RuntimeError(f"Snapshotting a Mooncake {type(ref).__name__} requires an active Mooncake store config")
     return create_payload_store(cfg, contribute_segment=False), True
@@ -104,7 +104,7 @@ def _resolve_restore_store(
     cfg = get_configured_store_config()
     if cfg is not None and cfg.backend == "mooncake":
         return create_payload_store(cfg, contribute_segment=True), True
-    return RayPayloadStore(), True
+    return RayPayloadStore(run_id=cfg.resolved_run_id() if cfg is not None else ""), True
 
 
 def _snapshot_nested_objectrefs(

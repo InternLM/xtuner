@@ -44,10 +44,15 @@ from xtuner.v1.rl.rollout.storage import (
     PayloadLeaseManagerActor,
     PayloadStoreConfig,
     RayPayloadStore,
+    configure_lease_manager,
     create_payload_store,
     externalize_rollout_state_trajectory,
+    get_existing_lease_manager,
     get_local_lease_manager,
     hydrate_rollout_state_trajectory,
+    release_payload_owner,
+    retain_payload_lease,
+    shutdown_lease_manager,
 )
 from xtuner.v1.rl.rollout.trace_store import (
     TokenizedSegment,
@@ -555,7 +560,7 @@ class TestPayloadLeaseManagerRayActor(unittest.TestCase):
         cls.started_ray = False
         try:
             if not ray.is_initialized():
-                ray.init(address="local", num_cpus=1, include_dashboard=False, ignore_reinit_error=True)
+                ray.init(address="local", num_cpus=2, include_dashboard=False, ignore_reinit_error=True)
                 cls.started_ray = True
         except Exception as exc:
             raise unittest.SkipTest(f"Ray init failed for lease-actor tests: {exc}") from exc
@@ -589,6 +594,108 @@ class TestPayloadLeaseManagerRayActor(unittest.TestCase):
             self.assertEqual(ray.get(actor.active_count.remote()), 0)
         finally:
             ray.kill(actor)
+
+    def test_run_scoped_lease_manager_isolation_and_safe_reconfigure(self) -> None:
+        cfg_alpha = PayloadStoreConfig(
+            backend="mooncake",
+            mooncake=MooncakeStoreConfig(master_server_address="10.0.0.11:50051", run_id="run-alpha"),
+        )
+        cfg_beta = PayloadStoreConfig(
+            backend="mooncake",
+            mooncake=MooncakeStoreConfig(master_server_address="10.0.0.22:50051", run_id="run-beta"),
+        )
+        try:
+            configure_lease_manager(cfg_alpha)
+            configure_lease_manager(cfg_beta)
+
+            actor_alpha = get_existing_lease_manager(run_id="run-alpha")
+            actor_beta = get_existing_lease_manager(run_id="run-beta")
+            self.assertIsNotNone(actor_alpha)
+            self.assertIsNotNone(actor_beta)
+            self.assertNotEqual(actor_alpha, actor_beta)
+            self.assertEqual(
+                ray.get(actor_alpha.get_store_config.remote()).mooncake.master_server_address, "10.0.0.11:50051"
+            )
+            self.assertEqual(
+                ray.get(actor_beta.get_store_config.remote()).mooncake.master_server_address, "10.0.0.22:50051"
+            )
+
+            ref_alpha = PayloadRef(
+                backend="mooncake",
+                payload={"bundle_key": "xtuner-payload/run-alpha/obj-1"},
+                dtype="uint16",
+                shape=(2, 1, 2),
+                nbytes=8,
+                run_id="run-alpha",
+            )
+            ref_beta = PayloadRef(
+                backend="mooncake",
+                payload={"bundle_key": "xtuner-payload/run-beta/obj-1"},
+                dtype="uint16",
+                shape=(2, 1, 2),
+                nbytes=8,
+                run_id="run-beta",
+            )
+            retain_payload_lease([ref_alpha], owner_id="owner-a")
+            retain_payload_lease([ref_beta], owner_id="owner-b")
+            self.assertEqual(ray.get(actor_alpha.active_count.remote()), 1)
+            self.assertEqual(ray.get(actor_beta.active_count.remote()), 1)
+
+            shutdown_lease_manager(run_id="run-alpha")
+            self.assertIsNone(get_existing_lease_manager(run_id="run-alpha"))
+            self.assertEqual(ray.get(actor_beta.active_count.remote()), 1)
+        finally:
+            shutdown_lease_manager(run_id="run-alpha")
+            shutdown_lease_manager(run_id="run-beta")
+            get_local_lease_manager().reset()
+
+    def test_ray_payload_store_cross_worker_gc_and_plasma_release(self) -> None:
+        run_id = "run-ray-cross-worker"
+
+        @ray.remote
+        def _producer_task(rid: str) -> tuple[PayloadRef, PayloadRef, str]:
+            import gc
+
+            store = RayPayloadStore(run_id=rid)
+            pixels = np.arange(65536, dtype=np.float32)  # 256 KB -> Plasma store
+            traj = {"input_ids": np.arange(65536, dtype=np.int64)}
+            px_ref = store.put_payload(pixels, kind="mm_pixel", key="px:0")
+            tr_ref = store.put_bundle(traj, kind="trajectory", key="tr:0")
+            retain_payload_lease([px_ref, tr_ref], owner_id="worker-lease:0")
+            px_json = px_ref.model_dump_json()
+            del pixels, traj
+            gc.collect()
+            return px_ref, tr_ref, px_json
+
+        @ray.remote
+        def _consumer_task(px_ref: PayloadRef, tr_ref: PayloadRef, px_json: str) -> tuple[float, int, float]:
+            store = RayPayloadStore()
+            px_arr = store.get(px_ref)
+            tr_bundle = store.get_bundle(tr_ref)
+            restored_px = PayloadRef.model_validate_json(px_json)
+            px_from_json = store.get(restored_px)
+            return float(px_arr.sum()), int(tr_bundle["input_ids"].sum()), float(px_from_json.sum())
+
+        @ray.remote
+        def _read_after_free(px_ref: PayloadRef) -> int:
+            return int(np.asarray(ray.get(px_ref.to_ray_object_ref(), timeout=2.0)).size)
+
+        try:
+            px_ref, tr_ref, px_json = ray.get(_producer_task.remote(run_id))
+            expected_px_sum = float(np.arange(65536, dtype=np.float32).sum())
+            expected_tr_sum = int(np.arange(65536, dtype=np.int64).sum())
+            px_sum, tr_sum, json_sum = ray.get(_consumer_task.remote(px_ref, tr_ref, px_json))
+            self.assertAlmostEqual(px_sum, expected_px_sum)
+            self.assertEqual(tr_sum, expected_tr_sum)
+            self.assertAlmostEqual(json_sum, expected_px_sum)
+
+            released = release_payload_owner("worker-lease:0", run_id=run_id)
+            self.assertEqual(len(released), 2)
+            with self.assertRaises(ray.exceptions.RayError):
+                ray.get(_read_after_free.remote(px_ref))
+        finally:
+            shutdown_lease_manager(run_id=run_id)
+            get_local_lease_manager().reset()
 
 
 def _real_mooncake_available() -> bool:
@@ -1475,3 +1582,194 @@ class TestMooncakeTrainerIntegration(unittest.TestCase):
                 self.assertIsNone(state.routed_experts_lease_owner)
             finally:
                 mgr.reset()
+
+
+class TestVerifyReviewFixes(unittest.TestCase):
+    def tearDown(self) -> None:
+        get_local_lease_manager().reset()
+
+    def test_local_reconfigure_rejects_active_conflict_and_closes_idle_store(self) -> None:
+        closed_stores: list[str] = []
+
+        class _ClosableStubStore:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def release(self, _ref: PayloadRef) -> None:
+                return None
+
+            def close(self) -> None:
+                closed_stores.append(self.tag)
+
+        cfg_a = PayloadStoreConfig(
+            backend="mooncake",
+            mooncake=MooncakeStoreConfig(master_server_address="10.0.0.1:50051", run_id="r1"),
+        )
+        cfg_b = PayloadStoreConfig(
+            backend="mooncake",
+            mooncake=MooncakeStoreConfig(master_server_address="10.0.0.2:50051", run_id="r2"),
+        )
+        mgr = LocalPayloadLeaseManager(store_config=cfg_a)
+        mgr._store = _ClosableStubStore("store-a")  # type: ignore[assignment]
+        ref = PayloadRef(
+            backend="mooncake",
+            kind="trajectory",
+            payload={"k": "v"},
+            nbytes=16,
+            run_id="r1",
+            lease_key="mooncake:trajectory:r1:0",
+        )
+        mgr.retain([ref], "owner-1")
+        with self.assertRaisesRegex(RuntimeError, "Cannot reconfigure an active PayloadLeaseManager"):
+            mgr.configure(cfg_b)
+
+        mgr.release_owner("owner-1", delete=True)
+        mgr.configure(cfg_b)
+        self.assertEqual(closed_stores, ["store-a"])
+        self.assertIsNone(mgr._store)
+
+    def test_reset_response_preserves_trajectory_ref_when_hydration_fails(self) -> None:
+        store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-reset")
+        mgr = get_local_lease_manager()
+        mgr.reset()
+        mgr.configure(deleter=store.release)
+
+        state = RolloutState(
+            message=[{"role": "user", "content": "retry me"}],
+            rollout_id=301,
+            uid=301,
+            status=Status.COMPLETED,
+            prompt_ids=[11, 12, 13],
+            response="bad",
+            response_ids=[21, 22],
+            input_ids=[11, 12, 13, 21, 22],
+            labels=[-100, -100, -100, 21, 22],
+        )
+        with patch("ray.is_initialized", return_value=False):
+            externalize_rollout_state_trajectory(state, store, inplace=True)
+            self.assertIsNone(state.prompt_ids)
+            self.assertIsNotNone(state.trajectory_ref)
+            self.assertEqual(len(fake_dist.objects), 1)
+
+            with patch(
+                "xtuner.v1.rl.rollout.storage.hydrate_rollout_state_trajectory",
+                side_effect=RuntimeError("transient mooncake timeout"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "transient mooncake timeout"):
+                    state.reset_response()
+
+            # Prompt reference and lease must remain intact for retry.
+            self.assertIsNotNone(state.trajectory_ref)
+            self.assertIsNotNone(state.trajectory_lease_owner)
+            self.assertEqual(len(fake_dist.objects), 1)
+
+            with patch("xtuner.v1.rl.rollout.storage.payload_store._resolve_read_store", return_value=store):
+                state.reset_response()
+            self.assertEqual(state.prompt_ids, [11, 12, 13])
+            self.assertEqual(state.tokens, [11, 12, 13])
+            self.assertIsNone(state.trajectory_ref)
+            self.assertIsNone(state.trajectory_lease_owner)
+            self.assertEqual(fake_dist.objects, {})
+
+    def test_lease_delete_failure_reports_false_and_retries_pending_deletes(self) -> None:
+        attempts = {"count": 0}
+        deleted_keys: list[str] = []
+
+        def _flaky_deleter(ref: PayloadRef) -> None:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient rpc error")
+            deleted_keys.append(ref.resolved_lease_key())
+
+        mgr = LocalPayloadLeaseManager(deleter=_flaky_deleter)
+        ref = PayloadRef(
+            backend="mooncake",
+            kind="trajectory",
+            payload={"manifest": "m1"},
+            nbytes=32,
+            lease_key="mooncake:trajectory:m1",
+        )
+        mgr.retain([ref], "traj:1")
+        expired, undeleted, all_deleted = mgr.release_and_report([ref], "traj:1")
+        self.assertEqual(len(expired), 1)
+        self.assertEqual(len(undeleted), 1)
+        self.assertFalse(all_deleted)
+        self.assertEqual(mgr.pending_delete_count(), 1)
+        self.assertEqual(deleted_keys, [])
+
+        undeleted_retry, retry_ok = mgr.flush_pending_deletes()
+        self.assertEqual(undeleted_retry, [])
+        self.assertTrue(retry_ok)
+        self.assertEqual(mgr.pending_delete_count(), 0)
+        self.assertEqual(deleted_keys, ["mooncake:trajectory:m1"])
+
+    def test_trace_store_validation_failure_does_not_leak_state_lease(self) -> None:
+        from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+        raw_cls = getattr(RolloutTraceStore, "__ray_metadata__", None)
+        trace_store = raw_cls.modified_class() if raw_cls is not None else RolloutTraceStore()
+        mgr = get_local_lease_manager()
+        mgr.reset()
+        deleted: list[str] = []
+        mgr.configure(deleter=lambda r: deleted.append(r.resolved_lease_key()))
+
+        ref = PayloadRef(
+            backend="mooncake",
+            kind="routed_experts",
+            payload={"k": "re-1"},
+            dtype="uint16",
+            shape=(2, 1, 2),
+            nbytes=8,
+            lease_key="mooncake:routed_experts:re-1",
+        )
+        with patch("ray.is_initialized", return_value=False):
+            retain_payload_lease([ref], owner_id="trace:s-val")
+            trie = trace_store.get_or_create("s-val")
+            trie.insert(
+                "Hello ",
+                TokenizedSegment(
+                    text="Hello ",
+                    token_ids=[1, 2],
+                    labels=[-100, -100],
+                    logprobs=[0.0, 0.0],
+                    expert_key=ref,
+                    request_id="req-1",
+                    model_step=0,
+                    routed_experts_shared=True,
+                ),
+            )
+            trie.insert(
+                "Hello world",
+                TokenizedSegment(
+                    text="world",
+                    token_ids=[3, 4],
+                    labels=[3, 4],
+                    logprobs=[-0.1, -0.2],
+                    expert_key=ref,
+                    request_id="req-1",
+                    model_step=1,
+                    routed_experts_shared=True,
+                ),
+            )
+
+            with self.assertRaisesRegex(ValueError, "Transcript request IDs do not match"):
+                trace_store.export_training_trace(
+                    "s-val",
+                    "Hello world",
+                    expected_request_ids=["wrong-req"],
+                    require_routed_experts=True,
+                )
+            self.assertEqual(mgr.owners_for(ref), {"trace:s-val"})
+
+            exported = trace_store.export_training_trace(
+                "s-val",
+                "Hello world",
+                expected_request_ids=["req-1"],
+                require_routed_experts=True,
+            )
+            owner = exported["routed_experts_lease_owner"]
+            self.assertEqual(mgr.owners_for(ref), {"trace:s-val", owner})
+            release_payload_owner(owner)
+            self.assertEqual(mgr.owners_for(ref), {"trace:s-val"})
+            release_payload_owner("trace:s-val")
+            self.assertEqual(deleted, ["mooncake:routed_experts:re-1"])
