@@ -251,6 +251,9 @@ class RoleWorker(ABC):
         Returns:
             None
         """
+        # HF shard reconstruction uses the training process groups (NCCL).
+        # The host must select this role before any parameter all-gather.
+        self.require_model_residency()
         self.engine.save_hf(hf_dir=hf_dir, save_dtype=save_dtype)
         self.logger.info(f"In save_hf, before empty_cache. {get_device_memory_stats(unit='MB', as_str=True)}")
         DEVICE_MODULE.empty_cache()
