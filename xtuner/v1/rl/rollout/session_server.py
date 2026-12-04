@@ -701,18 +701,26 @@ class SessionServer:
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
         if delta_ids:
-            await self.store.insert.remote(
-                session_id,
-                key=old_prompt,
-                value=TokenizedSegment(
-                    text=delta_text,
-                    token_ids=delta_ids,
-                    expert_key=delta_expert,
-                    request_id=request_id,
-                    model_step=model_step,
-                    routed_experts_shared=lease is not None,
-                ),
+            delta_segment = TokenizedSegment(
+                text=delta_text,
+                token_ids=delta_ids,
+                expert_key=delta_expert,
+                request_id=request_id,
+                model_step=model_step,
+                routed_experts_shared=lease is not None,
             )
+            empty_turn = not output_token_ids and new_prompt == old_prompt
+            if empty_turn:
+                # A zero-token response can end at the input's text boundary.
+                # Keep its terminal on this new delta rather than writing a
+                # second value at the same key. Cached nodes stay immutable.
+                delta_segment.tool_call_count = len(assistant_msg.get("tool_calls") or [])
+                delta_segment.messages = full_messages if lease is not None else None
+                delta_segment.tools = tools if lease is not None else None
+                delta_segment.finish_reason = turn_finish if lease is not None else None
+            await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
+            if empty_turn:
+                return worker_resp
         await self.store.insert.remote(
             session_id,
             key=new_prompt,
@@ -727,6 +735,9 @@ class SessionServer:
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
                 length=len(output_token_ids),
+                messages=full_messages if lease is not None else None,
+                tools=tools if lease is not None else None,
+                finish_reason=turn_finish if lease is not None else None,
             ),
         )
 
