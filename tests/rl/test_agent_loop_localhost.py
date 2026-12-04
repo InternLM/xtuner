@@ -14,6 +14,7 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop import AgentInLocalhostLoop
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
 
+
 LOOP_MODULE = "xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop"
 
 

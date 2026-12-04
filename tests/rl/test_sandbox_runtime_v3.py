@@ -2074,3 +2074,27 @@ def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
     )
     request = WorkerRequest.from_json(wire.decode())
     assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)
+
+
+def test_task_documentation_entry_links_resolve_to_the_shared_contract():
+    import re
+
+    repo = Path(__file__).resolve().parents[2]
+    target = repo / "xtuner/v1/rl/agent_loop/trial_agent_loop/README.md"
+    for relative in (
+        "AGENTS.md",
+        "README.md",
+        "README_zh-CN.md",
+    ):
+        path = repo / relative
+        links = re.findall(r"\]\(([^)]+)\)", path.read_text())
+        assert any((path.parent / link.split("#")[0]).resolve() == target for link in links)
+    for relative in (
+        "xtuner/v1/rl/agent_loop/trial_agent_loop/README.md",
+        "plugins/mini_agent/README.md",
+        "xtuner/v1/rl/observability/README.md",
+    ):
+        path = repo / relative
+        for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
+            if not re.match(r"https?:|#", link):
+                assert (path.parent / link.split("#")[0]).exists(), (relative, link)

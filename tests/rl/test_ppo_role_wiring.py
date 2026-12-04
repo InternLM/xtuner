@@ -31,11 +31,11 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.model.base import HeadConfig
 from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
 from xtuner.v1.rl.advantage import (
+    DecoupledGAEAdvantageConfig,
+    DecoupledGAEEstimator,
     GAEAdvantageConfig,
     GAEEstimator,
     GRPOAdvantageConfig,
-    DecoupledGAEAdvantageConfig,
-    DecoupledGAEEstimator,
     TokenAdvantageEstimator,
     TokenStats,
     session_token_targets,
@@ -169,7 +169,6 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
         torch.testing.assert_close(actor_advantages, torch.tensor([0.0, 1.53, 1.4, -0.49, -0.2]))
         # TD(1) 下每条轨迹的回报收敛到终局 reward：轨迹 1 -> 1.0，轨迹 2 -> 0.0。
         torch.testing.assert_close(critic_returns, torch.tensor([0.0, 1.0, 1.0, 0.0, 0.0]))
-
 
         # 行为：session 作用域下 reward 落在会话最后一个分段末尾
         estimator = GAEAdvantageConfig(
