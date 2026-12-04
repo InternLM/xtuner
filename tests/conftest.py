@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+
 # Activate the Triton autotune pin installed by `xtuner.v1.__init__` (gated by this env
 # var). The pin must run before any module imports `fla`; see the patch's docstring in
 # `xtuner/v1/__init__.py` for why it lives there rather than here in the conftest.
@@ -12,10 +13,9 @@ os.environ.setdefault("XTUNER_DETERMINISTIC", "true")
 # fresh `multiprocessing.spawn` Python that re-imports the test class top-level, which pulls
 # `xtuner.v1.*` and runs the same `xtuner/v1/__init__.py` block — so the patch is installed
 # in every process as long as `XTUNER_DETERMINISTIC=true` was inherited via the env.
-import xtuner.v1  # noqa: E402,F401
-
 from huggingface_hub import constants  # noqa: E402
 
+import xtuner.v1  # noqa: E402,F401
 from xtuner._testing.patch_rollout_config import patch_rollout_config_dist_port_base
 
 
@@ -61,3 +61,32 @@ def pytest_runtest_setup(item):
     if item_path.parent.name == "rl":
         patch_rollout_config_dist_port_base()
     _cleanup_hf_dynamic_modules()
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def isolated_worker_python():
+    """Install the real plugin for -I CLI tests without changing the host Python.
+
+    Deployment tests use the complete offline interpreter. CPU tests reuse the
+    installed external SDK dependencies through a private development venv.
+    """
+    import os
+
+    if installed := os.environ.get("XTUNER_TEST_WORKER_PYTHON"):
+        assert Path(installed).is_file()
+        yield installed
+        return
+
+    import tempfile
+    import venv
+
+    with tempfile.TemporaryDirectory(prefix="mini-agent-test-python-", dir="/tmp") as temporary:
+        root = Path(temporary)
+        root.chmod(0o755)
+        venv.EnvBuilder(system_site_packages=True, with_pip=False).create(root)
+        site = root / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        (site / "mini-agent-source.pth").write_text(str(Path(__file__).resolve().parents[1] / "plugins") + "\n")
+        yield str(root / "bin/python")
