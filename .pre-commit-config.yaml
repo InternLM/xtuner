@@ -1,6 +1,10 @@
 files: >
   (?x)^(
     xtuner/v1/.* |
+    plugins/mini_agent/.* |
+    tests/plugins/mini_agent/.* |
+    tests/rl/(test_direct_session_contracts|test_rollout_observability|test_sandbox_runtime_v3|test_trial_ray|test_session_finish_integration|test_attempt_contract|test_sandbox_agent_loop_v3)\.py |
+    .dev_scripts/check_agent_boundaries.py |
     autotest/.*
   )$
 repos:
@@ -61,6 +65,11 @@ repos:
   # and is difficult to configure to run 
   # with the dependencies correctly installed.
     hooks:
+      - id: agent-boundaries
+        name: agent import boundaries
+        entry: python .dev_scripts/check_agent_boundaries.py
+        language: system
+        pass_filenames: false
       - id: mypy
         name: mypy
         entry: .dev_scripts/mypy_entrypoint.sh

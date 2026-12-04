@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -20,6 +21,7 @@ from xtuner.v1.data_proto.rl_data import (
     validate_rollout_group,
 )
 from xtuner.v1.rl.agent_loop import AgentLoopSpec
+from xtuner.v1.rl.observability import Observation, record_admission_decision
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -36,6 +38,8 @@ from .sampler import Sampler
 
 
 if TYPE_CHECKING:
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import ProductionProgress
+
     from .disagg_producer import DisaggProduceProgress
     from .producer import ProduceProgress
 
@@ -43,6 +47,16 @@ if TYPE_CHECKING:
 logger = get_logger()
 GROUP_GENERATE_TIME_KEY = "group_generate_time_s"
 PERIODIC_ABORT_INTERVAL_S = 5.0
+
+
+def build_production_progress(agent_loop_config: Any) -> ProductionProgress | None:
+    budget = getattr(agent_loop_config, "no_progress_budget", None)
+    if budget is None or agent_loop_config.mode != "train":
+        return None
+    # Legacy Loops do not need the optional mini_agent package.
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import ProductionProgress
+
+    return ProductionProgress(budget)
 
 
 class _ProgressDisplayer:
@@ -98,8 +112,8 @@ def calculate_stale_threshold(max_staleness: int, sync_weights_interval: int) ->
     return (max_staleness + 1) * sync_weights_interval
 
 
-def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
-    """Reject timeout training when expired rerollout is enabled.
+def check_expired_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
+    """Reject incompatible session reuse before constructing rollout resources.
 
     ``train_on_timeout`` rebuilds a sample from its session's trace-store chain.
     Expired rerollout reuses that ``session_id``, so the exported chain may
@@ -110,7 +124,14 @@ def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_co
         produce_strategy_config (Any): The same task's produce strategy configuration.
     """
     tail_batch_trigger_size = getattr(produce_strategy_config, "tail_batch_trigger_size", -1)
-    if getattr(agent_loop_config, "train_on_timeout", False) and tail_batch_trigger_size >= 0:
+    if tail_batch_trigger_size < 0:
+        return
+    if not getattr(agent_loop_config, "supports_expired_rerollout", True):
+        raise ValueError(
+            f"{type(agent_loop_config).__name__} requires tail_batch_trigger_size=-1: "
+            "each Attempt retires its session_id; expired rerollout cannot reuse it."
+        )
+    if getattr(agent_loop_config, "train_on_timeout", False):
         raise ValueError(
             "train_on_timeout=True cannot be combined with tail_batch_trigger_size >= 0: expired "
             "rerollout reuses the sample's session_id, so a timed-out sample's exported trace may "
@@ -128,7 +149,7 @@ class ShouldContinueFn(Protocol):
 class BaseProduceContext:
     """共卡/非共卡共享的 sample、generate、put 能力。"""
 
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     sampler: Sampler
     replay_buffer: ReplayBuffer
     task_batch_size: int
@@ -139,6 +160,11 @@ class BaseProduceContext:
     stale_threshold: int | None = None
     expired_groups_retryable: bool = True
     token_stale_threshold: int | None = None
+    production_progress: ProductionProgress | None = None
+
+    def can_refill(self, pending: int) -> bool:
+        progress = self.production_progress
+        return progress is None or progress.can_refill(task_name=self.task_name, pending=pending)
 
     @property
     def consumer_step(self) -> int:
@@ -166,8 +192,13 @@ class BaseProduceContext:
         # strategy 不关心 agent_loop 是 ray actor 还是本地对象。
         # Trace viewer uses this producer-side future step to group samples by
         # the training step they are being generated for.
+        dispatch_fields = {"producer_future_step": self.train_step}
+        if self.production_progress is not None:
+            from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import PRODUCER_MODEL_STEP_FIELD
+
+            dispatch_fields[PRODUCER_MODEL_STEP_FIELD] = self.model_step
         for item in rollout_state:
-            item.extra_fields["producer_future_step"] = self.train_step
+            item.extra_fields.update(dispatch_fields)
 
         inherited_tokens = sum(len(item.response_ids or []) for item in rollout_state)
         start = time.perf_counter()
@@ -215,16 +246,42 @@ class BaseProduceContext:
         Returns:
             bool: Whether the delivered group finally counts as a trainable COMPLETED group.
         """
-        states = await self.sample_group(from_expired_pool=sample_expired)
+        production = self.production_progress
+        if production is not None:
+            production.start_group()
         try:
-            group = await self.generate_group(states, enable_partial_rollout=enable_partial_rollout)
-        except (Exception, asyncio.CancelledError):
-            # F1/F2 guarantee the real Agent and its children stopped before this group is discarded.
-            await await_owned_operation(release_and_discard_rollout_groups([states]))
-            raise
-        return await await_owned_operation(self.put_generated_group(group))
+            states = await self.sample_group(from_expired_pool=sample_expired)
+            try:
+                group = await self.generate_group(states, enable_partial_rollout=enable_partial_rollout)
+            except BaseException:
+                # F1/F2 guarantee the real Agent and its children stopped before this group is discarded.
+                await await_owned_operation(release_and_discard_rollout_groups([states]))
+                raise
+            return await await_owned_operation(self.put_generated_group(group))
+        finally:
+            if production is not None:
+                production.finish_group()
 
     async def put_generated_group(self, group: list[RolloutState]) -> bool:
+        if not group:
+            raise ValueError(f"empty rollout group for task {self.task_name}")
+        ref = next((ref for item in group if (ref := item.extra_fields.get("rollout_observation")) is not None), None)
+        observation = None
+        if ref is not None:
+            # The observation reference supplies the run and journal location. The group owns this phase.
+            original = Observation.from_dict(ref)
+            observation = Observation(
+                original.directory,
+                {
+                    "run_id": original.identity.get("run_id", ""),
+                    "group_id": group[0].group_id,
+                    "task_name": self.task_name,
+                },
+            )
+        with observation.phase("admission/producer") if observation else nullcontext():
+            return await self._put_generated_group(group)
+
+    async def _put_generated_group(self, group: list[RolloutState]) -> bool:
         produced_tokens = sum(
             item.extra_fields.get(
                 "new_response_tokens", max(0, len(item.response_ids or []) - len(item.response_model_steps or []))
@@ -232,6 +289,8 @@ class BaseProduceContext:
             for item in group
         )
         initial_status = get_group_status(group)
+        production = self.production_progress
+        summary = production.take_group(group) if production is not None else None
 
         allowed_statuses = {Status.COMPLETED, Status.FAILED, Status.FILTERED, Status.ABORTED, Status.EXPIRED}
         if all(item.status in allowed_statuses for item in group) and initial_status in (
@@ -252,16 +311,24 @@ class BaseProduceContext:
             validate_rollout_group(group, task_name=self.task_name)
         except ValueError as exc:
             logger.warning(f"Discard invalid generated group for task={self.task_name!r}: {exc}")
+            record_admission_decision(
+                group, stage="producer", accepted=False, reason="invalid_rollout_fields", detail=str(exc)
+            )
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, Status.FAILED, samples=len(group))
             await release_and_discard_rollout_groups([group])
+            if production is not None and summary is not None:
+                production.record_group(summary, rejected="invalid_rollout_fields")
             return False
 
         if initial_status in (Status.FAILED, Status.FILTERED):
+            record_admission_decision(group, stage="producer", accepted=False, reason=initial_status.value)
             # 失败样本和业务过滤样本都不进入 replay buffer。
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, initial_status, samples=len(group))
             await release_and_discard_rollout_groups([group])
+            if production is not None and summary is not None:
+                production.record_group(summary, rejected=initial_status.value)
             return False
 
         # ABORTED 保持可重试；EXPIRED 由 task 的 retryability 决定保留或丢弃。
@@ -276,6 +343,14 @@ class BaseProduceContext:
         )
         self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
         final_status = get_group_status(group)
+        record_admission_decision(
+            group,
+            stage="producer",
+            accepted=final_status == Status.COMPLETED,
+            reason="accepted" if final_status == Status.COMPLETED else final_status.value,
+        )
+        if production is not None and summary is not None:
+            production.record_group(summary, rejected=None if final_status == Status.COMPLETED else final_status.value)
         return final_status == Status.COMPLETED
 
 
@@ -334,11 +409,12 @@ class ProduceBatchResult:
 @dataclass(frozen=True)
 class _TaskRunner:
     task_name: str
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     produce_strategy: Any
     sampler: Sampler
     weight: float = 1.0
     order: int = 0
+    production_progress: ProductionProgress | None = None
 
     @property
     def stale_threshold(self) -> int | None:
@@ -694,6 +770,10 @@ async def take_train_batch(
 
     if hasattr(progress, "mark_consumed"):
         progress.mark_consumed(consumed_counts)
+    for task in task_runners:
+        requested = task_batch_sizes[task.task_name]
+        if task.production_progress is not None and requested > 0 and consumed_counts[task.task_name] >= requested:
+            task.production_progress.record_batch(task.task_name, batch_logger=logger)
     task_names = [task.task_name for task in task_runners]
     leftover_counts = await replay_buffer.count_statuses(task_names, _LEFTOVER_STATUSES)
     log_buffer_counts(

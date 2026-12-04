@@ -7,7 +7,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, model_validator
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import Status
@@ -36,7 +36,8 @@ from .produce_utils import (
     _TaskRunner,
     _TaskSamplerView,
     allocate_task_batch_sizes,
-    check_timeout_training_rerollout,
+    build_production_progress,
+    check_expired_rerollout,
     get_pending_task_counts,
     manager_state_path,
     refresh_for_all_tasks,
@@ -57,15 +58,16 @@ class DisaggTaskSpecConfig(BaseModel):
 
     task_name: str
     weight: float = Field(default=1.0, ge=0.0)
-    agent_loop_config: AgentLoopConfig
+    # Keep scalar and segmented config subclasses intact across Pydantic validation.
+    agent_loop_config: InstanceOf[AgentLoopConfig[Any]]
     judger_config: JudgerConfig | ComposedJudgerConfig | None = None
     is_valid_sample_fn: IsValidSampleFn | None = None
     produce_strategy_config: DisaggProduceStrategyConfig = DisaggAsyncProduceStrategyConfig()
     sampler_config: SamplerConfig
 
     @model_validator(mode="after")
-    def _check_timeout_training_rerollout(self) -> DisaggTaskSpecConfig:
-        check_timeout_training_rerollout(self.agent_loop_config, self.produce_strategy_config)
+    def _check_expired_rerollout(self) -> DisaggTaskSpecConfig:
+        check_expired_rerollout(self.agent_loop_config, self.produce_strategy_config)
         return self
 
 
@@ -119,6 +121,7 @@ class DisaggAgentLoopManagerConfig(BaseModel):
                     sampler=sampler,
                     weight=task_cfg.weight,
                     order=order,
+                    production_progress=build_production_progress(task_cfg.agent_loop_config),
                 )
             )
 
@@ -263,6 +266,7 @@ class DisaggAgentLoopManager:
                 train_step=train_step,
                 model_step=self._model_step,
                 progress=progress,
+                production_progress=task.production_progress,
                 update_event=self._update_event,
                 stale_threshold=task.stale_threshold,
                 token_stale_threshold=task.token_stale_threshold,
@@ -294,6 +298,7 @@ class DisaggAgentLoopManager:
             train_step=self._produce_progress.producer_future_step,
             model_step=self._model_step,
             progress=self._produce_progress,
+            production_progress=task.production_progress,
             update_event=self._update_event,
             stale_threshold=task.stale_threshold,
             token_stale_threshold=task.token_stale_threshold,
