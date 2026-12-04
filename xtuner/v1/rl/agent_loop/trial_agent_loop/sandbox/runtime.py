@@ -46,6 +46,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
+from xtuner.v1.rl.rollout.request_gate import PendingBackendError
 from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
 
 
@@ -1101,7 +1102,10 @@ class SandboxRuntime:
             return stopped
 
         # 已确认工具停止，再取得模型会话结算回执，才能放行私有验证材料。
-        await self.ctx.finish_session()
+        try:
+            await self.ctx.finish_session()
+        except PendingBackendError as exc:
+            return Failure("MODEL_UNSETTLED", "model/settle", str(exc))
 
         snapshots = await self._snapshot_outputs(workspace, outputs)
         if isinstance(snapshots, Failure):
