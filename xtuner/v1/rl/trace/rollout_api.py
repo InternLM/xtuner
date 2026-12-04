@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import os
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from functools import wraps
@@ -10,24 +9,18 @@ from typing import Any, Protocol, TypeVar
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.utils import get_logger
 
+from . import TRACE_ROLLOUT_ENABLED_ENV, is_rollout_trace_enabled, otel_utils
 from . import api as trace_api
-from . import otel_utils
-from .runtime import is_trace_enabled
 
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-TRACE_ROLLOUT_ENABLED_ENV = "XTUNER_TRACE_ENABLE_ROLLOUT"
 TRACE_CARRIER_EXTRA_FIELD = "_xtuner_trace_carrier"
 TRACE_CALL_CHAIN_EXTRA_FIELD = "_xtuner_trace_call_chain"
 
 
 class _RayRemoteMethod(Protocol):
     def remote(self, *args: Any, **kwargs: Any) -> Any: ...
-
-
-def is_rollout_trace_enabled() -> bool:
-    return os.environ.get(TRACE_ROLLOUT_ENABLED_ENV) == "1" and is_trace_enabled()
 
 
 def trace_rollout_endpoint(
