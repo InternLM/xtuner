@@ -1,0 +1,78 @@
+"""The host/sandbox wire contract works without a training environment."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from mini_agent import Failure, decode_worker_result
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        None,
+        {},
+        {"ok": 0, "failure": {"code": "X", "phase": "worker", "detail": "bad"}},
+        {"ok": False, "failure": []},
+        {"ok": False, "failure": {"code": 1, "phase": "worker", "detail": "bad"}},
+        *[
+            {"ok": True, "report": {"terminal": terminal, "submission": submission, "observed_request_ids": ids}}
+            for terminal, submission, ids in [
+                ("Unknown", None, ["r1"]),
+                ("Submitted", None, None),
+                ("MaxTurns", None, [{}]),
+                ("ContextLimit", 1, ["r1"]),
+                ("Submitted", None, "r1"),
+                ([], None, []),
+            ]
+        ],
+    ],
+)
+def test_invalid_worker_envelopes_are_failures(payload):
+    result = decode_worker_result(json.dumps(payload).encode())
+    assert isinstance(result, Failure)
+    assert result.code == "RESULT_INCOMPLETE"
+
+
+def test_worker_contract_roundtrips_in_stdlib_only_python():
+    plugins = Path(__file__).resolve().parents[3] / "plugins"
+    program = """
+import json
+import sys
+from dataclasses import asdict
+import mini_agent as ma
+request = ma.WorkerRequest(
+    workspace="/workspace", instruction="fix the bug",
+    harness=ma.HarnessSpec(module="mini_swe"),
+    model=ma.ModelSettings("http://model/v1", "attempt-1", "model", {}, ma.SequenceLimits(1000, 1000, 100)),
+    limits=ma.HarnessLimits(agent_seconds=30, request_seconds=10),
+)
+assert ma.WorkerRequest.from_json(json.dumps(asdict(request))) == request
+legacy = asdict(request)
+del legacy["trace_carrier"]
+assert ma.WorkerRequest.from_json(json.dumps(legacy)).trace_carrier == {}
+parent = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+carrier = {
+    "Traceparent": parent,
+    "Tracestate": "vendor=opaque",
+    "Baggage": "secret=hide,xtuner.span_name_path=%5B%22agent%2Frun%22%5D;property=drop",
+    "Authorization": "Bearer never-forward",
+}
+assert ma.WorkerRequest.from_json(json.dumps(dict(legacy, trace_carrier=carrier))).trace_carrier == {
+    "traceparent": parent,
+    "tracestate": "vendor=opaque",
+    "baggage": "xtuner.span_name_path=%5B%22agent%2Frun%22%5D",
+}
+external = dict(asdict(request), harness=dict(asdict(request.harness), module="my_package.harness:MyHarnessConfig"))
+assert ma.WorkerRequest.from_json(json.dumps(external)).harness.module == "my_package.harness:MyHarnessConfig"
+report = ma.AgentReport("MaxTurns", None, ["turn-1"])
+assert ma.decode_worker_result(ma.encode_worker_result(report)) == report
+assert set(json.loads(ma.encode_worker_result(report))["report"]) == {"terminal", "submission", "observed_request_ids"}
+assert ma.decode_worker_result(b"truncated").code == "RESULT_INCOMPLETE"
+assert not {"torch", "ray", "xtuner", "httpx", "minisweagent", "opentelemetry"} & set(sys.modules)
+"""
+    subprocess.run([sys.executable, "-S", "-c", program], env={**os.environ, "PYTHONPATH": str(plugins)}, check=True)
