@@ -28,16 +28,24 @@ __all__ = [
     "get_agent_loop_rollout_ctl",
 ]
 
-try:
-    from .localhost_agent_loop.agent_in_localhost_loop import AgentInLocalhostLoop, AgentInLocalhostLoopConfig
-    from .sandbox_agent_loop.agent_in_sandbox_loop import AgentInSandboxLoop, AgentInSandboxLoopConfig
-except ModuleNotFoundError as exc:
-    if exc.name != "lagent" and "lagent" not in str(exc):
-        raise
-else:
-    __all__ += [
-        "AgentInLocalhostLoop",
-        "AgentInLocalhostLoopConfig",
-        "AgentInSandboxLoop",
-        "AgentInSandboxLoopConfig",
-    ]
+
+# Legacy runtimes are optional; importing the new sandbox contracts must not
+# import their Lagent dependencies as a side effect.
+def __getattr__(name: str):
+    from importlib import import_module
+
+    modules = {
+        "AgentInLocalhostLoop": "localhost_agent_loop.agent_in_localhost_loop",
+        "AgentInLocalhostLoopConfig": "localhost_agent_loop.agent_in_localhost_loop",
+        "AgentInSandboxLoop": "sandbox_agent_loop.agent_in_sandbox_loop",
+        "AgentInSandboxLoopConfig": "sandbox_agent_loop.agent_in_sandbox_loop",
+    }
+    module = modules.get(name)
+    if module is None:
+        raise AttributeError(name)
+    value = getattr(import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value
+
+
+__all__ += ["AgentInLocalhostLoop", "AgentInLocalhostLoopConfig", "AgentInSandboxLoop", "AgentInSandboxLoopConfig"]
