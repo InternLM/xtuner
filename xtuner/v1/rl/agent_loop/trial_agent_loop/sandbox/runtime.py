@@ -1,0 +1,1502 @@
+"""One Attempt owns every pending sandbox creation and deletion."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import secrets
+import shlex
+import tarfile
+from builtins import BaseExceptionGroup
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from time import time
+from types import TracebackType
+from typing import Any, Literal, Mapping, Sequence, TypeAlias
+from uuid import uuid4
+
+import mini_agent as ma
+from mini_agent import Failure
+
+from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
+from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
+    observe_job,
+    record_job_finished,
+    record_worker_observation,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
+    EnvGatewayClient,
+    OpenSandboxClient,
+    make_sandbox_client,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
+    AgentResult,
+    CmdArg,
+    CommandSpec,
+    GradeEvidence,
+    NetworkPolicy,
+    NetworkPolicyInput,
+    PreparedWorkspace,
+    ResourceHandle,
+    SandboxConfig,
+    WorkerCrashError,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
+from xtuner.v1.rl.observability import current_observation, observe_phase, otel
+from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
+
+
+logger = logging.getLogger(__name__)
+DeleteOutcome: TypeAlias = Failure | Literal["NO_ACK", "NO_TIME"] | None
+ReleaseStatus: TypeAlias = Literal["REJECTED", "UNKNOWN", "DELETED", "TTL", "UNCONTAINED"]
+ErrorRecords: TypeAlias = list[tuple[str, BaseException]]
+
+
+@dataclass(frozen=True)
+class _Known:
+    id: str
+    effective_expiry: int | None
+
+
+@dataclass(frozen=True)
+class ReleaseReceipt:
+    sandbox_id: str
+    source: Literal["explicit", "close"]
+    confirmed_at: float
+    confirmation: Literal["get_404", "gateway_delete_ack"]
+
+
+@dataclass
+class _CreateEntry:
+    name: str
+    op_id: str
+    token: str = field(repr=False)
+    resources: ResourceSpec
+    image: str
+    ports: tuple[int, ...]
+    network_policy: NetworkPolicy | None
+    receipt: _Known | Literal["UNKNOWN", "REJECTED"] = "UNKNOWN"
+    task: asyncio.Task[ResourceHandle | Failure] = field(init=False, repr=False)
+    error_observed: bool = False
+    policy_http_status: int | None = None
+    release_task: asyncio.Task[Failure | None] | None = None
+    confirmed_release: ReleaseReceipt | None = None
+    ready_cancelled_for_release: bool = False
+    handoff: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+
+def find_error_execution(outcome: BaseException | None) -> tuple[BaseException | None, asyncio.CancelledError | None]:
+    if isinstance(outcome, asyncio.CancelledError):
+        return None, outcome
+    return outcome, None
+
+
+def resolve_result_sandbox_exit(
+    execution_error: BaseException | None,
+    execution_cancel: asyncio.CancelledError | None,
+    cleanup_outcome: None | BaseException,
+    wait_cancel: asyncio.CancelledError | None,
+) -> None:
+    if cleanup_outcome is None and (wait_cancel is None or execution_cancel is not None):
+        return  # __aexit__ returns False; Python propagates the original body error.
+    errors = [
+        error
+        for error in (execution_error, execution_cancel, wait_cancel)
+        if error is not None and error is not cleanup_outcome
+    ]
+    if cleanup_outcome is not None:
+        errors.append(cleanup_outcome)
+    raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox exit", errors)
+
+
+def sandbox_release_status(entry: _CreateEntry, delete_outcomes_by_id: dict[str, DeleteOutcome]) -> ReleaseStatus:
+    if not isinstance(entry.receipt, _Known):
+        return entry.receipt
+    if delete_outcomes_by_id.get(entry.receipt.id, "NO_ACK") is None:
+        return "DELETED"
+    return "TTL" if entry.receipt.effective_expiry else "UNCONTAINED"
+
+
+class SandboxRuntime:
+    def __init__(
+        self,
+        *,
+        ctx: TrialContext,
+        sandbox_cfg: SandboxConfig,
+        default_resources: ResourceSpec,
+        harness: ma.HarnessSpec,
+        max_turns: int | None,
+        tool_user: str | None,
+        tool_env: dict[str, str],
+        fail_fast_on_worker_crash: bool = False,
+        require_clean_exit: bool = False,
+        tool_env_command: Sequence[str] = ("env", "-0"),
+    ) -> None:
+        self.ctx: TrialContext = ctx
+        ctx.output_dir.mkdir(parents=True, exist_ok=True)
+        self.budgets: Budgets = ctx.budgets
+        # Attempt 总超时由父端控制；本进程只使用阶段时长，退出清理另用 cleanup。
+        self.sandbox_cfg: SandboxConfig = sandbox_cfg
+        self.default_resources: ResourceSpec = default_resources
+        self.harness: ma.HarnessSpec = harness
+        self.max_turns: int | None = max_turns
+        self.tool_user: str | None = tool_user
+        self.tool_env: dict[str, str] = dict(tool_env)
+        self.tool_env_command = tuple(tool_env_command)
+        self.fail_fast_on_worker_crash = fail_fast_on_worker_crash
+        self.require_clean_exit = require_clean_exit
+        self.cleanup_failure: Failure | None = None
+        self.observed_request_ids: list[str] | None = None
+        self.client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(sandbox_cfg, ctx.session_id)
+        if sandbox_cfg.command_mode == "native" and not isinstance(self.client, OpenSandboxClient):
+            raise ValueError("This backend does not provide native command IDs")
+        self._job_type = NativeJob if sandbox_cfg.command_mode == "native" else DetachedJob
+        self._creates: dict[str, _CreateEntry] = {}
+        self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
+        self._jobs: list[Job] = []
+        self._close_task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> SandboxRuntime:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> Literal[False]:
+        await self._close(exc)
+        return False
+
+    @property
+    def command_ids(self) -> dict[str, str | None]:
+        return {job.id: job.command_id for job in self._jobs}
+
+    @observe_phase("sandbox/acquire", failure=Failure)
+    async def acquire(
+        self,
+        name: str,
+        *,
+        image: str,
+        ports: Sequence[int] = (),
+        resources: ResourceSpec | None = None,
+        network_policy: NetworkPolicyInput | None = None,
+    ) -> ResourceHandle | Failure:
+        if self._close_task is not None:
+            raise asyncio.CancelledError()
+        if network_policy is not None and self.sandbox_cfg.backend != "opensandbox":
+            raise ValueError("create-time network policy requires OpenSandbox")
+        resolved = NetworkPolicy.resolve(network_policy, self.ctx.model.url) if network_policy is not None else None
+        effective_res = resolve_resources(resources, self.default_resources)
+        ports = tuple(sorted(set(ports)))
+        if name not in self._creates:
+            entry = _CreateEntry(
+                name=name,
+                op_id=uuid4().hex,
+                token=secrets.token_hex(16),
+                resources=effective_res,
+                image=image,
+                ports=ports,
+                network_policy=resolved,
+            )
+            # Task's deferred start also bypasses an eager task factory: POST
+            # cannot run before this complete entry is published, with no await.
+            entry.task = asyncio.Task(
+                self._acquire_one(name, entry, image, tuple(ports)), loop=asyncio.get_running_loop()
+            )
+            self._creates[name] = entry
+        entry = self._creates[name]
+        if entry.release_task is not None or entry.confirmed_release is not None:
+            raise ValueError(f"sandbox already released: {name}")
+        if (entry.image, entry.ports, entry.resources, entry.network_policy) != (
+            image,
+            ports,
+            effective_res,
+            resolved,
+        ):
+            raise ValueError(f"conflicting sandbox specification: {name}")
+        task = entry.task
+        try:
+            return await asyncio.shield(task)
+        except Exception:
+            entry.error_observed = True
+            raise
+
+    async def _acquire_one(
+        self,
+        name: str,
+        entry: _CreateEntry,
+        image: str,
+        ports: tuple[int, ...],
+    ) -> ResourceHandle | Failure:
+        observation = current_observation()
+        if observation:
+            observation.emit("resource_create_started", operation_id=entry.op_id, resource_name=name, image=image)
+        policy_args = {}
+        if entry.network_policy is not None:
+            policy_args = {
+                "network_policy": entry.network_policy,
+                "on_status": lambda status: setattr(entry, "policy_http_status", status),
+            }
+        created = await self.client.create(
+            image=image,
+            ports=ports,
+            resources=entry.resources,
+            ttl=self.budgets.sandbox_ttl,
+            token=entry.token,
+            op_id=entry.op_id,
+            timeout=self.budgets.create_rpc,
+            **policy_args,
+        )
+        # 先保存平台互斥回执，再允许释放任务和观察事件读取资源去向。
+        if isinstance(created, Failure):
+            entry.receipt = "REJECTED" if created.code in {"CREATE_REJECTED", "RESOURCE_RATE_LIMITED"} else "UNKNOWN"
+        else:
+            entry.receipt = _Known(created[0], self.client.effective_expiry(self.budgets.sandbox_ttl))
+        entry.handoff.set()
+        if observation:
+            observation.emit(
+                "resource_create_finished",
+                operation_id=entry.op_id,
+                resource_name=name,
+                image=image,
+                status=("failed" if entry.receipt == "REJECTED" else "unknown")
+                if isinstance(created, Failure)
+                else "known",
+                sandbox_id=None if isinstance(created, Failure) else created[0],
+                error=asdict(created) if isinstance(created, Failure) else None,
+            )
+        if entry.network_policy is not None:
+            folder = self.ctx.output_dir / "network" / entry.op_id
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "network_policy.json").write_text(
+                json.dumps(
+                    {
+                        "resource_name": name,
+                        "operation_id": entry.op_id,
+                        "sandbox_id": entry.receipt.id if isinstance(entry.receipt, _Known) else None,
+                        "policy": entry.network_policy.to_payload(),
+                        "http_status": entry.policy_http_status,
+                        "time": time(),
+                    }
+                )
+            )
+        if isinstance(created, Failure):
+            return created
+        sid, url = created
+        if self._close_task is not None:
+            return Failure("CANCELLED", "create", name)
+        handle = ResourceHandle(name=name, id=sid, url=url, token=entry.token)
+        ready_budget = self.budgets.ready if self.budgets.ready is not None else self.budgets.attempt
+        err = await self.client.wait_ready(handle, timeout=ready_budget)
+        return err if isinstance(err, Failure) else handle
+
+    async def release(self, name: str) -> Failure | None:
+        entry = self._creates.get(name)
+        if entry is None or entry.confirmed_release is not None or entry.receipt == "REJECTED":
+            return None
+        if entry.release_task is None:
+            if self._close_task is not None:
+                return Failure("RESOURCE_RELEASE_UNCONFIRMED", "release", f"runtime closing: {name}")
+            entry.release_task = asyncio.Task(self._release_one(entry), loop=asyncio.get_running_loop())
+        outcome, wait_cancel = await finish_owned(entry.release_task)
+        errors = [error for error in (wait_cancel, outcome) if isinstance(error, BaseException)]
+        if errors:
+            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox release", errors)
+        return outcome
+
+    async def _release_one(self, entry: _CreateEntry) -> Failure | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.budgets.cleanup
+        if entry.receipt == "UNKNOWN" and not entry.task.done():
+            scope = asyncio.timeout(max(0, min(self.budgets.create_rpc, deadline - loop.time())))
+            try:
+                async with scope:
+                    await entry.handoff.wait()
+            except TimeoutError:
+                if not scope.expired():
+                    raise
+        if entry.receipt == "REJECTED":
+            return None
+        if not isinstance(entry.receipt, _Known):
+            return Failure("RESOURCE_RELEASE_UNCONFIRMED", "release", f"create outcome unknown: {entry.name}")
+
+        # 已拿到远端 ID，只取消 readiness；原 POST 的回执和自发取消仍须保留。
+        stopping_ready = not entry.task.done() and entry.task.cancelling() == 0
+        collect = asyncio.Task(cleanup_owned_task(entry.task), loop=loop)
+        task_error, collect_cancel = await finish_owned(collect)
+        entry.ready_cancelled_for_release = stopping_ready and entry.task.cancelled() and task_error is None
+        original_error = find_error_original_task(task_error, seen_by_caller=entry.error_observed)
+        errors = [error for error in (original_error, collect_cancel) if error is not None]
+        outcome: Failure | BaseException | None = Failure("DELETE_FAILED", "cleanup", "release deadline expired")
+        sandbox_id = entry.receipt.id
+        if sandbox_id in self._delete_tasks_by_id or deadline > loop.time():
+            if sandbox_id not in self._delete_tasks_by_id:
+                self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
+                    self.client.delete(sandbox_id, timeout=deadline - loop.time()), loop=loop
+                )
+            outcome, delete_cancel = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            if delete_cancel is not None:
+                errors.append(delete_cancel)
+            if outcome is None:
+                try:
+                    self._confirm_release(entry.name, entry, "explicit")
+                except BaseException as confirm_error:
+                    errors.append(confirm_error)
+            elif isinstance(outcome, BaseException):
+                errors.append(outcome)
+        if errors:
+            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox release", errors)
+        if isinstance(outcome, Failure):
+            return Failure("RESOURCE_RELEASE_UNCONFIRMED", "release", f"{entry.name}: {outcome.detail}")
+        return None
+
+    def _confirm_release(self, name: str, entry: _CreateEntry, source: Literal["explicit", "close"]) -> None:
+        if entry.confirmed_release is not None:
+            return
+        assert isinstance(entry.receipt, _Known)
+        # 只有删除确认回执允许发布 resource_released；每个逻辑资源只发布一次。
+        entry.confirmed_release = ReleaseReceipt(
+            sandbox_id=entry.receipt.id,
+            source=source,
+            confirmed_at=time(),
+            confirmation="get_404" if self.sandbox_cfg.backend == "opensandbox" else "gateway_delete_ack",
+        )
+        observation = current_observation()
+        if observation:
+            observation.emit(
+                "resource_released", resource_name=name, operation_id=entry.op_id, **asdict(entry.confirmed_release)
+            )
+
+    async def _close(self, body_error: BaseException | None = None) -> None:
+        execution_error, execution_cancel = find_error_execution(body_error)
+        if self._close_task is None:
+            self._close_task = asyncio.Task(self.cleanup_sandbox_runtime(), loop=asyncio.get_running_loop())
+        cleanup_outcome, wait_cancel = await finish_owned(self._close_task)
+        resolve_result_sandbox_exit(execution_error, execution_cancel, cleanup_outcome, wait_cancel)
+
+    @observe_phase("sandbox/cleanup")
+    async def cleanup_sandbox_runtime(self) -> None:
+        """Collect each resource independently, close local owners, then decide isolation."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.budgets.cleanup
+        entries = self._creates  # _close_task has sealed acquire and new jobs.
+        delete_outcomes_by_id: dict[str, DeleteOutcome] = {
+            entry.receipt.id: None
+            for entry in entries.values()
+            if isinstance(entry.receipt, _Known) and entry.confirmed_release is not None
+        }
+        operation_errors: ErrorRecords = []
+        unconfirmed_closes: ErrorRecords = []
+        resource_batch = asyncio.gather(
+            *(
+                self.cleanup_sandbox_resource(entry, deadline, delete_outcomes_by_id, operation_errors)
+                for entry in entries.values()
+            ),
+            return_exceptions=True,
+        )
+        timed_out = False
+        try:
+            _, pending = await asyncio.wait({resource_batch}, timeout=max(0, deadline - loop.time()))
+            timed_out = bool(pending)
+        except BaseException as wait_error:
+            operation_errors.append(("resource/wait", wait_error))
+        finally:
+            # Expiration ends only the wait. Every item still collects its own
+            # original POST/DELETE; A's DELETE never waits for B's POST barrier.
+            for name, outcome in zip(entries, await resource_batch):
+                if isinstance(outcome, BaseException):
+                    unconfirmed_closes.append((f"resource/{name}", outcome))
+            for name, entry in entries.items():
+                if sandbox_release_status(entry, delete_outcomes_by_id) == "DELETED":
+                    try:
+                        self._confirm_release(name, entry, "close")
+                    except BaseException as confirm_error:
+                        operation_errors.append((f"release/report/{name}", confirm_error))
+            job_closes = [(job.id, asyncio.create_task(job.close())) for job in self._jobs]
+            for job_id, close_task in job_closes:
+                try:
+                    launch_error = await close_task
+                except BaseException as job_close_error:
+                    unconfirmed_closes.append((f"job/{job_id}", job_close_error))
+                else:
+                    if launch_error is not None:
+                        operation_errors.append((f"launch/{job_id}", launch_error))
+            try:
+                async with asyncio.timeout(2):
+                    await self.client.aclose()
+            except BaseException as client_close_error:
+                # No connection-pool close acknowledgement: this alone must propagate.
+                unconfirmed_closes.append(("client/aclose", client_close_error))
+        cleanup_report_written = False
+        try:
+            cleanup_report_written = self._report_cleanup(
+                delete_outcomes_by_id, operation_errors + unconfirmed_closes, timed_out
+            )
+        except BaseException as report_error:
+            operation_errors.append(("report", report_error))
+        errors = self.find_error_sandbox_cleanup(delete_outcomes_by_id, operation_errors, unconfirmed_closes)
+        self.cleanup_failure = self.resolve_result_sandbox_runtime(
+            errors, delete_outcomes_by_id, unconfirmed_closes, timed_out, cleanup_report_written
+        )
+
+    async def cleanup_sandbox_resource(
+        self,
+        entry: _CreateEntry,
+        deadline: float,
+        delete_outcomes_by_id: dict[str, DeleteOutcome],
+        operation_errors: ErrorRecords,
+    ) -> None:
+        original_create = entry.task
+        loop = asyncio.get_running_loop()
+        if entry.release_task is not None:
+            await asyncio.wait({entry.release_task}, timeout=max(0, deadline - loop.time()))
+            release_error = await cleanup_owned_task(entry.release_task)
+            if release_error is not None:
+                operation_errors.append((f"release/{entry.name}", release_error))
+            if entry.confirmed_release is not None:
+                assert isinstance(entry.receipt, _Known)
+                delete_outcomes_by_id[entry.receipt.id] = None
+        if entry.receipt == "UNKNOWN" and not original_create.done():
+            seconds = max(0, min(self.budgets.create_rpc, deadline - loop.time()))
+            try:
+                await asyncio.wait({original_create}, timeout=seconds)
+            except BaseException as create_wait_error:
+                operation_errors.append((f"create/wait/{entry.name}", create_wait_error))
+        task_error = await cleanup_owned_task(original_create)
+        if entry.ready_cancelled_for_release and isinstance(task_error, asyncio.CancelledError):
+            task_error = None  # readiness 的取消由本次显式释放发出，且原任务已收回。
+        create_error = find_error_original_task(
+            task_error,
+            seen_by_caller=entry.error_observed and entry.receipt != "UNKNOWN",
+        )
+        if create_error is not None and not any(error is create_error for _, error in operation_errors):
+            operation_errors.append((f"create/{entry.name}", create_error))
+        if not isinstance(entry.receipt, _Known) or entry.receipt.id in delete_outcomes_by_id:
+            return
+        sandbox_id = entry.receipt.id
+        delete_outcomes_by_id[sandbox_id] = "NO_ACK"  # Claim once, before the first DELETE await.
+        seconds_left = deadline - loop.time()
+        if seconds_left <= 0:
+            delete_outcomes_by_id[sandbox_id] = "NO_TIME"
+            return
+        try:
+            previous = self._delete_tasks_by_id.get(sandbox_id)
+            if previous is not None:
+                outcome, wait_cancel = await finish_owned(previous)
+                if wait_cancel is not None:
+                    operation_errors.append((f"delete/wait/{sandbox_id}", wait_cancel))
+                if isinstance(outcome, BaseException):
+                    operation_errors.append((f"delete/{sandbox_id}", outcome))
+                elif outcome is None:
+                    delete_outcomes_by_id[sandbox_id] = None
+                    return
+                seconds_left = deadline - loop.time()
+            if seconds_left <= 0:
+                delete_outcomes_by_id[sandbox_id] = "NO_TIME"
+                return
+            self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
+                self.client.delete(sandbox_id, timeout=seconds_left), loop=loop
+            )
+            outcome, wait_cancel = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            if wait_cancel is not None:
+                operation_errors.append((f"delete/wait/{sandbox_id}", wait_cancel))
+            if isinstance(outcome, BaseException):
+                operation_errors.append((f"delete/{sandbox_id}", outcome))
+            else:
+                delete_outcomes_by_id[sandbox_id] = outcome
+        except BaseException as delete_error:
+            operation_errors.append((f"delete/{sandbox_id}", delete_error))
+
+    def find_error_sandbox_cleanup(
+        self,
+        delete_outcomes_by_id: dict[str, DeleteOutcome],
+        operation_errors: ErrorRecords,
+        unconfirmed_closes: ErrorRecords,
+    ) -> ErrorRecords:
+        records = operation_errors + unconfirmed_closes
+        for entry in self._creates.values():
+            if sandbox_release_status(entry, delete_outcomes_by_id) == "UNCONTAINED":
+                assert isinstance(entry.receipt, _Known)
+                records.append((entry.op_id, RuntimeError(f"{entry.receipt.id}: no delete receipt or expiry")))
+        return records
+
+    def resolve_result_sandbox_runtime(
+        self,
+        error_records: ErrorRecords,
+        delete_outcomes_by_id: dict[str, DeleteOutcome],
+        unconfirmed_closes: ErrorRecords,
+        timed_out: bool,
+        cleanup_report_written: bool,
+    ) -> Failure | None:
+        if not error_records:
+            statuses = [sandbox_release_status(entry, delete_outcomes_by_id) for entry in self._creates.values()]
+            if self.require_clean_exit and (
+                timed_out
+                or not cleanup_report_written
+                or any(status not in ("REJECTED", "DELETED") for status in statuses)
+            ):
+                if unconfirmed_closes or any(status in ("UNKNOWN", "UNCONTAINED") for status in statuses):
+                    raise RuntimeError("sandbox isolation unconfirmed")
+                # TTL 仅证明隔离，不是删除回执；严格退出不能交付原评分。
+                return Failure(
+                    "SANDBOX_CLEANUP_UNCONFIRMED", "cleanup", "sandbox deletion or cleanup report unconfirmed"
+                )
+            return None
+        errors = [error for _, error in error_records]
+        cleanup_error = errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox cleanup", errors)
+        try:
+            for source, error in error_records:
+                ordinary = error.subgroup(Exception) if isinstance(error, BaseExceptionGroup) else error
+                if not isinstance(ordinary, Exception):
+                    continue
+                record_production_exception(
+                    ordinary,
+                    phase="sandbox/cleanup",
+                    ctx=self.ctx,
+                    command_ids=self.command_ids,
+                    request_ids=self.observed_request_ids,
+                    isolation=self._cleanup_log_fields(delete_outcomes_by_id, unconfirmed_closes, source),
+                )
+        except BaseException as logging_error:
+            raise BaseExceptionGroup("cleanup and logging", [cleanup_error, logging_error]) from None
+        all_creates_accounted_for = all(
+            sandbox_release_status(entry, delete_outcomes_by_id) in ("REJECTED", "DELETED", "TTL")
+            for entry in self._creates.values()
+        )
+        if self.ctx.fail_fast or not isinstance(cleanup_error, Exception):
+            raise cleanup_error
+        if unconfirmed_closes or not all_creates_accounted_for:
+            raise cleanup_error
+        return Failure("TRIAL_CLEANUP_EXCEPTION", "cleanup", str(cleanup_error))
+
+    def _cleanup_log_fields(
+        self,
+        delete_outcomes_by_id: dict[str, DeleteOutcome],
+        unconfirmed_closes: ErrorRecords,
+        source: str,
+    ) -> dict[str, Any]:
+        # Preserve the existing ERROR schema, deriving it from the same receipts
+        # used by cleanup reports and the Runtime's policy decision.
+        statuses = {
+            entry.op_id: sandbox_release_status(entry, delete_outcomes_by_id) for entry in self._creates.values()
+        }
+        accounted = {op for op, status in statuses.items() if status in ("REJECTED", "DELETED", "TTL")}
+        return {
+            "source": source,
+            "local_work_settled": not unconfirmed_closes,
+            "unsettled_local": [owner for owner, _ in unconfirmed_closes],
+            "ledger_complete": True,
+            "registered_ops": sorted(statuses),
+            "accounted_ops": sorted(accounted),
+            "unaccounted_ops": sorted(statuses.keys() - accounted),
+            "rejected_ops": sorted(op for op, status in statuses.items() if status == "REJECTED"),
+            **{
+                key: {
+                    entry.op_id: entry.receipt.id
+                    for entry in self._creates.values()
+                    if isinstance(entry.receipt, _Known) and statuses[entry.op_id] == status
+                }
+                for key, status in (("deleted_ops", "DELETED"), ("ttl_ops", "TTL"))
+            },
+        }
+
+    def _report_cleanup(
+        self,
+        delete_outcomes_by_id: dict[str, DeleteOutcome],
+        error_records: ErrorRecords,
+        timed_out: bool,
+    ) -> bool:
+        """Only confirmed deletes enter deleted_ids; client close cannot certify them."""
+        confirmed = {sid for sid, outcome in delete_outcomes_by_id.items() if outcome is None}
+        remaining_ids = sorted(
+            {
+                e.receipt.id
+                for e in self._creates.values()
+                if isinstance(e.receipt, _Known) and sandbox_release_status(e, delete_outcomes_by_id) != "DELETED"
+            }
+        )
+        unresolved_creates = {
+            name: e.op_id
+            for name, e in self._creates.items()
+            if sandbox_release_status(e, delete_outcomes_by_id) == "UNKNOWN"
+        }
+        timed_out = timed_out or any(
+            outcome == "NO_TIME" or isinstance(outcome, Failure) and outcome.code == "DELETE_FAILED"
+            for outcome in delete_outcomes_by_id.values()
+        )
+        errors = ["sandbox cleanup timed out"] if timed_out else []
+        errors.extend(
+            f"delete({sid}): {outcome.code}: {outcome.detail}"
+            for sid, outcome in delete_outcomes_by_id.items()
+            if isinstance(outcome, Failure) and outcome.code != "DELETE_FAILED"
+        )
+        errors.extend(f"{source}: {type(error).__name__}: {error}" for source, error in error_records)
+        path = self.ctx.output_dir / "cleanup.json"
+        payload = json.dumps(
+            {
+                "applied_resources": {name: e.resources.to_dict() for name, e in self._creates.items()},
+                "remaining_ids": remaining_ids,
+                "unresolved_creates": unresolved_creates,
+                "errors": errors,
+                "delete_outcomes": {
+                    sid: asdict(outcome) if isinstance(outcome, Failure) else outcome
+                    for sid, outcome in delete_outcomes_by_id.items()
+                },
+                "release_status": {
+                    name: sandbox_release_status(entry, delete_outcomes_by_id) for name, entry in self._creates.items()
+                },
+                "released_resources": {
+                    name: asdict(entry.confirmed_release)
+                    for name, entry in self._creates.items()
+                    if entry.confirmed_release is not None
+                },
+            }
+        )
+        diagnostic_path = None
+        try:
+            path.write_text(payload)
+        except OSError as exc:
+            logger.warning(
+                "Sandbox cleanup diagnostic write failed sid=%s remaining=%s unresolved_creates=%s: %s",
+                self.ctx.session_id,
+                remaining_ids,
+                unresolved_creates,
+                exc,
+            )
+        else:
+            diagnostic_path = str(path)
+        observation = current_observation()
+        if observation:
+            observation.emit(
+                "cleanup_finished",
+                deleted_ids=sorted(confirmed),
+                remaining_ids=remaining_ids,
+                unknown_creates=list(unresolved_creates.values()),
+                errors=errors,
+                diagnostic_path=diagnostic_path,
+            )
+        if remaining_ids or unresolved_creates or errors:
+            logger.warning(
+                "Sandbox cleanup incomplete (relies on sandbox_ttl=%ss): session=%s remaining=%s unknown_creates=%s errors=%s",
+                self.budgets.sandbox_ttl,
+                self.ctx.session_id,
+                remaining_ids,
+                unresolved_creates,
+                errors,
+            )
+        return diagnostic_path is not None
+
+    @observe_phase("workspace/prepare", failure=Failure)
+    async def prepare(
+        self,
+        resource: ResourceHandle,
+        *,
+        workspace: str,
+        public_bundle: str | None = None,
+        setup: CommandSpec | None = None,
+        services: Mapping[str, str] = {},
+    ) -> PreparedWorkspace | Failure:
+        if setup is None:
+            if public_bundle is not None:
+                raise ValueError("setup=None requires public_bundle=None")
+            ws_err = await self._ensure_workspace_exists(resource, workspace)
+            if isinstance(ws_err, Failure):
+                return ws_err
+            return PreparedWorkspace(resource, workspace)
+
+        job = self._new_job(resource, "setup")
+        public_dir: str | None = None if public_bundle is None else f"{job.directory}/public"
+        staged = await self._stage_command(
+            job,
+            setup,
+            workspace=workspace,
+            public_dir=public_dir,
+            services=services,
+        )
+        if isinstance(staged, Failure):
+            return staged
+        argv, cwd, env = staged
+        if public_bundle is not None:
+            assert public_dir is not None
+            unpacked = await self._unpack_bundle(resource, public_bundle, public_dir)
+            if isinstance(unpacked, Failure):
+                return unpacked
+
+        rc_files = await self._run_job(job, argv, cwd=cwd, env=env, timeout=self.budgets.attempt, outputs=())
+        if isinstance(rc_files, Failure):
+            return rc_files
+        rc, _ = rc_files
+        if rc != 0:
+            return Failure("SETUP_FAILED", "setup", f"{job.id} rc={rc}")
+        return PreparedWorkspace(resource, workspace)
+
+    @observe_phase("verification/run", failure=Failure)
+    async def verify(
+        self,
+        resource: ResourceHandle,
+        *,
+        command: CommandSpec,
+        outputs: Sequence[str],
+        workspace: str | None = None,
+        services: Mapping[str, str] = {},
+        inputs: Mapping[str, bytes] | None = None,
+    ) -> GradeEvidence | Failure:
+        blobs = inputs or {}
+        if blobs:
+            validate_file_bindings((), blobs.keys(), command)
+        digests = {dest: hashlib.sha256(blob).hexdigest() for dest, blob in blobs.items()}
+        job = self._new_job(resource, "grader")
+        if blobs:
+            (self.ctx.output_dir / "verification_inputs.json").write_text(
+                json.dumps(
+                    {
+                        "sandbox": resource.name,
+                        "job_id": job.id,
+                        "input_sha256": digests,
+                    }
+                )
+            )
+        staged = await self._stage_command(
+            job,
+            command,
+            workspace=workspace,
+            public_dir=None,
+            services=services,
+            extra_files=blobs,
+        )
+        if isinstance(staged, Failure):
+            return staged
+        argv, cwd, env = staged
+        job_out = await self._run_job(job, argv, cwd=cwd, env=env, timeout=self.budgets.verifier, outputs=outputs)
+        if isinstance(job_out, Failure):
+            return job_out
+        rc, files = job_out
+        return GradeEvidence(return_code=rc, files=files, input_sha256=digests)
+
+    async def _ensure_workspace_exists(self, resource: ResourceHandle, workspace: str) -> Failure | None:
+        """无 setup 命令时确认任务镜像内已预置目标工作区目录。"""
+        chk = await self.client.exec(
+            resource,
+            f"test -d {shlex.quote(workspace)}",
+            cwd="/tmp",
+            timeout=self.budgets.command or 300.0,
+        )
+        if isinstance(chk, Failure):
+            return chk
+        return None if chk.return_code == 0 else Failure("WORKSPACE_MISSING", "setup", workspace)
+
+    def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job:
+        if self._close_task is not None:
+            raise asyncio.CancelledError()
+        jid: str = uuid4().hex
+        rec = self._job_type(
+            id=jid,
+            resource=resource,
+            kind=kind,
+            directory=f"/private/jobs/{jid}",
+            client=self.client,
+            budgets=self.budgets,
+            output_dir=self.ctx.output_dir,
+            session_id=self.ctx.session_id,
+        )
+        self._jobs.append(rec)
+        observation = current_observation()
+        if observation:
+            observation.emit(
+                "job_created",
+                job_id=jid,
+                kind=kind,
+                sandbox_id=resource.id,
+                remote_directory=rec.directory,
+                output_dir=str(self.ctx.output_dir),
+            )
+        return rec
+
+    @staticmethod
+    def _resolve_arg(
+        arg: CmdArg,
+        *,
+        task_dir: str,
+        result_dir: str,
+        workspace: str | None,
+        public_dir: str | None,
+        services: Mapping[str, str],
+    ) -> str:
+        """将显式 RuntimeRef 解析为运行期实际路径或 URL；普通字符串原样返回，不做模板插值。"""
+        if isinstance(arg, str):
+            return arg
+        ref = arg["ref"]
+        if ref == "task_dir":
+            return task_dir
+        if ref == "result_dir":
+            return result_dir
+        if ref == "workspace":
+            if workspace is None:
+                raise ValueError("CommandSpec references xt.WORKSPACE but workspace is None")
+            return workspace
+        if ref == "public_dir":
+            if public_dir is None:
+                raise ValueError("CommandSpec references xt.PUBLIC_DIR but public_bundle is None")
+            return public_dir
+        if ref == "service":
+            svc_name: str | None = arg.get("name")
+            if not svc_name or svc_name not in services:
+                raise ValueError(f"CommandSpec references unknown service {svc_name!r}")
+            return services[svc_name]
+        raise ValueError(f"unsupported RuntimeRef: {arg!r}")
+
+    async def _mkdir(
+        self,
+        resource: ResourceHandle,
+        dirs: Sequence[str],
+        *,
+        mode: str | None = None,
+        code: str,
+        phase: str,
+    ) -> Failure | None:
+        """一次远程命令批量创建目录；指定 mode（如 '700'）时同步锁紧权限。"""
+        cmd_str: str = (f"install -d -m {mode} " if mode is not None else "mkdir -p ") + shlex.join(dirs)
+        out = await self.client.exec(resource, cmd_str, cwd="/tmp", timeout=self.budgets.request)
+        if isinstance(out, Failure):
+            return out
+        return None if out.return_code == 0 else Failure(code, phase, out.stderr)
+
+    async def _stage_command(
+        self,
+        job: Job,
+        command: CommandSpec,
+        *,
+        workspace: str | None,
+        public_dir: str | None,
+        services: Mapping[str, str],
+        extra_files: Mapping[str, bytes] = {},
+    ) -> tuple[list[str], str, dict[str, str]] | Failure:
+        resolved = self.resolve_command(job, command, workspace=workspace, public_dir=public_dir, services=services)
+        failure = await self.stage_command_materials(job, command, extra_files=extra_files)
+        return failure if isinstance(failure, Failure) else resolved
+
+    def resolve_command(
+        self,
+        job: Job,
+        command: CommandSpec,
+        *,
+        workspace: str | None,
+        public_dir: str | None,
+        services: Mapping[str, str],
+    ) -> tuple[list[str], str, dict[str, str]] | Failure:
+        task_dir: str = f"{job.directory}/task"
+        result_dir: str = f"{job.directory}/results"
+        raw_argv: list[CmdArg] = command["argv"]
+        if not raw_argv:
+            raise ValueError("CommandSpec requires non-empty argv")
+
+        # 先解析所有显式 RuntimeRef：若引用了不存在的服务或 public_bundle=None，在远程上传前即立刻抛 ValueError。
+        raw_cwd: str = self._resolve_arg(
+            command["cwd"],
+            task_dir=task_dir,
+            result_dir=result_dir,
+            workspace=workspace,
+            public_dir=public_dir,
+            services=services,
+        )
+        if not raw_cwd:
+            raise ValueError("CommandSpec requires non-empty cwd")
+        cwd: str = raw_cwd if PurePosixPath(raw_cwd).is_absolute() else str(PurePosixPath(task_dir) / raw_cwd)
+
+        argv: list[str] = [
+            self._resolve_arg(
+                arg,
+                task_dir=task_dir,
+                result_dir=result_dir,
+                workspace=workspace,
+                public_dir=public_dir,
+                services=services,
+            )
+            for arg in raw_argv
+        ]
+        env: dict[str, str] = {
+            k: self._resolve_arg(
+                v,
+                task_dir=task_dir,
+                result_dir=result_dir,
+                workspace=workspace,
+                public_dir=public_dir,
+                services=services,
+            )
+            for k, v in command["env"].items()
+        }
+
+        return argv, cwd, env
+
+    async def stage_command_materials(
+        self,
+        job: Job,
+        command: CommandSpec,
+        *,
+        extra_files: Mapping[str, bytes] = {},
+    ) -> Failure | None:
+        """Stage once after all RuntimeRefs resolve; failed uploads are not replayed.
+
+        Private grader callers still own the tool/model barrier before invoking
+        this method. It does not grant permission to upload private materials.
+        """
+        task_dir = f"{job.directory}/task"
+        result_dir = f"{job.directory}/results"
+        all_dirs: list[str] = list(
+            dict.fromkeys(
+                (
+                    "/private",
+                    "/private/jobs",
+                    job.directory,
+                    task_dir,
+                    result_dir,
+                    *(
+                        str(PurePosixPath(f"{task_dir}/{rel_target}").parent)
+                        for rel_target in [*command["files"], *extra_files]
+                    ),
+                )
+            )
+        )
+        mk_err = await self._mkdir(job.resource, all_dirs, mode="700", code="COMMAND_SETUP_FAILED", phase=job.kind)
+        if isinstance(mk_err, Failure):
+            return mk_err
+
+        if command["bundle"] is not None:
+            unpacked = await self._unpack_bundle(job.resource, command["bundle"], task_dir)
+            if isinstance(unpacked, Failure):
+                return unpacked
+
+        for rel_target, host_src in command["files"].items():
+            up = await self.client.upload(
+                job.resource,
+                f"{task_dir}/{rel_target}",
+                Path(host_src).read_bytes(),
+                timeout=self.budgets.request,
+            )
+            if isinstance(up, Failure):
+                return up
+
+        for rel_target, blob in extra_files.items():
+            up = await self.client.upload(job.resource, f"{task_dir}/{rel_target}", blob, timeout=self.budgets.request)
+            if isinstance(up, Failure):
+                return up
+
+        return None
+
+    @observe_phase("runtime/upload_unpack", failure=Failure)
+    async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
+        remote_tar: str = f"/tmp/{uuid4().hex}.tar"
+        up = await self.client.upload(resource, remote_tar, Path(host_tar).read_bytes(), timeout=self.budgets.request)
+        if isinstance(up, Failure):
+            return up
+        unpack_cmd: str = (
+            f"mkdir -p {shlex.quote(dest_dir)} && "
+            f"tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)} && "
+            f"rm -f {shlex.quote(remote_tar)}"
+        )
+        out = await self.client.exec(
+            resource,
+            unpack_cmd,
+            cwd="/tmp",
+            timeout=self.budgets.command or 300.0,
+        )
+        if isinstance(out, Failure):
+            return out
+        return None if out.return_code == 0 else Failure("UNPACK_FAILED", "setup", out.stderr)
+
+    @observe_phase("tools/stop", failure=Failure)
+    async def _stop_jobs(self, *, timeout: float, kinds: set[JobKind] | None = None) -> Failure | None:
+        try:
+            async with asyncio.timeout(timeout):
+                unconfirmed: list[str] = []
+                for job in self._jobs:
+                    if kinds is not None and job.kind not in kinds:
+                        continue
+                    stopped = await job.stop(timeout)
+                    if isinstance(stopped, Failure):
+                        unconfirmed.append(job.id)
+                return Failure("STOP_UNCONFIRMED", "stop", ",".join(unconfirmed)) if unconfirmed else None
+        except TimeoutError:
+            return Failure("STOP_UNCONFIRMED", "stop", "job stop timed out")
+
+    async def _execute_job(
+        self,
+        job: Job,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        env: Mapping[str, str],
+        timeout: float,
+        outputs: Sequence[str],
+    ) -> tuple[int, dict[str, bytes]] | Failure:
+        try:
+            # This range owns launch, PID handoff, every poll and collection.
+            async with asyncio.timeout(timeout) as scope:
+                started = await job.start(argv, cwd=cwd, env=env, timeout=timeout)
+                if isinstance(started, Failure):
+                    return started
+                rc = await self._wait_job(job, timeout)
+                if isinstance(rc, Failure):
+                    return rc
+                return await job.collect(outputs)
+        except TimeoutError:
+            if not scope.expired():
+                # Job 计时器未到期，内层超时不是本层的 JOB_TIMEOUT 回执。
+                raise
+            # 本 Job 计时器确已到期，只能记录超时；原 Job 的停止仍由上层收回。
+            return Failure("JOB_TIMEOUT", "job", job.id)
+
+    async def start_service(
+        self,
+        resource: ResourceHandle,
+        *,
+        command: CommandSpec,
+        port: int,
+        ready: Sequence[str],
+        services: Mapping[str, str] = {},
+        workspace: str | None = None,
+    ) -> str | Failure:
+        if not ready:
+            raise ValueError("service ready probe argv must not be empty")
+        job = self._new_job(resource, "service")
+        staged = await self._stage_command(job, command, workspace=workspace, public_dir=None, services=services)
+        if isinstance(staged, Failure):
+            return staged
+        argv, cwd, env = staged
+        started = await job.start(argv, cwd=cwd, env=env, timeout=self.budgets.attempt)
+        if isinstance(started, Failure):
+            return started
+        return await self._wait_service_ready(resource, port=port, ready=ready, cwd=cwd, env=env)
+
+    @observe_phase("agent/run", failure=Failure)
+    async def run_agent(
+        self,
+        workspace: PreparedWorkspace,
+        instruction: str,
+        *,
+        outputs: Sequence[str] = (),
+    ) -> AgentResult | Failure:
+        """运行 mini_agent -> 确认进程停止 -> 排空并结算模型会话 -> 快照工作区产物。"""
+        validate_file_bindings(outputs)
+        job = self._new_job(workspace.resource, "agent")
+        try:
+            # 一个范围覆盖 worker 准备、运行与报告收集；各 RPC 仍可有更短的超时。
+            async with asyncio.timeout(self.budgets.agent) as scope:
+                report = await self._run_worker(job, workspace, instruction)
+        except TimeoutError:
+            if not scope.expired():
+                # 宿主 Agent 计时器未到期，应保留内层超时的原来源。
+                raise
+            # 宿主预算确已到期，且原 Job 已走完停止，允许报告 AGENT_TIMEOUT。
+            return Failure("AGENT_TIMEOUT", "agent", job.id)
+        if isinstance(report, Failure):
+            return report
+
+        stopped = await self._stop_jobs(kinds={"agent"}, timeout=10.0)
+        if isinstance(stopped, Failure):
+            return stopped
+
+        # 已确认工具停止，再取得模型会话结算回执，才能放行私有验证材料。
+        await self.ctx.finish_session()
+
+        snapshots = await self._snapshot_outputs(workspace, outputs)
+        if isinstance(snapshots, Failure):
+            return snapshots
+        return AgentResult(report=report, artifacts=snapshots)
+
+    @observe_phase("service/ready", failure=Failure)
+    async def _wait_service_ready(
+        self,
+        resource: ResourceHandle,
+        *,
+        port: int,
+        ready: Sequence[str],
+        cwd: str,
+        env: Mapping[str, str],
+    ) -> str | Failure:
+        """Repeat readiness reads only; service launch remains owned and runs once."""
+        """解析对外服务地址并轮询服务容器内的就绪探测命令。"""
+        try:
+            async with asyncio.timeout(self.budgets.attempt):
+                endpoint = await self.client.resolve_endpoint(resource, port, timeout=self.budgets.request)
+                if isinstance(endpoint, Failure):
+                    return endpoint
+
+                probe_cmd: str = shell_command(env, ready)
+                while True:
+                    res = await self.client.exec(
+                        resource,
+                        probe_cmd,
+                        cwd=cwd,
+                        timeout=6.0,
+                    )
+                    if not isinstance(res, Failure) and res.return_code == 0:
+                        return endpoint
+                    await asyncio.sleep(1.0)
+        except TimeoutError:
+            return Failure("SERVICE_NOT_READY", "service", resource.name)
+
+    async def _configure_worker_access(self, job: Job, workspace: str, tool_user: str) -> Failure | None:
+        """按需创建受限工具用户、锁紧 0700 私有控制目录，并将公开工作区归属权授予工具用户。"""
+        tool_home: str = self.tool_env.get("HOME", f"/home/{tool_user}")
+        user_q = shlex.quote(tool_user)
+        owner_q = shlex.quote(f"{tool_user}:{tool_user}")
+        workspace_q = shlex.quote(workspace)
+        check_writable = (
+            'test -d "$1"; '
+            'for path in "$1" "$1/.git"; do '
+            'if [ -d "$path" ]; then '
+            'probe=$(mktemp -- "$path/.mini-agent-access.XXXXXX"); rm -- "$probe"; '
+            'elif [ -e "$path" ] || [ -L "$path" ]; then test -r "$path"; test -w "$path"; '
+            "fi; done"
+        )
+        init_cmd = (
+            f"set -e; id {user_q} >/dev/null 2>&1 || useradd -m -U -d {shlex.quote(tool_home)} {user_q}; "
+            f"install -d -m 700 /private /private/jobs {shlex.quote(job.directory)}; "
+            # 递归授权失败时，只跳过内核用溢出 ID 表示的镜像条目。根目录和其余条目仍须授权。
+            f"if ! chown -R -- {owner_q} {workspace_q}; then "
+            f"chown -h -- {owner_q} {workspace_q}; "
+            "overflow_uid=$(cat /proc/sys/kernel/overflowuid); overflow_gid=$(cat /proc/sys/kernel/overflowgid); "
+            f'find {workspace_q} -mindepth 1 ! -uid "$overflow_uid" ! -gid "$overflow_gid" '
+            f"-exec chown -h -- {owner_q} {{}} +; "
+            "fi; "
+            # 工具用户实际能在工作区和 Git 元数据目录写入后，才上传私有 worker 请求。
+            + shell_command({}, ("runuser", "-u", tool_user, "--", "sh", "-ec", check_writable, "sh", workspace))
+        )
+        init_out = await self.client.exec(job.resource, init_cmd, cwd="/tmp", timeout=self.budgets.request)
+        if isinstance(init_out, Failure):
+            return init_out
+        return None if init_out.return_code == 0 else Failure("WORKER_SETUP_FAILED", "worker", init_out.stderr)
+
+    async def _capture_tool_environment(self, workspace: PreparedWorkspace) -> dict[str, str] | Failure:
+        """Read the task image's environment before SDK installation or private HOME.
+
+        The recipe selects its task environment explicitly. Use a direct client
+        read so full environment values never become stdout artifacts or logs;
+        shell_command removes the platform exec token before the capture.
+        """
+        result = await self.client.exec(
+            workspace.resource,
+            shell_command({}, self.tool_env_command),
+            cwd=workspace.path,
+            timeout=self.budgets.request,
+        )
+        if isinstance(result, Failure):
+            return result
+        if result.return_code:
+            return Failure("TOOL_ENVIRONMENT_FAILED", "prepare", result.stderr[-2000:])
+        try:
+            environment = dict(entry.split("=", 1) for entry in result.stdout.split("\0") if entry)
+        except ValueError as exc:
+            return Failure("TOOL_ENVIRONMENT_INVALID", "prepare", str(exc))
+        return {**environment, **self.tool_env, "PWD": workspace.path}
+
+    async def _prepare_worker_files(
+        self,
+        job: Job,
+        workspace: PreparedWorkspace,
+        instruction: str,
+        tool_environment: dict[str, str],
+    ) -> tuple[str, str, str] | Failure:
+        """Deploy the offline runtime and private credentials/request once.
+
+        The task environment is already captured. Private model keys remain
+        file-backed and are never part of the environment supplied to tools.
+        """
+        res: ResourceHandle = workspace.resource
+        if self.harness.runtime_archive is not None:
+            installed = await self._unpack_bundle(res, self.harness.runtime_archive, self.harness.runtime_dir)
+            if isinstance(installed, Failure):
+                return installed
+
+        if self.tool_user is not None:
+            access_err = await self._configure_worker_access(job, workspace.path, self.tool_user)
+        else:
+            access_err = await self._mkdir(
+                res,
+                ("/private", "/private/jobs", job.directory),
+                mode="700",
+                code="WORKER_SETUP_FAILED",
+                phase="worker",
+            )
+        if isinstance(access_err, Failure):
+            return access_err
+
+        model_cfg: ma.ModelSettings = self.ctx.model
+        if model_cfg.api_key_file is not None:
+            remote_key: str = f"{job.directory}/model-key"
+            up_key = await self.client.upload(
+                res,
+                remote_key,
+                Path(model_cfg.api_key_file).read_bytes(),
+                timeout=self.budgets.request,
+            )
+            if isinstance(up_key, Failure):
+                return up_key
+            model_cfg = replace(model_cfg, api_key_file=remote_key)
+
+        worker_req = ma.WorkerRequest(
+            workspace=workspace.path,
+            instruction=instruction,
+            harness=self.harness,
+            model=model_cfg,
+            limits=ma.HarnessLimits(
+                agent_seconds=self.budgets.agent,
+                request_seconds=(
+                    self.budgets.model_request if self.budgets.model_request is not None else self.budgets.request
+                ),
+                command_seconds=self.budgets.command,
+                max_turns=self.max_turns,
+            ),
+            tool_user=self.tool_user,
+            tool_env=tool_environment,
+            trace_carrier=otel.current_carrier() if current_observation() else {},
+        )
+        req_path: str = f"{job.directory}/request.json"
+        res_path: str = f"{job.directory}/result.json"
+        fatal_path: str = f"{job.directory}/worker-fatal.txt"
+        up_req = await self.client.upload(
+            res,
+            req_path,
+            json.dumps(asdict(worker_req)).encode(),
+            timeout=self.budgets.request,
+        )
+        if isinstance(up_req, Failure):
+            return up_req
+
+        return req_path, res_path, fatal_path
+
+    async def _run_worker(
+        self,
+        job: Job,
+        workspace: PreparedWorkspace,
+        instruction: str,
+    ) -> ma.AgentReport | Failure:
+        environment = await self._capture_tool_environment(workspace)
+        if isinstance(environment, Failure):
+            return environment
+        prepared = await self._prepare_worker_files(job, workspace, instruction, environment)
+        if isinstance(prepared, Failure):
+            return prepared
+        req_path, res_path, fatal_path = prepared
+        observation = current_observation()
+        worker_env = dict(self.harness.env)
+        if observation is not None and observation.directory is not None:
+            worker_env["MINI_AGENT_OBSERVABILITY"] = "1"
+        job_rc = None
+        try:
+            job_out = await self._run_job(
+                job,
+                (
+                    self.harness.python,
+                    "-I",
+                    "-m",
+                    "mini_agent.worker",
+                    "--request",
+                    req_path,
+                    "--result",
+                    res_path,
+                    "--fatal",
+                    fatal_path,
+                ),
+                cwd=job.directory,
+                env=worker_env,
+                timeout=self.budgets.agent,
+                outputs=(),
+            )
+            if isinstance(job_out, Failure):
+                return job_out
+            job_rc, _ = job_out
+            return await self._collect_worker_report(
+                job, job_rc, res_path=res_path, fatal_path=fatal_path, timeout=self.budgets.request
+            )
+        except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError) and not (
+                isinstance(exc, BaseExceptionGroup) and exc.subgroup(asyncio.CancelledError) is not None
+            ):
+                raise
+            # 原 Job 已交回取消及停止错误，退出 Runtime 前仍收回 worker 的 fatal 回执。
+            diagnostic, deferred = await finish_owned(
+                asyncio.create_task(
+                    self._collect_worker_diagnostic(job, job_rc, fatal_path=fatal_path, timeout=self.budgets.request)
+                )
+            )
+            errors = [error for error in (exc, deferred, diagnostic) if isinstance(error, BaseException)]
+            if isinstance(diagnostic, Failure):
+                logger.warning(
+                    "Worker diagnostic unavailable sid=%s job=%s: %s", self.ctx.session_id, job.id, diagnostic
+                )
+            # fatal 只说明 worker 独立故障，不能覆盖宿主取消或原停止错误。
+            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("worker cancellation and diagnostics", errors)
+
+    async def _collect_worker_report(
+        self,
+        job: Job,
+        job_rc: int,
+        *,
+        res_path: str,
+        fatal_path: str,
+        timeout: float,
+    ) -> ma.AgentReport | Failure:
+        """按 worker-fatal.txt -> 非零退出码 -> result.json 顺序收集报告；崩溃默认落盘诊断并转单样本 Failure。"""
+        diagnostic = await self._collect_worker_diagnostic(job, job_rc, fatal_path=fatal_path, timeout=timeout)
+        if isinstance(diagnostic, WorkerCrashError):
+            if self.ctx.fail_fast or self.fail_fast_on_worker_crash:
+                raise diagnostic
+            logger.error("sid=%s %s", self.ctx.session_id, diagnostic)
+            return Failure("WORKER_CRASH", "worker", str(diagnostic).partition("\n")[0])
+        if isinstance(diagnostic, Failure):
+            return diagnostic
+
+        payload = await self.client.download(job.resource, res_path, timeout=timeout)
+        if isinstance(payload, Failure):
+            return payload
+        if payload is None:
+            return Failure("RESULT_MISSING", "worker", job.id)
+        envelope = ma.decode_worker_envelope(payload)
+        record_worker_observation(envelope.observation, job_id=job.id, sandbox_id=job.resource.id)
+        if isinstance(envelope.result, ma.AgentReport):
+            self.observed_request_ids = envelope.result.observed_request_ids
+        return envelope.result
+
+    async def _collect_worker_diagnostic(
+        self, job: Job, job_rc: int | None, *, fatal_path: str, timeout: float
+    ) -> WorkerCrashError | Failure | None:
+        # 只用取消前已收取的退出码判故障；主动停止后的非零 rc 仅作诊断展示。
+        fatal_bytes = await self.client.download(job.resource, fatal_path, timeout=timeout)
+        if isinstance(fatal_bytes, bytes) or (job_rc is not None and job_rc != 0):
+            if isinstance(fatal_bytes, bytes):
+                diag_text: str = fatal_bytes.decode(errors="replace")
+            else:
+                diag_text = await job.diagnostic()
+            diag_file: Path = self.ctx.output_dir / f"worker-{job.id}.fatal.txt"
+            known_rc = job_rc if job_rc is not None else job.return_code
+            msg = f"WORKER_CRASH ({job.id}, exit={known_rc})"
+            try:
+                diag_file.write_text(f"exit={known_rc}\n{diag_text}")
+            except OSError as exc:
+                logger.warning("Worker diagnostic write failed sid=%s job=%s: %s", self.ctx.session_id, job.id, exc)
+            else:
+                msg += f"; see {diag_file}"
+            # 已读到 fatal 或真实非零退出码，保留原诊断；取消路径不在这里降级。
+            return WorkerCrashError(f"{msg}\n{diag_text}")
+        return fatal_bytes if isinstance(fatal_bytes, Failure) else None
+
+    @observe_phase("artifacts/snapshot", failure=Failure)
+    async def _snapshot_outputs(
+        self, workspace: PreparedWorkspace, outputs: Sequence[str]
+    ) -> dict[str, str] | Failure:
+        files, hashes = {}, {}
+        for src in outputs:
+            blob = await self.client.download(
+                workspace.resource, f"{workspace.path}/{src}", timeout=self.budgets.request
+            )
+            if isinstance(blob, Failure):
+                return blob
+            if blob is None:
+                return Failure("ARTIFACT_MISSING", "snapshot", src)
+            dest = self.ctx.output_dir / "snapshot" / src
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            dest.write_bytes(blob)
+            files[src], hashes[src] = str(dest), hashlib.sha256(blob).hexdigest()
+        if outputs:
+            (self.ctx.output_dir / "snapshot_sha256.json").write_text(json.dumps(hashes))
+        return files
+
+    @observe_job
+    async def _run_job(
+        self,
+        job: Job,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        env: Mapping[str, str],
+        timeout: float,
+        outputs: Sequence[str],
+    ) -> tuple[int, dict[str, bytes]] | Failure:
+        execution_error = None
+        try:
+            outcome = await self._execute_job(job, argv, cwd=cwd, env=env, timeout=timeout, outputs=outputs)
+        except BaseException as exc:
+            execution_error = exc
+        finally:
+            stopped, deferred = await finish_owned(asyncio.create_task(job.stop_on_exit(timeout=10)))
+        stop_error = stopped if isinstance(stopped, BaseException) else None
+        # 已收到执行、停止等待和原停止三份结果，独立停止错误不能覆盖取消。
+        errors = [error for error in (execution_error, deferred, stop_error) if error is not None]
+        if errors:
+            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("job execution and stop", errors)
+        if (
+            isinstance(outcome, Failure)
+            and outcome.code == "JOB_TIMEOUT"
+            and isinstance(stopped, Failure)
+            and stopped.code == "STOP_UNCONFIRMED"
+        ):
+            logger.warning(
+                "Sandbox job sid=%s job=%s native_command_id=%s: %s followed by %s",
+                self.ctx.session_id,
+                job.id,
+                job.command_id,
+                outcome,
+                stopped,
+            )
+        return stopped if isinstance(stopped, Failure) else outcome
+
+    async def _wait_job(self, job: Job, timeout: float) -> int | Failure:
+        """Runtime owns cross-service health; Job owns its original command.
+
+        A failed service can end this wait. Cancelling a waiter does not certify
+        that its command stopped; the lifecycle owner still performs cleanup.
+        """
+        """Runtime owns service linkage; a Job only observes its own command."""
+        waiting = asyncio.create_task(job.wait(timeout))
+        try:
+            while True:
+                for service in self._jobs:
+                    if service.kind != "service":
+                        continue
+                    health = await service.check_health()
+                    if isinstance(health, Failure):
+                        record_job_finished(self.ctx.output_dir, service, asdict(health))
+                        return health
+                done, _ = await asyncio.wait({waiting}, timeout=1.0)
+                if done:
+                    return waiting.result()
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+
+
+def validate_file_bindings(sources, targets=(), command: CommandSpec | None = None):
+    targets = set(targets)
+    for name in [*sources, *targets]:
+        path = PurePosixPath(name)
+        if name in {"", "."} or path.is_absolute() or ".." in path.parts or str(path) != name:
+            raise ValueError(f"expected canonical relative file: {name!r}")
+    if not targets:
+        return
+    if command is None:
+        raise ValueError("a grader command is required for input destinations")
+    static_files = set(command["files"])
+    static_dirs = set()
+    if command["bundle"] is not None:
+        with tarfile.open(command["bundle"]) as bundle:
+            for member in bundle:
+                paths = static_dirs if member.isdir() else static_files
+                paths.add(str(PurePosixPath(member.name)))
+    for dst in targets:
+        if (
+            dst in static_files
+            or dst in static_dirs
+            or any(path.startswith(dst + "/") for path in static_dirs)
+            or any(
+                other != dst and (other.startswith(dst + "/") or dst.startswith(other + "/"))
+                for other in static_files | targets
+            )
+        ):
+            raise ValueError(f"file binding collides at {dst}")
