@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
@@ -357,6 +358,47 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
             raise ValueError("Complete-turn pause cannot use token partial rollout")
 
 
+def _warn_shared_kv_mooncake_master(cfg: "BaseRLTrainerConfig", payload_master: str) -> None:
+    """Warn when inference KV-cache Mooncake Store shares the same master as PayloadStore."""
+    payload_addr = payload_master.strip()
+    if not payload_addr:
+        return
+    extra = cfg.rollout_config.extra_rollout_config or {}
+    transfer = extra.get("lmdeploy_kv_transfer_config")
+    if transfer is None:
+        return
+    connector = (
+        transfer.get("kv_connector") if isinstance(transfer, Mapping) else getattr(transfer, "kv_connector", "")
+    )
+    if connector != "MooncakeStoreConnector":
+        return
+    kv_extra = (
+        transfer.get("kv_connector_extra_config", {})
+        if isinstance(transfer, Mapping)
+        else getattr(transfer, "kv_connector_extra_config", {})
+    )
+    config_path = (kv_extra.get("mooncake_config_path") if isinstance(kv_extra, Mapping) else None) or os.getenv(
+        "MOONCAKE_CONFIG_PATH"
+    )
+    if not config_path:
+        return
+    try:
+        raw_cfg = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw_cfg, Mapping):
+        return
+    kv_master = str(raw_cfg.get("master_server_address", "")).strip()
+    if kv_master and kv_master == payload_addr:
+        get_logger().warning(
+            f"RolloutConfig.payload_store and lmdeploy_kv_transfer_config both connect to the same "
+            f"mooncake_master ({payload_addr}). Because inference KV-cache entries from prior weight "
+            "versions remain allocated until lease expiry, multi-step RL runs may exhaust shared segment "
+            "capacity and fail PayloadStore writes (-800). Consider running a separate mooncake_master "
+            "port with a shorter --default_kv_lease_ttl (e.g. MOONCAKE_KV_START_MASTER=1) for KV caching."
+        )
+
+
 def _align_payload_store_configs(cfg: "BaseRLTrainerConfig") -> None:
     rollout_explicit = "payload_store" in cfg.rollout_config.model_fields_set
     worker_explicit = "payload_store" in cfg.train_worker_cfg.model_fields_set
@@ -391,6 +433,7 @@ def _align_payload_store_configs(cfg: "BaseRLTrainerConfig") -> None:
     shared_run_id = r_mc.run_id or w_mc.run_id or uuid4().hex
     r_mc.run_id = shared_run_id
     w_mc.run_id = shared_run_id
+    _warn_shared_kv_mooncake_master(cfg, r_mc.master_server_address)
 
 
 class BaseRLTrainerConfig(BaseModel):

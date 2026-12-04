@@ -195,6 +195,29 @@ trainer = trainer_cfg.build()
 trainer.fit()
 ```
 
+## Coexisting with Inference Engine Mooncake KV Cache Store
+
+XTuner's `PayloadStore` and inference-engine Mooncake KV-cache connectors (such as LMDeploy `MooncakeStoreConnector` or SGLang HiCache Mooncake) are orthogonal subsystems and must be configured independently:
+
+- **XTuner `PayloadStore`**: Stores ground-truth training payloads (`routed_experts`, `mm_pixel`, `trajectory`) that are deterministically deleted via lease reference counting as soon as samples are discarded or consumed by training.
+- **Inference Engine KV Cache Store`**: Stores recomputable prefix KV / SSM state caches. Across RL weight updates (`weight_version` bumps), entries from prior weight versions are not deleted remotely right away and instead remain allocated until lease TTL expiry.
+
+```{warning}
+For multi-step RL training, **run two separate `mooncake_master` instances on distinct ports** to isolate memory pools and lease TTLs. Sharing a single long-lease (`3600s`) master allows historical KV-cache entries from prior weight versions to fill the shared segment and fail required `PayloadStore.put` calls with `-800` (out of space). `RLTrainer` automatically logs a warning if `payload_store` and `lmdeploy_kv_transfer_config` point to the same `master_server_address`.
+```
+
+Both `run_rl.sh` and `run_rl_submit.sh` support one-click dual-master bootstrap and cleanup (and automatically forward `MOONCAKE_CONFIG_PATH` when set):
+
+```bash
+export XTUNER_PAYLOAD_STORE_BACKEND="mooncake"
+export MOONCAKE_KV_START_MASTER=1                 # Spawns a second isolated KV-cache master on RAY_RANK=0 (default port 50061, 300s TTL)
+export MOONCAKE_KV_CACHE_LEASE_TTL="300s"
+export MOONCAKE_CONFIG_PATH="/path/to/lmdeploy_mooncake.json"  # Point master_server_address to <head-ip>:50061
+
+bash examples/v1/scripts/run_rl.sh \
+  /path/to/rl_config.py "lmdeploy" "$MODEL_PATH" "$DATA_PATH" "$EVAL_DATA_PATH"
+```
+
 ## Configuration Reference
 
 ### `PayloadStoreConfig`

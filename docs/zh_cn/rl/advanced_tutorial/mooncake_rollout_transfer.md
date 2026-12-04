@@ -195,6 +195,29 @@ trainer = trainer_cfg.build()
 trainer.fit()
 ```
 
+## 与推理引擎 Mooncake KV Cache Store 联合使用
+
+XTuner 的 `PayloadStore` 与推理引擎侧的 Mooncake KV 缓存连接器（例如 LMDeploy `MooncakeStoreConnector` 或 SGLang HiCache Mooncake）职责彼此正交，需分别开启配置：
+
+- **XTuner `PayloadStore`**：承载训练步必需真值（`routed_experts`、`mm_pixel`、`trajectory`），在样本丢弃或训练步完成后通过租约引用计数立即物理删除。
+- **推理引擎 KV Cache Store**：承载可重算的前缀 KV / SSM 状态推理缓存。在 RL 每轮权重更新切换 `weight_version` 后，历史版本的旧 KV 条目通常不会立即远端删除，而是等待租约过期回收。
+
+```{warning}
+多步长稳训练中，**强烈建议为两者分配不同端口的独立 `mooncake_master` 实例**（物理隔离内存池与租约 TTL）：若共用同一个长租约（如 `3600s`）Master，历次迭代累积的历史 KV 缓存可能占满共享 Segment，导致训练必需的 `PayloadStore.put` 触发 `-800`（空间不足）报错。当 `RLTrainer` 检测到 `payload_store` 与 `lmdeploy_kv_transfer_config` 指向同一 `master_server_address` 时，会自动打印容量风险告警。
+```
+
+`run_rl.sh` 与 `run_rl_submit.sh` 原生支持一键拉起并自动清理双 `mooncake_master` 实例（并在 `MOONCAKE_CONFIG_PATH` 非空时自动透传给 Ray 作业）：
+
+```bash
+export XTUNER_PAYLOAD_STORE_BACKEND="mooncake"
+export MOONCAKE_KV_START_MASTER=1                 # 在 RAY_RANK=0 额外拉起独立 KV 缓存 Master（默认端口 50061，300s 租约）
+export MOONCAKE_KV_CACHE_LEASE_TTL="300s"
+export MOONCAKE_CONFIG_PATH="/path/to/lmdeploy_mooncake.json"  # JSON 内 master_server_address 指向 <head-ip>:50061
+
+bash examples/v1/scripts/run_rl.sh \
+  /path/to/rl_config.py "lmdeploy" "$MODEL_PATH" "$DATA_PATH" "$EVAL_DATA_PATH"
+```
+
 ## 配置参数参考
 
 ### `PayloadStoreConfig`

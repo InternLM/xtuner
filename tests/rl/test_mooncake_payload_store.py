@@ -1261,6 +1261,61 @@ class TestMooncakeTrainerIntegration(unittest.TestCase):
                     env_cfg.rollout_config.payload_store.mooncake.run_id,
                 )
 
+            # Shared vs isolated Mooncake master check with lmdeploy_kv_transfer_config.
+            shared_kv_json = Path(tmp_dir) / "lmdeploy_shared.json"
+            shared_kv_json.write_text('{"master_server_address": "10.0.0.1:50051"}', encoding="utf-8")
+            isolated_kv_json = Path(tmp_dir) / "lmdeploy_isolated.json"
+            isolated_kv_json.write_text('{"master_server_address": "10.0.0.1:50061"}', encoding="utf-8")
+
+            with patch("xtuner.v1.train.rl_trainer.get_logger") as mock_get_logger:
+                RLColocateTrainerConfig(
+                    train_worker_cfg=worker_cfg.model_copy(deep=True),
+                    rollout_config=RolloutConfig(
+                        model_path=str(model_dir),
+                        context_length=1024,
+                        payload_store=store_cfg.model_copy(deep=True),
+                        extra_rollout_config={
+                            "lmdeploy_kv_transfer_config": {
+                                "kv_connector": "MooncakeStoreConnector",
+                                "kv_role": "kv_both",
+                                "kv_connector_extra_config": {"mooncake_config_path": str(shared_kv_json)},
+                            }
+                        },
+                    ),
+                    tokenizer_path=str(model_dir),
+                    agent_loop_manager_cfg=AgentLoopManagerConfig(tasks=task_cfg),
+                    load_from=str(model_dir),
+                    total_train_steps=1,
+                    train_batch_size=2,
+                    resources=AcceleratorResourcesConfig(num_workers=1),
+                )
+                mock_get_logger.return_value.warning.assert_called_once()
+                self.assertIn("10.0.0.1:50051", mock_get_logger.return_value.warning.call_args[0][0])
+
+            with patch("xtuner.v1.train.rl_trainer.get_logger") as mock_get_logger:
+                RLColocateTrainerConfig(
+                    train_worker_cfg=worker_cfg.model_copy(deep=True),
+                    rollout_config=RolloutConfig(
+                        model_path=str(model_dir),
+                        context_length=1024,
+                        payload_store=store_cfg.model_copy(deep=True),
+                        extra_rollout_config={
+                            "lmdeploy_kv_transfer_config": {
+                                "kv_connector": "MooncakeStoreConnector",
+                                "kv_role": "kv_both",
+                                "kv_connector_extra_config": {"mooncake_config_path": str(isolated_kv_json)},
+                            }
+                        },
+                    ),
+                    tokenizer_path=str(model_dir),
+                    agent_loop_manager_cfg=AgentLoopManagerConfig(tasks=task_cfg),
+                    load_from=str(model_dir),
+                    total_train_steps=1,
+                    train_batch_size=2,
+                    resources=AcceleratorResourcesConfig(num_workers=1),
+                )
+                mock_get_logger.return_value.warning.assert_not_called()
+
         store, fake_dist, _ = _make_fake_mooncake_store()
         mgr = get_local_lease_manager()
         mgr.clear(delete=False)
