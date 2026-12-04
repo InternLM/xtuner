@@ -25,7 +25,8 @@ from test_bridge import model_server
 def test_worker_keeps_builtin_harness_names():
     from mini_agent.worker import load_harness
 
-    assert load_harness("mini_swe").protocol == "chat"
+    for key in ("mini_swe", "claude_code", "codex", "opencode"):
+        assert load_harness(key).protocol in ("chat", "responses", "anthropic")
     with pytest.raises(ModuleNotFoundError, match="unregistered"):
         load_harness("unregistered.module")
 
@@ -239,7 +240,16 @@ time.sleep(60)
 
 
 @pytest.mark.parametrize(
-    "mode", ["stop_only", "cancel_execution", "cancel_cleanup", "repeat_cleanup", "bridge_crash", "inner_timeout", "close_error"]
+    "mode",
+    [
+        "stop_only",
+        "cancel_execution",
+        "cancel_cleanup",
+        "repeat_cleanup",
+        "bridge_crash",
+        "inner_timeout",
+        "close_error",
+    ],
 )
 def test_worker_cli_preserves_independent_cleanup_and_timer_causes(tmp_path, isolated_worker_python, mode):
     # Install a real third-party Harness; only its OS/HTTP dependencies inject faults.
@@ -247,7 +257,9 @@ def test_worker_cli_preserves_independent_cleanup_and_timer_causes(tmp_path, iso
         Path(isolated_worker_python).parent.parent
         / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
     )
-    (site / "worker_harness_fixture.py").write_bytes(Path(__file__).with_name("worker_harness_fixture.py").read_bytes())
+    (site / "worker_harness_fixture.py").write_bytes(
+        Path(__file__).with_name("worker_harness_fixture.py").read_bytes()
+    )
 
     async def scenario():
         req = WorkerRequest(
@@ -260,9 +272,18 @@ def test_worker_cli_preserves_independent_cleanup_and_timer_causes(tmp_path, iso
         request_file, result, fatal = (tmp_path / name for name in ("request.json", "result.json", "fatal.txt"))
         request_file.write_text(json.dumps(asdict(req)))
         process = await asyncio.create_subprocess_exec(
-            isolated_worker_python, "-I", "-m", "mini_agent.worker",
-            "--request", str(request_file), "--result", str(result), "--fatal", str(fatal),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            isolated_worker_python,
+            "-I",
+            "-m",
+            "mini_agent.worker",
+            "--request",
+            str(request_file),
+            "--result",
+            str(result),
+            "--fatal",
+            str(fatal),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
             if mode.startswith("cancel_"):

@@ -12,6 +12,65 @@ from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits
 from mini_agent.bridge import SessionBridge
 
 
+@pytest.mark.parametrize("upstream_status", [200, 503])
+def test_anthropic_count_is_authenticated_and_independent_of_generation(upstream_status):
+    async def scenario():
+        calls = []
+
+        async def upstream(req):
+            calls.append((req.path, await req.json(), req.headers.get("anthropic-version")))
+            if req.path.endswith("count_tokens"):
+                return web.json_response(
+                    {"input_tokens": 7}
+                    if upstream_status == 200
+                    else {"type": "error", "error": {"type": "api_error", "message": "offline"}},
+                    status=upstream_status,
+                )
+            return web.json_response({"id": "generation", "type": "message", "stop_reason": "end_turn"})
+
+        app = web.Application()
+        app.router.add_post("/v1/messages/count_tokens", upstream)
+        app.router.add_post("/v1/messages", upstream)
+        async with (
+            TestServer(app) as server,
+            SessionBridge(request(str(server.make_url("")).rstrip("/")), "anthropic") as bridge,
+        ):
+            async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                endpoint = bridge.url + "/v1/messages/count_tokens"
+                auth = {"x-api-key": bridge.token, "anthropic-version": "2023-06-01"}
+                assert (await client.post(endpoint, json={})).status_code == 401
+                for body in ([], None):
+                    response = await client.post(endpoint, headers=auth, content="[" if body is None else "[]")
+                    assert response.status_code == 400
+                async with bridge.lock:  # Counting must bypass the generation lock and stop latch.
+                    response = await client.post(
+                        endpoint,
+                        headers=auth,
+                        json={
+                            "model": "wrong",
+                            "session_id": "wrong",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "thinking": {"type": "disabled"},
+                            "temperature": 0.2,
+                        },
+                    )
+                assert response.status_code == upstream_status
+                if upstream_status == 200:
+                    assert response.json() == {"input_tokens": 7}
+                assert bridge.stop is None and bridge.observed_request_ids == []
+                assert len(calls) == 1
+                body = calls[0][1]
+                assert body["model"] == "actual-model" and body["session_id"] == "attempt-1"
+                assert body["thinking"] == {"type": "enabled"} and body["temperature"] == 0.2
+                assert calls[0][2] == "2023-06-01"
+                assert (await client.post(bridge.url + "/v1/unknown", headers=auth, json={})).status_code == 404
+                generated = await client.post(bridge.url + "/v1/messages", headers=auth, json={"messages": []})
+                assert generated.status_code == 200
+                assert bridge.observed_request_ids == ["generation"] and bridge.stop is None
+
+    asyncio.run(scenario())
+
+
 @asynccontextmanager
 async def model_server(handler, endpoint="/v1/chat/completions"):
     app = web.Application()
@@ -43,6 +102,34 @@ def request(url, **limits):
         ),
         HarnessLimits(30, limits.get("request_seconds", 5)),
     )
+
+
+@pytest.mark.parametrize("template", [{}, {"unsupported": True}])
+def test_anthropic_preserves_unspecified_thinking_and_rejects_unrepresentable_template(template):
+    from dataclasses import replace
+
+    from mini_agent import Failure
+
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            return web.json_response({"id": "native", "type": "message", "stop_reason": "end_turn"})
+
+        async with model_server(model, "/v1/messages") as url:
+            req = request(url)
+            req = replace(req, model=replace(req.model, template=template))
+            async with SessionBridge(req, "anthropic") as bridge:
+                reply = await bridge.generate({"messages": [], "thinking": {"type": "disabled"}})
+                if template:
+                    assert isinstance(reply, Failure) and reply.code == "PROTOCOL_UNSUPPORTED"
+                    assert calls == [] and bridge.observed_request_ids == []
+                else:
+                    assert isinstance(reply, dict)
+                    assert calls[0]["thinking"] == {"type": "disabled"}
+
+    asyncio.run(scenario())
 
 
 def test_chat_enforces_experiment_settings_and_observes_only_completed_response(tmp_path):
@@ -159,10 +246,13 @@ def test_model_500_latches_original_failure_without_losing_completed_request_his
             async with httpx.AsyncClient(trust_env=False) as client:
                 replies = []
                 for _ in range(3):
-                    replies.append(await client.post(
-                        bridge.url + "/v1/chat/completions",
-                        headers={"Authorization": "Bearer " + bridge.token}, json={"messages": []},
-                    ))
+                    replies.append(
+                        await client.post(
+                            bridge.url + "/v1/chat/completions",
+                            headers={"Authorization": "Bearer " + bridge.token},
+                            json={"messages": []},
+                        )
+                    )
                 assert [reply.status_code for reply in replies] == [200, 502, 502]
                 assert replies[1].json() == replies[2].json()
                 assert replies[1].json()["error"]["code"] == "model_request_failed"
@@ -228,5 +318,309 @@ def test_invalid_client_body_is_a_protocol_failure_without_a_model_request():
                 assert reply.json()["error"]["code"] == "protocol_unsupported"
             assert calls == []
             assert bridge.observed_request_ids == []
+
+    asyncio.run(scenario())
+
+
+def test_anthropic_uses_native_fields_auth_and_terminal_semantics():
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            return web.json_response(
+                {
+                    "id": "leased-anthropic",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "actual-model",
+                    "content": [{"type": "text", "text": "done"}],
+                    "stop_reason": "max_tokens",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                }
+            )
+
+        async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.post(
+                    bridge.url + "/v1/messages",
+                    headers={"x-api-key": bridge.token},
+                    json={
+                        "model": "wrong",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 999,
+                        "temperature": 0,
+                    },
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["stop_reason"] == "max_tokens"
+            assert bridge.observed_request_ids == ["leased-anthropic"]
+        assert calls == [
+            {
+                "model": "actual-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+                "session_id": "attempt-1",
+                "max_tokens": 100,
+                "temperature": 1.0,
+                "top_p": 0.8,
+                "top_k": 0,
+                "thinking": {"type": "enabled"},
+            }
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_native_sse_returns_committed_text_and_tool_blocks_without_another_model_call():
+    import json
+
+    async def scenario(protocol):
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            if protocol == "anthropic":
+                return web.json_response(
+                    {
+                        "id": "leased",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "test",
+                        "content": [
+                            {"type": "text", "text": "working"},
+                            {"type": "tool_use", "id": "call-1", "name": "bash", "input": {"command": "pwd"}},
+                        ],
+                        "stop_reason": "tool_use",
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 2, "output_tokens": 1},
+                    }
+                )
+            return web.json_response(
+                {
+                    "id": "leased",
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "working",
+                                "tool_calls": [
+                                    {
+                                        "id": "call-1",
+                                        "type": "function",
+                                        "function": {"name": "bash", "arguments": '{"command":"pwd"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            )
+
+        endpoint = "/v1/messages" if protocol == "anthropic" else "/v1/chat/completions"
+        async with model_server(model, endpoint) as url, SessionBridge(request(url), protocol) as bridge:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.post(
+                    bridge.url + endpoint,
+                    headers={"Authorization": "Bearer " + bridge.token},
+                    json={
+                        "model": "test",
+                        "max_tokens": 100,
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+            assert response.headers["content-type"].startswith("text/event-stream")
+            frames = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            if protocol == "anthropic":
+                assert frames[0]["type"] == "message_start" and frames[-1]["type"] == "message_stop"
+                assert any(frame.get("delta", {}).get("partial_json") == '{"command": "pwd"}' for frame in frames)
+            else:
+                assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
+                assert (
+                    frames[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == '{"command":"pwd"}'
+                )
+                assert response.text.endswith("data: [DONE]\n\n")
+            assert bridge.observed_request_ids == ["leased"]
+        assert len(calls) == 1 and calls[0]["stream"] is False
+
+    for protocol in ["chat", "anthropic"]:
+        asyncio.run(scenario(protocol))
+
+
+def test_responses_stream_tool_output_and_previous_response_keep_original_ids():
+    from openai import AsyncOpenAI
+
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            message = {"role": "assistant", "content": "done"}
+            if len(calls) == 1:
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command":"pwd"}'},
+                        }
+                    ],
+                }
+            return web.json_response(
+                {
+                    "id": f"leased-{len(calls)}",
+                    "model": "actual-model",
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                    "choices": [
+                        {"index": 0, "message": message, "finish_reason": "tool_calls" if len(calls) == 1 else "stop"}
+                    ],
+                }
+            )
+
+        async with model_server(model) as url, SessionBridge(request(url), "responses") as bridge:
+            async with AsyncOpenAI(base_url=bridge.url + "/v1", api_key=bridge.token, max_retries=0) as client:
+                stream = await client.responses.create(
+                    model="wrong",
+                    input="run pwd",
+                    stream=True,
+                    tools=[
+                        {
+                            "type": "function",
+                            "name": "bash",
+                            "description": "execute bash",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"command": {"type": "string"}},
+                                "required": ["command"],
+                            },
+                        }
+                    ],
+                )
+                events = [event async for event in stream]
+                response = events[-1].response
+                assert events[-1].type == "response.completed"
+                assert response.id == "leased-1" and response.output[0].call_id == "call-1"
+                assert response.output[0].arguments == '{"command":"pwd"}'
+                result = await client.responses.create(
+                    model="wrong",
+                    previous_response_id=response.id,
+                    input=[{"type": "function_call_output", "call_id": "call-1", "output": "/workspace"}],
+                )
+                assert result.id == "leased-2" and result.output_text == "done"
+            assert bridge.observed_request_ids == ["leased-1", "leased-2"]
+        assert calls[0]["messages"] == [{"role": "user", "content": "run pwd"}]
+        assert calls[1]["messages"][1]["tool_calls"][0]["id"] == "call-1"
+        assert calls[1]["messages"][2] == {"role": "tool", "tool_call_id": "call-1", "content": "/workspace"}
+        assert all(call["stream"] is False and call["max_tokens"] == 100 for call in calls)
+
+    asyncio.run(scenario())
+
+
+def test_responses_instructions_do_not_accumulate_or_leak_to_previous_response_continuations():
+    async def scenario():
+        calls = []
+
+        async def model(req):
+            calls.append(await req.json())
+            return web.json_response(
+                {
+                    "id": f"r{len(calls)}",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                }
+            )
+
+        async with model_server(model) as url, SessionBridge(request(url), "responses") as bridge:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                previous = None
+                for instruction in ("first", "second", None):
+                    body = {"input": "hi", "previous_response_id": previous}
+                    if instruction:
+                        body["instructions"] = instruction
+                    result = await client.post(
+                        bridge.url + "/v1/responses", json=body, headers={"Authorization": "Bearer " + bridge.token}
+                    )
+                    assert result.status_code == 200, result.text
+                    previous = result.json()["id"]
+        assert [message["content"] for message in calls[0]["messages"] if message["role"] == "system"] == ["first"]
+        assert [message["content"] for message in calls[1]["messages"] if message["role"] == "system"] == ["second"]
+        assert not any(message["role"] == "system" for message in calls[2]["messages"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("patch", "restore"),
+    [
+        ({"replace_all": False}, True),
+        ({"replace_all": True}, False),
+        ({"replace_all": 0}, False),
+        ({"replace_all": False, "new_string": "return 43"}, False),
+        ({"replace_all": False, "unexpected": "keep"}, False),
+    ],
+)
+def test_anthropic_replay_preserves_generated_tool_input_when_cli_fills_schema_defaults(patch, restore):
+    original = {
+        "type": "tool_use",
+        "id": "toolu_edit",
+        "name": "Edit",
+        "input": {"file_path": "example.py", "old_string": "return 41", "new_string": "return 42"},
+    }
+    thinking = {"type": "thinking", "thinking": "Edit the fixture.", "signature": "lmdeploy-local"}
+    tools = [
+        {
+            "name": "Edit",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_path", "old_string", "new_string"],
+                "properties": {"replace_all": {"type": "boolean", "default": False}},
+            },
+        }
+    ]
+
+    async def scenario():
+        requests = []
+
+        async def model(req):
+            requests.append(await req.json())
+            return web.json_response(
+                {
+                    "id": f"reply-{len(requests)}",
+                    "type": "message",
+                    "stop_reason": "tool_use" if len(requests) == 1 else "end_turn",
+                    "content": [thinking, original] if len(requests) == 1 else [{"type": "text", "text": "done"}],
+                }
+            )
+
+        async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+            first = {"role": "user", "content": "Fix the fixture."}
+            reply = await bridge.generate({"messages": [first], "tools": tools})
+            assert reply["content"] == [thinking, original]
+            echoed = {**original, "input": {**original["input"], **patch}}
+            result = {"type": "tool_result", "tool_use_id": original["id"], "content": "Edited."}
+            payload = {
+                "messages": [
+                    first,
+                    {"role": "assistant", "content": [thinking, echoed]},
+                    {"role": "user", "content": [result, {"type": "text", "text": "Check the edit."}]},
+                ],
+                "tools": tools,
+            }
+            await bridge.generate(payload)
+            await bridge.generate(payload)
+            for request_data in requests[1:]:
+                assert request_data["messages"][1]["content"] == [thinking, original if restore else echoed]
+                assert request_data["messages"][-1] == payload["messages"][-1]
+            assert payload["messages"][1]["content"] == [thinking, echoed]
 
     asyncio.run(scenario())
