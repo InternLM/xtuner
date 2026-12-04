@@ -1,7 +1,9 @@
+import asyncio
 import copy
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from functools import reduce
 from http import HTTPStatus
 from operator import add
@@ -9,14 +11,14 @@ from typing import Any, List, Optional
 
 import numpy as np
 import ray
-from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ConnectionTimeoutError, web
 
 from transformers import AutoTokenizer
 from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .request_gate import RequestGate, RequestLease, SettlementReceipt
+from .request_gate import FORWARD_TIMEOUT, PendingBackendError, RequestGate, RequestLease, SettlementReceipt
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -322,6 +324,7 @@ class SessionServer:
 
     supports_routed_experts_start_len: bool = False
     request_gate: RequestGate | None = None
+    defer_forward_timeouts: bool = False
 
     def __init__(
         self,
@@ -334,6 +337,7 @@ class SessionServer:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        defer_forward_timeouts: bool = False,
     ):
         self.worker_base_url = worker_base_url.rstrip("/")
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
@@ -343,6 +347,7 @@ class SessionServer:
         self.read_bufsize = read_bufsize
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
+        self.defer_forward_timeouts = defer_forward_timeouts
         # Cross-weight-update rollout servers are born closed: no request may observe version zero before the first publish.
         self.request_gate = (
             RequestGate(wait_timeout=cross_weight_update_rollout.wait_timeout, initially_open=False)
@@ -702,8 +707,30 @@ class SessionServer:
                 _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
-        async with self.request_gate.request(str(body["session_id"])) as lease:
-            return await self._forward_request(request, lease=lease)
+        try:
+            async with self.request_gate.request(str(body["session_id"])) as lease:
+                return await self._forward_request(request, lease=lease)
+        except PendingBackendError as exc:
+            return web.json_response(_error_payload(fmt, str(exc), 409), status=409)
+
+    @asynccontextmanager
+    async def _forwarding_client(self, lease: RequestLease | None):
+        timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
+        try:
+            async with ClientSession(read_bufsize=self.read_bufsize, timeout=timeout) as client:
+                yield client
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if lease is not None:
+                # The admitted POST cannot redirect or retry. A connector timeout precedes sending it.
+                if isinstance(exc, ConnectionTimeoutError):
+                    lease.settlement = SettlementReceipt(True, "not_started_connect_timeout")
+                elif self.defer_forward_timeouts:
+                    lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
+                get_logger().warning(
+                    f"request_forward_timeout id={lease.request_id} "
+                    f"outcome={lease.settlement.outcome if lease.settlement else 'unsettled'}"
+                )
+            raise
 
     async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
@@ -825,10 +852,15 @@ class SessionServer:
         )
 
         forward_start = time.perf_counter()
-        timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
-        async with ClientSession(read_bufsize=self.read_bufsize, timeout=timeout) as client:
+        # Only non-stream generation takes a lease, so this timeout scope owns
+        # upstream I/O and excludes downstream streaming and trace hooks.
+        async with self._forwarding_client(lease if not is_stream else None) as client:
             async with client.request(
-                method=request.method, url=target_url, headers=forward_headers, data=request_body
+                method=request.method,
+                url=target_url,
+                headers=forward_headers,
+                data=request_body,
+                allow_redirects=lease is None,
             ) as resp:
                 upstream_status = resp.status
                 is_success_response = HTTPStatus.OK <= upstream_status < HTTPStatus.MULTIPLE_CHOICES
@@ -1325,6 +1357,7 @@ class SessionServerActor:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        defer_forward_timeouts: bool = False,
     ):
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
@@ -1333,6 +1366,7 @@ class SessionServerActor:
         self.request_timeout = request_timeout
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
+        self.defer_forward_timeouts = defer_forward_timeouts
         self.cross_weight_update_rollout = cross_weight_update_rollout
         self.server: SessionServer | None = None
 
@@ -1353,6 +1387,7 @@ class SessionServerActor:
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
             cross_weight_update_rollout=self.cross_weight_update_rollout,
+            defer_forward_timeouts=self.defer_forward_timeouts,
         )
         await self.server.start()
         return self.server.url
@@ -1370,6 +1405,9 @@ class SessionServerActor:
 
     async def drain_requests(self, timeout: float) -> dict:
         return await self._gate().drain(timeout)
+
+    async def confirm_offload(self, epoch: int) -> None:
+        await self._gate().confirm_offload(epoch)
 
     async def install_request_version(self, epoch: int, model_step: int) -> None:
         await self._gate().install_version(epoch, model_step)

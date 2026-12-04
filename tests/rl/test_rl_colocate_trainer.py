@@ -232,23 +232,27 @@ class TestRLColocateTrainer(unittest.TestCase):
     def test_fit_does_not_onload_train_when_rollout_training_barrier_fails(self):
         # 验证共卡训练进入训练前必须先通过 rollout phase-switch barrier；
         # 失败时不能 onload 训练。
+        agent_loop = _build_fake_agent_loop()
+
         async def _produce_batch(batch_size, train_step, *, model_step, **kwargs):
-            return ProduceBatchResult(rollout_states=[[_FakeRolloutState(train_step)]])
+            group = await agent_loop.generate_group([_FakeRolloutState(train_step)], model_step=model_step)
+            return ProduceBatchResult(rollout_states=[group])
 
-        trainer = self._make_trainer(SimpleNamespace(produce_batch=_produce_batch, close=AsyncMock()))
-        trainer.rollout_controller.shutdown_inactive_workers.remote.side_effect = RuntimeError(
-            "inactive rollout workers after recovery"
-        )
+        for operation in ("shutdown_inactive_workers", "offload"):
+            with self.subTest(operation=operation):
+                trainer = self._make_trainer(SimpleNamespace(produce_batch=_produce_batch, close=AsyncMock()))
+                getattr(trainer.rollout_controller, operation).remote.side_effect = RuntimeError(operation)
 
-        with patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj):
-            with self.assertRaisesRegex(RuntimeError, "inactive rollout workers"):
-                trainer.fit()
+                with (
+                    patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj),
+                    self.assertRaisesRegex(RuntimeError, operation),
+                ):
+                    trainer.fit()
 
-        trainer.rollout_controller.shutdown_inactive_workers.remote.assert_called_once_with()
-        trainer.rollout_controller.offload.remote.assert_not_called()
-        trainer.train_controller.onload.assert_not_called()
-        trainer.train_controller.fit.assert_not_called()
-        self.assertEqual(trainer._cur_step, 0)
+                trainer.train_controller.onload.assert_not_called()
+                trainer.train_controller.fit.assert_not_called()
+                trainer.train_controller.weight_update.assert_not_called()
+                self.assertEqual(trainer._cur_step, 0)
 
     def test_fit_uses_sync_interval_and_passes_rollout_model_step(self):
         # 验证 rollout 看到的是按 sync interval 推进后的 model_step。
