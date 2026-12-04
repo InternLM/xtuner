@@ -16,7 +16,7 @@ export FLASHMLA_URL=https://github.com/deepseek-ai/FlashMLA@9241ae3ef9bac614dd25
 
 export TORCH_VERSION=${TORCH_VERSION:-"2.9.1"}
 # export LMDEPLOY_VERSION="${LMDEPLOY_VERSION:-0.18.0}"
-export LMDEPLOY_URL="${LMDEPLOY_URL:-https://github.com/InternLM/lmdeploy@cb3e021a49d059c4c57b2a4606d6e84e563a3881}"
+export LMDEPLOY_URL="${LMDEPLOY_URL:-https://github.com/InternLM/lmdeploy@d9585066de8c4b7cb1783e132bcff8595e6ac826}"
 export PPA_SOURCE="https://mirrors.aliyun.com"
 export DEFAULT_PYPI_URL=${DEFAULT_PYPI_URL:-"https://mirrors.aliyun.com/pypi/simple"}
 # mirror https://download.pytorch.org/whl
