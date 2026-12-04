@@ -330,3 +330,43 @@ def find_error_original_task(task_error: BaseException | None, *, seen_by_caller
     if seen_by_caller and isinstance(task_error, Exception):
         return None
     return task_error
+
+
+def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
+    """Run the training owner to completion before the CLI can disconnect Ray.
+
+    Signal callbacks cancel only the main task, once. Cancelling every asyncio
+    task would also cancel shielded ObjectRef waiters and abandon remote finally.
+    """
+    import signal
+
+    interrupted: int | None = None
+
+    async def run() -> T:
+        nonlocal interrupted
+        loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        assert owner is not None
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        def cancel(signum: int) -> None:
+            nonlocal interrupted
+            if interrupted is None:
+                interrupted = signum
+                owner.cancel()
+
+        for sig in previous:
+            loop.add_signal_handler(sig, cancel, sig)
+        try:
+            return await coro
+        finally:
+            for sig, handler in previous.items():
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, handler)
+
+    try:
+        return asyncio.run(run())
+    except asyncio.CancelledError:
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted) from None
+        raise
