@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 import re
@@ -12,11 +13,21 @@ import ray
 from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, web
 
 from transformers import AutoTokenizer
+from xtuner.v1.data_proto.payload_ref import contains_routed_experts_ref
 from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .request_gate import RequestGate, RequestLease, SettlementReceipt
+from .storage import (
+    PayloadStore,
+    PayloadStoreConfig,
+    RayPayloadStore,
+    async_release_payload_lease,
+    async_retain_payload_lease,
+    configure_lease_manager,
+    create_payload_store,
+)
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -322,6 +333,7 @@ class SessionServer:
 
     supports_routed_experts_start_len: bool = False
     request_gate: RequestGate | None = None
+    payload_store: PayloadStore | None = None
 
     def __init__(
         self,
@@ -334,6 +346,8 @@ class SessionServer:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        payload_store_config: PayloadStoreConfig | None = None,
+        payload_store: PayloadStore | None = None,
     ):
         self.worker_base_url = worker_base_url.rstrip("/")
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
@@ -349,6 +363,18 @@ class SessionServer:
             if cross_weight_update_rollout is not None
             else None
         )
+        self.payload_store_config = payload_store_config
+        if payload_store is not None:
+            self.payload_store = payload_store
+        elif payload_store_config is not None:
+            self.payload_store = create_payload_store(
+                payload_store_config,
+                contribute_segment=True,
+            )
+            if payload_store_config.backend == "mooncake":
+                configure_lease_manager(payload_store_config)
+        else:
+            self.payload_store = RayPayloadStore()
         self.store = get_store()
         self.stop_word = self.tokenizer.eos_token or ""
 
@@ -476,6 +502,55 @@ class SessionServer:
 
         return worker_req
 
+    def _get_payload_store(self) -> PayloadStore:
+        store = getattr(self, "payload_store", None)
+        if store is None:
+            store = RayPayloadStore()
+            self.payload_store = store
+        return store
+
+    async def _put_routed_experts(
+        self,
+        array: np.ndarray,
+        *,
+        key: str,
+        session_id: str,
+        request_id: str,
+    ) -> Any:
+        store = self._get_payload_store()
+        if getattr(store, "backend", "ray") == "mooncake":
+            return await asyncio.to_thread(
+                store.put,
+                array,
+                key=key,
+                session_id=session_id,
+                request_id=request_id,
+            )
+        return store.put(array, key=key, session_id=session_id, request_id=request_id)
+
+    async def _rollback_uncommitted_refs(self, uncommitted_refs: list[Any], *, session_id: str) -> None:
+        if not uncommitted_refs:
+            return
+        store = self._get_payload_store()
+        external_refs = [ref for ref in uncommitted_refs if contains_routed_experts_ref(ref)]
+        if external_refs:
+            try:
+                await async_release_payload_lease(
+                    external_refs,
+                    owner_id=f"trace:{session_id}",
+                    store=store,
+                )
+            except Exception as exc:
+                get_logger().warning(
+                    f"Failed to rollback external routed_experts refs for session {session_id}: {exc}"
+                )
+        for ref in uncommitted_refs:
+            if isinstance(ref, ray.ObjectRef):
+                try:
+                    store.release(ref)
+                except Exception as exc:
+                    get_logger().warning(f"Failed to rollback Ray routed_experts ref for session {session_id}: {exc}")
+
     async def on_response(
         self,
         worker_resp: dict,
@@ -576,74 +651,99 @@ class SessionServer:
         prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
         delta_len = len(delta_ids)
 
-        delta_expert: Any = None
-        response_expert: Any = None
-        if raw_routed_expert is not None:
-            raw_routed_expert = await self._decode_routed_experts(raw_routed_expert)
-            expected_len = (
-                routed_expert_row_count(prefix_len + delta_len + len(output_token_ids)) - routed_experts_start_len
-            )
-            if len(raw_routed_expert) != expected_len:
-                raise ValueError("R3 response length does not match the requested offset")
-            if routed_experts_start_len:
-                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
-                    node.value.expert_key is not None for node in prefix_nodes
-                ):
-                    raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
-                route_base = 0
-            else:
-                route_base = prefix_len
-            if not routed_experts_start_len and len(raw_routed_expert) > 0:
-                num_layers = raw_routed_expert.shape[1]
-                topk_experts = raw_routed_expert.shape[2]
-                dummy_expert = np.full((1, num_layers, topk_experts), 0, dtype=raw_routed_expert.dtype)
-                raw_routed_expert = np.concatenate([dummy_expert, raw_routed_expert], axis=0)
-            if delta_len > 0:
-                delta_expert = ray.put(raw_routed_expert[route_base : route_base + delta_len])
-            response_expert = ray.put(raw_routed_expert[route_base + delta_len :])
-        elif self.enable_return_routed_experts and (
-            lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)
-        ):
-            raise RuntimeError(
-                "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
-                " The upstream worker may encounter an LLM call error."
-            )
-
-        # Single-phase write: nodes are persisted only now, already carrying their
-        # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
-        # raise above runs before any write, so a dropped turn leaves nothing
-        # half-written in the store (and no orphan placeholder to clean up).
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
-        if delta_ids:
+        req_tag = request_id or "turn"
+
+        delta_expert: Any = None
+        response_expert: Any = None
+        uncommitted_refs: list[Any] = []
+        try:
+            if raw_routed_expert is not None:
+                raw_routed_expert = await self._decode_routed_experts(raw_routed_expert)
+                expected_len = (
+                    routed_expert_row_count(prefix_len + delta_len + len(output_token_ids)) - routed_experts_start_len
+                )
+                if len(raw_routed_expert) != expected_len:
+                    raise ValueError("R3 response length does not match the requested offset")
+                if routed_experts_start_len:
+                    if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
+                        node.value.expert_key is not None for node in prefix_nodes
+                    ):
+                        raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+                    route_base = 0
+                else:
+                    route_base = prefix_len
+                if not routed_experts_start_len and len(raw_routed_expert) > 0:
+                    num_layers = raw_routed_expert.shape[1]
+                    topk_experts = raw_routed_expert.shape[2]
+                    dummy_expert = np.full((1, num_layers, topk_experts), 0, dtype=raw_routed_expert.dtype)
+                    raw_routed_expert = np.concatenate([dummy_expert, raw_routed_expert], axis=0)
+                if delta_len > 0:
+                    delta_expert = await self._put_routed_experts(
+                        raw_routed_expert[route_base : route_base + delta_len],
+                        key=f"{session_id}/{req_tag}/delta",
+                        session_id=str(session_id),
+                        request_id=str(request_id or ""),
+                    )
+                    uncommitted_refs.append(delta_expert)
+                response_expert = await self._put_routed_experts(
+                    raw_routed_expert[route_base + delta_len :],
+                    key=f"{session_id}/{req_tag}/response",
+                    session_id=str(session_id),
+                    request_id=str(request_id or ""),
+                )
+                uncommitted_refs.append(response_expert)
+                if contains_routed_experts_ref(uncommitted_refs):
+                    await async_retain_payload_lease(uncommitted_refs, owner_id=f"trace:{session_id}")
+            elif self.enable_return_routed_experts and (
+                lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)
+            ):
+                raise RuntimeError(
+                    "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
+                    " The upstream worker may encounter an LLM call error."
+                )
+
+            # Single-phase write: nodes are persisted only now, already carrying their
+            # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
+            # raise above runs before any write, so a dropped turn leaves nothing
+            # half-written in the store (and no orphan placeholder to clean up).
+            if delta_ids:
+                await self.store.insert.remote(
+                    session_id,
+                    key=old_prompt,
+                    value=TokenizedSegment(
+                        text=delta_text,
+                        token_ids=delta_ids,
+                        expert_key=delta_expert,
+                        request_id=request_id,
+                        model_step=model_step,
+                        routed_experts_shared=lease is not None,
+                    ),
+                )
+                if delta_expert is not None and delta_expert in uncommitted_refs:
+                    uncommitted_refs.remove(delta_expert)
             await self.store.insert.remote(
                 session_id,
-                key=old_prompt,
+                key=new_prompt,
                 value=TokenizedSegment(
-                    text=delta_text,
-                    token_ids=delta_ids,
-                    expert_key=delta_expert,
+                    text=new_prompt[len(old_prompt) :],
+                    token_ids=output_token_ids,
+                    logprobs=output_logprobs,
+                    labels=output_token_ids,
+                    expert_key=response_expert,
+                    tool_call_count=len(assistant_msg.get("tool_calls") or []),
                     request_id=request_id,
                     model_step=model_step,
                     routed_experts_shared=lease is not None,
+                    length=len(output_token_ids),
                 ),
             )
-        await self.store.insert.remote(
-            session_id,
-            key=new_prompt,
-            value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
-                token_ids=output_token_ids,
-                logprobs=output_logprobs,
-                labels=output_token_ids,
-                expert_key=response_expert,
-                tool_call_count=len(assistant_msg.get("tool_calls") or []),
-                request_id=request_id,
-                model_step=model_step,
-                routed_experts_shared=lease is not None,
-                length=len(output_token_ids),
-            ),
-        )
+            if response_expert is not None and response_expert in uncommitted_refs:
+                uncommitted_refs.remove(response_expert)
+        except Exception:
+            await self._rollback_uncommitted_refs(uncommitted_refs, session_id=str(session_id))
+            raise
 
         return worker_resp
 
@@ -670,6 +770,8 @@ class SessionServer:
         """Cleanly stop the SessionServer application."""
         if self._runner:
             await self._runner.cleanup()
+        if self.payload_store is not None:
+            self.payload_store.close()
         self._site = None
         self._runner = None
         self._app = None
@@ -1325,6 +1427,7 @@ class SessionServerActor:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        payload_store_config: PayloadStoreConfig | None = None,
     ):
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
@@ -1334,6 +1437,7 @@ class SessionServerActor:
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.cross_weight_update_rollout = cross_weight_update_rollout
+        self.payload_store_config = payload_store_config
         self.server: SessionServer | None = None
 
     @property
@@ -1353,6 +1457,7 @@ class SessionServerActor:
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
             cross_weight_update_rollout=self.cross_weight_update_rollout,
+            payload_store_config=self.payload_store_config,
         )
         await self.server.start()
         return self.server.url

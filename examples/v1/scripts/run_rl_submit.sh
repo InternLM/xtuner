@@ -83,6 +83,86 @@ expected_accelerator_count=$((node_count * ACCELERATOR_PER_NODE))
 expected_accelerator_count=${XTUNER_RL_NUM_WORKERS:-$expected_accelerator_count}
 export XTUNER_RL_NUM_WORKERS=${expected_accelerator_count}
 
+XTUNER_PAYLOAD_STORE_BACKEND=${XTUNER_PAYLOAD_STORE_BACKEND:-"ray"}
+payload_backend_lower=$(echo "$XTUNER_PAYLOAD_STORE_BACKEND" | tr '[:upper:]' '[:lower:]')
+if [ "$payload_backend_lower" != "ray" ] && [ "$payload_backend_lower" != "mooncake" ]; then
+  echo "Error: XTUNER_PAYLOAD_STORE_BACKEND must be either 'ray' or 'mooncake', got '$XTUNER_PAYLOAD_STORE_BACKEND'!"
+  exit 1
+fi
+export XTUNER_PAYLOAD_STORE_BACKEND="$payload_backend_lower"
+XTUNER_OFFLOAD_MULTIMODAL=${XTUNER_OFFLOAD_MULTIMODAL:-"1"}
+XTUNER_OFFLOAD_TRAJECTORY=${XTUNER_OFFLOAD_TRAJECTORY:-"1"}
+MOONCAKE_PROTOCOL=${MOONCAKE_PROTOCOL:-""}
+MOONCAKE_GLOBAL_SEGMENT_SIZE=${MOONCAKE_GLOBAL_SEGMENT_SIZE:-""}
+MOONCAKE_LOCAL_BUFFER_SIZE=${MOONCAKE_LOCAL_BUFFER_SIZE:-""}
+MOONCAKE_REPLICA_NUM=${MOONCAKE_REPLICA_NUM:-""}
+MOONCAKE_CHUNK_BYTES=${MOONCAKE_CHUNK_BYTES:-""}
+MOONCAKE_TE_META_DATA_SERVER=${MOONCAKE_TE_META_DATA_SERVER:-""}
+MOONCAKE_KEY_PREFIX=${MOONCAKE_KEY_PREFIX:-""}
+
+if [ "$XTUNER_PAYLOAD_STORE_BACKEND" = "mooncake" ]; then
+  export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,${RAY_MASTER_ADDR}"
+  export no_proxy="${NO_PROXY}"
+  if [ -z "${MOONCAKE_MASTER:-}" ]; then
+    MOONCAKE_START_MASTER=${MOONCAKE_START_MASTER:-1}
+    MOONCAKE_MASTER_PORT=${MOONCAKE_MASTER_PORT:-50051}
+    MOONCAKE_METRICS_PORT=${MOONCAKE_METRICS_PORT:-50052}
+    export MOONCAKE_MASTER="${RAY_MASTER_ADDR}:${MOONCAKE_MASTER_PORT}"
+  else
+    MOONCAKE_START_MASTER=${MOONCAKE_START_MASTER:-0}
+    export MOONCAKE_MASTER
+  fi
+
+  if [ "$RAY_RANK" -eq 0 ] && [ "$MOONCAKE_START_MASTER" = "1" ]; then
+    if ! command -v mooncake_master >/dev/null 2>&1; then
+      echo "Error: mooncake_master binary not found on PATH while XTUNER_PAYLOAD_STORE_BACKEND=mooncake!"
+      exit 1
+    fi
+    MOONCAKE_LOG_FILE="${WORK_DIR}/mooncake_master_${current_time}.log"
+    mooncake_master \
+      --rpc_port "${MOONCAKE_MASTER_PORT}" \
+      --metrics_port "${MOONCAKE_METRICS_PORT}" \
+      --default_kv_lease_ttl "${MOONCAKE_KV_LEASE_TTL:-3600s}" \
+      --default_kv_soft_pin_ttl "${MOONCAKE_KV_SOFT_PIN_TTL:-3600s}" \
+      >"${MOONCAKE_LOG_FILE}" 2>&1 &
+    MOONCAKE_MASTER_PID=$!
+    _cleanup_mooncake_master() {
+      if [ -n "${MOONCAKE_MASTER_PID:-}" ] && kill -0 "${MOONCAKE_MASTER_PID}" 2>/dev/null; then
+        kill "${MOONCAKE_MASTER_PID}" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+          if ! kill -0 "${MOONCAKE_MASTER_PID}" 2>/dev/null; then
+            break
+          fi
+          sleep 0.2
+        done
+        kill -9 "${MOONCAKE_MASTER_PID}" 2>/dev/null || true
+      fi
+    }
+    trap _cleanup_mooncake_master EXIT
+    mooncake_ready=0
+    for _ in $(seq 1 30); do
+      if ! kill -0 "${MOONCAKE_MASTER_PID}" 2>/dev/null; then
+        echo "Error: mooncake_master exited prematurely. Log (${MOONCAKE_LOG_FILE}):"
+        cat "${MOONCAKE_LOG_FILE}" || true
+        exit 1
+      fi
+      if python -c "import os, socket; host, port = os.environ['MOONCAKE_MASTER'].rsplit(':', 1); s = socket.create_connection((host, int(port)), timeout=1.0); s.close()" 2>/dev/null; then
+        mooncake_ready=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$mooncake_ready" -ne 1 ]; then
+      echo "Error: Timed out waiting for mooncake_master at ${MOONCAKE_MASTER}. Log (${MOONCAKE_LOG_FILE}):"
+      cat "${MOONCAKE_LOG_FILE}" || true
+      exit 1
+    fi
+    echo "Mooncake master ready at ${MOONCAKE_MASTER} (log: ${MOONCAKE_LOG_FILE})"
+  fi
+else
+  MOONCAKE_MASTER=${MOONCAKE_MASTER:-""}
+fi
+
 if [ "$RAY_RANK" -eq 0 ]; then
   rm -rf /tmp/ray_log
   RAY_LOG_DIR="${WORK_DIR}/ray_${current_time}"
@@ -156,7 +236,18 @@ if [ "$RAY_RANK" -eq 0 ]; then
     "XTUNER_RL_NUM_WORKERS": "${XTUNER_RL_NUM_WORKERS}",
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
     "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
-    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "False"
+    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "False",
+    "XTUNER_PAYLOAD_STORE_BACKEND": "${XTUNER_PAYLOAD_STORE_BACKEND}",
+    "XTUNER_OFFLOAD_MULTIMODAL": "${XTUNER_OFFLOAD_MULTIMODAL}",
+    "XTUNER_OFFLOAD_TRAJECTORY": "${XTUNER_OFFLOAD_TRAJECTORY}",
+    "MOONCAKE_MASTER": "${MOONCAKE_MASTER}",
+    "MOONCAKE_PROTOCOL": "${MOONCAKE_PROTOCOL}",
+    "MOONCAKE_GLOBAL_SEGMENT_SIZE": "${MOONCAKE_GLOBAL_SEGMENT_SIZE}",
+    "MOONCAKE_LOCAL_BUFFER_SIZE": "${MOONCAKE_LOCAL_BUFFER_SIZE}",
+    "MOONCAKE_REPLICA_NUM": "${MOONCAKE_REPLICA_NUM}",
+    "MOONCAKE_CHUNK_BYTES": "${MOONCAKE_CHUNK_BYTES}",
+    "MOONCAKE_TE_META_DATA_SERVER": "${MOONCAKE_TE_META_DATA_SERVER}",
+    "MOONCAKE_KEY_PREFIX": "${MOONCAKE_KEY_PREFIX}"
   }
 }
 EOF_JSON

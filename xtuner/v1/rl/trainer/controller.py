@@ -13,6 +13,7 @@ from xtuner.v1.rl.advantage.base import AdvantageEstimator, TokenAdvantageEstima
 from xtuner.v1.rl.advantage.gae import session_token_targets
 from xtuner.v1.rl.advantage.stats import TokenStats
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.profile import timer
@@ -25,6 +26,14 @@ if TYPE_CHECKING:
     from xtuner.v1.rl.advantage.base import AdvantageEstimator
 
 TRAIN_RAY_GET_TIMEOUT = os.getenv("XTUNER_TRAIN_RAY_GET_TIMEOUT", 5 * 3600)  # default 5 hours
+
+
+def _resolve_state_labels(state: RolloutState) -> list[int] | None:
+    if state.labels is not None:
+        return state.labels
+    if state.trajectory_ref is not None:
+        return hydrate_rollout_state_trajectory(state, inplace=False).labels
+    return None
 
 
 class _GroupRewardInfo(TypedDict):
@@ -248,7 +257,7 @@ class TrainingController:
                 if advantage is None:
                     continue
                 if isinstance(advantage, list):
-                    labels = state.labels
+                    labels = _resolve_state_labels(state)
                     assert labels is not None
                     advantages_list.extend(value for value, label in zip(advantage, labels[1:]) if label != -100)
                 else:
@@ -489,7 +498,7 @@ class TrainingController:
         )
         return TokenStats.merge(
             [
-                TokenStats.from_masked(advantage, torch.tensor(state.labels or [])[1:].ne(-100))
+                TokenStats.from_masked(advantage, torch.tensor(_resolve_state_labels(state) or [])[1:].ne(-100))
                 for state, advantage in zip(prepared["rollout_items"], advantages)
             ]
         )

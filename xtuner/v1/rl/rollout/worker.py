@@ -10,17 +10,20 @@ from abc import abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Mapping, Optional, Union, cast
+from uuid import uuid4
 
 import httpx
+import numpy as np
 import ray
 import requests  # type: ignore[import-untyped]
 from cyclopts import Group, Parameter
 from packaging.version import Version
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from typing_extensions import Annotated
 
 from transformers import AutoTokenizer
+from xtuner.v1.data_proto.payload_ref import PayloadRef
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     SampleParams,
@@ -47,7 +50,20 @@ from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT
 from .rollout_topology import RolloutTopology, ServerLaunchSpec
 from .session_server import SessionServerActor
-from .utils import PartialRolloutHandler, merge_incremental_routed_experts, routed_expert_row_count
+from .storage import (
+    PayloadStore,
+    PayloadStoreConfig,
+    async_retain_payload_lease,
+    configure_lease_manager,
+    create_payload_store,
+)
+from .utils import (
+    PartialRolloutHandler,
+    _release_routed_experts_ref,
+    _store_routed_experts,
+    merge_incremental_routed_experts,
+    routed_expert_row_count,
+)
 
 
 if TYPE_CHECKING:
@@ -320,6 +336,13 @@ class RolloutConfig(BaseModel):
             help="Whether to enable returning routed experts for the rollout worker.",
         ),
     ] = False
+    payload_store: Annotated[
+        PayloadStoreConfig,
+        Parameter(
+            group=infer_group,
+            help="Storage backend configuration for rollout routed experts (Ray or Mooncake).",
+        ),
+    ] = Field(default_factory=PayloadStoreConfig)
     launch_server_method: Annotated[
         Literal["ray", "multiprocessing"],
         Parameter(
@@ -613,6 +636,7 @@ class RolloutWorker(SingleAcceleratorWorker):
     """
 
     supports_routed_experts_start_len: bool = False
+    payload_store: PayloadStore | None = None
 
     def __init__(
         self,
@@ -665,7 +689,13 @@ class RolloutWorker(SingleAcceleratorWorker):
         self.eos_token: List[int] = [eos_token] if isinstance(eos_token, int) else eos_token
         self.receive_abort_request = threading.Event()
         self.serverl_url: str = ""
-        self.partial_rollout_handler = PartialRolloutHandler()
+        self.payload_store = create_payload_store(
+            self.config.payload_store,
+            contribute_segment=True,
+        )
+        if self.config.payload_store.backend == "mooncake":
+            configure_lease_manager(self.config.payload_store)
+        self.partial_rollout_handler = PartialRolloutHandler(payload_store=self.payload_store)
         self.enable_partial_rollout: bool = False
 
     @classmethod
@@ -746,6 +776,8 @@ class RolloutWorker(SingleAcceleratorWorker):
         """Shut down the worker, its server task, and any child processes."""
         if stop_session_server:
             self._stop_session_server()
+        if getattr(self, "payload_store", None) is not None:
+            cast(PayloadStore, self.payload_store).close()
 
         if self.server_task is not None:
             server_task = self.server_task
@@ -848,6 +880,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,
+                payload_store_config=self.config.payload_store,
             )
         )
         self.session_server_url = ray.get(
@@ -1299,11 +1332,18 @@ class RolloutWorker(SingleAcceleratorWorker):
         Returns:
             RolloutState: Updated sample with complete retained routing history.
         """
+        store = getattr(self, "payload_store", None)
         if routed_experts_start_len and not response_ids:
             # A non-partial empty abort restarts from the original prompt.
             for ref in (rollout_state.routed_experts, routed_experts):
                 if isinstance(ref, ray.ObjectRef):
                     free_object_refs([ref])
+                else:
+                    await _release_routed_experts_ref(
+                        ref,
+                        payload_store=store,
+                        lease_owner=rollout_state.routed_experts_lease_owner,
+                    )
             routed_experts = None
         else:
             routed_experts = await merge_incremental_routed_experts(
@@ -1311,7 +1351,17 @@ class RolloutWorker(SingleAcceleratorWorker):
                 routed_experts,
                 start_len=routed_experts_start_len,
                 total_len=routed_expert_row_count(meta["prompt_tokens"] + meta["completion_tokens"]),
+                payload_store=store,
+                lease_owner=rollout_state.routed_experts_lease_owner,
+                key=f"rollout/{rollout_state.rollout_id or 'na'}",
             )
+            if isinstance(routed_experts, PayloadRef):
+                if not rollout_state.routed_experts_lease_owner:
+                    rollout_state.routed_experts_lease_owner = f"state:{uuid4().hex}"
+                await async_retain_payload_lease(
+                    [routed_experts],
+                    owner_id=rollout_state.routed_experts_lease_owner,
+                )
         rollout_state.extra_fields.pop("_r3_retained_num_rows", None)
         if routed_experts is not None:
             rollout_state.extra_fields["_r3_retained_num_rows"] = routed_expert_row_count(
@@ -1377,8 +1427,20 @@ class RolloutWorker(SingleAcceleratorWorker):
                     routed_experts = response["meta_info"]["routed_experts"]  # token[layer[expert]]
                     if routed_experts is not None:
                         routed_experts = await self._decode_routed_experts(routed_experts)
-                        if not isinstance(routed_experts, ray.ObjectRef):
-                            routed_experts = ray.put(routed_experts)
+                        store = getattr(self, "payload_store", None)
+                        if not isinstance(routed_experts, (ray.ObjectRef, PayloadRef)):
+                            routed_experts = await _store_routed_experts(
+                                np.asarray(routed_experts),
+                                payload_store=store,
+                                key=f"rollout/{uid}",
+                            )
+                        if isinstance(routed_experts, PayloadRef):
+                            if not rollout_state.routed_experts_lease_owner:
+                                rollout_state.routed_experts_lease_owner = f"state:{uuid4().hex}"
+                            await async_retain_payload_lease(
+                                [routed_experts],
+                                owner_id=rollout_state.routed_experts_lease_owner,
+                            )
 
                 # 获取 status
                 rollout_status = update_status_from_finish_reason(finish_reason)

@@ -11,6 +11,11 @@ from typing_extensions import NotRequired, Self, TypedDict
 # ====================================
 # ====== DataFlow 数据流 ==============
 # ====================================
+from xtuner.v1.data_proto.payload_ref import (
+    PayloadRef,
+    iter_external_refs,
+    iter_routed_experts_refs,
+)
 from xtuner.v1.data_proto.utils import calculate_seq_staleness
 from xtuner.v1.utils.logger import get_logger
 
@@ -61,10 +66,10 @@ class Status(Enum):
 
 class MultimodalInfo(TypedDict):
     # 使用TypedDict给出pixel_values的类型提示
-    pixel_values: NotRequired[np.ndarray | RayObjectRef | None]
+    pixel_values: NotRequired[np.ndarray | RayObjectRef | PayloadRef | None]
     image_grid_thw: NotRequired[np.ndarray | None]
     num_img_tokens: NotRequired[list[int]]
-    pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
+    pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | PayloadRef | None]
     video_grid_thw: NotRequired[np.ndarray | None]
     mm_token_type_ids: NotRequired[np.ndarray | None]
 
@@ -167,9 +172,15 @@ class RolloutState(BaseModel):
     response_ids: list[int] | None = None
     logprobs: list[float] | None = None
     teacher_targets: TeacherTargets | None = None
-    routed_experts: np.ndarray | RayObjectRef | list[RayObjectRef] | None = None
+    routed_experts: np.ndarray | RayObjectRef | PayloadRef | list[RayObjectRef | PayloadRef] | None = None
     # request-aware trace refs are shared with sibling segments; cleanup detaches instead of freeing them.
     routed_experts_shared: bool = False
+    routed_experts_lease_owner: str | None = None
+    mm_lease_owner: str | None = None
+    trajectory_ref: PayloadRef | None = None
+    trajectory_lease_owner: str | None = None
+    min_response_model_step: int | None = None
+    deferred_response_mask: list[bool] | None = None
     finish_reason: str | None = None
     # response_model_steps：记录 response_ids 中每个 token 来自哪个 model_step，与 response_ids 长度相同。
     # 环境/工具等非模型生成位沿用所在 rollout cycle 的 model_step 占位（勿填 0，避免污染 min() 语义）。
@@ -224,6 +235,9 @@ class RolloutState(BaseModel):
         self.labels = target_labels
         self.logprobs = full_logprobs
         self.num_tokens = len(ids) - 1
+        self.deferred_response_mask = None
+        if self.response_model_steps:
+            self.min_response_model_step = min(self.response_model_steps)
         self.train_meta = meta
 
     def apply_response_mask(self, effective_mask: list[bool]) -> None:
@@ -238,8 +252,20 @@ class RolloutState(BaseModel):
         Returns:
             None
         """
-        if self.labels is None or self.train_meta is None:
+        if self.train_meta is None:
             raise ValueError("Training fields must be published before applying a response mask")
+        if self.labels is None:
+            if self.trajectory_ref is None:
+                raise ValueError("Training fields must be published before applying a response mask")
+            if len(effective_mask) != self.train_meta.response_length:
+                raise ValueError("Response mask must align with response_ids")
+            if self.deferred_response_mask is not None and len(self.deferred_response_mask) == len(effective_mask):
+                merged_mask = [prev and bool(cur) for prev, cur in zip(self.deferred_response_mask, effective_mask)]
+            else:
+                merged_mask = [bool(keep) for keep in effective_mask]
+            self.deferred_response_mask = merged_mask
+            self.train_meta = replace(self.train_meta, supervised_tokens=sum(1 for keep in merged_mask if keep))
+            return
         if len(effective_mask) != len(self.response_ids or []):
             raise ValueError("Response mask must align with response_ids")
         labels = list(self.labels)
@@ -260,7 +286,20 @@ class RolloutState(BaseModel):
         Returns:
             None
         """
+        if self.trajectory_ref is not None and self.prompt_ids is None:
+            from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
+
+            try:
+                hydrated = hydrate_rollout_state_trajectory(self, inplace=False)
+                self.prompt_ids = hydrated.prompt_ids
+                if hydrated.mm_info is not None:
+                    self.mm_info = hydrated.mm_info
+            except Exception as exc:
+                logger.warning(f"Failed to recover prompt context from trajectory_ref during reset_response: {exc}")
+
         routed_experts = self.routed_experts
+        _release_state_external_routed_experts(self)
+        _release_state_external_trajectory(self)
         if routed_experts is not None and not self.routed_experts_shared:
             from ray import ObjectRef
 
@@ -271,6 +310,11 @@ class RolloutState(BaseModel):
         # Shared refs are owned by sibling segments too; detach only and let Ray reference counting release them.
         self.routed_experts = None
         self.routed_experts_shared = False
+        self.routed_experts_lease_owner = None
+        self.trajectory_ref = None
+        self.trajectory_lease_owner = None
+        self.min_response_model_step = None
+        self.deferred_response_mask = None
         prompt_ids = self.prompt_ids
         self.tokens = list(prompt_ids) if prompt_ids is not None else None
         self.response = ""
@@ -297,6 +341,14 @@ class RolloutState(BaseModel):
         Returns:
             None
         """
+        if self.trajectory_ref is not None and self.input_ids is None:
+            if self.num_tokens is None or self.num_tokens < 1 or self.train_meta is None:
+                raise ValueError("Externalized training state must keep num_tokens and train_meta")
+            if self.trajectory_ref.kind != "trajectory":
+                raise ValueError(f"Expected trajectory PayloadRef, got kind={self.trajectory_ref.kind!r}")
+            if self.train_meta.has_routed_experts != (self.routed_experts is not None):
+                raise ValueError("Training metadata has_routed_experts is inconsistent with routed_experts")
+            return
         if self.input_ids is None or self.labels is None or self.train_meta is None:
             raise ValueError("Training input_ids, labels and train_meta must be present")
         expected = self._build_train_meta(
@@ -350,10 +402,48 @@ class RolloutState(BaseModel):
         )
 
 
+def _release_external_owner_or_refs(refs: list[Any], owner_id: str | None, fallback_owner: str | None = None) -> None:
+    if not refs and not owner_id:
+        return
+    from xtuner.v1.rl.rollout.storage import release_payload_lease, release_payload_owner
+
+    if owner_id:
+        release_payload_owner(owner_id)
+    elif refs and fallback_owner:
+        release_payload_lease(refs, owner_id=fallback_owner)
+
+
+def _release_state_external_routed_experts(rollout_state: RolloutState) -> None:
+    """Release lease-managed external ``PayloadRef`` ownership for a state."""
+    external_refs = iter_routed_experts_refs(rollout_state.routed_experts)
+    fallback = f"rollout:{rollout_state.rollout_id}" if rollout_state.rollout_id is not None else None
+    _release_external_owner_or_refs(external_refs, rollout_state.routed_experts_lease_owner, fallback)
+
+
+def _release_state_external_trajectory(rollout_state: RolloutState) -> None:
+    """Release lease-managed external trajectory bundle ownership for a state."""
+    external_refs = iter_external_refs(rollout_state.trajectory_ref)
+    _release_external_owner_or_refs(external_refs, rollout_state.trajectory_lease_owner)
+
+
+def _release_state_external_mm(rollout_state: RolloutState) -> None:
+    """Release lease-managed external multimodal pixel ownership for a state."""
+    external_refs = iter_external_refs(rollout_state.mm_info)
+    fallback = f"rollout:{rollout_state.rollout_id}" if rollout_state.rollout_id is not None else None
+    _release_external_owner_or_refs(external_refs, rollout_state.mm_lease_owner, fallback)
+
+
 def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     from ray import ObjectRef
 
     from xtuner.v1.rl.utils.ray_utils import free_object_refs
+
+    _release_state_external_routed_experts(rollout_state)
+    _release_state_external_trajectory(rollout_state)
+    _release_state_external_mm(rollout_state)
+    rollout_state.routed_experts_lease_owner = None
+    rollout_state.trajectory_lease_owner = None
+    rollout_state.mm_lease_owner = None
 
     # Request-aware trace refs are shared with sibling segments and workers; detach them and keep the ordinary
     # rollout's explicit free contract for everything else.
@@ -365,6 +455,8 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     def clear_object_refs(value: Any) -> Any:
         if isinstance(value, ObjectRef):
             refs.append(value)
+            return None
+        if isinstance(value, PayloadRef):
             return None
         if isinstance(value, BaseModel):
             for field_name in type(value).model_fields:
@@ -514,6 +606,8 @@ def update_sample_version(rollout_state: RolloutState, model_step: int) -> Rollo
     if missing_response_steps:
         response_model_steps.extend([model_step] * missing_response_steps)
     rollout_state.response_model_steps = response_model_steps
+    if response_model_steps:
+        rollout_state.min_response_model_step = min(response_model_steps)
     return rollout_state
 
 
@@ -523,7 +617,13 @@ def refresh_seq_staleness(group: list[RolloutState], current_train_step: int) ->
         # 最早版本决定整条样本的滞后程度。
         response_model_steps = rollout_state.response_model_steps or []
         if response_model_steps:
-            rollout_state.seq_staleness = calculate_seq_staleness(min(response_model_steps), current_train_step)
+            min_step = min(response_model_steps)
+            rollout_state.min_response_model_step = min_step
+            rollout_state.seq_staleness = calculate_seq_staleness(min_step, current_train_step)
+        elif rollout_state.min_response_model_step is not None:
+            rollout_state.seq_staleness = calculate_seq_staleness(
+                rollout_state.min_response_model_step, current_train_step
+            )
         else:
             rollout_state.seq_staleness = 0
     return group
@@ -601,12 +701,21 @@ def calculate_group_effective_response_masks(
 
     masks: list[list[bool] | None] = []
     for item in group:
-        if item.labels is None or not item.response_ids or len(item.labels) < len(item.response_ids):
+        eval_item = item
+        if eval_item.labels is None and eval_item.trajectory_ref is not None:
+            from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
+
+            eval_item = hydrate_rollout_state_trajectory(eval_item, inplace=False)
+        if (
+            eval_item.labels is None
+            or not eval_item.response_ids
+            or len(eval_item.labels) < len(eval_item.response_ids)
+        ):
             masks.append(None)
             continue
         masks.append(
             _calculate_effective_response_mask(
-                item,
+                eval_item,
                 current_train_step=current_train_step,
                 token_stale_threshold=token_stale_threshold,
             )
