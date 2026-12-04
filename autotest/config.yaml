@@ -889,6 +889,107 @@ case:
                        operator: <
             timeout: 7200
 
+    qwen3-5-rl-lmdeploy-ppo-separated:
+        -
+            type: rl
+            parameters:
+                config: autotest/config/rl_ppo_qwen35_35b_a3b.py
+                infer_backend: lmdeploy
+                output_path: /mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/test_output
+            resource:
+                envs:
+                    - MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3.5-35B-A3B
+                    - DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/gsm8k/train-mini.jsonl
+                    - EVAL_DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/gsm8k/test.jsonl
+                    - XTUNER_USE_LMDEPLOY=1
+                    - XTUNER_DETERMINISTIC=true
+                    - LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1
+            assert_info:
+                base_metric: qwen3-5-rl-lmdeploy-ppo-separated/tracker.jsonl
+                check_metrics:
+                    -
+                       metric:  eval/accuracy
+                       threshold: 0.05
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/rewards/mean
+                       threshold: 0.1
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/response_len/mean
+                       method: relative
+                       operator: <
+                    -
+                       metric: mismatch/mismatch_k3_kl
+                       threshold: 0.001
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/critic/value_loss
+                       threshold: 0.03
+                       method: absolute
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: time/step
+                       threshold: 0.3
+                       method: relative
+                       operator: <
+                       aggregate: 80
+            timeout: 10800
+
+    qwen3-rl-lmdeploy-ppo-colocate:
+        -
+            type: rl
+            parameters:
+                config: autotest/config/rl_ppo_qwen3_30b_a3b_colocate.py
+                infer_backend: lmdeploy
+                output_path: /mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/test_output
+            resource:
+                envs:
+                    - MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3-30B-A3B
+                    - DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/gsm8k/train.jsonl
+                    - EVAL_DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/gsm8k/test.jsonl
+                    - XTUNER_USE_LMDEPLOY=1
+                    - XTUNER_DETERMINISTIC=true
+            assert_info:
+                base_metric: qwen3-rl-lmdeploy-ppo-colocate/tracker.jsonl
+                check_metrics:
+                    -
+                       metric: response/rewards/mean
+                       threshold: 0.1
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/raw_rewards/mean
+                       threshold: 0.1
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/response_len/mean
+                       method: relative
+                       operator: <
+                    -
+                       metric: mismatch/mismatch_k3_kl
+                       threshold: 0.001
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/critic/value_loss
+                       threshold: 0.03
+                       method: absolute
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: time/step
+                       threshold: 0.3
+                       method: relative
+                       operator: <
+                       aggregate: 80
+            timeout: 7200
+
     glm5-2-rl-lmdeploy-fp8-mtp4-resume:
         -
             type: rl
