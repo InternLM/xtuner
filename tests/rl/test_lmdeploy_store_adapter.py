@@ -11,7 +11,7 @@ from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker
 from xtuner.v1.rl.rollout.worker import RolloutConfig
 
 
-def resolve(extra: dict[str, Any], r3: bool = False, backend: str = "pytorch") -> Namespace:
+def resolve(extra: dict[str, Any], r3: bool = False, backend: str = "pytorch", **ssm: Any) -> Namespace:
     cfg = RolloutConfig(
         env="store-test",
         model_path="/model",
@@ -20,6 +20,7 @@ def resolve(extra: dict[str, Any], r3: bool = False, backend: str = "pytorch") -
         rollout_max_batch_size_per_instance=64,
         enable_return_routed_experts=r3,
         extra_rollout_config={"lmdeploy_backend": backend, **extra},
+        **ssm,
     )
     topology = LMDeployWorker.build_rollout_topology(
         cfg, [(r, r) for r in range(8)], {r: f"127.0.0.1:{19000 + r}" for r in range(8)}
@@ -80,18 +81,29 @@ class TestLMDeployStoreAdapter:
 
     def test_small_cache_and_decode_save_options_reach_engine_without_store(self) -> None:
         got = resolve(
-            {
-                "lmdeploy_num_gpu_blocks": 4100,
-                "lmdeploy_prefix_cache_state_budget": 2,
-                "lmdeploy_prefix_cache_decode_state_interval": 8192,
-                "lmdeploy_prefix_cache_decode_save_first": True,
-                "lmdeploy_prefill_save_last_only": True,
-            }
+            {"lmdeploy_num_gpu_blocks": 4100},
+            prefix_cache_state_budget=2,
+            prefix_cache_decode_state_interval=8192,
+            prefix_cache_decode_save_first=True,
+            prefill_save_last_only=False,
+            prefill_save_alignment=512,
         ).backend_config
         assert got.kv_transfer_config is None
         assert got.num_gpu_blocks == 4100 and got.prefix_cache_state_budget == 2
         assert got.prefix_cache_decode_state_interval == 8192 and got.prefix_cache_decode_save_first
+        assert got.prefill_save_alignment == 512 and not got.prefill_save_last_only
 
     def test_last_prefill_checkpoint_option_is_not_a_generate_api_kwarg(self) -> None:
-        cfg = resolve({"lmdeploy_prefill_save_last_only": True})
+        cfg = resolve({}, prefill_save_last_only=True)
         assert cfg.backend_config.prefill_save_last_only is True
+
+    def test_offload_reuses_only_explicit_committed_version(self) -> None:
+        from unittest.mock import Mock
+
+        worker = LMDeployWorker.__new__(LMDeployWorker)
+        worker._sleep = Mock()
+        worker.offload(weight_version="committed-v1")
+        worker._sleep.assert_called_once_with(level=1, weight_version="committed-v1")
+        worker._sleep.reset_mock()
+        worker.offload()
+        worker._sleep.assert_called_once_with(level=2, weight_version=None)

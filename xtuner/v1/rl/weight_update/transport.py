@@ -33,7 +33,7 @@ from xtuner.v1.utils import (
     monkey_unpatch_torch_reductions,
 )
 
-from .data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget, WeightUpdateBatch
+from .data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget, WeightUpdateBatch, normalize_store_options
 
 
 try:
@@ -131,6 +131,57 @@ class WeightTransport(ABC, Generic[AdapterT]):
         return False
 
 
+class StoreVersionState:
+    """Own the pending version encoded by an LMDeploy backend adapter."""
+
+    _weight_version: str | None = None
+    _committed_weight_version: str | None = None
+    _final_version_sent: bool = False
+
+    def set_weight_version(self, version: str | None) -> None:
+        """Set the version for the current full refresh.
+
+        Args:
+            version (str | None): Coordinated version, or None for an unshared refresh.
+        """
+        self._weight_version = version
+        if version is not None:
+            self._committed_weight_version = None
+            self._final_version_sent = False
+
+    def invalidate_committed(self) -> None:
+        """Revoke reuse permission before attempting another refresh."""
+        self._committed_weight_version = None
+
+    def get_committed_weight_version(self) -> str | None:
+        """Return the last completed refresh version, or None after a failed
+        update."""
+        return self._committed_weight_version
+
+    def acknowledge_final(self) -> None:
+        """Record that every participant acknowledged the final bucket."""
+        self._final_version_sent = True
+
+    def mark_committed(self) -> None:
+        """Publish the pending version after the full refresh succeeds."""
+        version = self._weight_version
+        if version is not None and not self._final_version_sent:
+            raise RuntimeError("Shared refresh did not send a final versioned bucket")
+        self._committed_weight_version = version
+
+    def add_weight_version(self, body: dict[str, Any], finished: bool) -> None:
+        """Encode a pending version only on the final request.
+
+        Args:
+            body (dict[str, Any]): Backend request body.
+            finished (bool): Whether this is the final bucket.
+        """
+        version = self._weight_version
+        if finished and version is not None:
+            body["weight_version"] = version
+            self._final_version_sent = True
+
+
 class IPCBackendAdapter:
     # def __init__(self, *, rollout_info: RolloutWeightUpdateInfo):
     def __init__(self, *, rollout_tp: int):
@@ -210,7 +261,7 @@ class VLLMIPCBackendAdapter(IPCBackendAdapter):
             dist.barrier(group=cpu_group)
 
 
-class LMDeployIPCBackendAdapter(IPCBackendAdapter):
+class LMDeployIPCBackendAdapter(StoreVersionState, IPCBackendAdapter):
     def __init__(self, *, rollout_tp: int, backend: str, default_ipc_tensor_bytes: int):
         super().__init__(rollout_tp=rollout_tp)
         self._default_ipc_tensor_bytes = default_ipc_tensor_bytes
@@ -349,6 +400,7 @@ class LMDeployIPCBackendAdapter(IPCBackendAdapter):
         data = dict(serialized_named_tensors=serialized_data, finished=batch.finished)
         if self.use_flattened_tensor_bucket and state_dict:
             data["load_format"] = "flattened_bucket"
+        self.add_weight_version(data, batch.finished)
         return WeightUpdateRequest(endpoint=self.endpoints["update_weights"], body=data)
 
     def after_update_per_batch(
@@ -456,6 +508,24 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
         self.config = config
         self._adapter = self._build_adapter()
 
+        transfer = (self.rollout_info.rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
+        extra = (
+            transfer.get("kv_connector_extra_config", {})
+            if isinstance(transfer, dict)
+            else getattr(transfer, "kv_connector_extra_config", {})
+        )
+        extra = normalize_store_options(extra)
+        self._shared_store_group: dist.ProcessGroup | None = None
+        self._shared_store_epoch: str | None = None
+        if extra.get("rl_share_across_engines", False):
+            if self.backend != "pytorch":
+                raise ValueError("Shared RL Store requires the LMDeploy PyTorch IPC weight path")
+            updated = sorted(
+                rank for target in self.rollout_info.weight_update_targets for rank in target.update_ranks
+            )
+            if updated != list(range(dist.get_world_size())):
+                raise ValueError("Shared RL Store requires a full colocated refresh; partial recovery is unsupported")
+
         self.ipc_update_device_mesh = DeviceMesh(
             "cpu",
             mesh=[list(ranks) for ranks in self.rollout_info.ipc_rank_mesh],
@@ -465,22 +535,7 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
         self.cpu_group = self.cpu_mesh.get_group()
         self.head_rank = int(self.cpu_mesh.mesh[0].item())
 
-        transfer = (self.rollout_info.rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
-        extra = (
-            transfer.get("kv_connector_extra_config", {})
-            if isinstance(transfer, dict)
-            else getattr(transfer, "kv_connector_extra_config", {})
-        )
-        self._shared_store_group: dist.ProcessGroup | None = None
-        self._shared_store_epoch: str | None = None
         if extra.get("rl_share_across_engines", False):
-            if self.backend != "pytorch" or not extra.get("rl_weight_versioning", True):
-                raise ValueError("Shared RL Store requires the LMDeploy PyTorch IPC weight path")
-            updated = sorted(
-                rank for target in self.rollout_info.weight_update_targets for rank in target.update_ranks
-            )
-            if updated != list(range(dist.get_world_size())):
-                raise ValueError("Shared RL Store requires a full colocated refresh; partial recovery is unsupported")
             self._shared_store_group = dist.new_group(backend="gloo")
 
     def update(self, weight_iterator: Any, **kwargs: Any) -> None:
@@ -490,14 +545,24 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
             weight_iterator (Any): Full-model update stream for every rollout replica.
             **kwargs (Any): Arguments forwarded to the weight transport.
         """
+        if isinstance(self._adapter, StoreVersionState):
+            self._adapter.invalidate_committed()
         if self._shared_store_group is not None:
             epoch = [uuid4().hex if dist.get_rank() == 0 else None]
             dist.broadcast_object_list(epoch, src=0, group=self._shared_store_group)
+            if not isinstance(epoch[0], str) or not epoch[0]:
+                raise ValueError("Shared RL Store requires a non-empty coordinated weight_version")
             self._shared_store_epoch = epoch[0]
+        if isinstance(self._adapter, StoreVersionState):
+            self._adapter.set_weight_version(self._shared_store_epoch)
         try:
             super().update(weight_iterator, **kwargs)
+            if isinstance(self._adapter, StoreVersionState):
+                self._adapter.mark_committed()
         finally:
             self._shared_store_epoch = None
+            if isinstance(self._adapter, StoreVersionState):
+                self._adapter.set_weight_version(None)
 
     def teardown(self) -> None:
         """Release only this transport's optional shared-epoch process
@@ -540,17 +605,28 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
                 self.cpu_group,
                 self.head_rank,
             )
+            send_error = None
             if dist.get_rank() == self.head_rank:
-                request = self._adapter.build_request(batch, serialized_data)
-                if batch.finished and self._shared_store_epoch is not None:
-                    request.body["weight_version"] = self._shared_store_epoch
-                self.post_json(
-                    rollout_url,
-                    request.endpoint,
-                    request.body,
-                    api_key=self.rollout_info.api_key,
-                )
+                try:
+                    request = self._adapter.build_request(batch, serialized_data)
+                    self.post_json(
+                        rollout_url,
+                        request.endpoint,
+                        request.body,
+                        api_key=self.rollout_info.api_key,
+                    )
+                except Exception as exc:
+                    if self._shared_store_group is None:
+                        raise
+                    send_error = f"{type(exc).__name__}: {exc}"
 
+            if self._shared_store_group is not None:
+                errors: list[str | None] = [None] * dist.get_world_size(group=self._shared_store_group)
+                dist.all_gather_object(errors, send_error, group=self._shared_store_group)
+                if any(error is not None for error in errors):
+                    raise RuntimeError(f"Shared IPC refresh failed: {errors}")
+                if batch.finished and isinstance(self._adapter, StoreVersionState):
+                    self._adapter.acknowledge_final()
             self._adapter.after_update_per_batch(batch.finished, self.cpu_group, batch.train_enable_ep)
 
         finally:
@@ -618,7 +694,7 @@ class SGLangNCCLBackendAdapter(NCCLBackendAdapter):
         return WeightUpdateRequest(endpoint="update_weights_from_distributed", body=payload)
 
 
-class LMDeployNCCLBackendAdapter(NCCLBackendAdapter):
+class LMDeployNCCLBackendAdapter(StoreVersionState, NCCLBackendAdapter):
     def __init__(self):
         super().__init__()
 
@@ -667,6 +743,7 @@ class LMDeployNCCLBackendAdapter(NCCLBackendAdapter):
         self,
         payload: dict[str, Any],
     ) -> WeightUpdateRequest:
+        self.add_weight_version(payload, bool(payload.get("finished", False)))
         return WeightUpdateRequest(endpoint="update_weights_from_distributed", body=payload)
 
 
@@ -684,6 +761,38 @@ class NCCLWeightTransport(WeightTransport[NCCLBackendAdapter]):
         self.external_group_world_size: int | None = None
 
         self._adapter = self._build_adapter()
+
+    def update(self, weight_iterator: Any, **kwargs: Any) -> None:
+        """Coordinate a shared version before streaming a full NCCL refresh.
+
+        Args:
+            weight_iterator (Any): Full model update iterator.
+            **kwargs (Any): Forwarded update arguments.
+        """
+        if isinstance(self._adapter, StoreVersionState):
+            self._adapter.invalidate_committed()
+        transfer = (self.rollout_info.rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
+        raw = (
+            transfer.get("kv_connector_extra_config")
+            if isinstance(transfer, dict)
+            else getattr(transfer, "kv_connector_extra_config", None)
+        )
+        extra = normalize_store_options(raw)
+        if extra.get("rl_share_across_engines", False):
+            if not isinstance(self._adapter, LMDeployNCCLBackendAdapter):
+                raise ValueError("Shared Store requires the LMDeploy PyTorch backend")
+            epoch = [uuid4().hex if dist.get_rank() == 0 else None]
+            dist.broadcast_object_list(epoch, src=0, group=self.get_train_update_sync_group())
+            if not isinstance(epoch[0], str) or not epoch[0]:
+                raise ValueError("Shared RL Store requires a non-empty coordinated weight_version")
+            self._adapter.set_weight_version(epoch[0])
+        try:
+            super().update(weight_iterator, **kwargs)
+            if isinstance(self._adapter, StoreVersionState):
+                self._adapter.mark_committed()
+        finally:
+            if isinstance(self._adapter, StoreVersionState):
+                self._adapter.set_weight_version(None)
 
     def _build_adapter(self) -> NCCLBackendAdapter:
         if self.backend == "sglang":
@@ -780,19 +889,22 @@ class NCCLWeightTransport(WeightTransport[NCCLBackendAdapter]):
 
     def _send(self, batch: WeightUpdateBatch) -> None:
         train_sync_group = self.get_train_update_sync_group()
-        head_rank = 0
-        # Only train rank 0 drives the disaggregated NCCL update. Other train
-        # ranks wait here so training and rollout steps remain aligned.
-        if dist.get_rank() != head_rank:
-            dist.barrier(group=train_sync_group)
-            return
+        error: list[str | None] = [None]
+        if dist.get_rank() == 0:
+            try:
+                self._send_from_head(batch)
+            except Exception as exc:
+                error[0] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(error, src=0, group=train_sync_group)
+        if error[0] is not None:
+            raise RuntimeError(f"NCCL refresh failed: {error[0]}")
+        if batch.finished and isinstance(self._adapter, StoreVersionState):
+            self._adapter.acknowledge_final()
 
+    def _send_from_head(self, batch: WeightUpdateBatch) -> None:
         self.ensure_nccl_weight_update_group()
         if self.group is None:
-            # If the NCCL weight update group could not be initialized, release the
-            # other training ranks waiting at the sync barrier and skip this update.
-            dist.barrier(group=train_sync_group)
-            return
+            raise RuntimeError("No active rollout weight update group")
 
         assert self.executor is not None
         assert self.group_name is not None
@@ -818,12 +930,16 @@ class NCCLWeightTransport(WeightTransport[NCCLBackendAdapter]):
                 DEVICE_MODULE.synchronize()
             # Wait for rollout engines to finish loading weights and validate
             # backend-specific update results.
+            errors = []
             for update_future in update_futures:
-                result = update_future.result()
-                assert result.get("success", True), (
-                    f"update_weights_from_distributed failed: {result.get('message', result)}"
-                )
-            dist.barrier(group=train_sync_group)
+                try:
+                    result = update_future.result()
+                    if not result.get("success", True):
+                        errors.append(str(result.get("message", result)))
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+            if errors:
+                raise RuntimeError(f"update_weights_from_distributed failed: {errors}")
 
     @staticmethod
     def _init_external_process_group(
