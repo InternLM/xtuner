@@ -35,6 +35,8 @@ English | [简体中文](README_zh-CN.md)
 
 ## 📖 XTuner V1
 
+Develop sandbox tasks with [named resources and stage references](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务); use a custom Trial when the task determines its execution order.
+
 XTuner V1 is a next-generation LLM training engine specifically designed for ultra-large-scale MoE models. Unlike traditional 3D parallel training architectures, XTuner V1 is optimized for the mainstream MoE training scenarios prevalent in today's academic research.
 
 ### Key Features

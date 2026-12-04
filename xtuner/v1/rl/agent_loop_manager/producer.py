@@ -337,8 +337,10 @@ class SyncProduceStrategy(ProduceStrategy):
                     completed_sample_count += 1
                     progress_displayer.update(completed_sample_count)
 
-                while len(pending_tasks) + completed_sample_count < ctx.task_batch_size and self.should_continue_fn(
-                    completed_sample_count, ctx.task_batch_size
+                while (
+                    len(pending_tasks) + completed_sample_count < ctx.task_batch_size
+                    and self.should_continue_fn(completed_sample_count, ctx.task_batch_size)
+                    and ctx.can_refill(len(pending_tasks))
                 ):
                     pending_tasks.add(create_task(ctx.produce_group(sample_expired=None)))
         finally:
@@ -465,7 +467,7 @@ class AsyncProduceStrategy(ProduceStrategy):
             desired_pending = max(0, scheduled_target - available)
             if self.max_pending_tasks is not None:
                 desired_pending = min(desired_pending, self.max_pending_tasks)
-            if pending_count < desired_pending:
+            if pending_count < desired_pending and ctx.can_refill(pending_count):
                 while await self._pending_tasks.schedule_one(
                     max_pending=desired_pending, should_abort=lambda: False, spawn_one=spawn_one
                 ):
