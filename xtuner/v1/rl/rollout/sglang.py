@@ -351,7 +351,10 @@ class SGLangWorker(RolloutWorker):
                 routed_experts_data = await self.sglang_actor.get.remote(routed_experts)
                 if hasattr(routed_experts_data, "detach"):
                     routed_experts_data = routed_experts_data.detach().cpu().numpy()
-                return ray.put(np.asarray(routed_experts_data))
+                array = np.asarray(routed_experts_data)
+                if getattr(getattr(self, "payload_store", None), "backend", "ray") == "mooncake":
+                    return array
+                return ray.put(array)
             except Exception:
                 self.logger.debug("Failed to resolve SGLang routed_experts from Ray shared store; trying base64.")
             routed_experts_flat = np.frombuffer(base64.b64decode(routed_experts), dtype=np.int32)

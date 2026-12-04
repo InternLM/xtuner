@@ -301,6 +301,8 @@ class AgentLoop(ABC):
         for state in group:
             if state.status != Status.COMPLETED:
                 continue
+            if state.trajectory_ref is not None and state.train_meta is not None:
+                continue
             try:
                 if state.input_ids is None:
                     if not state.response:

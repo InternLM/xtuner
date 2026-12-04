@@ -109,6 +109,123 @@ expected_accelerator_count=${XTUNER_RL_NUM_WORKERS:-$expected_accelerator_count}
 export XTUNER_RL_NUM_WORKERS=${expected_accelerator_count}
 
 WORK_DIR=$(realpath "$WORK_DIR")
+
+# Optional one-click Mooncake Store bootstrap when XTUNER_PAYLOAD_STORE_BACKEND=mooncake
+export XTUNER_PAYLOAD_STORE_BACKEND=${XTUNER_PAYLOAD_STORE_BACKEND:-"ray"}
+payload_backend_lower=$(echo "$XTUNER_PAYLOAD_STORE_BACKEND" | tr '[:upper:]' '[:lower:]')
+if [ "$payload_backend_lower" != "ray" ] && [ "$payload_backend_lower" != "mooncake" ]; then
+  echo "Error: XTUNER_PAYLOAD_STORE_BACKEND must be either 'ray' or 'mooncake', got '$XTUNER_PAYLOAD_STORE_BACKEND'!"
+  exit 1
+fi
+export XTUNER_PAYLOAD_STORE_BACKEND="$payload_backend_lower"
+
+MOONCAKE_SPAWNED_PIDS=()
+_cleanup_mooncake_masters() {
+  for pid in "${MOONCAKE_SPAWNED_PIDS[@]:-}"; do
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      for _ in $(seq 1 10); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+          break
+        fi
+        sleep 0.2
+      done
+      kill -9 "${pid}" 2>/dev/null || true
+    fi
+  done
+}
+
+_start_local_mooncake_master() {
+  local label="$1"
+  local rpc_port="$2"
+  local metrics_port="$3"
+  local lease_ttl="$4"
+  local soft_pin_ttl="$5"
+  local log_file="$6"
+  local endpoint="${RAY_MASTER_ADDR}:${rpc_port}"
+
+  if ! command -v mooncake_master >/dev/null 2>&1; then
+    echo "Error: mooncake_master binary not found on PATH while starting ${label} master!"
+    exit 1
+  fi
+  mooncake_master \
+    --rpc_port "${rpc_port}" \
+    --metrics_port "${metrics_port}" \
+    --default_kv_lease_ttl "${lease_ttl}" \
+    --default_kv_soft_pin_ttl "${soft_pin_ttl}" \
+    >"${log_file}" 2>&1 &
+  local pid=$!
+  MOONCAKE_SPAWNED_PIDS+=("${pid}")
+  trap _cleanup_mooncake_masters EXIT
+
+  local ready=0
+  for _ in $(seq 1 30); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "Error: ${label} mooncake_master exited prematurely. Log (${log_file}):"
+      cat "${log_file}" || true
+      exit 1
+    fi
+    if MOONCAKE_PROBE_ADDR="${endpoint}" python -c "import os, socket; host, port = os.environ['MOONCAKE_PROBE_ADDR'].rsplit(':', 1); s = socket.create_connection((host, int(port)), timeout=1.0); s.close()" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "Error: Timed out waiting for ${label} mooncake_master at ${endpoint}. Log (${log_file}):"
+    cat "${log_file}" || true
+    exit 1
+  fi
+  echo "Mooncake ${label} master ready at ${endpoint} (log: ${log_file})"
+}
+
+MOONCAKE_KV_START_MASTER=${MOONCAKE_KV_START_MASTER:-0}
+if [ "$XTUNER_PAYLOAD_STORE_BACKEND" = "mooncake" ] || [ "$MOONCAKE_KV_START_MASTER" = "1" ]; then
+  export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,${RAY_MASTER_ADDR}"
+  export no_proxy="${NO_PROXY}"
+fi
+
+if [ "$XTUNER_PAYLOAD_STORE_BACKEND" = "mooncake" ]; then
+  if [ -z "${MOONCAKE_MASTER:-}" ]; then
+    MOONCAKE_START_MASTER=${MOONCAKE_START_MASTER:-1}
+    MOONCAKE_MASTER_PORT=${MOONCAKE_MASTER_PORT:-50051}
+    MOONCAKE_METRICS_PORT=${MOONCAKE_METRICS_PORT:-50052}
+    export MOONCAKE_MASTER="${RAY_MASTER_ADDR}:${MOONCAKE_MASTER_PORT}"
+  else
+    MOONCAKE_START_MASTER=${MOONCAKE_START_MASTER:-0}
+  fi
+
+  if [ "$RAY_RANK" -eq 0 ] && [ "$MOONCAKE_START_MASTER" = "1" ]; then
+    _start_local_mooncake_master \
+      "payload" \
+      "${MOONCAKE_MASTER_PORT}" \
+      "${MOONCAKE_METRICS_PORT}" \
+      "${MOONCAKE_KV_LEASE_TTL:-3600s}" \
+      "${MOONCAKE_KV_SOFT_PIN_TTL:-3600s}" \
+      "${WORK_DIR}/mooncake_master_${current_time}.log"
+  fi
+fi
+
+# Optional isolated second Mooncake Master for inference KV-cache connectors (e.g. LMDeploy MooncakeStoreConnector)
+if [ "$MOONCAKE_KV_START_MASTER" = "1" ]; then
+  MOONCAKE_KV_MASTER_PORT=${MOONCAKE_KV_MASTER_PORT:-50061}
+  MOONCAKE_KV_METRICS_PORT=${MOONCAKE_KV_METRICS_PORT:-50062}
+  if [ "${MOONCAKE_START_MASTER:-0}" = "1" ] && [ "${MOONCAKE_KV_MASTER_PORT}" = "${MOONCAKE_MASTER_PORT:-50051}" ]; then
+    echo "Error: MOONCAKE_KV_MASTER_PORT (${MOONCAKE_KV_MASTER_PORT}) must differ from MOONCAKE_MASTER_PORT (${MOONCAKE_MASTER_PORT:-50051})!"
+    exit 1
+  fi
+  export MOONCAKE_KV_MASTER="${RAY_MASTER_ADDR}:${MOONCAKE_KV_MASTER_PORT}"
+  if [ "$RAY_RANK" -eq 0 ]; then
+    _start_local_mooncake_master \
+      "kv-cache" \
+      "${MOONCAKE_KV_MASTER_PORT}" \
+      "${MOONCAKE_KV_METRICS_PORT}" \
+      "${MOONCAKE_KV_CACHE_LEASE_TTL:-300s}" \
+      "${MOONCAKE_KV_CACHE_SOFT_PIN_TTL:-300s}" \
+      "${WORK_DIR}/mooncake_kv_master_${current_time}.log"
+  fi
+fi
+
 if [ "$RAY_RANK" -eq 0 ]; then
   rm -rf /tmp/ray_log
   export RAY_LOG_DIR="${WORK_DIR}/ray_${current_time}/"

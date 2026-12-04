@@ -25,6 +25,7 @@ from xtuner.v1.rl.distillation import (
     TrainTeacherManagerConfig,
 )
 from xtuner.v1.rl.loss import BaseRLLossConfig
+from xtuner.v1.rl.rollout.storage import PayloadStoreConfig, create_payload_store
 from xtuner.v1.rl.utils import SingleAcceleratorWorker
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import (
@@ -138,6 +139,7 @@ class WorkerConfig(BaseModel):
     profile_time: bool = True
     profile_memory: bool = False
     offload_rollout_routed_experts: bool = False
+    payload_store: PayloadStoreConfig = Field(default_factory=PayloadStoreConfig)
     train_teacher_manager_config: TrainTeacherManagerConfig | None = None
 
     # sft config
@@ -271,6 +273,10 @@ class TrainingWorker(SingleAcceleratorWorker):
             for model_cfg in role_model_cfgs:
                 model_cfg.compile_cfg = False
 
+        self._payload_store = create_payload_store(
+            worker_cfg.payload_store,
+            contribute_segment=False,
+        )
         ctx = RoleContext(
             data_mesh=self.data_mesh,
             device=torch.device(DEVICE),
@@ -278,6 +284,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             seed=worker_cfg.seed or 0,
             logger=self.logger,
             log_dir=self.log_dir,
+            payload_store=self._payload_store,
         )
         # Roles are built in-process; the actor engine steps aside while the
         # critic engine is built so peak memory stays at one resident model.
@@ -358,6 +365,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             model_cfg=self.config.model_cfg,
             teacher_loss_keys=self.actor.teacher_loss_keys(),
             distillation_config=self.config.distillation_config,
+            payload_store=getattr(self, "_payload_store", None),
         )
 
     @ray_method

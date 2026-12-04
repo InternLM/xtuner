@@ -61,6 +61,7 @@ class RoleContext:
     seed: int
     logger: Logger
     log_dir: Path | None
+    payload_store: Any | None = None
 
 
 class RoleWorker(ABC):

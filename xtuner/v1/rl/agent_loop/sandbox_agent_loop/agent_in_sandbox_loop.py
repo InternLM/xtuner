@@ -626,6 +626,7 @@ class AgentInSandboxLoop(AgentLoop):
             # (session_server gates on ``enable_return_routed_experts``).
             segment_state.routed_experts = data["routed_experts"]
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
+            segment_state.routed_experts_lease_owner = data.get("routed_experts_lease_owner")
             if segment_state.response_ids:
                 segment_state.response = self.tokenizer.decode(segment_state.response_ids)
             else:
@@ -666,6 +667,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
+        rollout_state.routed_experts_lease_owner = data.get("routed_experts_lease_owner")
         rollout_state.response = (
             self.tokenizer.decode(rollout_state.response_ids) if rollout_state.response_ids else ""
         )
@@ -706,6 +708,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None
+        rollout_state.routed_experts_lease_owner = None
         rollout_state.response_model_steps = None
         rollout_state.extra_fields["origin_data_source"] = item.data_source
         rollout_state.extra_fields["agent_status"] = item.status.value

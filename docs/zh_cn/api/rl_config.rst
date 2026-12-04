@@ -21,6 +21,8 @@ Rollout Config
    :nosignatures:
 
    rl.rollout.worker.RolloutConfig
+   rl.rollout.storage.PayloadStoreConfig
+   rl.rollout.storage.MooncakeStoreConfig
 
 Agent Loop Config
 -----------------
