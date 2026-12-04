@@ -827,6 +827,12 @@ class RolloutWorker(SingleAcceleratorWorker):
         if not self.server_launch_spec.accepts_rollout_requests or self.session_server_actor is not None:
             return
 
+        from xtuner.v1.rl.trace import get_trace_env_vars
+
+        options = {}
+        trace_env = get_trace_env_vars()
+        if trace_env:
+            options["runtime_env"] = {"env_vars": trace_env}
         current_pg = ray.util.get_current_placement_group()
         scheduling_strategy = PlacementGroupSchedulingStrategy(
             placement_group=current_pg,
@@ -838,6 +844,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             .options(
                 scheduling_strategy=scheduling_strategy,
                 num_cpus=0,
+                **options,
             )
             .remote(
                 worker_base_url=self.server_url,
@@ -859,6 +866,10 @@ class RolloutWorker(SingleAcceleratorWorker):
                         or (self.config.enable_proxy and self.config.session_affinity)
                     )
                 ),
+                observation_dir=str(self.config.worker_log_dir / "observability")
+                if self.config.cross_weight_update_rollout is not None
+                else None,
+                run_id=self.config.model_name,
             )
         )
         self.session_server_url = ray.get(
