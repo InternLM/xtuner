@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from importlib import import_module
 from typing import Any
 
@@ -20,6 +21,17 @@ _LAZY_EXPORTS = {
 }
 
 
+TRACE_ROLLOUT_ENABLED_ENV = "XTUNER_TRACE_ENABLE_ROLLOUT"
+
+
+def is_rollout_trace_enabled() -> bool:
+    if os.environ.get(TRACE_ROLLOUT_ENABLED_ENV) != "1":
+        return False
+    from .runtime import is_trace_enabled
+
+    return is_trace_enabled()
+
+
 __all__ = [
     "TraceConfig",
     "TraceRuntime",
@@ -29,6 +41,7 @@ __all__ = [
     "current_trace_runtime",
     "get_trace_env_vars",
     "inject_trace_context",
+    "is_rollout_trace_enabled",
     "set_trace_attributes",
     "trace_event",
     "trace_function",
