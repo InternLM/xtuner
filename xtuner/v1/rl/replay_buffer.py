@@ -30,7 +30,6 @@ from xtuner.v1.rl.rollout.storage import (
     PayloadStore,
     PayloadStoreConfig,
     RayPayloadStore,
-    create_payload_store,
     externalize_rollout_state_trajectory,
     get_configured_store_config,
     get_shared_payload_store,
@@ -84,43 +83,68 @@ class SerializedPayloadRef:
 def _resolve_snapshot_store(
     ref: PayloadRef,
     payload_store: PayloadStore | None,
-) -> tuple[PayloadStore, bool]:
+    store_cache: dict[tuple[str, str], PayloadStore],
+) -> PayloadStore:
     if payload_store is not None:
-        return payload_store, False
+        return payload_store
+    cache_key = (ref.backend, ref.run_id)
+    cached = store_cache.get(cache_key)
+    if cached is not None:
+        return cached
     if ref.backend == "ray":
-        return RayPayloadStore(run_id=ref.run_id), True
-    cfg = get_configured_store_config(run_id=ref.run_id or None)
-    if cfg is None or cfg.backend != "mooncake":
-        raise RuntimeError(f"Snapshotting a Mooncake {type(ref).__name__} requires an active Mooncake store config")
-    return create_payload_store(cfg, contribute_segment=False), True
+        store: PayloadStore = RayPayloadStore(run_id=ref.run_id)
+    else:
+        cfg = get_configured_store_config(run_id=ref.run_id or None)
+        if cfg is None or cfg.backend != "mooncake":
+            raise RuntimeError(
+                f"Snapshotting a Mooncake {type(ref).__name__} requires an active Mooncake store config"
+            )
+        store = get_shared_payload_store(cfg, contribute_segment=False, zero_local_buffer=False)
+    store_cache[cache_key] = store
+    return store
 
 
 def _resolve_restore_store(
     ref: SerializedPayloadRef,
     payload_store: PayloadStore | None,
-) -> tuple[PayloadStore, bool]:
+    store_cache: dict[tuple[str, str], PayloadStore],
+) -> PayloadStore:
     if payload_store is not None:
-        return payload_store, False
+        return payload_store
     cfg = get_configured_store_config()
     if cfg is not None and cfg.backend == "mooncake":
-        return create_payload_store(cfg, contribute_segment=True), True
-    return RayPayloadStore(run_id=cfg.resolved_run_id() if cfg is not None else ""), True
+        cache_key = ("mooncake", cfg.resolved_run_id())
+        cached = store_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        # Keep the segment-contributing store alive via the process-wide shared cache so
+        # restored payloads remain mounted and readable after resume() returns.
+        store: PayloadStore = get_shared_payload_store(cfg, contribute_segment=True)
+    else:
+        run_id = cfg.resolved_run_id() if cfg is not None else ""
+        cache_key = ("ray", run_id)
+        cached = store_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        store = RayPayloadStore(run_id=run_id)
+    store_cache[cache_key] = store
+    return store
 
 
 def _snapshot_nested_objectrefs(
     obj: Any,
     *,
     payload_store: PayloadStore | None = None,
+    _store_cache: dict[tuple[str, str], PayloadStore] | None = None,
 ) -> Any:
+    store_cache: dict[tuple[str, str], PayloadStore] = {} if _store_cache is None else _store_cache
     if isinstance(obj, ray.ObjectRef):
-        return SerializedRayObjectRef(_snapshot_nested_objectrefs(ray.get(obj), payload_store=payload_store))
+        return SerializedRayObjectRef(
+            _snapshot_nested_objectrefs(ray.get(obj), payload_store=payload_store, _store_cache=store_cache)
+        )
     if isinstance(obj, PayloadRef):
-        store, owned = _resolve_snapshot_store(obj, payload_store)
-        try:
-            data = store.get_bundle(obj) if obj.kind == "trajectory" else store.get(obj)
-        finally:
-            if owned:
-                store.close()
+        store = _resolve_snapshot_store(obj, payload_store, store_cache)
+        data = store.get_bundle(obj) if obj.kind == "trajectory" else store.get(obj)
         return SerializedPayloadRef(
             kind=obj.kind,
             data=data,
@@ -136,25 +160,42 @@ def _snapshot_nested_objectrefs(
             setattr(
                 snapshot,
                 field_name,
-                _snapshot_nested_objectrefs(getattr(obj, field_name), payload_store=payload_store),
+                _snapshot_nested_objectrefs(
+                    getattr(obj, field_name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                ),
             )
         return snapshot
     if is_dataclass(obj) and not isinstance(obj, type):
         return replace(
             obj,
             **{
-                field.name: _snapshot_nested_objectrefs(getattr(obj, field.name), payload_store=payload_store)
+                field.name: _snapshot_nested_objectrefs(
+                    getattr(obj, field.name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                )
                 for field in fields(obj)
             },
         )
     if isinstance(obj, list):
-        return [_snapshot_nested_objectrefs(value, payload_store=payload_store) for value in obj]
+        return [
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(_snapshot_nested_objectrefs(value, payload_store=payload_store) for value in obj)
+        return tuple(
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        )
     if isinstance(obj, set):
-        return {_snapshot_nested_objectrefs(value, payload_store=payload_store) for value in obj}
+        return {
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        }
     if isinstance(obj, dict):
-        return {key: _snapshot_nested_objectrefs(value, payload_store=payload_store) for key, value in obj.items()}
+        return {
+            key: _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache)
+            for key, value in obj.items()
+        }
     return obj
 
 
@@ -162,45 +203,47 @@ def _restore_nested_objectrefs(
     obj: Any,
     *,
     payload_store: PayloadStore | None = None,
+    _store_cache: dict[tuple[str, str], PayloadStore] | None = None,
 ) -> Any:
+    store_cache: dict[tuple[str, str], PayloadStore] = {} if _store_cache is None else _store_cache
     if isinstance(obj, SerializedRayObjectRef):
-        return ray.put(_restore_nested_objectrefs(obj.value, payload_store=payload_store))
+        return ray.put(_restore_nested_objectrefs(obj.value, payload_store=payload_store, _store_cache=store_cache))
     if isinstance(obj, SerializedPayloadRef):
-        store, owned = _resolve_restore_store(obj, payload_store)
-        try:
-            if obj.kind == "trajectory":
-                return store.put_bundle(
-                    obj.data,
-                    kind="trajectory",
-                    key=obj.key,
-                    session_id=obj.session_id,
-                    request_id=obj.request_id,
-                    teacher_kind=obj.teacher_kind,
-                )
-            if obj.kind == "routed_experts":
-                return store.put(
-                    obj.data,
-                    key=obj.key,
-                    session_id=obj.session_id,
-                    request_id=obj.request_id,
-                )
-            return store.put_payload(
+        store = _resolve_restore_store(obj, payload_store, store_cache)
+        if obj.kind == "trajectory":
+            return store.put_bundle(
                 obj.data,
-                kind=obj.kind,
+                kind="trajectory",
+                key=obj.key,
+                session_id=obj.session_id,
+                request_id=obj.request_id,
+                teacher_kind=obj.teacher_kind,
+            )
+        if obj.kind == "routed_experts":
+            return store.put(
+                obj.data,
                 key=obj.key,
                 session_id=obj.session_id,
                 request_id=obj.request_id,
             )
-        finally:
-            if owned:
-                store.close()
+        return store.put_payload(
+            obj.data,
+            kind=obj.kind,
+            key=obj.key,
+            session_id=obj.session_id,
+            request_id=obj.request_id,
+        )
     if isinstance(obj, BaseModel):
         restored = obj.model_copy(deep=False)
         for field_name in type(obj).model_fields:
             setattr(
                 restored,
                 field_name,
-                _restore_nested_objectrefs(getattr(obj, field_name), payload_store=payload_store),
+                _restore_nested_objectrefs(
+                    getattr(obj, field_name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                ),
             )
         if isinstance(restored, RolloutState):
             for refs, owner_attr, prefix in (
@@ -219,18 +262,31 @@ def _restore_nested_objectrefs(
         return replace(
             obj,
             **{
-                field.name: _restore_nested_objectrefs(getattr(obj, field.name), payload_store=payload_store)
+                field.name: _restore_nested_objectrefs(
+                    getattr(obj, field.name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                )
                 for field in fields(obj)
             },
         )
     if isinstance(obj, list):
-        return [_restore_nested_objectrefs(value, payload_store=payload_store) for value in obj]
+        return [
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(_restore_nested_objectrefs(value, payload_store=payload_store) for value in obj)
+        return tuple(
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        )
     if isinstance(obj, set):
-        return {_restore_nested_objectrefs(value, payload_store=payload_store) for value in obj}
+        return {
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        }
     if isinstance(obj, dict):
-        return {key: _restore_nested_objectrefs(value, payload_store=payload_store) for key, value in obj.items()}
+        return {
+            key: _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache)
+            for key, value in obj.items()
+        }
     return obj
 
 

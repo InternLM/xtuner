@@ -129,8 +129,8 @@ def _error_payload(fmt: str, message: str, status: int = 500, error_type: str = 
 def _bool_request_value(value: Any, default: bool = False) -> bool:
     """Coerce an opaque request-body value (bool / int / str / None) to bool.
 
-    Mirrors how lmdeploy validates flag-style fields — accepts ``"true"``, ``"1"`` etc. as true,
-    ``"false"``, ``"0"``, ``""`` etc. as false, and falls back to the default value for unrecognized strings.
+    Mirrors how lmdeploy validates flag-style fields — accepts ``"true"``, ``"1"`` etc. as true, ``"false"``, ``"0"``,
+    ``""`` etc. as false, and falls back to the default value for unrecognized strings.
     """
     if value is None:
         return default
@@ -143,9 +143,8 @@ def _request_uses_trace_store(req_body: dict) -> bool:
     """Whether this request should drive the trace_store / token-in-token-out
     path.
 
-    Evaluate-mode callers opt out by setting ``return_token_ids=False`` on the
-    request body; tracing then becomes a passthrough proxy with parameter-name
-    hygiene (``logprobs`` → ``return_logprob``) and the upstream worker handles
+    Evaluate-mode callers opt out by setting ``return_token_ids=False`` on the request body; tracing then becomes a
+    passthrough proxy with parameter-name hygiene (``logprobs`` → ``return_logprob``) and the upstream worker handles
     its own tokenization.
     """
     if req_body.get("session_id") is None or "messages" not in req_body:
@@ -185,8 +184,8 @@ def _maybe_json_loads(value):
 def _normalize_tool_call_arguments(messages) -> None:
     """In-place: parse ``tool_calls[].function.arguments`` strings into dicts.
 
-    lmdeploy stringifies tool-call arguments; the standard OpenAI/chat_template
-    path expects dicts. Normalize so both paths share one shape.
+    lmdeploy stringifies tool-call arguments; the standard OpenAI/chat_template path expects dicts. Normalize so both
+    paths share one shape.
     """
     for msg in messages:
         if not isinstance(msg, dict):
@@ -203,14 +202,13 @@ def _strip_stop_word(content, stop_word: str):
     """Remove ``stop_word`` from a message ``content`` field (any OpenAI
     shape).
 
-    OpenAI ``content`` accepts both a plain string and a list of typed parts
-    (``[{"type": "text", "text": "..."}, ...]``); the latter shows up after we
-    pass anthropic messages through ``to_openai_messages`` — multiple anthropic
-    text blocks inside one assistant turn become multiple ``text`` parts. The
-    stop_word can land in any of those ``text`` fields, so we walk both shapes.
+    OpenAI ``content`` accepts both a plain string and a list of typed parts (``[{"type": "text", "text": "..."},
+    ...]``); the latter shows up after we pass anthropic messages through ``to_openai_messages`` — multiple anthropic
+    text blocks inside one assistant turn become multiple ``text`` parts. The stop_word can land in any of those
+    ``text`` fields, so we walk both shapes.
 
-    Returns ``(content, modified)``. List parts are mutated in place; for str
-    a new string is returned (the original is left untouched).
+    Returns ``(content, modified)``. List parts are mutated in place; for str a new string is returned (the original is
+    left untouched).
     """
     if not stop_word or content is None:
         return content, False
@@ -232,9 +230,8 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
     """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
     assistant message.
 
-    The returned dict can be appended to ``MessagesRequest.messages`` so the
-    full conversation (input + this assistant turn) survives a round-trip
-    through ``MessagesRequest.model_validate`` + ``to_openai_messages``.
+    The returned dict can be appended to ``MessagesRequest.messages`` so the full conversation (input + this assistant
+    turn) survives a round-trip through ``MessagesRequest.model_validate`` + ``to_openai_messages``.
     """
     blocks = response.get("content") or []
     normalized: List[dict] = []
@@ -259,9 +256,8 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
 def _anthropic_request_to_openai(req_body: dict) -> tuple[list[dict], Optional[list[dict]]]:
     """Anthropic request body → OpenAI (messages, tools).
 
-    Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` /
-    ``to_openai_tools`` to keep all anthropic content-block / tool-use /
-    tool-result / system handling consistent with what the worker would do.
+    Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` / ``to_openai_tools`` to keep all anthropic content-
+    block / tool-use / tool-result / system handling consistent with what the worker would do.
     """
     from lmdeploy.serve.anthropic.adapter import to_openai_messages, to_openai_tools
     from lmdeploy.serve.anthropic.protocol import MessagesRequest
@@ -278,11 +274,10 @@ def _filter_anthropic_user_tools(tools) -> Optional[list]:
     """Drop Anthropic server-side tools (``web_search_*`` / ``computer_*`` /
     ``bash_*`` / ``text_editor_*``).
 
-    ``ToolParam`` in lmdeploy's anthropic protocol requires ``input_schema``;
-    server-side built-ins are managed by Anthropic itself and only carry
-    ``type`` + ``name``, so they fail ``MessagesRequest.model_validate`` and
-    the worker can't execute them anyway. Keep only entries that have an
-    ``input_schema`` (= user-defined tools the worker can route to).
+    ``ToolParam`` in lmdeploy's anthropic protocol requires ``input_schema``; server-side built-ins are managed by
+    Anthropic itself and only carry ``type`` + ``name``, so they fail ``MessagesRequest.model_validate`` and the worker
+    can't execute them anyway. Keep only entries that have an ``input_schema`` (= user-defined tools the worker can
+    route to).
 
     Returns the filtered list (possibly empty), or ``None`` if input was None.
     """
@@ -703,43 +698,59 @@ class SessionServer:
                     " The upstream worker may encounter an LLM call error."
                 )
 
-            # Single-phase write: nodes are persisted only now, already carrying their
-            # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
-            # raise above runs before any write, so a dropped turn leaves nothing
-            # half-written in the store (and no orphan placeholder to clean up).
+            # Atomic single-phase write: nodes are persisted only now, already carrying
+            # their final ``expert_key`` (a valid ref for MoE, None for dense). Both
+            # delta and response segments commit atomically in one TraceStore RPC so a
+            # failed turn never leaves a half-written prefix or orphaned payload refs.
+            segments_to_insert: list[tuple[str, TokenizedSegment]] = []
             if delta_ids:
-                await self.store.insert.remote(
-                    session_id,
-                    key=old_prompt,
-                    value=TokenizedSegment(
-                        text=delta_text,
-                        token_ids=delta_ids,
-                        expert_key=delta_expert,
+                segments_to_insert.append(
+                    (
+                        old_prompt,
+                        TokenizedSegment(
+                            text=delta_text,
+                            token_ids=delta_ids,
+                            expert_key=delta_expert,
+                            request_id=request_id,
+                            model_step=model_step,
+                            routed_experts_shared=lease is not None,
+                        ),
+                    )
+                )
+            segments_to_insert.append(
+                (
+                    new_prompt,
+                    TokenizedSegment(
+                        text=new_prompt[len(old_prompt) :],
+                        token_ids=output_token_ids,
+                        logprobs=output_logprobs,
+                        labels=output_token_ids,
+                        expert_key=response_expert,
+                        tool_call_count=len(assistant_msg.get("tool_calls") or []),
                         request_id=request_id,
                         model_step=model_step,
                         routed_experts_shared=lease is not None,
+                        length=len(output_token_ids),
                     ),
                 )
-                if delta_expert is not None and delta_expert in uncommitted_refs:
-                    uncommitted_refs.remove(delta_expert)
-            await self.store.insert.remote(
-                session_id,
-                key=new_prompt,
-                value=TokenizedSegment(
-                    text=new_prompt[len(old_prompt) :],
-                    token_ids=output_token_ids,
-                    logprobs=output_logprobs,
-                    labels=output_token_ids,
-                    expert_key=response_expert,
-                    tool_call_count=len(assistant_msg.get("tool_calls") or []),
-                    request_id=request_id,
-                    model_step=model_step,
-                    routed_experts_shared=lease is not None,
-                    length=len(output_token_ids),
-                ),
             )
-            if response_expert is not None and response_expert in uncommitted_refs:
-                uncommitted_refs.remove(response_expert)
+            if hasattr(self.store, "insert_batch"):
+                await self.store.insert_batch.remote(session_id, segments_to_insert)  # type: ignore[attr-defined]
+            else:
+                inserted_keys: list[str] = []
+                try:
+                    for seg_key, seg_val in segments_to_insert:
+                        await self.store.insert.remote(session_id, key=seg_key, value=seg_val)  # type: ignore[attr-defined]
+                        inserted_keys.append(seg_key)
+                except Exception:
+                    if hasattr(self.store, "release"):
+                        for inserted_key in reversed(inserted_keys):
+                            try:
+                                await self.store.release.remote(session_id, key=inserted_key)  # type: ignore[attr-defined]
+                            except Exception:
+                                pass
+                    raise
+            uncommitted_refs.clear()
         except Exception:
             await self._rollback_uncommitted_refs(uncommitted_refs, session_id=str(session_id))
             raise
@@ -1199,8 +1210,8 @@ class SessionServer:
     def _parse_stream_response(raw: bytes, fmt: str) -> Optional[dict]:
         """Parse an SSE stream and reconstruct the final response object.
 
-        Returns ``None`` when no complete response can be reconstructed. The
-        caller treats that as a local trace failure for trace-enabled requests.
+        Returns ``None`` when no complete response can be reconstructed. The caller treats that as a local trace
+        failure for trace-enabled requests.
         """
         text = raw.decode("utf-8", errors="replace")
         events: list[dict] = []

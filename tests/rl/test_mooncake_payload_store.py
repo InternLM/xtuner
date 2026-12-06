@@ -47,6 +47,7 @@ from xtuner.v1.rl.rollout.storage import (
     configure_lease_manager,
     create_payload_store,
     externalize_rollout_state_trajectory,
+    get_configured_store_config,
     get_existing_lease_manager,
     get_local_lease_manager,
     hydrate_rollout_state_trajectory,
@@ -288,7 +289,7 @@ class TestMooncakePayloadStore(unittest.TestCase):
         self.assertEqual(ref.dtype, "uint16")
         self.assertEqual(ref.shape, (3, 2, 4))
         self.assertEqual(ref.nbytes, non_contig.nbytes)
-        self.assertEqual(transfer.put_calls[0]["field_schemas"]["routed_experts"].codec, "ndarray")
+        self.assertIsNone(transfer.put_calls[0]["field_schemas"])
         with self.assertRaises(ValueError):
             PayloadRef(backend="mooncake", kind="routed_experts", payload={})
 
@@ -370,6 +371,9 @@ class TestPayloadLeaseAndSessionLifecycle(unittest.TestCase):
             server.store = SimpleNamespace(
                 search=SimpleNamespace(remote=AsyncMock(side_effect=lambda _sid, key, **kw: trie.search(key, **kw))),
                 insert=SimpleNamespace(remote=AsyncMock(side_effect=lambda _sid, key, value: trie.insert(key, value))),
+                insert_batch=SimpleNamespace(
+                    remote=AsyncMock(side_effect=lambda _sid, items: trie.insert_batch(items))
+                ),
             )
 
             req = {
@@ -1773,3 +1777,400 @@ class TestVerifyReviewFixes(unittest.TestCase):
             self.assertEqual(mgr.owners_for(ref), {"trace:s-val"})
             release_payload_owner("trace:s-val")
             self.assertEqual(deleted, ["mooncake:routed_experts:re-1"])
+
+    def test_externalized_trajectory_supervised_tokens_parity_with_tool_holes(self) -> None:
+        store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-sup")
+        mgr = get_local_lease_manager()
+        mgr.reset()
+        mgr.configure(deleter=store.release)
+
+        def _make_state() -> RolloutState:
+            st = RolloutState(
+                message=[{"role": "user", "content": "code"}],
+                rollout_id=401,
+                uid=401,
+                status=Status.COMPLETED,
+                prompt_ids=[1, 2],
+                response="a b",
+                response_ids=[101, 999, 102],
+                response_model_steps=[0, 0, 1],
+            )
+            # Token 999 is a Tool Observation hole (-100) inside the response suffix.
+            st.set_training_fields(
+                input_ids=[1, 2, 101, 999, 102],
+                labels=[-100, -100, 101, -100, 102],
+                logprobs=[0.0, 0.0, -0.1, 0.0, -0.2],
+            )
+            return st
+
+        with patch("ray.is_initialized", return_value=False):
+            for mask_seq in (
+                [[True, True, True]],
+                [[True, True, False]],
+                [[False, True, False]],
+                [[True, True, True], [False, True, True]],
+            ):
+                in_memory = _make_state()
+                externalized = _make_state()
+                externalize_rollout_state_trajectory(externalized, store, inplace=True)
+                self.assertEqual(externalized.response_supervision_mask, [True, False, True])
+
+                for mask in mask_seq:
+                    in_memory.apply_response_mask(mask)
+                    externalized.apply_response_mask(mask)
+                    self.assertEqual(
+                        externalized.train_meta.supervised_tokens,
+                        in_memory.train_meta.supervised_tokens,
+                    )
+                    self.assertEqual(externalized.train_meta, in_memory.train_meta)
+
+                hydrated = hydrate_rollout_state_trajectory(externalized, store=store, inplace=False)
+                self.assertEqual(hydrated.labels, in_memory.labels)
+                hydrated.validate_training()
+                release_payload_owner(externalized.trajectory_lease_owner)
+            self.assertEqual(fake_dist.objects, {})
+
+    def test_session_server_atomic_insert_batch_rolls_back_delta_on_second_failure(self) -> None:
+        async def run() -> None:
+            store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-atomic")
+            mgr = get_local_lease_manager()
+            mgr.reset()
+            mgr.configure(deleter=store.release)
+
+            trie = Trie()
+            server = SessionServer.__new__(SessionServer)
+            server.tokenizer = _dummy_tokenizer()
+            server.stop_word = "<eos>"
+            server.enable_return_routed_experts = True
+            server.supports_routed_experts_start_len = True
+            server.payload_store = store
+            server.store = SimpleNamespace(
+                search=SimpleNamespace(remote=AsyncMock(side_effect=lambda _sid, key, **kw: trie.search(key, **kw))),
+                insert=SimpleNamespace(remote=AsyncMock(side_effect=lambda _sid, key, value: trie.insert(key, value))),
+                insert_batch=SimpleNamespace(
+                    remote=AsyncMock(side_effect=lambda _sid, items: trie.insert_batch(items))
+                ),
+            )
+
+            req = {
+                "model": "m",
+                "session_id": "sess-atomic",
+                "messages": [{"role": "user", "content": "a b"}],
+            }
+            old_prompt = server.tokenizer.apply_chat_template(
+                req["messages"], add_generation_prompt=True, tokenize=False
+            )
+            new_prompt = server.tokenizer.apply_chat_template(
+                [*req["messages"], {"role": "assistant", "content": "a"}],
+                add_generation_prompt=False,
+                tokenize=False,
+            )
+            # Pre-populate ONLY new_prompt (2nd insert target) so 1st insert (old_prompt/delta)
+            # succeeds initially and 2nd insert (new_prompt/response) conflicts.
+            trie.insert(
+                new_prompt,
+                TokenizedSegment(
+                    text="preexisting",
+                    token_ids=[1],
+                    labels=[1],
+                    logprobs=[-0.1],
+                    request_id="req-existing",
+                    model_step=0,
+                ),
+            )
+
+            delta_ids = server.tokenizer.encode(old_prompt, add_special_tokens=False)
+            output_ids = [1, 2]
+            expected_rows = len(delta_ids) + len(output_ids) - 1
+            raw_r3 = np.arange(expected_rows * 2, dtype=np.uint16).reshape(expected_rows, 1, 2)
+            resp = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "stop",
+                        "output_ids": output_ids,
+                        "output_token_logprobs": [[-0.1, 1], [-0.2, 2]],
+                        "routed_experts": raw_r3,
+                    }
+                ]
+            }
+            with patch("ray.is_initialized", return_value=False):
+                with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                    await server.on_response(
+                        resp,
+                        session_server_module.FMT_OPENAI,
+                        req,
+                        lease=SimpleNamespace(request_id="req-new", model_step=0),
+                    )
+                # Neither delta node nor either Mooncake object may survive after atomic rollback.
+                self.assertEqual(trie.keys(), [new_prompt])
+                self.assertEqual(fake_dist.objects, {})
+                self.assertEqual(mgr.active_count(), 0)
+
+        asyncio.run(run())
+
+    def test_merge_incremental_r3_preserves_history_when_put_fails(self) -> None:
+        from xtuner.v1.rl.rollout.utils import merge_incremental_routed_experts
+
+        async def run() -> None:
+            store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-merge")
+            mgr = get_local_lease_manager()
+            mgr.reset()
+            mgr.configure(deleter=store.release)
+
+            with patch("ray.is_initialized", return_value=False):
+                hist_arr = np.arange(6, dtype=np.uint16).reshape(3, 1, 2)
+                cur_arr = np.arange(6, 10, dtype=np.uint16).reshape(2, 1, 2)
+                hist_ref = store.put(hist_arr, key="hist")
+                cur_ref = store.put(cur_arr, key="cur")
+                retain_payload_lease([hist_ref, cur_ref], owner_id="rollout:77")
+                self.assertEqual(len(fake_dist.objects), 2)
+
+                with patch.object(store, "put", side_effect=RuntimeError("mooncake out of space")):
+                    with self.assertRaisesRegex(RuntimeError, "mooncake out of space"):
+                        await merge_incremental_routed_experts(
+                            hist_ref,
+                            cur_ref,
+                            start_len=3,
+                            total_len=5,
+                            payload_store=store,
+                            lease_owner="rollout:77",
+                            key="merged",
+                        )
+
+                # Both old objects and leases must still be intact for retry!
+                self.assertEqual(len(fake_dist.objects), 2)
+                self.assertEqual(mgr.owners_for(hist_ref), {"rollout:77"})
+                self.assertEqual(mgr.owners_for(cur_ref), {"rollout:77"})
+
+                # Subsequent retry succeeds and releases the old refs cleanly.
+                merged_ref = await merge_incremental_routed_experts(
+                    hist_ref,
+                    cur_ref,
+                    start_len=3,
+                    total_len=5,
+                    payload_store=store,
+                    lease_owner="rollout:77",
+                    key="merged",
+                )
+                self.assertEqual(len(fake_dist.objects), 1)
+                self.assertEqual(mgr.owners_for(merged_ref), {"rollout:77"})
+                np.testing.assert_array_equal(store.get(merged_ref), np.concatenate([hist_arr, cur_arr], axis=0))
+
+                # Also verify PartialRolloutHandler.postprocess preserves history on PUT failure.
+                state = RolloutState(
+                    message=[{"role": "user", "content": "partial"}],
+                    rollout_id=78,
+                    uid=78,
+                    prompt_ids=[1, 2],
+                    response="ab",
+                    response_ids=[3, 4, 5, 6],
+                    logprobs=[-0.1, -0.1, -0.1, -0.1],
+                    routed_experts=merged_ref,
+                    routed_experts_lease_owner="rollout:77",
+                )
+                next_suffix = np.arange(10, 14, dtype=np.uint16).reshape(2, 1, 2)
+                next_ref = store.put(next_suffix, key="next")
+                retain_payload_lease([next_ref], owner_id="rollout:77")
+                handler = PartialRolloutHandler(payload_store=store)
+                with patch.object(store, "put", side_effect=RuntimeError("transient put failure")):
+                    with self.assertRaisesRegex(RuntimeError, "transient put failure"):
+                        await handler.postprocess(
+                            state,
+                            response="cd",
+                            response_ids=[7, 8],
+                            logprobs=[-0.2, -0.2],
+                            routed_experts=next_ref,
+                            finish_reason="stop",
+                            status=Status.COMPLETED,
+                            prompt_tokens=6,
+                            completion_tokens=2,
+                            routed_experts_start_len=5,
+                        )
+                self.assertIs(state.routed_experts, merged_ref)
+                self.assertEqual(len(fake_dist.objects), 2)
+
+        asyncio.run(run())
+
+    def test_local_lease_manager_rejects_retain_during_concurrent_delete(self) -> None:
+        import threading
+
+        entered_delete = threading.Event()
+        allow_finish = threading.Event()
+        delete_calls: list[str] = []
+
+        def _slow_deleter(ref: PayloadRef) -> None:
+            delete_calls.append(ref.resolved_lease_key())
+            entered_delete.set()
+            allow_finish.wait(timeout=5.0)
+
+        mgr = LocalPayloadLeaseManager(deleter=_slow_deleter)
+        ref = PayloadRef(
+            backend="mooncake",
+            kind="trajectory",
+            payload={"k": "race"},
+            nbytes=16,
+            lease_key="mooncake:trajectory:race",
+        )
+        mgr.retain([ref], "owner-1")
+
+        t_del = threading.Thread(target=lambda: mgr.release([ref], "owner-1", delete=True))
+        t_del.start()
+        self.assertTrue(entered_delete.wait(timeout=5.0))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "while deletion is in progress"):
+                mgr.retain([ref], "owner-2")
+            # Concurrent flush must not invoke deleter a second time for the same in-flight key.
+            undeleted, ok = mgr.flush_pending_deletes()
+            self.assertEqual(undeleted, [])
+            self.assertTrue(ok)
+            self.assertEqual(len(delete_calls), 1)
+        finally:
+            allow_finish.set()
+            t_del.join(timeout=5.0)
+        self.assertEqual(mgr.active_count(), 0)
+        self.assertEqual(mgr.pending_delete_count(), 0)
+
+    def test_get_configured_store_config_does_not_fallback_across_runs_and_handles_none_run_id(self) -> None:
+        with patch("ray.is_initialized", return_value=False):
+            cfg_none = PayloadStoreConfig(backend="mooncake")
+            self.assertEqual(cfg_none.resolved_run_id(), "")
+            configure_lease_manager(cfg_none)
+
+            cfg_a = PayloadStoreConfig(
+                backend="mooncake",
+                mooncake=MooncakeStoreConfig(master_server_address="10.0.0.1:50051", run_id="run-A"),
+            )
+            configure_lease_manager(cfg_a)
+            self.assertIs(get_configured_store_config(run_id="run-A"), cfg_a)
+            self.assertIsNone(get_configured_store_config(run_id="run-B"))
+            self.assertIs(get_configured_store_config(run_id=None), cfg_a)
+
+    def test_sampler_rolls_back_mm_refs_on_retain_failure(self) -> None:
+        from xtuner.v1.rl.agent_loop_manager.sampler import _DatasetSampler
+
+        store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-sampler")
+        mgr = get_local_lease_manager()
+        mgr.reset()
+        mgr.configure(deleter=store.release)
+
+        def _make_loader():
+            state = RolloutState(
+                message=[{"role": "user", "content": "img"}],
+                mm_info={"pixel_values": np.ones((2, 4), dtype=np.float32)},
+            )
+            return [[state]]
+
+        with (
+            patch("ray.is_initialized", return_value=False),
+            patch("xtuner.v1.rl.agent_loop_manager.sampler._resolve_mm_store", return_value=store),
+        ):
+            # Case 1: retain fails on the very first copy -> direct store release cleans up.
+            sampler1 = _DatasetSampler(dataloader=_make_loader(), prompt_repeat_k=3)  # type: ignore[arg-type]
+            with patch(
+                "xtuner.v1.rl.agent_loop_manager.sampler.retain_payload_lease",
+                side_effect=RuntimeError("lease rpc failed on 1st"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "lease rpc failed on 1st"):
+                    sampler1.sample_from_dataloader()
+            self.assertEqual(fake_dist.objects, {})
+
+            # Case 2: retain succeeds on 1st copy, fails on 2nd copy -> releasing 1st owner cleans up.
+            calls = {"n": 0}
+
+            def _fail_second(refs, *, owner_id: str) -> int:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("lease rpc failed on 2nd")
+                return retain_payload_lease(refs, owner_id=owner_id)
+
+            sampler2 = _DatasetSampler(dataloader=_make_loader(), prompt_repeat_k=3)  # type: ignore[arg-type]
+            with patch("xtuner.v1.rl.agent_loop_manager.sampler.retain_payload_lease", side_effect=_fail_second):
+                with self.assertRaisesRegex(RuntimeError, "lease rpc failed on 2nd"):
+                    sampler2.sample_from_dataloader()
+            self.assertEqual(fake_dist.objects, {})
+            self.assertEqual(mgr.active_count(), 0)
+
+    def test_replay_buffer_snapshot_and_restore_reuses_single_mooncake_client(self) -> None:
+        store, fake_dist, _ = _make_fake_mooncake_store(run_id="r-reuse")
+        cfg = PayloadStoreConfig(
+            backend="mooncake",
+            mooncake=MooncakeStoreConfig(master_server_address="127.0.0.1:50051", run_id="r-reuse"),
+        )
+        mgr = get_local_lease_manager()
+        mgr.reset()
+        mgr.configure(cfg, deleter=store.release)
+
+        created_count = {"n": 0}
+        closed_count = {"n": 0}
+
+        class _CountingProxyStore:
+            backend = "mooncake"
+
+            def __init__(self, inner: MooncakePayloadStore) -> None:
+                self._inner = inner
+
+            def put(self, *args, **kwargs):
+                return self._inner.put(*args, **kwargs)
+
+            def put_payload(self, *args, **kwargs):
+                return self._inner.put_payload(*args, **kwargs)
+
+            def put_bundle(self, *args, **kwargs):
+                return self._inner.put_bundle(*args, **kwargs)
+
+            def get(self, ref):
+                return self._inner.get(ref)
+
+            def get_bundle(self, ref):
+                return self._inner.get_bundle(ref)
+
+            def release(self, ref):
+                return self._inner.release(ref)
+
+            def close(self) -> None:
+                closed_count["n"] += 1
+
+        def _fake_create_store(_cfg, **_kwargs):
+            created_count["n"] += 1
+            return _CountingProxyStore(store)
+
+        with patch("ray.is_initialized", return_value=False):
+            states = []
+            for idx in range(3):
+                r3_ref = store.put(np.full((2, 1, 2), idx, dtype=np.uint16), key=f"r3:{idx}")
+                px_ref = store.put_payload(
+                    np.full((2, 2), float(idx), dtype=np.float32), kind="mm_pixel", key=f"px:{idx}"
+                )
+                st = RolloutState(
+                    message=[{"role": "user", "content": f"q{idx}"}],
+                    rollout_id=500 + idx,
+                    uid=500 + idx,
+                    status=Status.COMPLETED,
+                    prompt_ids=[1, 2],
+                    response="ok",
+                    response_ids=[3, 4],
+                    input_ids=[1, 2, 3, 4],
+                    labels=[-100, -100, 3, 4],
+                    routed_experts=r3_ref,
+                    mm_info={"pixel_values": px_ref},
+                )
+                externalize_rollout_state_trajectory(st, store, inplace=True)
+                states.append(st)
+
+            with patch("xtuner.v1.rl.rollout.storage.lease.create_payload_store", side_effect=_fake_create_store):
+                from xtuner.v1.rl.rollout.storage import close_shared_payload_stores
+
+                close_shared_payload_stores()
+                try:
+                    snap = _snapshot_nested_objectrefs(states)
+                    self.assertEqual(created_count["n"], 1)
+                    self.assertEqual(closed_count["n"], 0)
+
+                    restored = _restore_nested_objectrefs(snap)
+                    self.assertEqual(created_count["n"], 2)
+                    self.assertEqual(closed_count["n"], 0)
+                    self.assertEqual(len(restored), 3)
+                finally:
+                    close_shared_payload_stores()
+                    self.assertEqual(closed_count["n"], 2)

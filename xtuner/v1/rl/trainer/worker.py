@@ -228,9 +228,8 @@ class WorkerLogItem(TypedDict):
 class TrainingWorker(SingleAcceleratorWorker):
     """The Ray process host holding the actor and optional critic role.
 
-    The worker owns the process group, data/SP mesh, one shared ``TrainBatch``
-    and the named RPC surface. Roles own their engines, schedulers and placement
-    facts; they receive the batch as an argument and never read a host cache.
+    The worker owns the process group, data/SP mesh, one shared ``TrainBatch`` and the named RPC surface. Roles own
+    their engines, schedulers and placement facts; they receive the batch as an argument and never read a host cache.
     """
 
     def __init__(
@@ -496,7 +495,6 @@ class TrainingWorker(SingleAcceleratorWorker):
     def suspend_train_nccl_process_groups(self) -> dict[str, object]:
         """Suspend train-side NCCL PG backends after weight sync and train
         offload."""
-
         include_default = (
             os.getenv(
                 "XTUNER_SUSPEND_TRAIN_NCCL_INCLUDE_DEFAULT",
@@ -518,7 +516,6 @@ class TrainingWorker(SingleAcceleratorWorker):
     @ray_method
     def resume_train_nccl_process_groups(self) -> dict[str, object]:
         """Resume train-side NCCL PG backends before FSDP2 runs again."""
-
         details = resume_nccl_process_groups()
         errors = [str(detail["error"]) for detail in details if "error" in detail]
         DEVICE_MODULE.empty_cache()

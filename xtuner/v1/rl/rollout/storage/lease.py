@@ -24,7 +24,7 @@ _LEASE_MANAGER_NAMESPACE = "xtuner_rollout"
 _actor_handles_by_name: dict[str, Any] = {}
 _active_run_id: str = ""
 _owner_run_ids: dict[str, set[str]] = {}
-_local_fallback_manager: "LocalPayloadLeaseManager | None" = None
+_local_fallback_manager: LocalPayloadLeaseManager | None = None
 _local_lock = threading.Lock()
 _shared_stores: dict[tuple[str, bool, bool], PayloadStore] = {}
 _shared_store_lock = threading.Lock()
@@ -110,9 +110,8 @@ def close_shared_payload_stores() -> None:
 class LocalPayloadLeaseManager:
     """In-process reference-counted lease table for external payload refs.
 
-    Each owner (e.g. ``trace:{session_id}`` or ``state:{uuid}``) can idempotently
-    retain and release references. A stored payload is deleted only when its last
-    active owner releases it.
+    Each owner (e.g. ``trace:{session_id}`` or ``state:{uuid}``) can idempotently retain and release references. A
+    stored payload is deleted only when its last active owner releases it.
     """
 
     def __init__(
@@ -126,6 +125,7 @@ class LocalPayloadLeaseManager:
         self._keys_by_owner: dict[str, set[str]] = {}
         self._refs_by_key: dict[str, PayloadRef] = {}
         self._pending_deletes: dict[str, PayloadRef] = {}
+        self._deleting_keys: set[str] = set()
         self._store_config = store_config
         self._deleter = deleter
         self._store: PayloadStore | None = None
@@ -141,7 +141,7 @@ class LocalPayloadLeaseManager:
                 if self._store_config is not None and _store_config_identity(
                     self._store_config
                 ) != _store_config_identity(store_config):
-                    if self._owners_by_key or self._pending_deletes:
+                    if self._owners_by_key or self._pending_deletes or self._deleting_keys:
                         raise RuntimeError(
                             "Cannot reconfigure an active PayloadLeaseManager with a different store endpoint "
                             "while leases or pending deletes remain tracked. Use distinct run_id values to "
@@ -189,9 +189,14 @@ class LocalPayloadLeaseManager:
         if not owner_id:
             raise ValueError("owner_id must be non-empty")
         with self._lock:
+            ref_list = list(refs)
+            for ref in ref_list:
+                key = ref.resolved_lease_key()
+                if key in self._deleting_keys:
+                    raise RuntimeError(f"Cannot retain payload {key!r} while deletion is in progress")
             added = 0
             owner_keys = self._keys_by_owner.setdefault(owner_id, set())
-            for ref in refs:
+            for ref in ref_list:
                 key = ref.resolved_lease_key()
                 self._pending_deletes.pop(key, None)
                 owners = self._owners_by_key.setdefault(key, set())
@@ -221,20 +226,26 @@ class LocalPayloadLeaseManager:
                 key = ref.resolved_lease_key()
                 if key not in self._owners_by_key:
                     candidates[key] = ref
-        if not candidates:
-            return [], True
-
-        undeleted: list[PayloadRef] = []
-        for key, ref in candidates.items():
-            with self._lock:
+            claimed: list[tuple[str, PayloadRef, Callable[[PayloadRef], None] | None]] = []
+            for key, ref in candidates.items():
                 if key in self._owners_by_key:
                     self._pending_deletes.pop(key, None)
                     continue
+                if key in self._deleting_keys:
+                    continue
                 deleter = self._get_deleter_for_ref(ref)
+                if deleter is None:
+                    self._pending_deletes[key] = ref
+                    claimed.append((key, ref, None))
+                else:
+                    self._deleting_keys.add(key)
+                    claimed.append((key, ref, deleter))
+        if not claimed:
+            return [], True
+
+        undeleted: list[PayloadRef] = []
+        for key, ref, deleter in claimed:
             if deleter is None:
-                with self._lock:
-                    if key not in self._owners_by_key:
-                        self._pending_deletes[key] = ref
                 undeleted.append(ref)
                 continue
             try:
@@ -242,16 +253,19 @@ class LocalPayloadLeaseManager:
             except Exception as exc:
                 get_logger().warning(f"Failed to delete released payload {key}: {exc}")
                 with self._lock:
+                    self._deleting_keys.discard(key)
                     if key not in self._owners_by_key:
                         self._pending_deletes[key] = ref
                 undeleted.append(ref)
             else:
                 with self._lock:
+                    self._deleting_keys.discard(key)
                     self._pending_deletes.pop(key, None)
         return undeleted, len(undeleted) == 0
 
     def flush_pending_deletes(self) -> tuple[list[PayloadRef], bool]:
-        """Retry deleting any previously failed or deferred expired payload refs."""
+        """Retry deleting any previously failed or deferred expired payload
+        refs."""
         return self._delete_refs([])
 
     def pending_delete_count(self) -> int:
@@ -292,7 +306,8 @@ class LocalPayloadLeaseManager:
         *,
         delete: bool = True,
     ) -> list[PayloadRef]:
-        """Release ``owner_id`` from ``refs``; returns refs whose count hit 0."""
+        """Release ``owner_id`` from ``refs``; returns refs whose count hit
+        0."""
         expired = self._pop_released_refs(refs, owner_id)
         if delete:
             self._delete_refs(expired)
@@ -303,7 +318,8 @@ class LocalPayloadLeaseManager:
         refs: Iterable[PayloadRef],
         owner_id: str,
     ) -> tuple[list[PayloadRef], list[PayloadRef], bool]:
-        """Release ``owner_id`` from ``refs`` and report undeleted expired refs."""
+        """Release ``owner_id`` from ``refs`` and report undeleted expired
+        refs."""
         expired = self._pop_released_refs(refs, owner_id)
         undeleted, all_deleted = self._delete_refs(expired)
         return expired, undeleted, all_deleted
@@ -366,6 +382,7 @@ class LocalPayloadLeaseManager:
             self._keys_by_owner.clear()
             self._refs_by_key.clear()
             self._pending_deletes.clear()
+            self._deleting_keys.clear()
             self._store_config = None
             self._deleter = None
             if self._store is not None:
@@ -465,7 +482,7 @@ def get_lease_manager(run_id: str | None = None) -> Any:
 
     for attempt in range(10):
         try:
-            actor = PayloadLeaseManagerActor.options(
+            actor = PayloadLeaseManagerActor.options(  # type: ignore[attr-defined]
                 name=actor_name,
                 namespace=_LEASE_MANAGER_NAMESPACE,
             ).remote()
@@ -485,7 +502,8 @@ def get_lease_manager(run_id: str | None = None) -> Any:
 
 
 def get_existing_lease_manager(run_id: str | None = None) -> Any | None:
-    """Return the existing run-scoped lease manager actor without creating one."""
+    """Return the existing run-scoped lease manager actor without creating
+    one."""
     if not ray.is_initialized():
         with _local_lock:
             _actor_handles_by_name.clear()
@@ -506,7 +524,8 @@ def get_existing_lease_manager(run_id: str | None = None) -> Any | None:
 
 
 def configure_lease_manager(store_config: PayloadStoreConfig) -> None:
-    """Ensure the active run's lease manager knows how to delete expired objects."""
+    """Ensure the active run's lease manager knows how to delete expired
+    objects."""
     global _active_run_id
     run_id = store_config.resolved_run_id().strip()
     _active_run_id = run_id
@@ -545,14 +564,15 @@ def shutdown_lease_manager(run_id: str | None = None) -> None:
 
 def get_configured_store_config(run_id: str | None = None) -> PayloadStoreConfig | None:
     """Return the configured external store config for ``run_id`` if any."""
+    target_run_id = run_id.strip() if run_id is not None else None
     local_cfg = get_local_lease_manager().get_store_config()
-    if local_cfg is not None and (run_id is None or local_cfg.resolved_run_id() == run_id):
+    if local_cfg is not None and (target_run_id is None or local_cfg.resolved_run_id() == target_run_id):
         return local_cfg
     if ray.is_initialized():
-        manager = get_existing_lease_manager(run_id=run_id)
+        manager = get_existing_lease_manager(run_id=target_run_id)
         if manager is not None:
             return ray.get(manager.get_store_config.remote())
-    return local_cfg
+    return local_cfg if target_run_id is None else None
 
 
 def _release_locally(

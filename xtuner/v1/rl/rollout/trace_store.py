@@ -21,7 +21,8 @@ _handle_cache: Any = None
 
 
 def _release_trace_external_refs(value: Any, *, session_id: str | None) -> None:
-    """Release ``trace:{session_id}`` leases on external routed-experts ``PayloadRef``s."""
+    """Release ``trace:{session_id}`` leases on external routed-experts
+    ``PayloadRef``s."""
     refs = iter_routed_experts_refs(value)
     if not refs:
         return
@@ -294,13 +295,7 @@ class Trie:
             stack.extend((child, key + token) for token, child in reversed(list(node.children.items())))
         return result
 
-    def insert(self, key: str, value: Any) -> None:
-        """Insert a (key, value) pair into the Trie.
-
-        Args:
-            key (str): The key string to insert.
-            value (Any): The value to store at the destination node.
-        """
+    def _insert_with_undo(self, key: str, value: Any, undo_ops: list[Any]) -> None:
         node = self.root
         while key:
             best_prefix = ""
@@ -312,12 +307,18 @@ class Trie:
                 node = node.children[best_prefix]
                 key = key[len(best_prefix) :]
             else:
-                # create a new child node for the remaining key
-                node.children[key] = TreeNode(value=None, parent=node)
-                node = node.children[key]
+                parent = node
+                edge_key = key
+                child = TreeNode(value=None, parent=parent)
+                parent.children[edge_key] = child
+
+                def _undo_edge(p: TreeNode = parent, k: str = edge_key) -> None:
+                    p.children.pop(k, None)
+
+                undo_ops.append(_undo_edge)
+                node = child
                 break
 
-        node.written_at = time.time()
         if node.value is not None and (
             getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
         ):
@@ -326,7 +327,39 @@ class Trie:
                 f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
                 f"new_request_id={getattr(value, 'request_id', None)}"
             )
+        prev_value = node.value
+        prev_written_at = node.written_at
+
+        def _undo_value(n: TreeNode = node, v: Any = prev_value, t: float = prev_written_at) -> None:
+            n.value = v
+            n.written_at = t
+
+        undo_ops.append(_undo_value)
+        node.written_at = time.time()
         node.value = value
+
+    def insert_batch(self, items: List[Tuple[str, Any]]) -> None:
+        """Atomically insert multiple ``(key, value)`` pairs into the Trie.
+
+        If any insertion conflicts or raises, every preceding mutation in the batch is rolled back before re-raising.
+        """
+        undo_ops: list[Any] = []
+        try:
+            for key, value in items:
+                self._insert_with_undo(key, value, undo_ops)
+        except Exception:
+            for undo in reversed(undo_ops):
+                undo()
+            raise
+
+    def insert(self, key: str, value: Any) -> None:
+        """Insert a (key, value) pair into the Trie.
+
+        Args:
+            key (str): The key string to insert.
+            value (Any): The value to store at the destination node.
+        """
+        self.insert_batch([(key, value)])
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
         """Search for the longest prefix matching the input text.
@@ -470,6 +503,18 @@ class RolloutTraceStore:
         """
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
+
+    def insert_batch(self, session_id: str, items: List[Tuple[str, Any]]) -> None:
+        """Atomically insert multiple ``(key, value)`` pairs into a session's
+        Trie."""
+        existed = session_id in self.sessions
+        trie = self.get_or_create(session_id)
+        try:
+            trie.insert_batch(items)
+        except Exception:
+            if not existed and not trie.root.children and trie.root.value is None:
+                self.sessions.pop(session_id, None)
+            raise
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.

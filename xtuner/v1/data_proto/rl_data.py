@@ -127,10 +127,9 @@ class TeacherTargets(BaseModel):
 class TrainMeta:
     """Lightweight training summary owned and published by ``RolloutState``.
 
-    ``num_tokens`` stays a ``RolloutState`` field (the single shifted training length);
-    this record only carries prompt/response shape, supervision count, layout and
-    presence flags. It is a plain frozen dataclass so Ray/debug snapshots can rebuild it
-    with ``dataclasses.replace``.
+    ``num_tokens`` stays a ``RolloutState`` field (the single shifted training length); this record only carries
+    prompt/response shape, supervision count, layout and presence flags. It is a plain frozen dataclass so Ray/debug
+    snapshots can rebuild it with ``dataclasses.replace``.
     """
 
     prompt_length: int
@@ -181,6 +180,7 @@ class RolloutState(BaseModel):
     trajectory_lease_owner: str | None = None
     min_response_model_step: int | None = None
     deferred_response_mask: list[bool] | None = None
+    response_supervision_mask: list[bool] | None = None
     finish_reason: str | None = None
     # response_model_steps：记录 response_ids 中每个 token 来自哪个 model_step，与 response_ids 长度相同。
     # 环境/工具等非模型生成位沿用所在 rollout cycle 的 model_step 占位（勿填 0，避免污染 min() 语义）。
@@ -236,6 +236,7 @@ class RolloutState(BaseModel):
         self.logprobs = full_logprobs
         self.num_tokens = len(ids) - 1
         self.deferred_response_mask = None
+        self.response_supervision_mask = None
         if self.response_model_steps:
             self.min_response_model_step = min(self.response_model_steps)
         self.train_meta = meta
@@ -264,7 +265,16 @@ class RolloutState(BaseModel):
             else:
                 merged_mask = [bool(keep) for keep in effective_mask]
             self.deferred_response_mask = merged_mask
-            self.train_meta = replace(self.train_meta, supervised_tokens=sum(1 for keep in merged_mask if keep))
+            if self.response_supervision_mask is not None and len(self.response_supervision_mask) == len(merged_mask):
+                supervised_tokens = sum(
+                    1 for supervised, keep in zip(self.response_supervision_mask, merged_mask) if supervised and keep
+                )
+            else:
+                supervised_tokens = min(
+                    self.train_meta.supervised_tokens,
+                    sum(1 for keep in merged_mask if keep),
+                )
+            self.train_meta = replace(self.train_meta, supervised_tokens=supervised_tokens)
             return
         if len(effective_mask) != len(self.response_ids or []):
             raise ValueError("Response mask must align with response_ids")
@@ -312,6 +322,7 @@ class RolloutState(BaseModel):
         self.trajectory_lease_owner = None
         self.min_response_model_step = None
         self.deferred_response_mask = None
+        self.response_supervision_mask = None
         prompt_ids = self.prompt_ids
         self.tokens = list(prompt_ids) if prompt_ids is not None else None
         self.response = ""
@@ -419,13 +430,15 @@ def _release_state_external_routed_experts(rollout_state: RolloutState) -> None:
 
 
 def _release_state_external_trajectory(rollout_state: RolloutState) -> None:
-    """Release lease-managed external trajectory bundle ownership for a state."""
+    """Release lease-managed external trajectory bundle ownership for a
+    state."""
     external_refs = iter_external_refs(rollout_state.trajectory_ref)
     _release_external_owner_or_refs(external_refs, rollout_state.trajectory_lease_owner)
 
 
 def _release_state_external_mm(rollout_state: RolloutState) -> None:
-    """Release lease-managed external multimodal pixel ownership for a state."""
+    """Release lease-managed external multimodal pixel ownership for a
+    state."""
     external_refs = iter_external_refs(rollout_state.mm_info)
     fallback = f"rollout:{rollout_state.rollout_id}" if rollout_state.rollout_id is not None else None
     _release_external_owner_or_refs(external_refs, rollout_state.mm_lease_owner, fallback)
@@ -483,7 +496,6 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
 
 def discard_rollout_state(rollout_state: RolloutState) -> RolloutState:
     """Release heavy references and clear fields before dropping a rollout."""
-
     free_rollout_state_refs(rollout_state)
 
     for field_name, field in type(rollout_state).model_fields.items():

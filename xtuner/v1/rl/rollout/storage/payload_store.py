@@ -184,7 +184,8 @@ class MooncakeStoreConfig(BaseModel):
         contribute_segment: bool = True,
         zero_local_buffer: bool = False,
     ) -> dict[str, Any]:
-        """Convert config to the dictionary expected by ``MooncakeDistributedStore.setup()``."""
+        """Convert config to the dictionary expected by
+        ``MooncakeDistributedStore.setup()``."""
         local_hostname = self.local_hostname if self.local_hostname is not None else _default_local_hostname()
         metadata_server = _resolve_setting(self.metadata_server, "MOONCAKE_TE_META_DATA_SERVER", "P2PHANDSHAKE")
         protocol = _resolve_setting(self.protocol, "MOONCAKE_PROTOCOL", "tcp")
@@ -235,15 +236,17 @@ class PayloadStoreConfig(BaseModel):
         return self
 
     def resolved_run_id(self) -> str:
-        """Return the run identifier used to isolate external store keys and lease actors."""
-        return self.mooncake.run_id
+        """Return the run identifier used to isolate external store keys and
+        lease actors."""
+        return self.mooncake.run_id or ""
 
 
 @runtime_checkable
 class PayloadStore(Protocol):
     """Protocol for pluggable routed-experts and trajectory payload stores."""
 
-    backend: Literal["ray", "mooncake"]
+    @property
+    def backend(self) -> Literal["ray", "mooncake"]: ...
 
     def put(self, array: np.ndarray, *, key: str = "", session_id: str = "", request_id: str = "") -> Any: ...
 
@@ -420,7 +423,8 @@ def _retry_transfer(operation: Callable[[], Any], *, replica_num: int, total_sec
 
 
 def _pack_ndarray_bundle(bundle: dict[str, np.ndarray]) -> np.ndarray:
-    """Serialize a heterogeneously shaped ndarray dict into one contiguous uint8 buffer."""
+    """Serialize a heterogeneously shaped ndarray dict into one contiguous
+    uint8 buffer."""
     manifest: list[list[Any]] = []
     arrays: list[np.ndarray] = []
     offset = 0
@@ -447,7 +451,8 @@ def _pack_ndarray_bundle(bundle: dict[str, np.ndarray]) -> np.ndarray:
 
 
 def _unpack_ndarray_bundle(packed: np.ndarray) -> dict[str, np.ndarray]:
-    """Decode a buffer produced by :func:`_pack_ndarray_bundle` into copied arrays."""
+    """Decode a buffer produced by :func:`_pack_ndarray_bundle` into copied
+    arrays."""
     flat = np.ascontiguousarray(packed).view(np.uint8).reshape(-1)
     if flat.nbytes < _BUNDLE_HEADER_STRUCT.size:
         raise ValueError("Corrupted Mooncake bundle buffer: truncated header length")
@@ -465,7 +470,8 @@ def _unpack_ndarray_bundle(packed: np.ndarray) -> dict[str, np.ndarray]:
 
 
 class MooncakePayloadStore:
-    """Mooncake-backed store for routed experts, multimodal tensors, and trajectory bundles."""
+    """Mooncake-backed store for routed experts, multimodal tensors, and
+    trajectory bundles."""
 
     backend: Literal["mooncake"] = "mooncake"
 
@@ -581,10 +587,10 @@ class MooncakePayloadStore:
         field_name = "routed_experts" if kind == "routed_experts" else "array"
         contiguous = np.ascontiguousarray(array)
         shape = tuple(int(dim) for dim in contiguous.shape)
-        if kind != "routed_experts":
-            try:
-                tensor_payload = torch.from_numpy(contiguous).unsqueeze(0)
-            except TypeError:
+        try:
+            tensor_payload = torch.from_numpy(contiguous).unsqueeze(0)
+        except TypeError:
+            if kind != "routed_experts":
                 return self.put_bundle(
                     {field_name: contiguous},
                     kind=kind,
@@ -592,9 +598,9 @@ class MooncakePayloadStore:
                     session_id=session_id,
                     request_id=request_id,
                 )
-            exported = self._put_bundle_dict({field_name: tensor_payload}, use_schemas=False)
+            exported = self._put_bundle_dict({field_name: contiguous}, use_schemas=True)
         else:
-            exported = self._put_bundle_dict({field_name: contiguous})
+            exported = self._put_bundle_dict({field_name: tensor_payload}, use_schemas=False)
         return PayloadRef(
             backend="mooncake",
             kind=kind,
@@ -606,7 +612,7 @@ class MooncakePayloadStore:
             key=key,
             session_id=session_id,
             request_id=request_id,
-            run_id=self._config.run_id,
+            run_id=self._config.run_id or "",
             lease_key=canonical_lease_key(f"mooncake:{kind}", exported),
         )
 
@@ -635,7 +641,7 @@ class MooncakePayloadStore:
             key=key,
             session_id=session_id,
             request_id=request_id,
-            run_id=self._config.run_id,
+            run_id=self._config.run_id or "",
             lease_key=canonical_lease_key(f"mooncake:{kind}", exported),
         )
 
@@ -768,6 +774,15 @@ def externalize_rollout_state_trajectory(
     if min_step is None and state.response_model_steps:
         min_step = min(state.response_model_steps)
 
+    response_supervision_mask = state.response_supervision_mask
+    if state.labels is not None and state.train_meta is not None:
+        response_len = state.train_meta.response_length
+        start = len(state.labels) - response_len
+        if start >= 0:
+            response_supervision_mask = [
+                (start + idx >= 1) and (state.labels[start + idx] != -100) for idx in range(response_len)
+            ]
+
     key_suffix = str(state.rollout_id) if state.rollout_id is not None else uuid4().hex
     session_id = str(state.session_id) if state.session_id is not None else ""
     ref = store.put_bundle(
@@ -798,6 +813,7 @@ def externalize_rollout_state_trajectory(
         extra_copy.pop("train_prompt_ids", None)
         target.extra_fields = extra_copy
     target.min_response_model_step = min_step
+    target.response_supervision_mask = response_supervision_mask
     target.trajectory_ref = ref
     target.trajectory_lease_owner = lease_owner
     return target
@@ -861,5 +877,6 @@ def hydrate_rollout_state_trajectory(
         target.labels = labels
         if inplace:
             target.deferred_response_mask = None
+            target.response_supervision_mask = None
 
     return target

@@ -72,7 +72,8 @@ class ActorSnapshot:
 
 
 class ActorWorker(RoleWorker):
-    """The policy role: ref model, distillation, MTP, SFT tail and weight sync."""
+    """The policy role: ref model, distillation, MTP, SFT tail and weight
+    sync."""
 
     role_name = "actor"
     loss_cfg: BaseRLLossConfig

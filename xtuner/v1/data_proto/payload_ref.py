@@ -111,15 +111,18 @@ def contains_external_ref(
     *,
     kinds: tuple[PayloadKind, ...] | None = None,
 ) -> bool:
-    """Return whether ``value`` contains any matching external payload reference."""
+    """Return whether ``value`` contains any matching external payload
+    reference."""
     return bool(iter_external_refs(value, kinds=kinds))
 
 
 def iter_routed_experts_refs(value: Any) -> list[PayloadRef]:
-    """Collect routed-experts ``PayloadRef`` instances from nested containers."""
+    """Collect routed-experts ``PayloadRef`` instances from nested
+    containers."""
     return iter_external_refs(value, kinds=("routed_experts",))
 
 
 def contains_routed_experts_ref(value: Any) -> bool:
-    """Return whether ``value`` contains at least one routed-experts ``PayloadRef``."""
+    """Return whether ``value`` contains at least one routed-experts
+    ``PayloadRef``."""
     return contains_external_ref(value, kinds=("routed_experts",))

@@ -363,7 +363,8 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
 
 
 def _warn_shared_kv_mooncake_master(cfg: "BaseRLTrainerConfig", payload_master: str) -> None:
-    """Warn when inference KV-cache Mooncake Store shares the same master as PayloadStore."""
+    """Warn when inference KV-cache Mooncake Store shares the same master as
+    PayloadStore."""
     payload_addr = payload_master.strip()
     if not payload_addr:
         return

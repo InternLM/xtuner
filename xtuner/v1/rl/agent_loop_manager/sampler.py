@@ -19,6 +19,7 @@ from xtuner.v1.rl.rollout.storage import (
     PayloadStoreConfig,
     get_configured_store_config,
     get_shared_payload_store,
+    release_payload_owner,
     retain_payload_lease,
 )
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
@@ -93,17 +94,29 @@ def put_to_ray(
 ) -> RolloutState:
     if hasattr(data, "mm_info") and data.mm_info is not None:
         mm_store = _resolve_mm_store(store=store, store_config=store_config)
-        for name in MM_PIXEL_FIELDS:
-            value = data.mm_info.get(name, None)
-            if value is not None and not isinstance(value, (ray.ObjectRef, PayloadRef)):
-                if mm_store is not None:
-                    data.mm_info[name] = mm_store.put_payload(
-                        np.asarray(value),
-                        kind="mm_pixel",
-                        key=f"mm:{name}",
-                    )
-                else:
-                    data.mm_info[name] = ray.put(value)
+        written_refs: list[tuple[str, PayloadRef]] = []
+        try:
+            for name in MM_PIXEL_FIELDS:
+                value = data.mm_info.get(name, None)
+                if value is not None and not isinstance(value, (ray.ObjectRef, PayloadRef)):
+                    if mm_store is not None:
+                        ref = mm_store.put_payload(
+                            np.asarray(value),
+                            kind="mm_pixel",
+                            key=f"mm:{name}",
+                        )
+                        data.mm_info[name] = ref
+                        written_refs.append((name, ref))
+                    else:
+                        data.mm_info[name] = ray.put(value)
+        except Exception:
+            if mm_store is not None:
+                for _name, ref in written_refs:
+                    try:
+                        mm_store.release(ref)
+                    except Exception:
+                        pass
+            raise
     return data
 
 
@@ -138,23 +151,44 @@ class _DatasetSampler:
         group_id = self._consumed_samples
         rollout_id_base = self._consumed_samples * self.prompt_repeat_k
 
-        group_data = []
-        for item_idx in range(self.prompt_repeat_k):
-            new_data = copy.deepcopy(data)
-            rollout_id = rollout_id_base + item_idx
-            new_data.group_id = group_id
-            new_data.rollout_id = rollout_id
-            if XTUNER_DETERMINISTIC:
-                new_data.session_id = rollout_id
-            # Deprecated compatibility field for downstream libraries.
-            # TODO: remove after callers migrate to rollout_id.
-            new_data.uid = rollout_id
-            mm_refs = iter_external_refs(new_data.mm_info)
-            if mm_refs:
-                mm_owner = f"mm:{uuid4().hex}"
-                new_data.mm_lease_owner = mm_owner
-                retain_payload_lease(mm_refs, owner_id=mm_owner)
-            group_data.append(new_data)
+        group_data: list[RolloutState] = []
+        retained_owners: list[tuple[str, str]] = []
+        try:
+            for item_idx in range(self.prompt_repeat_k):
+                new_data = copy.deepcopy(data)
+                rollout_id = rollout_id_base + item_idx
+                new_data.group_id = group_id
+                new_data.rollout_id = rollout_id
+                if XTUNER_DETERMINISTIC:
+                    new_data.session_id = rollout_id
+                # Deprecated compatibility field for downstream libraries.
+                # TODO: remove after callers migrate to rollout_id.
+                new_data.uid = rollout_id
+                mm_refs = iter_external_refs(new_data.mm_info)
+                if mm_refs:
+                    mm_owner = f"mm:{uuid4().hex}"
+                    new_data.mm_lease_owner = mm_owner
+                    retain_payload_lease(mm_refs, owner_id=mm_owner)
+                    retained_owners.append((mm_owner, mm_refs[0].run_id))
+                group_data.append(new_data)
+        except Exception:
+            if retained_owners:
+                for mm_owner, rid in retained_owners:
+                    try:
+                        release_payload_owner(mm_owner, run_id=rid or None)
+                    except Exception:
+                        pass
+            else:
+                mm_refs = iter_external_refs(data.mm_info)
+                if mm_refs:
+                    mm_store = _resolve_mm_store()
+                    if mm_store is not None:
+                        for ref in mm_refs:
+                            try:
+                                mm_store.release(ref)
+                            except Exception:
+                                pass
+            raise
         self._consumed_samples += 1
         return cast(list[RolloutState], group_data)
 
