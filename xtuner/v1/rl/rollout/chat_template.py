@@ -1,9 +1,68 @@
 import copy
 import json
+from errno import EEXIST, ENOTEMPTY
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 
 _RAW_ARGUMENTS_KEY = "__xtuner_raw_arguments__"
+
+
+def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str | Path, chat_template: str) -> Path:
+    """Use one explicit HF template for rollout, training tokenization and HF export.
+
+    The caller supplies the template and a run-owned directory. Both the
+    tokenizer and the engine can open the returned directory without copying
+    or modifying the model weights.
+    """
+    source = Path(model_dir).resolve(strict=True)
+    local_template = source / "chat_template.jinja"
+    tokenizer_config = json.loads((source / "tokenizer_config.json").read_text(encoding="utf-8"))
+    if not chat_template.strip():
+        raise ValueError("chat template is empty")
+    if (
+        local_template.is_file()
+        and local_template.read_text(encoding="utf-8") == chat_template
+        and tokenizer_config.get("chat_template", chat_template) == chat_template
+        and not (source / "chat_templates").is_dir()
+    ):
+        return source
+
+    target = Path(output_dir).absolute()
+    if target.is_symlink() or target.resolve().is_relative_to(source):
+        raise ValueError("chat template output must be separate from the source model")
+    tokenizer_config["chat_template"] = chat_template
+    excluded = {"chat_template.jinja", "chat_templates", "tokenizer_config.json"}
+    linked = [entry for entry in source.iterdir() if entry.name not in excluded]
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".chat-template-", dir=target.parent) as staging:
+            overlay = Path(staging) / "model"
+            overlay.mkdir()
+            for entry in linked:
+                (overlay / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            (overlay / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
+            (overlay / "tokenizer_config.json").write_text(
+                json.dumps(tokenizer_config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            try:
+                overlay.rename(target)
+            except OSError as error:
+                # 同一作业的两个进程可以同时准备模板，以先完成的目录为准。
+                if error.errno not in {EEXIST, ENOTEMPTY}:
+                    raise
+
+    if (
+        not target.is_dir()
+        or sorted(entry.name for entry in target.iterdir())
+        != sorted([entry.name for entry in linked] + ["chat_template.jinja", "tokenizer_config.json"])
+        or any(not (target / entry.name).is_symlink() or (target / entry.name).readlink() != entry for entry in linked)
+        or (target / "chat_template.jinja").read_text(encoding="utf-8") != chat_template
+        or json.loads((target / "tokenizer_config.json").read_text(encoding="utf-8")) != tokenizer_config
+    ):
+        raise ValueError(f"chat template directory already belongs to a different configuration: {target}")
+    return target
 
 
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
