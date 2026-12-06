@@ -1,0 +1,24 @@
+# Sandbox Agent 维护入口
+
+修改前确认所属模块、保留的不变量和要验证的公开行为。逻辑保持简洁、内聚，按主题提交；异常先复现，再修复。
+
+| 修改主题 | 契约与测试入口 |
+| --- | --- |
+| 新增或扩展沙盒任务 | [任务接入契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)：声明优先；通用能力小幅扩展；动态流程覆写 run_task。TaskInput.data → 默认 Trial 调度 → Runtime 五原语；verify 与所需释放成功后再 decoder，Failure 结束业务并收尾。[公开行为测试](tests/rl/test_sandbox_runtime_v3.py)；`.dev_scripts/check_agent_boundaries.py` |
+| 平台报文、错误与资源状态 | [Trial README](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md)；`sandbox/client.py`、`test_sandbox_runtime_v3.py` |
+| 命令生命周期 | 同一 README；`jobs.py`、Runtime 公开行为测试 |
+| 服务失败联动与评分屏障 | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试 |
+| CLI、模板、worker wire | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试 |
+| 诊断、统计与增量产物 | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py` |
+
+创建和命令不重放；取消等待原任务收尾；工具停止、模型结算后才投放私有验证材料；真实 token/logprob/版本/路由不能用重建文本替代。内部不一致必须暴露，合法0分与基础设施失败分别处理。
+
+运行 `.dev_scripts/check_agent_boundaries.py` 检查导入边界；共享协议用现有 `python -S` 测试验证。测试走公开 API 和真实项目路径，仅替换外部依赖。必要说明与测试保存在本仓库，独立设计仓库仅补充历史。
+
+## 错误处理与中文注释
+
+沿原任务的所有权组织错误处理：`find_error_<内容>` 读取已有结果和原异常，`cleanup_<对象>` 收回原 Task、进程树、沙箱或 SID 并交回等待期间的取消，`resolve_result_<对象>` 依据本层回执返回结果、已知 Failure 或上抛。简单判断直接写在原流程，不为三段命名拆浅层函数。
+
+关键分支旁写一句简洁中文，说明**已拿到哪份回执，因此允许哪个出口**。本层计时器的 `expired()` 才能证明本层预算用尽；主进程退出码、子工具停止和模型回复各有来源。纯取消继续传播，取消与独立收尾故障一起保留，不能被可跳过的 Failure 覆盖。
+
+修改前阅读 [Trial 的维护接缝与验证](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#维护接缝与验证) 或 [插件的协议契约与回归](plugins/mini_agent/README.md#协议契约与回归)，同步更新回执契约及公开行为测试。

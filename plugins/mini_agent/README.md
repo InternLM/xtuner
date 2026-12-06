@@ -48,12 +48,14 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 | --- | --- |
 | `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布 |
 | Bridge HTTP 入口 | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、完整回复和计数隔离 |
-| 共享协议与宿主交接 | `test_protocol.py` 的 `python -S` 与坏 wire |
+| 共享协议与宿主交接 | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障 |
 
-宿主从已准备的工作区与公开指令构造 WorkerRequest，worker 返回 AgentReport 或 Failure。具名资源调度、候选交接、私有 grader 投放与确认删除均由宿主负责；worker 不解释资源表。共享协议与包入口继续只依赖标准库。
+宿主从已准备的工作区与公开指令构造 WorkerRequest，worker 返回 AgentReport 或 Failure。具名资源调度、候选交接、私有 grader 投放与确认删除均由宿主负责；worker 不解释资源表。完整契约与接入样例见 [Sandbox Trial](../../xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。共享协议与包入口继续只依赖标准库。
 
 - `protocol.py` 是标准库边界。worker wire 只接受 Submitted/MaxTurns/ContextLimit、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
 - 采样映射按实际上游协议选择，Responses 先转换为 Chat。Anthropic 将显式布尔 enable_thinking 映射为原生 thinking，覆盖 CLI 默认；无法表达的显式模板设置明确拒绝。未指定时保留协议语义。
+- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。
 - `/v1/messages/count_tokens` 使用同一鉴权、模型/会话身份、版本头和模板；绕过生成锁、失败锁存、采样覆写和 ID/trace 记录。上游失败原样返回，未知路径404。
+- `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 
 CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。

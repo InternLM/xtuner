@@ -20,4 +20,4 @@ jobs:
           pip install pre-commit
           pre-commit install
       - name: Linting
-        run: pre-commit run --files $(find xtuner/v1)
+        run: pre-commit run --files $(find xtuner/v1 plugins/mini_agent tests/plugins/mini_agent tests/rl -type f) .dev_scripts/check_agent_boundaries.py

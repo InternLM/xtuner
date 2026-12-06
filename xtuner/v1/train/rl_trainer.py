@@ -35,6 +35,7 @@ from xtuner.v1.rl.agent_loop_manager.produce_utils import default_should_continu
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 from xtuner.v1.rl.evaluator import EvaluatorConfig
 from xtuner.v1.rl.health_manager import RLHealthManager, _NoOpRLHealthManager
+from xtuner.v1.rl.observability import record_admission_decision
 from xtuner.v1.rl.replay_buffer import (
     AsyncReplayBufferConfig,
     SyncReplayBufferConfig,
@@ -1017,10 +1018,19 @@ class BaseRLTrainer:
                     f"Discard invalid training group: task={task_name!r}, "
                     f"rollout_ids={[state.rollout_id for state in group]}, reason={exc}"
                 )
+                record_admission_decision(
+                    group,
+                    stage="train",
+                    accepted=False,
+                    reason="invalid_training_fields",
+                    detail=str(exc),
+                    train_step=train_step,
+                )
                 rejected_groups.append(group)
                 rejected_samples += len(group)
                 continue
 
+            record_admission_decision(group, stage="train", accepted=True, reason="accepted", train_step=train_step)
             valid_groups.append(group)
 
         if rejected_groups:
