@@ -18,6 +18,7 @@ from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
+from .request_gate import PendingBackendError
 from .rollout_topology import RolloutTopology
 from .utils import SessionRouter
 from .worker import (
@@ -345,6 +346,37 @@ class RolloutController:
         self._check_barrier_workers(barrier)
         if any(result is False for result in results):
             raise RuntimeError(f"Backend {method} failed under request barrier")
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire routing, then drain the original leases on every SessionServer.
+
+        A pending request prevents grading until ordinary offload certifies the
+        backend stop. An Attempt returns this outcome within its own budget.
+        """
+        try:
+            async with asyncio.timeout(timeout) as scope:
+                self.retire_route_sessions([session_id])
+                entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+                servers = await asyncio.gather(
+                    *(worker.actor.get_session_server.remote() for worker in entrypoints)  # type: ignore[attr-defined]
+                )
+                if not servers or any(server is None for server in servers):
+                    raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
+                outcomes = await asyncio.gather(
+                    *(server.finish_agent_session.remote(session_id, timeout) for server in servers),
+                    return_exceptions=True,
+                )
+                # 全部入口都确认退休才允许将已知待 offload 降为单次 Attempt 失败。
+                errors = [result for result in outcomes if isinstance(result, BaseException)]
+                for error in errors:
+                    if not isinstance(error, PendingBackendError):
+                        raise error
+                if errors:
+                    raise errors[0]
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second

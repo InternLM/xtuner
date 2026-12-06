@@ -16,6 +16,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialConfig, TrialContext, TrialResult
 from xtuner.v1.rl.observability import Observation, current_observation, observe_phase, otel
+from xtuner.v1.rl.rollout.request_gate import PendingBackendError
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
@@ -205,8 +206,14 @@ def resolve_trial_result(work_result, model_result, outer_error, timeout_result)
         for error in (outer_error, work_wait_cancel, model_error, model_wait_cancel, work_error)
         if isinstance(error, BaseException)
     ]
+    pending = next((error for error in errors if isinstance(error, PendingBackendError)), None)
+    if pending is not None:
+        # 已知待 offload 只结束当前 Attempt，独立清理错误和取消仍须传播。
+        errors = [error for error in errors if not isinstance(error, PendingBackendError)]
     if errors:
         raise errors[0] if len(errors) == 1 else BaseExceptionGroup("attempt cleanup failed", errors)
+    if pending is not None:
+        return Failure("MODEL_UNSETTLED", "model/settle", str(pending))
     return timeout_result if timeout_result is not None else cast(TrialResult | Failure, work_value)
 
 
