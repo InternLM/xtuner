@@ -184,6 +184,7 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             weight_update=MagicMock(return_value="update"),
         )
         trainer.rollout_controller = SimpleNamespace(
+            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown_inactive_workers=SimpleNamespace(
                 remote=MagicMock(return_value="rollout_inactive_workers_shutdown")
             ),

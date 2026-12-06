@@ -151,6 +151,7 @@ class TestRLColocateTrainer(unittest.TestCase):
         trainer._log_step = MagicMock()
 
         trainer.rollout_controller = SimpleNamespace(
+            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown_inactive_workers=SimpleNamespace(remote=MagicMock(side_effect=_ray_get_none_ref)),
             offload=SimpleNamespace(remote=MagicMock(side_effect=_ray_get_none_ref)),
             restart_inactive_workers=SimpleNamespace(remote=MagicMock(side_effect=_ray_get_none_ref)),
