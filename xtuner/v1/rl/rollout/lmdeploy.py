@@ -397,7 +397,10 @@ class LMDeployWorker(RolloutWorker):
                 self.lmdeploy_actor = ray.get_actor(SHARED_STORE, namespace=SHARED_STORE_NAMESPACE)
             assert self.lmdeploy_actor is not None, "LMDeploy actor should be available in the shared store."
             routed_experts_data = await self.lmdeploy_actor.get.remote(routed_experts)
-            return ray.put(np.asarray(routed_experts_data))
+            array = np.asarray(routed_experts_data)
+            if getattr(getattr(self, "payload_store", None), "backend", "ray") == "mooncake":
+                return array
+            return ray.put(array)
         return np.asarray(routed_experts)
 
     def _transform_rollout_config_to_server_configs(self) -> Namespace:

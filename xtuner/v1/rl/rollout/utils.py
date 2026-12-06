@@ -2,14 +2,22 @@ import asyncio
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Optional
+from uuid import uuid4
 
 import numpy as np
 import ray
 from ray import ObjectRef as RayObjectRef
 
+from xtuner.v1.data_proto.payload_ref import PayloadRef
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.utils import free_object_refs
 from xtuner.v1.utils import get_logger
+
+from .storage import (
+    PayloadStore,
+    async_release_payload_lease,
+    async_retain_payload_lease,
+)
 
 
 if TYPE_CHECKING:
@@ -114,50 +122,154 @@ class SessionRouter:
             return worker
 
 
-async def _resolve_routed_experts(routed_experts: np.ndarray | RayObjectRef) -> np.ndarray:
+async def _release_routed_experts_ref(
+    ref: Any,
+    *,
+    payload_store: PayloadStore | None = None,
+    lease_owner: str | None = None,
+) -> None:
+    if isinstance(ref, RayObjectRef):
+        free_object_refs([ref])
+        return
+    if isinstance(ref, PayloadRef):
+        if ref.backend == "ray":
+            free_object_refs([ref.to_ray_object_ref()])
+            return
+        if lease_owner:
+            await async_release_payload_lease([ref], owner_id=lease_owner, store=payload_store)
+        elif payload_store is not None:
+            payload_store.release(ref)
+
+
+async def _resolve_routed_experts(
+    routed_experts: np.ndarray | RayObjectRef | PayloadRef,
+    *,
+    payload_store: PayloadStore | None = None,
+    lease_owner: str | None = None,
+    release: bool = True,
+) -> np.ndarray:
     if isinstance(routed_experts, RayObjectRef):
         routed_experts_value = await routed_experts
-        free_object_refs([routed_experts])
+        if release:
+            free_object_refs([routed_experts])
+    elif isinstance(routed_experts, PayloadRef):
+        if routed_experts.backend == "ray":
+            ray_ref = routed_experts.to_ray_object_ref()
+            routed_experts_value = await ray_ref
+            if release:
+                free_object_refs([ray_ref])
+        else:
+            if payload_store is None:
+                raise RuntimeError("Mooncake PayloadRef requires an initialized payload_store")
+            routed_experts_value = await asyncio.to_thread(payload_store.get, routed_experts)
+            if release:
+                await _release_routed_experts_ref(
+                    routed_experts,
+                    payload_store=payload_store,
+                    lease_owner=lease_owner,
+                )
     else:
         routed_experts_value = routed_experts
     assert routed_experts_value is not None, "routed_experts should not be empty after resolution"
     return np.asarray(routed_experts_value)
 
 
+async def _store_routed_experts(
+    array: np.ndarray,
+    *,
+    payload_store: PayloadStore | None = None,
+    key: str = "",
+) -> Any:
+    if payload_store is None:
+        return ray.put(array)
+    if getattr(payload_store, "backend", "ray") == "mooncake":
+        return await asyncio.to_thread(payload_store.put, array, key=key)
+    return payload_store.put(array, key=key)
+
+
 async def merge_incremental_routed_experts(
-    history: np.ndarray | RayObjectRef | None,
-    current: np.ndarray | RayObjectRef | None,
+    history: np.ndarray | RayObjectRef | PayloadRef | None,
+    current: np.ndarray | RayObjectRef | PayloadRef | None,
     *,
     start_len: int,
     total_len: int,
-) -> np.ndarray | RayObjectRef | None:
+    payload_store: PayloadStore | None = None,
+    lease_owner: str | None = None,
+    key: str = "",
+) -> np.ndarray | RayObjectRef | PayloadRef | None:
     """Restore full routes while keeping per-turn responses unchanged.
 
     Args:
-        history (np.ndarray | RayObjectRef | None): Previously retained rows.
-        current (np.ndarray | RayObjectRef | None): Full response for offset zero,
+        history (np.ndarray | RayObjectRef | PayloadRef | None): Previously retained rows.
+        current (np.ndarray | RayObjectRef | PayloadRef | None): Full response for offset zero,
             otherwise the suffix returned by the engine.
         start_len (int): Requested number of leading rows to skip.
         total_len (int): Expected number of rows after concatenation.
+        payload_store (PayloadStore | None): Store used for reading and storing external refs.
+        lease_owner (str | None): Owner ID retaining external refs during incremental merges.
+        key (str): Optional metadata key for newly stored merged array.
 
     Returns:
-        np.ndarray | RayObjectRef | None: Unchanged current payload for offset zero,
-        or a new object ref containing retained history and the returned suffix.
+        np.ndarray | RayObjectRef | PayloadRef | None: Unchanged current payload for offset zero,
+        or a new ref containing retained history and the returned suffix.
         Resolved input refs are released, including on length-validation failure.
     """
     if start_len == 0:
-        if isinstance(history, RayObjectRef):
-            free_object_refs([history])
+        await _release_routed_experts_ref(
+            history,
+            payload_store=payload_store,
+            lease_owner=lease_owner,
+        )
         return current
     if history is None or current is None:
-        if isinstance(current, RayObjectRef):
-            free_object_refs([current])
+        await _release_routed_experts_ref(
+            current,
+            payload_store=payload_store,
+            lease_owner=lease_owner,
+        )
         raise ValueError("Incremental R3 requires both retained history and a returned suffix")
-    current_array = await _resolve_routed_experts(current)
-    history_array = await _resolve_routed_experts(history)
+    current_array = await _resolve_routed_experts(
+        current,
+        payload_store=payload_store,
+        lease_owner=lease_owner,
+        release=False,
+    )
+    history_array = await _resolve_routed_experts(
+        history,
+        payload_store=payload_store,
+        lease_owner=lease_owner,
+        release=False,
+    )
     if len(history_array) != start_len or len(current_array) != total_len - start_len:
+        await _release_routed_experts_ref(
+            current,
+            payload_store=payload_store,
+            lease_owner=lease_owner,
+        )
         raise ValueError("Incremental R3 length mismatch; retained history or server offset is invalid")
-    return ray.put(np.concatenate([history_array, current_array], axis=0))
+    concat = np.concatenate([history_array, current_array], axis=0)
+    merged_ref = await _store_routed_experts(
+        concat,
+        payload_store=payload_store,
+        key=key,
+    )
+    if isinstance(merged_ref, PayloadRef) and lease_owner:
+        try:
+            await async_retain_payload_lease([merged_ref], owner_id=lease_owner)
+        except Exception:
+            await _release_routed_experts_ref(merged_ref, payload_store=payload_store, lease_owner=None)
+            raise
+    await _release_routed_experts_ref(
+        current,
+        payload_store=payload_store,
+        lease_owner=lease_owner,
+    )
+    await _release_routed_experts_ref(
+        history,
+        payload_store=payload_store,
+        lease_owner=lease_owner,
+    )
+    return merged_ref
 
 
 class PartialRolloutHandler:
@@ -169,8 +281,9 @@ class PartialRolloutHandler:
     itself.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, payload_store: PayloadStore | None = None) -> None:
         self.logger = get_logger(self.__class__.__name__)
+        self.payload_store = payload_store
 
     def preprocess(self, rollout_state: RolloutState, max_tokens: int) -> RolloutState:
         # Set up token and length variable
@@ -195,7 +308,7 @@ class PartialRolloutHandler:
         response: str,
         response_ids: list[int],
         logprobs: list[float],
-        routed_experts: np.ndarray | RayObjectRef | None,
+        routed_experts: np.ndarray | RayObjectRef | PayloadRef | None,
         finish_reason: str,
         status: Status,
         prompt_tokens: int,
@@ -203,14 +316,22 @@ class PartialRolloutHandler:
         routed_experts_start_len: int = 0,
     ) -> RolloutState:
         """Postprocess a partial rollout using the default semantics."""
+        store = getattr(self, "payload_store", None)
+        lease_owner = rollout_state.routed_experts_lease_owner
         if routed_experts_start_len:
             if rollout_state.routed_experts is None:
-                if isinstance(routed_experts, RayObjectRef):
-                    free_object_refs([routed_experts])
+                await _release_routed_experts_ref(
+                    routed_experts,
+                    payload_store=store,
+                    lease_owner=lease_owner,
+                )
                 raise ValueError("Incremental R3 requires retained history, but routed_experts is None")
             if routed_experts_start_len != routed_expert_row_count(prompt_tokens):
-                if isinstance(routed_experts, RayObjectRef):
-                    free_object_refs([routed_experts])
+                await _release_routed_experts_ref(
+                    routed_experts,
+                    payload_store=store,
+                    lease_owner=lease_owner,
+                )
                 raise ValueError(
                     "Incremental R3 offset does not match the engine prompt length: "
                     f"start_len={routed_experts_start_len}, prompt_tokens={prompt_tokens}"
@@ -234,15 +355,32 @@ class PartialRolloutHandler:
 
             # case 1: 上一次 rolloutstate 有 response, 本次推理也有 response，需要对 routed experts 进行拼接
             start_time = time.perf_counter()
-            cur_routed_experts = await _resolve_routed_experts(routed_experts)  # type: ignore[assignment]
+            history_ref = history_routed_experts
+            current_ref = routed_experts
+            cur_routed_experts = await _resolve_routed_experts(
+                current_ref,  # type: ignore[arg-type]
+                payload_store=store,
+                lease_owner=lease_owner,
+                release=False,
+            )
             current_expect_len = routed_experts_expect_len - routed_experts_start_len
             if len(cur_routed_experts) != current_expect_len:
+                await _release_routed_experts_ref(
+                    current_ref,
+                    payload_store=store,
+                    lease_owner=lease_owner,
+                )
                 raise ValueError(
                     "Current routed_experts length mismatch; check server routed_experts_start_len support: "
                     f"got={len(cur_routed_experts)}, expected={current_expect_len}"
                 )
-            history_routed_experts = await _resolve_routed_experts(history_routed_experts)  # type: ignore[assignment]
-            history_routed_experts_len = len(history_routed_experts)
+            history_array = await _resolve_routed_experts(
+                history_ref,  # type: ignore[arg-type]
+                payload_store=store,
+                lease_owner=lease_owner,
+                release=False,
+            )
+            history_routed_experts_len = len(history_array)
             assert history_routed_experts_len == history_routed_experts_expect_len, (
                 f"History routed_experts len mismatch before partial rollout concatenation: "
                 f"history_routed_experts_len={history_routed_experts_len}, "
@@ -252,7 +390,7 @@ class PartialRolloutHandler:
                 f"current_response_ids_len={len(response_ids)}"
             )
             cur_routed_experts = cur_routed_experts[history_routed_experts_len - routed_experts_start_len :]
-            concat_routed_experts = np.concatenate([history_routed_experts, cur_routed_experts], axis=0)
+            concat_routed_experts = np.concatenate([history_array, cur_routed_experts], axis=0)
             assert len(concat_routed_experts) == routed_experts_expect_len, (
                 f"Concatenated routed_experts len mismatch after partial rollout concatenation: "
                 f"concat_routed_experts_len={len(concat_routed_experts)}, "
@@ -261,7 +399,32 @@ class PartialRolloutHandler:
                 f"current_routed_experts_len={len(cur_routed_experts)}, "
                 f"prompt_tokens={prompt_tokens}, completion_tokens={completion_tokens}"
             )
-            rollout_state.routed_experts = ray.put(concat_routed_experts)
+            merged_ref = await _store_routed_experts(
+                concat_routed_experts,
+                payload_store=store,
+                key=f"rollout/{rollout_state.rollout_id or 'na'}/partial",
+            )
+            old_lease_owner = lease_owner
+            if isinstance(merged_ref, PayloadRef):
+                if not lease_owner:
+                    lease_owner = f"state:{uuid4().hex}"
+                try:
+                    await async_retain_payload_lease([merged_ref], owner_id=lease_owner)
+                except Exception:
+                    await _release_routed_experts_ref(merged_ref, payload_store=store, lease_owner=None)
+                    raise
+                rollout_state.routed_experts_lease_owner = lease_owner
+            rollout_state.routed_experts = merged_ref
+            await _release_routed_experts_ref(
+                current_ref,
+                payload_store=store,
+                lease_owner=old_lease_owner,
+            )
+            await _release_routed_experts_ref(
+                history_ref,
+                payload_store=store,
+                lease_owner=old_lease_owner,
+            )
             end_time = time.perf_counter()
             self.logger.debug(
                 f"[PartialRolloutHandler] Postprocess routed_experts concatenation time: {end_time - start_time:.4f} seconds"

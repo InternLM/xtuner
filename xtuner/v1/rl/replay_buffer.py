@@ -3,13 +3,20 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields, is_dataclass, replace
 from itertools import count
 from pathlib import Path
-from typing import Any, List, TypeAlias, Union
+from typing import Any, List, Literal, TypeAlias, Union
+from uuid import uuid4
 
 import pandas as pd
 import ray
 import torch
 from pydantic import BaseModel, ConfigDict
 
+from xtuner.v1.data_proto.payload_ref import (
+    PayloadKind,
+    PayloadRef,
+    iter_external_refs,
+    iter_routed_experts_refs,
+)
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     Status,
@@ -19,6 +26,15 @@ from xtuner.v1.data_proto.rl_data import (
     update_sample_version,
 )
 from xtuner.v1.data_proto.utils import calculate_seq_staleness
+from xtuner.v1.rl.rollout.storage import (
+    PayloadStore,
+    PayloadStoreConfig,
+    RayPayloadStore,
+    externalize_rollout_state_trajectory,
+    get_configured_store_config,
+    get_shared_payload_store,
+    retain_payload_lease,
+)
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
     BetweenNode,
@@ -53,51 +69,224 @@ class SerializedRayObjectRef:
     value: Any
 
 
-def _snapshot_nested_objectrefs(obj: Any) -> Any:
+@dataclass
+class SerializedPayloadRef:
+    kind: PayloadKind
+    data: Any
+    backend: Literal["ray", "mooncake"] = "ray"
+    key: str = ""
+    session_id: str = ""
+    request_id: str = ""
+    teacher_kind: Literal["sampled", "topk"] | None = None
+
+
+def _resolve_snapshot_store(
+    ref: PayloadRef,
+    payload_store: PayloadStore | None,
+    store_cache: dict[tuple[str, str], PayloadStore],
+) -> PayloadStore:
+    if payload_store is not None:
+        return payload_store
+    cache_key = (ref.backend, ref.run_id)
+    cached = store_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    if ref.backend == "ray":
+        store: PayloadStore = RayPayloadStore(run_id=ref.run_id)
+    else:
+        cfg = get_configured_store_config(run_id=ref.run_id or None)
+        if cfg is None or cfg.backend != "mooncake":
+            raise RuntimeError(
+                f"Snapshotting a Mooncake {type(ref).__name__} requires an active Mooncake store config"
+            )
+        store = get_shared_payload_store(cfg, contribute_segment=False, zero_local_buffer=False)
+    store_cache[cache_key] = store
+    return store
+
+
+def _resolve_restore_store(
+    ref: SerializedPayloadRef,
+    payload_store: PayloadStore | None,
+    store_cache: dict[tuple[str, str], PayloadStore],
+) -> PayloadStore:
+    if payload_store is not None:
+        return payload_store
+    cfg = get_configured_store_config()
+    if cfg is not None and cfg.backend == "mooncake":
+        cache_key = ("mooncake", cfg.resolved_run_id())
+        cached = store_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        # Keep the segment-contributing store alive via the process-wide shared cache so
+        # restored payloads remain mounted and readable after resume() returns.
+        store: PayloadStore = get_shared_payload_store(cfg, contribute_segment=True)
+    else:
+        run_id = cfg.resolved_run_id() if cfg is not None else ""
+        cache_key = ("ray", run_id)
+        cached = store_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        store = RayPayloadStore(run_id=run_id)
+    store_cache[cache_key] = store
+    return store
+
+
+def _snapshot_nested_objectrefs(
+    obj: Any,
+    *,
+    payload_store: PayloadStore | None = None,
+    _store_cache: dict[tuple[str, str], PayloadStore] | None = None,
+) -> Any:
+    store_cache: dict[tuple[str, str], PayloadStore] = {} if _store_cache is None else _store_cache
     if isinstance(obj, ray.ObjectRef):
-        return SerializedRayObjectRef(_snapshot_nested_objectrefs(ray.get(obj)))
+        return SerializedRayObjectRef(
+            _snapshot_nested_objectrefs(ray.get(obj), payload_store=payload_store, _store_cache=store_cache)
+        )
+    if isinstance(obj, PayloadRef):
+        store = _resolve_snapshot_store(obj, payload_store, store_cache)
+        data = store.get_bundle(obj) if obj.kind == "trajectory" else store.get(obj)
+        return SerializedPayloadRef(
+            kind=obj.kind,
+            data=data,
+            backend=obj.backend,
+            key=obj.key,
+            session_id=obj.session_id,
+            request_id=obj.request_id,
+            teacher_kind=obj.teacher_kind,
+        )
     if isinstance(obj, BaseModel):
         snapshot = obj.model_copy(deep=False)
         for field_name in type(obj).model_fields:
-            setattr(snapshot, field_name, _snapshot_nested_objectrefs(getattr(obj, field_name)))
+            setattr(
+                snapshot,
+                field_name,
+                _snapshot_nested_objectrefs(
+                    getattr(obj, field_name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                ),
+            )
         return snapshot
     if is_dataclass(obj) and not isinstance(obj, type):
         return replace(
             obj,
-            **{field.name: _snapshot_nested_objectrefs(getattr(obj, field.name)) for field in fields(obj)},
+            **{
+                field.name: _snapshot_nested_objectrefs(
+                    getattr(obj, field.name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                )
+                for field in fields(obj)
+            },
         )
     if isinstance(obj, list):
-        return [_snapshot_nested_objectrefs(value) for value in obj]
+        return [
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(_snapshot_nested_objectrefs(value) for value in obj)
+        return tuple(
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        )
     if isinstance(obj, set):
-        return {_snapshot_nested_objectrefs(value) for value in obj}
+        return {
+            _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        }
     if isinstance(obj, dict):
-        return {key: _snapshot_nested_objectrefs(value) for key, value in obj.items()}
+        return {
+            key: _snapshot_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache)
+            for key, value in obj.items()
+        }
     return obj
 
 
-def _restore_nested_objectrefs(obj: Any) -> Any:
+def _restore_nested_objectrefs(
+    obj: Any,
+    *,
+    payload_store: PayloadStore | None = None,
+    _store_cache: dict[tuple[str, str], PayloadStore] | None = None,
+) -> Any:
+    store_cache: dict[tuple[str, str], PayloadStore] = {} if _store_cache is None else _store_cache
     if isinstance(obj, SerializedRayObjectRef):
-        return ray.put(_restore_nested_objectrefs(obj.value))
+        return ray.put(_restore_nested_objectrefs(obj.value, payload_store=payload_store, _store_cache=store_cache))
+    if isinstance(obj, SerializedPayloadRef):
+        store = _resolve_restore_store(obj, payload_store, store_cache)
+        if obj.kind == "trajectory":
+            return store.put_bundle(
+                obj.data,
+                kind="trajectory",
+                key=obj.key,
+                session_id=obj.session_id,
+                request_id=obj.request_id,
+                teacher_kind=obj.teacher_kind,
+            )
+        if obj.kind == "routed_experts":
+            return store.put(
+                obj.data,
+                key=obj.key,
+                session_id=obj.session_id,
+                request_id=obj.request_id,
+            )
+        return store.put_payload(
+            obj.data,
+            kind=obj.kind,
+            key=obj.key,
+            session_id=obj.session_id,
+            request_id=obj.request_id,
+        )
     if isinstance(obj, BaseModel):
         restored = obj.model_copy(deep=False)
         for field_name in type(obj).model_fields:
-            setattr(restored, field_name, _restore_nested_objectrefs(getattr(obj, field_name)))
+            setattr(
+                restored,
+                field_name,
+                _restore_nested_objectrefs(
+                    getattr(obj, field_name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                ),
+            )
+        if isinstance(restored, RolloutState):
+            for refs, owner_attr, prefix in (
+                (iter_routed_experts_refs(restored.routed_experts), "routed_experts_lease_owner", "state"),
+                (iter_external_refs(restored.mm_info), "mm_lease_owner", "mm"),
+                (iter_external_refs(restored.trajectory_ref), "trajectory_lease_owner", "traj"),
+            ):
+                if refs:
+                    lease_owner = f"{prefix}:{uuid4().hex}"
+                    setattr(restored, owner_attr, lease_owner)
+                    retain_payload_lease(refs, owner_id=lease_owner)
+                else:
+                    setattr(restored, owner_attr, None)
         return restored
     if is_dataclass(obj) and not isinstance(obj, type):
         return replace(
             obj,
-            **{field.name: _restore_nested_objectrefs(getattr(obj, field.name)) for field in fields(obj)},
+            **{
+                field.name: _restore_nested_objectrefs(
+                    getattr(obj, field.name),
+                    payload_store=payload_store,
+                    _store_cache=store_cache,
+                )
+                for field in fields(obj)
+            },
         )
     if isinstance(obj, list):
-        return [_restore_nested_objectrefs(value) for value in obj]
+        return [
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(_restore_nested_objectrefs(value) for value in obj)
+        return tuple(
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        )
     if isinstance(obj, set):
-        return {_restore_nested_objectrefs(value) for value in obj}
+        return {
+            _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache) for value in obj
+        }
     if isinstance(obj, dict):
-        return {key: _restore_nested_objectrefs(value) for key, value in obj.items()}
+        return {
+            key: _restore_nested_objectrefs(value, payload_store=payload_store, _store_cache=store_cache)
+            for key, value in obj.items()
+        }
     return obj
 
 
@@ -434,10 +623,39 @@ class StalenessReplayPolicy(ReplayPolicy):
 class ReplayBuffer:
     _SAVE_PATH = "replay_buffer.pth"
 
-    def __init__(self, policy: ReplayPolicy, storage_backend: StorageBackend):
+    def __init__(
+        self,
+        policy: ReplayPolicy,
+        storage_backend: StorageBackend,
+        *,
+        payload_store: PayloadStore | None = None,
+        payload_store_config: PayloadStoreConfig | None = None,
+    ):
         self._policy = policy
         self._storage = storage_backend
         self._lock = asyncio.Lock()
+        self._payload_store = payload_store
+        self._payload_store_config = payload_store_config
+
+    def _resolve_trajectory_store(self) -> PayloadStore | None:
+        if self._payload_store is not None:
+            return self._payload_store
+        cfg = self._payload_store_config or get_configured_store_config()
+        if cfg is not None and cfg.backend == "mooncake" and cfg.offload_trajectory:
+            return get_shared_payload_store(cfg, contribute_segment=True)
+        return None
+
+    async def _maybe_externalize_group_trajectories(self, items: list[RolloutState]) -> None:
+        store = self._resolve_trajectory_store()
+        if store is None:
+            return
+        for item in items:
+            if item.status != Status.COMPLETED or item.trajectory_ref is not None or item.input_ids is None:
+                continue
+            if getattr(store, "backend", "ray") == "mooncake":
+                await asyncio.to_thread(externalize_rollout_state_trajectory, item, store, inplace=True)
+            else:
+                externalize_rollout_state_trajectory(item, store, inplace=True)
 
     def _apply_staleness_lifecycle(
         self,
@@ -545,6 +763,7 @@ class ReplayBuffer:
         if status == Status.EXPIRED and not expired_groups_retryable:
             await self._discard_non_retryable_expired_groups([items])
             return
+        await self._maybe_externalize_group_trajectories(items)
         storage_item = StorageItem(
             item=items,
             uid=0,

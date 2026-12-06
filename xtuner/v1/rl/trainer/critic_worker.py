@@ -87,6 +87,7 @@ class CriticWorker(RoleWorker):
 
     def __init__(self, worker_cfg: CriticWorkerConfig, ctx: RoleContext, fsdp_cfg) -> None:
         super().__init__(worker_cfg, ctx)
+        self._payload_store = ctx.payload_store
         model_cfg = worker_cfg.model_cfg
         head_cfg = model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
         if head_cfg.head_config.type != "value_head":
@@ -104,7 +105,7 @@ class CriticWorker(RoleWorker):
 
     def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
         """Multimodal refs only: the critic routes experts on its own."""
-        resolve_mm_inputs(seq_ctx)
+        resolve_mm_inputs(seq_ctx, payload_store=getattr(self, "_payload_store", None))
         seq_ctx.rollout_routed_experts = None
 
     def forward_only(self, seq_ctx: SequenceContext) -> torch.Tensor:

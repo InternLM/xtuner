@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from xtuner.v1.data_proto.sequence_context import SequenceContext
     from xtuner.v1.engine.train_engine import TrainEngine
     from xtuner.v1.loss import BaseLossContext
+    from xtuner.v1.rl.rollout.storage import PayloadStore
 
     from .train_batch import TrainBatch
     from .worker import WorkerLogItem, WorkerTrainLogItem
@@ -61,15 +62,15 @@ class RoleContext:
     seed: int
     logger: Logger
     log_dir: Path | None
+    payload_store: PayloadStore | None = None
 
 
 class RoleWorker(ABC):
     """One role's engine, scheduler, update counters and placement facts.
 
-    A role owns only its own engine. It does not hold the host or read the
-    host's batch cache: every fit/collect call receives the ``TrainBatch``
-    explicitly. Model/optimizer placement is recorded per role and only moved
-    through the onload/offload methods below.
+    A role owns only its own engine. It does not hold the host or read the host's batch cache: every fit/collect call
+    receives the ``TrainBatch`` explicitly. Model/optimizer placement is recorded per role and only moved through the
+    onload/offload methods below.
     """
 
     role_name: ClassVar[RoleName]

@@ -256,6 +256,45 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         self.assertIsNotNone(good.input_ids)
         self.assertEqual(good.status, Status.COMPLETED)
 
+    def test_externalized_completed_state_is_skipped(self):
+        from xtuner.v1.data_proto.payload_ref import PayloadRef
+        from xtuner.v1.data_proto.rl_data import TrainMeta
+
+        loop = self._make_loop()
+        already_externalized = RolloutState(
+            message=[{"role": "user", "content": "hi"}],
+            rollout_id=10,
+            uid=10,
+            status=Status.COMPLETED,
+            prompt_ids=None,
+            input_ids=None,
+            labels=None,
+            response="ok",
+            train_meta=TrainMeta(
+                prompt_length=4,
+                response_length=2,
+                supervised_tokens=2,
+                position_layout="1d",
+                has_rollout_logprobs=False,
+                has_routed_experts=False,
+                segment_index=None,
+            ),
+            trajectory_ref=PayloadRef(
+                backend="mooncake",
+                kind="trajectory",
+                payload={"stage_refs": {"default": {"manifest_key": "k/manifest"}}},
+                nbytes=64,
+                lease_key="mooncake:trajectory:k",
+            ),
+        )
+        fresh = self._state(uid=11)
+        loop.canonicalize_train_fields([already_externalized, fresh])
+        self.assertEqual(already_externalized.status, Status.COMPLETED)
+        self.assertIsNone(already_externalized.error_msg)
+        self.assertIsNone(already_externalized.input_ids)
+        self.assertEqual(fresh.status, Status.COMPLETED)
+        self.assertIsNotNone(fresh.input_ids)
+
 
 class TestAgenticLoopCanonicalizeTrainFields(unittest.TestCase):
     """localhost/sandbox 各自的覆写：trace 全序列字段只做统一约定校验。"""
