@@ -192,10 +192,8 @@ class HFLoadPlan(BaseModel):
         cropped = canonical_tensor
         for dim, (start, end) in enumerate(zip(source_min, source_max, strict=True)):
             cropped = cropped.narrow(dim, start, end - start)
-        # Keep the narrowed view as-is: cloning cropped tensors to compact
-        # storage costs ~8s per disk Teacher per step (measured on H200 host),
-        # while the view only pins the full checkpoint storage until
-        # materialize consumes it — a window of seconds in the prefetch flow.
+        # Avoid unconditional .clone(); .contiguous() is zero-copy when already
+        # contiguous and copies only if strided.
         cropped = cropped.contiguous()
         localized_regions = [
             region.model_copy(
