@@ -107,3 +107,42 @@ class TestLMDeployStoreAdapter:
         worker._sleep.reset_mock()
         worker.offload()
         worker._sleep.assert_called_once_with(level=2, weight_version=None)
+
+    def test_offload_preserves_weights_without_store_version(self) -> None:
+        from unittest.mock import Mock
+
+        worker = LMDeployWorker.__new__(LMDeployWorker)
+        worker._sleep = Mock()
+        worker.offload(preserve_weights=True)
+        worker._sleep.assert_called_once_with(level=1, weight_version=None)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "prefill_save_alignment",
+            "prefill_save_last_only",
+            "prefix_cache_decode_save_first",
+            "prefix_cache_decode_state_interval",
+            "prefix_cache_state_budget",
+        ],
+    )
+    @pytest.mark.parametrize("top_level", [False, True])
+    def test_rejects_legacy_ssm_options(self, name: str, top_level: bool) -> None:
+        with pytest.raises(ValueError, match=f"top-level RolloutConfig.{name}"):
+            resolve(
+                {f"lmdeploy_{name}": 9},
+                **(
+                    {name: True if name in {"prefill_save_last_only", "prefix_cache_decode_save_first"} else 2}
+                    if top_level
+                    else {}
+                ),
+            )
+
+    def test_controller_forwards_weight_preservation_without_version(self) -> None:
+        from unittest.mock import Mock
+
+        from xtuner.v1.rl.rollout.controller import RolloutController
+
+        controller = SimpleNamespace(_broadcast_to_workers=Mock())
+        RolloutController.offload(controller, preserve_weights=True)
+        assert controller._broadcast_to_workers.call_args.kwargs == {"preserve_weights": True}

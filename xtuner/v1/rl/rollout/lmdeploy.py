@@ -265,9 +265,16 @@ class LMDeployWorker(RolloutWorker):
 
         return RolloutTopology(engines=tuple(engines))
 
-    def offload(self, weight_version: str | None = None):
-        """Offloads the model weights and KV cache."""
-        return self._sleep(level=1 if weight_version is not None else 2, weight_version=weight_version)
+    def offload(self, weight_version: str | None = None, *, preserve_weights: bool = False):
+        """Offloads the model weights and KV cache.
+
+        Args:
+            weight_version (str | None): Committed shared Store version to retain.
+            preserve_weights (bool): Keep CPU weights when the next weight refresh is skipped, even without Store.
+        """
+        return self._sleep(
+            level=1 if preserve_weights or weight_version is not None else 2, weight_version=weight_version
+        )
 
     def onload_weights(self):
         """Onloads the model weights by waking up the model."""
@@ -460,6 +467,16 @@ class LMDeployWorker(RolloutWorker):
                 method=speculative_algorithm,
                 num_speculative_tokens=speculative_num_draft_tokens,
             )
+
+        for name in (
+            "prefill_save_alignment",
+            "prefill_save_last_only",
+            "prefix_cache_decode_save_first",
+            "prefix_cache_decode_state_interval",
+            "prefix_cache_state_budget",
+        ):
+            if name in lmdeploy_config_kwargs:
+                raise ValueError(f"Use top-level RolloutConfig.{name}, not extra_rollout_config['lmdeploy_{name}']")
 
         extra_engine_config: Dict[str, Any] = {}
         if "num_gpu_blocks" in lmdeploy_config_kwargs:

@@ -1081,16 +1081,12 @@ class BaseRLTrainer:
                     if isinstance(transfer, dict)
                     else getattr(transfer, "kv_connector_extra_config", None)
                 )
-                reuse_committed_weights = bool(
-                    needs_rollout_ready
-                    and not should_sync_weights
-                    and (extra or {}).get("rl_share_across_engines", False)
-                )
-                offload_kwargs = (
-                    {"weight_version": self.train_controller.get_committed_weight_version()}
-                    if reuse_committed_weights
-                    else {}
-                )
+                preserve_weights = needs_rollout_ready and not should_sync_weights
+                offload_kwargs: dict[str, Any] = {}
+                if preserve_weights and self._rollout_config.rollout_backend == "lmdeploy":
+                    offload_kwargs["preserve_weights"] = True
+                    if (extra or {}).get("rl_share_across_engines", False):
+                        offload_kwargs["weight_version"] = self.train_controller.get_committed_weight_version()
                 ray.get(self.rollout_controller.offload.remote(**offload_kwargs), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             if resume_train_nccl_before_train and getattr(self, "_train_nccl_suspended", False):
                 with timer("resume_train_nccl", step_timer_dict):
