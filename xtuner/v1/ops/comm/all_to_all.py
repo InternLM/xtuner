@@ -79,6 +79,41 @@ def _swap_groups_backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
 _swap_groups.register_autograd(_swap_groups_backward)
 
 
+@torch.library.custom_op("xtuner::a2a_regroup", mutates_args=(), device_types="cuda")
+def _regroup_chunks(x: torch.Tensor, world_size: int, scatter_dim: int, gather_dim: int) -> torch.Tensor:
+    """Line the source-rank chunks of an A2A output up along the gather axis.
+
+    Args:
+        x (torch.Tensor): A2A output holding ``world_size`` equal chunks on ``scatter_dim``,
+            in source-rank order.
+        world_size (int): Number of chunks, one per source rank.
+        scatter_dim (int): Axis that holds the chunks.
+        gather_dim (int): Axis to concatenate the chunks along.
+
+    Returns:
+        torch.Tensor: Contiguous tensor equal to
+            ``torch.cat(torch.tensor_split(x, world_size, scatter_dim), dim=gather_dim)``.
+    """
+    return torch.cat(torch.tensor_split(x, world_size, scatter_dim), dim=gather_dim)
+
+
+@_regroup_chunks.register_fake
+def _regroup_chunks_fake(x: torch.Tensor, world_size: int, scatter_dim: int, gather_dim: int) -> torch.Tensor:
+    return torch.cat(torch.tensor_split(x, world_size, scatter_dim), dim=gather_dim)
+
+
+def _regroup_chunks_setup_context(ctx, inputs, output) -> None:
+    ctx.world_size, ctx.scatter_dim, ctx.gather_dim = inputs[1], inputs[2], inputs[3]
+
+
+def _regroup_chunks_backward(ctx, grad: torch.Tensor) -> tuple:
+    # The inverse of a chunk regroup is the same regroup with the two axes exchanged.
+    return _regroup_chunks(grad, ctx.world_size, ctx.gather_dim, ctx.scatter_dim), None, None, None
+
+
+_regroup_chunks.register_autograd(_regroup_chunks_backward, setup_context=_regroup_chunks_setup_context)
+
+
 def ulysses_all_to_all(
     input: torch.Tensor,
     scatter_dim: int,
@@ -161,8 +196,15 @@ def ulysses_all_to_all(
     )
     output = output.movedim(0, scatter_dim)
 
-    output_list = torch.tensor_split(output, world_size, scatter_dim)
-    output = torch.cat(output_list, dim=gather_dim).contiguous()
+    if output.is_cuda:
+        # Inductor lowers the backward of this regroup to a kernel that reads each source-rank
+        # chunk from a base offset of (chunk index * local tokens) * local channels. The constant
+        # overflows the int32 offsets once global tokens * local channels passes about 2**31, so
+        # keep the regroup opaque to it.
+        output = _regroup_chunks(output, world_size, scatter_dim, gather_dim)
+    else:
+        output_list = torch.tensor_split(output, world_size, scatter_dim)
+        output = torch.cat(output_list, dim=gather_dim).contiguous()
     return output
 
 
