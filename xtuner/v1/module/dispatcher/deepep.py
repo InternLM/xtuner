@@ -1,3 +1,4 @@
+import time
 from typing import Literal, TypeAlias, cast
 
 import torch
@@ -262,6 +263,9 @@ class DeepEPDispatcher(
 ):
     _comm_stream = None
     _process_group: dist.ProcessGroup
+    _pack_ordinal: int | None = None
+    _layer_idx: int | None = None
+    _dispatch_seq: int = 0
 
     def __init__(
         self,
@@ -418,22 +422,36 @@ class DeepEPDispatcher(
         # ``topk_ids`` / ``topk_weights`` expansion and the cross-stream sync setup live in
         # ``dispatch_preprocess`` so they run on Loop A's compute stream and overlap with the
         # next microbatch's attention/gate. ``dispatch`` itself only kicks off DeepEP.
-        (
-            dispatched_hidden_states,
-            dispatched_topk_idx,
-            dispatched_topk_weights,
-            num_recv_tokens_per_expert_list,
-            dispatch_handle,
-            event,
-        ) = _async_dispatch(
-            pre_dispatched["hidden_states"],
-            pre_dispatched["topk_ids"],
-            pre_dispatched["topk_weights"],
-            self._virtual_n_experts,
-            self._process_group,
-            pre_dispatched["forward_finished_event"],
-            pre_dispatched["backward_previous_event"],
-        )
+        enter_ns = time.monotonic_ns()
+        self._dispatch_seq += 1
+        try:
+            (
+                dispatched_hidden_states,
+                dispatched_topk_idx,
+                dispatched_topk_weights,
+                num_recv_tokens_per_expert_list,
+                dispatch_handle,
+                event,
+            ) = _async_dispatch(
+                pre_dispatched["hidden_states"],
+                pre_dispatched["topk_ids"],
+                pre_dispatched["topk_weights"],
+                self._virtual_n_experts,
+                self._process_group,
+                pre_dispatched["forward_finished_event"],
+                pre_dispatched["backward_previous_event"],
+            )
+        except BaseException as exc:
+            # 已捕获派发原异常，用主机侧元数据记录后原样上抛。
+            err_ns = time.monotonic_ns()
+            rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else -1
+            logger.error(
+                f"DeepEPDispatcher.dispatch failed: rank={rank} "
+                f"pack_ordinal={self._pack_ordinal} layer_idx={self._layer_idx} "
+                f"dispatch_seq={self._dispatch_seq} enter_monotonic_ns={enter_ns} "
+                f"err_monotonic_ns={err_ns} exc={exc!r}"
+            )
+            raise
 
         # A synchronous dispatch already ordered the current stream after DeepEP (`async_finish=False`).
         forward_finished_event = event if async_op else None

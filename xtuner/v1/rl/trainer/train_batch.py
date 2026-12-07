@@ -490,7 +490,8 @@ def get_train_seq_ctx(
             the VLM MRoPE layout; a prompt-only position segment is extended to cover
             the whole input.
         multimodal_train_info (dict | None): Optional multimodal payload with
-            image/video pixels, grids and prompt modality IDs.
+            image/video pixels, grids and modality IDs. Full-sequence
+            ``mm_token_type_ids`` must already match the shifted input length.
         prompt_length (int | None): Expanded prompt length before response tokens.
             Defaults to the whole input for prompt-only callers.
 
@@ -522,23 +523,27 @@ def get_train_seq_ctx(
         seq_ctx.video_grid_thw = _to_cpu_tensor(multimodal_train_info.get("video_grid_thw"), dtype=torch.long)
         mm_token_type_ids = _to_cpu_tensor(multimodal_train_info.get("mm_token_type_ids"), dtype=torch.long)
         if mm_token_type_ids is not None:
-            expected_prompt_length = input_ids.size(-1) if prompt_length is None else prompt_length
+            seq_len = input_ids.size(-1)
+            expected_prompt_length = seq_len if prompt_length is None else prompt_length
+            if not 0 <= expected_prompt_length <= seq_len:
+                raise ValueError(
+                    f"prompt_length {expected_prompt_length} is outside training sequence length {seq_len}"
+                )
             if mm_token_type_ids.shape == (1, expected_prompt_length):
                 # Prompt-only coverage: TrainBatch has already dropped the last input
                 # token; response inputs are text, so the response region stays 0.
                 seq_ctx.mm_token_type_ids = torch.nn.functional.pad(
-                    mm_token_type_ids, (0, input_ids.size(-1) - expected_prompt_length), value=0
+                    mm_token_type_ids, (0, seq_len - expected_prompt_length), value=0
                 )
-            elif mm_token_type_ids.shape == (1, input_ids.size(-1)):
+            elif mm_token_type_ids.shape == (1, seq_len):
                 # Full-sequence coverage: the producer (e.g. an agentic loop whose tool
                 # results carry images) already marked visual tokens in the response region.
                 seq_ctx.mm_token_type_ids = mm_token_type_ids
             else:
-                raise ValueError(
-                    f"mm_token_type_ids shape {tuple(mm_token_type_ids.shape)} does not match "
-                    f"training prompt shape (1, {expected_prompt_length}) or full sequence "
-                    f"shape (1, {input_ids.size(-1)})"
-                )
+                expected = f"training prompt shape (1, {expected_prompt_length})"
+                if expected_prompt_length != seq_len:
+                    expected += f" or full sequence shape (1, {seq_len})"
+                raise ValueError(f"mm_token_type_ids shape {tuple(mm_token_type_ids.shape)} does not match {expected}")
         num_img_tokens = multimodal_train_info.get("num_img_tokens")
         if num_img_tokens is not None:
             seq_ctx.num_img_tokens = [num_img_tokens]

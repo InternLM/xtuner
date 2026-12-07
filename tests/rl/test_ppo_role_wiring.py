@@ -198,6 +198,23 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
         self.assertEqual([row.tolist() for row in advantages], [[0.0, 0.0], [0.0, 1.0]])
         self.assertEqual([row.tolist() for row in returns], [[0.0, 0.0], [0.0, 1.0]])
 
+    def test_decoupled_gae_uses_all_session_actions_and_one_terminal_reward(self):
+        estimator = DecoupledGAEAdvantageConfig(
+            reward_scope="session",
+            actor_length_adaptive_alpha=2.0,
+            normalize_actor_advantage=False,
+        ).build()
+        self.assertEqual(estimator.reward_scope, "session")
+        states = [
+            _state(session_id=7, labels=[0, 2, -100, 3], extra_fields={"agent_trace_segment_index": 1}),
+            _state(session_id=7, labels=[0, -100, 1], extra_fields={"agent_trace_segment_index": 0}),
+        ]
+        advantages, returns = session_token_targets(estimator, states, [torch.zeros(3), torch.zeros(2)])
+        torch.testing.assert_close(advantages[0], torch.tensor([5 / 6, 0.0, 1.0]))
+        torch.testing.assert_close(advantages[1], torch.tensor([0.0, (5 / 6) ** 2]))
+        torch.testing.assert_close(returns[0], torch.tensor([1.0, 0.0, 1.0]))
+        torch.testing.assert_close(returns[1], torch.tensor([0.0, 1.0]))
+
     def test_normalization_does_not_rewrite_critic_returns(self):
         # 行为：advantage 归一化不改动 critic 的 returns
         estimator = GAEAdvantageConfig(gae_lambda=1.0, normalize_actor_advantage=True).build()
@@ -591,6 +608,7 @@ class TestSessionGAEDispatch(unittest.TestCase):
         for worker_index, worker in enumerate(workers):
             rank = pack_plan.ranks[worker_index // 2]
             payload = worker.set_ppo_targets.remote.call_args.args[0]
+            self.assertEqual(len(payload), 2)
             advantage_rows = payload[0].chunk()
             return_rows = payload[1].chunk()
             self.assertEqual(len(advantage_rows), len(rank.global_indices))

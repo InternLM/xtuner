@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from typing_extensions import Annotated
 
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PretrainedConfig
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     SampleParams,
@@ -351,6 +351,10 @@ class RolloutConfig(BaseModel):
         PositiveBytes,
         Parameter(group=infer_group, help="Maximum request body size in bytes for the rollout session HTTP servers."),
     ] = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
+    enable_multimodal_trace_prefix: Annotated[
+        bool,
+        Parameter(group=infer_group, help="Reuse multimodal training trace prefixes with request leases."),
+    ] = False
     cross_weight_update_rollout: Annotated[
         CrossWeightUpdateRolloutConfig | None,
         Parameter(
@@ -837,6 +841,15 @@ class RolloutWorker(SingleAcceleratorWorker):
         if not self.server_launch_spec.accepts_rollout_requests or self.session_server_actor is not None:
             return
 
+        multimodal_trace_image_token_id = None
+        if self.config.enable_multimodal_trace_prefix:
+            if self.config.cross_weight_update_rollout is None:
+                raise ValueError("enable_multimodal_trace_prefix requires cross_weight_update_rollout request leases")
+            hf_config, _ = PretrainedConfig.get_config_dict(str(self.config.model_path))
+            multimodal_trace_image_token_id = hf_config.get("image_token_id")
+            if type(multimodal_trace_image_token_id) is not int or multimodal_trace_image_token_id < 0:
+                raise ValueError("enable_multimodal_trace_prefix requires image_token_id in the rollout model config")
+
         from xtuner.v1.rl.trace import get_trace_env_vars
 
         options = {}
@@ -881,6 +894,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 if self.config.cross_weight_update_rollout is not None
                 else None,
                 run_id=self.config.model_name,
+                multimodal_trace_image_token_id=multimodal_trace_image_token_id,
             )
         )
         self.session_server_url = ray.get(

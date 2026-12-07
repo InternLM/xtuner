@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import os
@@ -8,8 +9,9 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, cast
+from typing import Any, Dict, Iterator, List, cast
 
 import torch
 import torch.distributed as dist
@@ -49,9 +51,11 @@ from xtuner.v1.utils import (
     get_torch_device_module,
     log_rank0,
     profile_time_and_memory,
+    trim_memory,
 )
 from xtuner.v1.utils.activation_offload import OffloadManager
 from xtuner.v1.utils.grad_norm import cal_grad_norm
+from xtuner.v1.utils.memory_watch import log_memory_event
 
 
 class TrainStepInfo(DataBatchInfo, BatchForwardInfo):
@@ -63,6 +67,28 @@ DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 
 threading_lock = threading.Lock()
+
+
+@contextmanager
+def _sync_dcp_apply_errors(stage: str) -> Iterator[None]:
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        yield
+        return
+
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+
+    # 各 rank 确认本阶段应用和释放完成后，才能进入下一阶段。
+    errors: list[str | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, f"{type(error).__name__}: {error}" if error is not None else None)
+    if error is not None:
+        raise error
+    for rank, message in enumerate(errors):
+        if message is not None:
+            raise RuntimeError(f"DCP {stage} apply failed on rank {rank}: {message}")
 
 
 class CPUThreadTaskCoordinator:
@@ -385,6 +411,7 @@ class TrainEngine:
         *,
         cpu_offload: bool,
         save_optimizer: bool = True,
+        save_model: bool = True,
     ) -> dict[str, Any]:
         options = StateDictOptions(
             cpu_offload=cpu_offload,
@@ -392,8 +419,9 @@ class TrainEngine:
         )
         state_dict: dict[str, Any] = {}
 
-        with profile_time_and_memory("[DCP Collect Model State Dict]"):
-            state_dict["model"] = get_model_state_dict(self.model, options=options)
+        if save_model:
+            with profile_time_and_memory("[DCP Collect Model State Dict]"):
+                state_dict["model"] = get_model_state_dict(self.model, options=options)
 
         if save_optimizer:
             with profile_time_and_memory("[DCP Collect Optimizer State Dict]"):
@@ -543,11 +571,7 @@ class TrainEngine:
         load_states: bool = True,
         load_args: bool = True,
     ) -> None:
-        """Load a DCP checkpoint saved in the merged weights format.
-
-        If the checkpoint does not contain optimizer states, only model weights will be loaded regardless of
-        load_states/load_args settings.
-        """
+        """Load a DCP checkpoint, skipping optimizer restore when it has no optimizer entries."""
         # Float8Handler.__init__ calls torch.serialization.add_safe_globals for
         # WeightWithDynamic*Float8CastTensor, but the handler is lazily initialized
         # on the first training step. We must register the safe globals before
@@ -556,50 +580,73 @@ class TrainEngine:
             if isinstance(mod, BaseModel):
                 _ = mod.float8_handler
 
-        load_optimizer = load_states or load_args
-        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer)
+        set_options = StateDictOptions(cpu_offload=True, strict=not self.has_freeze_params)
 
-        if self.has_freeze_params:
-            set_options = StateDictOptions(cpu_offload=True, strict=False)
-        else:
-            set_options = StateDictOptions(cpu_offload=True, strict=True)
+        if load_states or load_args:
+            metadata = dcp.FileSystemReader(weights_dir).read_metadata()
+            # metadata 确认含优化器条目后才恢复；冷优化器初始化必须早于模型权重恢复。
+            if any(key.startswith("optimizer.") for key in metadata.state_dict_metadata):
+                self._load_dcp_optimizer(weights_dir, load_states, load_args, set_options)
 
-        with profile_time_and_memory(f"[Load DCP from {weights_dir}]"):
+        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=False)
+        with profile_time_and_memory(f"[Load DCP model from {weights_dir}]"):
+            log_memory_event("dcp_resume", "stage=model_before_load")
             dcp.load(
                 state_dict=state_dict,
                 checkpoint_id=weights_dir,
                 planner=InterleavedShardLoadPlanner(),
             )
 
-            set_model_state_dict(self.model, state_dict["model"], options=set_options)
+            with _sync_dcp_apply_errors("model"):
+                set_model_state_dict(self.model, state_dict["model"], options=set_options)
+                log_memory_event("dcp_resume", "stage=model_after_set")
+                del state_dict
+                gc.collect()
+                trim_memory()
+                log_memory_event("dcp_resume", "stage=model_after_release")
 
-            if not load_optimizer:
-                return
-
-            optimizer_state_dict = state_dict["optimizer"]
-            if not load_states:
-                logger.info("Not loading optimizer states")
-                optimizer_state_dict["state"] = {}
-            if not load_args:
-                logger.info("Not loading arg defaults")
-                param_groups = self.optimizer.state_dict()["param_groups"]
-                # Now we only support one param_group. If we want to support different lr for different parameters,
-                # we may use multiple param_groups like:
-                assert len(param_groups) == 1, "Only one param_group is supported now"
-                init_defaults = param_groups[0]
-                init_defaults.pop("params")
-                for param_group in cast(List[Dict[str, Any]], optimizer_state_dict["param_groups"]):
-                    default_keys = list(filter(lambda x: x != "params", param_group.keys()))
-                    for key in default_keys:
-                        param_group.pop(key)
-                    param_group.update(init_defaults)
-
-            set_optimizer_state_dict(
-                self.model,
-                self.optimizer,
-                optim_state_dict=optimizer_state_dict,
-                options=set_options,
+    def _load_dcp_optimizer(
+        self, weights_dir: Path, load_states: bool, load_args: bool, set_options: StateDictOptions
+    ) -> None:
+        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_model=False)
+        with profile_time_and_memory(f"[Load DCP optimizer from {weights_dir}]"):
+            log_memory_event("dcp_resume", "stage=optimizer_before_load")
+            dcp.load(
+                state_dict=state_dict,
+                checkpoint_id=weights_dir,
+                planner=InterleavedShardLoadPlanner(),
             )
+
+            with _sync_dcp_apply_errors("optimizer"):
+                optimizer_state_dict = state_dict["optimizer"]
+                if not load_states:
+                    logger.info("Not loading optimizer states")
+                    optimizer_state_dict["state"] = {}
+                if not load_args:
+                    logger.info("Not loading arg defaults")
+                    param_groups = self.optimizer.state_dict()["param_groups"]
+                    # Now we only support one param_group. If we want to support different lr for different parameters,
+                    # we may use multiple param_groups like:
+                    assert len(param_groups) == 1, "Only one param_group is supported now"
+                    init_defaults = param_groups[0]
+                    init_defaults.pop("params")
+                    for param_group in cast(List[Dict[str, Any]], optimizer_state_dict["param_groups"]):
+                        default_keys = list(filter(lambda x: x != "params", param_group.keys()))
+                        for key in default_keys:
+                            param_group.pop(key)
+                        param_group.update(init_defaults)
+
+                set_optimizer_state_dict(
+                    self.model,
+                    self.optimizer,
+                    optim_state_dict=optimizer_state_dict,
+                    options=set_options,
+                )
+                log_memory_event("dcp_resume", "stage=optimizer_after_set")
+                del optimizer_state_dict, state_dict
+                gc.collect()
+                trim_memory()
+                log_memory_event("dcp_resume", "stage=optimizer_after_release")
 
     def put_model_to_device(self, device: torch.device | str) -> bool:
         """Put the model to the given device."""

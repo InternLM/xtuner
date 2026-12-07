@@ -335,7 +335,7 @@ def test_hbox_requires_two_positive_samples_and_out_of_order_is_not_credit():
 
 def sandbox_config(tmp_path, **updates):
     key = tmp_path / "key"
-    key.write_text("ak:secret")
+    key.write_text(json.dumps({"access_key_id": "ak", "secret_key": "secret"}))
     return SandboxConfig(
         endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates
     )

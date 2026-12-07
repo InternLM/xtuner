@@ -77,6 +77,7 @@ import inspect
 from typing import Any, Callable, TypeAlias, cast
 
 import httpx
+import ray
 from pydantic import BaseModel, ConfigDict, Field
 from ray.actor import ActorClass, ActorProxy
 
@@ -257,7 +258,16 @@ class RemoteJudger(Judger):
         return self.preprocess_judger.postprocess(rollout_state, output)
 
     async def judge_payload(self, payload: JudgerPayloadBatch) -> JudgerOutputBatch:
-        return await self.actor.judge_payload.remote(payload)
+        result = self.actor.judge_payload.remote(payload)
+        try:
+            return await result
+        except asyncio.CancelledError:
+            # 已收到本次等待的取消，只请求取消原 Judge 调用，不终止共享 actor。
+            try:
+                ray.cancel(result, force=False, recursive=False)
+            except Exception:
+                logger.exception("Could not cancel the original Judge request")
+            raise
 
 
 class JudgerPool(Judger):
