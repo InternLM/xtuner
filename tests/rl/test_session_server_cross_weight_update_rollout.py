@@ -265,7 +265,12 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         worker = SimpleNamespace(
             url=self.session_server.worker_base_url,
             session_url="http://session",
-            actor=SimpleNamespace(get_session_server=remote(lambda: server), sleep_for_timeout_recovery=remote(sleep)),
+            actor=SimpleNamespace(
+                get_session_server=remote(lambda: server),
+                sleep_for_timeout_recovery=remote(sleep),
+                pause_generation=remote(lambda: True),
+                continue_generation=remote(lambda: True),
+            ),
         )
         controller = RolloutController.__new__(RolloutController)
         controller.config = SimpleNamespace(cross_weight_update_rollout=CrossWeightUpdateRolloutConfig())
@@ -275,7 +280,6 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         )
         controller._request_state = RolloutRequestState()
         controller.logger = logging.getLogger(__name__)
-        controller._broadcast_to_workers = lambda *a, **kw: [True]
         return controller
 
     async def test_sent_timeout_recovers_through_pause_and_publishes_next_version(self):
@@ -310,6 +314,46 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
             self.assertEqual(self.on_response.await_args.kwargs["lease"].model_step, 1)
         finally:
             self.upstream_gate.set()
+
+    async def test_late_normal_settlement_uses_original_drain_slot(self):
+        await self._publish()
+        self.upstream_gate = asyncio.Event()
+        request = asyncio.create_task(self.proxy_client.post("/v1/chat/completions", json=self._payload()))
+        gate = self.session_server.request_gate
+        async with asyncio.timeout(2):
+            while not self.upstream_calls:
+                await asyncio.sleep(0.01)
+        controller = await self._timeout_controller()
+        controller._request_state.epoch = 1
+        controller.config.cross_weight_update_rollout = CrossWeightUpdateRolloutConfig(
+            drain_timeout=0.01, freeze_timeout=1
+        )
+
+        async def release_late():
+            while gate.snapshot()["open"]:
+                await asyncio.sleep(0.001)
+            await asyncio.sleep(0.1)
+            self.upstream_gate.set()
+
+        release = asyncio.create_task(release_late())
+        try:
+            with patch(
+                "xtuner.v1.rl.rollout.controller.ray.get",
+                side_effect=lambda refs, timeout=None: [ref.result(timeout=timeout) for ref in refs],
+            ):
+                await asyncio.to_thread(controller.pause_generation)
+                await asyncio.to_thread(controller.continue_generation, model_step=1)
+            self.assertEqual((await request).status, 200)
+            self.assertEqual(len(self.upstream_calls), 1)
+            self.assertEqual(self.on_response.await_args.kwargs["lease"].model_step, 0)
+            self.upstream_response = _chat_response()
+            response = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="next"))
+            self.assertEqual(response.status, 200)
+            self.assertEqual(self.on_response.await_args.kwargs["lease"].model_step, 1)
+        finally:
+            self.upstream_gate.set()
+            release.cancel()
+            await asyncio.gather(release, request, return_exceptions=True)
 
     async def test_failed_recovery_never_allows_publication(self):
         for fault in ("sleep", "trace", "identity", "topology", "unknown"):

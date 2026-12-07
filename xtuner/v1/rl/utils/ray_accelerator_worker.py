@@ -441,6 +441,25 @@ class AutoAcceleratorWorkers:
 
         return workers_list, rank_bundle_idx_list, pg
 
+    @staticmethod
+    def _build_per_rank_runtime_env(worker_cls: Any, rank: int) -> dict[str, Any]:
+        default_options = getattr(worker_cls, "_default_options", None) or {}
+        base_runtime_env = default_options.get("runtime_env") or {}
+        merged_runtime_env = dict(base_runtime_env)
+        env_vars = dict(merged_runtime_env.get("env_vars") or {})
+        cache_root = os.getenv("XTUNER_PER_RANK_CACHE_ROOT") or "/tmp"
+        rank_cache = os.path.join(cache_root, f"cache_rank_{rank}")
+        env_vars.update(
+            {
+                "TRITON_CACHE_DIR": os.path.join(rank_cache, "triton"),
+                "TILELANG_CACHE_DIR": os.path.join(rank_cache, "tilelang"),
+                "TORCHINDUCTOR_CACHE_DIR": os.path.join(rank_cache, "inductor"),
+                "PYTORCH_KERNEL_CACHE_PATH": os.path.join(rank_cache, "torch_kernels"),
+            }
+        )
+        merged_runtime_env["env_vars"] = env_vars
+        return merged_runtime_env
+
     @classmethod
     def from_placement_group(
         cls, worker_cls: ActorClass[T], worker_config, pg: PlacementGroup
@@ -464,9 +483,11 @@ class AutoAcceleratorWorkers:
         workers_list: list[ActorProxy[T]] = []
         rank_bundle_idx_list: list[tuple[int, int]] = []
         for rank, bundle_idx in enumerate(sorted_bundle_idxs):
+            runtime_env = cls._build_per_rank_runtime_env(worker_cls, rank)
             worker = worker_cls.options(
                 placement_group=pg,
                 placement_group_bundle_index=bundle_idx,
+                runtime_env=runtime_env,
                 **pg_options,
             ).remote(worker_config, rank, master_addr, master_port, world_size, device_type)
             workers_list.append(worker)

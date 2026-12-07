@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shlex
 import sys
 from importlib import resources
 from pathlib import Path
@@ -105,6 +107,8 @@ class MiniSweHarness(HarnessAdapter):
             payload: _MiniSweDriverOutput = json.loads(out_path.read_text())
             res: _MiniSweRunResult = payload["result"]
             exit_status: str = res.get("exit_status", "")
+            if exit_status == "OutputLimit":
+                return HarnessOutcome("OutputLimit", None)
             if exit_status == "Submitted":
                 return HarnessOutcome("Submitted", res.get("submission"))
             if exit_status == "LimitsExceeded":
@@ -114,18 +118,120 @@ class MiniSweHarness(HarnessAdapter):
             return Failure("RESULT_INCOMPLETE", "interpret", str(exc))
 
 
+def _build_agent(model, env, agent_cfg: JsonObject):
+    from minisweagent.agents.default import AgentConfig, DefaultAgent
+    from minisweagent.exceptions import FormatError, LimitsExceeded
+
+    class FinalizingAgentConfig(AgentConfig):
+        finalize_on_limit: bool = False
+        final_answer_instruction: str = "Return only the final answer without calling tools."
+        final_answer_strip_suffix: str | None = None
+
+    class FinalizingAgent(DefaultAgent):
+        @staticmethod
+        def _limit_exceeded() -> LimitsExceeded:
+            return LimitsExceeded(
+                {
+                    "role": "exit",
+                    "content": "LimitsExceeded",
+                    "extra": {"exit_status": "LimitsExceeded", "submission": ""},
+                }
+            )
+
+        @staticmethod
+        def _recover_text_response(exc: FormatError) -> dict:
+            extra = exc.messages[0].get("extra", {})
+            response = extra.get("response")
+            try:
+                message = dict(response["choices"][0]["message"])
+            except (KeyError, IndexError, TypeError) as parse_exc:
+                raise FinalizingAgent._limit_exceeded() from parse_exc
+            message["extra"] = {"actions": [], "response": response, "cost": extra.get("cost", 0.0)}
+            return message
+
+        def _answer_text(self, message: dict) -> str:
+            response = message.get("extra", {}).get("response")
+            if isinstance(response, dict):
+                try:
+                    if response["choices"][0].get("finish_reason") != "stop":
+                        raise FinalizingAgent._limit_exceeded()
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise FinalizingAgent._limit_exceeded() from exc
+            if message.get("tool_calls") or message.get("extra", {}).get("actions"):
+                raise FinalizingAgent._limit_exceeded()
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise FinalizingAgent._limit_exceeded()
+            if self.config.final_answer_strip_suffix:
+                content = content.removesuffix(self.config.final_answer_strip_suffix)
+            if not content.strip():
+                raise FinalizingAgent._limit_exceeded()
+            return content
+
+        def step(self) -> list[dict]:
+            if not self.config.finalize_on_limit or self.config.step_limit <= 0:
+                return super().step()
+            if self.n_calls != self.config.step_limit - 1:
+                return super().step()
+            if (
+                0 < self.config.cost_limit <= self.cost
+                or 0 < self.config.wall_time_limit_seconds <= self.get_template_vars()["elapsed_seconds"]
+            ):
+                return super().step()
+
+            self.add_messages(self.model.format_message(role="user", content=self.config.final_answer_instruction))
+            self.n_calls += 1
+            try:
+                message = self.model.query(self.messages, tool_choice="none")
+            except FormatError as exc:
+                message = self._recover_text_response(exc)
+            self.cost += message.get("extra", {}).get("cost", 0.0)
+            self.add_messages(message)
+            answer = self._answer_text(message)
+
+            encoded = base64.b64encode(answer.encode()).decode()
+            write = self.env.execute(
+                {
+                    "command": (
+                        "tmp=$(mktemp .mini-swe-final-answer.XXXXXX) && "
+                        f'printf %s {shlex.quote(encoded)} | base64 -d > "$tmp" && '
+                        'mv -fT "$tmp" -- answer.txt'
+                    )
+                }
+            )
+            if write.get("returncode") != 0:
+                raise RuntimeError(f"Failed to write final answer: {write.get('output', '')[:500]}")
+            self.env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
+            raise self._limit_exceeded()
+
+    return FinalizingAgent(model, env, config_class=FinalizingAgentConfig, **agent_cfg)
+
+
 def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
     """受控子进程内调用真实 mini-swe-agent；仅显式配置了 tool_user 时按需降权执行工具命令。"""
-    from minisweagent.agents.default import DefaultAgent
-    from minisweagent.models.litellm_model import LitellmModel
+    from minisweagent.environments import get_environment_class
+    from minisweagent.models import get_model_class
 
-    cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
-    model: LitellmModel = LitellmModel(**cfg["model"])
     from .mini_swe_env import MiniSweEnvironment
 
-    env = MiniSweEnvironment(**cfg["environment"], tool_user=cfg["tool_user"], tool_env=cfg["tool_env"])
+    cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
+    env_cfg = dict(cfg["environment"])
+    env_spec = env_cfg.pop("environment_class", "mini_agent.harnesses.mini_swe_env.MiniSweEnvironment")
+    if not isinstance(env_spec, str):
+        raise ValueError("environment_class must be an import path or mini-swe environment name")
+    env_class = get_environment_class(env_spec)
+    # Even an empty tool_env is a complete baseline, not permission to inherit the SDK environment.
+    if not isinstance(env_class, type) or not issubclass(env_class, MiniSweEnvironment):
+        raise ValueError("environment_class must subclass MiniSweEnvironment to honor tool_user and tool_env")
+    env = env_class(**{**env_cfg, "tool_user": cfg["tool_user"], "tool_env": cfg["tool_env"]})
 
-    agent: DefaultAgent = DefaultAgent(model, env, **cfg["agent"])
+    model_cfg = dict(cfg["model"])
+    model_class = model_cfg.pop("model_class", "litellm")
+    if not isinstance(model_class, str):
+        raise ValueError("model_class must be an import path or mini-swe model name")
+    model = get_model_class(str(model_cfg["model_name"]), model_class)(**model_cfg)
+
+    agent = _build_agent(model, env, cfg["agent"])
     run_res: _MiniSweRunResult = {"exit_status": "Error", "submission": None}
     try:
         run_res = cast(_MiniSweRunResult, agent.run(cfg["instruction"]))

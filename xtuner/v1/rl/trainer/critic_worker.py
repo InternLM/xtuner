@@ -10,6 +10,7 @@ import torch.distributed as dist
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from xtuner.v1.config.optim import LRConfig, OptimConfig
+from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.utils import sp_gather
 from xtuner.v1.model.base import ModelItem, TransformerConfig
@@ -26,10 +27,14 @@ from .train_batch import TrainBatch, iter_cpu_packs, resolve_mm_inputs
 
 
 if TYPE_CHECKING:
-    from xtuner.v1.data_proto.sequence_context import SequenceContext
     from xtuner.v1.rl.advantage.base import TokenAdvantageEstimator
 
     from .worker import WorkerLogItem
+
+try:
+    from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+except ImportError:
+    DeepEPDispatcher = None  # type: ignore[assignment,misc]
 
 
 DEVICE = get_device()
@@ -84,6 +89,7 @@ class CriticWorker(RoleWorker):
     """
 
     role_name = "critic"
+    _collect_warmed_up: bool = False
 
     def __init__(self, worker_cfg: CriticWorkerConfig, ctx: RoleContext, fsdp_cfg) -> None:
         super().__init__(worker_cfg, ctx)
@@ -101,6 +107,7 @@ class CriticWorker(RoleWorker):
         self.engine.from_hf(worker_cfg.load_from)
         self.lr_scheduler = build_lr_scheduler(self.engine.optimizer, worker_cfg.lr_cfg, worker_cfg.scheduler_steps)
         self.loss_cfg = None  # CriticLossConfig has no finalize_metrics
+        self._collect_warmed_up = False
 
     def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
         """Multimodal refs only: the critic routes experts on its own."""
@@ -124,6 +131,32 @@ class CriticWorker(RoleWorker):
             raise RuntimeError("critic forward did not return value predictions")
         return values.float()
 
+    def _warmup_collect(self, batch: TrainBatch) -> None:
+        """Run one fixed-shape text forward and synchronize across ranks before
+        real value collection so cold kernel compilation finishes ahead of
+        DeepEP collectives."""
+        warmup_len = (
+            getattr(self, "_pack_max_length", None)
+            or batch.attrs.get("pack_max_length")
+            or getattr(batch, "pack_max_length", None)
+            or max(1024, 128 * self.sp_mesh.size())
+        )
+        warmup_seq = SequenceContext.from_input_ids(
+            (torch.zeros(1, warmup_len, dtype=torch.long),),
+            device="cpu",
+        )
+        if batch.attrs.get("use_3d_position_ids", False):
+            warmup_seq.position_ids = (
+                torch.arange(warmup_len, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1).contiguous()
+            )  # type: ignore[assignment]
+        device_seq = self._to_device_seq(warmup_seq)
+        self.forward_only(device_seq)
+        if torch.cuda.is_available() and torch.device(self.device).type == "cuda":
+            torch.cuda.synchronize()
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+        self._collect_warmed_up = True
+
     def collect_values(self, batch: TrainBatch, *, return_values: bool) -> TokenBatchProto | None:
         """Forward every pack and cache complete per-sample value rows.
 
@@ -137,16 +170,24 @@ class CriticWorker(RoleWorker):
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         rows: list[torch.Tensor | None] = [None] * len(batch.plan.global_indices)
         self.engine._maybe_precompute_float8_dynamic_scale_for_fsdp()
-        for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
-            full_seq = full_pack.full_data["seq_ctx"]
-            pack_length = full_seq.input_ids.shape[1]
-            seq_ctx = self._to_device_seq(full_seq)
-            local = self.forward_only(seq_ctx).squeeze(-1)
-            full = sp_gather(local, self.sp_mesh, dim=1) if self.sp_mesh.size() > 1 else local
-            full = full[:, :pack_length]  # remove SP padding; unpack removes pack padding
-            for sample_index, value in batch.unpack_rows(full_pack, full):
-                rows[sample_index] = value
-            # Empty packs still run the same forward/gather and unpack to [].
+        if not self._collect_warmed_up:
+            self._warmup_collect(batch)
+        try:
+            for pack_ordinal, full_pack in enumerate(iter_cpu_packs(batch, pack_indices, self._resolve_refs)):
+                if DeepEPDispatcher is not None:
+                    DeepEPDispatcher._pack_ordinal = pack_ordinal
+                full_seq = full_pack.full_data["seq_ctx"]
+                pack_length = full_seq.input_ids.shape[1]
+                seq_ctx = self._to_device_seq(full_seq)
+                local = self.forward_only(seq_ctx).squeeze(-1)
+                full = sp_gather(local, self.sp_mesh, dim=1) if self.sp_mesh.size() > 1 else local
+                full = full[:, :pack_length]  # remove SP padding; unpack removes pack padding
+                for sample_index, value in batch.unpack_rows(full_pack, full):
+                    rows[sample_index] = value
+                # Empty packs still run the same forward/gather and unpack to [].
+        finally:
+            if DeepEPDispatcher is not None:
+                DeepEPDispatcher._pack_ordinal = None
         if any(row is None for row in rows):
             raise RuntimeError("pack plan did not cover every local sample")
         resolved = [cast(torch.Tensor, row) for row in rows]

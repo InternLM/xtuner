@@ -627,6 +627,9 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 torch.tensor(input_ids).unsqueeze(0),
                 spatial_merge_size=self.image_processor.merge_size,
                 image_grid_thw=grid_thw,
+                image_token_id=self.img_context_token_id,
+                video_token_id=self.video_context_token_id,
+                vision_start_token_id=self.img_start_token_id,
             )
 
         input_ids, labels, position_ids = self._truncated_data_item(input_ids, labels, position_ids)

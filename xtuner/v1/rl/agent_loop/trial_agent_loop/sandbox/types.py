@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Generic, Literal, Mapping, NotRequired, TypeAlias, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Literal, Mapping, NotRequired, TypeAlias, TypedDict, TypeVar
 
 import mini_agent as ma
 from mini_agent import Failure
 from pydantic import BaseModel, ConfigDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
+
+
+if TYPE_CHECKING:
+    from .client import EnvGatewayClient, OpenSandboxClient
 
 
 GatewayCluster: TypeAlias = Literal["pbox", "hbox", "dbox"]
@@ -35,6 +39,11 @@ class SandboxConfig(BaseModel):
     credential_file: str
     cluster_name: GatewayCluster = "hbox"  # env_gateway 专用：pbox / hbox / dbox
     user: str = "autoolchain"  # env_gateway 专用：用户标识
+
+    def build(self, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
+        from .client import make_sandbox_client
+
+        return make_sandbox_client(self, session_id)
 
 
 OptsT = TypeVar("OptsT", bound=Mapping[str, object])
