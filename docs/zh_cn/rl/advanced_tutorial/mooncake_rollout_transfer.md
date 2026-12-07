@@ -258,35 +258,37 @@ Python 中未显式指定的字段会自动回退读取对应环境变量：
 
 1. **`routed_experts`（MoE R3 路由回放矩阵）**：当 `RolloutConfig.enable_return_routed_experts=True` 时，`SessionServer` 或 `RolloutWorker` 将每轮生成的路由专家 ID 数组 `[T, num_layers, top_k]` 写入 Mooncake 并绑定会话租约 `trace:{session_id}`（异常中断自动回滚未提交引用），导出训练样本时追加 `state:{uuid}` 租约，支持多轮 Agent 会话前缀安全共享。
 2. **`mm_pixel`（多模态像素张量）**：当 `offload_multimodal=True` 时，`Sampler` 在数据集入口将 `pixel_values` 与 `pixel_values_videos` 写入 Mooncake；同一 Prompt 克隆出的 `prompt_repeat_k` 条样本共享同一份像素对象，各自持有独立的 `mm_lease_owner` 租约，过期重采（`reset_response()`）时保留像素不重复上传。
-3. **`trajectory`（完成样本轨迹包）**：当 `offload_trajectory=True` 时，`ReplayBuffer.put` 将已完成样本的序列与对齐数组（`input_ids`、`labels`、`prompt_ids`、`tokens`、`response_ids`、`response_model_steps`、`logprobs`、`position_ids`、`teacher_targets` 及多模态网格 `image_grid_thw`/`video_grid_thw`/`mm_token_type_ids`）打包为紧凑二进制块写入 Mooncake，并在 `RolloutState` 上仅保留 `TrainMeta`、`min_response_model_step` 与 `deferred_response_mask`。
-   - **调度层零 Mooncake IO**：`ReplayBuffer` 的序列/Token 级过期刷新、动态响应掩码（先记入 `deferred_response_mask`，待 Worker 还原时一次性盖回 `labels`）以及 `TrainingController` 的优势计算与分 Pack 规划**全程不读取 Mooncake**。
+3. **`trajectory`（完成样本轨迹包）**：当 `offload_trajectory=True` 时，`ReplayBuffer.put` 将已完成样本的序列与对齐数组（`input_ids`、`labels`、`prompt_ids`、`tokens`、`response_ids`、`response_model_steps`、`logprobs`、`position_ids`、`teacher_targets` 及多模态网格 `image_grid_thw`/`video_grid_thw`/`mm_token_type_ids`）打包为紧凑二进制块写入 Mooncake，并在 `RolloutState` 上仅保留 `TrainMeta`、`min_response_model_step`、`response_supervision_mask` 与 `deferred_response_mask`。
+   - **调度层零 Mooncake IO**：`ReplayBuffer` 的序列/Token 级过期刷新、动态响应掩码（通过 `response_supervision_mask` 与 `deferred_response_mask` 精确维护含工具观测 `-100` 空洞的监督计数，待 Worker 还原时一次性盖回 `labels`）以及 `TrainingController` 的优势计算与分 Pack 规划**全程不读取 Mooncake**。
    - **Worker 按需惰性还原**：只有分到对应样本的 `TrainingWorker` 在本地构建 `TrainBatch` 及逐 Pack 迭代前向时，才按需拉回 `trajectory`、`mm_pixel` 与 `routed_experts`（并在归还底层传输缓冲前拷出独立副本，防止零拷贝缓冲覆写）。
 
 **确定性回收与断点续训**：
 
-- **引用计数删除**：Ray 命名的 `PayloadLeaseManagerActor` 按 `lease_key` 维护持有者集合；当会话销毁、样本丢弃或训练步完成后对应持有者释放租约，集合归零时立即调用 `cleanup_dataproto` 物理删除远端对象。
+- **引用计数删除**：按运行隔离命名的 `PayloadLeaseManagerActor`（`payload_lease_manager_{run_id}`）按 `lease_key` 维护持有者集合；当会话销毁、样本丢弃或训练步完成后对应持有者释放租约，集合归零时立即调用 `cleanup_dataproto` 物理删除远端对象（或释放 Ray Plasma 对象），并在 `RLTrainer` 结束时销毁该 Actor。
 - **退出兜底清扫**：`RLColocateTrainer` 与 `RLDisaggregatedTrainer` 在 `fit()` 结束的 `finally` 阶段均会执行 `sweep()`，按正则清除 `{key_prefix}/{run_id}/` 下残留的所有对象（例如异步过采样未消费完的缓存样本）。
 - **Checkpoint 快照兼容**：执行 `ReplayBuffer` 状态保存时，外部 `PayloadRef` 会自动拉回封装为 `SerializedPayloadRef` 落盘；从断点恢复时自动写回新的 Mooncake 实例并重新注册租约。
 
 ## 端到端实测效果（8×H200）
 
-在单机 8×H200 上基于 `Qwen3.5-35B-A3B`（VLM + MoE，开启 R3 `enable_return_routed_experts=True`、多模态 `geometry3k` 图片输入与异步 `ReplayBuffer`）进行端到端 GRPO 实测：
+在单机 8×H200 上基于 `Qwen3.5-35B-A3B` + `lmdeploy` `main`（VLM + MoE，开启 R3 `enable_return_routed_experts=True`、多模态 `geometry3k_longtail_96.jsonl` 图片输入与异步 `ReplayBuffer`，2 steps）进行端到端 GRPO 实测：
 
 ### 共卡模式（`RLColocateTrainer`，8×H200，`train_batch_size=32, prompt_repeat_k=2`）
 
 | 指标 | 纯 Ray（`backend="ray"`） | Mooncake（`backend="mooncake"`） | 变化幅度 |
 | --- | --- | --- | --- |
-| `produce_batch` 后 Ray Plasma 占用（Step 1 / 2） | `444.0 MB`（235 对象）/ `388.0 MB`（215 对象） | `113.0 MB`（97 对象）/ **`0.0 MB`**（8 对象） | **-74.5% / -100%** |
-| `controller.fit` 后 / 训练退出时 Plasma 残留 | `402.0` / `373.0` / `171.0 MB` | **`0.0` / `0.0` / `0.0 MB`** | **-100%** |
-| Driver 共享内存映射 / 整机 `/dev/shm` 占用 | `581.20 MB` / `684.47 MB` | `284.73 MB` / `404.95 MB` | **-51.0% / -40.8%** |
-| Driver 常驻内存（RSS） | `1767.84 MB` | `1460.00 MB` | **-17.4%** |
-| 单批 `RolloutState` `cloudpickle` 体积（Step 1 / 2） | `3.507 MB` / `3.991 MB` | `0.795 MB` / `0.823 MB` | **-77.3% / -79.4%** |
-| `ReplayBuffer` `cloudpickle` 体积（Step 1 / 2） | `3.210 MB` / `2.652 MB` | `2.137 MB` / `1.869 MB` | **-33.4% / -29.5%** |
-| `fit()` 退出后 Mooncake 残留对象数 / 删除告警 | N/A | **`0` 个对象 / `0` 条告警** | **零泄漏** |
-| 训练数值一致性 `mismatch/mismatch_k3_kl`（Step 1 / 2） | `0.0001113` / `0.0001279` | `0.0001092` / `0.0001458` | **精度对齐** |
+| 端到端 `fit()` 总耗时（2 steps） | `512.23 s`（`293.73 s` / `218.48 s`） | **`470.55 s`**（`283.13 s` / `183.89 s`） | **-8.1%（快 41.7 s）** |
+| 训练阶段 `controller.fit` 耗时（Step 1 / 2） | `126.54 s` / `123.95 s` | **`121.99 s` / `109.59 s`** | **-3.6% / -11.6%** |
+| `produce_batch` 后 Ray Plasma 占用（Step 1 / 2） | `419.0 MB`（216 对象）/ `401.0 MB`（214 对象） | **`66.0 MB`**（58 对象）/ **`13.0 MB`**（46 对象） | **-84.2% / -96.8%** |
+| `controller.fit` 后 / 训练退出时 Plasma 残留 | `402.0` / `389.0` / `167.0 MB`（104 对象） | **`0.0` / `0.0` / `0.0 MB`**（8 对象） | **-100%** |
+| Driver 共享内存映射 / 整机 `/dev/shm` 占用 | `581.93 MB` / `664.11 MB` | **`285.22 MB` / `371.10 MB`** | **-51.0% / -44.1%** |
+| Driver 常驻内存（RSS） | `1770.69 MB` | **`1459.20 MB`** | **-17.6%** |
+| 单批 `RolloutState` `cloudpickle` 体积（Step 1 / 2） | `3.401 MB` / `4.273 MB` | **`0.859 MB` / `0.920 MB`** | **-74.7% / -78.5%** |
+| `ReplayBuffer` `cloudpickle` 体积（Step 1 / 2） | `3.284 MB` / `2.425 MB` | **`1.833 MB` / `1.565 MB`** | **-44.2% / -35.5%** |
+| `fit()` 退出后活跃租约 / Mooncake 残留对象 / 删除告警 | N/A | **`0` 个租约 / `0` 个对象 / `0` 条告警** | **零泄漏** |
+| 训练数值一致性 `mismatch/mismatch_k3_kl`（Step 1 / 2） | `0.0001188` / `0.0001532` | `0.0001097` / `0.0002673` | **精度对齐** |
 
 ### 非共卡模式（`RLDisaggregatedTrainer`，6 卡 Train + 2 卡 Rollout，`train_batch_size=12`，NCCL 权重同步）
 
-- **自动对齐与零泄漏**：仅在 `RolloutConfig` 设置 `payload_store` 时自动完成训练侧配置对齐，全程 `0` 告警，退出后 Mooncake 残留对象数为 `0`。
-- **内存与共享内存表现**：`get_batch` 后 Ray Plasma 占用仅 `1.0 MB`（Step 1）/ `0.0 MB`（Step 2），整机 `/dev/shm` 全程稳定在 `243 MB`，单批 `RolloutState` 序列化体积仅 `0.296 MB / 0.331 MB`。
-- **异步流水重叠**：后台 `produce_loop` 与前台训练并行执行后，Step 2 的 `time/get_batch` 仅耗时 **`0.25s`**，`mismatch/mismatch_k3_kl = 0.0001132 / 0.0001351`。
+- **自动对齐与零泄漏**：仅在 `RolloutConfig` 设置 `payload_store` 时自动完成训练侧配置与 `run_id` 对齐，全程 `0` 告警，退出后活跃租约与 Mooncake 残留对象数均为 `0`（`lease_actor_shutdown=true`）。
+- **内存与共享内存表现**：`get_batch` 后 Ray Plasma 占用仅 `45.0 MB`（Step 1）/ **`0.0 MB`**（Step 2），Step 1 `controller.fit` 后为 **`0.0 MB`**；整机 `/dev/shm` 全程稳定在 `240.6 MB`，单批 `RolloutState` 序列化体积仅 `0.327 MB / 0.366 MB`。
+- **异步流水重叠**：2 步总耗时 `402.58 s`；后台 `produce_loop` 与前台训练并行执行后，Step 2 的 `time/get_batch` 仅耗时 **`0.20s`**，`mismatch/mismatch_k3_kl = 0.0001211 / 0.0001307`。

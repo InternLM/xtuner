@@ -258,35 +258,37 @@ Under `backend="mooncake"`, XTuner externalizes three payload categories behind 
 
 1. **`routed_experts` (MoE R3 routing replay arrays)**: When `RolloutConfig.enable_return_routed_experts=True`, `SessionServer` and `RolloutWorker` persist per-turn `[T, num_layers, top_k]` routing arrays to Mooncake under `trace:{session_id}` leases (rolling back uncommitted refs on stream/turn errors) and attach per-sample `state:{uuid}` leases upon trace export, supporting multi-turn prefix sharing safely.
 2. **`mm_pixel` (Multimodal pixel tensors)**: When `offload_multimodal=True`, `Sampler` uploads `pixel_values` and `pixel_values_videos` once per prompt; all `prompt_repeat_k` rollout clones share the same Mooncake object via independent `mm_lease_owner` leases, and expired-sample rerollouts (`reset_response()`) preserve prompt pixel refs without re-uploading.
-3. **`trajectory` (Completed trajectory bundle)**: When `offload_trajectory=True`, `ReplayBuffer.put` packs all per-token sequence and alignment arrays (`input_ids`, `labels`, `prompt_ids`, `tokens`, `response_ids`, `response_model_steps`, `logprobs`, `position_ids`, `teacher_targets`, and multimodal grid arrays `image_grid_thw` / `video_grid_thw` / `mm_token_type_ids`) into a single binary blob in Mooncake, keeping only `TrainMeta`, `min_response_model_step`, and `deferred_response_mask` in memory.
-   - **Zero-IO scheduling**: `ReplayBuffer` staleness refresh, token-level expiry masking (recorded on `deferred_response_mask` and applied when hydrated), and `TrainingController` advantage estimation and pack planning perform **zero Mooncake reads**.
+3. **`trajectory` (Completed trajectory bundle)**: When `offload_trajectory=True`, `ReplayBuffer.put` packs all per-token sequence and alignment arrays (`input_ids`, `labels`, `prompt_ids`, `tokens`, `response_ids`, `response_model_steps`, `logprobs`, `position_ids`, `teacher_targets`, and multimodal grid arrays `image_grid_thw` / `video_grid_thw` / `mm_token_type_ids`) into a single binary blob in Mooncake, keeping only `TrainMeta`, `min_response_model_step`, `response_supervision_mask`, and `deferred_response_mask` in memory.
+   - **Zero-IO scheduling**: `ReplayBuffer` staleness refresh, token-level expiry masking (intersected with `response_supervision_mask` and recorded on `deferred_response_mask` to preserve pre-masked `-100` holes, then applied when hydrated), and `TrainingController` advantage estimation and pack planning perform **zero Mooncake reads**.
    - **Lazy worker materialization**: Only the `TrainingWorker` assigned to a pack hydrates its `trajectory` bundle and resolves `mm_pixel` and `routed_experts` refs inside `TrainBatch`, copying arrays out before releasing Mooncake transfer buffers.
 
 **Deterministic cleanup & checkpointing**:
 
-- **Lease reference counting**: The Ray-named `PayloadLeaseManagerActor` tracks active owner sets per `lease_key`. Releasing trace sessions, discarding expired states, or finishing a training step removes the corresponding owners and immediately deletes the underlying Mooncake object via `cleanup_dataproto` once the owner set becomes empty.
+- **Lease reference counting**: The run-scoped Ray actor `PayloadLeaseManagerActor` (`payload_lease_manager_{run_id}`) tracks active owner sets per `lease_key`. Releasing trace sessions, discarding expired states, or finishing a training step removes the corresponding owners and immediately deletes the underlying Mooncake object via `cleanup_dataproto` (or frees owned Ray Plasma refs) once the owner set becomes empty, and the actor is shut down when `RLTrainer` finishes.
 - **End-of-run sweep**: Both `RLColocateTrainer` and `RLDisaggregatedTrainer` invoke `sweep()` in their `finally` blocks to remove any remaining keys under `{key_prefix}/{run_id}/` (such as unconsumed async oversampled groups).
 - **Checkpoint snapshot & resume**: When saving `ReplayBuffer` checkpoints, external `PayloadRef` instances are materialized into `SerializedPayloadRef` records on disk and automatically re-uploaded with fresh leases upon resume.
 
 ## End-to-End Benchmark (8×H200)
 
-Evaluated on 8×H200 GPUs with `Qwen3.5-35B-A3B` (VLM + MoE, `enable_return_routed_experts=True`, multimodal `geometry3k` image inputs, and asynchronous `ReplayBuffer`):
+Evaluated on 8×H200 GPUs with `Qwen3.5-35B-A3B` + `lmdeploy` `main` (VLM + MoE, `enable_return_routed_experts=True`, multimodal `geometry3k_longtail_96.jsonl` image inputs, and asynchronous `ReplayBuffer`, 2 steps):
 
 ### Colocated Mode (`RLColocateTrainer`, 8×H200, `train_batch_size=32, prompt_repeat_k=2`)
 
 | Metric | Pure Ray (`backend="ray"`) | Mooncake (`backend="mooncake"`) | Delta |
 | --- | --- | --- | --- |
-| Ray Plasma used after `produce_batch` (Step 1 / 2) | `444.0 MB` (`235` objs) / `388.0 MB` (`215` objs) | `113.0 MB` (`97` objs) / **`0.0 MB`** (`8` objs) | **-74.5% / -100%** |
-| Ray Plasma used after `controller.fit` / fit end | `402.0` / `373.0` / `171.0 MB` | **`0.0` / `0.0` / `0.0 MB`** | **-100%** |
-| Driver shared memory / node `/dev/shm` used | `581.20 MB` / `684.47 MB` | `284.73 MB` / `404.95 MB` | **-51.0% / -40.8%** |
-| Driver RSS at end | `1767.84 MB` | `1460.00 MB` | **-17.4%** |
-| `RolloutState` batch `cloudpickle` (Step 1 / 2) | `3.507 MB` / `3.991 MB` | `0.795 MB` / `0.823 MB` | **-77.3% / -79.4%** |
-| `ReplayBuffer` `cloudpickle` (Step 1 / 2) | `3.210 MB` / `2.652 MB` | `2.137 MB` / `1.869 MB` | **-33.4% / -29.5%** |
-| Mooncake leftover objects after `fit()` / deleter warnings | N/A | **`0` objects / `0` warnings** | **Zero leak** |
-| `mismatch/mismatch_k3_kl` (Step 1 / 2) | `0.0001113` / `0.0001279` | `0.0001092` / `0.0001458` | **Parity** |
+| End-to-end `fit()` time (2 steps) | `512.23 s` (`293.73 s` / `218.48 s`) | **`470.55 s`** (`283.13 s` / `183.89 s`) | **-8.1% (41.7 s faster)** |
+| Training phase `controller.fit` time (Step 1 / 2) | `126.54 s` / `123.95 s` | **`121.99 s` / `109.59 s`** | **-3.6% / -11.6%** |
+| Ray Plasma used after `produce_batch` (Step 1 / 2) | `419.0 MB` (`216` objs) / `401.0 MB` (`214` objs) | **`66.0 MB`** (`58` objs) / **`13.0 MB`** (`46` objs) | **-84.2% / -96.8%** |
+| Ray Plasma used after `controller.fit` / fit end | `402.0` / `389.0` / `167.0 MB` (`104` objs) | **`0.0` / `0.0` / `0.0 MB`** (`8` objs) | **-100%** |
+| Driver shared memory / node `/dev/shm` used | `581.93 MB` / `664.11 MB` | **`285.22 MB` / `371.10 MB`** | **-51.0% / -44.1%** |
+| Driver RSS at end | `1770.69 MB` | **`1459.20 MB`** | **-17.6%** |
+| `RolloutState` batch `cloudpickle` (Step 1 / 2) | `3.401 MB` / `4.273 MB` | **`0.859 MB` / `0.920 MB`** | **-74.7% / -78.5%** |
+| `ReplayBuffer` `cloudpickle` (Step 1 / 2) | `3.284 MB` / `2.425 MB` | **`1.833 MB` / `1.565 MB`** | **-44.2% / -35.5%** |
+| Active leases / Mooncake leftover objects / deleter warnings | N/A | **`0` leases / `0` objects / `0` warnings** | **Zero leak** |
+| `mismatch/mismatch_k3_kl` (Step 1 / 2) | `0.0001188` / `0.0001532` | `0.0001097` / `0.0002673` | **Parity** |
 
 ### Disaggregated Mode (`RLDisaggregatedTrainer`, 6 Train + 2 Rollout H200s, `train_batch_size=12`, NCCL Weight Sync)
 
-- **Auto-aligned config & clean sweep**: Setting `payload_store` on `RolloutConfig` alone automatically propagated to `WorkerConfig` with a shared `run_id`; completed with `0` warnings and `0` leftover Mooncake objects after `fit()`.
-- **Memory footprint**: Ray Plasma usage after `get_batch` stayed at `1.0 MB` (Step 1) and `0.0 MB` (Step 2), node `/dev/shm` stayed flat at `243 MB`, and `RolloutState` batch `cloudpickle` size was `0.296 MB / 0.331 MB`.
-- **Producer-trainer overlap**: With background `produce_loop` overlapped against Step 1 training and weight sync, Step 2 `time/get_batch` took **`0.25s`** with `mismatch/mismatch_k3_kl = 0.0001132 / 0.0001351`.
+- **Auto-aligned config & clean sweep**: Setting `payload_store` on `RolloutConfig` alone automatically propagated to `WorkerConfig` with a shared `run_id`; completed with `0` warnings, `0` active leases, and `0` leftover Mooncake objects after `fit()` (`lease_actor_shutdown=true`).
+- **Memory footprint**: Ray Plasma usage after `get_batch` stayed at `45.0 MB` (Step 1) and **`0.0 MB`** (Step 2), dropping to **`0.0 MB`** after Step 1 `controller.fit`; node `/dev/shm` stayed flat at `240.6 MB`, and `RolloutState` batch `cloudpickle` size was `0.327 MB / 0.366 MB`.
+- **Producer-trainer overlap**: Completed 2 steps in `402.58 s`; with background `produce_loop` overlapped against Step 1 training and weight sync, Step 2 `time/get_batch` took **`0.20s`** with `mismatch/mismatch_k3_kl = 0.0001211 / 0.0001307`.
