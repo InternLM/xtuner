@@ -24,6 +24,9 @@ ROLLOUT_RAY_GET_TIMEOUT = int(os.getenv("XTUNER_ROLLOUT_RAY_GET_TIMEOUT", str(5 
 ROLLOUT_RECOVERY_MAX_PARALLEL_GROUPS = 4
 HEALTH_MANAGER_STOP_JOIN_TIMEOUT = 30.0
 SHUTDOWN_SERVER_DOWN_MAX_ATTEMPTS = 60
+# Worker.shutdown waits up to 60s for its server task; leave headroom for
+# signaling every server before waiting on any of them.
+SHUTDOWN_RAY_GET_TIMEOUT = 90
 logger = get_logger()
 
 __all__ = [
@@ -571,9 +574,16 @@ class RolloutHealthManager:
         """Shutdown every worker in one group and aggregate per-worker shutdown
         results."""
         shutdown_succeeded = True
-        for worker in group.workers:
+        # Signal every server before waiting on any of them: servers of the same
+        # engine can depend on each other during teardown, so a serial
+        # dispatch-and-wait may block the shutdown signal for the remaining servers.
+        shutdown_requests = [
+            (worker, worker.actor.shutdown.remote())  # type: ignore[attr-defined]
+            for worker in group.workers
+        ]
+        for worker, request in shutdown_requests:
             try:
-                ray.get(worker.actor.shutdown.remote(), timeout=60)  # type: ignore[attr-defined]
+                ray.get(request, timeout=SHUTDOWN_RAY_GET_TIMEOUT)
             except Exception as e:
                 logger.warning(f"Shutdown failed for rollout worker rank={worker.rank}, url={worker.url}: {e}")
                 shutdown_succeeded = False

@@ -15,7 +15,7 @@ import threading
 import unittest
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import httpx
 
@@ -23,7 +23,7 @@ from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop import AgentLoopConfig
 from xtuner.v1.rl.health_manager import RLHealthManager
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
-from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
+from xtuner.v1.rl.rollout.health_manager import SHUTDOWN_RAY_GET_TIMEOUT, RolloutHealthManager
 from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker
 from xtuner.v1.rl.rollout.proxy_manager import RolloutProxyManager
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
@@ -32,6 +32,7 @@ from xtuner.v1.rl.rollout.utils import PartialRolloutHandler, SessionRouter
 from xtuner.v1.rl.rollout.worker import RolloutWorker, RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import (
     RolloutWorkerRegistry,
+    WorkerGroup,
     WorkerLifecycleState,
     WorkerSnapshot,
 )
@@ -1662,6 +1663,87 @@ class TestRolloutHealthManager(unittest.TestCase):
         self.assertEqual(actor.check_health.calls, [()])
         self.assertEqual(actor.offload.calls, [()])
         self.assertEqual(actor.restore_skip_load_weights.calls, [()])
+
+    def test_shutdown_group_dispatches_all_requests_before_waiting(self):
+        # Signal every rank before waiting on any of them: servers in the same
+        # engine can depend on each other during teardown, so a serial
+        # dispatch-and-wait may delay the shutdown signal for the rest.
+        events = []
+
+        def make_worker(rank):
+            def dispatch_shutdown():
+                events.append(f"dispatch:{rank}")
+                return f"shutdown-request-{rank}"
+
+            actor = Mock()
+            actor.shutdown.remote.side_effect = dispatch_shutdown
+            return WorkerSnapshot(rank=rank, actor=actor, url=f"http://worker-{rank}")
+
+        def fake_ray_get(request, timeout=None):
+            events.append(f"wait:{request}")
+            return None
+
+        group = WorkerGroup(ranks=(0, 1), workers=tuple(make_worker(rank) for rank in (0, 1)))
+        manager = object.__new__(RolloutHealthManager)
+
+        with (
+            patch("xtuner.v1.rl.rollout.health_manager.ray.get", side_effect=fake_ray_get) as ray_get,
+            patch.object(
+                manager,
+                "_wait_worker_server_down",
+                side_effect=lambda worker, max_wait_attempts: events.append(f"server_down:{worker.rank}") or True,
+            ),
+        ):
+            self.assertTrue(manager._shutdown_worker_group(group))
+
+        self.assertEqual(
+            events,
+            [
+                "dispatch:0",
+                "dispatch:1",
+                "wait:shutdown-request-0",
+                "server_down:0",
+                "wait:shutdown-request-1",
+                "server_down:1",
+            ],
+        )
+        self.assertEqual(
+            ray_get.call_args_list,
+            [
+                call("shutdown-request-0", timeout=SHUTDOWN_RAY_GET_TIMEOUT),
+                call("shutdown-request-1", timeout=SHUTDOWN_RAY_GET_TIMEOUT),
+            ],
+        )
+
+    def test_shutdown_group_continues_after_one_failure(self):
+        # A failed shutdown ray.get only logs a warning and marks the group as
+        # failed; the remaining workers are still waited on.
+        def make_worker(rank):
+            actor = Mock()
+            actor.shutdown.remote.return_value = f"shutdown-request-{rank}"
+            return WorkerSnapshot(rank=rank, actor=actor, url=f"http://worker-{rank}")
+
+        waited = []
+        group = WorkerGroup(ranks=(0, 1), workers=(make_worker(0), make_worker(1)))
+        manager = object.__new__(RolloutHealthManager)
+
+        def fake_ray_get(request, timeout=None):
+            if request == "shutdown-request-0":
+                raise RuntimeError("mock shutdown failure")
+            waited.append(request)
+            return None
+
+        with (
+            patch("xtuner.v1.rl.rollout.health_manager.ray.get", side_effect=fake_ray_get),
+            patch.object(manager, "_wait_worker_server_down", return_value=True) as wait_server_down,
+        ):
+            self.assertFalse(manager._shutdown_worker_group(group))
+
+        for worker in group.workers:
+            worker.actor.shutdown.remote.assert_called_once_with()
+        self.assertEqual(waited, ["shutdown-request-1"])
+        wait_server_down.assert_called_once()
+        self.assertEqual(wait_server_down.call_args.args[0].rank, 1)
 
 
 class TestPartialRolloutHandler(unittest.IsolatedAsyncioTestCase):
