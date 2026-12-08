@@ -9,18 +9,47 @@ import torch
 import torch.distributed as dist
 from packaging.version import Version
 from safetensors import safe_open
-from transformers import __version__ as transformers_version
 
+from transformers import __version__ as transformers_version
+from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model import Qwen3_5_VLDense4BConfig
+from xtuner.v1.model import (
+    Qwen3_5_VLDense0P8BConfig,
+    Qwen3_5_VLDense2BConfig,
+    Qwen3_5_VLDense4BConfig,
+    Qwen3_5_VLDense9BConfig,
+    Qwen3_5_VLDense27BConfig,
+)
 from xtuner.v1.model.compose.qwen3_vl.modeling_vision import init_world_mesh
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDense4BConfig
-from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.model.dense.qwen3_5_text import (
+    Qwen3_5_VLTextDense0P8BConfig,
+    Qwen3_5_VLTextDense2BConfig,
+    Qwen3_5_VLTextDense4BConfig,
+    Qwen3_5_VLTextDense9BConfig,
+    Qwen3_5_VLTextDense27BConfig,
+)
 
 
-# Qwen3.5-4B (dense, hybrid linear + full attention VLM)
+# Qwen3.5 dense (hybrid linear + full attention VLM) checkpoints by size. 4B is always tested; another
+# size is tested when ``QWEN3_5_DENSE_<SIZE>_PATH`` is set.
+def _dense_sizes() -> dict:
+    configs = {
+        "4B": (Qwen3_5_VLTextDense4BConfig, Qwen3_5_VLDense4BConfig),
+        "0P8B": (Qwen3_5_VLTextDense0P8BConfig, Qwen3_5_VLDense0P8BConfig),
+        "2B": (Qwen3_5_VLTextDense2BConfig, Qwen3_5_VLDense2BConfig),
+        "9B": (Qwen3_5_VLTextDense9BConfig, Qwen3_5_VLDense9BConfig),
+        "27B": (Qwen3_5_VLTextDense27BConfig, Qwen3_5_VLDense27BConfig),
+    }
+    return {
+        size: (os.environ[f"QWEN3_5_DENSE_{size}_PATH"], text_config, compose_config)
+        for size, (text_config, compose_config) in configs.items()
+        if size == "4B" or f"QWEN3_5_DENSE_{size}_PATH" in os.environ
+    }
+
+
 QWEN3_5_DENSE_4B_PATH = os.environ["QWEN3_5_DENSE_4B_PATH"]
+QWEN3_5_DENSE_SIZES = _dense_sizes()
 
 
 @unittest.skipIf(
@@ -28,25 +57,33 @@ QWEN3_5_DENSE_4B_PATH = os.environ["QWEN3_5_DENSE_4B_PATH"]
     f"transformers >= 5.9.0 is required, but got {transformers_version}",
 )
 class TestQwen3_5_VLDense(DeterministicDDPTestCase):
-    @parametrize.parametrize("device,layer_idx", [("cuda", 3), ("cuda", 0)])
-    def test_decoder_layer_bitwise_parity(self, device, layer_idx):
+    @parametrize.parametrize(
+        "device,layer_idx,size",
+        [
+            (device, layer_idx, size)
+            for device, layer_idx in [("cuda", 3), ("cuda", 0)]
+            for size in QWEN3_5_DENSE_SIZES
+        ],
+    )
+    def test_decoder_layer_bitwise_parity(self, device, layer_idx, size):
         # One decoder layer (full=3 / linear=0) -> final norm -> lm_head -> CE loss -> backward.
         # Under XTUNER_HF_IMPL (eager) the layer output, the loss, and the input gradient dL/dx must all
         # match HF bitwise — i.e. forward AND backward parity at the layer level. Only this layer + norm
         # + lm_head are materialized/loaded on GPU (XTuner builds the rest on meta; HF builds a standalone
         # layer), so this runs at any model scale, including models too large to forward end-to-end.
         import torch.nn.functional as F
-        from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
+        from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
         from xtuner.v1.utils import HFCheckpointLoader
 
+        path, text_config, _ = QWEN3_5_DENSE_SIZES[size]
         self.create_pg(device)
         with self.hf_impl():
-            loader = HFCheckpointLoader(QWEN3_5_DENSE_4B_PATH)
+            loader = HFCheckpointLoader(path)
 
             # ---- XTuner: build the full tower on meta, materialize only layer/norm/lm_head ----
             with torch.device("meta"):
-                cfg = Qwen3_5_VLTextDense4BConfig(compile_cfg=False)
+                cfg = text_config(compile_cfg=False)
                 model = cfg.build()
             layer_type = cfg.layers_type[layer_idx]
             is_linear = layer_type == "linear_attention"
@@ -60,7 +97,7 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             # touch. Mirrors the XTuner side: `materialize_submodule` recovers each submodule's
             # checkpoint prefix from its `named_modules` path, and honors HF's
             # `_tied_weights_keys` so `lm_head.weight` is loaded from `embed_tokens.weight`.
-            hf_cfg = Qwen3_5Config.from_pretrained(QWEN3_5_DENSE_4B_PATH)
+            hf_cfg = Qwen3_5Config.from_pretrained(path)
             hf_cfg._attn_implementation = "eager"
             hf_cfg.text_config._attn_implementation = "eager"
             hf_cfg.vision_config._attn_implementation = "eager"
@@ -100,20 +137,23 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
 
             x_xt = base.clone().requires_grad_(True)
             o_xt = xt_layer(x_xt, position_embeddings=(cos, sin), seq_ctx=seq_ctx)["hidden_states"]
-            loss_xt = F.cross_entropy(F.linear(model.norm(o_xt), model.lm_head.weight).reshape(-1, cfg.vocab_size), labels)
+            loss_xt = F.cross_entropy(
+                F.linear(model.norm(o_xt), model.lm_head.weight).reshape(-1, cfg.vocab_size), labels
+            )
             loss_xt.backward()
 
         # forward (layer output), loss, and backward (dL/dx) must all be bitwise.
+        where = f"{size} layer {layer_idx} [{layer_type}]"
         out_diff = (o_hf.float() - o_xt.float().reshape(o_hf.shape)).abs().max().item()
         loss_diff = (loss_hf.float() - loss_xt.float()).abs().item()
         grad_diff = (x_hf.grad.float() - x_xt.grad.float()).abs().max().item()  # type: ignore[union-attr]
-        self.assertEqual(out_diff, 0.0, f"layer {layer_idx} [{layer_type}] output not bitwise: max diff {out_diff}")
-        self.assertEqual(loss_diff, 0.0, f"layer {layer_idx} [{layer_type}] loss not bitwise: {loss_diff}")
-        self.assertEqual(grad_diff, 0.0, f"layer {layer_idx} [{layer_type}] dL/dx not bitwise: max diff {grad_diff}")
+        self.assertEqual(out_diff, 0.0, f"{where} output not bitwise: max diff {out_diff}")
+        self.assertEqual(loss_diff, 0.0, f"{where} loss not bitwise: {loss_diff}")
+        self.assertEqual(grad_diff, 0.0, f"{where} dL/dx not bitwise: max diff {grad_diff}")
         dist.barrier()
 
-    @parametrize.parametrize("device", [("cuda",)])
-    def test_vision_tower_bitwise_parity(self, device):
+    @parametrize.parametrize("device,size", [("cuda", size) for size in QWEN3_5_DENSE_SIZES])
+    def test_vision_tower_bitwise_parity(self, device, size):
         # Vision tower (patch_embed + blocks + merger) bitwise vs HF, eager on both sides. Loads ONLY the
         # vision tower on each side (standalone; weights are the checkpoint's `model.visual.*`), not the
         # full VLM, so it stays memory-light for large models. Vision attention is non-causal: under
@@ -122,7 +162,6 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
         self.create_pg(device)
         self._patch_fast_pos_embed_interpolate()
         from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
-
         from xtuner.v1.utils import HFCheckpointLoader
 
         raw_data = {
@@ -142,16 +181,17 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             ],
         }
         inputs = self._tokenize_qwen3vl(raw_data)
+        path, _, compose_config = QWEN3_5_DENSE_SIZES[size]
         pixel_values = inputs["pixel_values"]
         image_grid_thw = inputs["image_grid_thw"]
 
         with self.hf_impl():
-            loader = HFCheckpointLoader(QWEN3_5_DENSE_4B_PATH)
+            loader = HFCheckpointLoader(path)
 
             # ---- HF: meta-build the full compose, then materialize only the vision tower. The
             # `Qwen3_5VisionRotaryEmbedding.inv_freq` buffer (persistent=False, init-computed) is
             # rebuilt inside `materialize_submodule` from its stored `dim`/`theta`. ----
-            hf_cfg = Qwen3_5Config.from_pretrained(QWEN3_5_DENSE_4B_PATH)
+            hf_cfg = Qwen3_5Config.from_pretrained(path)
             hf_cfg._attn_implementation = "eager"
             hf_cfg.text_config._attn_implementation = "eager"
             hf_cfg.vision_config._attn_implementation = "eager"
@@ -168,7 +208,7 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             # (patches -> merged hidden) + projector (merger MLP -> text dim); HF's pooler_output is
             # post-merger so both are needed. ----
             with torch.device("meta"):
-                xt_compose = Qwen3_5_VLDense4BConfig(compile_cfg=False).build()
+                xt_compose = compose_config(compile_cfg=False).build()
             xt_vision = xt_compose.vision_tower
             xt_projector = xt_compose.multi_modal_projector
             self.materialize_submodule(xt_compose, xt_vision, loader)
@@ -181,8 +221,8 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
 
         out_diff = (hf_merged.float() - xt_merged.float().reshape(hf_merged.shape)).abs().max().item()
         grad_diff = (hf_pv.grad.float() - xt_pv.grad.float()).abs().max().item()  # type: ignore[union-attr]
-        self.assertEqual(out_diff, 0.0, f"vision tower output not bitwise: max diff {out_diff}")
-        self.assertEqual(grad_diff, 0.0, f"vision tower dL/d(pixel_values) not bitwise: max diff {grad_diff}")
+        self.assertEqual(out_diff, 0.0, f"{size} vision tower output not bitwise: max diff {out_diff}")
+        self.assertEqual(grad_diff, 0.0, f"{size} vision tower dL/d(pixel_values) not bitwise: max diff {grad_diff}")
         dist.barrier()
 
     @parametrize.parametrize("device", [("cuda",)])
@@ -445,7 +485,6 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
         # pos_embeds without a cast, so cast the result back to the pos_embed dtype here to
         # avoid an fp32/bf16 LayerNorm mismatch.
         from transformers.vision_utils import get_vision_bilinear_indices_and_weights
-
         from xtuner.v1.model.compose.qwen3_vl.modeling_vision import Qwen3VLVisionModel
 
         def _interp(self, grid_thw):
@@ -461,11 +500,12 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
     def _tokenize_qwen3vl(self, raw_data) -> dict:
         # Tokenize one Qwen3.5-VL image SFT sample and return device-resident model inputs.
         from transformers import AutoTokenizer
-
         from xtuner.v1.datasets import Qwen3VLTokenizeFnConfig
 
         tokenizer = AutoTokenizer.from_pretrained(QWEN3_5_DENSE_4B_PATH)
-        tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_5_DENSE_4B_PATH, add_vision_id=True).build(tokenizer)
+        tokenize_fn = Qwen3VLTokenizeFnConfig(processor_path=QWEN3_5_DENSE_4B_PATH, add_vision_id=True).build(
+            tokenizer
+        )
         tokenized = tokenize_fn(raw_data)
         return {
             "input_ids": torch.tensor(tokenized["input_ids"])[None].cuda(),
