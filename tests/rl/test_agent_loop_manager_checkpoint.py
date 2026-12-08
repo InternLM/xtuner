@@ -290,6 +290,27 @@ class TestAgentLoopManagerCheckpoint(unittest.IsolatedAsyncioTestCase):
                             await asyncio.gather(task, return_exceptions=True)
                         await current.close()
 
+    @unittest.skipUnless(QWEN3_4B_PATH, "QWEN3_4B_PATH is required for AgentLoopManager checkpoint tests")
+    async def test_resume_without_replay_buffer_warns_for_cross_weight_update_rollout(self):
+        # GDP 大体量 buffer 保存会 OOM，生产 ckpt 允许跳过 buffer；cwur 冷恢复降级为 warning 并继续。
+        logger = logging.getLogger(f"{__name__}.no_buffer_cwur")
+        manager = self._build_manager(
+            AsyncReplayBufferConfig(),
+            cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(),
+            logger=logger,
+        )
+        checkpoint = Path(self.temp_dir.name) / "no_buffer_cwur"
+        await asyncio.wait_for(manager.save(checkpoint, model_step=1, no_save_replay_buffer=True), timeout=5)
+        self.assertFalse((checkpoint / "replay_buffer.pth").exists())
+        restored = self._build_manager(
+            AsyncReplayBufferConfig(),
+            cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(),
+            logger=logger,
+        )
+        with self.assertLogs(logger, level="WARNING") as logs:
+            self.assertEqual(await asyncio.wait_for(restored.resume(checkpoint), timeout=5), 1)
+        self.assertIn("resuming without a persisted replay buffer", "\n".join(logs.output))
+
     def _build_async_manager(self, *, rollout_controller=None):
         with patch("ray.get", side_effect=lambda ref, *_, **__: ref):
             return self._build_manager(
