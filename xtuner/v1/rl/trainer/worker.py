@@ -8,7 +8,7 @@ import ray
 import torch
 import torch.distributed as dist
 from mmengine.runner import set_random_seed
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ray.actor import ActorClass, ActorProxy
 from torch.distributed.device_mesh import init_device_mesh
 from typing_extensions import NotRequired
@@ -180,6 +180,18 @@ class WorkerConfig(BaseModel):
             has_critic=self.critic_cfg is not None,
         )
         return controller
+
+    @model_validator(mode="after")
+    def _reject_lora(self) -> WorkerConfig:
+        # Weight sync hands the training model's parameters to the rollout engine under their HF names. A LoRA
+        # adapter would go out as ``...lora_A.weight`` / ``...lora_B.weight``, keys no engine loads.
+        text_config = self.model_cfg.text_config if isinstance(self.model_cfg, BaseComposeConfig) else self.model_cfg
+        lora_cfg = getattr(text_config, "lora_cfg", None)
+        if lora_cfg is not None:
+            raise ValueError(
+                "text_config.lora_cfg is not supported in RL training: weight sync does not publish LoRA adapters."
+            )
+        return self
 
 
 class TrainBatchAttr(TypedDict):

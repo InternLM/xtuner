@@ -2,7 +2,7 @@
 import math
 import re
 from functools import partial
-from typing import Annotated, Callable, Iterable, Literal, cast
+from typing import Annotated, Callable, Iterable, cast
 
 import torch
 from cyclopts import Parameter
@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 from torch.nn import functional as F
+
+from xtuner.v1.module.linear.linear import _Linear
 
 
 # LoRA parameters are named ``lora_A`` / ``lora_B`` under the wrapped linear, as PEFT names them (up to its
@@ -46,8 +48,6 @@ class LoRAConfig(BaseModel):
         "in_proj_z",
         "out_proj",
     )
-    # ``lora_A`` init: "kaiming" is PEFT's (the ``nn.Linear`` default), "xavier" is Automodel's.
-    lora_A_init: Annotated[Literal["kaiming", "xavier"], Parameter(group="model")] = "kaiming"
     # Modules (suffix match) whose own parameters stay trainable besides the adapter, e.g. "norm".
     trainable_modules: Annotated[tuple[str, ...], Parameter(group="model")] = ()
 
@@ -76,8 +76,8 @@ class _AdapterLinear(nn.Linear):
         in_features: int,
         out_features: int,
         init: Callable[..., torch.Tensor],
-        device=None,
-        dtype=None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
     ):
         super().__init__(in_features, out_features, bias=False, device=device, dtype=dtype)
         self.init = init
@@ -104,10 +104,8 @@ class LoRALinear(nn.Module):
         weight = base.weight
         device = weight.device if weight.device.type == "meta" else None
         dtype = None if weight.device.type == "meta" else weight.dtype
-        if config.lora_A_init == "xavier":
-            init_lora_A = nn.init.xavier_uniform_
-        else:
-            init_lora_A = partial(nn.init.kaiming_uniform_, a=math.sqrt(5))  # the ``nn.Linear`` default
+        # ``lora_A`` gets the ``nn.Linear`` default, which is PEFT's as well.
+        init_lora_A = partial(nn.init.kaiming_uniform_, a=math.sqrt(5))
         self.lora_A = _AdapterLinear(base.in_features, config.rank, init_lora_A, device=device, dtype=dtype)
         self.lora_B = _AdapterLinear(config.rank, base.out_features, nn.init.zeros_, device=device, dtype=dtype)
         self.lora_dropout = nn.Dropout(config.lora_dropout) if config.lora_dropout > 0 else nn.Identity()
@@ -149,8 +147,6 @@ class LoRALinear(nn.Module):
 
         Float8 bases are not plain matrices and are rejected.
         """
-        from xtuner.v1.module.linear.linear import _Linear
-
         if not isinstance(self.base, _Linear):
             raise NotImplementedError("Merging a LoRA adapter into a float8 linear is not supported.")
         weight = self.base.weight

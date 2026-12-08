@@ -409,16 +409,21 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
         self.assertEqual(grad_diff, 0.0, f"reduced-layer VL dL/d(pixel_values) not bitwise: max diff {grad_diff}")
         dist.barrier()
 
-    @parametrize.parametrize("device", [("cuda",)])
-    def test_save_hf_round_trip(self, device):
+    @parametrize.parametrize("device,size", [("cuda", size) for size in QWEN3_5_DENSE_SIZES])
+    def test_save_hf_round_trip(self, device, size):
         # MTP is deferred for the dense port, so the 15 ``mtp.*`` checkpoint keys are
         # neither loaded nor re-saved. The round-trip is therefore asserted over the
         # non-``mtp.*`` keys only, and the saved index must contain no ``mtp.*`` key.
+        # A size with its own lm_head (9B / 27B) also checks that the head is written back.
+        path, _, compose_config = QWEN3_5_DENSE_SIZES[size]
         self.create_pg(device)
 
         with torch.device("meta"):
-            model_cfg = Qwen3_5_VLDense4BConfig(compile_cfg=False)
-            model = model_cfg.build()._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
+            model = (
+                compose_config(compile_cfg=False)
+                .build()
+                ._to_device_dtype(dtype=torch.bfloat16, skip_buffers_dtype=True)
+            )
 
         fsdp_config = FSDPConfig(cpu_offload=False)
         fsdp_mesh = init_world_mesh()
@@ -430,10 +435,10 @@ class TestQwen3_5_VLDense(DeterministicDDPTestCase):
             syncdir = [tmpdir]
             dist.broadcast_object_list(syncdir, src=0)
             tmpdir = Path(syncdir[0])
-            model.from_hf(QWEN3_5_DENSE_4B_PATH)
+            model.from_hf(path)
             model.save_hf(tmpdir)
 
-            origin_hf_path = Path(QWEN3_5_DENSE_4B_PATH)
+            origin_hf_path = Path(path)
             origin_index_path = origin_hf_path / "model.safetensors.index.json"
             saved_index_path = tmpdir / "model.safetensors.index.json"
 

@@ -12,7 +12,7 @@ from xtuner.v1.module.lora import LoRAConfig
 model_cfg.text_config.lora_cfg = LoRAConfig(rank=16, lora_alpha=32)
 ```
 
-数值上与 PEFT 一致：`y = base(x) + (lora_alpha / rank) * B(A(x))`，`lora_B` 初始化为 0，所以未训练的适配器不改变模型输出。XTuner 的 LoRA 层与 `peft.tuners.lora.Linear` 在给定相同 A、B 时输出逐位相等，`tests/module/test_lora.py` 里有这条对照。
+数值上与 PEFT 一致：`y = base(x) + (lora_alpha / rank) * B(A(x))`，`lora_A` 按 `nn.Linear` 初始化权重的方式初始化，`lora_B` 初始化为 0，所以未训练的适配器不改变模型输出。XTuner 的 LoRA 层与 `peft.tuners.lora.Linear` 在给定相同 A、B 时输出逐位相等，`tests/module/test_lora.py` 里有这条对照。
 
 | 字段 | 默认值 | 含义 |
 | -- | -- | -- |
@@ -20,7 +20,6 @@ model_cfg.text_config.lora_cfg = LoRAConfig(rank=16, lora_alpha=32)
 | `lora_alpha` | 必填 | 缩放系数为 `lora_alpha / rank`，必须大于 0 |
 | `target_modules` | `q_proj`、`k_proj`、`v_proj`、`o_proj`、`gate_proj`、`up_proj`、`down_proj`、`in_proj_qkv`、`in_proj_z`、`out_proj` | 被包裹的线性层。按模块名的最后一段匹配，规则与 PEFT 的 `target_modules` 相同；默认值在 PEFT 的 7 个之外多了 Qwen3.5 线性注意力层的 3 个投影 |
 | `lora_dropout` | `0.0` | 适配器输入的 dropout，取值 0 到 1。启用激活重计算时会自动保存随机数状态，保证重算时用的是同一份 dropout 掩码 |
-| `lora_A_init` | `"kaiming"` | `lora_A` 的初始化，`"kaiming"` 与 PEFT 相同，`"xavier"` 是 Automodel 的选择 |
 | `trainable_modules` | `()` | 额外保持可训练的模块，按模块路径的后缀匹配，例如 `("norm",)` 会命中所有以 `norm` 结尾的模块，包括每层的 `q_norm`、`k_norm` |
 
 ## 作用范围
@@ -43,10 +42,10 @@ model.language_model.merge_lora()  # 纯语言模型直接调用 model.merge_lor
 model.save_hf(out_dir)
 ```
 
-折进去的结果按基座权重的数据类型舍入。bf16 的相对分辨率约为 4e-3，比这还小的更新只会部分保留，所以更新幅度很小的适配器用“基座 + 适配器”推理更精确。量级参考（Qwen3.5-27B 上实测）：更新约为基座权重的 3e-5 时，舍入改动的量和更新本身一样大；约为 3e-3 时占三成，约为 3e-2 时占 5%。合并后模型不能再训练。
+折进去的结果按基座权重的数据类型舍入。bf16 的相对分辨率约为 4e-3，比这还小的更新只会部分保留，所以更新幅度很小的适配器用“基座 + 适配器”推理更精确。量级参考（Qwen3.5-27B 上实测）：更新约为基座权重的 3e-5 时，舍入改动的量和更新本身一样大；约为 3e-3 时占三成，约为 3e-2 时占 5%。合并后适配器不复存在，不能再按 LoRA 的方式训练。
 
 ## 限制
 
 - `freeze_language=True` 不能与 `text_config.lora_cfg` 同时使用。
 - FP8 线性层和直接读取权重做吸收计算的 `kv_b_proj` 不能作为 LoRA 目标。
-- RL 训练的权重同步、导出为 PEFT 格式的适配器目录暂不支持。
+- RL 训练的进程在配置阶段就拒绝带 `lora_cfg` 的模型，因为权重同步还不发布适配器；导出为 PEFT 格式的适配器目录也暂不支持。

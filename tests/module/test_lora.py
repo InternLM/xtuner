@@ -7,7 +7,7 @@ TestLoRALinear
     test_lora_dropout: the dropout drops the adapter's input only, and only in train mode.
     test_lora_dropout_recompute_rng: activation checkpointing with the RNG state kept recomputes with the
         dropout mask of the first forward.
-    test_lora_A_init: kaiming and xavier give lora_A the bounds of their own init.
+    test_lora_A_init: lora_A gets the bounds of the ``nn.Linear`` init, which is PEFT's as well.
 TestApplyLoRA
     test_config_validation: rank, lora_alpha, lora_dropout and the module names are checked when configured.
     test_target_matching_component: a target is a whole last name component, as PEFT matches it.
@@ -18,6 +18,8 @@ TestApplyLoRA
         weight is not taken for an adapter.
     test_mtp_eh_proj_hf_keys: an adapter key follows the key rules of its base parameter.
     test_freeze_language_conflicts_with_lora: freeze_language cannot be combined with lora_cfg.
+    test_rl_worker_config_rejects_lora: an RL training worker cannot be configured with lora_cfg, its weight
+        sync not publishing adapters.
     test_absorbed_mla_target_is_rejected: kv_b_proj is rejected, its base weight being read directly.
     test_unsupported_targets_are_rejected: a target that is not a plain linear, or that matches nothing.
     test_targets_and_freezing: every target linear is wrapped and only the adapter stays trainable.
@@ -44,6 +46,7 @@ TestLoRAResume
         optimizer state, so the resumed engine continues where the continuous one is.
 """
 
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -268,15 +271,13 @@ class TestLoRALinear:
         assert any(not torch.equal(actual, reference) for actual, reference in zip(broken, expected))
 
     def test_lora_A_init(self):
-        # kaiming (the ``nn.Linear`` default, PEFT) bounds |A| by 1 / sqrt(fan_in), xavier uniform by
-        # sqrt(6 / (fan_in + fan_out)); a 64 x 512 draw from either comes close to its own bound
+        # kaiming (the ``nn.Linear`` default, PEFT's as well) bounds |A| by 1 / sqrt(fan_in); a 64 x 512 draw
+        # comes close to that bound
         in_features, rank = 512, 64
-        bounds = {"kaiming": in_features**-0.5, "xavier": (6 / (in_features + rank)) ** 0.5}
-        for lora_A_init, bound in bounds.items():
-            config = LoRAConfig(rank=rank, lora_alpha=16, lora_A_init=lora_A_init)
-            layer = LoRALinear(_Linear(in_features, 16, bias=False), config)
-            assert layer.lora_A.weight.abs().max() <= bound
-            assert layer.lora_A.weight.abs().max() > 0.9 * bound
+        bound = in_features**-0.5
+        layer = LoRALinear(_Linear(in_features, 16, bias=False), LoRAConfig(rank=rank, lora_alpha=16))
+        assert layer.lora_A.weight.abs().max() <= bound
+        assert layer.lora_A.weight.abs().max() > 0.9 * bound
 
 
 class TestApplyLoRA:
@@ -403,6 +404,33 @@ class TestApplyLoRA:
         with torch.device("meta"), pytest.raises(ValueError, match="freeze_language=True"):
             config.build()
 
+    def test_rl_worker_config_rejects_lora(self):
+        # weight sync publishes the training weights under their HF names; an adapter would be sent as keys
+        # the rollout engine does not load, so the worker refuses the configuration
+        from xtuner.v1.config.optim import LRConfig
+        from xtuner.v1.model import Qwen3_5_VLDense0P8BConfig
+        from xtuner.v1.rl.loss import GRPOLossConfig
+        from xtuner.v1.rl.trainer.worker import WorkerConfig
+
+        def worker_config(model_cfg):
+            return WorkerConfig(
+                model_cfg=model_cfg,
+                optim_cfg=AdamWConfig(lr=1e-6),
+                loss_cfg=GRPOLossConfig(policy_loss_cfg={"loss_type": "vanilla"}),
+                lr_cfg=LRConfig(lr_type="constant", warmup_ratio=0),
+                fsdp_cfg=FSDPConfig(),
+                load_from="unused",
+                pack_max_length=2048,
+            )
+
+        worker_config(_tiny_cfg())  # the same worker without LoRA is accepted
+        with pytest.raises(ValueError, match="lora_cfg is not supported in RL training"):
+            worker_config(_tiny_cfg(LoRAConfig(rank=4, lora_alpha=8)))
+        compose_cfg = Qwen3_5_VLDense0P8BConfig(compile_cfg=False)
+        compose_cfg.text_config.lora_cfg = LoRAConfig(rank=4, lora_alpha=8)
+        with pytest.raises(ValueError, match="lora_cfg is not supported in RL training"):
+            worker_config(compose_cfg)
+
     def test_absorbed_mla_target_is_rejected(self):
         model = _tiny_cfg().build()
         model.layers["0"].self_attn.kv_b_proj = _Linear(64, 64, bias=False)
@@ -459,18 +487,17 @@ class TestApplyLoRA:
     def test_init_weights_keeps_adapter_init(self):
         # default_init_weights initializes the base and leaves lora_B at zero and lora_A as its init made it
         # (hidden 64, rank 4)
-        bounds = {"kaiming": 64**-0.5, "xavier": (6 / (64 + 4)) ** 0.5}
-        for lora_A_init, bound in bounds.items():
-            model = _tiny_cfg(LoRAConfig(rank=4, lora_alpha=8, lora_A_init=lora_A_init)).build()
-            base = model.layers["0"].mlp.down_proj.base.weight.detach().clone()
-            model.init_weights()  # raises if a parameter is left uninitialized
-            # the base gets the plain N(0, 0.02) once, through its own linear
-            initialized = model.layers["0"].mlp.down_proj.base.weight
-            assert not torch.equal(initialized, base) and 0.01 < initialized.float().std() < 0.04
-            assert all((module.lora_B.weight == 0).all() for module in _adapters(model))
-            assert all((module.lora_A.weight != 0).any() for module in _adapters(model))
-            assert all(module.lora_A.weight.abs().max() <= bound for module in _adapters(model))
-            assert any(module.lora_A.weight.abs().max() > 0.9 * bound for module in _adapters(model))
+        bound = 64**-0.5
+        model = _tiny_cfg(LoRAConfig(rank=4, lora_alpha=8)).build()
+        base = model.layers["0"].mlp.down_proj.base.weight.detach().clone()
+        model.init_weights()  # raises if a parameter is left uninitialized
+        # the base gets the plain N(0, 0.02) once, through its own linear
+        initialized = model.layers["0"].mlp.down_proj.base.weight
+        assert not torch.equal(initialized, base) and 0.01 < initialized.float().std() < 0.04
+        assert all((module.lora_B.weight == 0).all() for module in _adapters(model))
+        assert all((module.lora_A.weight != 0).any() for module in _adapters(model))
+        assert all(module.lora_A.weight.abs().max() <= bound for module in _adapters(model))
+        assert any(module.lora_A.weight.abs().max() > 0.9 * bound for module in _adapters(model))
 
     def test_from_hf(self, tmp_path):
         torch.manual_seed(0)
@@ -570,7 +597,7 @@ class TestLoRAOptimizers:
 class TestLoRAFSDP(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
-        return 2
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_lora_dropout_forces_recompute_rng_in_dense_and_moe(self):
         self.create_pg("cuda")
@@ -652,7 +679,7 @@ class TestLoRAFSDP(DeterministicDDPTestCase):
 class TestLoRAResume(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
-        return 2
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_resume_after_dcp_matches_continuous_training(self):
         # train 1 step -> save_dcp -> a fresh engine load_dcp -> 1 more step equals 2 steps in one engine.

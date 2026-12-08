@@ -953,7 +953,8 @@ class BaseModel(nn.Module):
         ``save_hf`` writes as is.
 
         The folded weight is rounded to the base weight's dtype: with bf16, an update far below its resolution is only
-        partly kept. After this the model can no longer be trained: the adapters are gone and nothing is trainable.
+        partly kept. After this the adapters are gone. Only the parameters that ``trainable_modules`` kept
+        trainable remain trainable.
         """
         # Bring every FSDP unit back to its sharded weights first. A unit that keeps its all-gathered weights between
         # forwards (``reshard_after_forward=False``, as for the last layer of the MoE models) still hands out the copy

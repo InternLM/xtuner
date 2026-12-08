@@ -12,7 +12,7 @@ from xtuner.v1.module.lora import LoRAConfig
 model_cfg.text_config.lora_cfg = LoRAConfig(rank=16, lora_alpha=32)
 ```
 
-The numerics are PEFT's: `y = base(x) + (lora_alpha / rank) * B(A(x))`, with `lora_B` initialized to zero, so an untrained adapter does not change the model's output. Given the same A and B, XTuner's LoRA layer is bitwise equal to `peft.tuners.lora.Linear`; `tests/module/test_lora.py` checks it.
+The numerics are PEFT's: `y = base(x) + (lora_alpha / rank) * B(A(x))`, with `lora_A` initialized the way `nn.Linear` initializes its weight and `lora_B` initialized to zero, so an untrained adapter does not change the model's output. Given the same A and B, XTuner's LoRA layer is bitwise equal to `peft.tuners.lora.Linear`; `tests/module/test_lora.py` checks it.
 
 | Field | Default | Meaning |
 | -- | -- | -- |
@@ -20,7 +20,6 @@ The numerics are PEFT's: `y = base(x) + (lora_alpha / rank) * B(A(x))`, with `lo
 | `lora_alpha` | required | The scaling is `lora_alpha / rank`; must be positive |
 | `target_modules` | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, `out_proj` | The linears to wrap. Matched against the last component of the module name, as PEFT's `target_modules` does; the default adds the three projections of Qwen3.5's linear-attention layers to PEFT's seven |
 | `lora_dropout` | `0.0` | Dropout on the adapter's input, between 0 and 1. With activation recompute the RNG state is saved, so the recomputation uses the dropout mask of the first forward |
-| `lora_A_init` | `"kaiming"` | Initialization of `lora_A`: `"kaiming"` is PEFT's, `"xavier"` is Automodel's |
 | `trainable_modules` | `()` | Modules that stay trainable as well, matched by the suffix of the module path, e.g. `("norm",)` matches every module whose name ends with `norm`, including each layer's `q_norm` and `k_norm` |
 
 ## What it covers
@@ -43,10 +42,10 @@ model.language_model.merge_lora()  # model.merge_lora() for a text-only model
 model.save_hf(out_dir)
 ```
 
-The folded weight is rounded to the base weight's dtype. bf16 resolves about 4e-3 relative, so an update below that is only partly kept: for a small adapter, serving the base and the adapter separately is more precise. As a rule of thumb (measured on Qwen3.5-27B): with the update about 3e-5 of the base weight, rounding moves as much as the update itself; at about 3e-3 of the base it moves 30% of it, at about 3e-2 5%. The model cannot be trained after merging.
+The folded weight is rounded to the base weight's dtype. bf16 resolves about 4e-3 relative, so an update below that is only partly kept: for a small adapter, serving the base and the adapter separately is more precise. As a rule of thumb (measured on Qwen3.5-27B): with the update about 3e-5 of the base weight, rounding moves as much as the update itself; at about 3e-3 of the base it moves 30% of it, at about 3e-2 5%. After merging there is no adapter left to train.
 
 ## Limitations
 
 - `freeze_language=True` cannot be combined with `text_config.lora_cfg`.
 - Float8 linears and the absorbed `kv_b_proj`, whose base weight is read directly, cannot be LoRA targets.
-- Weight sync for RL training and exporting a PEFT-format adapter directory are not supported yet.
+- An RL training worker refuses a model with `lora_cfg` when it is configured: its weight sync does not publish adapters. Exporting a PEFT-format adapter directory is not supported either.
