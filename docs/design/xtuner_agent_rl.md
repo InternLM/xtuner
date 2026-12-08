@@ -235,7 +235,7 @@ TITO（Token-In Token-Out）将实际输入、生成 token 和 logprob 交回训
 
 - 训练将已提交的分段限制在 `SequenceLimits.pack`，接管路由引用后释放 Store。按唯一 SID 计组门槛。例如同一 SID 导出两个叶子仍算一次尝试，默认还需要另一个有效 SID 和不同 reward。未交接或被过滤的分段释放引用。
 - `mode="eval"` 直接消费 `TrialResult.score`，仍执行 Trial 和 Store 收尾。`MaxTurns`、`ContextLimit` 映射为超长，训练也保留模型分段的 `length` 终态。可选 `train_on_timeout` 只在已结算的 `AGENT_TIMEOUT` 下使用已提交分段与 `timeout_reward`，保留原失败事实。
-- `SandboxTrialConfig.admission_peak` 可给单个宿主 gate 提供一次尝试同时占用的资源峰值。满足平台条件时读剩余配额，也可按运行结果进行被动调节。创建 429 时原尝试先收尾，再保留原并发槽完成冷却。补采一直未产生可用组时，`NoProgressBudget` 限制继续提交，先排空已派发组。
+- `SandboxTrialConfig.admission_peak` 可给单个宿主 gate 提供一次尝试同时占用的资源峰值。满足平台条件时读剩余配额，也可按运行结果进行被动调节。创建 429 时原尝试先收尾，再保留原并发槽完成冷却。
 
 共卡和分离 Trainer 都在退出时排空原 Trial，再关闭模型服务与撤回路由，最后断开 Ray。独立的 Dense MTP 支持在打开 `MTPConfig(num_layers=1, frozen=True)` 时加载、分片、发布和导出冻结权重。[Loop](../../xtuner/v1/rl/agent_loop/trial_agent_loop/trial_agent_loop.py) · [Trainer](../../xtuner/v1/train/rl_trainer.py)
 
