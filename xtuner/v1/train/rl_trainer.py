@@ -4,10 +4,12 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
 from typing import Any, List, cast
+from uuid import uuid4
 
 import ray
 import torch
@@ -18,6 +20,7 @@ from typing_extensions import Literal, TypedDict
 
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1._writer import get_writer
+from xtuner.v1.data_proto.payload_ref import iter_external_refs, iter_routed_experts_refs
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, validate_train_group
 from xtuner.v1.patch import patch_default_save_plan
 from xtuner.v1.rl.advantage import BaseAdvantageConfig, GRPOAdvantageConfig
@@ -42,6 +45,14 @@ from xtuner.v1.rl.replay_buffer import (
     _snapshot_nested_objectrefs,
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+from xtuner.v1.rl.rollout.storage import (
+    close_shared_payload_stores,
+    configure_lease_manager,
+    create_payload_store,
+    release_payload_lease,
+    release_payload_owner,
+    shutdown_lease_manager,
+)
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.rollout.worker import RolloutConfig
 from xtuner.v1.rl.rollout.worker_registry import WorkerLifecycleState
@@ -204,6 +215,34 @@ def _parse_debug_rollout_step(path: Path) -> int:
     return int(match.group(1))
 
 
+def _release_external_payload_leases(groups: list[list[RolloutState]]) -> None:
+    """Release lease-managed external payload refs across rollout groups."""
+    for group in groups:
+        for state in group:
+            rollout_id = getattr(state, "rollout_id", None)
+            default_fallback = f"rollout:{rollout_id}" if rollout_id is not None else None
+            for refs, owner_attr, fallback_owner in (
+                (
+                    iter_routed_experts_refs(getattr(state, "routed_experts", None)),
+                    "routed_experts_lease_owner",
+                    default_fallback,
+                ),
+                (
+                    iter_external_refs(getattr(state, "mm_info", None)),
+                    "mm_lease_owner",
+                    default_fallback,
+                ),
+                (iter_external_refs(getattr(state, "trajectory_ref", None)), "trajectory_lease_owner", None),
+            ):
+                owner_id = getattr(state, owner_attr, None)
+                if owner_id:
+                    run_id = refs[0].run_id if refs else None
+                    release_payload_owner(owner_id, run_id=run_id)
+                    setattr(state, owner_attr, None)
+                elif refs and fallback_owner:
+                    release_payload_lease(refs, owner_id=fallback_owner)
+
+
 class TrainInfo(TypedDict, total=False):
     data_info: dict[str, float]
     workers_log_item: list[WorkerLogItem]
@@ -323,6 +362,85 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
             raise ValueError("Complete-turn pause cannot use token partial rollout")
 
 
+def _warn_shared_kv_mooncake_master(cfg: "BaseRLTrainerConfig", payload_master: str) -> None:
+    """Warn when inference KV-cache Mooncake Store shares the same master as
+    PayloadStore."""
+    payload_addr = payload_master.strip()
+    if not payload_addr:
+        return
+    extra = cfg.rollout_config.extra_rollout_config or {}
+    transfer = extra.get("lmdeploy_kv_transfer_config")
+    if transfer is None:
+        return
+    connector = (
+        transfer.get("kv_connector") if isinstance(transfer, Mapping) else getattr(transfer, "kv_connector", "")
+    )
+    if connector != "MooncakeStoreConnector":
+        return
+    kv_extra = (
+        transfer.get("kv_connector_extra_config", {})
+        if isinstance(transfer, Mapping)
+        else getattr(transfer, "kv_connector_extra_config", {})
+    )
+    config_path = (kv_extra.get("mooncake_config_path") if isinstance(kv_extra, Mapping) else None) or os.getenv(
+        "MOONCAKE_CONFIG_PATH"
+    )
+    if not config_path:
+        return
+    try:
+        raw_cfg = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw_cfg, Mapping):
+        return
+    kv_master = str(raw_cfg.get("master_server_address", "")).strip()
+    if kv_master and kv_master == payload_addr:
+        get_logger().warning(
+            f"RolloutConfig.payload_store and lmdeploy_kv_transfer_config both connect to the same "
+            f"mooncake_master ({payload_addr}). Because inference KV-cache entries from prior weight "
+            "versions remain allocated until lease expiry, multi-step RL runs may exhaust shared segment "
+            "capacity and fail PayloadStore writes (-800). Consider running a separate mooncake_master "
+            "port with a shorter --default_kv_lease_ttl (e.g. MOONCAKE_KV_START_MASTER=1) for KV caching."
+        )
+
+
+def _align_payload_store_configs(cfg: "BaseRLTrainerConfig") -> None:
+    rollout_explicit = "payload_store" in cfg.rollout_config.model_fields_set
+    worker_explicit = "payload_store" in cfg.train_worker_cfg.model_fields_set
+    if rollout_explicit and not worker_explicit:
+        cfg.train_worker_cfg.payload_store = cfg.rollout_config.payload_store.model_copy(deep=True)
+    elif worker_explicit and not rollout_explicit:
+        cfg.rollout_config.payload_store = cfg.train_worker_cfg.payload_store.model_copy(deep=True)
+
+    rollout_store = cfg.rollout_config.payload_store
+    worker_store = cfg.train_worker_cfg.payload_store
+    if rollout_store.backend != worker_store.backend:
+        raise ValueError(
+            "rollout_config.payload_store.backend and train_worker_cfg.payload_store.backend "
+            f"must match when both are explicitly set (got {rollout_store.backend!r} vs {worker_store.backend!r})."
+        )
+    r_mc = rollout_store.mooncake
+    w_mc = worker_store.mooncake
+    if r_mc.run_id and w_mc.run_id and r_mc.run_id != w_mc.run_id:
+        raise ValueError(
+            f"payload_store.mooncake.run_id mismatch between rollout and train worker: "
+            f"{r_mc.run_id!r} vs {w_mc.run_id!r}"
+        )
+    shared_run_id = r_mc.run_id or w_mc.run_id or uuid4().hex
+    r_mc.run_id = shared_run_id
+    w_mc.run_id = shared_run_id
+    if rollout_store.backend != "mooncake":
+        return
+
+    for field_name in ("master_server_address", "metadata_server", "protocol", "key_prefix"):
+        if getattr(r_mc, field_name) != getattr(w_mc, field_name):
+            raise ValueError(
+                f"Mooncake payload_store.{field_name} mismatch between rollout and train worker: "
+                f"{getattr(r_mc, field_name)!r} vs {getattr(w_mc, field_name)!r}"
+            )
+    _warn_shared_kv_mooncake_master(cfg, r_mc.master_server_address)
+
+
 class BaseRLTrainerConfig(BaseModel):
     """Base configuration shared by XTuner RL trainers.
 
@@ -392,6 +510,7 @@ class BaseRLTrainerConfig(BaseModel):
             enable_evaluate=self.enable_evaluate,
         )
         _validate_cross_weight_update_rollout_config(self)
+        _align_payload_store_configs(self)
         return self
 
 
@@ -629,6 +748,7 @@ class BaseRLTrainer:
         self._init_train_state(cfg)
         self._init_train_worker_config(cfg, log_dir)
         self._init_rollout_config(cfg, log_dir)
+        configure_lease_manager(self._rollout_config.payload_store)
         self._ensure_rollout_proxy_config(cfg)
         self._init_runtime_flags(cfg)
         self._advantage_estimator = cfg.advantage_estimator_config.build()
@@ -942,6 +1062,7 @@ class BaseRLTrainer:
             self._exp_tracker.add_scalars(tag_scalar_dict=tb_scores, global_step=0)
         finally:
             self._release_trace_sessions(_trace_session_ids(eval_batch))
+            _release_external_payload_leases(eval_batch)
 
     def _release_trace_sessions(self, session_ids: list[str]) -> set[str]:
         from xtuner.v1.rl.rollout.trace_store import get_existing_store
@@ -986,7 +1107,32 @@ class BaseRLTrainer:
                         refs.append(value)
                     elif isinstance(value, (list, tuple)):
                         refs.extend(item for item in value if isinstance(item, ray.ObjectRef))
+        _release_external_payload_leases(train_batch)
         free_object_refs(refs)
+
+    def _sweep_payload_store(self) -> None:
+        close_shared_payload_stores()
+        rollout_cfg = getattr(self, "_rollout_config", None)
+        store_cfg = getattr(rollout_cfg, "payload_store", None)
+        run_id_fn = getattr(store_cfg, "resolved_run_id", None)
+        run_id = run_id_fn() if callable(run_id_fn) else None
+        shutdown_lease_manager(run_id=run_id)
+        if store_cfg is None or getattr(store_cfg, "backend", None) != "mooncake":
+            return
+        try:
+            store = create_payload_store(
+                store_cfg,
+                contribute_segment=False,
+                zero_local_buffer=True,
+            )
+            try:
+                removed = store.sweep()
+                if removed > 0:
+                    self.logger.info(f"Swept {removed} leftover Mooncake routed_experts objects")
+            finally:
+                store.close()
+        except Exception as exc:
+            self.logger.warning(f"Failed to sweep Mooncake routed_experts store: {exc}")
 
     async def _prepare_train_batch(
         self,
@@ -1120,6 +1266,7 @@ class BaseRLTrainer:
             return eval_metrics
         finally:
             self._release_trace_sessions(_trace_session_ids(eval_batch))
+            _release_external_payload_leases(eval_batch)
 
     def _save_debug_rollout_batch(self, train_batch: list[list[RolloutState]], train_step: int) -> None:
         assert self._debug_rollout_dir is not None
@@ -1346,8 +1493,7 @@ class BaseRLTrainer:
                 reward = data.reward.get("score") if data.reward is not None else None
                 if reward is not None:
                     rewards.append(reward)
-                response_ids = self._get_trajectory_response_ids(data)
-                response_len_list.append(len(response_ids))
+                response_len_list.append(self._get_trajectory_response_len(data))
 
         rewards_tensor = torch.tensor(rewards).float() if rewards else torch.tensor([0.0]).float()
         response_lens = torch.tensor(response_len_list).float() if response_len_list else torch.tensor([0.0]).float()
@@ -1369,10 +1515,14 @@ class BaseRLTrainer:
             for group in valid_groups:
                 for data in group:
                     reward = data.reward.get("score") if data.reward is not None else None
-                    response_ids = self._get_trajectory_response_ids(data)
                     response = data.response
-                    if response is None and response_ids:
-                        response = self.tokenizer.decode(response_ids)
+                    response_len = self._get_trajectory_response_len(data)
+                    if response is None:
+                        response_ids = self._get_trajectory_response_ids(data)
+                        if response_ids:
+                            response = self.tokenizer.decode(response_ids)
+                        if data.train_meta is None:
+                            response_len = len(response_ids)
                     ground_truth = None
                     if data.reward_model is not None:
                         ground_truth = data.reward_model.get("ground_truth")
@@ -1392,9 +1542,7 @@ class BaseRLTrainer:
                         "prompt_len": (
                             data.train_meta.prompt_length if data.train_meta is not None else data.num_tokens
                         ),
-                        "response_len": (
-                            data.train_meta.response_length if data.train_meta is not None else len(response_ids)
-                        ),
+                        "response_len": response_len,
                         "reward_payload": data.reward,
                         "agent": {
                             "name": data.extra_fields.get("agent_name"),
@@ -1426,9 +1574,9 @@ class BaseRLTrainer:
         for group in data_groups:
             for data in group:
                 reward = data.reward["score"] if data.reward is not None and "score" in data.reward else 0.0
-                response_ids = self._get_trajectory_response_ids(data)
+                response_len = self._get_trajectory_response_len(data)
                 rewards.append(reward)
-                response_len_list.append(len(response_ids))
+                response_len_list.append(response_len)
 
         rewards_tensor = torch.tensor(rewards).float() if rewards else torch.tensor([0.0]).float()
         response_lens = torch.tensor(response_len_list).float() if response_len_list else torch.tensor([0.0]).float()
@@ -1450,7 +1598,6 @@ class BaseRLTrainer:
             for group in data_groups:
                 for data in group:
                     reward = data.reward["score"] if data.reward is not None and "score" in data.reward else 0.0
-                    response_ids = self._get_trajectory_response_ids(data)
                     ground_truth = None
                     if data.reward_model is not None:
                         ground_truth = data.reward_model.get("ground_truth")
@@ -1466,9 +1613,7 @@ class BaseRLTrainer:
                         "prompt_len": (
                             data.train_meta.prompt_length if data.train_meta is not None else data.num_tokens
                         ),
-                        "response_len": (
-                            data.train_meta.response_length if data.train_meta is not None else len(response_ids)
-                        ),
+                        "response_len": self._get_trajectory_response_len(data),
                         "label": ground_truth,
                         "reward": reward,
                         "reward_payload": data.reward or {"score": reward},
@@ -1496,6 +1641,11 @@ class BaseRLTrainer:
                     json.dump(item, f, ensure_ascii=False, separators=(",", ":"))
                     f.write("\n")
 
+    def _get_trajectory_response_len(self, data: RolloutState) -> int:
+        if data.train_meta is not None:
+            return data.train_meta.response_length
+        return len(self._get_trajectory_response_ids(data))
+
     def _get_trajectory_response_ids(self, data: RolloutState) -> list[int]:
         if data.response_ids is not None:
             if isinstance(data.response_ids, torch.Tensor):
@@ -1503,6 +1653,14 @@ class BaseRLTrainer:
             return data.response_ids
         if data.input_ids is not None and data.labels is not None:
             return [label for label in data.labels[1:] if label != -100]
+        if data.trajectory_ref is not None:
+            from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
+
+            hydrated = hydrate_rollout_state_trajectory(data, inplace=False)
+            if hydrated.response_ids is not None:
+                return hydrated.response_ids
+            if hydrated.input_ids is not None and hydrated.labels is not None:
+                return [label for label in hydrated.labels[1:] if label != -100]
         if data.response is not None:
             return self.tokenizer.encode(data.response, add_special_tokens=False)
         return []
@@ -1758,6 +1916,7 @@ class RLColocateTrainer(BaseRLTrainer):
                 self.logger.exception("Agent cleanup failed; original training error is preserved")
             finally:
                 self.rl_health_manager.stop()
+                self._sweep_payload_store()
             if cleanup_error is not None and not original_error:
                 raise cleanup_error
 
@@ -2147,6 +2306,8 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             except (Exception, asyncio.CancelledError) as exc:
                 cleanup_error = exc
                 self.logger.exception("Producer/Agent cleanup failed; original error is preserved")
+            finally:
+                self._sweep_payload_store()
             if cleanup_error is not None and not original_error:
                 raise cleanup_error
 

@@ -1,22 +1,23 @@
 """Worker-local training batch: the single complete CPU sample source.
 
-``TrainBatch`` owns the one-time next-token shift, the CPU sample records and the
-pack materialization round-trip. The training worker only holds a
-``TrainBatch | None``; roles and consumers borrow it through method arguments.
+``TrainBatch`` owns the one-time next-token shift, the CPU sample records and the pack materialization round-trip. The
+training worker only holds a ``TrainBatch | None``; roles and consumers borrow it through method arguments.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, cast
 
 import numpy as np
 import ray
 import torch
 
+from xtuner.v1.data_proto.payload_ref import PayloadRef
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.rl.rollout.storage import hydrate_rollout_state_trajectory
 
 from .pack import RankPlan, TokenBatchProto
 
@@ -24,6 +25,7 @@ from .pack import RankPlan, TokenBatchProto
 if TYPE_CHECKING:
     from xtuner.v1.model.base import TransformerConfig
     from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
+    from xtuner.v1.rl.rollout.storage import PayloadStore
 
     from .worker import TrainBatchAttr
 
@@ -35,9 +37,8 @@ _UINT16_CAPACITY = 1 << 16
 class TrainSample:
     """CPU training tensors of one rollout sample.
 
-    ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by
-    later stages. The source ``seq_ctx`` keeps object refs unresolved; each pack
-    resolves them again from the pristine cache.
+    ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by later stages. The source ``seq_ctx``
+    keeps object refs unresolved; each pack resolves them again from the pristine cache.
     """
 
     seq_ctx: SequenceContext
@@ -54,9 +55,8 @@ class TrainSample:
 class FullPack:
     """One packed CPU training unit.
 
-    ``indices`` address ``TrainBatch`` samples, ``lengths`` are their real
-    (unpadded) token counts and ``full_data`` holds the complete packed
-    ``seq_ctx`` plus the aligned loss fields.
+    ``indices`` address ``TrainBatch`` samples, ``lengths`` are their real (unpadded) token counts and ``full_data``
+    holds the complete packed ``seq_ctx`` plus the aligned loss fields.
     """
 
     indices: tuple[int, ...]
@@ -91,6 +91,7 @@ class TrainBatch:
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
+        payload_store: PayloadStore | None = None,
     ) -> None:
         self.plan = rank_plan
         self.attrs = attrs
@@ -98,6 +99,7 @@ class TrainBatch:
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
+        self._payload_store = payload_store
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
@@ -378,6 +380,8 @@ class TrainBatch:
         use_3d_position_ids: bool,
         teacher_adapter: DistillationTrainerAdapter,
     ) -> TrainSample:
+        if state.trajectory_ref is not None and state.input_ids is None:
+            state = hydrate_rollout_state_trajectory(state, self._payload_store, inplace=False)
         input_ids = cast(list[int], state.input_ids)
         labels = cast(list[int], state.labels)
         shifted_labels = labels[1:]
@@ -545,23 +549,74 @@ def get_train_seq_ctx(
     return seq_ctx
 
 
-def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
+def _resolve_single_mm_ref(
+    ref: PayloadRef,
+    *,
+    payload_store: PayloadStore | None = None,
+) -> np.ndarray:
+    if ref.backend == "ray":
+        return np.asarray(ray.get(ref.to_ray_object_ref()))
+    if payload_store is None:
+        from xtuner.v1.rl.rollout.storage import get_configured_store_config, get_shared_payload_store
+
+        cfg = get_configured_store_config()
+        if cfg is None or cfg.backend != "mooncake":
+            raise RuntimeError("Mooncake mm PayloadRef requires an initialized payload_store")
+        payload_store = get_shared_payload_store(cfg, contribute_segment=False, zero_local_buffer=True)
+    return payload_store.get(ref)
+
+
+def resolve_mm_inputs(
+    seq_ctx: SequenceContext,
+    *,
+    payload_store: PayloadStore | None = None,
+) -> None:
     """Materialize multimodal pixel-value object refs into one CPU tensor.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose pixel refs are resolved.
+        payload_store (PayloadStore | None): External payload store used for
+            ``PayloadRef`` entries.
 
     Returns:
         None
     """
     for name in MM_PIXEL_FIELDS:
-        value = getattr(seq_ctx, name)
+        value = getattr(seq_ctx, name, None)
         if value is None:
             continue
-        assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
-            f"{name} must be a list of Ray ObjectRef, got {type(value)}"
-        )
-        setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+        if isinstance(value, (ray.ObjectRef, PayloadRef)):
+            items_in: list[Any] = [value]
+        elif isinstance(value, list) and all(isinstance(ref, (ray.ObjectRef, PayloadRef)) for ref in value):
+            items_in = value
+        else:
+            raise AssertionError(f"{name} must be a list of Ray ObjectRef or PayloadRef, got {type(value)}")
+
+        ray_refs = [ref for ref in items_in if isinstance(ref, ray.ObjectRef)]
+        ray_values = iter(ray.get(ray_refs)) if ray_refs else iter(())
+        resolved_tensors: list[torch.Tensor] = []
+        for ref in items_in:
+            if isinstance(ref, ray.ObjectRef):
+                resolved_tensors.append(torch.as_tensor(next(ray_values)))
+            else:
+                resolved_tensors.append(torch.as_tensor(_resolve_single_mm_ref(ref, payload_store=payload_store)))
+        setattr(seq_ctx, name, torch.cat(resolved_tensors, dim=0))
+
+
+def _resolve_single_routed_expert(
+    ref: ray.ObjectRef | PayloadRef | object,
+    *,
+    payload_store: PayloadStore | None = None,
+) -> np.ndarray:
+    if isinstance(ref, ray.ObjectRef):
+        return ray.get(ref)
+    if isinstance(ref, PayloadRef):
+        if ref.backend == "ray":
+            return ray.get(ref.to_ray_object_ref())
+        if payload_store is None:
+            raise RuntimeError("Mooncake PayloadRef requires an initialized payload_store")
+        return payload_store.get(ref)
+    raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(ref)}")
 
 
 def resolve_pack_refs(
@@ -569,6 +624,7 @@ def resolve_pack_refs(
     *,
     model_cfg: TransformerConfig | BaseComposeConfig,
     pack_max_length: int,
+    payload_store: PayloadStore | None = None,
 ) -> None:
     """Materialize multimodal and routed-expert refs of one pack on CPU.
 
@@ -579,11 +635,13 @@ def resolve_pack_refs(
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config.
         pack_max_length (int): Pack capacity for dummy routed-expert padding.
+        payload_store (PayloadStore | None): External routed-expert
+            store client used when resolving ``PayloadRef`` entries.
 
     Returns:
         None
     """
-    resolve_mm_inputs(seq_ctx)
+    resolve_mm_inputs(seq_ctx, payload_store=payload_store)
 
     rollout_routed_experts = seq_ctx.rollout_routed_experts
     if rollout_routed_experts is None:
@@ -625,11 +683,20 @@ def resolve_pack_refs(
                 )
             )
             continue
-        if isinstance(rollout_routed_expert, ray.ObjectRef):
-            rollout_routed_expert = ray.get(rollout_routed_expert)
+        if isinstance(rollout_routed_expert, (ray.ObjectRef, PayloadRef)):
+            rollout_routed_expert = _resolve_single_routed_expert(
+                rollout_routed_expert,
+                payload_store=payload_store,
+            )
         elif isinstance(rollout_routed_expert, list):
             rollout_routed_expert = np.concatenate(
-                [ray.get(rollout_routed_expert_ref) for rollout_routed_expert_ref in rollout_routed_expert],
+                [
+                    _resolve_single_routed_expert(
+                        rollout_routed_expert_ref,
+                        payload_store=payload_store,
+                    )
+                    for rollout_routed_expert_ref in rollout_routed_expert
+                ],
                 axis=0,
             )[1:, ...]
         else:

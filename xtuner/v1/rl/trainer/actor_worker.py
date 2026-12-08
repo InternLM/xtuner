@@ -26,6 +26,7 @@ from xtuner.v1.profiler import profiling_memory, profiling_time
 from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
 from xtuner.v1.rl.model_utils import build_frozen_model
+from xtuner.v1.rl.rollout.storage import PayloadStore, create_payload_store
 from xtuner.v1.rl.weight_update import WeightUpdater
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
@@ -71,13 +72,23 @@ class ActorSnapshot:
 
 
 class ActorWorker(RoleWorker):
-    """The policy role: ref model, distillation, MTP, SFT tail and weight sync."""
+    """The policy role: ref model, distillation, MTP, SFT tail and weight
+    sync."""
 
     role_name = "actor"
     loss_cfg: BaseRLLossConfig
+    _payload_store: PayloadStore | None = None
 
     def __init__(self, worker_cfg: WorkerConfig, ctx: RoleContext) -> None:
         super().__init__(worker_cfg, ctx)
+        self._payload_store = (
+            ctx.payload_store
+            if ctx.payload_store is not None
+            else create_payload_store(
+                worker_cfg.payload_store,
+                contribute_segment=False,
+            )
+        )
         self.engine = self._build_engine(worker_cfg)
         self.lr_scheduler = None
         if worker_cfg.scheduler_steps is not None:
@@ -258,6 +269,7 @@ class ActorWorker(RoleWorker):
             seq_ctx,
             model_cfg=self.config.model_cfg,
             pack_max_length=self.config.pack_max_length,
+            payload_store=getattr(self, "_payload_store", None),
         )
 
     def _forward_ref_logprobs(self, seq_ctx: SequenceContext, shifted_labels: torch.Tensor) -> torch.Tensor:

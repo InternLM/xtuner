@@ -283,6 +283,8 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.response_ids = list(data["response_ids"])
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
+        rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
+        rollout_state.routed_experts_lease_owner = data.get("routed_experts_lease_owner")
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 
@@ -297,6 +299,7 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None
+        rollout_state.routed_experts_lease_owner = None
         rollout_state.response_model_steps = None
         rollout_state.extra_fields["agent_status"] = item.status.value
         if item.error is not None:

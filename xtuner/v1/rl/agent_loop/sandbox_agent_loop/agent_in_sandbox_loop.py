@@ -372,30 +372,22 @@ def _extract_reward_payload(item: AgentRolloutItem) -> dict[str, Any] | None:
 class AgentInSandboxLoopConfig(AgentLoopConfig):
     """Run a sandbox agent runner from ``RolloutState.extra_fields``.
 
-    The tb2-rl tokenize function stores an :class:`AgentRolloutItem` in
-    ``rollout_state.extra_fields["rollout_item"]``.  This loop executes that
-    item's sandbox pipeline, then converts the resulting task reward and agent
-    transcript back into the standard ``RolloutState`` fields consumed by the
-    replay buffer/trainer.
+    The tb2-rl tokenize function stores an :class:`AgentRolloutItem` in ``rollout_state.extra_fields["rollout_item"]``.
+    This loop executes that item's sandbox pipeline, then converts the resulting task reward and agent transcript back
+    into the standard ``RolloutState`` fields consumed by the replay buffer/trainer.
 
-    ``dispatch_mode="ray_task"`` moves the complete Runner (sandbox creation,
-    preparation, Agent execution, judging and cleanup) to a CPU Ray worker with
-    a separate event loop. ``local`` preserves existing execution by default.
-    ``trial_cpus`` reserves Ray CPU credits per running Trial outside model
-    placement groups; it does not reserve physical cores or enlarge the cluster.
-    Provision enough unreserved credits for the intended concurrency. Workers
-    need pipeline imports, environment and task paths through the Ray job/actor
-    runtime environment; later parent ``os.environ`` changes are not forwarded.
-    Pipelines in Ray mode must be declarative configs or import paths to configs,
-    not preconstructed clients. No GPU is requested and automatic task replay is
-    disabled. Cancellation waits for cooperative Runner cleanup; worker/node
-    failure still requires external sandbox recovery.
+    ``dispatch_mode="ray_task"`` moves the complete Runner (sandbox creation, preparation, Agent execution, judging and
+    cleanup) to a CPU Ray worker with a separate event loop. ``local`` preserves existing execution by default.
+    ``trial_cpus`` reserves Ray CPU credits per running Trial outside model placement groups; it does not reserve
+    physical cores or enlarge the cluster. Provision enough unreserved credits for the intended concurrency. Workers
+    need pipeline imports, environment and task paths through the Ray job/actor runtime environment; later parent
+    ``os.environ`` changes are not forwarded. Pipelines in Ray mode must be declarative configs or import paths to
+    configs, not preconstructed clients. No GPU is requested and automatic task replay is disabled. Cancellation waits
+    for cooperative Runner cleanup; worker/node failure still requires external sandbox recovery.
 
-    ``train_on_timeout`` keeps rollouts that failed with an entry timeout as
-    ``COMPLETED`` samples built from their finished turns, using
-    ``timeout_reward`` as the fixed reward. The training benefit depends on the
-    group still having at least two reward-bearing samples; otherwise the
-    group-relative advantage is zero for the kept sample.
+    ``train_on_timeout`` keeps rollouts that failed with an entry timeout as ``COMPLETED`` samples built from their
+    finished turns, using ``timeout_reward`` as the fixed reward. The training benefit depends on the group still
+    having at least two reward-bearing samples; otherwise the group-relative advantage is zero for the kept sample.
     """
 
     dispatch_mode: Literal["local", "ray_task"] = "local"
@@ -626,6 +618,7 @@ class AgentInSandboxLoop(AgentLoop):
             # (session_server gates on ``enable_return_routed_experts``).
             segment_state.routed_experts = data["routed_experts"]
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
+            segment_state.routed_experts_lease_owner = data.get("routed_experts_lease_owner")
             if segment_state.response_ids:
                 segment_state.response = self.tokenizer.decode(segment_state.response_ids)
             else:
@@ -666,6 +659,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
+        rollout_state.routed_experts_lease_owner = data.get("routed_experts_lease_owner")
         rollout_state.response = (
             self.tokenizer.decode(rollout_state.response_ids) if rollout_state.response_ids else ""
         )
@@ -706,6 +700,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None
+        rollout_state.routed_experts_lease_owner = None
         rollout_state.response_model_steps = None
         rollout_state.extra_fields["origin_data_source"] = item.data_source
         rollout_state.extra_fields["agent_status"] = item.status.value

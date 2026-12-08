@@ -1,10 +1,16 @@
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 import ray
 from pydantic import BaseModel, ConfigDict, Field
 
+from xtuner.v1.data_proto.payload_ref import (
+    PayloadRef,
+    contains_routed_experts_ref,
+    iter_routed_experts_refs,
+)
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.utils import get_logger
 
@@ -14,12 +20,33 @@ _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
 
 
+def _release_trace_external_refs(value: Any, *, session_id: str | None) -> None:
+    """Release ``trace:{session_id}`` leases on external routed-experts
+    ``PayloadRef``s."""
+    refs = iter_routed_experts_refs(value)
+    if not refs:
+        return
+    from xtuner.v1.rl.rollout.storage import release_payload_lease
+
+    if session_id:
+        release_payload_lease(refs, owner_id=f"trace:{session_id}")
+        return
+    by_session: dict[str, list[PayloadRef]] = {}
+    for ref in refs:
+        if ref.session_id:
+            by_session.setdefault(ref.session_id, []).append(ref)
+    for sid, sid_refs in by_session.items():
+        release_payload_lease(sid_refs, owner_id=f"trace:{sid}")
+
+
 def _free_ray_refs(obj: Any):
     """Recursively free ray.ObjectRef instances trapped inside an object.
 
     Args:
         obj (Any): The object that may contain ray.ObjectRef references (e.g., dict, list, tuple).
     """
+    if isinstance(obj, PayloadRef):
+        return
     if isinstance(obj, ray.ObjectRef):
         try:
             ray.internal.free([obj], local_only=False)
@@ -95,7 +122,16 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
     )
 
 
-def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
+def _retain_trace_routed_experts_lease(trace: dict) -> None:
+    if contains_routed_experts_ref(trace["routed_experts"]):
+        from xtuner.v1.rl.rollout.storage import retain_payload_lease
+
+        lease_owner = f"state:{uuid4().hex}"
+        retain_payload_lease(trace["routed_experts"], owner_id=lease_owner)
+        trace["routed_experts_lease_owner"] = lease_owner
+
+
+def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, retain_lease: bool = True) -> dict:
     """Assemble an exportable trace dict from trie nodes in path order.
 
     Args:
@@ -155,6 +191,8 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         prompt_token_count = 0
         trace["prompt_ids"] = []
     trace["response_ids"] = list(trace["input_ids"][prompt_token_count:])
+    if retain_lease:
+        _retain_trace_routed_experts_lease(trace)
     return trace
 
 
@@ -257,13 +295,7 @@ class Trie:
             stack.extend((child, key + token) for token, child in reversed(list(node.children.items())))
         return result
 
-    def insert(self, key: str, value: Any) -> None:
-        """Insert a (key, value) pair into the Trie.
-
-        Args:
-            key (str): The key string to insert.
-            value (Any): The value to store at the destination node.
-        """
+    def _insert_with_undo(self, key: str, value: Any, undo_ops: list[Any]) -> None:
         node = self.root
         while key:
             best_prefix = ""
@@ -275,12 +307,18 @@ class Trie:
                 node = node.children[best_prefix]
                 key = key[len(best_prefix) :]
             else:
-                # create a new child node for the remaining key
-                node.children[key] = TreeNode(value=None, parent=node)
-                node = node.children[key]
+                parent = node
+                edge_key = key
+                child = TreeNode(value=None, parent=parent)
+                parent.children[edge_key] = child
+
+                def _undo_edge(p: TreeNode = parent, k: str = edge_key) -> None:
+                    p.children.pop(k, None)
+
+                undo_ops.append(_undo_edge)
+                node = child
                 break
 
-        node.written_at = time.time()
         if node.value is not None and (
             getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
         ):
@@ -289,7 +327,39 @@ class Trie:
                 f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
                 f"new_request_id={getattr(value, 'request_id', None)}"
             )
+        prev_value = node.value
+        prev_written_at = node.written_at
+
+        def _undo_value(n: TreeNode = node, v: Any = prev_value, t: float = prev_written_at) -> None:
+            n.value = v
+            n.written_at = t
+
+        undo_ops.append(_undo_value)
+        node.written_at = time.time()
         node.value = value
+
+    def insert_batch(self, items: List[Tuple[str, Any]]) -> None:
+        """Atomically insert multiple ``(key, value)`` pairs into the Trie.
+
+        If any insertion conflicts or raises, every preceding mutation in the batch is rolled back before re-raising.
+        """
+        undo_ops: list[Any] = []
+        try:
+            for key, value in items:
+                self._insert_with_undo(key, value, undo_ops)
+        except Exception:
+            for undo in reversed(undo_ops):
+                undo()
+            raise
+
+    def insert(self, key: str, value: Any) -> None:
+        """Insert a (key, value) pair into the Trie.
+
+        Args:
+            key (str): The key string to insert.
+            value (Any): The value to store at the destination node.
+        """
+        self.insert_batch([(key, value)])
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
         """Search for the longest prefix matching the input text.
@@ -325,17 +395,19 @@ class Trie:
 
         return "".join(key_path), matched_nodes
 
-    def release(self, key: str | None = None):
+    def release(self, key: str | None = None, *, session_id: str | None = None):
         """Drop trace ownership; exported and sibling route references remain
         valid.
 
         If the key is None, the entire Trie is released. Prunes empty branches bottom-up. Request-aware nodes
         detach their routed-expert refs only: sibling segments and trainers borrow the same refs, so Ray
-        reference counting decides when they die. Legacy nodes keep the explicit free contract.
+        reference counting decides when they die. Legacy nodes keep the explicit free contract. External
+        store references (e.g. Mooncake) always release this trace session's lease regardless of sharing.
 
         Args:
             key (Optional[str]): The key string whose associated nodes should be released.
                 If None, releases the entire tree.
+            session_id (Optional[str]): Session identifier owning the trace leases.
         """
         if key is None:
             # Drop only this store's ownership. Borrowers retain live refs.
@@ -343,8 +415,10 @@ class Trie:
             while stack:
                 node = stack.pop()
                 stack.extend(node.children.values())
-                if node.value is not None and not getattr(node.value, "routed_experts_shared", False):
-                    _free_ray_refs(node.value)
+                if node.value is not None:
+                    _release_trace_external_refs(node.value, session_id=session_id)
+                    if not getattr(node.value, "routed_experts_shared", False):
+                        _free_ray_refs(node.value)
                 node.value = None
                 node.children.clear()
                 node.parent = None
@@ -366,6 +440,7 @@ class Trie:
                 return
 
         if node.value is not None:
+            _release_trace_external_refs(node.value, session_id=session_id)
             if not getattr(node.value, "routed_experts_shared", False):
                 _free_ray_refs(node.value)
             node.value = None
@@ -429,6 +504,18 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
+    def insert_batch(self, session_id: str, items: List[Tuple[str, Any]]) -> None:
+        """Atomically insert multiple ``(key, value)`` pairs into a session's
+        Trie."""
+        existed = session_id in self.sessions
+        trie = self.get_or_create(session_id)
+        try:
+            trie.insert_batch(items)
+        except Exception:
+            if not existed and not trie.root.children and trie.root.value is None:
+                self.sessions.pop(session_id, None)
+            raise
+
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.
 
@@ -453,7 +540,7 @@ class RolloutTraceStore:
         """
         assert session_id in self.sessions, f"Session ID '{session_id}' not found for release."
         trie = self.sessions.pop(session_id) if key is None else self.sessions[session_id]
-        trie.release(key)
+        trie.release(key, session_id=session_id)
 
     def release_sessions(self, session_ids: list[str]) -> list[str]:
         """Release existing trace sessions in one actor call.
@@ -532,7 +619,7 @@ class RolloutTraceStore:
                 requested provenance contract does not hold.
         """
         nodes = self._match_nodes(session_id, prompt_text)
-        trace = _assemble_trace(nodes, session_id)
+        trace = _assemble_trace(nodes, session_id, retain_lease=False)
         input_ids: list[int] = trace["input_ids"]
         versions: list[int | None] = []
         path_ids: list[str] = []
@@ -547,6 +634,7 @@ class RolloutTraceStore:
 
         if expected_request_ids is None:
             # Legacy export keeps its original behavior; the strict suffix fields stay out.
+            _retain_trace_routed_experts_lease(trace)
             return trace
 
         if require_routed_experts and not trace["routed_experts"]:
@@ -580,7 +668,7 @@ class RolloutTraceStore:
             stack.extend(node.children.values())
         if missing or any(step is None for step in response_steps):
             raise ValueError("Transcript references uncommitted requests or missing token versions")
-        return {
+        exported = {
             "input_ids": input_ids,
             "labels": trace["labels"],
             "logprobs": trace["logprobs"],
@@ -592,6 +680,8 @@ class RolloutTraceStore:
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
         }
+        _retain_trace_routed_experts_lease(exported)
+        return exported
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:
         trie = self.get_or_create(session_id)
@@ -728,7 +818,8 @@ async def release_and_discard_rollout_groups(groups: list[list[RolloutState]]) -
     for group in groups:
         for item in group:
             if item.session_id is not None and str(item.session_id) in released_session_ids:
-                item.routed_experts = None
+                if not contains_routed_experts_ref(item.routed_experts):
+                    item.routed_experts = None
             discard_rollout_state(item)
 
 
