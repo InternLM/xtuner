@@ -9,6 +9,19 @@ from textwrap import dedent
 
 import pytest
 
+from xtuner.v1.rl.utils.async_utils import run_with_signals
+
+
+def test_python_training_entrypoint_runs_from_a_background_thread():
+    async def train():
+        await asyncio.sleep(0)
+        return "trained"
+
+    async def caller():
+        assert await asyncio.to_thread(run_with_signals, train()) == "trained"
+
+    asyncio.run(caller())
+
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_signal_waits_for_original_cpu_trial_cleanup_before_ray_shutdown(tmp_path, signum):

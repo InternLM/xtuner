@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 from asyncio import AbstractEventLoop, Task
 from collections.abc import Awaitable, Iterable
 from typing import Any, Callable, Coroutine, List, Optional, TypeVar, cast
@@ -340,6 +341,8 @@ def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
     Signal callbacks cancel only the main task, once. Cancelling every asyncio
     task would also cancel shielded ObjectRef waiters and abandon remote finally.
     """
+    if threading.current_thread() is not threading.main_thread():
+        return asyncio.run(coro)
     import signal
 
     interrupted: int | None = None
