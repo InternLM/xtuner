@@ -16,6 +16,7 @@ import torch
 
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
+from xtuner.v1.data_proto.utils import staleness_bucket
 from xtuner.v1.model.compose.base import BaseComposeConfig
 
 from .pack import RankPlan, TokenBatchProto
@@ -91,7 +92,21 @@ class TrainBatch:
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
+        collect_staleness: bool = False,
     ) -> None:
+        # One bucket label per sample, in plan order; only filled when the loss
+        # asks for staleness diagnostics (rollout_is.staleness_max is not None).
+        self.staleness_buckets: list[str] = []
+        if collect_staleness:
+            for state in states:
+                length = (
+                    state.train_meta.response_length
+                    if state.train_meta is not None
+                    else len(state.response_ids or [])
+                )
+                self.staleness_buckets.append(
+                    staleness_bucket(state.response_model_steps, attrs["rollout_idx"], length)
+                )
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length

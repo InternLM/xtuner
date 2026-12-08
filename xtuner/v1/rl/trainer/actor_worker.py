@@ -282,6 +282,13 @@ class ActorWorker(RoleWorker):
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         pack_time_begin = time.perf_counter()
 
+        # Staleness diagnostics are opt-in: the loss's rollout_is decides whether
+        # buckets exist and how they are accumulated.
+        rollout_is = self.loss_cfg.rollout_is
+        diagnostics = None
+        if getattr(rollout_is, "staleness_max", None) is not None:
+            diagnostics = rollout_is.build_staleness_metrics(self.device)
+
         for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
             data = full_pack.full_data
             seq_ctx = self._to_device_seq(data["seq_ctx"])
@@ -302,7 +309,13 @@ class ActorWorker(RoleWorker):
                 rollout_entropy_sum = (
                     rollout_entropy if rollout_entropy_sum is None else rollout_entropy_sum + rollout_entropy
                 )
-                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_ctx.seq_lens_q)
+                diagnostic_args = {}
+                if diagnostics is not None:
+                    diagnostic_args["diagnostics"] = diagnostics
+                    diagnostic_args["buckets"] = [batch.staleness_buckets[i] for i in full_pack.indices]
+                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(
+                    self.sp_mesh, seq_ctx.seq_lens_q, **diagnostic_args
+                )
                 all_rollout_is_metrics.append(rollout_is_metrics)
                 all_mismatch_metrics.append(mismatch_metrics)
 
@@ -337,6 +350,12 @@ class ActorWorker(RoleWorker):
                 logger_msg += f"\n rollout importance sampling metrics:\n{json.dumps(rollout_is_metrics, indent=4)}"
         if self.rank == 0:
             self.logger.info(logger_msg)
+
+        if diagnostics is not None:
+            # Data-parallel replicas hold the same samples: only one rank per
+            # replica group contributes to the reduction.
+            replica_size = self.config.fsdp_cfg.tp_size * self.sp_mesh.size()
+            worker_log_item["staleness_metrics"] = diagnostics.reduce(self.rank % replica_size == 0)
 
         self._global_grad_tokens = grad_tokens
         return snapshots

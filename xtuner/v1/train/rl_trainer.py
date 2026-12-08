@@ -1287,6 +1287,18 @@ class BaseRLTrainer:
             all_scalars.update({"entropy/rollout": rank0_rollout_entropy})
             all_scalars.update({"entropy/train": rank0_log_item["train_entropy"]})
 
+            all_scalars.update(rank0_log_item.get("staleness_metrics", {}))
+            # A skipped optimizer step only leaves a log line in the engine; surface
+            # it as a scalar so a run with skip_grad_norm_threshold stays readable.
+            step_metrics = rank0_log_item.get("train_metrics") or []
+            if len(step_metrics) == 1:
+                grad_norm = step_metrics[0].get("grad_norm")
+                if not isinstance(grad_norm, bool) and isinstance(grad_norm, (int, float)):
+                    threshold = self._train_worker_cfg.optim_cfg.skip_grad_norm_threshold
+                    all_scalars["train_metrics/worker_0/optimizer_step_applied"] = float(
+                        threshold is None or grad_norm <= threshold
+                    )
+
             all_scalars.update(self._distillation.timing_scalars(worker_log_items))
             for worker_idx, log_item in enumerate(worker_log_items):
                 if not self._display_all_workers_log and worker_idx > 0:
