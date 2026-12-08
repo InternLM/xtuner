@@ -26,7 +26,6 @@ from .produce_utils import (
     _TaskRunner,
     _TaskSamplerView,
     allocate_task_batch_sizes,
-    build_production_progress,
     check_expired_rerollout,
     get_pending_task_counts,
     manager_state_path,
@@ -181,7 +180,6 @@ class AgentLoopManagerConfig(BaseModel):
                     sampler=sampler,
                     weight=task_cfg.weight,
                     order=order,
-                    production_progress=build_production_progress(task_cfg.agent_loop_config),
                 )
             )
 
@@ -285,7 +283,6 @@ class AgentLoopManager:
                 train_step=train_step,
                 model_step=model_step,
                 progress=progress,
-                production_progress=task.production_progress,
                 stale_threshold=task.stale_threshold,
                 token_stale_threshold=task.token_stale_threshold,
                 expired_groups_retryable=task.expired_groups_retryable,

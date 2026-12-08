@@ -37,7 +37,6 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import TrialAgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager import AsyncProduceStrategyConfig, ProduceContext, ProduceProgress
-from xtuner.v1.rl.agent_loop_manager.produce_utils import build_production_progress
 from xtuner.v1.rl.agent_loop_manager.sampler import Sampler
 from xtuner.v1.rl.replay_buffer import FIFOReplayPolicy, NaiveStorage, ReplayBuffer
 from xtuner.v1.rl.utils import CPUResourcesConfig
@@ -551,7 +550,7 @@ class BudgetConfig(ScenarioConfig):
 
 @pytest.mark.usefixtures("cpu_ray_and_tokenizer")
 @pytest.mark.parametrize("adaptive", [False, True])
-def test_real_loop_budget_pending_producer_and_cross_window_wait(tmp_path, monkeypatch, adaptive):
+def test_real_loop_waits_for_quota_before_starting_attempt_budget(tmp_path, monkeypatch, adaptive):
     async def scenario():
         clock = Clock()
         monkeypatch.setattr(time, "monotonic", clock.mono)
@@ -570,7 +569,6 @@ def test_real_loop_budget_pending_producer_and_cross_window_wait(tmp_path, monke
                 max_concurrent_samples=260 if adaptive else 1,
                 require_reward_variation=False,
                 budgets=Budgets(attempt=2, request=5),
-                no_progress_budget={"max_consecutive_discards": 100, "max_active_seconds": 5},
             )
             if not adaptive:
                 parts = await loop.generate_sample(attempt(sid=712, scenario="normal", score=0))
@@ -581,7 +579,6 @@ def test_real_loop_budget_pending_producer_and_cross_window_wait(tmp_path, monke
                 return
             buffer = ReplayBuffer(FIFOReplayPolicy(), NaiveStorage())
             sampler = Sampler([[attempt(scenario="business_error")], [attempt(scenario="normal", score=0)]], 2, buffer)
-            production = build_production_progress(config)
             progress = ProduceProgress.build(task_names=["quota-test"], target_samples={"quota-test": 1})
             ctx = ProduceContext(
                 agent_loop=loop,
@@ -592,11 +589,10 @@ def test_real_loop_budget_pending_producer_and_cross_window_wait(tmp_path, monke
                 model_step=0,
                 train_step=1,
                 progress=progress,
-                production_progress=production,
                 expired_groups_retryable=False,
             )
             assert await ctx.produce_group() is False
-            assert production.consecutive_discards == 1 and len(platform.deleted) == 2
+            assert len(platform.deleted) == 2
             provider.free = (0, 0, 0)
             await clock.advance(20)
             strategy = AsyncProduceStrategyConfig(over_sample_threshold=0, max_pending_tasks=1).build(
@@ -614,14 +610,12 @@ def test_real_loop_budget_pending_producer_and_cross_window_wait(tmp_path, monke
                 await asyncio.gather(cancelled, return_exceptions=True)
                 assert cancelled.cancelled() and not (tmp_path / "attempts" / "99999").exists()
                 await clock.advance(20)
-                assert ctx.can_refill(pending=1) is False
                 assert len(platform.deleted) == 2 and not rig.model_calls
                 await strategy.pause_produce(ctx)
                 assert strategy.pending_task_count() == 1 and not producer.done()
                 provider.free = (200, 600, 100)
                 await clock.advance(20)
                 await producer
-                assert production.consecutive_discards == 0
                 assert await buffer.count("quota-test", Status.COMPLETED) == 1
                 groups = await buffer.get(1, "quota-test", Status.COMPLETED)
                 for group in groups:

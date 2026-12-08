@@ -56,7 +56,7 @@ from xtuner.v1.rl.agent_loop_manager import (
     ProduceProgress,
     SyncProduceStrategyConfig,
 )
-from xtuner.v1.rl.agent_loop_manager.produce_utils import _TaskRunner, build_production_progress, take_train_batch
+from xtuner.v1.rl.agent_loop_manager.produce_utils import _TaskRunner, take_train_batch
 from xtuner.v1.rl.agent_loop_manager.sampler import Sampler, SamplerConfig
 from xtuner.v1.rl.observability import read_report
 from xtuner.v1.rl.replay_buffer import FIFOReplayPolicy, NaiveStorage, ReplayBuffer
@@ -551,7 +551,6 @@ def test_trial_exception_isolated_or_raised_on_real_execution(
             loop, _ = rig.build(trial_cfg=cfg, dispatch_mode=dispatch_mode, fail_fast=fail_fast, observability=False)
             source = attempt(scenario="business_error")
             source.extra_fields["task"]["instruction"] = "private instruction must not enter the diagnostic fields"
-            source.extra_fields["producer_model_step"] = 7
             if fail_fast:
                 with pytest.raises(Exception, match="grade decoder") as error:
                     await loop.generate_sample(source)
@@ -570,7 +569,7 @@ def test_trial_exception_isolated_or_raised_on_real_execution(
             if dispatch_mode == "local":
                 diagnostic = error_record(caplog, "trial/run")
                 assert diagnostic["sid"] == "21" and diagnostic["task"] == ("test", "one")
-                assert diagnostic["model"] == "test" and diagnostic["producer_model_step"] == 7
+                assert diagnostic["model"] == "test"
                 assert diagnostic["reproduction"]["sampling_seed"] == 42
                 assert "private instruction" not in caplog.text and "credential-not-for-logs" not in caplog.text
 
@@ -1242,48 +1241,24 @@ def test_timeout_training_and_evaluation_matrix(
 
 
 @pytest.mark.parametrize("strategy_name", ["sync", "async", "disagg"])
-@pytest.mark.parametrize("scenario", ["refill", "discard_limit", "time_limit", "slow_pending"])
-def test_producer_stops_only_after_no_progress_and_settled_groups(
-    tmp_path,
-    caplog,
-    strategy_name,
-    scenario,
-):
+def test_producer_refills_after_a_failed_group(tmp_path, strategy_name):
     async def run_producer():
         platform = LifecyclePlatform()
         async with services(tmp_path) as rig, sandbox_config(tmp_path, platform) as cfg:
-            loop, config = rig.build(
-                trial_cfg=cfg,
-                observability=False,
-                require_reward_variation=False,
-                no_progress_budget={
-                    "max_consecutive_discards": 1 if scenario == "slow_pending" else 2,
-                    "max_active_seconds": 0.001 if scenario == "time_limit" else 60,
-                },
-            )
-            fake_inputs = {
-                "refill": ["business_error", "normal"],
-                "discard_limit": ["business_error"] * 2,
-                "time_limit": ["business_error"],
-                "slow_pending": ["slow", "business_error", "normal"],
-            }[scenario]
-            # Fixed data-loader inputs are the only stand-in; the real Sampler
-            # assigns identities and the real strategy owns and admits groups.
+            loop, _ = rig.build(trial_cfg=cfg, observability=False, require_reward_variation=False)
+            # 固定外部样本序列，走真实 Sampler、Trial 与生产策略。
             buffer = ReplayBuffer(FIFOReplayPolicy(), NaiveStorage())
-            sampler = Sampler([[attempt(scenario=name)] for name in fake_inputs], 2, buffer)
-            production = build_production_progress(config)
-            batch_size = 2 if scenario == "slow_pending" else 1
+            sampler = Sampler([[attempt(scenario=name)] for name in ("business_error", "normal")], 2, buffer)
             task_name = "sandbox-task"
-            targets = {task_name: batch_size}
+            targets = {task_name: 1}
             kwargs = dict(
                 agent_loop=loop,
                 sampler=sampler,
                 replay_buffer=buffer,
                 task_name=task_name,
-                task_batch_size=batch_size,
+                task_batch_size=1,
                 model_step=0,
                 train_step=1,
-                production_progress=production,
                 expired_groups_retryable=False,
             )
             if strategy_name == "disagg":
@@ -1300,45 +1275,22 @@ def test_producer_stops_only_after_no_progress_and_settled_groups(
                 )
                 ctx = ProduceContext(progress=progress, **kwargs)
             try:
-                if scenario in {"discard_limit", "time_limit"}:
-                    with pytest.raises(RuntimeError, match=r"ROLLOUT_NO_PROGRESS.*TRIAL_EXECUTION_EXCEPTION") as error:
-                        await strategy.produce_batch(ctx)
-                    assert "failed_attempt_rates={'trial': 1.0}" in str(error.value)
-                    for sid in (tmp_path / "attempts").iterdir():
-                        assert f"sid={sid.name}," in str(error.value)
-                    assert await buffer.count(task_name, Status.COMPLETED) == 0
-                else:
-                    await strategy.produce_batch(ctx)
-                    messages = []
-                    logger = get_logger()
-                    sink = logger.add(messages.append, format="{message}", level="INFO")
-                    try:
-                        result = await take_train_batch(
-                            task_runners=[
-                                _TaskRunner(task_name, loop, strategy, sampler, production_progress=production)
-                            ],
-                            replay_buffer=buffer,
-                            logger=logger,
-                            manager_name="smoke",
-                            task_batch_sizes=targets,
-                            progress=progress,
-                            current_train_step=1,
-                        )
-                    finally:
-                        logger.remove(sink)
-                    assert len(result.rollout_states) == batch_size
-                    assert any(
-                        f"task={task_name} attempts=" in message
-                        and "failed_attempt_rates={'trial':" in message
-                        and "last_batch_at=" in message
-                        for message in messages
-                    )
-                assert len(platform.deleted) == len(fake_inputs) * 2
+                await strategy.produce_batch(ctx)
+                result = await take_train_batch(
+                    task_runners=[_TaskRunner(task_name, loop, strategy, sampler)],
+                    replay_buffer=buffer,
+                    logger=get_logger(),
+                    manager_name="smoke",
+                    task_batch_sizes=targets,
+                    progress=progress,
+                    current_train_step=1,
+                )
+                assert len(result.rollout_states) == 1
+                assert len(platform.deleted) == 4
                 assert not await get_store().list_sessions.remote()
             finally:
                 await strategy.close()
 
-    caplog.set_level(logging.INFO)
     asyncio.run(run_producer())
 
 
@@ -1352,15 +1304,11 @@ def test_sampler_rejects_zero_repeats():
 
 
 @pytest.mark.parametrize("disagg", [False, True])
-def test_empty_generated_group_never_resets_discard_budget(tmp_path, disagg):
+def test_empty_generated_group_is_rejected(tmp_path, disagg):
     async def scenario():
         async with services(tmp_path) as rig:
-            loop, config = rig.build(no_progress_budget={"max_consecutive_discards": 1})
+            loop, _ = rig.build()
             buffer = ReplayBuffer(FIFOReplayPolicy(), NaiveStorage())
-            production = build_production_progress(config)
-            source = attempt()
-            source.status = Status.FAILED
-            production.record_group(production.take_group([source]), rejected="failed")
             kwargs = dict(
                 agent_loop=loop,
                 # Exercise the real Sampler -> Loop -> producer path even when
@@ -1371,7 +1319,6 @@ def test_empty_generated_group_never_resets_discard_budget(tmp_path, disagg):
                 task_batch_size=1,
                 model_step=0,
                 train_step=1,
-                production_progress=production,
             )
             ctx = (
                 DisaggProduceContext(progress=DisaggProduceProgress.build(["empty"]), **kwargs)
@@ -1382,122 +1329,6 @@ def test_empty_generated_group_never_resets_discard_budget(tmp_path, disagg):
             )
             with pytest.raises(ValueError, match="empty rollout group"):
                 await ctx.produce_group()
-            assert production.consecutive_discards == 1
             assert await buffer.count("empty", Status.COMPLETED) == 0
-            with pytest.raises(RuntimeError, match="ROLLOUT_NO_PROGRESS"):
-                ctx.can_refill(0)
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("disagg", [False, True])
-def test_real_manager_keeps_per_task_budget_across_scheduling_windows(tmp_path, disagg):
-    from xtuner.v1.datasets.config import DataloaderConfig
-    from xtuner.v1.rl.agent_loop_manager import AgentLoopManagerConfig, DisaggAgentLoopManagerConfig
-
-    class RowsSamplerConfig(SamplerConfig):
-        rows: list
-        consumed: int = 0
-
-        def build(self, tokenizer, replay_buffer):
-            # Only replace the external input source; use the real sampler and SID allocation.
-            sampler = Sampler(
-                [[self.rows[0]]] * self.consumed + [[row] for row in self.rows], self.prompt_repeat_k, replay_buffer
-            )
-            # Deterministic SIDs are sampler-local. Start the two external input
-            # streams at distinct public sample positions, as after a resume.
-            for _ in range(self.consumed):
-                sampler.sample_from_dataloader()
-            return sampler
-
-    @ray.remote(num_cpus=0)
-    class FixedCpuBackend:
-        def __init__(self, controller):
-            self.controller = controller
-
-        async def finish_agent_session(self, sid, budget):
-            return await self.controller.finish_agent_session.remote(sid, budget)
-
-        async def continue_generation(self, model_step):
-            # This external CPU model serves fixed weights throughout both windows.
-            return None
-
-        async def pause_generation(self, preserve_weights=False):
-            return None
-
-        def set_enable_partial_rollout(self, enabled):
-            self.enable_partial_rollout = enabled
-
-    async def scenario():
-        platform = LifecyclePlatform()
-        async with services(tmp_path) as rig, sandbox_config(tmp_path, platform) as cfg:
-            loop, config = rig.build(
-                trial_cfg=cfg,
-                observability=False,
-                require_reward_variation=False,
-                no_progress_budget={"max_consecutive_discards": 2},
-            )
-            control = FixedCpuBackend.remote(loop.rollout_ctl)
-            failure_release = tmp_path / "first-window-consumed"
-            buffer = ReplayBuffer(FIFOReplayPolicy(), NaiveStorage())
-            strategy = (
-                DisaggAsyncProduceStrategyConfig(over_sample_threshold=0, max_staleness=6)
-                if disagg
-                else AsyncProduceStrategyConfig(over_sample_threshold=0, max_staleness=6)
-            )
-            manager_cfg = (DisaggAgentLoopManagerConfig if disagg else AgentLoopManagerConfig)(
-                tasks=[
-                    dict(
-                        task_name=name,
-                        agent_loop_config=config,
-                        produce_strategy_config=strategy,
-                        sampler_config=RowsSamplerConfig(
-                            dataloader_cfg=DataloaderConfig(),
-                            prompt_repeat_k=2,
-                            rows=[
-                                attempt(scenario=value, failure_release=str(failure_release)) for value in scenarios
-                            ],
-                            consumed=10 if name == "good" else 0,
-                        ),
-                    )
-                    for name, scenarios in (
-                        ("bad", ["normal", "slow_business_error", "slow_business_error"]),
-                        ("good", ["normal", "normal"]),
-                    )
-                ]
-            )
-            manager = manager_cfg.build(rollout_controller=control, tokenizer=None, replay_buffer=buffer)
-            producer = None
-            try:
-                if disagg:
-                    producer = asyncio.create_task(manager.produce_loop(2))
-                    first = await asyncio.wait_for(manager.get_batch(2, 1), 10)
-                else:
-                    first = await manager.produce_batch(2, 1, model_step=0)
-                assert len(first.rollout_states) == 2
-                for group in first.rollout_states:
-                    for sample in group:
-                        discard_rollout_state(sample)
-                # Disagg may already have entered its next production window;
-                # consume the first batch before allowing that window's failures.
-                failure_release.touch()
-                with pytest.raises(RuntimeError, match=r"ROLLOUT_NO_PROGRESS task=bad.*consecutive_discards=2"):
-                    if disagg:
-                        await asyncio.wait_for(producer, 10)
-                    else:
-                        await manager.produce_batch(2, 2, model_step=0)
-                bad, good = (task.production_progress for task in manager.task_runners)
-                assert bad.attempts == 6 and bad.consecutive_discards == 2
-                assert good.attempts == 4 and good.consecutive_discards == 0
-                assert not await get_store().list_sessions.remote()
-            finally:
-                if producer is not None:
-                    manager.shutdown()
-                    await asyncio.gather(producer, return_exceptions=True)
-                close_result = await asyncio.gather(manager.close(), return_exceptions=True)
-                assert all(value is None or "ROLLOUT_NO_PROGRESS" in str(value) for value in close_result)
-                for task in manager.task_runners:
-                    await task.agent_loop._teacher_scorer.aclose()
-                ray.kill(control, no_restart=True)
 
     asyncio.run(scenario())

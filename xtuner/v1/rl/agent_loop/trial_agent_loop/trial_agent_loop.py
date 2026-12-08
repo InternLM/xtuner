@@ -39,13 +39,7 @@ from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, releas
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
-from .error_handling import (
-    PRODUCER_MODEL_STEP_FIELD,
-    PRODUCTION_GROUP_FIELD,
-    NoProgressBudget,
-    ProductionGroup,
-    record_production_exception,
-)
+from .error_handling import record_production_exception
 from .trial.execution import execute_trial
 
 
@@ -74,7 +68,6 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     requires_rollout_proxy: bool = True
     mode: Literal["train", "eval"] = "train"
     fail_fast: bool = False
-    no_progress_budget: NoProgressBudget = Field(default_factory=NoProgressBudget)
     train_on_timeout: bool = False
     timeout_reward: float = Field(default=-1.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
@@ -180,7 +173,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 ),
                 rollout_ctl=self.rollout_ctl,
                 fail_fast=self.config.fail_fast,
-                producer_model_step=rollout_state.extra_fields.get(PRODUCER_MODEL_STEP_FIELD),
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -449,12 +441,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 for state in rollout_state:
                     tasks.append(group.create_task(_run_one(state)))
             samples: list[RolloutState] = [part for t in tasks for part in t.result()]
-            if self.config.mode == "train":
-                # Any subset can survive group admission. Share the summary
-                # until the producer receives and removes it.
-                production_group = ProductionGroup.from_samples(samples)
-                for part in samples:
-                    part.extra_fields[PRODUCTION_GROUP_FIELD] = production_group
             if self.config.mode == "eval":
                 handed_off = True
                 return samples
