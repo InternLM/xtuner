@@ -9,4 +9,5 @@ Fine-tuning & Pretraining
    dataset.md
    loss.md
    float8.md
+   lora.md
    profile.md

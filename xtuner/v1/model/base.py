@@ -46,6 +46,8 @@ from xtuner.v1.float8.fsdp_utils import (
 )
 from xtuner.v1.loss import BaseLossConfig, BaseLossContext, CELossConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
+from xtuner.v1.module.linear.linear import _Linear
+from xtuner.v1.module.lora import LORA_PARAM_NAMES, LoRAConfig, LoRALinear, is_lora_param, match_target_modules
 from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0, profile_time_and_memory
 from xtuner.v1.utils.compile import MaybeCompile, is_compiled_function, maybe_compile
@@ -285,6 +287,8 @@ class TransformerConfig(XTunerBaseModelConfig):
     mlp_bias: Annotated[bool, Parameter(group="model")] = False
     tie_word_embeddings: Annotated[bool, Parameter(group="model")] = False
     head_config: Annotated[HeadConfig, Parameter(group="model")] = Field(default_factory=HeadConfig)
+    # None trains all parameters; a config adapts the linears it names and freezes the rest.
+    lora_cfg: Annotated[LoRAConfig | None, Parameter(group="model")] = None
     model_type: Annotated[str | None, Parameter(group="model")] = None  # TODO: yehaochen maybe should be removed
     generate_config: GenerateConfig | None = None
     return_hidden_states: Annotated[bool, Parameter(group="model")] = False
@@ -893,6 +897,77 @@ class BaseModel(nn.Module):
         self._compile_cfg = self._resolve_compile_cfg(self.config)
         self._float8_handler: Float8Handler | None = None
 
+    def apply_lora(self) -> None:
+        """Wrap the linear layers named by ``config.lora_cfg.target_modules``
+        with ``LoRALinear``.
+
+        Must run before ``_init_load_spec``, which enumerates ``state_dict()`` to build the load spec.
+        """
+        lora_cfg: LoRAConfig | None = getattr(self.config, "lora_cfg", None)
+        if lora_cfg is None:
+            return
+
+        modules = dict(self.named_modules())
+        wrapped = []
+        for name in match_target_modules(modules.items(), lora_cfg.target_modules):
+            module = modules[name]
+            if name.rsplit(".", 1)[-1] == "kv_b_proj":
+                raise NotImplementedError(
+                    "LoRA on kv_b_proj is not supported because absorbed MLA reads the base weight directly."
+                )
+            if not isinstance(module, _Linear):
+                raise TypeError(f"LoRA target '{name}' is {type(module).__name__}, expected a plain linear layer.")
+            parent_name, _, child_name = name.rpartition(".")
+            setattr(modules[parent_name] if parent_name else self, child_name, LoRALinear(module, lora_cfg))
+            wrapped.append(name)
+        if not wrapped:
+            raise ValueError(f"No module matches the LoRA target_modules {lora_cfg.target_modules}.")
+        leaves = [name.rsplit(".", 1)[-1] for name in wrapped]
+        log_rank0.info(
+            f"LoRA (rank={lora_cfg.rank}) wraps {len(wrapped)} linears: "
+            + ", ".join(f"{leaf} x{leaves.count(leaf)}" for leaf in sorted(set(leaves)))
+        )
+
+        # Preserve parameters and subtrees that were explicitly frozen before LoRA was applied. A newly created
+        # adapter is trainable only when its base weight was trainable; trainable_modules reopens only parameters
+        # that were already trainable rather than overriding an existing freeze switch.
+        trainable_adapter_roots = {
+            name
+            for name, module in self.named_modules()
+            if isinstance(module, LoRALinear) and module.base.weight.requires_grad
+        }
+        previously_trainable = {
+            name for name, param in self.named_parameters() if param.requires_grad and not is_lora_param(name)
+        }
+        self.requires_grad_(False)
+        for name, param in self.named_parameters():
+            if is_lora_param(name):
+                if name.rsplit(".", 2)[0] in trainable_adapter_roots:
+                    param.requires_grad_(True)
+            elif name in previously_trainable and name.rpartition(".")[0].endswith(lora_cfg.trainable_modules):
+                param.requires_grad_(True)
+
+    @torch.no_grad()
+    def merge_lora(self) -> None:
+        """Fold every adapter into its base weight, leaving a plain model that
+        ``save_hf`` writes as is.
+
+        The folded weight is rounded to the base weight's dtype: with bf16, an update far below its resolution is only
+        partly kept. After this the model can no longer be trained: the adapters are gone and nothing is trainable.
+        """
+        # Bring every FSDP unit back to its sharded weights first. A unit that keeps its all-gathered weights between
+        # forwards (``reshard_after_forward=False``, as for the last layer of the MoE models) still hands out the copy
+        # gathered before, and the folded update would be written into that copy instead of the weight.
+        for module in self.modules():
+            if isinstance(module, FSDPModule):
+                module.reshard()
+        modules = dict(self.named_modules())
+        for name, module in modules.items():
+            if isinstance(module, LoRALinear):
+                parent_name, _, child_name = name.rpartition(".")
+                setattr(modules[parent_name] if parent_name else self, child_name, module.merge_into_base())
+        self._init_load_spec()
+
     def set_hf(self, hf_path: str | Path):
         self._hf_path = Path(hf_path)
 
@@ -917,7 +992,41 @@ class BaseModel(nn.Module):
         hf_loader = HFCheckpointLoader(hf_path)
         head_load = self._prepare_head_load(hf_loader)
         loaded_keys, unloaded_keys, missing_keys = self._load_params(hf_loader, strict=strict, head_load=head_load)
-        return self._finish_head_load(head_load, loaded_keys, unloaded_keys, missing_keys)
+        loaded_keys, unloaded_keys, missing_keys = self._finish_head_load(
+            head_load, loaded_keys, unloaded_keys, missing_keys
+        )
+        adapter_keys = self._init_lora_params(unloaded_keys)
+        # A freshly initialized adapter is not missing from the checkpoint as far as callers are concerned.
+        missing_keys -= {key for name in adapter_keys for key in self.load_spec_mapping[name].global_hf_keys}
+        return loaded_keys, unloaded_keys - adapter_keys, missing_keys
+
+    def _init_lora_params(self, unloaded_keys: set[str]) -> set[str]:
+        """Initialize the adapters the checkpoint did not provide. Loading
+        materializes their parameters without writing them.
+
+        Returns:
+            set[str]: Names of the adapter parameters that were initialized.
+        """
+        initialized: set[str] = set()
+        for name, module in self.named_modules():
+            if not isinstance(module, LoRALinear):
+                continue
+            adapter_params = {
+                self._clean_param_name(f"{name}.{param}")
+                for param, _ in module.named_parameters()
+                if is_lora_param(param)
+            }
+            unloaded_adapter_params = adapter_params & unloaded_keys
+            if not unloaded_adapter_params:
+                continue
+            if unloaded_adapter_params != adapter_params:
+                missing_hf_keys = sorted(
+                    key for param in unloaded_adapter_params for key in self.load_spec_mapping[param].global_hf_keys
+                )
+                raise RuntimeError(f"Incomplete LoRA adapter at '{name}': missing checkpoint keys {missing_hf_keys}.")
+            module.reset_parameters()
+            initialized |= adapter_params
+        return initialized
 
     @torch.no_grad()
     def scale_and_reduce_grad(self):
@@ -955,6 +1064,21 @@ class BaseModel(nn.Module):
         Returns:
             list[str]: HF key names as they appear in the checkpoint.
         """
+        # ``LoRALinear`` keeps the wrapped layer as its ``base`` child. Its parameters keep the names they
+        # had before wrapping, so the ``base`` segment is dropped from the mapped key.
+        parent, _, leaf = key.rpartition(".")
+        if parent.endswith(".base") and isinstance(self.get_submodule(parent.removesuffix(".base")), LoRALinear):
+            key = f"{parent.removesuffix('.base')}.{leaf}"
+        # Map the complete base parameter key first so family rules that depend on ``.weight`` apply, then insert
+        # the adapter segment before the parameter leaf.
+        lora_name = next((part for part in key.split(".") if part in LORA_PARAM_NAMES), None)
+        if lora_name is not None:
+            base_key, _, leaf = key.rpartition(f".{lora_name}.")
+            base_key = f"{base_key}.{leaf}"
+            return [
+                f"{hf_key.removesuffix(f'.{leaf}')}.{lora_name}.{leaf}" for hf_key in self.to_hf_key_list(base_key)
+            ]
+
         hf_keys = self._model_hf_keys(key)
         head_cfg = getattr(self.config, "head_config", None)
         if head_cfg is None:
@@ -1003,6 +1127,14 @@ class BaseModel(nn.Module):
         missing_keys -= head_load.allowed_missing
         return loaded_keys, unloaded_keys, missing_keys
 
+    def _declared_fp32_param_ids(self) -> set[int]:
+        """Ids of the parameters declared as fp32.
+
+        A frozen one must be stored in fp32 as well, or loading rounds its fp32 checkpoint values to the model dtype.
+        """
+        pinned = self.precision.param_names
+        return {id(param) for name, param in self.named_parameters() if name in pinned}
+
     def trainable_parameters(self):
         params = [(name, param) for name, param in self.named_parameters() if param.requires_grad]
         return params
@@ -1017,10 +1149,13 @@ class BaseModel(nn.Module):
         self._world_mesh = self.fsdp_mesh
 
         if self.fsdp_config.requires_grad:
+            fp32_ids = self._declared_fp32_param_ids()
             for name, module in self.named_modules():
                 for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        param_fp32 = torch.nn.Parameter(param.to(dtype=torch.float32))
+                    if param.requires_grad or id(param) in fp32_ids:
+                        param_fp32 = torch.nn.Parameter(
+                            param.to(dtype=torch.float32), requires_grad=param.requires_grad
+                        )
                         setattr(module, p_name, param_fp32)
         else:
             for param in self.parameters():
@@ -2142,8 +2277,12 @@ class BaseModel(nn.Module):
         expected_keys = set(self.state_dict())
         if head_load is None:
             head_load = self._prepare_head_load(checkpoint_loader)
-        allowed_missing = head_load.allowed_missing
         allowed_extra = head_load.allowed_extra
+        # Adapter weights are never in the base checkpoint; they are initialized after loading. A new set:
+        # ``head_load.allowed_missing`` is what tells ``_finish_head_load`` not to touch the head.
+        allowed_missing = head_load.allowed_missing | {
+            key for name, spec in self.load_spec_mapping.items() if is_lora_param(name) for key in spec.global_hf_keys
+        }
 
         if strict:
             _missing_keys = expected_hf_keys - present_hf_keys - allowed_missing

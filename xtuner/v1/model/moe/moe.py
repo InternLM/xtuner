@@ -280,6 +280,8 @@ class MoE(BaseModel):
         # Per-dispatch grouped-GEMM row counts of the current train step; None outside one.
         self._ep_recv_tokens: list[int] | None = None
 
+        self.apply_lora()
+
         # TODO(@yehaochen): 把这两行移除 _maybe_compile_layers 要把 compile 相关的 setting 放到 fsdp_config 之外
         # _init_load_spec 放到 post init 里
         self._init_load_spec()
@@ -1424,10 +1426,13 @@ class MoE(BaseModel):
         assert self.fsdp_config is not None
 
         if self.fsdp_config.requires_grad:
+            fp32_ids = self._declared_fp32_param_ids()
             for module in self.modules():
                 for p_name, param in module.named_parameters(recurse=False):
-                    if param.requires_grad:
-                        param_fp32 = torch.nn.Parameter(param.to(dtype=torch.float32))
+                    if param.requires_grad or id(param) in fp32_ids:
+                        param_fp32 = torch.nn.Parameter(
+                            param.to(dtype=torch.float32), requires_grad=param.requires_grad
+                        )
                         setattr(module, p_name, param_fp32)
         else:
             for param in self.parameters():
@@ -1449,6 +1454,13 @@ class MoE(BaseModel):
         )
         self.precision.set_default_mp_policy(mp_policy)
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
+        if (
+            not checkpoint_preserve_rng_state
+            and self.config.lora_cfg is not None
+            and self.config.lora_cfg.lora_dropout > 0.0
+        ):
+            checkpoint_preserve_rng_state = True
+            log_rank0.warning("When using LoRA dropout, checkpoint_preserve_rng_state is set to True to avoid issues.")
 
         for layer_idx, layer in tqdm(self.layers.items(), desc="[FSDP Sharding]"):
             layer_idx = int(layer_idx)

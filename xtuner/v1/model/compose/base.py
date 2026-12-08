@@ -94,6 +94,8 @@ class BaseComposeModel(BaseModel):
             log_rank0.info("Freeze multi modal projector")
         freeze_language = self.config.freeze_language
         if freeze_language:
+            if getattr(self.language_model.config, "lora_cfg", None) is not None:
+                raise ValueError("freeze_language=True cannot be combined with text_config.lora_cfg.")
             self.language_model.requires_grad_(False)
             self.language_model.eval()
             log_rank0.info("Freeze language model")
