@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 from uuid import uuid4
 
 from . import otel
@@ -168,7 +168,7 @@ class Span:
         self.status = "timeout" if error.code.endswith("TIMEOUT") else status
         self.error = {"code": error.code, "phase": error.phase, "detail": error.detail}
 
-    def __exit__(self, kind, exc, tb) -> bool:
+    def __exit__(self, kind, exc, tb) -> Literal[False]:
         try:
             if exc is not None:
                 self.status = {

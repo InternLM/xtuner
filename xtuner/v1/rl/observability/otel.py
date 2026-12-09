@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
+from types import TracebackType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus
 
@@ -164,7 +165,7 @@ def phase(span: Span, *, parent_carrier: Mapping[str, str] | None):
         return
 
     token = _active_identity.set(identity)
-    exc_info = (None, None, None)
+    exc_info: tuple[type[BaseException], BaseException, TracebackType] | tuple[None, None, None] = (None, None, None)
     try:
         yield
     except BaseException:

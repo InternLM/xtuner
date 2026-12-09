@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextvars
 import time
 from contextlib import ExitStack
-from typing import Any
+from typing import Any, Literal
 
 from . import otel
 from .events import Observation, Span, exception_fields
@@ -39,7 +39,7 @@ class ModelRequest:
                 if otel.enabled()
                 else None
             )
-            self.wait = self.observation.phase("model/gate_wait")
+            self.wait: Span | None = self.observation.phase("model/gate_wait")
             self.wait.__enter__()
             self.scope = scope.pop_all()
         return self
@@ -57,7 +57,7 @@ class ModelRequest:
                 self.span.attributes["gate_wait_s"] = time.perf_counter() - wait.started
             wait.__exit__(kind, exc, tb)
 
-    def __exit__(self, kind, exc, tb) -> bool:
+    def __exit__(self, kind, exc, tb) -> Literal[False]:
         try:
             self._end_wait(kind, exc, tb)
             status = "completed" if self.data["trace_committed"] else "failed"

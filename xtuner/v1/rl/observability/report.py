@@ -8,7 +8,13 @@ import math
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, TypedDict
+
+
+class _ScoreCounts(TypedDict):
+    scored: int
+    solved: int
+    rate: float | None
 
 
 def read_report(root: str | Path, *, success_threshold: float = 1.0, session_id: str | None = None) -> dict[str, Any]:
@@ -149,17 +155,23 @@ def summarize(
         unknown=0,
         in_flight=0,
     )
-    failures_phase, failures_code = Counter(), Counter()
-    scores = {"scored": 0, "solved": 0, "rate": None}
-    admitted_scores = {"scored": 0, "solved": 0, "rate": None}
-    group_scores = {"scored": 0, "solved": 0, "rate": None}
+    failures_phase: Counter[str] = Counter()
+    failures_code: Counter[str] = Counter()
+    scores: _ScoreCounts = {"scored": 0, "solved": 0, "rate": None}
+    admitted_scores: _ScoreCounts = {"scored": 0, "solved": 0, "rate": None}
+    group_scores: _ScoreCounts = {"scored": 0, "solved": 0, "rate": None}
     admissions: dict[str, dict[str, Any]] = {}
     creation = Counter(known=0, failed=0, unknown=0, in_flight=0)
-    creation_by_image = defaultdict(lambda: Counter(known=0, failed=0, unknown=0, in_flight=0))
+    creation_by_image: dict[str, Counter[str]] = defaultdict(
+        lambda: Counter(known=0, failed=0, unknown=0, in_flight=0)
+    )
     cleanup_attempts = Counter(confirmed=0, incomplete=0, not_reported=0)
     cleanup_resources = Counter(deleted=0, remaining=0, unknown_creates=0, unconfirmed_known=0, active_known=0)
     duplicates = 0
-    grouped = {"by_task": defaultdict(list), "by_image": defaultdict(list)}
+    grouped: dict[str, dict[str, list[dict[str, Any]]]] = {
+        "by_task": defaultdict(list),
+        "by_image": defaultdict(list),
+    }
     for row in attempts.values():
         last_state = (
             row["status"]
@@ -222,12 +234,12 @@ def summarize(
             cleanup_resources["unknown_creates"] += len(cleanup["unknown_creates"])
     for view in (scores, group_scores, admitted_scores):
         view["rate"] = view["solved"] / view["scored"] if view["scored"] else None
-    execution_groups = {}
+    execution_groups: dict[str, dict[str, dict[str, Any]]] = {}
     for dimension, groups in grouped.items():
         execution_groups[dimension] = {}
         for label, rows in groups.items():
             outcomes = Counter({key: 0 for key in counts})
-            codes = Counter()
+            codes: Counter[str] = Counter()
             for row in rows:
                 outcomes["started"] += 1
                 outcomes["finished"] += bool(row["terminals"])
@@ -239,7 +251,7 @@ def summarize(
                 "failure_codes": dict(codes),
                 "completion_rate": outcomes["completed"] / outcomes["finished"] if outcomes["finished"] else None,
             }
-    creation_views = {}
+    creation_views: dict[str | None, dict[str, Any]] = {}
     for image, operations in [(None, creation), *creation_by_image.items()]:
         resolved = operations["known"] + operations["failed"]
         total = sum(operations.values())
@@ -284,7 +296,7 @@ def summarize(
         }
     run_ids = {key[0] for key in attempts}
     model_counts = Counter(completed=0, failed=0, cancelled=0, rejected=0)
-    versions = Counter()
+    versions: Counter[str] = Counter()
     model_tokens = Counter(input_tokens=0, generated_tokens=0)
     for event in model_events:
         data = event["data"]
@@ -299,10 +311,12 @@ def summarize(
     if counts["in_flight"]:
         window_end = time.time()
     duration = window_end - window_start if window_start is not None else 0
-    http_status, command_status = Counter(), Counter()
-    http_operations, http_affected = {}, defaultdict(set)
-    command_samples = []
-    runtime_failures = []
+    http_status: Counter[str] = Counter()
+    command_status: Counter[str] = Counter()
+    http_operations: dict[str, dict[str, Any]] = {}
+    http_affected: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    command_samples: list[dict[str, Any]] = []
+    runtime_failures: list[dict[str, Any]] = []
     artifacts = Counter(indexed_jobs=0, recorded_files=0, write_failures=0)
     summarized = 0
     for key, row in attempts.items():

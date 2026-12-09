@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import contextvars
 import time
+from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import asdict
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import otel
 from .events import Observation, Span, exception_fields
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.rl_data import RolloutState
 
 
 _attempt: contextvars.ContextVar[TrialObservation | None] = contextvars.ContextVar("rollout_attempt", default=None)
@@ -39,7 +44,7 @@ class TrialObservation:
             self.scope = scope.pop_all()
         return self
 
-    def __exit__(self, kind, exc, tb) -> bool:
+    def __exit__(self, kind, exc, tb) -> Literal[False]:
         try:
             if self.result is None:
                 status = "unknown"
@@ -94,10 +99,12 @@ def record_execution_result(outcome) -> None:
         }
 
 
-def record_admission_decision(states, *, stage: str, accepted: bool, reason: str, **attributes: Any) -> None:
+def record_admission_decision(
+    states: Iterable[RolloutState], *, stage: str, accepted: bool, reason: str, **attributes: Any
+) -> None:
     """Persist one decision per SID, before states or segments can be
     discarded."""
-    by_session = {}
+    by_session: dict[str, tuple[dict[str, Any], list[RolloutState]]] = {}
     for state in states:
         ref = state.extra_fields.get("rollout_observation")
         if ref is not None and state.session_id is not None:
