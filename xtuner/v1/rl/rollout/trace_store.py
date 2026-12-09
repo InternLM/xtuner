@@ -652,8 +652,8 @@ class RolloutTraceStore:
             or response.messages is None
         ):
             raise ValueError("Multimodal trace turn is missing sampling provenance")
-        trie = self.sessions.get(session_id)
         if prefix:
+            trie = self.sessions.get(session_id)
             if trie is None or not prefix.startswith(_MULTIMODAL_PREFIX):
                 raise ValueError("Multimodal trace prefix is missing its committed response")
             key, parents = trie.search(prefix)

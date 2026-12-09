@@ -87,9 +87,6 @@ def _build_system_prompt(max_evidence_chars: int = _MAX_EVIDENCE_CHARS) -> str:
     )
 
 
-_SYSTEM_PROMPT = _build_system_prompt(_MAX_EVIDENCE_CHARS)
-
-
 def _validate_type_mapping(mapping: dict[str, str] | None) -> dict[str, str] | None:
     if mapping is None:
         return None
@@ -848,7 +845,7 @@ class RubricJudger(Judger):
         for chunk in chunks:
             pending = list(chunk)
             while pending:
-                request = await self._build_request(payload, pending, image_uris=image_uris)
+                request = self._build_request(payload, pending, image_uris)
                 last_error: Exception | None = None
                 last_metadata: dict[str, Any] = {}
                 last_body: dict[str, Any] | None = None
@@ -980,11 +977,11 @@ class RubricJudger(Judger):
             }
         raise RuntimeError(message) from last_error
 
-    async def _build_request(
+    def _build_request(
         self,
         payload: dict[str, Any],
         rubrics: list[dict[str, Any]],
-        image_uris: list[str] | None = None,
+        image_uris: list[str],
     ) -> dict[str, Any]:
         content: list[dict[str, Any]] = [
             {
@@ -992,10 +989,6 @@ class RubricJudger(Judger):
                 "text": "Original user question:\n" + (payload.get("question") or "[no question text]"),
             }
         ]
-        if image_uris is None:
-            image_uris = await asyncio.gather(
-                *(asyncio.to_thread(_image_data_uri, source) for source in payload.get("image_sources", []))
-            )
         content.extend({"type": "image_url", "image_url": {"url": uri}} for uri in image_uris)
         content.append(
             {
