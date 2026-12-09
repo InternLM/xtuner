@@ -7,7 +7,7 @@ dynamic = ["version"]
 name = "xtuner"
 description = "A Next-Generation Training Engine Built for Ultra-Large MoE Models"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "Apache License 2.0"}
 authors = [
     {name = "The XTuner Authors", email = "openmmlab@gmail.com"}
@@ -17,7 +17,6 @@ classifiers = [
       "Development Status :: 4 - Beta",
       "License :: OSI Approved :: Apache Software License",
       "Operating System :: OS Independent",
-      "Programming Language :: Python :: 3.10",
       "Programming Language :: Python :: 3.11",
       "Programming Language :: Python :: 3.12",
       "Topic :: Utilities",
