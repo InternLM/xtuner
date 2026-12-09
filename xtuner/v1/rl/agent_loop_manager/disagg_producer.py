@@ -48,6 +48,8 @@ class DisaggProduceProgress:
     produced_tokens: dict[str, int] = field(default_factory=dict)
     failed_samples: dict[str, int] = field(default_factory=dict)
     filtered_samples: dict[str, int] = field(default_factory=dict)
+    # FAILED 丢弃样本按 agent_failure.code 细分（如 GDP_JUDGE_FAILED），窗口指标消费后清零。
+    failed_code_samples: dict[str, dict[str, int]] = field(default_factory=dict)
     produce_time_s: float = 0.0
 
     @classmethod
@@ -62,6 +64,7 @@ class DisaggProduceProgress:
             produced_tokens={task_name: 0 for task_name in task_names},
             failed_samples={task_name: 0 for task_name in task_names},
             filtered_samples={task_name: 0 for task_name in task_names},
+            failed_code_samples={task_name: {} for task_name in task_names},
         )
 
     def ensure_target_upto(
@@ -116,6 +119,11 @@ class DisaggProduceProgress:
             return
         raise ValueError(f"Discarded status must be FAILED or FILTERED, got {status}.")
 
+    def add_failed_codes(self, task_name: str, codes: dict[str, int]) -> None:
+        per_task = self.failed_code_samples.setdefault(task_name, {})
+        for code, count in codes.items():
+            per_task[code] = per_task.get(code, 0) + count
+
     def add_produce_time(self, elapsed_s: float) -> None:
         self.produce_time_s += elapsed_s
 
@@ -138,6 +146,11 @@ class DisaggProduceProgress:
         self.filtered_samples[task_name] = 0
         return failed, filtered
 
+    def consume_failed_codes(self, task_name: str) -> dict[str, int]:
+        codes = self.failed_code_samples.get(task_name, {})
+        self.failed_code_samples[task_name] = {}
+        return codes
+
     def consume_raw_rewards(self, task_name: str) -> tuple[float, int]:
         rewards_sum = self.raw_rewards_sum[task_name]
         rewards_count = self.raw_rewards_count[task_name]
@@ -158,6 +171,7 @@ class DisaggProduceProgress:
             "produced_tokens": dict(self.produced_tokens),
             "failed_samples": dict(self.failed_samples),
             "filtered_samples": dict(self.filtered_samples),
+            "failed_code_samples": {task: dict(codes) for task, codes in self.failed_code_samples.items()},
             "produce_time_s": self.produce_time_s,
         }
 
@@ -192,6 +206,11 @@ class DisaggProduceProgress:
         self.filtered_samples.update(
             {task_name: int(state["filtered_samples"][task_name]) for task_name in task_names}
         )
+        # 窗口指标字段：仅本次新增，旧 checkpoint 缺失时按空计数恢复，不阻断 resume。
+        self.failed_code_samples.clear()
+        self.failed_code_samples.update({task_name: {} for task_name in task_names})
+        for task_name, codes in state.get("failed_code_samples", {}).items():
+            self.failed_code_samples[task_name] = {code: int(count) for code, count in codes.items()}
         self.produce_time_s = float(state["produce_time_s"])
 
 

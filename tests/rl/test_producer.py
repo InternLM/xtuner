@@ -443,6 +443,39 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.failed_samples, 1)
         self.assertEqual(result.filtered_samples, 1)
 
+    async def test_failed_group_drops_are_counted_per_failure_code(self):
+        # FAILED 组丢弃时按 extra_fields["agent_failure"]["code"] 细分，
+        # judge 失败丢组（如 GDP_JUDGE_FAILED）可与笼统 failed_samples 区分观测。
+        task_name = "test_failed_code_counts"
+        strategy = SyncProduceStrategyConfig().build()
+        ctx = self._build_context(
+            strategy, task_name, self._build_agent_loop(), self._build_sampler(), batch_size=1
+        )
+
+        judge_failed = make_rollout_state(1, status=Status.FAILED)
+        judge_failed.extra_fields["agent_failure"] = {"code": "GDP_JUDGE_FAILED", "phase": "verify", "detail": "x"}
+        infra_failed = make_rollout_state(2, status=Status.FAILED)
+        infra_failed.extra_fields["agent_failure"] = {"code": "MODEL_REQUEST_FAILED", "phase": "trial", "detail": "y"}
+        self.assertFalse(await ctx.put_generated_group([judge_failed, infra_failed]))
+
+        result = build_produce_batch_result(
+            task_runners=[
+                _TaskRunner(
+                    task_name=task_name,
+                    agent_loop=self._build_agent_loop(),
+                    produce_strategy=strategy,
+                    sampler=self._build_sampler(),
+                )
+            ],
+            task_batch_sizes={task_name: 0},
+            batch_by_task={task_name: []},
+            leftover_counts={task_name: {}},
+            progress=ctx.progress,
+            pause_time_s=0.0,
+        )
+        self.assertEqual(result.failed_samples, 2)
+        self.assertEqual(result.failed_code_samples, {"GDP_JUDGE_FAILED": 1, "MODEL_REQUEST_FAILED": 1})
+
     async def test_producer_does_not_require_training_fields(self):
         strategy = SyncProduceStrategyConfig().build()
         ctx = self._build_context(

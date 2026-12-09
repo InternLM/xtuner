@@ -43,6 +43,8 @@ class ProduceProgress:
     produced_tokens: dict[str, int] = field(default_factory=dict)
     failed_samples: dict[str, int] = field(default_factory=dict)
     filtered_samples: dict[str, int] = field(default_factory=dict)
+    # FAILED 丢弃样本按 agent_failure.code 细分（如 GDP_JUDGE_FAILED），窗口指标消费后清零。
+    failed_code_samples: dict[str, dict[str, int]] = field(default_factory=dict)
     produce_time_s: float = 0.0
 
     @classmethod
@@ -61,6 +63,7 @@ class ProduceProgress:
             produced_tokens={task_name: 0 for task_name in task_names},
             failed_samples={task_name: 0 for task_name in task_names},
             filtered_samples={task_name: 0 for task_name in task_names},
+            failed_code_samples={task_name: {} for task_name in task_names},
         )
 
     def add_raw_rewards(self, task_name: str, rewards_sum: float, rewards_count: int) -> None:
@@ -79,6 +82,11 @@ class ProduceProgress:
             self.filtered_samples[task_name] += samples
             return
         raise ValueError(f"Discarded status must be FAILED or FILTERED, got {status}.")
+
+    def add_failed_codes(self, task_name: str, codes: dict[str, int]) -> None:
+        per_task = self.failed_code_samples.setdefault(task_name, {})
+        for code, count in codes.items():
+            per_task[code] = per_task.get(code, 0) + count
 
     def add_produce_time(self, elapsed_s: float) -> None:
         self.produce_time_s += elapsed_s
@@ -101,6 +109,11 @@ class ProduceProgress:
         self.failed_samples[task_name] = 0
         self.filtered_samples[task_name] = 0
         return failed, filtered
+
+    def consume_failed_codes(self, task_name: str) -> dict[str, int]:
+        codes = self.failed_code_samples.get(task_name, {})
+        self.failed_code_samples[task_name] = {}
+        return codes
 
     def consume_raw_rewards(self, task_name: str) -> tuple[float, int]:
         rewards_sum = self.raw_rewards_sum[task_name]

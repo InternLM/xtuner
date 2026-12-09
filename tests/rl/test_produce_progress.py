@@ -139,3 +139,22 @@ class TestProduceProgress(unittest.TestCase):
         self.assertEqual(progress.consume_produced("task_a"), (0, 0))
         self.assertEqual(progress.consume_produce_time(), 0.0)
         self.assertEqual(progress.consume_discarded("task_a"), (0, 0))
+
+    def test_failed_code_counts_accumulate_survive_state_roundtrip_and_reset(self):
+        # 验证 FAILED 丢弃按 agent_failure.code 细分：窗口内累计、读取一次后清零，
+        # 且 disagg 存档往返保留计数，旧存档缺字段时按空计数恢复。
+        progress = DisaggProduceProgress.build(["task_a"])
+        progress.add_failed_codes("task_a", {"GDP_JUDGE_FAILED": 2})
+        progress.add_failed_codes("task_a", {"GDP_JUDGE_FAILED": 1, "MODEL_REQUEST_FAILED": 3})
+
+        restored = DisaggProduceProgress.build(["task_a"])
+        restored.load_state_dict(progress.state_dict())
+        self.assertEqual(restored.failed_code_samples, {"task_a": {"GDP_JUDGE_FAILED": 3, "MODEL_REQUEST_FAILED": 3}})
+        legacy = DisaggProduceProgress.build(["task_a"])
+        legacy.load_state_dict({key: value for key, value in progress.state_dict().items() if key != "failed_code_samples"})
+        self.assertEqual(legacy.failed_code_samples, {"task_a": {}})
+
+        self.assertEqual(
+            progress.consume_failed_codes("task_a"), {"GDP_JUDGE_FAILED": 3, "MODEL_REQUEST_FAILED": 3}
+        )
+        self.assertEqual(progress.consume_failed_codes("task_a"), {})

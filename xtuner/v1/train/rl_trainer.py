@@ -1289,6 +1289,9 @@ class BaseRLTrainer:
         all_scalars["async/expired_samples"] = produce_result.leftover_expired
         all_scalars["async/failed_samples"] = produce_result.failed_samples
         all_scalars["async/filtered_samples"] = produce_result.filtered_samples
+        # 丢弃样本按 agent_failure.code 细分（如 GDP_JUDGE_FAILED 独立观测 judge 失败丢组）。
+        for code, count in produce_result.failed_code_samples.items():
+            all_scalars[f"async/failed_samples/{code}"] = count
 
         if train_info:
             data_info = train_info.get("data_info", {})
