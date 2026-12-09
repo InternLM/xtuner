@@ -175,8 +175,14 @@ class Dense(BaseModel):
     __call__ = nn.Module.__call__
 
     @override
-    def from_hf(self, hf_path: str | Path, strict: bool = True) -> tuple:
-        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict)
+    def from_hf(
+        self,
+        hf_path: str | Path,
+        strict: bool = True,
+        *,
+        load_device: torch.device | str | None = None,
+    ) -> tuple:
+        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict, load_device=load_device)
         # If model is built on meta device, we need to rebuild rotary embedding since from_hf will not
         # load the `inv_freq` of RotaryEmbedding which is a inpersisitent buffer.
         # xTODO: remove this line below when with torch.device(DEVICE) in __init__()
@@ -187,6 +193,8 @@ class Dense(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
         self._init_device_mesh(fsdp_config)
@@ -291,7 +299,7 @@ class Dense(BaseModel):
         self.set_modules_to_forward_prefetch([self.embed_tokens, self.layers["0"]])  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
 
         # Make sure it works properly when using fsdp
         if self.config.tie_word_embeddings:

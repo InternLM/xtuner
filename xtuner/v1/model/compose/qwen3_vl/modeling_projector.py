@@ -84,6 +84,8 @@ class Qwen3VLProjector(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ):
         self.fsdp_config = fsdp_config
         self.fsdp_mesh = init_world_mesh()
