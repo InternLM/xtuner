@@ -121,13 +121,18 @@ def _is_lmdeploy_context_rejection(status: int, body: bytes, fmt: str = FMT_OPEN
 
 
 COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
+ANTHROPIC_COMPLETE_TURN_STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn"}
 
 
-def _is_complete_turn(response: dict | None) -> bool:
+def _is_complete_turn(response: dict | None, fmt: str = FMT_OPENAI) -> bool:
     """Whether a parsed non-stream generation response is one successful
     complete turn."""
     if response is None:
         return False
+    if fmt == FMT_ANTHROPIC:
+        return (
+            response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
+        )
     choices = response.get("choices")
     if not choices:
         return False
@@ -606,10 +611,12 @@ class SessionServer:
         if lease is not None and turn_finish is None:
             # A leased request may only commit a successful generation terminal. An error terminal is a safe
             # failure handled by the forwarding layer, not a trainable trace node.
-            raise RuntimeError(
-                "Backend returned an unsuccessful generation terminal: "
-                + str([choice.get("finish_reason") for choice in worker_resp.get("choices", [])])
+            reason = (
+                worker_resp.get("stop_reason")
+                if fmt == FMT_ANTHROPIC
+                else [choice.get("finish_reason") for choice in worker_resp.get("choices", [])]
             )
+            raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {reason}")
         session_id = orig_req_body["session_id"]
 
         if fmt == FMT_ANTHROPIC:

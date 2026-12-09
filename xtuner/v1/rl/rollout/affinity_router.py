@@ -162,7 +162,7 @@ class SessionAffinityRouter:
             if session_id is not None:
                 self.bindings[session_id] = url
                 self.assigned[url] += 1
-                self.logger.info("Session affinity assigned session=%s backend=%s", session_id, url)
+                self.logger.info(f"Session affinity assigned session={session_id} backend={url}")
         self.in_flight[url] += 1
         return url
 

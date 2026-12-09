@@ -1,21 +1,30 @@
-"""AgentInLocalhostLoop 训练字段行为测试。
+"""Localhost trace export and terminal route ownership.
 
-TestLocalhostTraceFields —— _fill_rollout_state 从 trace store 读取训练字段
-- test_response_ids_come_from_store_not_dataset_prompt:
-    prompt_ids/response_ids 都使用 store 导出的首段 + 连续后缀(含 tool-result 段),
-    满足 input_ids == prompt_ids + response_ids;与 dataset prompt_ids 的渲染边界无关。
+Use the real trace store to validate cross-weight-update provenance and token
+versions; the optional lagent Agent itself is outside this loop/store boundary.
 """
 
+import asyncio
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop import AgentInLocalhostLoop
-from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
 
-
-LOOP_MODULE = "xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop"
+# These tests exercise the loop/store boundary without running a lagent Agent.
+with patch.dict(
+    sys.modules,
+    {
+        "lagent": MagicMock(),
+        "lagent.utils": MagicMock(),
+        "lagent.utils.rate_limiter": MagicMock(),
+    },
+):
+    from xtuner.v1.rl.agent_loop.localhost_agent_loop import agent_in_localhost_loop as loop_impl
+    from xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop import AgentInLocalhostLoop
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
 
 
 def _make_loop() -> AgentInLocalhostLoop:
@@ -72,7 +81,7 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
             "response_ids": [2, 3],
         }
 
-        with patch(f"{LOOP_MODULE}.get_store", return_value=_fake_store(trace)) as get_store:
+        with patch.object(loop_impl, "get_store", return_value=_fake_store(trace)) as get_store:
             await loop._fill_rollout_state(state, _make_item())
 
         get_store.assert_called_once_with()
@@ -86,6 +95,81 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.logprobs, [0.0, 0.1, 0.2])
         self.assertIsNone(state.routed_experts)
         self.assertEqual(state.response, "answer")
+
+    async def test_cross_weight_update_trace_preserves_versions_and_validates_provenance(self):
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        for text, token, generated, request_id, step in (
+            ("rendered ", 1, False, "r0", 0),
+            ("rendered p", 2, True, "r0", 0),
+            ("rendered pro", 3, False, "r1", 1),
+            ("rendered prompt", 4, True, "r1", 1),
+        ):
+            store.insert(
+                "123",
+                text,
+                TokenizedSegment(
+                    text=text,
+                    token_ids=[token],
+                    labels=[token if generated else -100],
+                    logprobs=[-0.25],
+                    request_id=request_id,
+                    model_step=step,
+                ),
+            )
+
+        async def export(*args, **kwargs):
+            return store.export_training_trace(*args, **kwargs)
+
+        loop = _make_loop()
+        loop.require_turn_provenance = True
+        item = _make_item()
+        trace_store = SimpleNamespace(export_training_trace=SimpleNamespace(remote=export))
+        with patch.object(loop_impl, "get_store", return_value=trace_store):
+            for request_ids, require_experts, error in (
+                (None, False, "request IDs"),
+                (["r0", "missing", "r1"], False, "uncommitted requests"),
+                (["r0", "r1"], True, "requires routed experts"),
+                (["r0", "r1"], False, None),
+            ):
+                with self.subTest(request_ids=request_ids, require_experts=require_experts):
+                    loop.require_routed_experts = require_experts
+                    if request_ids is None:
+                        item.artifacts["messages"][-1].pop("request_ids", None)
+                    else:
+                        item.artifacts["messages"][-1]["request_ids"] = request_ids
+                    state = RolloutState(session_id=123, message=[])
+                    if error is not None:
+                        with self.assertRaisesRegex(ValueError, error):
+                            await loop._fill_rollout_state(state, item)
+                        continue
+                    await loop._fill_rollout_state(state, item)
+                    self.assertEqual(state.input_ids, [1, 2, 3, 4])
+                    self.assertEqual(state.labels, [-100, 2, -100, 4])
+                    self.assertEqual(state.prompt_ids, [1])
+                    self.assertEqual(state.response_ids, [2, 3, 4])
+                    self.assertEqual(state.response_model_steps, [0, 1, 1])
+                    self.assertEqual(state.extra_fields["request_ids"], ["r0", "r1"])
+                    self.assertIsNone(state.routed_experts)
+
+    async def test_terminal_sample_retires_route_on_success_failure_and_cancellation(self):
+        for outcome in (None, ValueError("runner failed"), asyncio.CancelledError()):
+            with self.subTest(outcome=outcome):
+                loop = _make_loop()
+                loop.sample_timeout_s = None
+                loop.logger = MagicMock()
+                loop.retire_route_on_completion = True
+                retire = AsyncMock()
+                loop.rollout_ctl = SimpleNamespace(retire_route_sessions=SimpleNamespace(remote=retire))
+                state = RolloutState(session_id=123, message=[], status=Status.COMPLETED)
+                loop._generate_sample_impl = AsyncMock(return_value=state, side_effect=outcome)
+                if isinstance(outcome, asyncio.CancelledError):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await loop.generate_sample(state)
+                else:
+                    result = await loop.generate_sample(state)
+                    self.assertIs(result, state)
+                    self.assertEqual(result.status, Status.FAILED if outcome is not None else Status.COMPLETED)
+                retire.assert_awaited_once_with(["123"])
 
 
 if __name__ == "__main__":
