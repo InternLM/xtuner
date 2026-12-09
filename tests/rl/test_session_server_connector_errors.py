@@ -27,7 +27,7 @@ def logged_warnings():
 
 
 @asynccontextmanager
-async def session_proxy(backend_url, tokenizer):
+async def session_proxy(backend_url, tokenizer, **actor_options):
     actor = SessionServerActor(
         backend_url,
         tokenizer,
@@ -36,6 +36,7 @@ async def session_proxy(backend_url, tokenizer):
         2,
         cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(wait_timeout=2),
         defer_forward_timeouts=True,
+        **actor_options,
     )
     await actor.start()
     try:
