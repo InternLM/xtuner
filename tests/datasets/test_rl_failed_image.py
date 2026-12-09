@@ -121,6 +121,27 @@ def test_cache_does_not_return_rollout_failure(monkeypatch, cls, parent):
 
 
 @pytest.mark.parametrize("cls,parent", ADAPTERS)
+def test_too_long_prompt_is_filtered_not_truncated(monkeypatch, cls, parent):
+    # 与 GLM53 RL 同口径：超长 prompt 不再静默截断（可能切进图片跨度），
+    # cache 阶段以 num_tokens=0 标记供上层过滤，runtime 阶段抛 ValueError 暴露过滤遗漏。
+    ids = [11, 22, 33, 44, 55, 66]
+
+    def tokenize(self, item, media_root=""):
+        self._image_path = []
+        return {"input_ids": list(ids), "num_tokens": len(ids)}
+
+    monkeypatch.setattr(parent, "__call__", tokenize)
+    item = {"prompt": [{"role": "user", "content": "A long enough prompt."}], "data_source": "vl"}
+    fn = adapter_stub(cls)
+    fn.max_length = 4
+    fn.state = "cache"
+    assert fn(item)["num_tokens"] == 0
+    fn.state = "runtime"
+    with pytest.raises(ValueError, match="exceeds max_length"):
+        fn(item)
+
+
+@pytest.mark.parametrize("cls,parent", ADAPTERS)
 @pytest.mark.parametrize("missing_key", ["prompt", "data_source"])
 def test_invalid_annotation_is_not_a_failed_media_sample(monkeypatch, cls, parent, missing_key):
     def fail(self, *args, **kwargs):
