@@ -126,6 +126,7 @@ def _rms_norm_bwd_dwdb(
 class RMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps):
+        x = x.contiguous()
         # allocate output
         y = torch.empty_like(x)
         # reshape input data into 2D tensor
@@ -169,22 +170,24 @@ class RMSNorm(torch.autograd.Function):
             GROUP_SIZE_M = 128
         if N <= 1024:
             GROUP_SIZE_M = 256
+        x_arg = x.contiguous().reshape(-1, x.shape[-1])
+        dy = dy.contiguous()
+        M, N = x_arg.shape
+        num_groups = min(M, GROUP_SIZE_M)
         # allocate output
         locks = torch.zeros(
             2 * GROUP_SIZE_M, dtype=torch.int32, device=get_device_name()
         )
-        _dw = torch.empty((GROUP_SIZE_M, w.shape[0]), dtype=x.dtype, device=w.device)
+        _dw = torch.empty((num_groups, w.shape[0]), dtype=x.dtype, device=w.device)
         dw = torch.empty((w.shape[0],), dtype=w.dtype, device=w.device)
         dx = torch.empty_like(dy)
         # enqueue kernel using forward pass heuristics
         # also compute partial sums for DW and DB
-        x_arg = x.reshape(-1, x.shape[-1])
-        M, N = x_arg.shape
         _rms_norm_bwd_dx_fused[(M,)](
             dx,
             dy,
             _dw,
-            x,
+            x_arg,
             w,
             v,
             locks,
@@ -203,7 +206,7 @@ class RMSNorm(torch.autograd.Function):
         _rms_norm_bwd_dwdb[grid](
             _dw,
             dw,
-            GROUP_SIZE_M,
+            num_groups,
             N,
             BLOCK_SIZE_M=32,
             BLOCK_SIZE_N=128,
