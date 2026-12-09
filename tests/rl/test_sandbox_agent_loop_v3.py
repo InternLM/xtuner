@@ -1,4 +1,5 @@
-"""Public sampler integration with real CPU Trials, native mini-swe and TITO."""
+"""Public sampler integration with real CPU Trials, native mini-swe and
+TITO."""
 
 import asyncio
 

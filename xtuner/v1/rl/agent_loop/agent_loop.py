@@ -237,8 +237,8 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
 class BaseAgentLoop(ABC, Generic[SampleT]):
     """Common services with an explicit per-Attempt result type.
 
-    Each loop owns its group orchestration. Single-sample loops reuse
-    AgentLoop; segmented loops return lists without changing that contract.
+    Each loop owns its group orchestration. Single-sample loops reuse AgentLoop; segmented loops return lists without
+    changing that contract.
     """
 
     def __init__(

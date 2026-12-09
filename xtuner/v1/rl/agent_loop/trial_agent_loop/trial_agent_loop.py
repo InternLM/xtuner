@@ -470,7 +470,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 await await_owned_operation(release_and_discard_rollout_groups([rollout_state, owned]))
 
     async def _retain_trainable_trials(self, samples: list[RolloutState]) -> list[RolloutState]:
-        """Keep complete SIDs with supervision; retain terminal placeholders when none survive."""
+        """Keep complete SIDs with supervision; retain terminal placeholders
+        when none survive."""
         by_session: dict[int, list[RolloutState]] = {}
         for sample in samples:
             assert sample.session_id is not None
@@ -508,7 +509,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         return kept
 
     async def _filter_training_group(self, samples: list[RolloutState]) -> list[RolloutState]:
-        """Check group policy after member filtering and all score/state changes."""
+        """Check group policy after member filtering and all score/state
+        changes."""
         if get_group_status(samples) != Status.COMPLETED:
             return samples
         # A SID may have several TITO leaves; count it and its reward once.
@@ -535,7 +537,8 @@ def materialize_training_segments(
     pack: int,
     timeout_failure: Failure | None = None,
 ) -> list[RolloutState] | Failure:
-    """Transfer real routing refs to samples before the Store can release its last ref."""
+    """Transfer real routing refs to samples before the Store can release its
+    last ref."""
     if not exported:
         return Failure("TRACE_INCOMPLETE", "trace", "no committed training segments")
     if any(len(item["input_ids"]) > pack for item in exported):
@@ -600,7 +603,8 @@ def _discard_training_segments(segments: list[RolloutState]) -> None:
 
 
 def apply_trial_failure(state: RolloutState, failure: Failure) -> None:
-    """A Failure has no score; retain its cause separately from legal zero rewards."""
+    """A Failure has no score; retain its cause separately from legal zero
+    rewards."""
     state.status = Status.FAILED
     state.reward = None
     state.error_msg = f"{failure.code}/{failure.phase}: {failure.detail}"
@@ -608,7 +612,8 @@ def apply_trial_failure(state: RolloutState, failure: Failure) -> None:
 
 
 async def _discard_training_group(samples: list[RolloutState]) -> list[RolloutState]:
-    """Preserve one terminal placeholder per SID before releasing all training refs."""
+    """Preserve one terminal placeholder per SID before releasing all training
+    refs."""
     status = Status.FAILED if all(sample.status == Status.FAILED for sample in samples) else Status.FILTERED
     placeholders: dict[int, RolloutState] = {}
     for sample in samples:

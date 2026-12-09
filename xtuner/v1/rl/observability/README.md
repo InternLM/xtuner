@@ -50,20 +50,20 @@ flowchart LR
 
 ## 指标与口径
 
-| 类别 | 主要内容与分母 |
-| --- | --- |
-| `execution` | 独立 Attempt 的 started/finished/completed/failed/timeout/cancelled/失联/在途；完成率分母为已观测终态，另列在途；按任务、镜像、错误阶段和错误码汇总 |
-| `solution` | `before_admission` 为有合法评分的尝试；`after_group` 为通过组检查；`admitted` 仅计训练字段检查通过的尝试；合法 0 分计入评分分母 |
-| `admission` | trace、sample、group、producer、buffer、expiry、train 的接收/拒绝及原因，多个 segment 同 SID 只计一次 |
-| `expiry` | 累计新过期尝试与转换次数，重复版本刷新不重复发出事件；与原有 buffer 当前 EXPIRED 组数 gauge 分开 |
-| `resources/creation` | 操作级 known/failed/unknown/in_flight，按镜像统计；失败率分母只含明确成功或失败，未知与在途单列 |
-| `resources/cleanup` | 有清理记录的尝试、确认删除、剩余 ID、未知创建、未报告清理的已知资源；不能代替执行成功率 |
+| 类别                         | 主要内容与分母                                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `execution`                  | 独立 Attempt 的 started/finished/completed/failed/timeout/cancelled/失联/在途；完成率分母为已观测终态，另列在途；按任务、镜像、错误阶段和错误码汇总    |
+| `solution`                   | `before_admission` 为有合法评分的尝试；`after_group` 为通过组检查；`admitted` 仅计训练字段检查通过的尝试；合法 0 分计入评分分母                        |
+| `admission`                  | trace、sample、group、producer、buffer、expiry、train 的接收/拒绝及原因，多个 segment 同 SID 只计一次                                                  |
+| `expiry`                     | 累计新过期尝试与转换次数，重复版本刷新不重复发出事件；与原有 buffer 当前 EXPIRED 组数 gauge 分开                                                       |
+| `resources/creation`         | 操作级 known/failed/unknown/in_flight，按镜像统计；失败率分母只含明确成功或失败，未知与在途单列                                                        |
+| `resources/cleanup`          | 有清理记录的尝试、确认删除、剩余 ID、未知创建、未报告清理的已知资源；不能代替执行成功率                                                                |
 | `resources/runtime_failures` | 控制面确认的运行期失败资源；按运行/SID/沙箱去重，按资源名（如main/task-server）与原因分别统计，保留OOMKilled或其他Failed及原始原因，不能与创建失败混算 |
-| `timing` | 各阶段 count、min/mean/p50/p95/p99/max、结果与错误码；失败和取消也保留耗时 |
-| `model` | 完成/失败/取消/门控拒绝、实际租约版本、实际输入与输出 token、未知 token 数的请求数量；门控拒绝单列于后端执行 |
-| `sandbox_http` | 按规范化 API 路径统计状态码、响应头等待时间与受影响的独立尝试；错误保留阶段、沙箱/命令 ID、请求 ID 和 Retry-After |
-| `sandbox_commands` | 原生命令类型异常、缺退出码与负退出码分别统计；保留安全状态字段与平台起止时间，原退出码继续交给执行逻辑处理 |
-| `coverage` | 缺少或重复终态、不完整 JSONL 行、跨节点时钟负差；复制的同一 event_id 不重复计数 |
+| `timing`                     | 各阶段 count、min/mean/p50/p95/p99/max、结果与错误码；失败和取消也保留耗时                                                                             |
+| `model`                      | 完成/失败/取消/门控拒绝、实际租约版本、实际输入与输出 token、未知 token 数的请求数量；门控拒绝单列于后端执行                                           |
+| `sandbox_http`               | 按规范化 API 路径统计状态码、响应头等待时间与受影响的独立尝试；错误保留阶段、沙箱/命令 ID、请求 ID 和 Retry-After                                      |
+| `sandbox_commands`           | 原生命令类型异常、缺退出码与负退出码分别统计；保留安全状态字段与平台起止时间，原退出码继续交给执行逻辑处理                                             |
+| `coverage`                   | 缺少或重复终态、不完整 JSONL 行、跨节点时钟负差；复制的同一 event_id 不重复计数                                                                        |
 
 计时均为包含子阶段的区间，不能相加。`dispatch/queue_and_start` 从父端提交到 Trial 入口，包含调度和 worker 启动，使用跨节点墙钟；负差单列而不伪造 0。`model/request` 包括准备、网络/后端排队与执行、TITO 写入；`forward_s` 也不是纯模型计算时间。worker 的工具回收耗时与宿主停止/确认分别展示。
 

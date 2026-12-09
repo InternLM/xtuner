@@ -57,7 +57,8 @@ def model_reply():
 
 
 class DirectRunner(Trial):
-    """A minimal real extension using the documented direct-session contract."""
+    """A minimal real extension using the documented direct-session
+    contract."""
 
     def __init__(self, cfg, ctx):
         super().__init__(cfg, ctx)
