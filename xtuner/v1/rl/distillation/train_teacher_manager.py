@@ -29,13 +29,6 @@ from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
 from .config import TrainTeacherManagerConfig
 
 
-_DIST_WORLD: Any | None
-try:
-    from torch.distributed.distributed_c10d import _world as _DIST_WORLD
-except ImportError:  # pragma: no cover - depends on the installed PyTorch internals
-    _DIST_WORLD = None
-
-
 if TYPE_CHECKING:
     from xtuner.v1.rl.loss.base_loss import BaseRLLossContext
     from xtuner.v1.rl.trainer.train_batch import FullPack, TrainBatch
@@ -44,20 +37,6 @@ if TYPE_CHECKING:
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 logger = get_logger()
-
-
-def _registered_process_groups() -> tuple[Any, ...]:
-    """Return PyTorch's registered process groups behind one guarded private
-    seam."""
-    if not dist.is_available() or not dist.is_initialized():
-        return ()
-    pg_map = getattr(_DIST_WORLD, "pg_map", None)
-    if pg_map is None:
-        raise RuntimeError(
-            "Dynamic disk Teacher loading requires PyTorch's internal process-group registry, "
-            "but distributed_c10d._world.pg_map is unavailable in this PyTorch version."
-        )
-    return tuple(pg_map)
 
 
 @dataclass
@@ -139,7 +118,6 @@ class TrainTeacherManager:
             teacher_config.name: teacher_index for teacher_index, teacher_config in enumerate(config.teachers)
         }
         self._teacher_names = [teacher_config.name for teacher_config in config.teachers]
-        self._teacher_process_groups: list[list[Any]] = [[] for _ in config.teachers]
         # Frozen Teacher weights never change, so their FP8 dynamic scales are
         # constant across train steps. Cache them on CPU and reattach after
         # every onload instead of redoing the full amax pass each step.
@@ -160,22 +138,16 @@ class TrainTeacherManager:
         fsdp_cfg = teacher_config.fsdp_cfg
         logger.info(f"[TrainTeacher] load start: teacher={teacher_config.name}, device={device}")
         load_begin = time.monotonic()
-        process_groups_before = self._snapshot_process_groups()
-        try:
-            teacher = build_frozen_model(
-                teacher_config.model_cfg,
-                teacher_config.model_path,
-                fsdp_cfg,
-                target_device=device,
-                load_device=device,
-                # Skip the in-build amax pass when cached scales are available;
-                # ``_onload_fp8_scales`` reattaches them after this build.
-                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
-            )
-        except BaseException:
-            self._destroy_process_groups(self._new_process_groups(process_groups_before))
-            raise
-        self._record_process_groups(teacher_index, process_groups_before)
+        teacher = build_frozen_model(
+            teacher_config.model_cfg,
+            teacher_config.model_path,
+            fsdp_cfg,
+            target_device=device,
+            load_device=device,
+            # Skip the in-build amax pass when cached scales are available;
+            # ``_onload_fp8_scales`` reattaches them after this build.
+            precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
+        )
         logger.info(
             f"[TrainTeacher] load finished: teacher={teacher_config.name}, device={device}, "
             f"elapsed={time.monotonic() - load_begin:.3f}s"
@@ -192,13 +164,7 @@ class TrainTeacherManager:
         self._prefetch_teacher_index = teacher_index
         logger.info(f"[TrainTeacher] prefetch scheduled: teacher={self._teacher_names[teacher_index]}")
         fsdp_cfg = teacher_config.fsdp_cfg
-        process_groups_before = self._snapshot_process_groups()
-        try:
-            model = build_frozen_model_shell(teacher_config.model_cfg, fsdp_cfg)
-        except BaseException:
-            self._destroy_process_groups(self._new_process_groups(process_groups_before))
-            raise
-        self._record_process_groups(teacher_index, process_groups_before)
+        model = build_frozen_model_shell(teacher_config.model_cfg, fsdp_cfg)
         self._prefetch_future = self._prefetch_executor.submit(prepare_frozen_model, model, teacher_config.model_path)
 
     def _take_teacher_prefetch(self, teacher_index: int) -> FrozenModel | None:
@@ -213,7 +179,6 @@ class TrainTeacherManager:
         self._prefetch_teacher_index = None
         teacher_name = self._teacher_names[teacher_index]
         wait_begin = time.monotonic()
-        groups_before_materialize = self._snapshot_process_groups()
         teacher: FrozenModel | None = None
         try:
             model, prepared = future.result()
@@ -227,13 +192,6 @@ class TrainTeacherManager:
                 f"[TrainTeacher] prefetch unavailable, falling back to GPU load: teacher={teacher_name}, "
                 f"wait={time.monotonic() - wait_begin:.3f}s"
             )
-        finally:
-            # Fold process groups created by materialize (FP8 handler setup)
-            # into this teacher's ownership; release all of them when the
-            # prefetch failed or fell back.
-            self._teacher_process_groups[teacher_index].extend(self._new_process_groups(groups_before_materialize))
-            if teacher is None:
-                self._release_teacher_process_groups(teacher_index)
         if teacher is None:
             return None
         logger.info(
@@ -243,7 +201,6 @@ class TrainTeacherManager:
 
     def _finish_teacher_prefetch(self) -> None:
         future = self._prefetch_future
-        teacher_index = self._prefetch_teacher_index
         self._prefetch_future = None
         self._prefetch_teacher_index = None
         if future is not None:
@@ -251,8 +208,6 @@ class TrainTeacherManager:
                 future.result()
             except Exception:
                 pass
-            if teacher_index is not None:
-                self._release_teacher_process_groups(teacher_index)
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=True)
             self._prefetch_executor = None
@@ -630,48 +585,9 @@ class TrainTeacherManager:
         if str(DEVICE) != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
             DEVICE_MODULE.synchronize()
 
-    @staticmethod
-    def _snapshot_process_groups() -> tuple[Any, ...]:
-        """Return process groups registered in this worker, in creation
-        order."""
-        # PyTorch has no public process-group enumeration API. DeviceMesh uses
-        # this registry internally, so taking an identity snapshot around model
-        # construction lets disk Teachers release only the groups they own.
-        return _registered_process_groups()
-
-    def _new_process_groups(self, before: tuple[Any, ...]) -> list[Any]:
-        before_ids = {id(group) for group in before}
-        world_group = dist.group.WORLD if dist.is_available() and dist.is_initialized() else None
-        return [
-            group
-            for group in self._snapshot_process_groups()
-            if id(group) not in before_ids and group is not world_group
-        ]
-
-    def _record_process_groups(self, teacher_index: int, before: tuple[Any, ...]) -> None:
-        groups = self._new_process_groups(before)
-        if self._teacher_process_groups[teacher_index]:
-            self._destroy_process_groups(groups)
-            raise RuntimeError(f"Teacher {teacher_index} still owns process groups from a previous build")
-        self._teacher_process_groups[teacher_index] = groups
-
-    @staticmethod
-    def _destroy_process_groups(groups: list[Any]) -> None:
-        # Every rank builds and drops Teachers in the same order. Preserve the
-        # registry's creation order so NCCL communicators are destroyed in the
-        # same order on every rank.
-        for group in groups:
-            dist.destroy_process_group(group)
-
-    def _release_teacher_process_groups(self, teacher_index: int) -> None:
-        process_groups = self._teacher_process_groups[teacher_index]
-        self._teacher_process_groups[teacher_index] = []
-        self._destroy_process_groups(process_groups)
-
     def _drop_teacher(self, teacher_index: int) -> None:
         self._teachers[teacher_index] = None
         self._synchronize_device()
-        self._release_teacher_process_groups(teacher_index)
         self._empty_device_cache()
 
     def _onload_fp8_scales(self, teacher: FrozenModel, teacher_index: int) -> None:

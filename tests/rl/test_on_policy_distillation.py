@@ -24,9 +24,6 @@ Coverage map (one level per TestClass, one level per test):
   - test_fp8_precompute_skipped_when_scale_cache_exists
   - test_lifecycle_timings_are_recorded_for_every_teacher
   - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
-  - test_disk_teacher_destroys_only_process_groups_created_by_its_build
-  - test_prefetch_take_folds_materialize_process_groups_into_ownership
-  - test_prefetch_fallback_releases_materialize_process_groups
   - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
   - test_disk_teacher_is_dropped_when_compute_fails
 - TestTeacherOutputRegroupAndScatter: sample regrouping, Teacher forward and
@@ -322,7 +319,6 @@ class TestTrainTeacherConfig(unittest.TestCase):
         )
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         manager._teacher_configs = [teacher_config]
-        manager._teacher_process_groups = [[]]
         manager._fp8_scale_cache = [None]
 
         with patch(
@@ -357,7 +353,6 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         ]
         manager._teachers = [None]
         manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
         manager._fp8_scale_cache = [None]
         manager._prefetch_enabled = False
         manager._prefetch_executor = None
@@ -556,97 +551,6 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         first_teacher.to_device.assert_called_once()
         second_teacher.to_device.assert_called_once()
 
-    def test_disk_teacher_destroys_only_process_groups_created_by_its_build(self) -> None:
-        # 行为:disk Teacher 释放时只销毁自己 build 期间新建的进程组。
-        manager = self._make_disk_manager()
-        existing_group = object()
-        teacher_group = object()
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                return_value=MagicMock(),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(existing_group,), (existing_group, teacher_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-
-        destroy.assert_called_once_with([teacher_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
-    def test_prefetch_take_folds_materialize_process_groups_into_ownership(self) -> None:
-        # 行为:prefetch materialize 期间新建的进程组并入 Teacher ownership,
-        # 保留创建顺序,不立即销毁。
-        manager = self._make_disk_manager()
-        prefetched_teacher = MagicMock()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        # shell-time ownership snapshot already recorded `shell_group`;
-        # materialize (FP8 handler/reduce mesh) registers `fp8_group` after it.
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                return_value=prefetched_teacher,
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIs(teacher, prefetched_teacher)
-        destroy.assert_not_called()
-        self.assertEqual(manager._teacher_process_groups[0], [shell_group, fp8_group])
-
-    def test_prefetch_fallback_releases_materialize_process_groups(self) -> None:
-        # 行为:prefetch 回退到同步加载时,shell 与 materialize 创建的进程组
-        # 一并按创建顺序释放。
-        manager = self._make_disk_manager()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                side_effect=NotImplementedError("CPU materialization is not supported for Float8 Teachers"),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIsNone(teacher)
-        destroy.assert_called_once_with([shell_group, fp8_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
     def test_disk_teacher_consumes_cpu_prefetch_and_starts_next(self) -> None:
         # 行为:onload 优先消费 prefetch future,并预取下一个 Teacher。
         manager = self._make_disk_manager()
@@ -757,7 +661,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         manager._teacher_names = [f"teacher_{i}" for i in range(len(teachers))]
         manager._teacher_is_composed = [False] * len(teachers)
         manager._teachers = list(teachers)
-        manager._teacher_process_groups = [[] for _ in teachers]
         manager._fp8_scale_cache = [None for _ in teachers]
         manager._prefetch_enabled = False
         manager._prefetch_executor = None
