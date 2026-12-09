@@ -125,7 +125,6 @@ class TrialContext:
     model: ma.ModelSettings
     rollout_ctl: RolloutControllerProxy
     fail_fast: bool = False
-    producer_model_step: int | None = None
     judger: RemoteJudger | None = None
 
     @observe_phase("model/settle")

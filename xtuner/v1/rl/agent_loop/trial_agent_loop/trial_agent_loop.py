@@ -49,10 +49,7 @@ from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, releas
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
-from .error_handling import (
-    PRODUCER_MODEL_STEP_FIELD,
-    record_production_exception,
-)
+from .error_handling import record_production_exception
 from .trial.execution import execute_trial
 
 
@@ -188,7 +185,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 ),
                 rollout_ctl=self.rollout_ctl,
                 fail_fast=self.config.fail_fast,
-                producer_model_step=rollout_state.extra_fields.get(PRODUCER_MODEL_STEP_FIELD),
                 judger=(
                     RemoteJudger(self.judger.actor, self.judger.get_judger_name())
                     if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
