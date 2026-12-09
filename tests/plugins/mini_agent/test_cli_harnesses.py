@@ -1,4 +1,5 @@
-"""Installed CLI programs call a real bridge; only their external model is replaced."""
+"""Installed CLI programs call a real bridge; only their external model is
+replaced."""
 
 import asyncio
 import json

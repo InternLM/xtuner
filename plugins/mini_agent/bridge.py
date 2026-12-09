@@ -55,7 +55,8 @@ _SAMPLING_FIELDS = {
 
 
 def apply_template(body: JsonObject, template: dict, protocol: str) -> Failure | None:
-    """Translate explicit experiment options without leaking Chat fields into Messages."""
+    """Translate explicit experiment options without leaking Chat fields into
+    Messages."""
     if protocol != "anthropic":
         if template:
             body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), **template}
