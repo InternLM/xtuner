@@ -76,9 +76,6 @@ class _FakeManager:
     async def prepare_sync(self, checkpoint_due):
         self.calls.append(("prepare_sync", checkpoint_due))
 
-    async def close(self):
-        self.calls.append("close")
-
     async def pause_produce(self):
         self.calls.append("pause_produce")
         return 0.25
@@ -290,6 +287,22 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             self.assertEqual(json.load(f), {"cur_step": 1})
         self.assertIn(("continue_produce", 1), manager.calls)
         self.assertEqual(trainer._cur_step, 1)
+
+    def test_fit_does_not_publish_weights_after_rollout_offload_fails(self):
+        manager = _FakeManager([ProduceBatchResult(rollout_states=[[make_train_state()]])])
+        trainer = self._make_trainer(manager)
+        trainer.rollout_controller.offload.remote = MagicMock(side_effect=RuntimeError("rollout offload failed"))
+
+        with (
+            patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj),
+            self.assertRaisesRegex(RuntimeError, "rollout offload failed"),
+        ):
+            trainer.fit()
+
+        trainer.rollout_controller.onload_weights.remote.assert_not_called()
+        trainer.train_controller.weight_update.assert_not_called()
+        self.assertNotIn(("continue_produce", 1), manager.calls)
+        self.assertEqual(trainer._cur_step, 0)
 
     def test_fit_retries_same_step_after_empty_expired_skip(self):
         # 验证空 expired batch 只同步上一版模型，不推进 train_step，并重试同一步。
