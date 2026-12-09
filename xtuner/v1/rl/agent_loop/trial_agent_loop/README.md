@@ -74,6 +74,8 @@ result = await cfg.build(ctx).run()  # ctx.task=task；示例配置见测试。
 | `run_agent(workspace, instruction, *, outputs=())` | `AgentResult(report, artifacts)`；先停工具、结算模型，再快照相对路径；空文件合法，缺文件失败 |
 | `verify(resource, *, command, outputs, workspace=None, services={}, inputs=None)` | `GradeEvidence(return_code, files, input_sha256)`；对选定 handle 运行一个 grader job，inputs 是宿主 bytes |
 
+在 `prepare[name]` 中，`workspace` 是必填键。显式路径在无 setup 时须已存在，`null` 则通过 OpenSandbox 探测镜像原生 cwd，并按本箱 ID 缓存。解析后的绝对路径同时用于 Agent 工具和 `WORKSPACE` 引用。EnvGateway 需要显式路径，原生 cwd 与 `tool_user` 组合会在任何递归授权前被拒绝。`verify` 和 `start_service` 的 `workspace=None` 仍表示该命令没有绑定工作区。
+
 设置 `tool_user` 的 Agent 在上传请求前创建 0700 私有控制目录，并以受限工具用户验证工作区及已有 Git 元数据可写。镜像中用溢出 UID/GID 表示的条目不会阻断其余授权，工作区根或普通条目的授权失败仍返回 `WORKER_SETUP_FAILED`。
 
 宿主 `release(name) -> Failure | None` 与退出共用同一资源账本；OpenSandbox 只有 GET 404 才记成功。显式屏障失败停止后续阶段，最终追删不能补发被拒绝的分数。`require_clean_exit=True` 还要求完整根回执；默认 False 保持旧任务语义。根 `cleanup.json` 唯一，`released_resources` 保留逻辑名、真实 ID、确认时间、来源 explicit/close 与确认方式。TTL 可证明 SID 隔离，不能证明已删除。创建、释放、根清理与重复取消均等待原操作，不重放 POST。

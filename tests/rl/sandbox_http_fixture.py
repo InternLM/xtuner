@@ -9,12 +9,13 @@ from aiohttp import web
 
 
 class SandboxPlatform:
-    def __init__(self, root, on_upload=None):
+    def __init__(self, root, on_upload=None, *, native_cwd=None):
         self.root = Path(root)
         self.root.mkdir()
         self.deleted = False
         self.calls = []
         self.on_upload = on_upload
+        self.native_cwd = native_cwd
 
     def path(self, value):
         return re.sub(r"/private(?=/|\s|$)", lambda _: str(self.root / "private"), value)
@@ -42,11 +43,13 @@ class SandboxPlatform:
             return web.Response(body=path.read_bytes()) if path.exists() else web.Response(status=404)
         if request.path.endswith("/command"):
             body = await request.json()
+            cwd = self.path(body["cwd"]) if "cwd" in body else self.native_cwd
+            assert cwd is not None
             process = await asyncio.create_subprocess_exec(
                 "bash",
                 "-c",
                 self.path(body["command"]),
-                cwd=self.path(body["cwd"]),
+                cwd=cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

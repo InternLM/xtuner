@@ -311,18 +311,24 @@ class OpenSandboxClient:
     async def aclose(self) -> None:
         await self.http.aclose()
 
-    async def exec(self, handle: ResourceHandle, command: str, *, cwd: str, timeout: float) -> ExecOutput | Failure:
+    async def exec(
+        self, handle: ResourceHandle, command: str, *, cwd: str | None, timeout: float
+    ) -> ExecOutput | Failure:
         stdout: list[str] = []
         stderr: list[str] = []
         completed = False
         return_code = 0
         try:
             async with asyncio.timeout(timeout):
+                payload: JsonObject = {"command": command}
+                if cwd is not None:
+                    payload["cwd"] = cwd
+                payload["timeout"] = max(1, int(timeout * 1000))
                 async with self.http.stream(
                     "POST",
                     f"{self.base_url}/v1/sandboxes/{handle.id}/proxy/44772/command",
                     headers=self.proxy_headers(handle),
-                    json={"command": command, "cwd": cwd, "timeout": max(1, int(timeout * 1000))},
+                    json=payload,
                     timeout=None,
                 ) as response:
                     response.raise_for_status()
@@ -349,6 +355,18 @@ class OpenSandboxClient:
         if not completed:
             return Failure("COMMAND_UNKNOWN", "command", "missing execd completion event")
         return ExecOutput(return_code, "".join(stdout), "".join(stderr))
+
+    async def native_cwd(self, handle: ResourceHandle, *, timeout: float) -> str | Failure:
+        # 省略 cwd，让 execd 返回镜像原生工作目录。
+        result = await self.exec(handle, "pwd -P", cwd=None, timeout=timeout)
+        if isinstance(result, Failure):
+            return result
+        if result.return_code != 0:
+            return Failure("NATIVE_CWD_FAILED", "setup", result.stderr or f"pwd -P rc={result.return_code}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not lines[0].startswith("/") or "\0" in lines[0]:
+            return Failure("NATIVE_CWD_INVALID", "setup", "expected a single absolute pwd")
+        return lines[0]
 
     async def resolve_endpoint(self, handle: ResourceHandle, port: int, *, timeout: float) -> str | Failure:
         resp = await self._req("GET", f"/v1/sandboxes/{handle.id}/endpoints/{port}", timeout=timeout)
@@ -673,6 +691,11 @@ class EnvGatewayClient:
             return ExecOutput(rc, str(body.get("stdout", "")), str(body.get("stderr", "")))
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("COMMAND_UNKNOWN", "command", type(exc).__name__)
+
+    async def native_cwd(self, handle: ResourceHandle, *, timeout: float) -> Failure:
+        return Failure(
+            "NATIVE_CWD_UNSUPPORTED", "setup", f"EnvGateway requires an explicit workspace for {handle.name}"
+        )
 
     async def upload(self, handle: ResourceHandle, path: str, content: bytes, *, timeout: float) -> Failure | None:
         resp = await self._req(

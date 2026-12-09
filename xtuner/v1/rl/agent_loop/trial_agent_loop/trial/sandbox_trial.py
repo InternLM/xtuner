@@ -276,7 +276,8 @@ class TaskSpec(BaseModel, Generic[OptsT]):
         if any(not name for name in boxes) or not set(uses).issubset(boxes) or not set(prep).issubset(boxes):
             raise ValueError("unknown sandbox reference")
         if agent_box not in prep or any(
-            not x["workspace"] or (x.get("setup") is None and x.get("public_bundle") is not None)
+            (x["workspace"] is not None and not x["workspace"])
+            or (x.get("setup") is None and x.get("public_bundle") is not None)
             for x in prep.values()
         ):
             raise ValueError("invalid or missing workspace preparation")

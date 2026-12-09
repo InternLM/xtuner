@@ -155,6 +155,8 @@ class SandboxRuntime:
             raise ValueError("This backend does not provide native command IDs")
         self._job_type = NativeJob if sandbox_cfg.command_mode == "native" else DetachedJob
         self._creates: dict[str, _CreateEntry] = {}
+        self._native_workspaces: dict[str, str] = {}
+        self._native_workspace_lock = asyncio.Lock()
         self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
         self._jobs: list[Job] = []
         self._close_task: asyncio.Task[None] | None = None
@@ -695,17 +697,41 @@ class SandboxRuntime:
         self,
         resource: ResourceHandle,
         *,
-        workspace: str,
+        workspace: str | None = None,
         public_bundle: str | None = None,
         setup: CommandSpec | None = None,
         services: Mapping[str, str] = {},
     ) -> PreparedWorkspace | Failure:
-        if setup is None:
-            if public_bundle is not None:
-                raise ValueError("setup=None requires public_bundle=None")
+        if setup is None and public_bundle is not None:
+            raise ValueError("setup=None requires public_bundle=None")
+        native = workspace is None
+        if workspace is None:
+            # 镜像原生目录可能是 /，须先拒绝受限工具用户的递归授权策略。
+            if self.tool_user is not None:
+                return Failure("WORKSPACE_ACCESS_POLICY_REQUIRED", "setup", "native cwd requires a permission policy")
+            async with self._native_workspace_lock:
+                workspace = self._native_workspaces.get(resource.id)
+                if workspace is None:
+                    resolved = await self.client.native_cwd(resource, timeout=self.budgets.command or 300.0)
+                    if isinstance(resolved, Failure):
+                        return resolved
+                    workspace = resolved
+                    self._native_workspaces[resource.id] = workspace
+                    if observation := current_observation():
+                        observation.emit(
+                            "workspace_resolved",
+                            resource_name=resource.name,
+                            sandbox_id=resource.id,
+                            requested=None,
+                            resolved=workspace,
+                            source="native",
+                        )
+
+        if setup is None or native:
             ws_err = await self._ensure_workspace_exists(resource, workspace)
             if isinstance(ws_err, Failure):
                 return ws_err
+        if setup is None:
             return PreparedWorkspace(resource, workspace)
 
         job = self._new_job(resource, "setup")
@@ -778,7 +804,7 @@ class SandboxRuntime:
         return GradeEvidence(return_code=rc, files=files, input_sha256=digests)
 
     async def _ensure_workspace_exists(self, resource: ResourceHandle, workspace: str) -> Failure | None:
-        """无 setup 命令时确认任务镜像内已预置目标工作区目录。"""
+        """确认镜像预置或已解析的原生工作区目录。"""
         chk = await self.client.exec(
             resource,
             f"test -d {shlex.quote(workspace)}",

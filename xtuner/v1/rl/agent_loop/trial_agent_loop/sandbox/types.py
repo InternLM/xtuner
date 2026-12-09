@@ -142,7 +142,7 @@ class SandboxResourceInput(TypedDict):
 
 
 class WorkspaceInput(TypedDict):
-    workspace: str
+    workspace: str | None
     public_bundle: NotRequired[str | None]
     setup: NotRequired[CommandSpec | None]
 
