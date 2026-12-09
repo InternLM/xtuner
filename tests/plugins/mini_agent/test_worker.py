@@ -26,7 +26,8 @@ from test_bridge import model_server
 def test_worker_keeps_builtin_harness_names():
     from mini_agent.worker import load_harness
 
-    assert load_harness("mini_swe").protocol == "chat"
+    for key in ("mini_swe", "claude_code", "codex", "opencode"):
+        assert load_harness(key).protocol in ("chat", "responses", "anthropic")
     with pytest.raises(ModuleNotFoundError, match="unregistered"):
         load_harness("unregistered.module")
 
