@@ -27,7 +27,7 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
 from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, DeepseekV41MTPConfig
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig
@@ -46,6 +46,8 @@ EP_SIZE = int(os.environ.get("EP_SIZE", "1"))
 BLOCK = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 # With SP_SIZE > 1 every row is split over that many GPUs (sequence parallelism).
 SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
+ENABLE_MTP = os.environ.get("ENABLE_MTP", "0").lower() in ("1", "true", "yes", "on")
+FREEZE_BACKBONE = os.environ.get("FREEZE_BACKBONE", "0").lower() in ("1", "true", "yes", "on")
 
 model_cfg = DeepseekV41Config(
     vocab_size=129280,
@@ -70,7 +72,7 @@ model_cfg = DeepseekV41Config(
         rms_norm_eps=1e-20,
         rope_theta=10000,
         rope_scaling=DEFAULT_ROPE_SCALING,
-        compress_ratios=[0, 0, 2, 2, 1, 1],
+        compress_ratios=[0, 0, 2, 2, 1, 1] + ([0, 0, 0] if ENABLE_MTP else []),
         compress_rope_theta=160000,
         kv_source_layer_ids=[2, 4],
         index_source_layer_ids=[2, 4, 5],
@@ -112,6 +114,19 @@ model_cfg = DeepseekV41Config(
         tokenizer_path=DEEPSEEK_V41_PATH,
         initializer_range=0.02,
     ),
+    dspark=DeepseekV41MTPConfig(
+        num_layers=3,
+        block_size=5,
+        noise_token_id=128799,
+        target_layer_ids=[3, 4, 5],
+        markov_rank=256,
+        n_routed_experts=8,
+        num_experts_per_tok=3,
+        num_anchors=int(os.environ.get("MTP_NUM_ANCHORS", "4")),
+    )
+    if ENABLE_MTP
+    else None,
+    freeze_backbone=FREEZE_BACKBONE,
     initializer_range=0.02,
 )
 model_cfg.ep_size = EP_SIZE

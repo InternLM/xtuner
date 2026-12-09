@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
 from tqdm import tqdm
-from typing_extensions import overload, override
+from typing_extensions import NotRequired, overload, override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
@@ -152,6 +152,7 @@ class MoELossContextDict(TypedDict):
     z_loss: ZLossContext | None
     mtp: list[BaseLossContext] | None
     mtp_e2e_tv: BaseLossContext | None
+    dspark: NotRequired[BaseLossContext | None]
 
 
 class MoEConfig(TransformerConfig):

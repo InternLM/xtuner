@@ -30,8 +30,10 @@ def tiny_tokenizer():
 
 
 QUANTIZED_WEIGHT = re.compile(
-    r"^layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
-    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))\.weight$"
+    r"^(?:layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
+    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))"
+    r"|mtp\.\d+\.(?:main_proj|attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)"
+    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]))\.weight$"
 )
 
 
@@ -137,34 +139,51 @@ RELEASED_TEXT = {
 }
 
 
-def released_raw(vocab_size, *, with_engram):
-    """A released-style ``config.json`` content, with or without Engram.
+def released_raw(vocab_size, *, with_engram, with_mtp=False):
+    """A released-style ``config.json`` content, with or without Engram and native DSpark MTP.
 
     The text fields sit under ``text_config`` as in the release. The tokenizer loader reads this file
     too, and only the released layout parses with a ``model_type`` it does not know.
     """
     engram = {"engram_layer_ids": [1], "engram_num_embeddings": [113]} if with_engram else {}
+    mtp = (
+        {
+            "compress_ratios": [*RELEASED_TEXT["compress_ratios"], 0, 0, 0],
+            "num_nextn_predict_layers": 3,
+            "dspark_block_size": 5,
+            "dspark_noise_token_id": max(vocab_size - 1, 0),
+            "dspark_target_layer_ids": [3, 4, 5],
+            "dspark_markov_rank": 4,
+            "dspark_n_routed_experts": 2,
+            "dspark_num_experts_per_tok": 2,
+        }
+        if with_mtp
+        else {}
+    )
     return {
         "model_type": "deepseek_v41",
         "pad_token_id": 2,
         "eos_token_id": 1,
-        "text_config": RELEASED_TEXT | {"vocab_size": vocab_size} | engram,
+        "text_config": RELEASED_TEXT | {"vocab_size": vocab_size} | engram | mtp,
     }
 
 
-def unbuilt_parts(experts, *, quantized):
-    """The tensors of a checkpoint that the text backbone does not build: the vision tower, the
-    aligner, the image tokens, the draft module and the image-only router bias."""
+def unbuilt_parts(experts, *, quantized, mtp_experts=None):
+    """The tensors of a checkpoint that the text model does not build: the vision tower, the
+    aligner, the image tokens, any unbuilt draft module, and the image-only router bias."""
     parts = {
         "vision.blocks.0.attn.wo.weight": torch.zeros(8, 8, dtype=torch.bfloat16),
         "aligner.w1.weight": torch.zeros(8, 8, dtype=torch.bfloat16),
         "image_start": torch.zeros(1, dtype=torch.bfloat16),
         "image_end": torch.zeros(1, dtype=torch.bfloat16),
         "image_newline": torch.zeros(1, dtype=torch.bfloat16),
-        "mtp.0.norm.weight": torch.zeros(16, dtype=torch.bfloat16),
-        "mtp.0.ffn.experts.0.w1.weight": torch.zeros(16, 8, dtype=torch.bfloat16),
         "layers.0.ffn.gate.bias_vl": torch.zeros(experts),
     }
+    if mtp_experts is not None:
+        parts["mtp.0.ffn.gate.bias_vl"] = torch.zeros(mtp_experts)
+        return parts
+    parts["mtp.0.norm.weight"] = torch.zeros(16, dtype=torch.bfloat16)
+    parts["mtp.0.ffn.experts.0.w1.weight"] = torch.zeros(16, 8, dtype=torch.bfloat16)
     if quantized:
         parts["mtp.0.ffn.experts.0.w1.weight"] = torch.zeros(16, 8, dtype=torch.int8)
         parts["mtp.0.ffn.experts.0.w1.scale"] = torch.full((16, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
@@ -190,22 +209,29 @@ def released_from_xtuner(model, *, quantized=True):
                 store_released(checkpoint, key, piece)
             else:
                 checkpoint[key] = piece.to(torch.bfloat16).contiguous()
-    checkpoint |= unbuilt_parts(model.config.n_routed_experts, quantized=quantized)
+    mtp_experts = (
+        model.config.dspark.n_routed_experts
+        if getattr(model, "mtp", None) is not None and model.config.dspark is not None
+        else None
+    )
+    checkpoint |= unbuilt_parts(model.config.n_routed_experts, quantized=quantized, mtp_experts=mtp_experts)
     return checkpoint
 
 
-def released_directory(directory, *, vocab_size, with_engram):
+def released_directory(directory, *, vocab_size, with_engram, with_mtp=False):
     """A directory with the ``config.json`` and the tokenizer of a tiny
     released checkpoint."""
     directory.mkdir(parents=True)
-    (directory / "config.json").write_text(json.dumps(released_raw(vocab_size, with_engram=with_engram)))
+    (directory / "config.json").write_text(
+        json.dumps(released_raw(vocab_size, with_engram=with_engram, with_mtp=with_mtp))
+    )
     tiny_tokenizer().save_pretrained(directory)
     return directory
 
 
-def write_checkpoint(checkpoint, directory, *, vocab_size, with_engram):
+def write_checkpoint(checkpoint, directory, *, vocab_size, with_engram, with_mtp=False):
     """Write ``checkpoint`` as a checkpoint directory a model can be loaded
     from."""
-    released_directory(directory, vocab_size=vocab_size, with_engram=with_engram)
+    released_directory(directory, vocab_size=vocab_size, with_engram=with_engram, with_mtp=with_mtp)
     save_file(checkpoint, directory / "model.safetensors")
     return directory
