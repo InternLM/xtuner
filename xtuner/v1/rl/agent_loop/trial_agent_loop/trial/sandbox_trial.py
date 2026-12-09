@@ -11,6 +11,7 @@ from typing import Annotated, Generic, Literal, Mapping
 
 import mini_agent as ma
 from mini_agent import Failure
+from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
@@ -42,6 +43,7 @@ from xtuner.v1.rl.observability.sandbox_http import observe_sandbox_http
 
 
 logger = logging.getLogger(__name__)
+PositiveBytes = Annotated[int, Field(strict=True, gt=0)]
 
 
 class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
@@ -51,6 +53,7 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     harness: ma.HarnessSpec
     decode_grade: GradeDecoder[OptsT] | None = None  # 走默认 run_task 时必填；子类覆写 run_task 时可省略
     max_turns: int | None = 300
+    bridge_max_body_bytes: PositiveBytes = DEFAULT_MAX_REQUEST_BODY_BYTES
     tool_user: str | None = None  # None=免降权直接运行（默认）；安全任务可显式设为 "agent-tools"
     tool_env: dict[str, str] | None = None
     # Capture in the image before any SDK/control variables are injected.
@@ -130,6 +133,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
             tool_env_command=self.cfg.tool_env_command,
             fail_fast_on_worker_crash=self.cfg.fail_fast_on_worker_crash,
             require_clean_exit=self.cfg.require_clean_exit,
+            bridge_max_body_bytes=self.cfg.bridge_max_body_bytes,
         )
         async with sandbox_runtime:
             try:

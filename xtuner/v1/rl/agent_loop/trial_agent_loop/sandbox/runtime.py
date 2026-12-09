@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import mini_agent as ma
 from mini_agent import Failure
+from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
@@ -134,6 +135,7 @@ class SandboxRuntime:
         fail_fast_on_worker_crash: bool = False,
         require_clean_exit: bool = False,
         tool_env_command: Sequence[str] = ("env", "-0"),
+        bridge_max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     ) -> None:
         self.ctx: TrialContext = ctx
         ctx.output_dir.mkdir(parents=True, exist_ok=True)
@@ -146,6 +148,7 @@ class SandboxRuntime:
         self.tool_user: str | None = tool_user
         self.tool_env: dict[str, str] = dict(tool_env)
         self.tool_env_command = tuple(tool_env_command)
+        self.bridge_max_body_bytes = bridge_max_body_bytes
         self.fail_fast_on_worker_crash = fail_fast_on_worker_crash
         self.require_clean_exit = require_clean_exit
         self.cleanup_failure: Failure | None = None
@@ -1281,6 +1284,7 @@ class SandboxRuntime:
             tool_user=self.tool_user,
             tool_env=tool_environment,
             trace_carrier=otel.current_carrier() if current_observation() else {},
+            max_request_body_bytes=self.bridge_max_body_bytes,
         )
         req_path: str = f"{job.directory}/request.json"
         res_path: str = f"{job.directory}/result.json"

@@ -1533,7 +1533,7 @@ def named_task(*, shared=False, service_box=None):
     }
 
 
-async def run_named_trial(tmp_path, data, platform, *, strict=True):
+async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_options):
     from types import SimpleNamespace
 
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
@@ -1559,6 +1559,7 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True):
             harness=HarnessSpec("mini_swe"),
             decode_grade=decode,
             require_clean_exit=strict,
+            **config_options,
         )
         task = TaskInput.from_dict(json.loads(json.dumps(TaskInput(("test", "named"), "solve", data).to_dict())))
         ctx = TrialContext(
@@ -2037,3 +2038,38 @@ esac
             assert requests == []
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, False, 1.0])
+def test_sandbox_trial_rejects_invalid_worker_body_limit(tmp_path, invalid):
+    from pydantic import ValidationError
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
+
+    with pytest.raises(ValidationError, match="bridge_max_body_bytes"):
+        SandboxTrialConfig(
+            sandbox=SandboxConfig(endpoint="http://127.0.0.1", project="test", credential_file=str(tmp_path / "key")),
+            harness=HarnessSpec("mini_swe"),
+            bridge_max_body_bytes=invalid,
+        )
+
+
+@pytest.mark.parametrize("limit", [None, 2 * 1024**2])
+def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
+    from mini_agent import WorkerRequest
+    from named_sandbox_http_fixture import NamedSandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+    platform = NamedSandboxPlatform()
+    options = {} if limit is None else {"bridge_max_body_bytes": limit}
+    result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, **options))
+    assert isinstance(result, TrialResult), result
+    (wire,) = [
+        content
+        for files in platform.files.values()
+        for path, content in files.items()
+        if path.endswith("/request.json")
+    ]
+    request = WorkerRequest.from_json(wire.decode())
+    assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)
