@@ -79,6 +79,7 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
         self.session_server.worker_base_url = str(self.upstream_server.make_url("")).rstrip("/")
         self.session_server.request_timeout = 10.0
         self.session_server.read_bufsize = 2**20
+        self.session_server.client_max_size = 16 * 1024**2
         self.session_server.stop_word = "<eos>"
 
         self.session_server.on_request = AsyncMock(side_effect=lambda body, _fmt, **_kwargs: body)

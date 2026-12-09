@@ -140,7 +140,8 @@ def test_proxy_registers_one_entry_and_health_updates_only_internal_backends(mon
     class Router:
         url = "http://job-router:1234"
 
-        def __init__(self, host):
+        def __init__(self, host, *, client_max_size):
+            assert client_max_size == 2 * 1024**2
             operations.append(("start", host))
 
         def replace_backends(self, urls):
@@ -170,6 +171,7 @@ def test_proxy_registers_one_entry_and_health_updates_only_internal_backends(mon
         routed_proxy_admin_url="admin",
         worker_log_dir=None,
         session_affinity=True,
+        session_http_max_body_bytes=2 * 1024**2,
     )
     manager = proxy_manager.RolloutProxyManager(config)
     manager.replace_registered_session_urls(["http://dp0", "http://dp1"])

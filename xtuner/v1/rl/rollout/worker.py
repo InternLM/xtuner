@@ -16,7 +16,7 @@ import ray
 import requests  # type: ignore[import-untyped]
 from cyclopts import Group, Parameter
 from packaging.version import Version
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from typing_extensions import Annotated
 
@@ -46,6 +46,7 @@ from .constants import ROLLOUT_HTTP_MAX_CONNECTIONS, ROLLOUT_RAY_GENERATE_MAX_CO
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT
 from .rollout_topology import RolloutTopology, ServerLaunchSpec
+from .session_routing import DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
 from .session_server import SessionServerActor
 from .utils import PartialRolloutHandler, merge_incremental_routed_experts, routed_expert_row_count
 
@@ -85,6 +86,9 @@ def get_rollout_worker_base_cls(config: "RolloutConfig") -> type["RolloutWorker"
             f"Rollout backend is not supported: {config.rollout_backend}. "
             "Please set XTUNER_USE_LMDEPLOY or XTUNER_USE_VLLM or XTUNER_USE_SGLANG environment variable."
         )
+
+
+PositiveBytes = Annotated[int, Field(strict=True, gt=0)]
 
 
 class RolloutConfig(BaseModel):
@@ -130,6 +134,8 @@ class RolloutConfig(BaseModel):
         rollout_timeout (float): Timeout duration in seconds for rollout requests. Defaults to 1200.0.
         session_server_timeout (float): Timeout duration in seconds for SessionServer requests forwarded to rollout
             workers. Defaults to 1200.0.
+        session_http_max_body_bytes (int): Maximum inference request body size in bytes for SessionServer
+            and the affinity router. Defaults to 16 MiB.
         context_length (int): Context length for the rollout worker.
         launch_server_method (Literal["ray", "multiprocessing"]): Server launch method. Defaults to "ray".
         system_prompt (Optional[str]): System prompt to guide generation behavior. Defaults to None.
@@ -341,6 +347,10 @@ class RolloutConfig(BaseModel):
             help="Timeout duration (in seconds) for SessionServer requests forwarded to rollout workers.",
         ),
     ] = 1200.0
+    session_http_max_body_bytes: Annotated[
+        PositiveBytes,
+        Parameter(group=infer_group, help="Maximum request body size in bytes for the rollout session HTTP servers."),
+    ] = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
     cross_weight_update_rollout: Annotated[
         CrossWeightUpdateRolloutConfig | None,
         Parameter(
@@ -852,6 +862,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 host=self.host,
                 port=self.session_server_port,
                 request_timeout=self.config.session_server_timeout,
+                client_max_size=self.config.session_http_max_body_bytes,
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,

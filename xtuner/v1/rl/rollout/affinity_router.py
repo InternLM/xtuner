@@ -21,7 +21,12 @@ from aiohttp import web
 
 from xtuner.v1.utils import get_logger
 
-from .session_routing import bind_session_id, split_session_path
+from .session_routing import (
+    DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    bind_session_id,
+    split_session_path,
+    validate_client_max_size,
+)
 
 
 _HOP_HEADERS = {
@@ -55,7 +60,14 @@ class SessionAffinityRouter:
         max_sessions (int): Capacity for live bindings plus retired tombstones.
     """
 
-    def __init__(self, host: str, *, max_sessions: int = 1_000_000):
+    def __init__(
+        self,
+        host: str,
+        *,
+        max_sessions: int = 1_000_000,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.backends: set[str] = set()
         self.bindings: dict[str, str] = {}
         # Tombstones prevent a late retry from starting a second Trial after cleanup.
@@ -218,7 +230,7 @@ class SessionAffinityRouter:
             auto_decompress=False,
             trust_env=False,
         )
-        app = web.Application(client_max_size=16 * 1024**2)
+        app = web.Application(client_max_size=self.client_max_size)
         app.router.add_route("*", "/{path:.*}", self._handle)
         self.runner = web.AppRunner(app, handler_cancellation=True, shutdown_timeout=10, access_log=None)
         await self.runner.setup()

@@ -39,7 +39,12 @@ from .request_gate import (
     SessionRetiredError,
     SettlementReceipt,
 )
-from .session_routing import bind_session_id, split_session_path
+from .session_routing import (
+    DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    bind_session_id,
+    split_session_path,
+    validate_client_max_size,
+)
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -373,6 +378,7 @@ class SessionServer:
         port (int): Port for this session server to listen on.
         request_timeout (float): Total timeout in seconds for forwarding requests to the worker.
         read_bufsize (int): Buffer limit for line reader in ClientSession. Default is 64MB (2**26).
+        client_max_size (int): Maximum incoming request body size in bytes. Defaults to 16 MiB.
         enable_return_routed_experts (bool): Whether the worker collects routing data.
         supports_routed_experts_start_len (bool): Whether the worker accepts routing offsets.
     """
@@ -397,7 +403,10 @@ class SessionServer:
         defer_forward_timeouts: bool = False,
         observation_dir: str | None = None,
         run_id: str | None = None,
+        *,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url.rstrip("/")
         self.observation_dir = observation_dir
         self.run_id = run_id
@@ -750,7 +759,7 @@ class SessionServer:
         if self._site is not None:
             return
 
-        self._app = web.Application()
+        self._app = web.Application(client_max_size=self.client_max_size)
         self._app.router.add_route("*", "/{path:.*}", self._handle_request)
 
         self._runner = web.AppRunner(self._app)
@@ -854,6 +863,9 @@ class SessionServer:
                 "upstream_status": None,
             }
             get_logger().warning("request_connector_error {}", json.dumps(diagnostic))
+            metrics = current_model_request()
+            if metrics is not None:
+                metrics.data.update(http_status=HTTPStatus.BAD_GATEWAY, backend_ended=True)
             raise web.HTTPBadGateway(
                 text=json.dumps(_error_payload(fmt, "Upstream connection failed", HTTPStatus.BAD_GATEWAY)),
                 content_type="application/json",
@@ -1522,7 +1534,10 @@ class SessionServerActor:
         defer_forward_timeouts: bool = False,
         observation_dir: str | None = None,
         run_id: str | None = None,
+        *,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
         self.host = host
@@ -1556,6 +1571,7 @@ class SessionServerActor:
             defer_forward_timeouts=self.defer_forward_timeouts,
             observation_dir=self.observation_dir,
             run_id=self.run_id,
+            client_max_size=self.client_max_size,
         )
         await self.server.start()
         return self.server.url

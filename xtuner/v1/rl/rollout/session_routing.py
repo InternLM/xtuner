@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 
+DEFAULT_SESSION_HTTP_MAX_BODY_BYTES = 16 * 1024**2
+
+
+def validate_client_max_size(value: int) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError("client_max_size must be a positive integer")
+    return value
+
+
 def split_session_path(path: str) -> tuple[str | None, str]:
     path = "/" + path.lstrip("/")
     if not path.startswith("/sessions/"):
