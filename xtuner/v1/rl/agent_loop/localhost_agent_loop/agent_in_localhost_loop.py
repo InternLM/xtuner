@@ -96,7 +96,6 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     mode: Literal["train", "eval"] = "train"
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
-    require_routed_experts: bool = True
     retire_route_on_completion: bool = False
 
     def build_local(
@@ -115,7 +114,6 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
             require_turn_provenance=self.require_turn_provenance,
-            require_routed_experts=self.require_routed_experts,
             retire_route_on_completion=self.retire_route_on_completion,
         )
 
@@ -124,7 +122,6 @@ class AgentInLocalhostLoop(AgentLoop):
     """AgentLoop adapter for localhost_agent_loop runners."""
 
     require_turn_provenance: bool = False
-    require_routed_experts: bool = True
     retire_route_on_completion: bool = False
 
     def __init__(
@@ -138,7 +135,6 @@ class AgentInLocalhostLoop(AgentLoop):
         sample_timeout_s: float | None = None,
         mode: Literal["train", "eval"] = "train",
         require_turn_provenance: bool = False,
-        require_routed_experts: bool = True,
         retire_route_on_completion: bool = False,
     ):
         if hf_checkpoint is None:
@@ -149,7 +145,6 @@ class AgentInLocalhostLoop(AgentLoop):
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
         self.require_turn_provenance = require_turn_provenance
-        self.require_routed_experts = require_routed_experts
         self.retire_route_on_completion = retire_route_on_completion
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:

@@ -87,6 +87,7 @@ class DisaggAgentLoopManagerConfig(BaseModel):
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
         *,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        enable_return_routed_experts: bool = False,
     ) -> DisaggAgentLoopManager:
         tasks = self.tasks if isinstance(self.tasks, list) else [self.tasks]
         if not tasks:
@@ -105,6 +106,7 @@ class DisaggAgentLoopManagerConfig(BaseModel):
                 logger=logger,
                 is_valid_sample_fn=task_cfg.is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=enable_return_routed_experts,
             )
             produce_strategy = task_cfg.produce_strategy_config.build(
                 sync_weights_interval=sync_weights_interval,
