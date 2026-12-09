@@ -175,6 +175,18 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
         self.session_server.on_request.assert_not_awaited()
         self.session_server.on_response.assert_not_awaited()
 
+    async def test_models_preserve_query_on_plain_and_session_urls(self):
+        for path in ("/v1/models", "/sessions/query-session/v1/models"):
+            with self.subTest(path=path):
+                response = await self.proxy_client.get(path + "?tag=a&tag=b")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(await response.read(), self.upstream_body)
+                call = self.upstream_calls[-1]
+                self.assertEqual(
+                    (call["method"], call["path"], call["query"], call["body"]),
+                    ("GET", "/v1/models", "tag=a&tag=b", b""),
+                )
+
     async def test_start_registers_handle_request_directly(self):
         self.session_server.host = "127.0.0.1"
         self.session_server.port = 0
@@ -221,10 +233,13 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
     async def test_non_generation_object_without_session_id_preserves_body_bytes(self):
         body = b' { "stream": false, "value": [1, 2] } '
 
-        response = await self.proxy_client.post("/future", data=body, headers={"Content-Type": "application/json"})
+        response = await self.proxy_client.post(
+            "/v1/messages/count_tokens?beta=true", data=body, headers={"Content-Type": "application/json"}
+        )
 
         self.assertEqual(response.status, 200)
         self.assertEqual(self.upstream_calls[0]["body"], body)
+        self.assertEqual(self.upstream_calls[0]["query"], "beta=true")
         self.session_server.on_request.assert_not_awaited()
         self.session_server.on_response.assert_not_awaited()
 

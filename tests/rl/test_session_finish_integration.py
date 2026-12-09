@@ -200,7 +200,7 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
         calls = []
 
         async def backend(request):
-            calls.append((request.path, await request.json()))
+            calls.append((request.path, await request.json(), request.query_string))
             return web.json_response(
                 {
                     "id": "backend-id",
@@ -235,7 +235,7 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
                     )
                     assert mismatch.status == 400
                     assert calls == []
-                    response = await client.post(base + f"/sessions/{sid}/v1/chat/completions", json=body)
+                    response = await client.post(base + f"/sessions/{sid}/v1/chat/completions?tag=a&tag=b", json=body)
                     assert response.status == 200, await response.text()
                     reply = await response.json()
                     trace = await get_store().export_training_trace.remote(
@@ -244,6 +244,7 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
                     assert trace["response_ids"] == [2]
                     assert calls[0][0] == "/v1/chat/completions"
                     assert "session_id" not in calls[0][1]
+                    assert calls[0][2] == "tag=a&tag=b"
                     await actor.finish_agent_session.remote(sid, 1)
                     late = await client.post(base + f"/sessions/{sid}/v1/chat/completions", json=body)
                     assert late.status == 410

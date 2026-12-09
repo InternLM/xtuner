@@ -771,18 +771,19 @@ class SessionServer:
     async def _handle_request(self, request: web.Request) -> web.Response:
         """Admit generation requests behind the gate; forward everything else
         directly."""
+        bound_body: dict[str, object] | None = None
         try:
             path_session, path = split_session_path(request.path)
-            request["xtuner_path"] = path.lstrip("/")
+            path = path.lstrip("/")
             if path_session is not None and request.method == "POST":
-                request["xtuner_body"] = bind_session_id(await request.json(), path_session)
+                bound_body = bind_session_id(await request.json(), path_session)
         except (ValueError, UnicodeDecodeError) as exc:
             return web.json_response({"error": {"message": str(exc)}}, status=400)
         if self.request_gate is None or not _is_generation_endpoint(request.method, path):
-            return await self._forward_request(request)
+            return await self._forward_request(request, path=path, bound_body=bound_body)
         fmt = _detect_format(path)
         try:
-            body = request["xtuner_body"] if "xtuner_body" in request else await request.json()
+            body = bound_body if bound_body is not None else await request.json()
         except (ValueError, UnicodeDecodeError):
             return web.json_response(_error_payload(fmt, "Invalid generation JSON", 400), status=400)
         # TODO(stream-support): Stream mode is currently rejected, but a streamed response can still be a complete
@@ -812,7 +813,7 @@ class SessionServer:
                 async with self.request_gate.request(str(body["session_id"])) as lease:
                     if metrics is not None:
                         metrics.admitted(lease.request_id, lease.model_step)
-                    response = await self._forward_request(request, lease=lease)
+                    response = await self._forward_request(request, path=path, bound_body=bound_body, lease=lease)
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
                     return response
@@ -869,17 +870,23 @@ class SessionServer:
                 )
             raise
 
-    async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
+    async def _forward_request(
+        self,
+        request: web.Request,
+        *,
+        path: str,
+        bound_body: dict[str, object] | None,
+        lease: RequestLease | None = None,
+    ) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
         request_start = time.perf_counter()
         prepare_s = forward_s = trace_s = 0.0
 
-        req_path = request.get("xtuner_path", request.match_info["path"])
-        is_generation_endpoint = _is_generation_endpoint(request.method, req_path)
-        fmt = _detect_format(req_path)
+        is_generation_endpoint = _is_generation_endpoint(request.method, path)
+        fmt = _detect_format(path)
 
         # Reject /v1/responses outright — upstream worker doesn't implement it.
-        if req_path.endswith("/responses") or "/v1/responses" in req_path:
+        if path.endswith("/responses") or "/v1/responses" in path:
             return web.json_response(
                 _error_payload(
                     fmt,
@@ -890,10 +897,8 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        # Read the request body
-        request_body = (
-            json.dumps(request["xtuner_body"]).encode() if "xtuner_body" in request else await request.read()
-        )
+        # 只有 URL 已绑定 SID 的请求需要重新编码，其他请求沿用原始字节。
+        request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
         request_data = None
         orig_req_body: Optional[dict] = None
         trace_enabled = False
@@ -970,7 +975,7 @@ class SessionServer:
             forward_headers["anthropic-version"] = "2023-06-01"
 
         # Path is forwarded verbatim — each endpoint keeps its native shape.
-        target_url = f"{self.worker_base_url}/{req_path.lstrip('/')}"
+        target_url = f"{self.worker_base_url}/{path}"
         if request.query_string:
             target_url += f"?{request.query_string}"
 

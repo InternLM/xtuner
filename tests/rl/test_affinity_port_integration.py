@@ -28,10 +28,10 @@ def test_router_preserves_native_request_gate_versions():
                 server.request_gate = gate
                 gates.append(gate)
 
-                async def forward(request, lease, rank=rank):
+                async def forward(request, *, path, bound_body, lease, rank=rank):
                     # Only the model/trace forwarder is mocked. Production router,
                     # SessionServer dispatch and RequestGate all run over real HTTP.
-                    body = await request.json()
+                    body = bound_body if bound_body is not None else await request.json()
                     calls.append((body["session_id"], rank, lease.model_step, lease.request_id))
                     lease.settlement = SettlementReceipt(backend_ended=True, outcome="trace_committed")
                     return web.json_response(
