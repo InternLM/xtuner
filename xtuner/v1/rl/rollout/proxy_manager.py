@@ -29,6 +29,17 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
     _PROBE_MAX_TOKENS = 1024
 
     def __init__(self, config: "RolloutConfig"):
+        # 缺 URL 直接拒绝：旧域名兜底会让漏传 env 的作业静默注册到错误 proxy。
+        missing = [
+            f"{field} (e.g. from {env})"
+            for field, env, url in (
+                ("routed_proxy_url", "ROLLOUT_PROXY_URL", config.routed_proxy_url),
+                ("routed_proxy_admin_url", "ROLLOUT_PROXY_ADMIN_URL", config.routed_proxy_admin_url),
+            )
+            if not url
+        ]
+        if missing:
+            raise ValueError(f"RolloutConfig must set {', '.join(missing)} when enable_proxy=True.")
         self._cross_weight_update_rollout = config.cross_weight_update_rollout is not None
         self._model_name = config.model_name
         self._routed_proxy_url = config.routed_proxy_url

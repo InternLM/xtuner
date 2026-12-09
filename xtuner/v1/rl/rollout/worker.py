@@ -503,16 +503,22 @@ class RolloutConfig(BaseModel):
         str,
         Parameter(
             group=infer_group,
-            help="Routed API proxy base URL used to validate proxy chat completions after registration.",
+            help=(
+                "Routed API proxy base URL used to validate proxy chat completions after registration. "
+                "Required when enable_proxy=True; pass the deployment's URL, e.g. from ROLLOUT_PROXY_URL."
+            ),
         ),
-    ] = "http://s-20260104203038-22bhb.ailab-evalservice.pjh-service.org.cn"
+    ] = ""
     routed_proxy_admin_url: Annotated[
         str,
         Parameter(
             group=infer_group,
-            help="Routed API proxy admin base URL used for model registration and deletion.",
+            help=(
+                "Routed API proxy admin base URL used for model registration and deletion. "
+                "Required when enable_proxy=True; pass the deployment's URL, e.g. from ROLLOUT_PROXY_ADMIN_URL."
+            ),
         ),
-    ] = "http://s-20260104203038-22bhb-decode.ailab-evalservice.svc:4000"
+    ] = ""
 
     @property
     def rollout_backend(self) -> str:

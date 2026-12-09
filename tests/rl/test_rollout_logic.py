@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
+import pytest
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop import AgentLoopConfig
@@ -506,16 +507,26 @@ class TestRolloutProxyManager(unittest.TestCase):
     _ROUTED_PROXY_URL = "http://routed-proxy"
     _ROUTED_PROXY_ADMIN_URL = "http://routed-proxy-admin"
 
-    def _build_manager(self):
+    def _build_manager(self, *, routed_proxy_url=None, routed_proxy_admin_url=None):
         config = SimpleNamespace(
             model_name="test-model",
-            routed_proxy_url=self._ROUTED_PROXY_URL,
-            routed_proxy_admin_url=self._ROUTED_PROXY_ADMIN_URL,
+            routed_proxy_url=self._ROUTED_PROXY_URL if routed_proxy_url is None else routed_proxy_url,
+            routed_proxy_admin_url=(
+                self._ROUTED_PROXY_ADMIN_URL if routed_proxy_admin_url is None else routed_proxy_admin_url
+            ),
             worker_log_dir=None,
             cross_weight_update_rollout=None,
             session_affinity=False,
         )
         return RolloutProxyManager(config)
+
+    def test_missing_proxy_urls_raise_instead_of_falling_back_to_stale_domain(self):
+        # 漏传 ROLLOUT_PROXY_URL / ROLLOUT_PROXY_ADMIN_URL 时不再兜底旧 evalservice 域名，
+        # 构造即报错并指明缺哪个 env。
+        with pytest.raises(ValueError, match=r"routed_proxy_url \(e.g. from ROLLOUT_PROXY_URL\)"):
+            self._build_manager(routed_proxy_url="")
+        with pytest.raises(ValueError, match=r"routed_proxy_admin_url \(e.g. from ROLLOUT_PROXY_ADMIN_URL\)"):
+            self._build_manager(routed_proxy_admin_url="")
 
     def test_replace_registered_session_urls_replaces_proxy_registrations(self):
         manager = self._build_manager()
