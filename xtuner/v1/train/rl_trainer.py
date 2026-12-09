@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
-from typing import Any, List, cast
+from typing import TYPE_CHECKING, Any, List, cast
 
 import ray
 import torch
@@ -610,6 +610,10 @@ class BaseRLTrainer:
     _debug_train_files: dict[int, Path]
     _distillation: DistillationTrainerAdapter
     _distillation_config: DistillationConfig | None
+
+    if TYPE_CHECKING:
+
+        async def _fit(self) -> None: ...
 
     async def _fit_and_shutdown_rollout(self) -> None:
         try:
