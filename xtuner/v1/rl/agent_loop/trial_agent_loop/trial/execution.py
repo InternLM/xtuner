@@ -84,9 +84,10 @@ def run_trial(
         # cooperative KeyboardInterrupt cancellation while its loop is idle.
         wake()
         try:
-            obs = Observation.from_dict(observation) if observation else None
             with (
-                obs.activate(role="trial", parent_carrier=observation.get("carrier")) if obs else nullcontext()
+                Observation.from_dict(observation).activate(role="trial", parent_carrier=observation.get("carrier"))
+                if observation
+                else nullcontext()
             ) as active:
                 if active:
                     active.emit(

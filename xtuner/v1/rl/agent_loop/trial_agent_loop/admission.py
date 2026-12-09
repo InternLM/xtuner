@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import floor, isfinite
+from typing import cast
 
 
 @dataclass(frozen=True)
@@ -53,10 +54,13 @@ class AdaptiveConcurrencyGate:
         self.context = dict(context or {})
         self.logger = logging.getLogger(__name__)
         self.limit, self.n, self.waiters = (0 if probe else 1), 0, 0
+        self.credit: int | None
         self.mode, self.credit = ("cold", 0) if probe else ("passive", None)
         self.next_tick = self.cool_until = 0.0
-        self.last_stamp = self.last_raw = self.last_k = None
-        self.last_free = None
+        self.last_stamp: float | None = None
+        self.last_raw: int | None = None
+        self.last_k: int | None = None
+        self.last_free: tuple[float, float, float] | None = None
         self.observed_zero = False
         self.unseen: set[Ticket] = set()
         self.polling = self.success = False
@@ -106,7 +110,9 @@ class AdaptiveConcurrencyGate:
         if snapshot.at == self.last_stamp:
             self.control("quota", self.limit, "same_snapshot")
             return
-        raw = min(floor(f / d) for f, d in zip(snapshot.free, self.cost))
+        # 只有构造时已验证成本的探测器才会交付水位。
+        cost = cast(tuple[float, float, int], self.cost)
+        raw = min(floor(f / d) for f, d in zip(snapshot.free, cost))
         k = min(raw, self.last_raw or 0) if snapshot.hbox else raw
         if raw == 0 or k > 0:
             self.observed_zero = raw == 0
@@ -116,7 +122,8 @@ class AdaptiveConcurrencyGate:
             t for t in self.unseen if (t.ended is None or t.ended > cut) and t.started > cut - self.unseen_ttl_s
         }
         eligible = sorted((t for t in self.unseen if t.started <= cut), key=lambda t: t.started)
-        fall = max(0, self.last_k - raw) if self.last_raw is not None else 0
+        # 合法水位同时记录 raw 与 k，比较时使用同一份水位。
+        fall = max(0, cast(int, self.last_k) - raw) if self.last_raw is not None else 0
         self.unseen.difference_update(eligible[:fall])
         self.last_stamp, self.last_raw, self.last_k = snapshot.at, raw, k
         self.last_free = snapshot.free

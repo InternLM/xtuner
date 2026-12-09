@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from time import time
 from types import TracebackType
-from typing import Any, Literal, Mapping, Sequence, TypeAlias
+from typing import Any, Literal, Mapping, Sequence, TypeAlias, cast
 from uuid import uuid4
 
 import mini_agent as ma
@@ -307,11 +307,12 @@ class SandboxRuntime:
             if self._close_task is not None:
                 return Failure("RESOURCE_RELEASE_UNCONFIRMED", "release", f"runtime closing: {name}")
             entry.release_task = asyncio.Task(self._release_one(entry), loop=asyncio.get_running_loop())
-        outcome, wait_cancel = await finish_owned(entry.release_task)
+        release_result = await finish_owned(entry.release_task)
+        outcome, wait_cancel = release_result
         errors = [error for error in (wait_cancel, outcome) if isinstance(error, BaseException)]
         if errors:
             raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox release", errors)
-        return outcome
+        return cast(Failure | None, outcome)
 
     async def _release_one(self, entry: _CreateEntry) -> Failure | None:
         loop = asyncio.get_running_loop()
@@ -343,7 +344,8 @@ class SandboxRuntime:
                 self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
                     self.client.delete(sandbox_id, timeout=deadline - loop.time()), loop=loop
                 )
-            outcome, delete_cancel = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            delete_result = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            outcome, delete_cancel = delete_result
             if delete_cancel is not None:
                 errors.append(delete_cancel)
             if outcome is None:
@@ -380,7 +382,8 @@ class SandboxRuntime:
         execution_error, execution_cancel = find_error_execution(body_error)
         if self._close_task is None:
             self._close_task = asyncio.Task(self.cleanup_sandbox_runtime(), loop=asyncio.get_running_loop())
-        cleanup_outcome, wait_cancel = await finish_owned(self._close_task)
+        cleanup_result = await finish_owned(self._close_task)
+        cleanup_outcome, wait_cancel = cleanup_result
         resolve_result_sandbox_exit(execution_error, execution_cancel, cleanup_outcome, wait_cancel)
 
     @observe_phase("sandbox/cleanup")
@@ -492,7 +495,8 @@ class SandboxRuntime:
         try:
             previous = self._delete_tasks_by_id.get(sandbox_id)
             if previous is not None:
-                outcome, wait_cancel = await finish_owned(previous)
+                previous_result = await finish_owned(previous)
+                outcome, wait_cancel = previous_result
                 if wait_cancel is not None:
                     operation_errors.append((f"delete/wait/{sandbox_id}", wait_cancel))
                 if isinstance(outcome, BaseException):
@@ -507,7 +511,8 @@ class SandboxRuntime:
             self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
                 self.client.delete(sandbox_id, timeout=seconds_left), loop=loop
             )
-            outcome, wait_cancel = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            delete_result = await finish_owned(self._delete_tasks_by_id[sandbox_id])
+            outcome, wait_cancel = delete_result
             if wait_cancel is not None:
                 operation_errors.append((f"delete/wait/{sandbox_id}", wait_cancel))
             if isinstance(outcome, BaseException):
@@ -1519,7 +1524,7 @@ def validate_file_bindings(sources, targets=(), command: CommandSpec | None = No
     if command is None:
         raise ValueError("a grader command is required for input destinations")
     static_files = set(command["files"])
-    static_dirs = set()
+    static_dirs: set[str] = set()
     if command["bundle"] is not None:
         with tarfile.open(command["bundle"]) as bundle:
             for member in bundle:

@@ -20,9 +20,12 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime, validate_file_bindings
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentStageInput,
+    CommandSpec,
     GradeDecoder,
     NetworkPolicy,
     OptsT,
+    PreparedWorkspace,
+    ResourceHandle,
     SandboxConfig,
     SandboxResourceInput,
     ServiceInput,
@@ -75,17 +78,17 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     quota_tenant: str | None = Field(default=None, min_length=1)
 
     def build_admission_gate(self, max_samples: int) -> AdaptiveConcurrencyGate | None:
-        if self.admission_peak is None:
+        peak = self.admission_peak
+        if peak is None:
             return None
-        can_probe = (
-            self.sandbox.backend == "opensandbox"
-            and self.admission_peak != "passive"
-            and (self.sandbox.platform == "dbox" or self.quota_tenant is not None)
+        can_probe = self.sandbox.backend == "opensandbox" and (
+            self.sandbox.platform == "dbox" or self.quota_tenant is not None
         )
+        cost = peak if can_probe and peak != "passive" else None
         return AdaptiveConcurrencyGate(
             max_samples,
-            cost=self.admission_peak if can_probe else None,
-            probe=partial(read_project_quota, self.sandbox, self.quota_tenant) if can_probe else None,
+            cost=cost,
+            probe=partial(read_project_quota, self.sandbox, self.quota_tenant) if cost is not None else None,
             context={
                 "backend": self.sandbox.backend,
                 "platform": self.sandbox.platform,
@@ -191,7 +194,8 @@ class SandboxTrial(Trial, Generic[OptsT]):
         spec = self._spec = TaskSpec.model_validate(task.data)
         spec.validate_references(self.cfg.sandbox.backend, self.ctx.model.url)
         spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.require_clean_exit)
-        self._opened, self._services = {}, {}
+        self._opened: dict[str, tuple[ResourceHandle, PreparedWorkspace | None]] = {}
+        self._services: dict[str, str] = {}
         services = self._services
 
         for svc in spec.services:
@@ -287,7 +291,8 @@ class TaskSpec(BaseModel, Generic[OptsT]):
             for x in prep.values()
         ):
             raise ValueError("invalid or missing workspace preparation")
-        ports, service_names = {name: set() for name in boxes}, set()
+        ports: dict[str, set[int]] = {name: set() for name in boxes}
+        service_names: set[str] = set()
         for svc in self.services:
             name, box, port = svc["name"], svc["sandbox"], svc["port"]
             if not name or name in service_names or not 0 < port <= 65535 or not svc["ready"]:
@@ -296,25 +301,29 @@ class TaskSpec(BaseModel, Generic[OptsT]):
                 raise ValueError(f"multiple listeners on {box}:{port}")
             service_names.add(name)
             ports[box].add(port)
-        for name, box in boxes.items():
-            if not box["image"]:
+        for name, resource in boxes.items():
+            if not resource["image"]:
                 raise ValueError(f"missing image: {name}")
-            if box.get("resources") is not None:
-                ResourceSpec(**box["resources"])
-            if "network_policy" in box:
+            resources = resource.get("resources")
+            if resources is not None:
+                ResourceSpec(**resources)
+            if "network_policy" in resource:
                 if backend != "opensandbox":
                     raise ValueError("create-time network policy requires OpenSandbox")
-                NetworkPolicy.resolve(box["network_policy"], model_url)
+                NetworkPolicy.resolve(resource["network_policy"], model_url)
 
         # Check command references in the same fixed order as execution. A workspace is prepared once.
         ready, prepared = set(), set()
-        stages = [(s["sandbox"], s["command"], s["name"]) for s in self.services]
+        stages: list[tuple[str, CommandSpec | None, str | None]] = [
+            (s["sandbox"], s["command"], s["name"]) for s in self.services
+        ]
         stages.extend([(agent_box, None, None), (grade_box, self.verify["command"], None)])
         for box, command, service in stages:
             ws = prep.get(box)
-            checks = []
-            if box not in prepared and ws is not None and ws.get("setup") is not None:
-                checks.append((ws["setup"], ws.get("public_bundle") is not None))
+            setup = ws.get("setup") if ws is not None else None
+            checks: list[tuple[CommandSpec, bool]] = []
+            if box not in prepared and ws is not None and setup is not None:
+                checks.append((setup, ws.get("public_bundle") is not None))
             prepared.add(box)
             if command is not None:
                 checks.append((command, False))

@@ -1,5 +1,7 @@
 #! /usr/bin/bash
 set -e
 
-export PYTHONPATH=$(dirname $0)/..
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+export PYTHONPATH="$repo_root:$repo_root/plugins"
+export MYPYPATH="$repo_root/plugins"
 mypy --package xtuner.v1

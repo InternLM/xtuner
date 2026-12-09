@@ -7,10 +7,10 @@ import base64
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import ceil, isfinite
 from pathlib import Path
-from typing import Callable, Mapping, Sequence, TypeAlias
+from typing import Callable, Mapping, Sequence, TypeAlias, cast
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -78,7 +78,7 @@ async def read_project_quota(sandbox_cfg: SandboxConfig, quota_tenant: str | Non
             at = started
         else:
             dt = datetime.fromisoformat(stamp)
-            if dt.tzinfo is None or dt.utcoffset().total_seconds() != 0:
+            if dt.utcoffset() != timedelta(0):
                 raise QuotaUnavailable("invalid_timestamp")
             at = dt.timestamp()
         if not 0 <= datetime.now(timezone.utc).timestamp() - at <= 90:
@@ -165,12 +165,13 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
     if type(running) is not bool or (rc is not None and type(rc) is not int):
         record_command_status(sandbox_id, command_id, "invalid_status", status)
         raise ValueError("invalid command status")
-    if not running and rc is None:
-        record_command_status(sandbox_id, command_id, "not_running_without_exit_code", status)
-    elif not running and rc < 0:
-        # Preserve provider timing for unexplained worker exits such
-        # as -1; the original value still reaches the job owner.
-        record_command_status(sandbox_id, command_id, "negative_exit_code", status)
+    if not running:
+        if rc is None:
+            record_command_status(sandbox_id, command_id, "not_running_without_exit_code", status)
+        elif rc < 0:
+            # Preserve provider timing for unexplained worker exits such
+            # as -1; the original value still reaches the job owner.
+            record_command_status(sandbox_id, command_id, "negative_exit_code", status)
     return {"running": running, "return_code": rc}
 
 
@@ -345,13 +346,13 @@ class OpenSandboxClient:
                             continue
                         kind = event["type"]
                         if kind == "stdout":
-                            stdout.append(event["text"])
+                            stdout.append(cast(str, event["text"]))
                         elif kind == "stderr":
-                            stderr.append(event["text"])
+                            stderr.append(cast(str, event["text"]))
                         elif kind == "error":
                             # execd's error event is terminal by itself and uses wire
                             # aliases, not the SDK object's normalized names.
-                            return_code = int(event["error"]["evalue"])
+                            return_code = int(cast(dict[str, str | int], event["error"])["evalue"])
                             completed = True
                         elif kind == "execution_complete":
                             completed = True
@@ -507,11 +508,12 @@ class HBoxClient(OpenSandboxClient):
         if isinstance(info, Failure):
             return info
         status = info.get("status")
-        if not isinstance(status, dict) or not isinstance(status.get("state"), str):
+        state = status.get("state") if isinstance(status, dict) else None
+        if not isinstance(state, str):
             return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "status.state must be str")
         if sandbox_id not in self._access_tokens:
             return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "create response missing accessToken")
-        return {**info, "state": status["state"].lower()}
+        return {**info, "state": state.lower()}
 
 
 class EnvGatewayClient:
@@ -787,8 +789,9 @@ class OpenSandboxCommands:
                         event = decode_execd_event(line)
                         if event is None:
                             continue
-                        if event["type"] == "init" and isinstance(event.get("text"), str) and event["text"]:
-                            return event["text"]
+                        command_id = event.get("text")
+                        if event["type"] == "init" and isinstance(command_id, str) and command_id:
+                            return command_id
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
             return Failure("JOB_LAUNCH", "launch", type(exc).__name__)
         return Failure("JOB_LAUNCH", "launch", "missing native command ID")
