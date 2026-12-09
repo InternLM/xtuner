@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from functools import partial
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -18,16 +18,22 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from .schemas import AgentRolloutItem
 
 
-async def _run_local(item: AgentRolloutItem) -> AgentRolloutItem:
+if TYPE_CHECKING:
+    from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+
+
+async def _run_local(item: AgentRolloutItem, *, rollout_ctl: RolloutControllerProxy | None = None) -> AgentRolloutItem:
     from .agent_in_sandbox_loop import _resolve_runner
 
     runner = _resolve_runner(item.pipeline, str(item.uid))
     if runner is None:
         raise ValueError("AgentRolloutItem.pipeline is required.")
-    return await runner.run(item)
+    if rollout_ctl is None:
+        return await runner.run(item)
+    return await runner.run(item, finish_model_session=partial(rollout_ctl.finish_agent_session.remote, str(item.uid)))
 
 
-def _execute_item(item_data: dict) -> dict:
+def _execute_item(item_data: dict, rollout_ctl: RolloutControllerProxy | None = None) -> dict:
     # A synchronous Ray task occupies one worker while asyncio.run gives this
     # invocation its own event loop. Construct all stateful clients in that loop.
     item = AgentRolloutItem.model_validate(item_data)
@@ -44,7 +50,7 @@ def _execute_item(item_data: dict) -> dict:
         # waiting indefinitely in select otherwise cannot service that signal.
         wake()
         try:
-            return await _run_local(item)
+            return await _run_local(item, rollout_ctl=rollout_ctl)
         finally:
             wakeup.cancel()
 
@@ -78,7 +84,9 @@ async def _await_terminal(ref) -> dict:
         raise
 
 
-async def _run_ray(item: AgentRolloutItem, *, num_cpus: float) -> AgentRolloutItem:
+async def _run_ray(
+    item: AgentRolloutItem, *, num_cpus: float, rollout_ctl: RolloutControllerProxy | None = None
+) -> AgentRolloutItem:
     if not isinstance(item.pipeline, (str, dict)):
         raise TypeError("ray_task requires a pipeline import path or declarative config, not a live Runner.")
     ref = _remote_item.options(
@@ -86,7 +94,7 @@ async def _run_ray(item: AgentRolloutItem, *, num_cpus: float) -> AgentRolloutIt
         scheduling_strategy=PlacementGroupSchedulingStrategy(
             placement_group=None, placement_group_capture_child_tasks=False
         ),
-    ).remote(item.model_dump(mode="python"))
+    ).remote(item.model_dump(mode="python"), rollout_ctl)
     return AgentRolloutItem.model_validate(await _await_terminal(ref))
 
 

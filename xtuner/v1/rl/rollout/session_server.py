@@ -16,7 +16,7 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .request_gate import RequestGate, RequestLease, SettlementReceipt
+from .request_gate import RequestGate, RequestLease, SessionRetiredError, SettlementReceipt
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -702,8 +702,13 @@ class SessionServer:
                 _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
-        async with self.request_gate.request(str(body["session_id"])) as lease:
-            return await self._forward_request(request, lease=lease)
+        try:
+            async with self.request_gate.request(str(body["session_id"])) as lease:
+                return await self._forward_request(request, lease=lease)
+        except SessionRetiredError as exc:
+            return web.json_response(
+                _error_payload(fmt, str(exc), HTTPStatus.GONE, "session_retired"), status=HTTPStatus.GONE
+            )
 
     async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
@@ -1364,6 +1369,9 @@ class SessionServerActor:
 
     async def request_status(self) -> dict:
         return self._gate().snapshot()
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        await self._gate().finish_agent_session(session_id, timeout)
 
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)

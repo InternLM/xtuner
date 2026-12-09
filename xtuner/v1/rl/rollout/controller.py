@@ -18,6 +18,7 @@ from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
+from .request_gate import ModelSessionUnsettledError
 from .rollout_topology import RolloutTopology
 from .utils import SessionRouter
 from .worker import (
@@ -303,6 +304,45 @@ class RolloutController:
 
     def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
         self._broadcast_to_workers("onload_kvcache", target_state)
+
+    async def finish_agent_session(self, session_id: str, timeout: float | None = None) -> None:
+        """Retire routing and wait for the session on every fixed HTTP entrypoint."""
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
+            return
+        budget = settings.freeze_timeout + settings.drain_timeout if timeout is None else timeout
+
+        async def finish() -> None:
+            await asyncio.to_thread(self.retire_route_sessions, [session_id])
+            entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+            servers = await asyncio.wait_for(
+                asyncio.gather(
+                    *(worker.actor.get_session_server.remote() for worker in entrypoints)  # type: ignore[attr-defined]
+                ),
+                timeout=settings.freeze_timeout,
+            )
+            if not servers or any(server is None for server in servers):
+                raise RuntimeError("Every fixed entrypoint must own a SessionServer")
+            outcomes = await asyncio.gather(
+                *(
+                    server.finish_agent_session.remote(session_id, min(budget, settings.drain_timeout))
+                    for server in servers
+                ),
+                return_exceptions=True,
+            )
+            # 等齐所有入口的退休回执。一处失败时也不给其它入口留下可复用的 SID。
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+
+        try:
+            await asyncio.wait_for(finish(), timeout=budget)
+        except ModelSessionUnsettledError:
+            raise
+        except asyncio.TimeoutError:
+            raise ModelSessionUnsettledError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+        except Exception as exc:
+            raise ModelSessionUnsettledError(f"MODEL_UNSETTLED: session {session_id}: {exc}") from exc
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
