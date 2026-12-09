@@ -9,7 +9,7 @@ from http import HTTPStatus
 from operator import add
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 import numpy as np
 import ray
@@ -134,7 +134,7 @@ def _is_complete_turn(response: dict | None) -> bool:
     return all(choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
 
 
-def _extract_turn_finish_reason(response: dict | None, fmt: str) -> str | None:
+def _extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
     """Normalize successful protocol terminals without changing backend
     settlement rules."""
     if response is None or _is_error_payload(response):
@@ -1167,7 +1167,9 @@ class SessionServer:
                 metrics.data.update(
                     backend_ended=backend_ended,
                     trace_committed=terminal == "trace_committed",
-                    input_tokens=len(request_data["input_ids"]) if "input_ids" in request_data else None,
+                    input_tokens=len(request_data["input_ids"])
+                    if request_data is not None and "input_ids" in request_data
+                    else None,
                     generated_tokens=sum(len(ids) for ids in output_ids)
                     if output_ids and all(isinstance(ids, list) for ids in output_ids)
                     else None,
