@@ -13,7 +13,7 @@ from .protocol import RouterProtocol, RouterResults
 
 class NoAuxRouterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    scoring_func: Annotated[Literal["sigmoid", "softmax"], Parameter(group="router")]
+    scoring_func: Annotated[Literal["sigmoid", "softmax", "sqrtsoftplus"], Parameter(group="router")]
     router_scaling_factor: Annotated[float, Parameter(group="router")]
     norm_topk_prob: Annotated[bool, Parameter(group="router")]
     n_group: int
@@ -56,7 +56,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         n_routed_experts: int,
         num_experts_per_tok: int,
         router_scaling_factor: float,
-        scoring_func: Literal["sigmoid", "softmax"],
+        scoring_func: Literal["sigmoid", "softmax", "sqrtsoftplus"],
         n_group: int,
         topk_group: int,
         norm_topk_prob: bool = True,
@@ -81,6 +81,9 @@ class NoAuxRouter(nn.Module, RouterProtocol):
     def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
+        elif self.scoring_func == "sqrtsoftplus":
+            # DeepSeek-V4: sqrt(log(1 + exp(x)))
+            scores = torch.nn.functional.softplus(logits).sqrt()
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
@@ -163,7 +166,7 @@ class NoAuxGroupedRouter(NoAuxRouter):
         num_experts_per_tok: int,
         router_scaling_factor: float,
         router_n_groups: int,
-        scoring_func: Literal["sigmoid", "softmax"],
+        scoring_func: Literal["sigmoid", "softmax", "sqrtsoftplus"],
         n_group: int,
         topk_group: int,
         norm_topk_prob: bool = True,
@@ -185,6 +188,8 @@ class NoAuxGroupedRouter(NoAuxRouter):
         seq, ne = logits.shape
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
+        elif self.scoring_func == "sqrtsoftplus":
+            scores = torch.nn.functional.softplus(logits).sqrt()
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
