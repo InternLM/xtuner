@@ -406,6 +406,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
     mode: Literal["train", "eval"] = "train"
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
+    require_routed_experts: bool = True
     retire_route_on_completion: bool = False
     # Optional recipe policy; ordinary sandbox filtering keeps upstream semantics.
     min_valid_attempts: int | None = Field(default=None, ge=1)
@@ -425,6 +426,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
             timeout_reward=self.timeout_reward,
             mode=self.mode,
             require_turn_provenance=self.require_turn_provenance,
+            require_routed_experts=self.require_routed_experts,
             retire_route_on_completion=self.retire_route_on_completion,
             min_valid_attempts=self.min_valid_attempts,
             dispatch_mode=self.dispatch_mode,
@@ -435,6 +437,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
 
 class AgentInSandboxLoop(AgentLoop):
     require_turn_provenance: bool = False
+    require_routed_experts: bool = True
     retire_route_on_completion: bool = False
 
     def __init__(
@@ -449,6 +452,7 @@ class AgentInSandboxLoop(AgentLoop):
         timeout_reward: float = -1.0,
         mode: Literal["train", "eval"] = "train",
         require_turn_provenance: bool = False,
+        require_routed_experts: bool = True,
         retire_route_on_completion: bool = False,
         min_valid_attempts: int | None = None,
         dispatch_mode: Literal["local", "ray_task"] = "local",
@@ -464,6 +468,7 @@ class AgentInSandboxLoop(AgentLoop):
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
         self.require_turn_provenance = require_turn_provenance
+        self.require_routed_experts = require_routed_experts
         self.retire_route_on_completion = retire_route_on_completion
         if min_valid_attempts is not None and min_valid_attempts < 1:
             raise ValueError("min_valid_attempts must be positive")
@@ -617,7 +622,7 @@ class AgentInSandboxLoop(AgentLoop):
                 str(rollout_state.session_id),
                 prompt_text,
                 expected_request_ids=record["request_ids"] if self.require_turn_provenance else None,
-                require_routed_experts=self.require_turn_provenance,
+                require_routed_experts=self.require_routed_experts,
             )
             segment_state.input_ids = data["input_ids"]
             segment_state.labels = data["labels"]

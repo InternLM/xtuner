@@ -143,7 +143,7 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         )
         # Turn mode must probe after publication with a session it can retire; an unowned probe would leave a
         # live session that the next barrier has to drain.
-        attempts = 1 if self._cross_weight_update_rollout else self._CHECK_ATTEMPTS
+        attempts = self._CHECK_ATTEMPTS
         for attempt in range(1, attempts + 1):
             if self._cross_weight_update_rollout:
                 session_id = uuid4().hex
