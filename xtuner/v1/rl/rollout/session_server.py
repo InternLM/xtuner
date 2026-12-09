@@ -82,8 +82,8 @@ def _is_lmdeploy_context_rejection(status: int, body: bytes, fmt: str = FMT_OPEN
     """Recognize the pinned LMDeploy's input check before engine generation.
 
     A finished HTTP error alone does not prove that backend execution ended. LMDeploy bc2c8da's AsyncEngine rejects
-    input_len >= session_len before submitting generation. Its OpenAI response has no stable machine error code, so
-    match that specific payload conservatively; unknown errors stay unsafe.
+    input_len >= session_len before submitting generation. Its responses have no stable machine error code for this
+    check, so match the specific native payload conservatively; unknown errors stay unsafe.
     """
     if status != HTTPStatus.BAD_REQUEST:
         return False

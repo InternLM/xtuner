@@ -141,6 +141,46 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         await gate.seal(2)
         await gate.drain(timeout=1)
 
+    async def test_anthropic_context_rejection_settles_safely(self):
+        await self._publish()
+        self.upstream_response = web.json_response(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Input length (100) must be smaller than the model context length (50).",
+                },
+            },
+            status=400,
+        )
+        response = await self.proxy_client.post("/v1/messages", json=self._payload())
+        self.assertEqual(response.status, 400)
+        self.on_response.assert_not_awaited()
+
+        gate = self.session_server.request_gate
+        self.assertEqual(gate.snapshot()["active"], [])
+        self.assertEqual(gate.snapshot()["failures"], {})
+        await gate.seal(2)
+        await gate.drain(timeout=1)
+        await gate.install_version(2, 1)
+        await gate.reopen(2)
+
+    async def test_unknown_anthropic_error_still_blocks_weight_update(self):
+        await self._publish()
+        self.upstream_response = web.json_response(
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "Unknown generation failure"}},
+            status=400,
+        )
+        response = await self.proxy_client.post("/v1/messages", json=self._payload())
+        self.assertEqual(response.status, 400)
+        self.on_response.assert_not_awaited()
+
+        gate = self.session_server.request_gate
+        self.assertTrue(gate.snapshot()["failures"])
+        await gate.seal(2)
+        with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
+            await gate.drain(timeout=1)
+
     async def test_cross_weight_update_rollout_rejects_untraced_or_streaming_generation(self):
         await self._publish()
 
