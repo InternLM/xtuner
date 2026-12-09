@@ -15,7 +15,8 @@ from xtuner.v1.rl.observability import (
 
 
 def decode_worker_observation(metadata: dict) -> list[dict] | None:
-    """Validate optional timing metadata without changing the core worker report."""
+    """Validate optional timing metadata without changing the core worker
+    report."""
     phases = metadata.get("phases")
     if (
         metadata.get("schema_version") != 1
@@ -32,7 +33,8 @@ def decode_worker_observation(metadata: dict) -> list[dict] | None:
 
 
 def record_worker_observation(metadata: dict | None, *, job_id: str, sandbox_id: str) -> None:
-    """Project optional worker timings separately from the validated business report."""
+    """Project optional worker timings separately from the validated business
+    report."""
     observation = current_observation()
     if observation is None or observation.directory is None:
         return
@@ -52,7 +54,8 @@ def record_worker_observation(metadata: dict | None, *, job_id: str, sandbox_id:
 
 
 def record_artifact(output_dir: Path, job, name: str, content: bytes) -> None:
-    """Retain each downloaded file without changing the job's business result."""
+    """Retain each downloaded file without changing the job's business
+    result."""
     observation = current_observation()
     if observation is None or observation.directory is None:
         return

@@ -1,4 +1,5 @@
-"""Runtime lifecycle through a real HTTP connection to an external platform double."""
+"""Runtime lifecycle through a real HTTP connection to an external platform
+double."""
 
 import asyncio
 import json
@@ -2065,11 +2066,11 @@ def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
     options = {} if limit is None else {"bridge_max_body_bytes": limit}
     result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, **options))
     assert isinstance(result, TrialResult), result
-    (wire,) = [
+    (wire,) = (
         content
         for files in platform.files.values()
         for path, content in files.items()
         if path.endswith("/request.json")
-    ]
+    )
     request = WorkerRequest.from_json(wire.decode())
     assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)

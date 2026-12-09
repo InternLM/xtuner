@@ -96,7 +96,8 @@ async def read_project_quota(sandbox_cfg: SandboxConfig, quota_tenant: str | Non
 
 
 def _response_object(response: httpx.Response, phase: str) -> JsonObject | Failure:
-    """Decode only external JSON here; callers still own interface-specific fields."""
+    """Decode only external JSON here; callers still own interface-specific
+    fields."""
     try:
         body = response.json()
         if not isinstance(body, dict):
@@ -126,7 +127,8 @@ class ExecOutput:
 
 
 def decode_create_response(resp: httpx.Response, op_id: str) -> tuple[str, str] | Failure:
-    """Preserve rejected, rate-limited and unknown create outcomes for the ledger."""
+    """Preserve rejected, rate-limited and unknown create outcomes for the
+    ledger."""
     if resp.status_code >= 500:
         return Failure("CREATE_FAILED", "create", f"{op_id}: HTTP {resp.status_code}")
     if resp.status_code == 429:
@@ -146,7 +148,8 @@ def decode_create_response(resp: httpx.Response, op_id: str) -> tuple[str, str] 
 
 
 def decode_execd_event(line: str) -> JsonObject | None:
-    """Decode one SSE data event; completion still belongs to the stream owner."""
+    """Decode one SSE data event; completion still belongs to the stream
+    owner."""
     if not line or line.startswith((":", "event:", "id:", "retry:")):
         return None
     event = json.loads(line[5:].strip() if line.startswith("data:") else line)
@@ -156,7 +159,8 @@ def decode_execd_event(line: str) -> JsonObject | None:
 
 
 def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) -> dict[str, bool | int | None]:
-    """Decode bool running and an optional real rc; missing/negative rc stays visible."""
+    """Decode bool running and an optional real rc; missing/negative rc stays
+    visible."""
     running, rc = status["running"], status.get("exit_code")
     if type(running) is not bool or (rc is not None and type(rc) is not int):
         record_command_status(sandbox_id, command_id, "invalid_status", status)
@@ -289,7 +293,8 @@ class OpenSandboxClient:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
 
     def effective_expiry(self, ttl: float) -> int | None:
-        """Return the positive expiry in seconds actually sent to this platform."""
+        """Return the positive expiry in seconds actually sent to this
+        platform."""
         seconds = int(ttl)
         return seconds if seconds > 0 else None
 
@@ -420,8 +425,8 @@ class OpenSandboxClient:
 class HBoxClient(OpenSandboxClient):
     """HBox's OpenSandbox API: explicit project, nested state and server SAT.
 
-    Execd command/file operations remain shared with OpenSandbox. The SAT
-    authenticates the HBox proxy; the client-generated token authenticates execd.
+    Execd command/file operations remain shared with OpenSandbox. The SAT authenticates the HBox proxy; the client-
+    generated token authenticates execd.
     """
 
     def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
@@ -510,7 +515,8 @@ class HBoxClient(OpenSandboxClient):
 
 
 class EnvGatewayClient:
-    """统一沙箱网关 env-gateway (pbox / hbox / dbox) 适配实现（保留 HBox URL query token）。"""
+    """统一沙箱网关 env-gateway (pbox / hbox / dbox) 适配实现（保留 HBox URL query
+    token）。"""
 
     def __init__(self, cfg: SandboxConfig) -> None:
         self.cfg: SandboxConfig = cfg

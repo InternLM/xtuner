@@ -1,4 +1,5 @@
-"""Bounded read-only process/exit-code observation; unknown is never missing."""
+"""Bounded read-only process/exit-code observation; unknown is never
+missing."""
 
 import asyncio
 import time

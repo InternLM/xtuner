@@ -159,7 +159,8 @@ class Trial(ABC):
 
 
 class TrialConfig(ABC, BaseModel):
-    """Reusable static policy; build(ctx) binds one execution without changing it."""
+    """Reusable static policy; build(ctx) binds one execution without changing
+    it."""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     default_resources: ResourceSpec | None = None  # 任务集默认资源（单样本未指定字段时回退使用）

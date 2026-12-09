@@ -2,12 +2,12 @@
 
 可复用的 `TrialConfig` 保存静态策略，`TrialContext` 携带本次 task、SID、模型设置、输出目录、预算与控制面句柄。实际执行进程调用 `cfg.build(ctx).run()`，不再单独传 task，也不把活跃 Trial 或客户端传过 Ray。
 
-| 职责 | 模块 |
-| --- | --- |
-| 共同任务、资源与Trial契约 | `.trial.base` |
-| 独立CPU任务与父端所有权 | `.trial.execution` |
-| 默认线性Trial | `.trial.sandbox_trial` |
-| 平台契约、生命周期与I/O | `.sandbox.types`、`.sandbox.runtime`、`.sandbox.jobs`、`.sandbox.client` |
+| 职责                      | 模块                                                                     |
+| ------------------------- | ------------------------------------------------------------------------ |
+| 共同任务、资源与Trial契约 | `.trial.base`                                                            |
+| 独立CPU任务与父端所有权   | `.trial.execution`                                                       |
+| 默认线性Trial             | `.trial.sandbox_trial`                                                   |
+| 平台契约、生命周期与I/O   | `.sandbox.types`、`.sandbox.runtime`、`.sandbox.jobs`、`.sandbox.client` |
 
 旧链路继续使用 `agent_loop.sandbox_agent_loop` 自己的Runner和Ray适配，不重导出新接口；历史冻结源码保持原样。
 
@@ -42,16 +42,16 @@ flowchart LR
 {"data_source":"example","prompt":[{"role":"user","content":"solve"}],"extra_info":{"task":{"key":["example","named"],"instruction":"solve","resources":null,"data":{"sandboxes":{"solver":{"image":"same-digest","release":"after_last_use"}},"prepare":{"solver":{"workspace":"/workspace"}},"services":[],"run_agent":{"sandbox":"solver","outputs":{"candidate":"work/a"}},"verify":{"sandbox":"solver","command":{"argv":["grade-fixture"],"cwd":".","bundle":null,"files":{},"env":{}},"inputs":{"input/b":"candidate","input/c":"candidate"},"outputs":["grade.json"]},"grade_options":{}}}}}
 ```
 
-| 字段 | 语义 |
-| --- | --- |
-| `TaskInput.resources` | 样本覆盖；每字段优先级为沙盒资源、样本资源、配方 `default_resources` |
-| `sandboxes[name]` | 必填 image；可选 resources、network_policy、release。默认 release 为 on_exit；after_last_use 要求阶段末确认删除 |
-| `network_policy` | `{default_action: "deny", egress: [{ref: "model_host"}]}` 在首次 OpenSandbox POST 生效；空 egress 为全拒绝。env_gateway 不支持此字段 |
-| `prepare[name]` | 本箱 workspace、可选 setup/public_bundle；首次实际使用时准备一次。Agent 必须声明工作区 |
-| `services[]` | name 为服务引用名，sandbox 为资源名；另含 command、port、ready。端口在首次创建前汇总；只允许引用已 ready 服务 |
-| `run_agent` | sandbox 选择工作区；outputs 为产物别名到规范相对源路径的映射 |
-| `verify` | sandbox、command、outputs 必填；inputs 为私有 job 相对目的路径到产物别名的映射。outputs 仍可使用容器绝对路径 |
-| `grade_options` | 只传给任务 decoder 的 JSON 数据 |
+| 字段                  | 语义                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `TaskInput.resources` | 样本覆盖；每字段优先级为沙盒资源、样本资源、配方 `default_resources`                                                                 |
+| `sandboxes[name]`     | 必填 image；可选 resources、network_policy、release。默认 release 为 on_exit；after_last_use 要求阶段末确认删除                      |
+| `network_policy`      | `{default_action: "deny", egress: [{ref: "model_host"}]}` 在首次 OpenSandbox POST 生效；空 egress 为全拒绝。env_gateway 不支持此字段 |
+| `prepare[name]`       | 本箱 workspace、可选 setup/public_bundle；首次实际使用时准备一次。Agent 必须声明工作区                                               |
+| `services[]`          | name 为服务引用名，sandbox 为资源名；另含 command、port、ready。端口在首次创建前汇总；只允许引用已 ready 服务                        |
+| `run_agent`           | sandbox 选择工作区；outputs 为产物别名到规范相对源路径的映射                                                                         |
+| `verify`              | sandbox、command、outputs 必填；inputs 为私有 job 相对目的路径到产物别名的映射。outputs 仍可使用容器绝对路径                         |
+| `grade_options`       | 只传给任务 decoder 的 JSON 数据                                                                                                      |
 
 改成分箱，只需增加资源并改评分引用；同一个镜像也会取得独立 ID 与实例凭据。solver 的快照读回、SHA 校验、GET 404 完成后，才首次创建 judge：
 
@@ -66,12 +66,12 @@ result = await cfg.build(ctx).run()  # ctx.task=task；示例配置见测试。
 
 五个业务原语均异步，预期执行错误返回 `Failure`；调用方立即结束本次业务流程，由父 `run()` 完成根清理。内部不一致继续抛出，不把失败转成 0 分。
 
-| 原语 | 参数与成功返回 |
-| --- | --- |
-| `acquire(name, *, image, ports=(), resources=None, network_policy=None)` | `ResourceHandle`；同名规格必须一致，已释放名称不可重开；未用定义零创建 |
-| `prepare(resource, *, workspace, public_bundle=None, setup=None, services={})` | `PreparedWorkspace`；本箱工作区，public_bundle 需要 setup |
-| `start_service(resource, *, command, port, ready, services={}, workspace=None)` | ready 后的 URL；服务可与 Agent/评分共享或独占沙盒，并保持到评分结束 |
-| `run_agent(workspace, instruction, *, outputs=())` | `AgentResult(report, artifacts)`；先停工具、结算模型，再快照相对路径；空文件合法，缺文件失败 |
+| 原语                                                                              | 参数与成功返回                                                                                            |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `acquire(name, *, image, ports=(), resources=None, network_policy=None)`          | `ResourceHandle`；同名规格必须一致，已释放名称不可重开；未用定义零创建                                    |
+| `prepare(resource, *, workspace, public_bundle=None, setup=None, services={})`    | `PreparedWorkspace`；本箱工作区，public_bundle 需要 setup                                                 |
+| `start_service(resource, *, command, port, ready, services={}, workspace=None)`   | ready 后的 URL；服务可与 Agent/评分共享或独占沙盒，并保持到评分结束                                       |
+| `run_agent(workspace, instruction, *, outputs=())`                                | `AgentResult(report, artifacts)`；先停工具、结算模型，再快照相对路径；空文件合法，缺文件失败              |
 | `verify(resource, *, command, outputs, workspace=None, services={}, inputs=None)` | `GradeEvidence(return_code, files, input_sha256)`；对选定 handle 运行一个 grader job，inputs 是宿主 bytes |
 
 在 `prepare[name]` 中，`workspace` 是必填键。显式路径在无 setup 时须已存在，`null` 则通过 OpenSandbox 探测镜像原生 cwd，并按本箱 ID 缓存。解析后的绝对路径同时用于 Agent 工具和 `WORKSPACE` 引用。EnvGateway 需要显式路径，原生 cwd 与 `tool_user` 组合会在任何递归授权前被拒绝。`verify` 和 `start_service` 的 `workspace=None` 仍表示该命令没有绑定工作区。

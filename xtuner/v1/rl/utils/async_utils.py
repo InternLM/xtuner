@@ -296,8 +296,8 @@ def asyncio_run(coro: Coroutine, loop: Optional[AbstractEventLoop] = None) -> An
 async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyncio.CancelledError | None]:
     """等待独占Future真实终态，重复取消不会打断原执行。
 
-    返回的第一个值属于原执行（结果或异常），第二个值属于等待期间的调用方取消；
-    调用方须在完成其他收尾后统一处理二者，不能把延后取消误当作原执行失败。"""
+    返回的第一个值属于原执行（结果或异常），第二个值属于等待期间的调用方取消； 调用方须在完成其他收尾后统一处理二者，不能把延后取消误当作原执行失败。
+    """
     deferred_cancel: asyncio.CancelledError | None = None
     while not task.done():
         try:
@@ -314,7 +314,8 @@ async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyn
 
 
 async def cleanup_owned_task(task: asyncio.Task) -> BaseException | None:
-    """Cancel and collect an owned task, preserving cancellations it already had."""
+    """Cancel and collect an owned task, preserving cancellations it already
+    had."""
     cancel_sent = not task.done() and task.cancelling() == 0 and task.cancel()
     try:
         await task
@@ -326,7 +327,8 @@ async def cleanup_owned_task(task: asyncio.Task) -> BaseException | None:
 
 
 def find_error_original_task(task_error: BaseException | None, *, seen_by_caller: bool) -> BaseException | None:
-    """Keep control signals and errors not yet delivered to the execution owner."""
+    """Keep control signals and errors not yet delivered to the execution
+    owner."""
     if seen_by_caller and isinstance(task_error, Exception):
         return None
     return task_error

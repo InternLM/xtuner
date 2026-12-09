@@ -385,7 +385,8 @@ class SandboxRuntime:
 
     @observe_phase("sandbox/cleanup")
     async def cleanup_sandbox_runtime(self) -> None:
-        """Collect each resource independently, close local owners, then decide isolation."""
+        """Collect each resource independently, close local owners, then decide
+        isolation."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.budgets.cleanup
         entries = self._creates  # _close_task has sealed acquire and new jobs.
@@ -615,7 +616,8 @@ class SandboxRuntime:
         error_records: ErrorRecords,
         timed_out: bool,
     ) -> bool:
-        """Only confirmed deletes enter deleted_ids; client close cannot certify them."""
+        """Only confirmed deletes enter deleted_ids; client close cannot
+        certify them."""
         confirmed = {sid for sid, outcome in delete_outcomes_by_id.items() if outcome is None}
         remaining_ids = sorted(
             {
@@ -968,10 +970,11 @@ class SandboxRuntime:
         *,
         extra_files: Mapping[str, bytes] = {},
     ) -> Failure | None:
-        """Stage once after all RuntimeRefs resolve; failed uploads are not replayed.
+        """Stage once after all RuntimeRefs resolve; failed uploads are not
+        replayed.
 
-        Private grader callers still own the tool/model barrier before invoking
-        this method. It does not grant permission to upload private materials.
+        Private grader callers still own the tool/model barrier before invoking this method. It does not grant
+        permission to upload private materials.
         """
         task_dir = f"{job.directory}/task"
         result_dir = f"{job.directory}/results"
@@ -1147,7 +1150,8 @@ class SandboxRuntime:
         cwd: str,
         env: Mapping[str, str],
     ) -> str | Failure:
-        """Repeat readiness reads only; service launch remains owned and runs once."""
+        """Repeat readiness reads only; service launch remains owned and runs
+        once."""
         """解析对外服务地址并轮询服务容器内的就绪探测命令。"""
         try:
             async with asyncio.timeout(self.budgets.attempt):
@@ -1202,11 +1206,11 @@ class SandboxRuntime:
         return None if init_out.return_code == 0 else Failure("WORKER_SETUP_FAILED", "worker", init_out.stderr)
 
     async def _capture_tool_environment(self, workspace: PreparedWorkspace) -> dict[str, str] | Failure:
-        """Read the task image's environment before SDK installation or private HOME.
+        """Read the task image's environment before SDK installation or private
+        HOME.
 
-        The recipe selects its task environment explicitly. Use a direct client
-        read so full environment values never become stdout artifacts or logs;
-        shell_command removes the platform exec token before the capture.
+        The recipe selects its task environment explicitly. Use a direct client read so full environment values never
+        become stdout artifacts or logs; shell_command removes the platform exec token before the capture.
         """
         result = await self.client.exec(
             workspace.resource,
@@ -1233,8 +1237,8 @@ class SandboxRuntime:
     ) -> tuple[str, str, str] | Failure:
         """Deploy the offline runtime and private credentials/request once.
 
-        The task environment is already captured. Private model keys remain
-        file-backed and are never part of the environment supplied to tools.
+        The task environment is already captured. Private model keys remain file-backed and are never part of the
+        environment supplied to tools.
         """
         res: ResourceHandle = workspace.resource
         if self.harness.runtime_archive is not None:
@@ -1372,7 +1376,8 @@ class SandboxRuntime:
         fatal_path: str,
         timeout: float,
     ) -> ma.AgentReport | Failure:
-        """按 worker-fatal.txt -> 非零退出码 -> result.json 顺序收集报告；崩溃默认落盘诊断并转单样本 Failure。"""
+        """按 worker-fatal.txt -> 非零退出码 -> result.json 顺序收集报告；崩溃默认落盘诊断并转单样本
+        Failure。"""
         diagnostic = await self._collect_worker_diagnostic(job, job_rc, fatal_path=fatal_path, timeout=timeout)
         if isinstance(diagnostic, WorkerCrashError):
             if self.ctx.fail_fast or self.fail_fast_on_worker_crash:
@@ -1479,10 +1484,11 @@ class SandboxRuntime:
     async def _wait_job(self, job: Job, timeout: float) -> int | Failure:
         """Runtime owns cross-service health; Job owns its original command.
 
-        A failed service can end this wait. Cancelling a waiter does not certify
-        that its command stopped; the lifecycle owner still performs cleanup.
+        A failed service can end this wait. Cancelling a waiter does not certify that its command stopped; the
+        lifecycle owner still performs cleanup.
         """
-        """Runtime owns service linkage; a Job only observes its own command."""
+        """Runtime owns service linkage; a Job only observes its own
+        command."""
         waiting = asyncio.create_task(job.wait(timeout))
         try:
             while True:

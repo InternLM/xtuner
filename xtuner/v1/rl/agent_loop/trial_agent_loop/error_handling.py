@@ -1,4 +1,5 @@
-"""Record unexpected rollout production errors with their original traceback."""
+"""Record unexpected rollout production errors with their original
+traceback."""
 
 from __future__ import annotations
 

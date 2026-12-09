@@ -1,4 +1,5 @@
-"""One event loop's quota admission ledger; no platform or worker dependencies."""
+"""One event loop's quota admission ledger; no platform or worker
+dependencies."""
 
 from __future__ import annotations
 

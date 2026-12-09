@@ -47,7 +47,8 @@ PositiveBytes = Annotated[int, Field(strict=True, gt=0)]
 
 
 class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
-    """通用沙箱执行器配置（留在 xtuner）；mini_crg 中常规任务只需继承并预置 decode_grade 与 default_resources。"""
+    """通用沙箱执行器配置（留在 xtuner）；mini_crg 中常规任务只需继承并预置 decode_grade 与
+    default_resources。"""
 
     sandbox: SandboxConfig
     harness: ma.HarnessSpec
@@ -263,7 +264,8 @@ class SandboxTrial(Trial, Generic[OptsT]):
 
 
 class TaskSpec(BaseModel, Generic[OptsT]):
-    """One named task declaration; validation never creates or prepares a sandbox."""
+    """One named task declaration; validation never creates or prepares a
+    sandbox."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
     sandboxes: dict[str, SandboxResourceInput]

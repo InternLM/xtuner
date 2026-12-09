@@ -1,4 +1,5 @@
-"""Sandbox platform and command contracts; shared task resources live in attempt."""
+"""Sandbox platform and command contracts; shared task resources live in
+attempt."""
 
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ GatewayCluster: TypeAlias = Literal["pbox", "hbox", "dbox"]
 
 
 class WorkerCrashError(RuntimeError):
-    """A confirmed worker crash for which the configured policy requires stopping."""
+    """A confirmed worker crash for which the configured policy requires
+    stopping."""
 
 
 @dataclass(frozen=True)

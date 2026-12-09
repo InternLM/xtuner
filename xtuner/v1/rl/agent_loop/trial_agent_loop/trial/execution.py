@@ -1,4 +1,5 @@
-"""One original CPU Trial; the parent owns its lifetime and model settlement."""
+"""One original CPU Trial; the parent owns its lifetime and model
+settlement."""
 
 from __future__ import annotations
 
@@ -62,7 +63,8 @@ async def _await_terminal(ref, started_path: Path | None = None) -> TrialResult 
 def run_trial(
     trial_cfg: TrialConfig, ctx: TrialContext, observation: dict | None = None, started_path: str | None = None
 ) -> TrialResult | Failure:
-    """Construct stateful Runner/client objects inside this CPU worker's loop."""
+    """Construct stateful Runner/client objects inside this CPU worker's
+    loop."""
     if started_path is not None:
         path = Path(started_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,11 +109,11 @@ def start_trial(
     dispatch_mode: Literal["local", "ray_task"] = "ray_task",
     trial_cpus: float = 1,
 ) -> asyncio.Task[TrialResult | Failure]:
-    """Start once, retaining an owner that waits for the original task's finally.
+    """Start once, retaining an owner that waits for the original task's
+    finally.
 
-    Runner/client construction stays inside the executing loop. Ray CPU credits
-    stay outside the model placement group; no live clients or callbacks cross
-    the process boundary. The Ray waiter owns its original ObjectRef even when
+    Runner/client construction stays inside the executing loop. Ray CPU credits stay outside the model placement group;
+    no live clients or callbacks cross the process boundary. The Ray waiter owns its original ObjectRef even when
     cancelled, so cancelling this Task cannot abandon the remote cleanup.
     """
     if dispatch_mode == "local":
@@ -154,11 +156,11 @@ def start_trial(
 
 
 def cancel_trial(original: asyncio.Future | ray.ObjectRef) -> None:
-    """Request cooperative cancellation of the original execution, never replay.
+    """Request cooperative cancellation of the original execution, never
+    replay.
 
-    A Ray ObjectRef waiter and remote task have different lifetimes. The owner
-    still waits for the terminal state after this request, including when the
-    request itself fails; no force kill substitutes for resource cleanup.
+    A Ray ObjectRef waiter and remote task have different lifetimes. The owner still waits for the terminal state after
+    this request, including when the request itself fails; no force kill substitutes for resource cleanup.
     """
     if isinstance(original, ray.ObjectRef):
         try:
@@ -170,11 +172,11 @@ def cancel_trial(original: asyncio.Future | ray.ObjectRef) -> None:
 
 
 async def settle_trial(work: asyncio.Task, ctx: TrialContext, dispatch_mode: Literal["local", "ray_task"]):
-    """Retain both execution and model settlement through repeated cancellation.
+    """Retain both execution and model settlement through repeated
+    cancellation.
 
-    Local model settlement runs concurrently to unblock pending requests. Ray
-    must first finish the original remote Trial and its finally before the
-    parent performs fallback route retirement. Neither path drops true errors.
+    Local model settlement runs concurrently to unblock pending requests. Ray must first finish the original remote
+    Trial and its finally before the parent performs fallback route retirement. Neither path drops true errors.
     """
     if dispatch_mode == "local":
         model_close = asyncio.create_task(ctx.finish_session())
@@ -188,7 +190,8 @@ async def settle_trial(work: asyncio.Task, ctx: TrialContext, dispatch_mode: Lit
 
 
 def resolve_trial_result(work_result, model_result, outer_error, timeout_result) -> TrialResult | Failure:
-    """Keep deferred caller cancellation distinct from the original work outcome."""
+    """Keep deferred caller cancellation distinct from the original work
+    outcome."""
     work_value, work_wait_cancel = work_result
     # finish_session succeeds with None; its first result is otherwise an error.
     model_error, model_wait_cancel = model_result
@@ -218,7 +221,8 @@ async def execute_trial(
     dispatch_mode: Literal["local", "ray_task"],
     trial_cpus: float,
 ) -> TrialResult | Failure:
-    """Submit, wait once, settle original owners, then resolve the Attempt result."""
+    """Submit, wait once, settle original owners, then resolve the Attempt
+    result."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ctx.budgets.attempt
     work = start_trial(trial_cfg, ctx, dispatch_mode=dispatch_mode, trial_cpus=trial_cpus)

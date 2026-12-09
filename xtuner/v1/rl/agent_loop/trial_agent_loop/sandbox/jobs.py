@@ -1,4 +1,5 @@
-"""Single-command ownership; cross-resource policy belongs to SandboxRuntime."""
+"""Single-command ownership; cross-resource policy belongs to
+SandboxRuntime."""
 
 from __future__ import annotations
 
@@ -33,7 +34,8 @@ logger = logging.getLogger(__name__)
 
 
 def shell_command(env: Mapping[str, str], argv: Sequence[str]) -> str:
-    """Preserve the image environment and apply explicit overrides without platform credentials."""
+    """Preserve the image environment and apply explicit overrides without
+    platform credentials."""
     exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
     return "env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
 
@@ -125,7 +127,8 @@ class Job:
         return None
 
     async def close(self) -> BaseException | None:
-        """Converge the original launch after resource deletion; never relaunch."""
+        """Converge the original launch after resource deletion; never
+        relaunch."""
 
     async def diagnostic(self) -> str:
         result = await self.client.download(self.resource, self.directory + "/stderr", timeout=self.budgets.request)
@@ -156,7 +159,8 @@ class NativeJob(Job):
         return None
 
     async def launch_result(self) -> str | Failure:
-        """Wait for the original launch and record delivery of ordinary errors."""
+        """Wait for the original launch and record delivery of ordinary
+        errors."""
         assert self._launch is not None
         try:
             return await asyncio.shield(self._launch)
@@ -207,11 +211,11 @@ class NativeJob(Job):
 
     @observe_phase("tools/stop_native", failure=Failure)
     async def stop(self, timeout: float) -> Failure | None:
-        """Interrupt once, then certify this command stopped within its stop budget.
+        """Interrupt once, then certify this command stopped within its stop
+        budget.
 
-        Unlike wait(), stopping may be confirmed without a readable exit code.
-        These loops intentionally share the client's read/decoding boundary,
-        rather than hiding their different completion rules behind poll flags.
+        Unlike wait(), stopping may be confirmed without a readable exit code. These loops intentionally share the
+        client's read/decoding boundary, rather than hiding their different completion rules behind poll flags.
         """
         if self.terminal or self._launch is None:
             return None
@@ -293,10 +297,11 @@ class DetachedJob(Job):
             return Failure("JOB_LOST", "monitor", "invalid PID")
 
     async def wait(self, timeout: float) -> int | Failure:
-        """Recover the original PID/rc files; observe_process owns bounded read recovery.
+        """Recover the original PID/rc files; observe_process owns bounded read
+        recovery.
 
-        Missing rc, unreadable rc and a dead sandbox remain different facts.
-        No receipt failure starts a replacement command or changes backend.
+        Missing rc, unreadable rc and a dead sandbox remain different facts. No receipt failure starts a replacement
+        command or changes backend.
         """
         async with asyncio.timeout(self.budgets.read_recovery):
             while True:
