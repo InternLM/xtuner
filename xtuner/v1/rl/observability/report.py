@@ -1,4 +1,5 @@
-"""Read journals without changing them; denominators are unique run/SID pairs."""
+"""Read journals without changing them; denominators are unique run/SID
+pairs."""
 
 from __future__ import annotations
 

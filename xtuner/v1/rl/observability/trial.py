@@ -16,7 +16,8 @@ _attempt: contextvars.ContextVar[TrialObservation | None] = contextvars.ContextV
 
 
 class TrialObservation:
-    """Record one terminal for the parent Attempt across execution and sample conversion."""
+    """Record one terminal for the parent Attempt across execution and sample
+    conversion."""
 
     def __init__(self, observation: Observation):
         self.observation = observation
@@ -94,7 +95,8 @@ def record_execution_result(outcome) -> None:
 
 
 def record_admission_decision(states, *, stage: str, accepted: bool, reason: str, **attributes: Any) -> None:
-    """Persist one decision per SID, before states or segments can be discarded."""
+    """Persist one decision per SID, before states or segments can be
+    discarded."""
     by_session = {}
     for state in states:
         ref = state.extra_fields.get("rollout_observation")

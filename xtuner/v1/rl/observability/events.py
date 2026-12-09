@@ -1,4 +1,5 @@
-"""Process-local journals and serializable correlation context; no Ray dependency."""
+"""Process-local journals and serializable correlation context; no Ray
+dependency."""
 
 from __future__ import annotations
 
@@ -212,7 +213,8 @@ def current_phase() -> Span | None:
 
 
 def observe_phase(name: str, *, failure: type | None = None) -> Callable:
-    """Instrument a phase at its existing owner, including returned Failure values."""
+    """Instrument a phase at its existing owner, including returned Failure
+    values."""
 
     def decorate(fn):
         @functools.wraps(fn)

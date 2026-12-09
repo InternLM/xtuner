@@ -1,4 +1,5 @@
-"""Model request accounting observes the gate's evidence without changing it."""
+"""Model request accounting observes the gate's evidence without changing
+it."""
 
 from __future__ import annotations
 
