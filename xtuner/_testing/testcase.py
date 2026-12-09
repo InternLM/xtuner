@@ -170,8 +170,9 @@ class DeterministicDDPTestCase(DistributedTestBase):
           ``model.named_modules()``.
         * For XTuner the path is run through ``to_hf_key_list`` + the config's ``hf_key_mapping``;
           for HF the path is *already* the state_dict prefix so it is used directly, with HF's
-          ``_tied_weights_keys`` honored (e.g. ``lm_head.weight`` redirected to the canonical
-          ``model.language_model.embed_tokens.weight`` when ``lm_head`` is loaded standalone).
+          ``_tied_weights_keys`` honored for the weights the model actually ties (e.g.
+          ``lm_head.weight`` redirected to the canonical ``model.language_model.embed_tokens.weight``
+          when ``lm_head`` is loaded standalone).
 
         Lets a single-layer test scale to any model size on both sides: build the parent model
         under ``torch.device("meta")``, then materialize only the submodules you actually touch
@@ -180,6 +181,15 @@ class DeterministicDDPTestCase(DistributedTestBase):
         if path is None:
             raise ValueError(f"submodule of type {type(submodule).__name__} not found in model")
         prefix = f"{path}." if path else ""
+        # HF tied weights (e.g. lm_head.weight -> ...embed_tokens.weight): the canonical key is the one
+        # present in the checkpoint. ``_tied_weights_keys`` names the keys that may be tied; a model with
+        # untied embeddings keeps its own head in the checkpoint. Which ones are tied has to be read
+        # before ``to_empty`` replaces the submodule's parameters.
+        tied = {
+            name: canonical
+            for name, canonical in (getattr(model, "_tied_weights_keys", None) or {}).items()
+            if model.get_parameter(canonical) is model.get_parameter(name)
+        }
         submodule.to_empty(device="cuda")
         submodule.to(dtype)
         # Rebuild RoPE ``inv_freq`` buffers that ``to_empty`` left as garbage. Scope by
@@ -211,13 +221,10 @@ class DeterministicDDPTestCase(DistributedTestBase):
                 fresh = type(mod)(*init_args)
             mod.inv_freq.data = fresh.inv_freq.data.to(device=mod.inv_freq.device, dtype=mod.inv_freq.dtype)
 
-        tied = getattr(model, "_tied_weights_keys", None) or {}
         is_xtuner = hasattr(model, "to_hf_key_list")
 
         def key_for_param(param_name: str) -> str:
             full = prefix + param_name
-            # HF tied weights (e.g. lm_head.weight -> ...embed_tokens.weight) — the canonical key
-            # is the one present in the checkpoint.
             if full in tied:
                 return tied[full]
             # XTuner BaseModel sub-tower with its own `_hf_prefix` / `to_hf_key_list` (e.g.

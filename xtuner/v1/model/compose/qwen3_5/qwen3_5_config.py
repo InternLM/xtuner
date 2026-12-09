@@ -1,4 +1,11 @@
-from xtuner.v1.model.dense.qwen3_5_text import Qwen3_5_VLTextDense4BConfig, Qwen3_5_VLTextDenseConfig
+from xtuner.v1.model.dense.qwen3_5_text import (
+    Qwen3_5_VLTextDense0P8BConfig,
+    Qwen3_5_VLTextDense2BConfig,
+    Qwen3_5_VLTextDense4BConfig,
+    Qwen3_5_VLTextDense9BConfig,
+    Qwen3_5_VLTextDense27BConfig,
+    Qwen3_5_VLTextDenseConfig,
+)
 from xtuner.v1.model.moe.qwen3_5_text import Qwen3_5_VLTextMoE35BA3BConfig, Qwen3_5_VLTextMoEConfig
 from xtuner.v1.model.moe.qwen3_5_text_split import (
     Qwen3_5_VLTextMoE35BA3BSplitConfig,
@@ -45,6 +52,32 @@ class Qwen3_5_VLDense4BConfig(Qwen3_5_BaseConfig):
     vision_config: Qwen3_5_VisionConfig = Qwen3_5_VisionConfig(depth=24, hidden_size=1024, intermediate_size=4096)
     projector_config: Qwen3_5_ProjectorConfig = Qwen3_5_ProjectorConfig(vision_hidden_size=1024, text_hidden_size=2560)
     text_config: Qwen3_5_VLTextDense4BConfig = Qwen3_5_VLTextDense4BConfig()
+
+
+class Qwen3_5_VLDense0P8BConfig(Qwen3_5_BaseConfig):
+    vision_config: Qwen3_5_VisionConfig = Qwen3_5_VisionConfig(
+        depth=12, hidden_size=768, num_attention_heads=12, intermediate_size=3072
+    )
+    projector_config: Qwen3_5_ProjectorConfig = Qwen3_5_ProjectorConfig(vision_hidden_size=768, text_hidden_size=1024)
+    text_config: Qwen3_5_VLTextDense0P8BConfig = Qwen3_5_VLTextDense0P8BConfig()
+
+
+class Qwen3_5_VLDense2BConfig(Qwen3_5_BaseConfig):
+    vision_config: Qwen3_5_VisionConfig = Qwen3_5_VisionConfig(depth=24, hidden_size=1024, intermediate_size=4096)
+    projector_config: Qwen3_5_ProjectorConfig = Qwen3_5_ProjectorConfig(vision_hidden_size=1024, text_hidden_size=2048)
+    text_config: Qwen3_5_VLTextDense2BConfig = Qwen3_5_VLTextDense2BConfig()
+
+
+class Qwen3_5_VLDense9BConfig(Qwen3_5_BaseConfig):
+    vision_config: Qwen3_5_VisionConfig = Qwen3_5_VisionConfig()
+    projector_config: Qwen3_5_ProjectorConfig = Qwen3_5_ProjectorConfig(text_hidden_size=4096)
+    text_config: Qwen3_5_VLTextDense9BConfig = Qwen3_5_VLTextDense9BConfig()
+
+
+class Qwen3_5_VLDense27BConfig(Qwen3_5_BaseConfig):
+    vision_config: Qwen3_5_VisionConfig = Qwen3_5_VisionConfig()
+    projector_config: Qwen3_5_ProjectorConfig = Qwen3_5_ProjectorConfig(text_hidden_size=5120)
+    text_config: Qwen3_5_VLTextDense27BConfig = Qwen3_5_VLTextDense27BConfig()
 
 
 class Qwen3_5_VLMoE35BA3SplitConfig(Qwen3_5_BaseConfig):
