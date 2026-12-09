@@ -8,6 +8,7 @@ from typing_extensions import override
 
 from xtuner.v1.ops import permute, unpermute
 from xtuner.v1.ops.comm.all_to_all import all_to_all_single_autograd
+from xtuner.v1.ops.moe.cuda.permute_unpermute import token_unpermute_sum_fp32
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -45,12 +46,19 @@ logger = get_logger()
 
 class TorchAll2AllPreDispatchResult(PreDispatchResult):
     row_id_map: torch.Tensor
+    # One routing weight per permuted row when they travel with the rows (to be applied in the
+    # experts' activation); None when they are applied while combining. ``row_of_slot`` is then the
+    # inverse: for every (token, slot) the row that holds it.
+    router_weights: torch.Tensor | None
+    row_of_slot: torch.Tensor | None
     forward_finished_event: torch.cuda.Event | None
     backward_previous_event: torch.cuda.Event | None
 
 
 class TorchAll2AllDispatchResult(DispatchResult):
     tokens_per_expert_group: torch.Tensor
+    # The routing weight of every received row, in the rows' order (see the pre-dispatch result).
+    router_weights: torch.Tensor | None
     input_splits: list[int]
     output_splits: list[int]
     tp_rank_row_counts: list[int]
@@ -317,7 +325,21 @@ class TorchAll2AllDispatcher(
         tp_group: torch.distributed.ProcessGroup | None = None,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
+        """The dispatcher over ``all_to_all_single``.
+
+        Args:
+            n_routed_experts (int): Number of routed experts over all the ranks.
+            process_group (torch.distributed.ProcessGroup): The expert-parallel group.
+            tp_group (torch.distributed.ProcessGroup | None): The expert-tensor-parallel group.
+            training_dtype (Literal["fp8", "bf16"]): Dtype of the activations while training.
+            generate_dtype (Literal["fp8", "bf16"]): Dtype of the activations while generating.
+            router_weight_in_activation (bool): Carry every row's routing weight to its expert, for
+                the experts' activation to multiply it in (float32, before the down projection), and
+                add a token's experts up in float32 when they come back. The default multiplies the
+                weights while combining, in the activation's dtype.
+        """
         super().__init__(
             n_routed_experts=n_routed_experts,
             process_group=process_group,
@@ -328,6 +350,7 @@ class TorchAll2AllDispatcher(
             "Process group must be provided for `TorchAll2AllDispatcher`. "
             "If you are training a MoE model, it means that `expert parallel` is not enabled in the config."
         )
+        self._router_weight_in_activation = router_weight_in_activation
         self._experts_per_rank = self._n_routed_experts // self._process_group.size()
         # Repeat the experts indicex for all to all dispatch
         self._expert_ids_per_ep_rank = torch.tensor(
@@ -337,6 +360,8 @@ class TorchAll2AllDispatcher(
         )
         if TorchAll2AllDispatcher._comm_stream is None:
             TorchAll2AllDispatcher._comm_stream = cast(torch.cuda.Stream, torch.cuda.Stream(device=DEVICE))
+        if router_weight_in_activation and tp_group is not None and tp_group.size() > 1:
+            raise NotImplementedError("router_weight_in_activation is not implemented with expert tensor parallelism")
         self._expert_tp = ExpertTP(tp_group) if tp_group is not None and tp_group.size() > 1 else None
         if self._expert_tp is not None and TorchAll2AllDispatcher._tp_row_count_stream is None:
             TorchAll2AllDispatcher._tp_row_count_stream = torch.cuda.Stream(device=DEVICE)
@@ -372,10 +397,21 @@ class TorchAll2AllDispatcher(
             forward_finished_event = None
             backward_previous_event = None
 
+        # ``permute`` orders the rows by expert and, within an expert, keeps the (token, slot) pairs in
+        # their order: a stable sort, which is also what the all-to-all splits below assume. The same
+        # order gives every row its routing weight; its inverse gives every (token, slot) its row.
+        router_weights = None
+        row_of_slot = None
+        if self._router_weight_in_activation:
+            rows_in_order = torch.argsort(topk_ids.reshape(-1).long(), stable=True)
+            router_weights = topk_weights.reshape(-1)[rows_in_order]
+            row_of_slot = rows_in_order.argsort()
         return TorchAll2AllPreDispatchResult(
             hidden_states=permuted_hidden_states,
             row_id_map=row_ids_map,
             topk_ids=topk_ids,
+            router_weights=router_weights,
+            row_of_slot=row_of_slot,
             forward_finished_event=forward_finished_event,
             backward_previous_event=backward_previous_event,
         )
@@ -403,6 +439,17 @@ class TorchAll2AllDispatcher(
             if decoding:
                 raise NotImplementedError
             else:
+                router_weights = None
+                if self._router_weight_in_activation:
+                    # The same all-to-all as the rows they belong to.
+                    sent_weights = pre_dispatched["router_weights"]
+                    assert sent_weights is not None  # set by dispatch_preprocess in this mode
+                    router_weights = all_to_all_single_autograd(
+                        sent_weights.contiguous(),
+                        output_split_sizes=output_splits,
+                        input_split_sizes=input_splits,
+                        group=self._process_group,
+                    )
                 return TorchAll2AllDispatchResult(
                     hidden_states=hidden_states,
                     topk_weights=topk_weights,
@@ -410,10 +457,13 @@ class TorchAll2AllDispatcher(
                     input_splits=cast(list[int], input_splits),
                     output_splits=cast(list[int], output_splits),
                     tp_rank_row_counts=tp_rank_row_counts,
+                    router_weights=router_weights,
                     forward_finished_event=None,
                     backward_previous_event=None,
                 )
         else:
+            if self._router_weight_in_activation:
+                raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
             forward_previous_event = pre_dispatched["forward_finished_event"]
             forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
             backward_finished_event = pre_dispatched["backward_previous_event"]
@@ -473,6 +523,7 @@ class TorchAll2AllDispatcher(
                     input_splits=cast(list[int], input_splits),
                     output_splits=cast(list[int], output_splits),
                     tp_rank_row_counts=tp_rank_row_counts,
+                    router_weights=None,
                     backward_previous_event=backward_previous_event,
                     forward_finished_event=forward_finished_event,
                 )
@@ -528,11 +579,20 @@ class TorchAll2AllDispatcher(
         if decoding:
             raise NotImplementedError
         else:
-            return TorchAll2AllPostDispatchResult(
+            router_weights = None
+            received_weights = dispatched["router_weights"]
+            if received_weights is not None:
+                # Permuted once more for the grouped GEMM, by local expert and in a stable order: the
+                # weights follow that order too (see ``dispatch_preprocess``).
+                local_order = torch.argsort(global_input_tokens_local_experts_indices.long(), stable=True)
+                router_weights = received_weights[local_order]
+            result = TorchAll2AllPostDispatchResult(
                 hidden_states=global_input_tokens,
                 row_ids_map=row_ids_map,
                 tokens_per_expert=tokens_per_expert,
+                router_weights=router_weights,
             )
+            return result
 
     @override
     def combine_preprocess(
@@ -661,11 +721,7 @@ class TorchAll2AllDispatcher(
         async_op: bool = False,
     ) -> PostCombineResult:
         if not async_op:
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
+            hidden_states = self._uncombine_rows(pre_dispatched, dispatched, combined)
             backward_finished_event = None
         else:
             forward_previous_event = combined["forward_finished_event"]
@@ -673,11 +729,7 @@ class TorchAll2AllDispatcher(
             assert forward_previous_event is not None, "Please use `async_op=True` for combine!"
             assert backward_finished_event is not None, "Please use `async_op=True` for combine!"
             self.wait_comm_stream(forward_previous_event)
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
+            hidden_states = self._uncombine_rows(pre_dispatched, dispatched, combined)
             if hidden_states.grad_fn is not None:
                 hidden_states.grad_fn.register_hook(
                     get_backward_hook(
@@ -688,6 +740,25 @@ class TorchAll2AllDispatcher(
                 )
 
         return PostCombineResult(hidden_states=hidden_states)
+
+    def _uncombine_rows(
+        self,
+        pre_dispatched: TorchAll2AllPreDispatchResult,
+        dispatched: TorchAll2AllDispatchResult,
+        combined: TorchAll2AllCombineResult,
+    ) -> torch.Tensor:
+        if self._router_weight_in_activation:
+            # The routing weights are in the experts' outputs already; a token's experts are added in float32.
+            row_of_slot = pre_dispatched["row_of_slot"]
+            assert row_of_slot is not None  # set by dispatch_preprocess in this mode
+            return token_unpermute_sum_fp32(
+                combined["hidden_states"], row_of_slot, dispatched["topk_weights"].shape[1]
+            )
+        return unpermute(
+            combined["hidden_states"],
+            pre_dispatched["row_id_map"],
+            probs=dispatched["topk_weights"],
+        )
 
     def wait_comm_stream(self, event: torch.cuda.Event):
         torch.cuda.current_stream().wait_event(event)

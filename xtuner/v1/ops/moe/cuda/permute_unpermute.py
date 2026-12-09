@@ -219,6 +219,19 @@ def cuda_token_permute_torch(
     return permuted_tokens, sorted_indices
 
 
+def token_unpermute_sum_fp32(input_act: Tensor, row_of_slot: Tensor, topk: int) -> Tensor:
+    """The experts' outputs of every token added in float32 and rounded once.
+
+    ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
+    expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
+    ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
+    dtype, which in bfloat16 rounds after every expert.
+    """
+    assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    # gather then sum: a fixed order of the additions, so the result does not depend on the schedule
+    return input_act.float()[row_of_slot.long().view(-1, topk)].sum(dim=1).to(input_act.dtype)
+
+
 def cuda_token_unpermute_torch(
     input_act: torch.Tensor,
     row_id_map: torch.Tensor,

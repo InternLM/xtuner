@@ -79,6 +79,7 @@ Our vision is to establish XTuner V1 as a versatile training backend that seamle
 | GPT OSS    |    ✅     |    ✅    |    🚧     |
 | Deepseek V3|    ✅     |    ✅    |    🚧     |
 | KIMI K2    |    ✅     |    ✅    |    🚧     |
+| Deepseek V4.1 Flash | ❌ | 🚧 | ❌ |
 
 
 ### 🧠 Algorithm

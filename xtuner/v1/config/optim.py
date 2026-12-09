@@ -4,9 +4,11 @@ from typing import Any, Literal, Optional, Tuple
 import torch.distributed as dist
 from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict, Field
+from torch import Tensor
 from typing_extensions import Annotated
 
 from xtuner.v1.optim import AdamW, Muon, Optimizer, SwapAdamW
+from xtuner.v1.optim.muon import muon_state_bytes
 from xtuner.v1.utils import get_logger
 
 
@@ -108,16 +110,44 @@ class MuonConfig(OptimConfig):
     swap_optimizer: Annotated[
         bool, Parameter(help="Keep Muon momentum and AdamW momentum and variance in pinned host memory")
     ] = False
+    swap_optimizer_bytes: Annotated[
+        Optional[int],
+        Parameter(
+            help="With swap_optimizer, keep on the host only the state of the largest parameters until it adds up "
+            "to at least this many bytes; the rest stays on the device. None keeps all of it on the host"
+        ),
+    ] = None
+    moe_gate_up_joint: Annotated[
+        bool,
+        Parameter(help="Orthogonalize each expert's fused gate and up projections as one matrix (default: two)"),
+    ] = False
+    split_fused_projections: Annotated[
+        bool,
+        Parameter(
+            help="Orthogonalize the blocks a module declares in get_muon_split_sizes (per head, group or stream) "
+            "separately; False takes every fused projection as one matrix"
+        ),
+    ] = True
 
     def build(self, model) -> Optimizer:
         trainable_parameters_names = model.trainable_parameters()
         trainable_names = {name for name, _ in trainable_parameters_names}
 
+        # The blocks the modules declare for their fused projections; off, each fused projection is one matrix
         muon_split_sizes = {}
+        if self.split_fused_projections:
+            for module in model.modules():
+                get_muon_split_sizes = getattr(module, "get_muon_split_sizes", None)
+                if callable(get_muon_split_sizes):
+                    muon_split_sizes.update(get_muon_split_sizes())
+
+        # Parameters a module keeps in two dimensions without being one matrix, such as a lookup
+        # table or per-channel gains: they take AdamW, as the embeddings do.
+        muon_excluded: set[Tensor] = set()
         for module in model.modules():
-            get_muon_split_sizes = getattr(module, "get_muon_split_sizes", None)
-            if callable(get_muon_split_sizes):
-                muon_split_sizes.update(get_muon_split_sizes())
+            get_muon_excluded_params = getattr(module, "get_muon_excluded_params", None)
+            if callable(get_muon_excluded_params):
+                muon_excluded.update(get_muon_excluded_params())
 
         untrainable_names = []
         num_total = 0
@@ -135,12 +165,13 @@ class MuonConfig(OptimConfig):
         is_moe_model = num_experts > 1
 
         # Expert parameter patterns for MoE models
-        # Note: fused_w1w3 contains both w1 and w3 weights, so num_experts = 2 * n_routed_experts
+        # Note: fused_w1w3 contains both w1 and w3 weights: two matrices per expert by default, one
+        # when ``moe_gate_up_joint`` is set
         fused_w1w3_patterns = ("fused_w1w3",)
         other_expert_patterns = ("fused_w2", "fused_w1", "fused_w3")
 
         # Separate Muon params into regular and MoE expert params
-        # fused_w1w3 has 2 * num_experts (w1 and w3 each have num_experts)
+        # fused_w1w3 has 2 * num_experts matrices (w1 and w3 each have num_experts), or num_experts
         # other expert params have num_experts
         muon_params_regular = []
         muon_params_moe_fused_w1w3 = []  # num_experts = 2 * n_routed_experts
@@ -158,7 +189,11 @@ class MuonConfig(OptimConfig):
                 # matching Megatron and Automodel. Effectively-1D tensors where one dimension accounts for all
                 # elements (e.g. shape [1, D]) should also be excluded, hence the `p.numel() not in p.shape` condition.
                 is_muon_tensor = (
-                    p.ndim == 2 and "embed_tokens" not in name and "lm_head" not in name and p.numel() not in p.shape
+                    p not in muon_excluded
+                    and p.ndim == 2
+                    and "embed_tokens" not in name
+                    and "lm_head" not in name
+                    and p.numel() not in p.shape
                 )
                 if is_muon_tensor:
                     if is_moe_model and any(pattern in name for pattern in fused_w1w3_patterns):
@@ -194,12 +229,14 @@ class MuonConfig(OptimConfig):
         param_groups: list[dict[str, Any]] = []
         if muon_params_regular:
             param_groups.append(dict(params=muon_params_regular, clip_grad=clip_muon_grad))
-        # fused_w1w3: w1 and w3 are fused, so num_experts = 2 * n_routed_experts
+        # fused_w1w3 stacks each expert's w1 and w3: two matrices per expert, or one per expert when
+        # ``moe_gate_up_joint`` is set, which is what AutoModel's Muon does.
+        fused_w1w3_num_experts = num_experts if self.moe_gate_up_joint else 2 * num_experts
         if muon_params_moe_fused_w1w3:
             param_groups.append(
                 dict(
                     params=muon_params_moe_fused_w1w3,
-                    num_experts=2 * num_experts,
+                    num_experts=fused_w1w3_num_experts,
                     clip_grad=clip_muon_grad,
                 )
             )
@@ -259,13 +296,16 @@ class MuonConfig(OptimConfig):
                 )
                 logger.info(
                     f"Detected MoE model with {num_experts} routed experts, "
-                    f"fused_w1w3 uses num_experts={2 * num_experts} (w1+w3), "
+                    f"fused_w1w3 uses num_experts={fused_w1w3_num_experts}"
+                    f"{' (gate and up as one matrix)' if self.moe_gate_up_joint else ' (w1+w3)'}, "
                     f"other expert params use num_experts={num_experts}"
                 )
             else:
                 logger.info(
                     f"Muon params: {num_muon_regular / 1e6:.2f}M, AdamW params: {num_adamw / 1e6:.2f}M (counts by numel)"
                 )
+            if not self.split_fused_projections:
+                logger.info("Fused projections are orthogonalized whole (split_fused_projections=False)")
             logger.info(f"Untrainable parameters names: {untrainable_names}")
 
         optimizer = Muon(
@@ -283,7 +323,14 @@ class MuonConfig(OptimConfig):
             remainder_strategy=self.remainder_strategy,
             muon_split_sizes=muon_split_sizes,
             swap_optimizer=self.swap_optimizer,
+            swap_optimizer_bytes=self.swap_optimizer_bytes,
         )
+        if self.swap_optimizer and dist.get_rank() == 0:
+            # Each rank's own share: the budget applies to the local shards.
+            params = [(group["algorithm"], p) for group in optimizer.param_groups for p in group["params"]]
+            on_host = sum(muon_state_bytes(p, algo) for algo, p in params if optimizer.keeps_state_on_host(p))
+            total = sum(muon_state_bytes(p, algo) for algo, p in params)
+            logger.info(f"Optimizer state in pinned host memory: {on_host / 2**30:.2f} GiB of {total / 2**30:.2f} GiB")
 
         return optimizer
 

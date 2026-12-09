@@ -6,12 +6,16 @@ TestMuonParamRouting                  MuonConfig.build 的分组路由行为
     test_conv1d_weight_routes_to_adamw          3D depthwise conv1d 权重进 AdamW 组
     test_1d_params_route_to_adamw               1D 参数（norm/bias）进 AdamW 组
     test_fused_expert_weights_keep_num_experts  2D fused expert 权重仍按 num_experts 分组
+    test_gate_and_up_can_be_one_matrix_per_expert  moe_gate_up_joint 时 fused_w1w3 每个专家一张矩阵
+    test_fused_projections_can_be_taken_whole  split_fused_projections=False 时不收集模块的拆分声明
+    test_declared_2d_non_matrix_params_route_to_adamw  模块声明为"非矩阵"的 2D 参数走 AdamW
 """
 
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import torch
 import torch.nn as nn
 
 from xtuner.v1.config.optim import MuonConfig
@@ -28,6 +32,34 @@ class _MuonRoutingProbe(nn.Module):
         self.norm = nn.LayerNorm(8)
         self.fused_w1w3 = nn.Linear(8, 2 * 2 * 4, bias=False)
         self.fused_w2 = nn.Linear(4, 2 * 8, bias=False)
+
+    def trainable_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        return [(name, p) for name, p in self.named_parameters()]
+
+
+class _MuonExcludedProbe(nn.Module):
+    """Declares parameters that are stored in two dimensions but are not one matrix."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.table = nn.Embedding(16, 8)
+        self.scale = nn.Parameter(torch.ones(2, 8))
+        self.matrix = nn.Linear(8, 8, bias=False)
+
+    def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
+        return self.table.weight, self.scale
+
+
+class _MuonSplitProbe(nn.Module):
+    """Declares the row blocks of a fused projection to Muon."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(n_routed_experts=1)
+        self.fused = nn.Linear(8, 8, bias=False)
+
+    def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
+        return {self.fused.weight: (4, 4)}
 
     def trainable_parameters(self) -> list[tuple[str, nn.Parameter]]:
         return [(name, p) for name, p in self.named_parameters()]
@@ -72,3 +104,32 @@ class TestMuonParamRouting:
         groups = self._build_param_groups(model)
         assert groups[id(model.fused_w1w3.weight)]["num_experts"] == 4
         assert groups[id(model.fused_w2.weight)]["num_experts"] == 2
+
+    def test_gate_and_up_can_be_one_matrix_per_expert(self) -> None:
+        # moe_gate_up_joint：fused_w1w3 每个专家当成一张矩阵（AutoModel 的做法），fused_w2 不变
+        model = _MuonRoutingProbe()
+        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
+            MuonConfig(moe_gate_up_joint=True).build(model)
+        groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
+        assert groups[id(model.fused_w1w3.weight)]["num_experts"] == 2
+        assert groups[id(model.fused_w2.weight)]["num_experts"] == 2
+
+    def test_fused_projections_can_be_taken_whole(self) -> None:
+        # split_fused_projections=False：不收集模块的拆分声明，每个融合投影当成一张矩阵（AutoModel 的做法）
+        model = _MuonSplitProbe()
+        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
+            MuonConfig().build(model)
+            assert muon_cls.call_args.kwargs["muon_split_sizes"] == {model.fused.weight: (4, 4)}
+        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
+            MuonConfig(split_fused_projections=False).build(model)
+            assert muon_cls.call_args.kwargs["muon_split_sizes"] == {}
+
+    def test_declared_2d_non_matrix_params_route_to_adamw(self) -> None:
+        # 查表和逐通道增益也存成 2D：模块用 get_muon_excluded_params 声明它们，走 AdamW；
+        # 同一模块里没被声明的矩阵照常进 Muon
+        model = _MuonRoutingProbe()
+        model.lookup = _MuonExcludedProbe()
+        groups = self._build_param_groups(model)
+        assert groups[id(model.lookup.table.weight)].get("algorithm") == "adamw"
+        assert groups[id(model.lookup.scale)].get("algorithm") == "adamw"
+        assert "algorithm" not in groups[id(model.lookup.matrix.weight)]
