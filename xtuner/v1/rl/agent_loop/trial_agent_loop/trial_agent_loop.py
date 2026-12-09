@@ -12,9 +12,17 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
+from mini_agent.protocol import SamplingParams
 from pydantic import Field, model_validator
 
-from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state, get_group_status
+from xtuner.v1.data_proto.rl_data import (
+    RolloutState,
+    SampleParams,
+    Status,
+    TrainMeta,
+    discard_rollout_state,
+    get_group_status,
+)
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
@@ -153,10 +161,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
             params: SampleParams = self.sample_params.model_copy(deep=True)
             if params.sampling_seed is not None:
-                params.sampling_seed += rollout_state.rollout_id
+                params.sampling_seed += cast(int, rollout_state.rollout_id)
             rollout_state.sample_params = params
 
-            sampling_cfg: dict = params.model_dump()
+            sampling_cfg = cast(SamplingParams, params.model_dump())
             ctx = TrialContext(
                 task=task,
                 session_id=sid,
@@ -328,11 +336,11 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             state.status = Status.COMPLETED
             state.reward = {"score": execution_outcome.score}
-            terminal = execution_outcome.terminal
-            if terminal in _OVERLONG_ATTEMPT_TERMINALS:
+            eval_terminal = execution_outcome.terminal
+            if eval_terminal in _OVERLONG_ATTEMPT_TERMINALS:
                 state.finish_reason = "length"
             else:
-                state.finish_reason = "timeout" if terminal == "AgentTimeout" else "stop"
+                state.finish_reason = "timeout" if eval_terminal == "AgentTimeout" else "stop"
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
             return [state]
 
@@ -491,13 +499,15 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 )
                 rejected.extend(parts)
                 continue
-            if not any(part.train_meta.supervised_tokens > 0 for part in parts):
+            # 完成训练转换的片段已经带有训练元数据。
+            part_tokens = [(part, cast(TrainMeta, part.train_meta).supervised_tokens) for part in parts]
+            if not any(tokens > 0 for _, tokens in part_tokens):
                 record_admission_decision(parts, stage="group", accepted=False, reason="no_supervised_tokens")
                 rejected.extend(parts)
                 continue
             record_admission_decision(parts, stage="sample", accepted=True, reason="accepted")
-            kept.extend(part for part in parts if part.train_meta.supervised_tokens > 0)
-            unsupervised.extend(part for part in parts if part.train_meta.supervised_tokens == 0)
+            kept.extend(part for part, tokens in part_tokens if tokens > 0)
+            unsupervised.extend(part for part, tokens in part_tokens if tokens == 0)
 
         if not kept:
             return await _discard_training_group(samples)
@@ -521,7 +531,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         if len(attempts) < self.config.min_valid_attempts:
             record_admission_decision(samples, stage="group", accepted=False, reason="too_few_attempts")
             return await _discard_training_group(samples)
-        if self.config.require_reward_variation and len({part.reward["score"] for part in attempts.values()}) < 2:
+        if (
+            self.config.require_reward_variation
+            and len({cast(dict[str, Any], part.reward)["score"] for part in attempts.values()}) < 2
+        ):
             record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
             return await _discard_training_group(samples)
         record_admission_decision(samples, stage="group", accepted=True, reason="accepted")
