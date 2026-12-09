@@ -11,7 +11,15 @@ from typing import Any, List, Optional
 
 import numpy as np
 import ray
-from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ConnectionTimeoutError, web
+from aiohttp import (
+    ClientConnectionResetError,
+    ClientConnectorError,
+    ClientSession,
+    ClientTimeout,
+    ConnectionTimeoutError,
+    TraceConfig,
+    web,
+)
 
 from transformers import AutoTokenizer
 from xtuner.v1.utils import get_logger
@@ -714,15 +722,44 @@ class SessionServer:
             return web.json_response(_error_payload(fmt, str(exc), 409), status=409)
 
     @asynccontextmanager
-    async def _forwarding_client(self, lease: RequestLease | None):
+    async def _forwarding_client(self, lease: RequestLease | None, *, fmt: str):
         timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
+        headers_sent = False
+        trace_configs = []
+        if lease is not None:
+
+            async def mark_headers_sent(*_):
+                nonlocal headers_sent
+                headers_sent = True
+
+            trace = TraceConfig()
+            trace.on_request_headers_sent.append(mark_headers_sent)
+            trace_configs.append(trace)
+
         try:
-            async with ClientSession(read_bufsize=self.read_bufsize, timeout=timeout) as client:
+            async with ClientSession(
+                read_bufsize=self.read_bufsize, timeout=timeout, trace_configs=trace_configs
+            ) as client:
                 yield client
+        except ClientConnectorError as exc:
+            if lease is None or headers_sent:
+                raise
+            # 未发送请求头且 leased POST 不跳转或重试，连接异常可确认后端未启动。
+            lease.settlement = SettlementReceipt(True, "not_started_connector_error")
+            diagnostic = {
+                "request_id": lease.request_id,
+                "exception_type": type(exc).__name__,
+                "backend_headers_sent": False,
+                "upstream_status": None,
+            }
+            get_logger().warning("request_connector_error {}", json.dumps(diagnostic))
+            raise web.HTTPBadGateway(
+                text=json.dumps(_error_payload(fmt, "Upstream connection failed", HTTPStatus.BAD_GATEWAY)),
+                content_type="application/json",
+            ) from exc
         except (asyncio.TimeoutError, TimeoutError) as exc:
             if lease is not None:
-                # The admitted POST cannot redirect or retry. A connector timeout precedes sending it.
-                if isinstance(exc, ConnectionTimeoutError):
+                if isinstance(exc, ConnectionTimeoutError) and not headers_sent:
                     lease.settlement = SettlementReceipt(True, "not_started_connect_timeout")
                 elif self.defer_forward_timeouts:
                     lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
@@ -854,7 +891,7 @@ class SessionServer:
         forward_start = time.perf_counter()
         # Only non-stream generation takes a lease, so this timeout scope owns
         # upstream I/O and excludes downstream streaming and trace hooks.
-        async with self._forwarding_client(lease if not is_stream else None) as client:
+        async with self._forwarding_client(lease if not is_stream else None, fmt=fmt) as client:
             async with client.request(
                 method=request.method,
                 url=target_url,
