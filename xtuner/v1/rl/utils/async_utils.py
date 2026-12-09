@@ -338,8 +338,8 @@ def find_error_original_task(task_error: BaseException | None, *, seen_by_caller
 def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
     """Run the training owner to completion before the CLI can disconnect Ray.
 
-    Signal callbacks cancel only the main task, once. Cancelling every asyncio
-    task would also cancel shielded ObjectRef waiters and abandon remote finally.
+    Signal callbacks cancel only the main task, once. Cancelling every asyncio task would also cancel shielded
+    ObjectRef waiters and abandon remote finally.
     """
     if threading.current_thread() is not threading.main_thread():
         return asyncio.run(coro)
