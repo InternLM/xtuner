@@ -1386,7 +1386,13 @@ class MoE(BaseModel):
         )
 
     @override
-    def from_hf(self, hf_path: str | Path, strict: bool = True) -> tuple:
+    def from_hf(
+        self,
+        hf_path: str | Path,
+        strict: bool = True,
+        *,
+        load_device: torch.device | str | None = None,
+    ) -> tuple:
         # If model is built on meta device, we need to rebuild rotary embedding since from_hf will not
         # load the `inv_freq` of RotaryEmbedding which is a inpersisitent buffer.
         # This is used for training without FSDP.
@@ -1396,7 +1402,7 @@ class MoE(BaseModel):
         # self.rotary_emb = self.build_rotary_embedding(self.config).to(self.device)
 
         # logger.debug(f"before load hf: self.rotary_emb.sin_coef = {self.rotary_emb.sin_coef}, self.rotary_emb.cos_coef = {self.rotary_emb.cos_coef}")
-        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict)
+        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict, load_device=load_device)
         # logger.debug(f"after load hf: self.rotary_emb.sin_coef = {self.rotary_emb.sin_coef}, self.rotary_emb.cos_coef = {self.rotary_emb.cos_coef}")
 
         return loaded_keys, unloaded_keys, missing_keys
@@ -1405,6 +1411,8 @@ class MoE(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         if fsdp_config.hsdp_sharding_size is not None and self.config.expert_tp_size > 1:
             raise NotImplementedError("HSDP with ExpertTP is not supported")
@@ -1554,7 +1562,7 @@ class MoE(BaseModel):
                 module.forward = types.MethodType(self.patched_emb_forward, module)  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
         return self
 
     @property
