@@ -37,7 +37,13 @@ from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
 from xtuner.v1.optim import AdamW, SwapAdamW
-from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, zeropower_via_newtonschulz5
+from xtuner.v1.optim.muon import (
+    Muon,
+    _muonsplit_newton_schulz,
+    adamw_update_foreach,
+    muon_state_bytes,
+    zeropower_via_newtonschulz5,
+)
 
 
 # ─── Test: Newton-Schulz functions ───────────────────────────────────────────
@@ -76,6 +82,88 @@ class TestNewtonSchulz(DeterministicDDPTestCase):
             assert not torch.isnan(result1).any()
             assert not torch.isnan(result2).any()
             torch.testing.assert_close(result1, result2, atol=3e-2, rtol=3e-2)
+
+    def test_pytorch_iteration_is_its_formulas(self):
+        """The iteration writes its buffers in place; the result is that of the
+        formulas it stands for, bit for bit."""
+        self.create_pg("cuda")
+        constants = [
+            (4.0848, -6.8946, 2.9270),
+            (3.9505, -6.3029, 2.6377),
+            (3.7418, -5.5913, 2.3037),
+            (2.8769, -3.1427, 1.2046),
+            (2.8366, -3.0525, 1.2012),
+        ]
+
+        def formulas(gradient, epsilon):
+            x = gradient.to(dtype=torch.bfloat16)
+            transposed = x.size(-2) > x.size(-1)
+            if transposed:
+                x = x.mT
+            x = x / (x.norm(dim=(-2, -1), keepdim=True) + epsilon)
+            for a, b, c in constants:
+                gram = x @ x.mT
+                scaled = b * gram + c * (gram @ gram)
+                x = a * x + scaled @ x
+            return x.mT if transposed else x
+
+        torch.manual_seed(0)
+        # A wide matrix, a tall one, a batch of square ones and a batch of wide ones.
+        for shape in ((64, 128), (128, 64), (3, 96, 96), (2, 64, 128)):
+            gradient = torch.randn(*shape, device="cuda", dtype=torch.float32)
+            result = zeropower_via_newtonschulz5(gradient, epsilon=1e-7)
+            assert torch.equal(result, formulas(gradient, 1e-7)), shape
+
+    def test_adamw_step_is_its_formulas(self):
+        """The step releases its intermediates early and reuses the
+        denominator's buffers; weights, momentum and variance are those of the
+        formulas it stands for, bit for bit."""
+        self.create_pg("cuda")
+
+        def formulas(weights, gradients, momentum, variance, lr, beta1, beta2, weight_decay, step, epsilon):
+            weights = [weight.clone() for weight in weights]
+            momentum = [buffer.clone() for buffer in momentum]
+            variance = [buffer.clone() for buffer in variance]
+            size = len(weights)
+            cast = [gradient.to(dtype=momentum[0].dtype) for gradient in gradients]
+            torch._foreach_lerp_(momentum, cast, [1 - beta1] * size)
+            squares = torch._foreach_mul(cast, cast)
+            squares = [square.to(dtype=variance[0].dtype) for square in squares]
+            torch._foreach_lerp_(variance, squares, [1 - beta2] * size)
+            denominator = torch._foreach_sqrt(variance)
+            torch._foreach_div_(denominator, (1 - beta2**step).sqrt())
+            torch._foreach_add_(denominator, [epsilon] * size)
+            torch._foreach_mul_(weights, 1 - lr * weight_decay)
+            update = torch._foreach_div(momentum, denominator)
+            torch._foreach_mul_(update, lr / (1 - beta1**step))
+            torch._foreach_sub_(weights, update)
+            return weights, momentum, variance
+
+        lr, beta1, beta2, decay = (torch.tensor(value, device="cuda") for value in (1e-3, 0.9, 0.95, 0.01))
+        torch.manual_seed(0)
+        shapes = [(1024, 512), (512, 1024), (777, 333), (4096,)]
+        # Gradients in the parameters' dtype, and gradients in bfloat16 for float32 parameters.
+        for gradient_dtype in (torch.float32, torch.bfloat16):
+            weights = [torch.randn(*shape, device="cuda") for shape in shapes]
+            momentum = [torch.randn(*shape, device="cuda") * 0.1 for shape in shapes]
+            variance = [torch.rand(*shape, device="cuda") for shape in shapes]
+            expected = (
+                [weight.clone() for weight in weights],
+                [buffer.clone() for buffer in momentum],
+                [buffer.clone() for buffer in variance],
+            )
+            for step in (1, 2, 3):
+                gradients = [torch.randn(*shape, device="cuda", dtype=gradient_dtype) for shape in shapes]
+                copies = [gradient.clone() for gradient in gradients]
+                adamw_update_foreach(weights, gradients, momentum, variance, lr, beta1, beta2, decay, step, 1e-8)
+                expected = formulas(
+                    expected[0], gradients, expected[1], expected[2], lr, beta1, beta2, decay, step, 1e-8
+                )
+                for actual, reference in zip(weights + momentum + variance, expected[0] + expected[1] + expected[2]):
+                    assert torch.equal(actual, reference), (gradient_dtype, step)
+                # The gradients are read, not written.
+                for gradient, copy in zip(gradients, copies):
+                    assert torch.equal(gradient, copy)
 
     def test_muonsplit_matches_independent_blocks(self):
         # 行为：MuonSplit 必须逐逻辑块独立正交化、按块施加 lr 缩放，尾部多余行保持为零
@@ -507,22 +595,75 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             )
 
     @parametrize.parametrize("use_triton", [False, True])
-    def test_swap_optimizer_matches_device_state_and_loads_pinned(self, use_triton: bool) -> None:
+    @parametrize.parametrize("swap_bytes", [None, "part"])
+    def test_swap_optimizer_matches_device_state_and_loads_pinned(self, use_triton: bool, swap_bytes) -> None:
         """Keep nonzero momentum and identical next updates across swap and DCP
-        resume."""
+        resume, with all of the state on the host or with only the largest part
+        of it there."""
         self.create_pg("cuda")
         config = ToyMoEModelConfig(compile_cfg=False)
         fsdp = FSDPConfig(param_dtype=torch.float32, reduce_dtype=torch.float32, torch_compile=False)
 
-        def build(seed: int, swap: bool) -> tuple[ToyMoEModel, Muon]:
+        def build(seed: int, swap: bool, swap_bytes: int | None = None) -> tuple[ToyMoEModel, Muon]:
             torch.manual_seed(seed)
             model = config.build().to("cuda")
             model.fully_shard(fsdp)
-            optimizer = MuonConfig(lr=0.01, weight_decay=0.01, swap_optimizer=swap, use_triton=use_triton).build(model)
+            optimizer = MuonConfig(
+                lr=0.01, weight_decay=0.01, swap_optimizer=swap, swap_optimizer_bytes=swap_bytes, use_triton=use_triton
+            ).build(model)
             return model, optimizer
 
         model, optimizer = build(42, False)
-        swap_model, swap_optimizer = build(42, True)
+        budget = None
+        if swap_bytes is not None:
+            # A budget that ends inside the batch of the four same-shape ``fcs`` matrices: everything
+            # larger, then three of them, so that batch is updated partly from copies, partly in place.
+            names = dict(model.named_parameters())
+            sizes = {
+                param: muon_state_bytes(param, group["algorithm"])
+                for group in optimizer.param_groups
+                for param in group["params"]
+            }
+            smallest = sizes[names["fcs.0.weight"]]
+            budget = sum(size for size in sizes.values() if size > smallest) + 3 * smallest
+
+        def on_host(current_optimizer: Muon) -> set[torch.Tensor]:
+            """The parameters the budget keeps on the host: the largest first,
+            until their state fills it; every parameter without a budget."""
+            sized = sorted(
+                (
+                    (param, muon_state_bytes(param, group["algorithm"]))
+                    for group in current_optimizer.param_groups
+                    for param in group["params"]
+                ),
+                key=lambda item: -item[1],
+            )
+            chosen, kept = set(), 0
+            for param, size in sized:
+                if budget is not None and kept >= budget:
+                    break
+                chosen.add(param)
+                kept += size
+            return chosen
+
+        def state_on(current_optimizer: Muon, parameter: torch.Tensor, key: str) -> torch.Tensor:
+            """The parameter's optimizer state, on the host and pinned when the
+            budget keeps it there, on the device otherwise."""
+            actual = current_optimizer.state[parameter][key].to_local()
+            host = parameter in on_host(current_optimizer)
+            assert actual.device.type == ("cpu" if host else "cuda")
+            assert actual.is_pinned() == host
+            assert torch.count_nonzero(actual) > 0, key
+            return actual
+
+        swap_model, swap_optimizer = build(42, True, budget)
+        if budget is not None:
+            names = {param: name for name, param in swap_model.named_parameters()}
+            on_host_names = {names[param] for param in on_host(swap_optimizer)}
+            # The embedding and the head have two moments each and come first; the norms are last.
+            assert {"embed_tokens.weight", "lm_head.weight"} <= on_host_names
+            assert not {"norm.weight", "norm.bias"} & on_host_names
+            assert sum(name.startswith("fcs.") for name in on_host_names) in (2, 3)
         for step in range(3):
             torch.manual_seed(step)
             input_ids = torch.randint(0, config.vocab_size, (1, 8), device="cuda")
@@ -552,13 +693,11 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             assert group["algorithm"] == swap_group["algorithm"]
             for p, q in zip(group["params"], swap_group["params"]):
                 for key in ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",):
-                    actual = swap_optimizer.state[q][key].to_local()
-                    assert actual.device.type == "cpu" and actual.is_pinned()
-                    assert torch.count_nonzero(actual) > 0, key
-                    assert torch.equal(optimizer.state[p][key].to_local().cpu(), actual)
+                    actual = state_on(swap_optimizer, q, key)
+                    assert torch.equal(optimizer.state[p][key].to_local().cpu(), actual.cpu())
             assert group["step"] == swap_group["step"] == 3
 
-        loaded_model, loaded_optimizer = build(0, True)
+        loaded_model, loaded_optimizer = build(0, True, budget)
         assert not loaded_optimizer.state
         with tempfile.TemporaryDirectory() as directory:
             saved_engine = object.__new__(TrainEngine)
@@ -580,10 +719,8 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             assert loaded_group["step"] == group["step"] == 3
             for p, q in zip(group["params"], loaded_group["params"]):
                 for key in ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",):
-                    actual = loaded_optimizer.state[q][key].to_local()
-                    assert actual.device.type == "cpu" and actual.is_pinned()
-                    assert torch.count_nonzero(actual) > 0, key
-                    assert torch.equal(optimizer.state[p][key].to_local().cpu(), actual)
+                    actual = state_on(loaded_optimizer, q, key)
+                    assert torch.equal(optimizer.state[p][key].to_local().cpu(), actual.cpu())
 
         before_resume = [p.to_local().detach().clone() for p in loaded_model.parameters()]
         input_ids = torch.randint(0, config.vocab_size, (1, 8), device="cuda")
@@ -607,9 +744,7 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
                 for key in ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",):
                     expected = optimizer.state[p][key].to_local().cpu()
                     for current_optimizer, parameter in ((swap_optimizer, q), (loaded_optimizer, restored)):
-                        actual = current_optimizer.state[parameter][key].to_local()
-                        assert actual.device.type == "cpu" and actual.is_pinned()
-                        assert torch.equal(actual, expected), key
+                        assert torch.equal(state_on(current_optimizer, parameter, key).cpu(), expected), key
 
     @parametrize.parametrize("swap", [False, True])
     def test_adamw_state_device_policy(self, swap: bool):

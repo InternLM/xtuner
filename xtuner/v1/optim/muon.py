@@ -61,6 +61,28 @@ def _to_pinned_host(tensor: Tensor) -> Tensor:
     return tensor.to("cpu").pin_memory()
 
 
+def muon_state_bytes(param: Tensor, algorithm: str) -> int:
+    """Bytes of optimizer state a parameter's local shard keeps: momentum, plus
+    variance for AdamW."""
+    local = param.to_local() if isinstance(param, DTensor) else param
+    return local.numel() * local.element_size() * (2 if algorithm == "adamw" else 1)
+
+
+def _swap_in(states: list[Tensor], refs: list[Tensor]) -> tuple[list[Tensor | None], list[Tensor]]:
+    """Prepare local optimizer states for one step under swapping.
+
+    A state kept on the host is copied to the device of the matching ``refs`` entry and listed for the
+    write-back; one kept on the device is updated where it is.
+
+    Returns:
+        (host states, ``None`` where the state stays on the device; the states to update on the device).
+    """
+    on_host = [state.device.type == "cpu" for state in states]
+    return [state if host else None for state, host in zip(states, on_host)], [
+        state.to(ref.device, non_blocking=True) if host else state for state, host, ref in zip(states, on_host, refs)
+    ]
+
+
 def create_param_batches(
     params: Sequence[Tensor],
     batch_size: int,
@@ -288,7 +310,9 @@ def adamw_update_foreach(  # type: ignore
     # V = beta2 * V + (1 - beta2) * G * G
     G_square = torch._foreach_mul(G, G)
     G_square_v = [g.to(dtype=V_dtype) for g in G_square]
+    del G  # the cast copies, if there were any, are not needed any more
     torch._foreach_lerp_(V, G_square_v, [1 - beta2] * batch_size)
+    del G_square, G_square_v
 
     # Bias correction
     bias_correction1 = 1 - beta1**step
@@ -314,9 +338,12 @@ def adamw_update_foreach(  # type: ignore
 
     # Weight update
     # X = X - adj_lr * M / denom
-    M_div = torch._foreach_div(M, denom)
-    torch._foreach_mul_(M_div, adj_lr)
-    torch._foreach_sub_(X, M_div)
+    # M / denom is written into denom, which is not read again: the momentum M is, by the next
+    # step. A second list of the batch's size beside the first is what does not fit when the batch
+    # holds the embedding and the head, each a few GiB.
+    update = [torch.div(buffer, denominator, out=denominator) for buffer, denominator in zip(M, denom)]
+    torch._foreach_mul_(update, adj_lr)
+    torch._foreach_sub_(X, update)
 
 
 # "ragged_all_to_all" is chosen per batch, not per mesh group; every other value can come
@@ -385,6 +412,9 @@ class Muon(Optimizer):
             orthogonalize and scale independently. Used by GLM MuonSplit attention projections.
         swap_optimizer (bool): Keep Muon momentum and AdamW momentum and variance in pinned host memory.
             Copy states to the device for each step and write updated states back before the step returns.
+        swap_optimizer_bytes (int | None): With ``swap_optimizer``, keep on the host only the state of the
+            largest parameters until it adds up to at least this many bytes; the rest stays on the device.
+            ``None`` keeps all of it on the host.
 
     Muon optimizer algorithm by Keller Jordan: https://kellerjordan.github.io/posts/muon/
     FSDP2 Muon uses all-to-all communications: https://www.essential.ai/blog/infra
@@ -407,6 +437,7 @@ class Muon(Optimizer):
         remainder_strategy: Literal["agrs", "pad_all2all", "ragged_all_to_all"] = "pad_all2all",
         muon_split_sizes: dict[Tensor, tuple[int, ...]] | None = None,
         swap_optimizer: bool = False,
+        swap_optimizer_bytes: int | None = None,
     ):
         # Check hyperparameters
         if lr < 0.0:
@@ -446,6 +477,26 @@ class Muon(Optimizer):
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
         self._swap_optimizer = swap_optimizer
+        if swap_optimizer_bytes is not None and (not swap_optimizer or swap_optimizer_bytes < 0):
+            raise ValueError(f"Invalid swap_optimizer_bytes: {swap_optimizer_bytes}; it needs swap_optimizer=True")
+        # None swaps every parameter's state; otherwise only the largest ones, until their state fills the budget.
+        self._host_state_params: set[Tensor] | None = None
+        if swap_optimizer and swap_optimizer_bytes is not None:
+            sized = sorted(
+                (
+                    (param, muon_state_bytes(param, group["algorithm"]))
+                    for group in self.param_groups
+                    for param in group["params"]
+                ),
+                key=lambda item: -item[1],
+            )
+            self._host_state_params = set()
+            kept = 0
+            for param, size in sized:
+                if kept >= swap_optimizer_bytes:
+                    break
+                self._host_state_params.add(param)
+                kept += size
         self.register_state_dict_post_hook(self._remove_clip_grad_policy)
         self.register_load_state_dict_pre_hook(self._restore_clip_grad_policy)
         if swap_optimizer:
@@ -563,18 +614,24 @@ class Muon(Optimizer):
             state["momentum"] = torch.zeros_like(param)
             if algo == "adamw":
                 state["variance"] = torch.zeros_like(param)
-            if self._swap_optimizer:
+            if self.keeps_state_on_host(param):
                 state["momentum"] = _to_pinned_host(state["momentum"])
                 if algo == "adamw":
                     state["variance"] = _to_pinned_host(state["variance"])
         return state
 
+    def keeps_state_on_host(self, param: Tensor) -> bool:
+        return self._swap_optimizer and (self._host_state_params is None or param in self._host_state_params)
+
     @staticmethod
     def _swap_loaded_states_to_host(optimizer: TorchOptimizer) -> None:
         # load_state_dict casts state tensors to the parameter device; restore host residency.
+        optimizer = cast("Muon", optimizer)
         for group in optimizer.param_groups:
             keys = ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",)
             for param in group["params"]:
+                if not optimizer.keeps_state_on_host(param):
+                    continue
                 state = optimizer.state[param]
                 for key in keys:
                     value = state.get(key)
@@ -909,8 +966,7 @@ class Muon(Optimizer):
         momentums = [s["momentum"] for s in states]
         host_momentums = None
         if self._swap_optimizer:
-            host_momentums = maybe_to_local(momentums)
-            momentums = [m.to(g.device, non_blocking=True) for m, g in zip(host_momentums, gradients)]
+            host_momentums, momentums = _swap_in(maybe_to_local(momentums), gradients)
         # Use original global shapes before communication or to_local(), and the
         # current group configuration (including values restored from a checkpoint).
         lr_ratios = [self._param_lr_ratio(p, group) for p in params]
@@ -995,10 +1051,8 @@ class Muon(Optimizer):
             host_momentums = None
             host_variances = None
             if self._swap_optimizer:
-                host_momentums = momentums
-                host_variances = variances
-                momentums = [m.to(p.device, non_blocking=True) for m, p in zip(momentums, local_params)]
-                variances = [v.to(p.device, non_blocking=True) for v, p in zip(variances, local_params)]
+                host_momentums, momentums = _swap_in(momentums, local_params)
+                host_variances, variances = _swap_in(variances, local_params)
 
             lr = torch.tensor(group["lr"])
             beta1 = torch.tensor(group["beta1"])
@@ -1044,12 +1098,15 @@ def muon_update_batch_async(
     num_experts: int = 1,  # Number of experts for MoE models
     batch_size: int | None = None,  # If set, pad X/G/M to this size with zeros
     global_shard_dim_size: int | None = None,  # FSDP-visible shard dim; required for "agrs"/"all_to_all"
-    M_host: list[Tensor] | None = None,  # Authoritative pinned host momentum when swapping
+    M_host: list[Tensor | None] | None = None,  # Host momentum when swapping; None: stays on the device
 ) -> Generator[None, None, None]:
     """Batched version of Muon update.
 
     Batch size should be equal to number of GPUs. All tensors in a batch should have identical shape, sharding, and
     dtype. Identical hyperparameters are used for all tensors in the batch.
+
+    ``M_host`` lists the pinned host momentum each entry of ``M`` was copied from and is written back
+    to, or ``None`` where the momentum stays on the device and ``M`` is the state itself.
 
     The ``comm_strategy`` parameter determines the communication pattern:
     - ``"agrs"``: All-Gather + Reduce-Scatter. Handles partial batches (fewer params than ranks) and
@@ -1084,7 +1141,8 @@ def muon_update_batch_async(
     if M_host is not None:
         # Orthogonalization only reads U; copy momentum back while communication runs.
         for host, updated in zip(M_host, maybe_to_local(M)):
-            host.copy_(updated, non_blocking=True)
+            if host is not None:
+                host.copy_(updated, non_blocking=True)
 
     # Orthogonalize — dispatch to the appropriate communication strategy
     if comm_strategy == "agrs":
@@ -1674,17 +1732,19 @@ def adamw_update_foreach_async(
     weight_decay: Tensor,  # Weight decay (scalar tensor)
     step: int,
     epsilon: float,
-    M_host: list[Tensor] | None = None,
-    V_host: list[Tensor] | None = None,
+    M_host: list[Tensor | None] | None = None,
+    V_host: list[Tensor | None] | None = None,
 ) -> Generator[None, None, None]:
     """Async wrapper around foreach AdamW update."""
     adamw_update_foreach(X, G, M, V, lr, beta1, beta2, weight_decay, step, epsilon)
     if M_host is not None:
         for host, updated in zip(M_host, M):
-            host.copy_(updated, non_blocking=True)
+            if host is not None:
+                host.copy_(updated, non_blocking=True)
     if V_host is not None:
         for host, updated in zip(V_host, V):
-            host.copy_(updated, non_blocking=True)
+            if host is not None:
+                host.copy_(updated, non_blocking=True)
     yield
 
 
@@ -1855,11 +1915,23 @@ def zeropower_via_newtonschulz5(G: Tensor, epsilon: float = 1e-7):
     # Ensure spectral norm is at most 1 for each matrix independently
     X = X / (X.norm(dim=(-2, -1), keepdim=True) + epsilon)
 
-    # Newton-Schulz iteration over independent batch matrices via `@`
+    # Newton-Schulz iteration over independent batch matrices via `@`. Every product and sum here
+    # is the one of ``B = b * A + c * (A @ A)`` and ``X = a * X + B @ X``, rounded once as before;
+    # they are written into the buffers that are not read again (``A``, ``A @ A`` and the old ``X``),
+    # which halves what the iteration needs on top of its input: for a batch of 48 expert matrices of
+    # 4608 x 5120 in bfloat16, 6 GiB instead of 12.
     for a, b, c in ns_consts:
         A = X @ X.mT
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        A2 = A @ A
+        A *= b
+        A2 *= c
+        A += A2
+        del A2
+        A2 = A @ X
+        del A
+        X *= a
+        X += A2
+        del A2
 
     if need_transpose:
         X = X.mT
