@@ -8,6 +8,17 @@ from pathlib import Path
 
 import pytest
 from mini_agent import Failure, decode_worker_result
+from mini_agent.protocol import JsonValue
+
+
+INVALID_REPORT_FIELDS: list[tuple[JsonValue, JsonValue, JsonValue]] = [
+    ("Unknown", None, ["r1"]),
+    ("Submitted", None, None),
+    ("MaxTurns", None, [{}]),
+    ("ContextLimit", 1, ["r1"]),
+    ("Submitted", None, "r1"),
+    ([], None, []),
+]
 
 
 @pytest.mark.parametrize(
@@ -21,14 +32,7 @@ from mini_agent import Failure, decode_worker_result
         {"ok": False, "failure": {"code": 1, "phase": "worker", "detail": "bad"}},
         *[
             {"ok": True, "report": {"terminal": terminal, "submission": submission, "observed_request_ids": ids}}
-            for terminal, submission, ids in [
-                ("Unknown", None, ["r1"]),
-                ("Submitted", None, None),
-                ("MaxTurns", None, [{}]),
-                ("ContextLimit", 1, ["r1"]),
-                ("Submitted", None, "r1"),
-                ([], None, []),
-            ]
+            for terminal, submission, ids in INVALID_REPORT_FIELDS
         ],
     ],
 )
