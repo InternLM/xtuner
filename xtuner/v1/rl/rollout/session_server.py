@@ -135,7 +135,8 @@ def _is_complete_turn(response: dict | None) -> bool:
 
 
 def _extract_turn_finish_reason(response: dict | None, fmt: str) -> str | None:
-    """Normalize successful protocol terminals without changing backend settlement rules."""
+    """Normalize successful protocol terminals without changing backend
+    settlement rules."""
     if response is None or _is_error_payload(response):
         return None
     if fmt == FMT_ANTHROPIC:

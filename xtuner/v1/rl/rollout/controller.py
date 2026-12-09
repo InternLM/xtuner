@@ -348,10 +348,11 @@ class RolloutController:
             raise RuntimeError(f"Backend {method} failed under request barrier")
 
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
-        """Retire routing, then drain the original leases on every SessionServer.
+        """Retire routing, then drain the original leases on every
+        SessionServer.
 
-        A pending request prevents grading until ordinary offload certifies the
-        backend stop. An Attempt returns this outcome within its own budget.
+        A pending request prevents grading until ordinary offload certifies the backend stop. An Attempt returns this
+        outcome within its own budget.
         """
         try:
             async with asyncio.timeout(timeout) as scope:

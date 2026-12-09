@@ -143,7 +143,8 @@ class RequestGate:
             self._condition.notify_all()
 
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
-        """Retire admission and certify that the session has no unsettled request."""
+        """Retire admission and certify that the session has no unsettled
+        request."""
         try:
             async with asyncio.timeout(timeout) as scope:
                 async with self._condition:
