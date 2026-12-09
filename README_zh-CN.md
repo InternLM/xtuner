@@ -85,6 +85,7 @@ XTuner V1 致力于持续提升超大规模 MoE 模型的预训练、指令微�
 | GPT OSS    |    ✅     |    ✅    |    ❌     |
 | Deepseek V3|    ✅     |    ✅    |    ❌     |
 | KIMI K2    |    ✅     |    ✅    |    ❌     |
+| Deepseek V4.1 Flash | ❌ | 🚧 | ❌ |
 
 
 ### 🧠 算法套件
