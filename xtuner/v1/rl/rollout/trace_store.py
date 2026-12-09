@@ -417,11 +417,10 @@ class RolloutTraceStore:
     ):
         """Return the exported traces, or (traces, stats) when requested.
 
-        Request terminals are enumerated only for this export. No second node
-        store, cached ancestry or reconstructed training tokens are retained.
-        An incomplete session returns the original Failure in either mode.
-        If labels are malformed, stats is None and the trace stays with its
-        existing consumer so normal validation and cleanup retain ownership.
+        Request terminals are enumerated only for this export. No second node store, cached ancestry or reconstructed
+        training tokens are retained. An incomplete session returns the original Failure in either mode. If labels are
+        malformed, stats is None and the trace stays with its existing consumer so normal validation and cleanup retain
+        ownership.
         """
         from mini_agent import Failure
 

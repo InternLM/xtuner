@@ -10,11 +10,11 @@ _RAW_ARGUMENTS_KEY = "__xtuner_raw_arguments__"
 
 
 def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str | Path, chat_template: str) -> Path:
-    """Use one explicit HF template for rollout, training tokenization and HF export.
+    """Use one explicit HF template for rollout, training tokenization and HF
+    export.
 
-    The caller supplies the template and a run-owned directory. Both the
-    tokenizer and the engine can open the returned directory without copying
-    or modifying the model weights.
+    The caller supplies the template and a run-owned directory. Both the tokenizer and the engine can open the returned
+    directory without copying or modifying the model weights.
     """
     source = Path(model_dir).resolve(strict=True)
     local_template = source / "chat_template.jinja"
