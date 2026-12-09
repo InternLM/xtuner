@@ -105,9 +105,7 @@ def decode_generation_reply(
         if not isinstance(reply, dict) or reply.get("error") or reply.get("type") == "error":
             raise ValueError("upstream error payload")
         choices = reply.get("choices")
-        complete = bool(choices) and all(
-            c.get("finish_reason") in {"stop", "length", "tool_calls"} for c in choices
-        )
+        complete = bool(choices) and all(c.get("finish_reason") in {"stop", "length", "tool_calls"} for c in choices)
         if not complete:
             raise ValueError("upstream response has no complete terminal")
         if not isinstance(reply.get("id"), str) or not reply["id"]:
@@ -162,7 +160,7 @@ class SessionBridge:
 
     async def __aenter__(self) -> SessionBridge:
         self._crash_signal = asyncio.get_running_loop().create_future()
-        app = web.Application()
+        app = web.Application(client_max_size=self.req.max_request_body_bytes)
         app.router.add_post("/v1/chat/completions", self._handle)
         self._runner = web.AppRunner(app, shutdown_timeout=1.0)
         self._sock = socket.socket()

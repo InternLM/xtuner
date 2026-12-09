@@ -54,7 +54,14 @@ request = ma.WorkerRequest(
 assert ma.WorkerRequest.from_json(json.dumps(asdict(request))) == request
 legacy = asdict(request)
 del legacy["trace_carrier"]
-assert ma.WorkerRequest.from_json(json.dumps(legacy)).trace_carrier == {}
+del legacy["max_request_body_bytes"]
+default_request = ma.WorkerRequest.from_json(json.dumps(legacy))
+assert default_request.trace_carrier == {}
+assert default_request.max_request_body_bytes == 16 * 1024**2
+custom = dict(legacy, max_request_body_bytes=2 * 1024**2)
+parsed = ma.WorkerRequest.from_json(json.dumps(custom))
+assert parsed.max_request_body_bytes == 2 * 1024**2
+assert ma.WorkerRequest.from_json(json.dumps(asdict(parsed))) == parsed
 parent = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
 carrier = {
     "Traceparent": parent,

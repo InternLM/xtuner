@@ -13,6 +13,7 @@ JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 ProtocolName: TypeAlias = Literal["chat", "anthropic", "responses"]
 TerminalStatus: TypeAlias = Literal["Submitted", "MaxTurns", "ContextLimit"]
+DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024**2
 
 
 def allowed_w3c_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -108,6 +109,11 @@ class WorkerRequest:
     # Complete task environment captured before control/SDK variables are injected.
     tool_env: dict[str, str] = field(default_factory=dict)
     trace_carrier: dict[str, str] = field(default_factory=dict)
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+
+    def __post_init__(self) -> None:
+        if type(self.max_request_body_bytes) is not int or self.max_request_body_bytes <= 0:
+            raise ValueError("max_request_body_bytes must be a positive integer")
 
     @classmethod
     def from_json(cls, raw_text: str) -> WorkerRequest:
@@ -124,6 +130,7 @@ class WorkerRequest:
             tool_user=raw.get("tool_user"),
             tool_env=raw.get("tool_env", {}),
             trace_carrier=allowed_w3c_headers(carrier) if isinstance(carrier, dict) else {},
+            max_request_body_bytes=raw.get("max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES),
         )
 
 
