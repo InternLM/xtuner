@@ -96,7 +96,7 @@ row = {
 # sandbox_cfg 由调用方提供平台连接与 credential_file。
 trial_cfg = SandboxTrialConfig[GradeOptions](
     sandbox=sandbox_cfg,
-    harness=HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
+    harness=HarnessSpec("mini_swe", options={"prompt_profile": "mini"}),
     decode_grade=decode_grade,
 )
 ```
@@ -204,7 +204,7 @@ class HarnessConfig:
 
 | Harness | wire 与兼容边界 |
 | --- | --- |
-| mini-swe | Chat。显式 `prompt_profile`，原生轮次与提交终态。有界工具输出，控制进程用私有 cwd。 |
+| mini-swe | Chat。可选 `prompt_profile`（缺省 `mini`，SWE 用 `swebench`），原生轮次与提交终态。有界工具输出，控制进程用私有 cwd。 |
 | Claude Code | Anthropic Messages。SDK 追加 `/v1`，环境变量用 `ctx.bridge_url`。先读原生 `error_max_turns` 事件，再检查通用非零退出，策略触顶返回 `MaxTurns`。 |
 | OpenCode | Chat。`openai-compatible` provider 和专用 HOME/XDG 路径。`step_finish` 等完成事件支持报告提交。 |
 | Codex | Responses。`wire_protocol.py` 将支持的文本、函数调用、`previous_response_id` 映射到 Chat，按 CLI 需要返回 Responses SSE。 |

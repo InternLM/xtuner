@@ -19,7 +19,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 
 该测试命令使用仓库 CPU 环境；真实 worker CLI 的隔离解释器由根 `tests/conftest.py` 提供。共享协议自身的标准库边界仍由 `test_protocol.py` 中的 `python -S` 子进程验证。
 
-`request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 必须显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "default"})`；默认提示词源于 mini-swe-agent 2.4.6。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
+`request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 的 `prompt_profile` 可选，缺省使用 `mini`（`plugins/mini_agent/prompts/mini.yaml`，源于 mini-swe-agent 2.4.6）；SWE 任务显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "swebench"})`。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
 
 - `WorkerRequest.trace_carrier` 可选，旧请求文件缺少该字段时使用空字典。Bridge 在生成请求上保留认证头，并透传 `traceparent`、`tracestate` 和调用路径 baggage。worker 使用标准库处理这些字段。
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。

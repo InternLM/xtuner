@@ -110,9 +110,9 @@ class HarnessConfig:
                 "Create marker, then submit.",
                 HarnessSpec(
                     harness_module,
-                    options={"profile": "default"}
+                    options={"profile": "mini"}
                     if harness_module.startswith("external_swe")
-                    else {"prompt_profile": "default"},
+                    else {"prompt_profile": "mini"},
                 ),
                 ModelSettings(url, "attempt-1", "test", {"temperature": 1.0}, SequenceLimits(4096, 4096, 100)),
                 HarnessLimits(30, 5, command_seconds=2, max_turns=turns),
@@ -147,7 +147,7 @@ class HarnessConfig:
             assert all(call["max_tokens"] == 100 and call["session_id"] == "attempt-1" for call in calls)
             assert not (tmp_path / "fatal.txt").exists()
             if harness_module.startswith("external_swe"):
-                assert (tmp_path / "work/external-config-built").read_text() == "default"
+                assert (tmp_path / "work/external-config-built").read_text() == "mini"
 
     asyncio.run(scenario())
 
@@ -424,7 +424,7 @@ def test_invalid_tool_identity_fails_preparation_before_any_model_request(tmp_pa
             req = WorkerRequest(
                 str(tmp_path),
                 "solve",
-                HarnessSpec("mini_swe", options={"prompt_profile": "default"}),
+                HarnessSpec("mini_swe", options={"prompt_profile": "mini"}),
                 ModelSettings(url, "bad-tool-user", "test", {}, SequenceLimits(4096, 4096, 100)),
                 HarnessLimits(30, 5, max_turns=1),
                 tool_user="mini-agent-user-that-does-not-exist",

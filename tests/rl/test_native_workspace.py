@@ -281,7 +281,7 @@ def test_native_workspace_reaches_real_tools_and_verify_cwd(tmp_path, isolated_w
                 harness=HarnessSpec(
                     "mini_swe",
                     python=isolated_worker_python,
-                    options={"prompt_profile": "default"},
+                    options={"prompt_profile": "mini"},
                     env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
                 ),
                 max_turns=5,

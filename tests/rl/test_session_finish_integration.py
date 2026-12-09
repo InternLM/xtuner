@@ -735,7 +735,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         harness=HarnessSpec(
                             "mini_swe",
                             python=isolated_worker_python,
-                            options={"prompt_profile": "default"},
+                            options={"prompt_profile": "mini"},
                             env={"PYTHONPATH": str(plugins)},
                         ),
                         max_turns=5,

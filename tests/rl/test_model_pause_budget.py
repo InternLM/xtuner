@@ -135,7 +135,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
                         harness=HarnessSpec(
                             "mini_swe",
                             python=isolated_worker_python,
-                            options={"prompt_profile": "default"},
+                            options={"prompt_profile": "mini"},
                             env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
                         ),
                         max_turns=1,

@@ -7,12 +7,12 @@ import os
 import sys
 from importlib import resources
 from pathlib import Path
-from typing import Mapping, TypedDict, cast
+from typing import Any, Mapping, TypedDict, cast
 
 import yaml
 
 from ..harness_api import HarnessAdapter, HarnessContext, HarnessOutcome, Invocation, ProcessOutput
-from ..protocol import Failure, JsonObject, JsonScalar
+from ..protocol import Failure, JsonObject, JsonScalar, TerminalStatus
 
 
 class _MiniSweDriverConfig(TypedDict):
@@ -22,11 +22,14 @@ class _MiniSweDriverConfig(TypedDict):
     agent: JsonObject
     model: JsonObject
     environment: JsonObject
+    max_context_tokens: int
 
 
 class _MiniSweRunResult(TypedDict, total=False):
     exit_status: str
     submission: str | None
+    # 只有上下文预算模型写入；用来把 LimitsExceeded 细分为上下文用尽与步数耗尽。
+    termination_reason: str
 
 
 class _MiniSweDriverOutput(TypedDict):
@@ -39,7 +42,7 @@ class MiniSweHarness(HarnessAdapter):
 
     def prepare(self, options: Mapping[str, JsonScalar], ctx: HarnessContext) -> Invocation | Failure:
         # 提示词模板归 mini-swe 内部自管（含模型家族子目录，如 "qwen3.6/qwen_tools"），不污染全局配置。
-        prompt_profile: JsonScalar = options.get("prompt_profile")
+        prompt_profile: JsonScalar = options.get("prompt_profile", "mini")
         if not isinstance(prompt_profile, str) or not prompt_profile:
             raise ValueError("MiniSweHarness requires non-empty options['prompt_profile']")
         parts: list[str] = prompt_profile.removesuffix(".yaml").split("/")
@@ -77,6 +80,7 @@ class MiniSweHarness(HarnessAdapter):
                 "cost_tracking": "ignore_errors",
             },
             "environment": env_cfg,
+            "max_context_tokens": ctx.context_limit,
         }
         cfg_path.write_text(json.dumps(driver_cfg))
         return Invocation(
@@ -108,10 +112,53 @@ class MiniSweHarness(HarnessAdapter):
             if exit_status == "Submitted":
                 return HarnessOutcome("Submitted", res.get("submission"))
             if exit_status == "LimitsExceeded":
-                return HarnessOutcome("MaxTurns", res.get("submission"))
+                terminal: TerminalStatus = (
+                    "ContextLimit" if res.get("termination_reason") == "context_limit" else "MaxTurns"
+                )
+                return HarnessOutcome(terminal, res.get("submission"))
             return Failure("HARNESS_TERMINAL", "agent", exit_status or "unknown mini_swe exit_status")
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("RESULT_INCOMPLETE", "interpret", str(exc))
+
+
+# Bridge 把 LMDeploy 的超长拒绝转成 400 context_length_exceeded，其 message 固定为 context length exceeded。
+_CONTEXT_LIMIT_MARKERS = ("context_length_exceeded", "context length exceeded")
+
+
+def _context_budget_model(model_config: JsonObject, max_context_tokens: int):
+    """包装 LitellmModel：上下文真正用尽时以 LimitsExceeded 正常收尾，避免请求异常穿透成故障丢样。"""
+    from litellm.exceptions import BadRequestError, ContextWindowExceededError
+    from minisweagent.exceptions import LimitsExceeded
+    from minisweagent.models.litellm_model import LitellmModel
+
+    def exhausted(response: Any | None = None) -> LimitsExceeded:
+        extra: JsonObject = {"exit_status": "LimitsExceeded", "submission": "", "termination_reason": "context_limit"}
+        if response is not None:
+            extra["response"] = response.model_dump()
+        return LimitsExceeded({"role": "exit", "content": "Context budget exhausted", "extra": extra})
+
+    class ContextBudgetModel(LitellmModel):
+        # 上下文已经用尽的请求重试只会得到同一个错误；让 tenacity 立即停止重放。
+        abort_exceptions = [*LitellmModel.abort_exceptions, LimitsExceeded]
+
+        def _query(self, messages, **kwargs):
+            try:
+                response = super()._query(messages, **kwargs)
+            except BadRequestError as exc:
+                # litellm 对 Bridge 的 400 context_length_exceeded 抛 BadRequestError 而不是
+                # ContextWindowExceededError，因此按上下文标记识别；其它 400 仍按原样上抛。
+                if isinstance(exc, ContextWindowExceededError) or any(
+                    marker in str(exc).lower() for marker in _CONTEXT_LIMIT_MARKERS
+                ):
+                    raise exhausted() from exc
+                raise
+            usage = response.usage
+            if response.choices[0].finish_reason == "length" and usage and usage.total_tokens >= max_context_tokens:
+                # 单轮撞 max_tokens 但上下文未满时继续交给 format_error_template 提醒模型简短重试。
+                raise exhausted(response)
+            return response
+
+    return ContextBudgetModel(**model_config)
 
 
 def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
@@ -120,7 +167,7 @@ def run_mini_swe_driver(cfg_path: Path, out_path: Path) -> None:
     from minisweagent.models.litellm_model import LitellmModel
 
     cfg: _MiniSweDriverConfig = json.loads(cfg_path.read_text())
-    model: LitellmModel = LitellmModel(**cfg["model"])
+    model: LitellmModel = _context_budget_model(cfg["model"], cfg["max_context_tokens"])
     from .mini_swe_env import MiniSweEnvironment
 
     env = MiniSweEnvironment(**cfg["environment"], tool_user=cfg["tool_user"], tool_env=cfg["tool_env"])

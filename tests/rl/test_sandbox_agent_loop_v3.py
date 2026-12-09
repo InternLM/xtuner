@@ -255,7 +255,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         harness=HarnessSpec(
                             "mini_swe",
                             python=isolated_worker_python,
-                            options={"prompt_profile": "default"},
+                            options={"prompt_profile": "mini"},
                             env={"PYTHONPATH": str(plugins)},
                         ),
                         tool_env={"MINI_AGENT_TEST_RESOURCE_ENV": "2"} if mode == "zero" else {},
