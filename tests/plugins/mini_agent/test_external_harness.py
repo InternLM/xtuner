@@ -1,4 +1,5 @@
-"""Installed module configuration is constructed through its public build API."""
+"""Installed module configuration is constructed through its public build
+API."""
 
 import pytest
 from mini_agent.worker import load_harness

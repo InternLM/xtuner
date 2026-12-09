@@ -1,4 +1,7 @@
-"""Lightweight Agent contracts. Importing this package needs only Python."""
+"""Lightweight Agent contracts.
+
+Importing this package needs only Python.
+"""
 
 from .protocol import (
     AgentReport,

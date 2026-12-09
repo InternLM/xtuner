@@ -1,4 +1,5 @@
-"""Native mini-swe tools with bounded output collection, before prompt rendering."""
+"""Native mini-swe tools with bounded output collection, before prompt
+rendering."""
 
 from __future__ import annotations
 
@@ -34,8 +35,8 @@ class _ToolOutput:
 def _capture(command: str, cwd: str, env: dict[str, str], timeout: int) -> _ToolOutput:
     """Drain bounded UTF-8 head/tail output under one command deadline.
 
-    Full pipes must not block the child, and an escaped writer cannot extend an
-    expired deadline. Truncation changes diagnostic length, never the exit code.
+    Full pipes must not block the child, and an escaped writer cannot extend an expired deadline. Truncation changes
+    diagnostic length, never the exit code.
     """
     # Match text=True's UTF-8 replacement and universal newline handling even
     # when a multibyte character or CRLF pair crosses an OS read boundary.
@@ -105,7 +106,8 @@ def _capture(command: str, cwd: str, env: dict[str, str], timeout: int) -> _Tool
 
 
 class MiniSweEnvironment(LocalEnvironment):
-    """Keep native submission/error semantics while bounding tool output memory."""
+    """Keep native submission/error semantics while bounding tool output
+    memory."""
 
     def __init__(self, *, tool_user: str | None = None, tool_env: dict[str, str] | None = None, **kwargs: Any):
         super().__init__(**kwargs)

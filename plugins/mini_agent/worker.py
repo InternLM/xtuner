@@ -23,7 +23,8 @@ if TYPE_CHECKING:
 
 
 def load_harness(module_or_name: str, options: Mapping[str, JsonScalar] | None = None) -> HarnessAdapter:
-    """Resolve a built-in alias or build an installed external Harness config."""
+    """Resolve a built-in alias or build an installed external Harness
+    config."""
     from .harnesses.registry import HARNESSES
 
     if module_or_name in HARNESSES:
@@ -44,7 +45,8 @@ async def check_tool_environment(
     bridge: SessionBridge,
     work_dir: Path,
 ) -> Failure | None:
-    """Reject invalid tool identity/workspace before generating any on-policy text."""
+    """Reject invalid tool identity/workspace before generating any on-policy
+    text."""
     from .process_tree import run_process_tree
 
     if req.tool_user is not None:
@@ -64,7 +66,8 @@ async def check_tool_environment(
 
 
 def diagnose_harness_outcome(report: AgentReport | Failure, proc_out: ProcessOutput) -> AgentReport | Failure:
-    """Keep the real child exit/stderr even when no complete report was written."""
+    """Keep the real child exit/stderr even when no complete report was
+    written."""
     if isinstance(report, Failure):
         detail = (
             f"{report.detail}; harness_exit={proc_out.exit_code}\n"
@@ -99,10 +102,11 @@ async def _run_harness_in_bridge(
 
 
 def publish_worker_result(result: AgentReport | Failure, result_file: Path) -> None:
-    """Publish the core envelope and optional telemetry atomically after cleanup.
+    """Publish the core envelope and optional telemetry atomically after
+    cleanup.
 
-    Readers must never see a partial JSON document. Observation metadata keeps
-    its existing optional status; it cannot change the business score/report.
+    Readers must never see a partial JSON document. Observation metadata keeps its existing optional status; it cannot
+    change the business score/report.
     """
     payload = encode_worker_result(result)
     observation = worker_metrics()

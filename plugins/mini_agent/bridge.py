@@ -52,7 +52,8 @@ def prepare_generation_request(
     protocol: ProtocolName,
     native_req: JsonObject,
 ) -> JsonObject | Failure:
-    """Normalize the native protocol and apply experiment-owned sampling once."""
+    """Normalize the native protocol and apply experiment-owned sampling
+    once."""
     if not isinstance(native_req, dict):
         return Failure("PROTOCOL_UNSUPPORTED", "bridge", "request body must be a JSON object")
     body = dict(native_req)
@@ -77,7 +78,8 @@ async def forward_model_once(
     *,
     trace_carrier: dict[str, str] | None = None,
 ) -> httpx.Response | Failure:
-    """One upstream request shares its total HTTP budget; no generation replay."""
+    """One upstream request shares its total HTTP budget; no generation
+    replay."""
     headers = dict(trace_carrier or {})
     try:
         async with asyncio.timeout(timeout):
@@ -94,7 +96,8 @@ async def forward_model_once(
 def decode_generation_reply(
     response: httpx.Response, protocol: ProtocolName
 ) -> JsonObject | Failure | ContextLimitReached:
-    """Only complete replies with real request IDs may enter the observed history."""
+    """Only complete replies with real request IDs may enter the observed
+    history."""
     if response.status_code == 400 and _CONTEXT_LIMIT.search(response.text):
         return ContextLimitReached()
     try:
@@ -116,7 +119,8 @@ def decode_generation_reply(
 
 
 def encode_protocol_error(reply: Failure | ContextLimitReached, protocol: ProtocolName) -> web.Response:
-    """Keep native Chat and Messages error shapes without involving token counts."""
+    """Keep native Chat and Messages error shapes without involving token
+    counts."""
     if isinstance(reply, ContextLimitReached):
         status, code = 400, "context_length_exceeded"
     else:

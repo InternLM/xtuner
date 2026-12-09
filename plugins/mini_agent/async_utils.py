@@ -1,4 +1,5 @@
-"""CLI ownership helpers; deliberately independent of the training environment."""
+"""CLI ownership helpers; deliberately independent of the training
+environment."""
 
 import asyncio
 import signal
@@ -11,11 +12,10 @@ T = TypeVar("T")
 def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
     """Run a main-thread CLI owner, cancelling it once on SIGINT/SIGTERM.
 
-    The owner must await its children and cleanup. Repeated signals cannot
-    cancel its finally a second time; unrelated tasks are never broadcast to.
-    Original handlers are restored after the owner ends. This is intentionally
-    the host helper's algorithm without its 128+signal exit mapping: workers
-    preserve CancelledError, which must not become an unknown fatal report.
+    The owner must await its children and cleanup. Repeated signals cannot cancel its finally a second time; unrelated
+    tasks are never broadcast to. Original handlers are restored after the owner ends. This is intentionally the host
+    helper's algorithm without its 128+signal exit mapping: workers preserve CancelledError, which must not become an
+    unknown fatal report.
     """
 
     async def run() -> T:

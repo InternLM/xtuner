@@ -31,6 +31,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 worker主流程为读取请求、检查工具环境、打开Bridge、执行Harness、解释诊断、关闭Bridge并原子发布报告。`async_utils.run_with_signals`只在CLI主线程注册信号，取消主任务一次并等待其finally，之后恢复原处理器。纯取消以非零退出且不发布结果、不写fatal；取消与独立收尾故障并存时，fatal 保存独立故障堆栈，原异常组继续抛出。宿主CLI的128+signal退出策略单独保持。
 
 部署的worker、mini-swe控制子进程和工具降权包装器均通过独立解释器加`-I`启动。`WorkerRequest.tool_env`是宿主在注入控制变量前取得的完整题目环境；普通与降权工具都只使用该基线加工具配置，不继承SDK的私有HOME、PYTHONPATH或凭据。直接调用worker的CLI也须显式提供其题目环境。工具输出持续排空，只保留有界UTF-8头尾；截断不修改命令退出码。
+
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
 - mini-swe 控制进程在私有工作目录启动，避免题目目录中的同名包（如 `requests`）遮蔽其 SDK 依赖；工具命令仍由原生环境在题目 workspace 执行。
 - 配置 `tool_user` 后使用 worker 自带 Python 设置 `no_new_privs`、切换用户并启动工具，首轮模型调用前检查身份和工作区可写。CLI 的公开配置置于该用户可读的独立 HOME；模型密钥与 worker 控制文件保留在 `/private`。
@@ -43,11 +44,11 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 `SessionBridge.generate` 每次只提交一个原模型请求，失败锁存后不重放；只有完整回复中的真实 ID 进入观测历史。worker 只在自己的计时器 `expired()` 时报告 AGENT_TIMEOUT，内层同名异常保留来源。`finalize_report → Bridge 关闭 → raise_if_crashed → publish_worker_result` 确认报告与收尾后，才原子发布 result.json；这些回执不代替宿主的模型会话结算。
 
-| 公开入口 | 行为测试 |
-| --- | --- |
+| 公开入口                      | 行为测试                                                                                                                   |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布 |
-| Bridge HTTP 入口 | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、完整回复 |
-| 共享协议与宿主交接 | `test_protocol.py` 的 `python -S` 与坏 wire |
+| Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、完整回复                                                    |
+| 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire                                                                                |
 
 宿主从已准备的工作区与公开指令构造 WorkerRequest，worker 返回 AgentReport 或 Failure。具名资源调度、候选交接、私有 grader 投放与确认删除均由宿主负责；worker 不解释资源表。共享协议与包入口继续只依赖标准库。
 

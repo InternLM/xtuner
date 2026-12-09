@@ -17,7 +17,8 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024**2
 
 
 def allowed_w3c_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    """Copy trace context and XTuner's call-path baggage across the worker wire."""
+    """Copy trace context and XTuner's call-path baggage across the worker
+    wire."""
     carrier = {}
     for name, value in headers.items():
         name = name.lower()

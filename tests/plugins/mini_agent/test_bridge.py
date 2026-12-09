@@ -1,13 +1,12 @@
-"""Real HTTP bridge requests; only the external model endpoint is substituted."""
+"""Real HTTP bridge requests; only the external model endpoint is
+substituted."""
 
 import asyncio
 import socket
 from contextlib import asynccontextmanager
 
 import httpx
-import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer
 from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits, WorkerRequest
 from mini_agent.bridge import SessionBridge
 
@@ -159,10 +158,13 @@ def test_model_500_latches_original_failure_without_losing_completed_request_his
             async with httpx.AsyncClient(trust_env=False) as client:
                 replies = []
                 for _ in range(3):
-                    replies.append(await client.post(
-                        bridge.url + "/v1/chat/completions",
-                        headers={"Authorization": "Bearer " + bridge.token}, json={"messages": []},
-                    ))
+                    replies.append(
+                        await client.post(
+                            bridge.url + "/v1/chat/completions",
+                            headers={"Authorization": "Bearer " + bridge.token},
+                            json={"messages": []},
+                        )
+                    )
                 assert [reply.status_code for reply in replies] == [200, 502, 502]
                 assert replies[1].json() == replies[2].json()
                 assert replies[1].json()["error"]["code"] == "model_request_failed"

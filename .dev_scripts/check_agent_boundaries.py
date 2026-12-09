@@ -1,4 +1,5 @@
-"""Check static Agent imports; public behavior tests cover dynamic construction."""
+"""Check static Agent imports; public behavior tests cover dynamic
+construction."""
 
 import ast
 import sys

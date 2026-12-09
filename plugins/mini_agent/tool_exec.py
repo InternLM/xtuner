@@ -1,4 +1,5 @@
-"""Drop identity using the worker's Python, then replace this PID with a tool."""
+"""Drop identity using the worker's Python, then replace this PID with a
+tool."""
 
 from __future__ import annotations
 
