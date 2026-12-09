@@ -15,7 +15,9 @@ from pydantic import Field
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
-from xtuner.v1.rl.utils import await_cancellable_tasks
+from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+from xtuner.v1.rl.rollout.request_gate import ModelSessionUnsettledError
+from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
 from ...rollout.chat_template import canonicalize_messages_for_chat_template
 from ...rollout.trace_store import get_store
@@ -396,6 +398,10 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
     ``timeout_reward`` as the fixed reward. The training benefit depends on the
     group still having at least two reward-bearing samples; otherwise the
     group-relative advantage is zero for the kept sample.
+
+    With ``require_turn_provenance``, the runner must accept the
+    ``finish_model_session`` callback and await it after inference, before
+    validation. Timeout traces do not carry this mode's request provenance.
     """
 
     dispatch_mode: Literal["local", "ray_task"] = "local"
@@ -512,6 +518,8 @@ class AgentInSandboxLoop(AgentLoop):
             rollout_item.group_id = rollout_state.group_id
             result = await self._run_item(rollout_item)
             return await self._build_rollout_states(rollout_state, result)
+        except ModelSessionUnsettledError:
+            raise
         except Exception as exc:
             rollout_state.status = Status.COMPLETED if self.mode == "eval" else Status.FAILED
             rollout_state.finish_reason = "error"
@@ -534,7 +542,28 @@ class AgentInSandboxLoop(AgentLoop):
                 await cast(Any, self.rollout_ctl.retire_route_sessions).remote([str(rollout_state.session_id)])
 
     async def _run_item(self, item: AgentRolloutItem) -> AgentRolloutItem:
-        return await self._execute_trial(item)
+        if not self.require_turn_provenance or self.rollout_ctl is None:
+            return await self._execute_trial(item)
+
+        rollout_ctl = cast(RolloutControllerProxy, self.rollout_ctl)
+        finish = rollout_ctl.finish_agent_session.remote
+        session_id = str(item.uid)
+        try:
+            result = await self._execute_trial(item, rollout_ctl=rollout_ctl)
+        except ModelSessionUnsettledError:
+            raise
+        except (Exception, asyncio.CancelledError) as exc:
+            # 原 Runner（含 Ray worker）的清理结束后，父任务才接手收回这个 SID。
+            try:
+                await await_owned_operation(finish(session_id))
+            except Exception:
+                if not isinstance(exc, asyncio.CancelledError):
+                    raise
+                self.logger.exception("Model session %s failed to settle during cancellation", session_id)
+            raise
+        if result.status != RolloutStatus.COMPLETED:
+            await await_owned_operation(finish(session_id))
+        return result
 
     async def _build_rollout_states(self, rollout_state: RolloutState, item: AgentRolloutItem) -> list[RolloutState]:
         if self.mode == "eval":
@@ -681,6 +710,8 @@ class AgentInSandboxLoop(AgentLoop):
     async def _try_keep_timeout_sample(
         self, rollout_state: RolloutState, item: AgentRolloutItem
     ) -> RolloutState | None:
+        if self.require_turn_provenance:
+            return None
         if not (self.train_on_timeout and item.error is not None and item.error.category in _TIMEOUT_ERROR_CATEGORIES):
             return None
         try:

@@ -321,6 +321,10 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
             raise ValueError("Cross-weight-update rollout requires complete request provenance and MoE routes")
         if getattr(task.produce_strategy_config, "enable_partial_rollout", False):
             raise ValueError("Complete-turn pause cannot use token partial rollout")
+        if getattr(task.agent_loop_config, "train_on_timeout", False):
+            raise ValueError("Cross-weight-update rollout requires complete provenance; disable train_on_timeout")
+        if getattr(task.produce_strategy_config, "tail_batch_trigger_size", -1) >= 0:
+            raise ValueError("Cross-weight-update rollout retires session IDs; disable expired rerollout")
 
 
 class BaseRLTrainerConfig(BaseModel):

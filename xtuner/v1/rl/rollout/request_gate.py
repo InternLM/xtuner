@@ -18,6 +18,14 @@ from typing import Any, AsyncIterator
 from uuid import uuid4
 
 
+class SessionRetiredError(RuntimeError):
+    """A late request belongs to an already retired Agent session."""
+
+
+class ModelSessionUnsettledError(RuntimeError):
+    """The model service could not certify the end of an Agent session."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
     """Evidence that one admitted request reached a terminal state.
@@ -72,6 +80,7 @@ class RequestGate:
         self._model_step = 0
         self._active: dict[str, RequestLease] = {}
         self._failures: dict[str, str] = {}
+        self._retired_sessions: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return dict(
@@ -87,11 +96,15 @@ class RequestGate:
         async with self._condition:
             try:
                 await asyncio.wait_for(
-                    self._condition.wait_for(lambda: self._open or bool(self._failures)),
+                    self._condition.wait_for(
+                        lambda: self._open or bool(self._failures) or session_id in self._retired_sessions
+                    ),
                     timeout=self.wait_timeout,
                 )
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Request admission timed out after {self.wait_timeout}s") from None
+            if session_id in self._retired_sessions:
+                raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
                 raise RuntimeError(f"Request barrier failed: {self._failures}")
             if any(lease.session_id == session_id for lease in self._active.values()):
@@ -110,6 +123,30 @@ class RequestGate:
                 else:
                     self._active.pop(lease.request_id)
                 self._condition.notify_all()
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Close admission for one session and wait for its original lease."""
+        async with self._condition:
+            self._retired_sessions.add(session_id)
+            self._condition.notify_all()
+            # 同一 SID 最多有一个活跃租约。退休后没有新租约，等待原请求给出终态即可。
+            request_id = next(
+                (lease.request_id for lease in self._active.values() if lease.session_id == session_id), None
+            )
+            if request_id is None:
+                return
+            try:
+                await asyncio.wait_for(
+                    self._condition.wait_for(lambda: request_id not in self._active or request_id in self._failures),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                raise ModelSessionUnsettledError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+            if request_id in self._failures:
+                reason = self._failures[request_id]
+                raise ModelSessionUnsettledError(
+                    f"MODEL_UNSETTLED: session {session_id}, request {request_id}: {reason}"
+                )
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:

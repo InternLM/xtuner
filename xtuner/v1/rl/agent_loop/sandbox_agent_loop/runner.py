@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 import traceback
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import Any
 
@@ -28,6 +29,8 @@ from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import (
     StageRecord,
 )
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop.trace import span
+from xtuner.v1.rl.rollout.request_gate import ModelSessionUnsettledError
+from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.utils import get_logger
 
 
@@ -49,7 +52,9 @@ class Runner:
         self.infer = create_object(infer)
         self.validate = create_object(validate)
 
-    async def run(self, item: AgentRolloutItem) -> AgentRolloutItem:
+    async def run(
+        self, item: AgentRolloutItem, *, finish_model_session: Callable[[], Awaitable[None]] | None = None
+    ) -> AgentRolloutItem:
         """Run one rollout sample and return the same item with result fields
         filled.
 
@@ -111,6 +116,10 @@ class Runner:
                     total_span.mark_error(_format_error(item.infer.error))
                     return self._fail(item, item.infer.error)
 
+                if finish_model_session is not None:
+                    # 拿到模型会话的服务端回执后，才允许评分阶段投放私有材料。
+                    await await_owned_operation(finish_model_session())
+
                 # ─── validate ───────────────────────────────────────────
                 t2 = time.monotonic()
                 with span(uid_obs, "validate", task_id=tid):
@@ -125,6 +134,8 @@ class Runner:
 
                 item.status = RolloutStatus.COMPLETED
                 return item
+        except ModelSessionUnsettledError:
+            raise
         except Exception as exc:
             promoted = (
                 item.infer.error
