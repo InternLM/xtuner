@@ -3,15 +3,59 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mini_agent import Failure
 
 from xtuner.v1.rl.observability import (
+    Observation,
+    TrialObservation,
     current_observation,
     exception_fields,
+    otel,
 )
+from xtuner.v1.rl.observability import (
+    record_execution_result as record_execution_result,
+)
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.rl_data import RolloutState
+    from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoop
+
+SampleFn = TypeVar("SampleFn", bound="Callable[..., Coroutine[Any, Any, list[RolloutState]]]")
+
+
+def observe_trial(fn: SampleFn) -> SampleFn:
+    @functools.wraps(fn)
+    async def run(self: TrialAgentLoop, rollout_state: RolloutState, **kwargs) -> list[RolloutState]:
+        state = rollout_state
+        if state.session_id is None or not (self.config.observability or otel.enabled()):
+            return await fn(self, state, **kwargs)
+        identity = {
+            "run_id": self.config.model_name,
+            "session_id": str(state.session_id),
+            "task_key": list(state.extra_fields["task"]["key"]),
+            "group_id": state.group_id,
+            "rollout_id": state.rollout_id,
+            "task_name": state.task_name,
+            "dispatch_mode": self.config.dispatch_mode,
+            "producer_step": state.extra_fields.get("producer_future_step"),
+        }
+        directory = self.config.work_dir / "observability" if self.config.observability else None
+        observation = Observation(directory, identity)
+        state.extra_fields["rollout_observation"] = observation.to_dict()
+        with TrialObservation(observation) as trial_observation:
+            trial_observation.sample["diagnostic_dir"] = str(self.config.work_dir / "attempts" / str(state.session_id))
+            result = await fn(self, state, **kwargs)
+            first = result[0]
+            trial_observation.sample.update(sample_status=first.status.value, sample_error=first.error_msg)
+        return result
+
+    return cast(SampleFn, run)
 
 
 def decode_worker_observation(metadata: dict) -> list[dict] | None:
