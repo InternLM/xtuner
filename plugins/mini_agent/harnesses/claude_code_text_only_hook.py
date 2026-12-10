@@ -63,9 +63,10 @@ def blocks_read(event: object) -> bool:
     if path.suffix.lower() in _MULTIMODAL_SUFFIXES or resolved_suffix in _MULTIMODAL_SUFFIXES:
         return True
     # 拦截无后缀/改名多模态文件；严禁打开 FIFO/设备节点以防读阻塞。
-    if not path.is_file():
-        return False
+    # is_file() 本身也会在受限目录抛 PermissionError，必须与 open 同处 OSError 保护内。
     try:
+        if not path.is_file():
+            return False
         with path.open("rb") as stream:
             header = stream.read(16)
     except OSError:

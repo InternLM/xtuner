@@ -272,6 +272,22 @@ def test_text_only_hook_never_opens_fifos(tmp_path):
     assert not claude_code_text_only_hook.blocks_read(_read_event(fifo))
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_text_only_hook_allows_paths_inside_unreadable_directories(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "secret.txt").write_text("hidden")
+    private.chmod(0o000)
+    try:
+        event = _read_event(private / "secret.txt")
+        assert not claude_code_text_only_hook.blocks_read(event)
+        result = _run_hook(event)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+    finally:
+        private.chmod(0o700)
+
+
 def _run_hook(payload, *, cwd=None, env=None):
     return subprocess.run(
         [sys.executable, "-I", "-S", str(Path(claude_code_text_only_hook.__file__))],
