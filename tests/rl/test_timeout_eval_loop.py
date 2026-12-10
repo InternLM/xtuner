@@ -227,7 +227,7 @@ def test_recovered_timeouts_still_pass_teacher_validation_and_group_policy(tmp_p
             loop, _ = build(rig, train_on_timeout=True, scoring=True)
             parts = await loop.generate_group([input_state(21), input_state(22)])
             assert len(parts) == 2 and all(part.status == Status.FILTERED for part in parts)
-            assert all(part.reward == {"score": -1} and part.train_meta is None for part in parts)
+            assert all(part.reward == {"score": 0} and part.train_meta is None for part in parts)
             if policy == "immediate":
                 assert len(rig.teacher_calls) == 4
                 assert read_report(tmp_path)["admission"]["group"]["reasons"] == {"same_reward": 2}

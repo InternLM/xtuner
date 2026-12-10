@@ -321,7 +321,7 @@ def test_native_workspace_reaches_real_tools_and_verify_cwd(tmp_path, isolated_w
                 SimpleNamespace(finish_agent_session=SimpleNamespace(remote=finish)),
             )
             result = await cfg.build(ctx).run()
-            assert isinstance(result, TrialResult) and result.score == 1 and result.terminal == "Submitted", result
+            assert isinstance(result, TrialResult) and result.score == 1 and result.terminal == "Complete", result
 
     asyncio.run(scenario())
     assert platform.deleted

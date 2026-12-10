@@ -476,7 +476,7 @@ def test_private_verifier_waits_for_tools_and_model_receipts(
                 result = (
                     Failure("AGENT_STOP_UNCONFIRMED", "stop", "external worker has no tool-stop receipt")
                     if missing_receipt == "tools"
-                    else AgentReport("Submitted", None, [])
+                    else AgentReport("Complete", None, [])
                 )
                 return web.Response(body=encode_worker_result(result))
             return await platform(request)

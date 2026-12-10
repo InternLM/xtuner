@@ -186,7 +186,7 @@ class CliHarness(HarnessAdapter):
         for event in reversed(events):
             if event.get("type") == "done":
                 output = event.get("output")
-                return HarnessOutcome("Submitted", output if isinstance(output, str) else None)
+                return HarnessOutcome("Complete", output if isinstance(output, str) else None)
         return Failure("RESULT_INCOMPLETE", "interpret", "missing CLI done event")
 
 

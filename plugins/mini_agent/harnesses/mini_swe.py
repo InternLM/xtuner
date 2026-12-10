@@ -49,6 +49,9 @@ class MiniSweHarness(HarnessAdapter):
         profile: dict[str, JsonObject] = yaml.safe_load(
             resources.files("mini_agent").joinpath("prompts", *parts[:-1], f"{parts[-1]}.yaml").read_text()
         )
+        max_format_errors: JsonScalar = options.get("max_consecutive_format_errors", 5)
+        if isinstance(max_format_errors, bool) or not isinstance(max_format_errors, int) or max_format_errors < 0:
+            raise ValueError("MiniSweHarness options['max_consecutive_format_errors'] must be a non-negative integer")
         cfg_path: Path = ctx.work_dir / "mini_swe_config.json"
         out_path: Path = ctx.work_dir / "mini_swe_output.json"
         env_cfg: JsonObject = {**profile["environment"], "cwd": ctx.workspace}
@@ -63,7 +66,9 @@ class MiniSweHarness(HarnessAdapter):
                 **profile["agent"],
                 "step_limit": ctx.limits.max_turns or 0,
                 "cost_limit": 0.0,
-                "wall_time_limit_seconds": max(1, int(ctx.limits.agent_seconds)),
+                # 统一由外层 worker 的 asyncio.timeout 控时，避免在 query() 边界提前退出成 HARNESS_TERMINAL。
+                "wall_time_limit_seconds": 0,
+                "max_consecutive_format_errors": max_format_errors,
             },
             "model": {
                 **profile["model"],
@@ -110,12 +115,16 @@ class MiniSweHarness(HarnessAdapter):
             res: _MiniSweRunResult = payload["result"]
             exit_status: str = res.get("exit_status", "")
             if exit_status == "Submitted":
-                return HarnessOutcome("Submitted", res.get("submission"))
+                return HarnessOutcome("Complete", res.get("submission"))
             if exit_status == "LimitsExceeded":
                 terminal: TerminalStatus = (
                     "ContextLimit" if res.get("termination_reason") == "context_limit" else "MaxTurns"
                 )
                 return HarnessOutcome(terminal, res.get("submission"))
+            if exit_status == "RepeatedFormatError":
+                return HarnessOutcome("FormatError", res.get("submission"))
+            if exit_status == "TimeExceeded":
+                return Failure("AGENT_TIMEOUT", "agent", "mini_swe wall time exceeded")
             return Failure("HARNESS_TERMINAL", "agent", exit_status or "unknown mini_swe exit_status")
         except (ValueError, KeyError, TypeError) as exc:
             return Failure("RESULT_INCOMPLETE", "interpret", str(exc))

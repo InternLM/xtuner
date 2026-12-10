@@ -4,12 +4,12 @@ attempt."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
+from typing import Annotated, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
 import mini_agent as ma
 from mini_agent import Failure
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
@@ -157,9 +157,13 @@ class ServiceInput(TypedDict):
     ready: list[str]
 
 
+SampleTimeout: TypeAlias = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
 class AgentStageInput(TypedDict):
     sandbox: str
     outputs: NotRequired[dict[str, str]]  # 产物名 → 本箱工作区相对源路径
+    timeout_sec: NotRequired[SampleTimeout]  # 样本级 Agent 预算；缺省回退全局 Budgets.agent
 
 
 class VerifyStageInput(TypedDict):
@@ -167,6 +171,7 @@ class VerifyStageInput(TypedDict):
     command: CommandSpec
     inputs: NotRequired[dict[str, str]]  # grader job 相对目的路径 → 已声明的产物名
     outputs: list[str]  # grader → 宿主，允许容器绝对结果路径
+    timeout_sec: NotRequired[SampleTimeout]  # 样本级 verifier 预算；缺省回退全局 Budgets.verifier
 
 
 class NamedSandboxTaskData(TypedDict, Generic[OptsT]):

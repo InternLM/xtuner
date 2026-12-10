@@ -17,7 +17,7 @@ class EchoHarness(HarnessAdapter):
     def prepare(self, options, ctx):
         return Invocation(("echo", self.text), "/tmp", {})
     def interpret(self, proc, ctx):
-        return HarnessOutcome("Submitted", self.text)
+        return HarnessOutcome("Complete", self.text)
 
 @dataclass
 class HarnessConfig:

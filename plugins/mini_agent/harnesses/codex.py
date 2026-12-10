@@ -58,7 +58,7 @@ class CodexHarness(HarnessAdapter):
             elif event.get("type") == "turn.failed":
                 return Failure("HARNESS_TERMINAL", "agent", str(event.get("error") or "turn.failed"))
             elif event.get("type") == "turn.completed":
-                return HarnessOutcome("Submitted", submission)
+                return HarnessOutcome("Complete", submission)
         return Failure("RESULT_INCOMPLETE", "interpret", "missing codex turn.completed")
 
 

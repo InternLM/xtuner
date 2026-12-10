@@ -163,7 +163,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
                                 await server.reopen_requests.remote(2)
                                 result = await asyncio.wait_for(pending, 15)
                                 assert not isinstance(result, Failure), result
-                                assert result.report.terminal == "Submitted"
+                                assert result.report.terminal == "Complete"
                                 assert len(result.report.observed_request_ids) == len(calls) == 1
                                 trace = await get_store().export_session.remote(
                                     "paused-model", result.report.observed_request_ids

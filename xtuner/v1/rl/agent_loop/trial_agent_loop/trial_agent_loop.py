@@ -33,6 +33,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialContext,
     TrialResult,
     TrialTerminal,
+    resolve_task_budgets,
 )
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.observability import (
@@ -77,7 +78,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     mode: Literal["train", "eval"] = "train"
     fail_fast: bool = False
     train_on_timeout: bool = False
-    timeout_reward: float = Field(default=-1.0, allow_inf_nan=False)
+    timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
@@ -169,7 +170,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 task=task,
                 session_id=sid,
                 output_dir=self.config.work_dir / "attempts" / sid,
-                budgets=self.config.budgets,
+                budgets=resolve_task_budgets(self.config.budgets, task.data),
                 model=ModelSettings(
                     url=self.config.model_url,
                     session_id=sid,
@@ -339,6 +340,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             eval_terminal = execution_outcome.terminal
             if eval_terminal in _OVERLONG_ATTEMPT_TERMINALS:
                 state.finish_reason = "length"
+            elif eval_terminal == "FormatError":
+                state.finish_reason = "parse_error"
             else:
                 state.finish_reason = "timeout" if eval_terminal == "AgentTimeout" else "stop"
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
@@ -574,7 +577,12 @@ def materialize_training_segments(
             part.status = Status.COMPLETED
             # Preserve the terminal consumed by OverlongRLOO for every leaf.
             is_overlong = terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
-            part.finish_reason = "length" if is_overlong else "stop"
+            if terminal == "FormatError":
+                part.finish_reason = "parse_error"
+            elif is_overlong:
+                part.finish_reason = "length"
+            else:
+                part.finish_reason = "stop"
             part.prompt_ids = item["prompt_ids"]
             part.response_ids = item["response_ids"]
             part.response_model_steps = item["response_model_steps"]

@@ -32,7 +32,7 @@ def test_worker_keeps_builtin_harness_names():
         load_harness("unregistered.module")
 
 
-@pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Submitted", 2), (1, "MaxTurns", 1)])
+@pytest.mark.parametrize("turns, terminal, expected_calls", [(5, "Complete", 2), (1, "MaxTurns", 1)])
 @pytest.mark.parametrize("repository_package", [None, "requests"])
 @pytest.mark.parametrize("harness_module", ["mini_swe", "external_swe:HarnessConfig"])
 def test_native_mini_swe_worker_executes_tools_and_reports_real_request_ids(

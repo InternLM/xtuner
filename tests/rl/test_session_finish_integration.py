@@ -781,7 +781,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         assert len(calls) == 3
                     else:
                         assert not isinstance(outcome, Failure), outcome
-                        assert outcome.score == 1 and outcome.terminal == "Submitted"
+                        assert outcome.score == 1 and outcome.terminal == "Complete"
                         assert len(outcome.observed_request_ids) == len(calls) == 2
                     trace = await get_store().export_partial_training_trace.remote(sid)
                     assert [label for label in trace["labels"] if label != -100] == [2, 2]

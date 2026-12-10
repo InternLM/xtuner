@@ -1,6 +1,7 @@
 """Segmented public Loop contracts through real CPU Ray, Store and HTTP Teacher."""
 
 import asyncio
+import json
 import sys
 from builtins import ExceptionGroup
 from collections import Counter
@@ -101,7 +102,7 @@ class ForkRunner(Trial):
             request_ids = [*request_ids, rid]
         return TrialResult(
             task.data.get("score", 1.0),
-            terminal=task.data.get("terminal", "Submitted"),
+            terminal=task.data.get("terminal", "Complete"),
             observed_request_ids=request_ids,
         )
 
@@ -319,7 +320,12 @@ def state(sid, instruction="one", *, score=1, source="test", silent=False):
 
 @pytest.mark.parametrize(
     "mode, terminal, finish_reason",
-    [("local", "MaxTurns", "length"), ("actor", "ContextLimit", "length"), ("router", "Submitted", "stop")],
+    [
+        ("local", "MaxTurns", "length"),
+        ("actor", "ContextLimit", "length"),
+        ("router", "Complete", "stop"),
+        ("local", "FormatError", "parse_error"),
+    ],
 )
 def test_sample_returns_all_segments_through_local_actor_and_router(tmp_path, mode, terminal, finish_reason):
     async def scenario():
@@ -342,6 +348,32 @@ def test_sample_returns_all_segments_through_local_actor_and_router(tmp_path, mo
             for part in parts:
                 discard_rollout_state(part)
             assert all(part.input_ids is None and part.train_meta is None for part in parts)
+
+    asyncio.run(scenario())
+
+
+def test_admission_events_are_not_replayed_across_retention_passes(tmp_path):
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build()
+            parts = await loop.generate_group([state(21, score=0), state(22, "two", score=1), state(23, "failure")])
+            for part in parts:
+                discard_rollout_state(part)
+            journal = [
+                json.loads(line)
+                for path in (tmp_path / "observability").glob("events.*.jsonl")
+                for line in path.read_text().splitlines()
+            ]
+            by_sid: dict[str, list[str]] = {}
+            for row in journal:
+                if row["event"] == "admission_decided":
+                    by_sid.setdefault(str(row.get("session_id")), []).append(row["data"]["stage"])
+            # Completed attempts pass trace -> sample -> group exactly once; a
+            # trace failure is rejected once and never replayed by the second
+            # retention pass.
+            assert by_sid["21"] == ["trace", "sample", "group"]
+            assert by_sid["22"] == ["trace", "sample", "group"]
+            assert by_sid["23"] == ["trace", "group"]
 
     asyncio.run(scenario())
 

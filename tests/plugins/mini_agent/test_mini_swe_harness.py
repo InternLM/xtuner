@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from mini_agent import (
     AgentReport,
+    Failure,
     HarnessLimits,
     HarnessSpec,
     ModelSettings,
@@ -17,6 +18,8 @@ from mini_agent import (
     WorkerRequest,
     decode_worker_result,
 )
+from mini_agent.harness_api import HarnessContext, ProcessOutput
+from mini_agent.harnesses.mini_swe import MiniSweHarness
 from test_bridge import model_server
 
 
@@ -117,7 +120,7 @@ def test_swebench_profile_echoes_raw_multiline_observations(tmp_path, isolated_w
     async def scenario():
         async with model_server(model) as url:
             report = await _run_worker(tmp_path, _request(url=url, workspace=tmp_path), isolated_worker_python)
-        assert report.terminal == "Submitted"
+        assert report.terminal == "Complete"
         assert len(calls) == 2
         system, user = calls[0]["messages"]
         assert system["role"] == "system" and "computer shell" in system["content"]
@@ -152,7 +155,7 @@ def test_swebench_profile_bounds_long_observations_with_true_output_chars(
     async def scenario():
         async with model_server(model) as url:
             report = await _run_worker(tmp_path, _request(url=url, workspace=tmp_path), isolated_worker_python)
-        assert report.terminal == "Submitted"
+        assert report.terminal == "Complete"
         observation = calls[1]["messages"][-1]["content"]
         assert "<warning>" in observation and "<output_head>" in observation and "<output_tail>" in observation
         assert "<elided_chars>\n" + str(elided) + " characters elided\n</elided_chars>" in observation
@@ -194,7 +197,7 @@ def test_single_turn_length_below_context_stays_a_format_error(tmp_path, isolate
     async def scenario():
         async with model_server(model) as url:
             report = await _run_worker(tmp_path, _request(url=url, workspace=tmp_path), isolated_worker_python)
-        assert report.terminal == "Submitted"
+        assert report.terminal == "Complete"
         assert len(calls) == 2
         # 单轮撞 max_tokens 只提醒模型简短重试，不提前判为 ContextLimit。
         feedback = calls[1]["messages"][-1]
@@ -266,7 +269,7 @@ def test_missing_prompt_profile_loads_the_mini_profile(tmp_path, isolated_worker
             report = await _run_worker(
                 tmp_path, _request(url=url, workspace=tmp_path, options={}), isolated_worker_python
             )
-        assert report.terminal == "Submitted"
+        assert report.terminal == "Complete"
         system, user = calls[0]["messages"]
         # 缺省加载 plugins/mini_agent/prompts/mini.yaml，而不是 swebench 的 shell 模板。
         assert system["content"].strip() == "You are a helpful assistant that can interact with a computer."
@@ -284,3 +287,95 @@ def test_empty_prompt_profile_is_rejected():
 
     with pytest.raises(ValueError, match="prompt_profile"):
         MiniSweHarness().prepare({"prompt_profile": ""}, cast(HarnessContext, None))
+
+
+def _harness_context(tmp_path):
+    return HarnessContext(
+        workspace=str(tmp_path / "workspace"),
+        instruction="Fix the reported bug.",
+        bridge_url="http://127.0.0.1:41235",
+        bridge_token="bridge-token",
+        work_dir=tmp_path / "work",
+        model=ModelSettings(
+            "http://127.0.0.1:41235/v1", "attempt", "test-model", {"max_tokens": 128}, SequenceLimits(4096, 4096, 256)
+        ),
+        limits=HarnessLimits(60, 10, command_seconds=30, max_turns=7),
+        tool_user=None,
+        tool_env={"PAGER": "cat"},
+        env={"LANG": "C.UTF-8"},
+    )
+
+
+def test_prepare_disables_wall_clock_and_sets_format_error_limit(tmp_path):
+    ctx = _harness_context(tmp_path)
+    ctx.work_dir.mkdir(parents=True)
+    MiniSweHarness().prepare({}, ctx)
+    driver = json.loads((ctx.work_dir / "mini_swe_config.json").read_text())
+    assert driver["agent"]["wall_time_limit_seconds"] == 0
+    assert driver["agent"]["max_consecutive_format_errors"] == 5
+    assert driver["agent"]["step_limit"] == 7
+
+    MiniSweHarness().prepare({"prompt_profile": "swebench", "max_consecutive_format_errors": 0}, ctx)
+    driver = json.loads((ctx.work_dir / "mini_swe_config.json").read_text())
+    assert driver["agent"]["max_consecutive_format_errors"] == 0
+
+    for bad in (-1, True, "5"):
+        with pytest.raises(ValueError, match="max_consecutive_format_errors"):
+            MiniSweHarness().prepare({"max_consecutive_format_errors": bad}, ctx)
+
+
+def test_time_exceeded_maps_to_agent_timeout(tmp_path):
+    ctx = _harness_context(tmp_path)
+    ctx.work_dir.mkdir(parents=True)
+    (ctx.work_dir / "mini_swe_output.json").write_text(
+        json.dumps({"result": {"exit_status": "TimeExceeded", "submission": ""}, "messages": []})
+    )
+    assert MiniSweHarness().interpret(ProcessOutput(0, b"", b""), ctx) == Failure(
+        "AGENT_TIMEOUT", "agent", "mini_swe wall time exceeded"
+    )
+
+
+def test_repeated_format_errors_report_format_error(tmp_path, isolated_worker_python):
+    calls = []
+
+    async def model(req):
+        calls.append(await req.json())
+        return web.json_response(_completion(len(calls), command=None, finish_reason="stop"))
+
+    async def scenario():
+        async with model_server(model) as url:
+            report = await _run_worker(
+                tmp_path, _request(url=url, workspace=tmp_path, max_turns=10), isolated_worker_python
+            )
+        assert report.terminal == "FormatError"
+        assert report.submission == ""
+        assert len(calls) == 5
+
+    asyncio.run(scenario())
+
+
+def test_zero_format_error_limit_disables_early_exit(tmp_path, isolated_worker_python):
+    calls = []
+
+    async def model(req):
+        calls.append(await req.json())
+        if len(calls) <= 6:
+            return web.json_response(_completion(len(calls), command=None, finish_reason="stop"))
+        return web.json_response(_completion(len(calls), command="echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+    async def scenario():
+        async with model_server(model) as url:
+            report = await _run_worker(
+                tmp_path,
+                _request(
+                    url=url,
+                    workspace=tmp_path,
+                    max_turns=10,
+                    options={"prompt_profile": "swebench", "max_consecutive_format_errors": 0},
+                ),
+                isolated_worker_python,
+            )
+        assert report.terminal == "Complete"
+        assert len(calls) == 7
+
+    asyncio.run(scenario())

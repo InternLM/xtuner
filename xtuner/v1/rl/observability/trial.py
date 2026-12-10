@@ -102,14 +102,23 @@ def record_execution_result(outcome) -> None:
 def record_admission_decision(
     states: Iterable[RolloutState], *, stage: str, accepted: bool, reason: str, **attributes: Any
 ) -> None:
-    """Persist one decision per SID, before states or segments can be
-    discarded."""
+    """Persist at most one decision per (SID, stage) before states or segments
+    can be discarded.
+
+    The admission pipeline evaluates a SID more than once (trace conversion, two retention passes and the group
+    policy). The observation reference is shared by every copy of the attempt, so recording the decided stages there
+    keeps the journal exact without touching the training tensors.
+    """
     by_session: dict[str, tuple[dict[str, Any], list[RolloutState]]] = {}
     for state in states:
         ref = state.extra_fields.get("rollout_observation")
         if ref is not None and state.session_id is not None:
             by_session.setdefault(str(state.session_id), (ref, []))[1].append(state)
     for ref, parts in by_session.values():
+        decided_stages = ref.setdefault("admission_stages", [])
+        if stage in decided_stages:
+            continue
+        decided_stages.append(stage)
         versions = [value for part in parts for value in (part.response_model_steps or [])]
         if versions:
             # Expiry clears response fields. Keep only small correlation

@@ -611,7 +611,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                     ] * expected_count
                     assert ready.train_meta.supervised_tokens == expected_count
                     assert ready.extra_fields["agent_terminal"] == (
-                        "ContextLimit" if mode == "context" else "Submitted"
+                        "ContextLimit" if mode == "context" else "Complete"
                     )
                     assert ready.finish_reason == ("length" if mode in {"length", "context"} else "stop")
                     assert len(ready.extra_fields["request_ids"]) == expected_count
@@ -631,7 +631,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         assert attempt["task_key"] == ["test", "complete"]
                         assert attempt["group_id"] == 1
                         assert attempt["score"] == 0
-                        assert attempt["agent_terminal"] == "Submitted"
+                        assert attempt["agent_terminal"] == "Complete"
                         assert attempt["ray_task_id"]
                         assert attempt["resources"][0]["sandbox_id"]
                         assert attempt["request_ids"]
