@@ -514,8 +514,13 @@ class SessionServer:
             openai_tools = req_body.get("tools", None)
 
         if collect_image_data(openai_messages):
-            if req_body.get("stream"):
-                raise ValueError("Multimodal training traces require non-stream generation")
+            # Streaming multimodal turns are safe to forward: the body below
+            # forces the token-in-token-out extensions, and the SSE aggregator
+            # recovers prompt_token_ids (``message_start``) together with
+            # output_ids / logprobs / routed_experts. Whatever the stream fails
+            # to deliver makes the aggregator or ``on_response`` reject the
+            # turn before the single-phase trace write, so a lossy multimodal
+            # trace is never committed.
             if req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
                 raise ValueError("Multimodal training traces currently require default image processing")
             worker_req = {
@@ -1519,6 +1524,9 @@ class SessionServer:
                 message["id"] = event["id"]
             if event.get("model"):
                 message["model"] = event["model"]
+            # The worker sends the complete prompt IDs on the first chunk only.
+            if event.get("prompt_token_ids") is not None:
+                message["prompt_token_ids"] = event["prompt_token_ids"]
 
             for choice in event.get("choices", []):
                 if choice.get("finish_reason") == "error":
@@ -1594,6 +1602,8 @@ class SessionServer:
         - ``output_ids`` / ``output_token_logprobs`` live on each
           ``content_block_delta`` event and are concatenated in order.
         - ``routed_experts`` lives on the terminal ``message_delta`` event.
+        - ``prompt_token_ids`` rides the ``message_start`` event top level,
+          where the LMDeploy adapter emits the complete prompt IDs once.
 
         Returns ``None`` when no ``message_stop`` was seen — that means the
         upstream stream was aborted before producing a complete turn.
@@ -1604,6 +1614,7 @@ class SessionServer:
         output_ids: list[int] = []
         output_token_logprobs: list = []
         routed_experts = None
+        prompt_token_ids = None
         usage: dict[str, Any] = {}
         saw_message_stop = False
 
@@ -1620,6 +1631,8 @@ class SessionServer:
                     usage = dict(msg["usage"])
                 if msg.get("role"):
                     message["role"] = msg["role"]
+                if event.get("prompt_token_ids") is not None:
+                    prompt_token_ids = event["prompt_token_ids"]
 
             elif etype == "content_block_start":
                 current_block = dict(event.get("content_block") or {})
@@ -1674,6 +1687,8 @@ class SessionServer:
                         usage[k] = v
                 if event.get("routed_experts") is not None:
                     routed_experts = event["routed_experts"]
+                if event.get("prompt_token_ids") is not None:
+                    prompt_token_ids = event["prompt_token_ids"]
 
             elif etype == "message_stop":
                 saw_message_stop = True
@@ -1687,6 +1702,7 @@ class SessionServer:
         message["output_ids"] = output_ids
         message["output_token_logprobs"] = output_token_logprobs or None
         message["routed_experts"] = routed_experts
+        message["prompt_token_ids"] = prompt_token_ids
         if usage:
             message["usage"] = usage
         return message

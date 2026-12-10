@@ -4,6 +4,8 @@ import asyncio
 import base64
 import io
 import json
+import socket
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,7 +29,7 @@ from xtuner.v1.rl.distillation import (
     TeacherTargetConfig,
 )
 from xtuner.v1.rl.rollout.multimodal import collect_image_data, image_training_info
-from xtuner.v1.rl.rollout.session_server import FMT_ANTHROPIC, FMT_OPENAI, SessionServer
+from xtuner.v1.rl.rollout.session_server import FMT_ANTHROPIC, FMT_OPENAI, SessionServer, SessionServerActor
 from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
 from xtuner.v1.rl.rollout.worker import RolloutConfig, RolloutWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
@@ -692,3 +694,290 @@ def test_image_training_info_checks_each_image_span(counts):
         assert info["num_img_tokens"] == [32, 16]
         assert info["image_grid_thw"].tolist() == [[1, 4, 8], [1, 4, 4]]
         assert positions is None
+
+
+def anthropic_stream_sse(prompt, output, routes=None, *, text="ok", include_prompt_ids=True):
+    """SSE body shaped like the patched LMDeploy ``/v1/messages`` adapter.
+
+    ``prompt_token_ids`` rides the ``message_start`` event top level (emitted
+    once), ``output_ids`` / ``output_token_logprobs`` ride
+    ``content_block_delta``, and ``routed_experts`` rides ``message_delta``.
+    """
+    start = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_backend",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "test",
+            "usage": {"input_tokens": len(prompt), "output_tokens": 0},
+        },
+    }
+    if include_prompt_ids:
+        start["prompt_token_ids"] = prompt
+    if routes is not None and hasattr(routes, "tolist"):
+        routes = routes.tolist()
+    events = [
+        ("message_start", start),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+                "output_ids": output,
+                "output_token_logprobs": [[-0.25, token] for token in output],
+            },
+        ),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": len(output)},
+                "routed_experts": routes,
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+
+
+def anthropic_request(images):
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "read"},
+                *[
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": image.split(",", 1)[1]},
+                    }
+                    for image in images
+                ],
+            ],
+        }
+    ]
+    return {"session_id": "s", "model": "test", "max_tokens": 16, "messages": messages}
+
+
+@asynccontextmanager
+async def ungated_session_actor(backend_url, tokenizer_path, **options):
+    """Serve a SessionServer without the cross-weight request gate.
+
+    The gate itself still rejects streamed traced generation, so streaming
+    turns are only reachable through a gate-less server.
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    actor = ray.remote(num_cpus=0, num_gpus=0, max_restarts=0)(SessionServerActor).remote(
+        backend_url, tokenizer_path, "127.0.0.1", port, 10, **options
+    )
+    url = await actor.start.remote()
+    try:
+        yield url
+    finally:
+        await actor.stop.remote()
+        ray.kill(actor, no_restart=True)
+
+
+def commit_stream_turn(obj, rid, prompt, output, req, *, step=0, routes=None, text="ok"):
+    """Trace one streamed turn: aggregate adapter-shaped SSE, then commit."""
+    response = SessionServer._parse_stream_response(anthropic_stream_sse(prompt, output, routes, text=text), FMT_ANTHROPIC)
+    asyncio.run(obj.on_response(response, FMT_ANTHROPIC, req, lease=SimpleNamespace(request_id=rid, model_step=step)))
+
+
+def test_anthropic_stream_aggregator_recovers_prompt_token_ids():
+    payload = SessionServer._parse_stream_response(
+        anthropic_stream_sse([10, 99, 11], [20], [[[1]], [[2]], [[3]]]), FMT_ANTHROPIC
+    )
+
+    assert payload["prompt_token_ids"] == [10, 99, 11]
+    assert payload["output_ids"] == [20]
+    assert payload["output_token_logprobs"] == [[-0.25, 20]]
+    assert payload["routed_experts"] == [[[1]], [[2]], [[3]]]
+    assert payload["stop_reason"] == "end_turn"
+    assert payload["content"] == [{"type": "text", "text": "ok"}]
+
+
+def test_anthropic_stream_aggregator_leaves_prompt_token_ids_absent_when_unsent():
+    payload = SessionServer._parse_stream_response(
+        anthropic_stream_sse([10, 99, 11], [20], include_prompt_ids=False), FMT_ANTHROPIC
+    )
+
+    assert payload["prompt_token_ids"] is None
+
+
+def test_openai_stream_aggregator_recovers_prompt_token_ids():
+    chunks = [
+        {
+            "id": "chatcmpl-backend",
+            "model": "test",
+            "prompt_token_ids": [10, 99, 11],
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "ok"},
+                    "output_ids": [20],
+                    "output_token_logprobs": [[-0.25, 20]],
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    raw = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+    payload = SessionServer._parse_stream_response(raw.encode(), FMT_OPENAI)
+
+    assert payload["prompt_token_ids"] == [10, 99, 11]
+    assert payload["choices"][0]["output_ids"] == [20]
+    assert payload["choices"][0]["output_token_logprobs"] == [[-0.25, 20]]
+    assert payload["choices"][0]["finish_reason"] == "stop"
+
+
+def test_request_with_images_allows_stream_generation():
+    obj = server()
+    forwarded = asyncio.run(obj.on_request({**request([image_uri()]), "stream": True}, FMT_OPENAI))
+
+    assert forwarded["stream"] is True
+    assert forwarded["return_token_ids"] and forwarded["return_logprob"]
+
+
+def test_streamed_multimodal_turn_without_prompt_ids_fails_before_commit(prefix_server):
+    obj = prefix_server
+    response = SessionServer._parse_stream_response(
+        anthropic_stream_sse([10, 99, 11], [20], include_prompt_ids=False), FMT_ANTHROPIC
+    )
+    with pytest.raises(RuntimeError, match="actual prompt_token_ids"):
+        asyncio.run(
+            obj.on_response(
+                response, FMT_ANTHROPIC, anthropic_request([image_uri()]), lease=SimpleNamespace(request_id="r0", model_step=0)
+            )
+        )
+    assert ray.get(obj.store.list_sessions.remote()) == []
+
+
+def test_anthropic_stream_multimodal_trace_commits(cpu_ray_and_tokenizer):  # noqa: F811
+    async def scenario():
+        image = image_uri()
+        prompt = [10, 99, 11]
+        output = [20]
+        forwarded_bodies = []
+
+        async def backend(request):
+            forwarded_bodies.append(await request.json())
+            return web.Response(
+                status=200,
+                headers={"Content-Type": "text/event-stream"},
+                body=anthropic_stream_sse(prompt, output, [[[1]], [[2]], [[3]]]),
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/messages", backend)
+        sid = "stream-mm"
+        # Claude Code shape: a tool_result block whose content carries a
+        # base64 image, sent with stream=True.
+        req = {
+            "session_id": sid,
+            "model": "test",
+            "max_tokens": 16,
+            "stream": True,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "view", "input": {"target": "/x.png"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": "image/png", "data": image.split(",", 1)[1]},
+                                },
+                                {"type": "text", "text": "screenshot"},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        async with (
+            TestServer(app) as upstream,
+            ungated_session_actor(
+                str(upstream.make_url("/")), cpu_ray_and_tokenizer, enable_return_routed_experts=True
+            ) as url,
+            ClientSession(trust_env=False) as client,
+        ):
+            async with client.post(url + "/v1/messages", json=req) as response:
+                assert response.status == 200, await response.text()
+                assert response.content_type == "text/event-stream"
+                body = (await response.read()).decode()
+
+        # The whole turn is relayed, and [DONE] is only appended after the
+        # trace commit succeeded — a failed trace would emit an error event.
+        assert "event: message_start" in body and "event: message_stop" in body
+        assert body.rstrip().endswith("data: [DONE]")
+        assert "event: error" not in body and "SessionServer" not in body
+        # The client never asked for token IDs, so extensions stay stripped.
+        assert "prompt_token_ids" not in body
+
+        forwarded = forwarded_bodies[0]
+        assert forwarded["stream"] is True
+        assert forwarded["return_token_ids"] and forwarded["return_logprob"] and forwarded["return_routed_experts"]
+        assert forwarded["messages"] == req["messages"]
+
+        store = get_store()
+        keys = sorted(await store.keys.remote(sid), key=len)
+        assert len(keys) == 2 and keys[0].startswith("native-mm:")
+        _, nodes = await store.search.remote(sid, keys[1])
+        prompt_segment, response_segment = (node.value for node in nodes)
+        assert prompt_segment.token_ids == prompt
+        assert prompt_segment.image_data == [image]
+        assert response_segment.token_ids == output
+        assert response_segment.logprobs == [-0.25]
+        np.testing.assert_array_equal(ray.get(response_segment.expert_key), [[[3]]])
+        assert await store.release_sessions.remote([sid]) == [sid]
+
+    asyncio.run(scenario())
+
+
+def test_multimodal_prefix_stream_turns_commit_delta_images(prefix_server):
+    obj = prefix_server
+    obj.enable_return_routed_experts = True
+    red, blue = image_uri(), image_uri("blue")
+    req = anthropic_request([red])
+    prompt0 = [10, 99, 11]
+    prompt1 = [*prompt0, 20, 12, 99, 13]
+    r0 = np.arange(3).reshape(-1, 1, 1) + 100
+    r1 = np.arange(7).reshape(-1, 1, 1) + 200
+    commit_stream_turn(obj, "r0", prompt0, [20], req, step=1, routes=r0)
+    req["messages"].append({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})
+    req["messages"].extend(anthropic_request([blue])["messages"])
+    # The second streamed turn matches the first prompt and only commits the
+    # delta tokens plus the new image (delta_images=1).
+    commit_stream_turn(obj, "r1", prompt1, [21], req, step=2, routes=r1)
+
+    [trace] = ray.get(obj.store.export_session.remote("s", ["r0", "r1"]))
+    assert trace["request_ids"] == ["r0", "r1"]
+    assert trace["prompt_ids"] == prompt0
+    assert trace["input_ids"] == [*prompt1, 21]
+    assert trace["labels"] == [-100] * len(prompt0) + [20, -100, -100, -100, 21]
+    assert trace["logprobs"] == [0.0] * len(prompt0) + [-0.25, 0, 0, 0, -0.25]
+    assert trace["image_data"] == [red, blue]
+    assert ray.get(obj.store.release_sessions.remote(["s"])) == ["s"]
