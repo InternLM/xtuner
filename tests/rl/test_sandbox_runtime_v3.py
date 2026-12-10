@@ -14,6 +14,7 @@ from mini_agent import HarnessSpec, ModelSettings, SequenceLimits
 from pydantic import ValidationError
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import shell_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TaskInput, TrialContext
@@ -2098,3 +2099,10 @@ def test_task_documentation_entry_links_resolve_to_the_shared_contract():
         for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
             if not re.match(r"https?:|#", link):
                 assert (path.parent / link.split("#")[0]).exists(), (relative, link)
+
+
+def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
+    # TB 的 terminalbench-seta 镜像在 /usr/local/bin/env 放了不转发 argv 的包装脚本，
+    # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
+    command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
+    assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"

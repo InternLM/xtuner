@@ -37,7 +37,9 @@ def shell_command(env: Mapping[str, str], argv: Sequence[str]) -> str:
     """Preserve the image environment and apply explicit overrides without
     platform credentials."""
     exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
-    return "env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
+    # 任务镜像可能在 PATH 前置自带 env 包装脚本（如 TB 的 terminalbench-seta），
+    # 该脚本若不转发 argv 会静默吞掉真正命令；固定使用系统绝对路径。
+    return "/usr/bin/env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
 
 
 @dataclass
