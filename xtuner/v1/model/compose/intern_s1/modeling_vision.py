@@ -365,6 +365,8 @@ class InternS1VisionModel(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state

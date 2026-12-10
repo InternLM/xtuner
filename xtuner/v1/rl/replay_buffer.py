@@ -19,6 +19,7 @@ from xtuner.v1.data_proto.rl_data import (
     update_sample_version,
 )
 from xtuner.v1.data_proto.utils import calculate_seq_staleness
+from xtuner.v1.rl.observability import record_admission_decision
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
     BetweenNode,
@@ -534,6 +535,7 @@ class ReplayBuffer:
         if model_step is not None:
             for item in items:
                 update_sample_version(item, model_step)
+        expired_sids = {item.session_id for item in items if item.status == Status.EXPIRED}
         status = self._apply_staleness_lifecycle(
             items,
             current_train_step=current_train_step,
@@ -542,6 +544,21 @@ class ReplayBuffer:
             expired_groups_retryable=expired_groups_retryable,
         )
         staleness = max(item.seq_staleness for item in items)
+        record_admission_decision(
+            items,
+            stage="buffer",
+            accepted=status == Status.COMPLETED,
+            reason="accepted" if status == Status.COMPLETED else status.value,
+        )
+        record_admission_decision(
+            [item for item in items if item.status == Status.EXPIRED and item.session_id not in expired_sids],
+            stage="expiry",
+            accepted=False,
+            reason="expired",
+            current_train_step=current_train_step,
+            stale_threshold=stale_threshold,
+            token_stale_threshold=token_stale_threshold,
+        )
         if status == Status.EXPIRED and not expired_groups_retryable:
             await self._discard_non_retryable_expired_groups([items])
             return
@@ -599,12 +616,26 @@ class ReplayBuffer:
                 expired_count = 0
                 for record in records:
                     retryable = retryable_by_task.get(task_name, True)
+                    expired_sids = {item.session_id for item in record.item if item.status == Status.EXPIRED}
                     status = self._apply_staleness_lifecycle(
                         record.item,
                         current_train_step=current_train_step,
                         stale_threshold=stale_threshold,
                         token_stale_threshold=token_stale_thresholds.get(task_name),
                         expired_groups_retryable=retryable,
+                    )
+                    record_admission_decision(
+                        [
+                            item
+                            for item in record.item
+                            if item.status == Status.EXPIRED and item.session_id not in expired_sids
+                        ],
+                        stage="expiry",
+                        accepted=False,
+                        reason="expired",
+                        current_train_step=current_train_step,
+                        stale_threshold=stale_threshold,
+                        token_stale_threshold=token_stale_thresholds.get(task_name),
                     )
                     staleness = max((getattr(item, "seq_staleness", 0) for item in record.item), default=0)
                     if status == Status.EXPIRED:

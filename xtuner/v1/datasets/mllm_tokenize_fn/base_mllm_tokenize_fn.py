@@ -143,6 +143,13 @@ def load_image(image_path: str):
 
 
 def get_image_path(image_path: str, media_root: str):
+    # Absolute URLs already carry their storage location, e.g. "https://..." or
+    # a Petrel "<cluster>:s3://bucket/key" where the cluster name is defined by
+    # the deployment config (it is not a fixed prefix). Joining them with
+    # media_root would corrupt the path. Plain "s3://" keeps the historical
+    # media_root prefix for compatibility.
+    if "://" in image_path and not image_path.startswith("s3://"):
+        return image_path
     if image_path.startswith("s3://"):  # for ceph
         image_path = media_root + image_path
     else:  # for local image

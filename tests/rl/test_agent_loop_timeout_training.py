@@ -42,6 +42,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import ray
+
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop import (
     AgentInSandboxLoop,
@@ -55,6 +57,8 @@ from xtuner.v1.rl.agent_loop_manager import (
     SamplerConfig,
     TaskSpecConfig,
 )
+from xtuner.v1.rl.rollout.trace_store import TokenizedSegment, get_existing_store, get_store
+
 
 LOOP_MODULE = "xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop"
 
@@ -104,9 +108,11 @@ def _make_state(result: AgentRolloutItem) -> RolloutState:
         message=[{"role": "user", "content": "hi"}],
         prompt_ids=[1],
         session_id=123,
-        extra_fields={"rollout_item": AgentRolloutItem(
-            id="src", data_source="test", uid=123, instruction="task.md", pipeline=_FakeRunner(result)
-        )},
+        extra_fields={
+            "rollout_item": AgentRolloutItem(
+                id="src", data_source="test", uid=123, instruction="task.md", pipeline=_FakeRunner(result)
+            )
+        },
     )
 
 
@@ -121,10 +127,15 @@ def _timeout_item() -> AgentRolloutItem:
 def _timeout_item_with_tool_calls() -> AgentRolloutItem:
     item = _timeout_item()
     item.artifacts = {
-        "messages": [{"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "f"}}]},
-        ], "tools": []}],
+        "messages": [
+            {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "f"}}]},
+                ],
+                "tools": [],
+            }
+        ],
     }
     return item
 
@@ -134,9 +145,9 @@ def _completed_item() -> AgentRolloutItem:
     item.status = RolloutStatus.COMPLETED
     item.reward = 1.0
     item.artifacts = {
-        "messages": [{"messages": [{"role": "user", "content": "hi"},
-                                    {"role": "assistant", "content": "answer"}],
-                      "tools": []}],
+        "messages": [
+            {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "answer"}], "tools": []}
+        ],
         "response_message": {"finish_reason": "stop", "content": "answer"},
     }
     return item
@@ -154,15 +165,56 @@ def _fake_store(partial_trace: dict | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         export_partial_training_trace=SimpleNamespace(remote=AsyncMock(return_value=partial)),
         export_training_trace=SimpleNamespace(
-            remote=AsyncMock(return_value={"input_ids": [1, 2], "labels": [-100, 5],
-                                           "logprobs": [0.0, 0.1], "routed_experts": None,
-                                           "prompt_ids": [1], "response_ids": [2]})
+            remote=AsyncMock(
+                return_value={
+                    "input_ids": [1, 2],
+                    "labels": [-100, 5],
+                    "logprobs": [0.0, 0.1],
+                    "routed_experts": None,
+                    "prompt_ids": [1],
+                    "response_ids": [2],
+                }
+            )
         ),
     )
 
 
 class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
     """超时样本经 generate_sample 公开路径的保留训练行为。"""
+
+    async def test_mixed_group_releases_only_sessions_without_surviving_samples(self):
+        ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False, log_to_driver=False)
+        self.addCleanup(get_existing_store)
+        self.addCleanup(ray.shutdown)
+        store = get_store()
+        kept_experts = [ray.put([1]), ray.put([2])]
+        for sid in ("123", "456"):
+            experts = kept_experts if sid == "123" else [ray.put([3]), ray.put([4])]
+            await store.insert.remote(
+                sid, "prompt", TokenizedSegment(text="prompt", token_ids=[1], expert_key=experts[0])
+            )
+            await store.insert.remote(
+                sid,
+                "prompt response",
+                TokenizedSegment(text=" response", token_ids=[2], labels=[2], logprobs=[-0.2], expert_key=experts[1]),
+            )
+        loop = _make_loop(train_on_timeout=True, timeout_reward=-1.0)
+        failed_item = _timeout_item()
+        failed_item.error = RolloutError(category="infrastructure", message="tool failed")
+        dropped_shared = _make_state(failed_item)
+        dropped_shared.routed_experts = kept_experts
+        dropped_orphan = _make_state(failed_item)
+        dropped_orphan.session_id = 456
+
+        kept = await loop.generate_group([_make_state(_timeout_item()), dropped_shared, dropped_orphan])
+
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0].status, kept[0].finish_reason), (Status.COMPLETED, "timeout"))
+        self.assertEqual((kept[0].response_ids, kept[0].reward), ([2], {"score": -1.0}))
+        self.assertEqual(await store.list_sessions.remote(), ["123"])
+        retained = await store.export_partial_training_trace.remote("123")
+        self.assertEqual(retained["logprobs"], [0.0, -0.2])
+        self.assertEqual(ray.get(retained["routed_experts"]), [[1], [2]])
 
     async def test_timeout_sample_is_kept_trainable_with_fixed_reward(self):
         # 行为:开关打开且错误为 entry timeout 时,已完成 turn 的部分轨迹被保留为可训练样本
@@ -392,9 +444,7 @@ class TestTimeoutTrainingConfigValidation(unittest.TestCase):
         return DisaggTaskSpecConfig(
             task_name="t",
             agent_loop_config=self._agent_loop_config(train_on_timeout=train_on_timeout),
-            produce_strategy_config=DisaggAsyncProduceStrategyConfig(
-                tail_batch_trigger_size=tail_batch_trigger_size
-            ),
+            produce_strategy_config=DisaggAsyncProduceStrategyConfig(tail_batch_trigger_size=tail_batch_trigger_size),
             sampler_config=self._sampler_config(),
         )
 

@@ -32,23 +32,27 @@ dispatch `model_type: qwen3_5`; as for the other Qwen3.5 sizes, configs are inst
 
 ## 3. Dense MTP
 
-MTP used to exist only on `MoE`. The generic `MTPLayer` / `MTPBlock` never depended on the decoder
-layer type, so the change is the model-level wiring, mirroring `MoE`:
+`main` (#2390) builds a **frozen** Dense MTP block, so that load, export and rollout publication
+keep the `mtp.*` tensors, and rejects `frozen=False`: the block never runs and training uses the
+backbone loss only. This PR lifts that restriction and adds the MTP loss. The generic `MTPLayer` /
+`MTPBlock` never depended on the decoder layer type, so the change is the model-level wiring,
+mirroring `MoE`:
 
 | Concern | Where | Note |
-|---------|-------|------|
+|---------|-------|-------|
 | Config | `TransformerConfig.mtp_config: MTPConfig \| None` | rejected on `head_config.type="value_head"` |
-| Build | `Dense.build_mtp_block` | dense decoder layers of the **last** decoder layer's type (`full_attention` for Qwen3.5 / 3.8) |
-| Loss contexts | `Dense.build_loss_ctx_batch` | per-depth `MTPLossContext`, or one `MTPE2ETVLossContext`; both keys are always present (`None` when MTP is off or frozen) |
+| Build | `Dense.build_mtp_block(config, mtp_config)` | decoder type pinned by the model family (`Qwen3_5_VLTextDense.mtp_decoder_layer_type = "full_attention"`), else the **last** decoder layer's type |
+| Loss contexts | `Dense.build_loss_ctx_batch` | per-depth `MTPLossContext`, or one `MTPE2ETVLossContext`; the two keys exist only while MTP training is enabled (a frozen or absent block leaves the backbone contexts untouched, as on `main` and for `MoE`) |
 | Forward | `Dense._mtp_forward` | input is the last decoder layer's output **before** the final norm; `mtp_loss` is a separate output field, which `_get_total_loss` sums like the MoE auxiliary losses. `Dense.forward` and `Qwen3VLTextDense.forward` (the forward the Qwen3.5 dense towers inherit) both call it: **a Dense subclass that overrides `forward` must add the call and return `DenseModelOutputs`**, otherwise the MTP block trains nothing while the step still "runs". |
-| Sharding | `Dense.fully_shard` | MTP layers are sharded after `lm_head`; outside the recompute budget (they are the last units), except a shared-weight head, which always recomputes |
-| Checkpoint keys | `Dense.to_hf_key_list` + `dense_mtp_hf_keys` (`dense/dense.py`) | `mtp_block.layers.{i}.decoder_layer.X` → `mtp.layers.{i}.X`, `enorm` / `hnorm` / `eh_proj` / `final_layernorm` → `pre_fc_norm_embedding` / `pre_fc_norm_hidden` / `fc` / `norm`; routed before the model-family rules, so Dense subclasses are untouched |
+| Sharding | `Dense.fully_shard` | a trained block: MTP layers are sharded after `lm_head`; outside the recompute budget (they are the last units), except a shared-weight head, which always recomputes. A frozen block: one unit that is never run, as on `main` |
+| Checkpoint keys | `Dense.to_hf_key_list` + `dense_mtp_hf_keys` (`dense/dense.py`) | the model family's `Dense._mtp_hf_keys` goes first (Qwen3.5 requires a single physical MTP layer); otherwise `mtp_block.layers.{i}.decoder_layer.X` → `mtp.layers.{i}.X`, `enorm` / `hnorm` / `eh_proj` / `final_layernorm` → `pre_fc_norm_embedding` / `pre_fc_norm_hidden` / `fc` / `norm`; both are routed before the backbone rules, so Dense subclasses are untouched |
 
 `MTPLayer` and `MTPBlock` now read the routing outputs with `.get()`: a `DenseDecoderLayer`
 reports hidden states only.
 
 Not covered: intra-layer micro-batching (`Dense` does not support it), an MTP layer whose decoder
-layer is a linear-attention layer (no checkpoint needs it), RL weight publication for dense MTP.
+layer is a linear-attention layer (no checkpoint needs it), RL weight publication for a trained
+dense MTP block (the frozen one is covered by #2390).
 
 With `mtp_config=None` (every existing dense config), nothing changes: no block, no forward, and
 the `mtp.*` checkpoint tensors stay unexpected on a strict load.

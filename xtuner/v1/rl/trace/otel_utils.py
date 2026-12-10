@@ -1,10 +1,36 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping, MutableMapping
+import logging
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Literal, Mapping, MutableMapping
+from urllib.parse import urlsplit
 
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
+
+
+class _ExportWarningFilter(logging.Filter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = threading.Lock()
+        self.next_warning = 0.0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.WARNING:
+            return True
+        with self.lock:
+            now = time.monotonic()
+            if now < self.next_warning:
+                return False
+            self.next_warning = now + 60
+        # Keep the SDK's exporter status on a single log line.
+        record.exc_info = None
+        return True
+
+
+_export_warning_filter = _ExportWarningFilter()
 
 
 def configure_tracer_provider(
@@ -13,10 +39,12 @@ def configure_tracer_provider(
     run_id: str,
     endpoint: str,
     protocol: str = "grpc",
+    check_receiver: bool = False,
 ) -> TracerProvider:
     if protocol != "grpc":
         raise ValueError(f"Unsupported OTel trace export protocol: {protocol!r}")
     try:
+        import grpc
         from opentelemetry import trace
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
         from opentelemetry.sdk.resources import Resource
@@ -27,8 +55,19 @@ def configure_tracer_provider(
             "XTuner OTel tracing requires the official OpenTelemetry OTLP gRPC trace exporter. "
             "Install `opentelemetry-exporter-otlp-proto-grpc` before enabling trace."
         ) from exc
+    if check_receiver:
+        # Check connectivity once in the driver. Export retries remain on the background worker.
+        address = urlsplit(endpoint).netloc or endpoint
+        with grpc.insecure_channel(address) as channel:
+            try:
+                grpc.channel_ready_future(channel).result(timeout=1)
+            except grpc.FutureTimeoutError:
+                logging.getLogger(__name__).warning("XTuner OTLP receiver not reachable at startup: %s", endpoint)
     resource = Resource.create({"service.name": service_name, "run.id": run_id})
-    provider = TracerProvider(resource=resource)
+    for logger_name in ("opentelemetry.exporter.otlp.proto.grpc.exporter", "opentelemetry.sdk._shared_internal"):
+        logging.getLogger(logger_name).addFilter(_export_warning_filter)
+    # XTuner owns the shutdown order so the collector stays up through the flush.
+    provider = TracerProvider(resource=resource, shutdown_on_exit=False)
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, insecure=True)))
     trace.set_tracer_provider(provider)
     return provider
@@ -148,18 +187,22 @@ def set_error_status(message: str | None = None) -> None:
     span.set_status(Status(StatusCode.ERROR, description))
 
 
-def record_failure(exc: BaseException) -> None:
+def record_failure(exc: BaseException, *, exception_mode: Literal["full", "type_only"] = "full") -> None:
     from opentelemetry import trace
     from opentelemetry.trace import Status, StatusCode
 
     span = trace.get_current_span()
     if not span.is_recording():
         return
-    error_attributes = {
-        "error.type": type(exc).__name__,
-        "error.message": str(exc),
-        "error": True,
-    }
+    error_type = type(exc).__name__
+    error_attributes: dict[str, Any] = {"error.type": error_type, "error": True}
+    if exception_mode == "type_only":
+        set_attributes(error_attributes)
+        span.add_event("exception", attributes={"exception.type": error_type})
+        span.set_status(Status(StatusCode.ERROR))
+        return
+
+    error_attributes["error.message"] = str(exc)
     for key, value in error_attributes.items():
         span.set_attribute(key, value)
     span.record_exception(exc, attributes=error_attributes)

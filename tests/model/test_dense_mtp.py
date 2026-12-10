@@ -168,7 +168,7 @@ class TestDenseMTP(unittest.TestCase):
         self.assertTrue(all(not param.requires_grad for param in model.mtp_block.parameters()))
         data = _batch()
         loss_ctx = model.build_loss_ctx_batch([data], sp_mesh=None)[0]
-        self.assertIsNone(loss_ctx["mtp"])
+        self.assertNotIn("mtp", loss_ctx)
         outputs = model(seq_ctx=data["seq_ctx"], loss_ctx=loss_ctx)
         self.assertIsNone(outputs.mtp_loss)
         outputs.loss.backward()
@@ -179,7 +179,7 @@ class TestDenseMTP(unittest.TestCase):
         self.assertIsNone(model.mtp_block)
         data = _batch()
         loss_ctx = model.build_loss_ctx_batch([data], sp_mesh=None)[0]
-        self.assertIsNone(loss_ctx["mtp"])
+        self.assertNotIn("mtp", loss_ctx)
         self.assertIsNone(model(seq_ctx=data["seq_ctx"], loss_ctx=loss_ctx).mtp_loss)
 
     def test_mtp_rejected_on_value_head(self):

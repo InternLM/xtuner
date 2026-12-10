@@ -63,11 +63,13 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
-        self.language_model.fully_shard(self.fsdp_config)
-        self.vision_tower.fully_shard(self.fsdp_config)
-        self.multi_modal_projector.fully_shard(self.fsdp_config)
+        self.language_model.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.vision_tower.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.multi_modal_projector.fully_shard(self.fsdp_config, materialize_device=materialize_device)
         # TODO: 判断其余模块是否已经被 fsdp 切分了
 
         # NOTE: 暂时只能在这个地方进行 checkpoint_wrapper
@@ -97,7 +99,7 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         self.multi_modal_projector.set_modules_to_forward_prefetch([self.language_model])  # type: ignore
         self.language_model.set_modules_to_forward_prefetch([self.language_model.layers["0"]])  # type: ignore
 
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
         return self
 
     def extract_feature(self, pixel_values):

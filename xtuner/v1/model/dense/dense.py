@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import re
 from pathlib import Path
-from typing import Self, cast
+from typing import Literal, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -38,6 +38,7 @@ from xtuner.v1.module import (
 )
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseDecoderLayer, DenseDecoderLayerOutput
 from xtuner.v1.module.mtp import MTPBlock, MTPLayer
+from xtuner.v1.module.mtp.config import MTPConfig
 from xtuner.v1.utils import (
     get_device,
     get_logger,
@@ -61,8 +62,8 @@ def dense_mtp_hf_keys(key: str) -> list[str] | None:
 
     Returns ``None`` for every other parameter. This is the ``mtp_block`` branch of the MoE models'
     ``_model_hf_keys`` without the expert rules: a dense MTP layer keeps the ``self_attn`` / ``mlp``
-    parameter names of the HF checkpoint. Dense subclasses that override ``_model_hf_keys`` must route
-    ``mtp_block.*`` through this helper before their own (prefix-adding) rules.
+    parameter names of the HF checkpoint. ``Dense.to_hf_key_list`` applies it to every dense model;
+    a model family with its own MTP layout overrides ``Dense._mtp_hf_keys`` instead.
     """
     if not key.startswith("mtp_block."):
         return None
@@ -87,6 +88,7 @@ class DenseModelOutputs(ModelOutputs):
 
 class Dense(BaseModel):
     config: TransformerConfig
+    mtp_decoder_layer_type: Literal["full_attention", "sliding_attention", "linear_attention"] | None = None
 
     mtp_layer_cls = MTPLayer
     mtp_block_cls = MTPBlock
@@ -99,9 +101,12 @@ class Dense(BaseModel):
         self.layers = self.build_layers(config)
         self.rotary_emb = self.build_rotary_embedding(config)
         self.embed_tokens = self.build_embeddings(config)
-        self.mtp_block = self.build_mtp_block(config) if config.mtp_config is not None else None
-        if self.mtp_block is not None and not self._mtp_training_enabled:
-            self.mtp_block.requires_grad_(False)
+        self.mtp_block: MTPBlock | None = None
+        if config.mtp_config is not None:
+            # Register the MTP block before building the load specs used for checkpoints and rollout.
+            self.mtp_block = self.build_mtp_block(config, config.mtp_config)
+            if not self._mtp_training_enabled:
+                self.mtp_block.requires_grad_(False)
 
         # Make sure it works properly when not using fsdp
         if config.tie_head:
@@ -218,13 +223,18 @@ class Dense(BaseModel):
         output["mtp_loss"] = mtp_losses * self.config.mtp_config.loss_scaling_factor
 
     @override
-    def build_loss_ctx_batch(self, data_batch, sp_mesh):
+    def build_loss_ctx_batch(
+        self,
+        data_batch: list[dict],
+        sp_mesh: DeviceMesh | None = None,
+    ) -> list[dict[str, dict]]:
         res: list[dict] = super().build_loss_ctx_batch(data_batch, sp_mesh)
+        if not self._mtp_training_enabled:
+            # A frozen or absent MTP block trains on the backbone loss only, as in the MoE models.
+            return res
         for loss_ctx_dict in res:
             loss_ctx_dict["mtp"] = None
             loss_ctx_dict["mtp_e2e_tv"] = None
-        if not self._mtp_training_enabled:
-            return res
 
         mtp_config = self.config.mtp_config
         assert mtp_config is not None
@@ -274,91 +284,88 @@ class Dense(BaseModel):
         # 让 layers 是一个 nn.ModuleDict 方便做 pipeline parallel 的参数切分，
         # 这样可以保证部分 layer 被切掉后，idx 保持不变
         layers = nn.ModuleDict()
-        attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig | None = None
+        layers_type = config.layers_type
         for layer_idx in range(config.num_hidden_layers):
-            if config.layers_type[layer_idx] in ["full_attention", "sliding_attention"]:
-                attention_config = config.attention
-            elif config.layers_type[layer_idx] == "linear_attention":
-                attention_config = config.linear_attention
-                assert attention_config is not None, (
-                    "linear_attention config must be provided for linear_attention layer"
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported layer type {config.layers_type[layer_idx]} at layer {layer_idx}. Only 'full_attention', 'sliding_attention' and 'linear_attention' are supported."
-                )
-
-            layers[str(layer_idx)] = DenseDecoderLayer(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                mlp_bias=config.mlp_bias,
-                hidden_act=config.hidden_act,
-                rms_norm_eps=config.rms_norm_eps,
-                rms_norm_type=config.rms_norm_type,
-                attention_config=attention_config,
-                generate_config=config.generate_config,
-                rope_scaling_cfg=config.rope_scaling_cfg,
-                float8_cfg=config.float8_cfg,
-                layer_type=config.layers_type[layer_idx] if config.layers_type is not None else None,
-                layer_idx=layer_idx,
-            )
+            layers[str(layer_idx)] = self._build_decoder_layer(config, layer_idx, layers_type[layer_idx])
         return layers
 
-    @override
-    def to_hf_key_list(self, key: str) -> list[str]:
-        # ``mtp_block.*`` parameters follow the generic MTP layout; the model-family rules of
-        # ``_model_hf_keys`` (prefixes, layer renames) only describe the backbone.
-        mtp_keys = dense_mtp_hf_keys(key)
-        if mtp_keys is not None:
-            return mtp_keys
-        return super().to_hf_key_list(key)
-
-    def build_mtp_block(self, config: TransformerConfig) -> MTPBlock:
-        """Build the MTP block with dense decoder layers of the last decoder
-        layer's type.
-
-        The MTP layers follow the last decoder layer (attention type included), so a checkpoint whose MTP layer is a
-        full-attention layer needs a full-attention last decoder layer, as Qwen3.5 / Qwen3.8 have.
-        """
-        mtp_config = config.mtp_config
-        assert mtp_config is not None, "mtp_config must be provided"
-        last_layer_idx = config.num_hidden_layers - 1
-        layer_type = config.layers_type[last_layer_idx]
+    def _build_decoder_layer(
+        self,
+        config: TransformerConfig,
+        layer_idx: int,
+        layer_type: Literal["full_attention", "sliding_attention", "linear_attention"],
+    ) -> DenseDecoderLayer:
         attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig
         if layer_type in ("full_attention", "sliding_attention"):
             attention_config = config.attention
+        elif layer_type == "linear_attention":
+            assert config.linear_attention is not None, (
+                "linear_attention config must be provided for linear_attention layer"
+            )
+            attention_config = config.linear_attention
         else:
-            linear_attention = config.linear_attention
-            assert linear_attention is not None, "linear_attention config must be provided for linear_attention layer"
-            attention_config = linear_attention
+            raise ValueError(
+                f"Unsupported layer type {layer_type} at layer {layer_idx}. Only 'full_attention', 'sliding_attention' and 'linear_attention' are supported."
+            )
 
-        mtp_layers = []
-        num_physical_layer = 1 if mtp_config.share_weights else mtp_config.num_layers
-        for i in range(num_physical_layer):
-            decoder_layer = DenseDecoderLayer(
+        return DenseDecoderLayer(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            mlp_bias=config.mlp_bias,
+            hidden_act=config.hidden_act,
+            rms_norm_eps=config.rms_norm_eps,
+            rms_norm_type=config.rms_norm_type,
+            attention_config=attention_config,
+            generate_config=config.generate_config,
+            rope_scaling_cfg=config.rope_scaling_cfg,
+            float8_cfg=config.float8_cfg,
+            layer_type=None if layer_type == "linear_attention" else layer_type,
+            layer_idx=layer_idx,
+        )
+
+    def build_mtp_block(self, config: TransformerConfig, mtp_config: MTPConfig) -> MTPBlock:
+        """Build the MTP block with dense decoder layers.
+
+        A frozen block only keeps the checkpoint parameters; otherwise the block is trained with the
+        MTP loss (``_mtp_forward``).
+        """
+        if mtp_config.num_layers < 1:
+            raise ValueError("Dense MTP requires a positive num_layers")
+
+        # The MTP layers use the decoder type pinned by the model family, else the type of the last decoder
+        # layer, so a checkpoint whose MTP layer is a full-attention layer needs a full-attention last
+        # decoder layer, as Qwen3.5 / Qwen3.8 have.
+        layer_type = self.mtp_decoder_layer_type or config.layers_type[-1]
+        num_physical_layers = 1 if mtp_config.share_weights else mtp_config.num_layers
+        mtp_layers = [
+            self.mtp_layer_cls(
                 hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                mlp_bias=config.mlp_bias,
-                hidden_act=config.hidden_act,
                 rms_norm_eps=config.rms_norm_eps,
                 rms_norm_type=config.rms_norm_type,
-                attention_config=attention_config,
-                generate_config=config.generate_config,
-                rope_scaling_cfg=config.rope_scaling_cfg,
+                decoder_layer=self._build_decoder_layer(config, config.num_hidden_layers + i, layer_type),
                 float8_cfg=config.float8_cfg,
-                layer_type=layer_type,
-                layer_idx=config.num_hidden_layers + i,
             )
-            mtp_layers.append(
-                self.mtp_layer_cls(
-                    hidden_size=config.hidden_size,
-                    rms_norm_eps=config.rms_norm_eps,
-                    rms_norm_type=config.rms_norm_type,
-                    decoder_layer=decoder_layer,
-                    float8_cfg=config.float8_cfg,
-                )
-            )
+            for i in range(num_physical_layers)
+        ]
         return self.mtp_block_cls(mtp_config=mtp_config, mtp_layers=mtp_layers)
+
+    def _mtp_hf_keys(self, key: str) -> list[str] | None:
+        """Map ``mtp_block.*`` parameters onto the model family's MTP layout.
+
+        ``None`` leaves them to the generic dense MTP layout (``dense_mtp_hf_keys``).
+        """
+        return None
+
+    @override
+    def to_hf_key_list(self, key: str) -> list[str]:
+        # ``mtp_block.*`` parameters follow the model family's MTP layout where it defines one, else the
+        # generic one; the ``_model_hf_keys`` rules (prefixes, layer renames) only describe the backbone.
+        mtp_keys = self._mtp_hf_keys(key)
+        if mtp_keys is None:
+            mtp_keys = dense_mtp_hf_keys(key)
+        if mtp_keys is not None:
+            return mtp_keys
+        return super().to_hf_key_list(key)
 
     @property
     @override
@@ -376,8 +383,14 @@ class Dense(BaseModel):
     __call__ = nn.Module.__call__
 
     @override
-    def from_hf(self, hf_path: str | Path, strict: bool = True) -> tuple:
-        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict)
+    def from_hf(
+        self,
+        hf_path: str | Path,
+        strict: bool = True,
+        *,
+        load_device: torch.device | str | None = None,
+    ) -> tuple:
+        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict, load_device=load_device)
         # If model is built on meta device, we need to rebuild rotary embedding since from_hf will not
         # load the `inv_freq` of RotaryEmbedding which is a inpersisitent buffer.
         # xTODO: remove this line below when with torch.device(DEVICE) in __init__()
@@ -388,6 +401,8 @@ class Dense(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
+        *,
+        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
         self._init_device_mesh(fsdp_config)
@@ -462,6 +477,17 @@ class Dense(BaseModel):
         ):
             layer_cur.set_modules_to_forward_prefetch([layer_next])  # type: ignore
 
+        mtp_block = self.mtp_block
+        if mtp_block is not None and not self._mtp_training_enabled:
+            # Keep the frozen tensors sharded for export and rollout without gathering them in the backbone
+            # forward: the block is never run, so it forms one unit and is not prefetched.
+            self._fully_shard(
+                mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+                reshard_after_forward=self.fsdp_config.reshard_after_forward,
+                offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
+                module=mtp_block,
+            )
+
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
             reshard_after_forward=self.fsdp_config.reshard_after_forward,
@@ -483,29 +509,29 @@ class Dense(BaseModel):
             module=self.lm_head,
         )
 
-        if self.mtp_block is not None:
+        if mtp_block is not None and self._mtp_training_enabled:
             # The MTP layers run after the decoder layers and are the last units of the model. They are
             # not part of the recompute budget (the last layer is never recomputed); a shared-weight MTP
             # head must recompute, its single physical layer stands for every depth.
             last_layer = self.layers[str(self.config.num_hidden_layers - 1)]
-            for mtp_idx, mtp_layer in enumerate(self.mtp_block.layers):
+            for mtp_idx, mtp_layer in enumerate(mtp_block.layers):
                 if self.config.mtp_config is not None and self.config.mtp_config.share_weights:
                     mtp_layer = apply_activation_checkpointing(
                         mtp_layer,
                         preserve_rng_state=checkpoint_preserve_rng_state,
                     )
-                self.mtp_block.layers[mtp_idx] = mtp_layer
+                mtp_block.layers[mtp_idx] = mtp_layer
                 self._fully_shard(
                     mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
-                    reshard_after_forward=mtp_idx != len(self.mtp_block.layers) - 1,
+                    reshard_after_forward=mtp_idx != len(mtp_block.layers) - 1,
                     offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
                     module=mtp_layer,
                 )
                 if mtp_idx == 0:
                     last_layer.set_modules_to_forward_prefetch([mtp_layer])  # type: ignore
             for mtp_layer, next_mtp_layer in zip(
-                list(self.mtp_block.layers)[:-1],
-                list(self.mtp_block.layers)[1:],
+                list(mtp_block.layers)[:-1],
+                list(mtp_block.layers)[1:],
             ):
                 mtp_layer.set_modules_to_forward_prefetch([next_mtp_layer])  # type: ignore
 
@@ -517,7 +543,7 @@ class Dense(BaseModel):
         self.set_modules_to_forward_prefetch([self.embed_tokens, self.layers["0"]])  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta()
+        self._to_empty_meta(materialize_device)
 
         # Make sure it works properly when using fsdp
         if self.config.tie_word_embeddings:
