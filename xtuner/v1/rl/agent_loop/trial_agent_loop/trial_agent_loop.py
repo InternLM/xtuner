@@ -38,6 +38,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.observability import (
     Observation,
+    admission_journal,
     current_observation,
     otel,
     record_admission_decision,
@@ -337,13 +338,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             state.status = Status.COMPLETED
             state.reward = {"score": execution_outcome.score}
-            eval_terminal = execution_outcome.terminal
-            if eval_terminal in _OVERLONG_ATTEMPT_TERMINALS:
-                state.finish_reason = "length"
-            elif eval_terminal == "FormatError":
-                state.finish_reason = "parse_error"
-            else:
-                state.finish_reason = "timeout" if eval_terminal == "AgentTimeout" else "stop"
+            state.finish_reason = _finish_reason_for(execution_outcome.terminal)
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
             return [state]
 
@@ -429,6 +424,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         *,
         enable_partial_rollout: bool = False,
     ) -> list[RolloutState]:
+        # Admission deduplication only spans this group; it is not persisted on RolloutState.extra_fields,
+        # so downstream model_copy(deep=True) hooks cannot split or pollute the journal.
+        with admission_journal():
+            return await self._generate_group(rollout_state, enable_partial_rollout=enable_partial_rollout)
+
+    async def _generate_group(
+        self,
+        rollout_state: list[RolloutState],
+        *,
+        enable_partial_rollout: bool = False,
+    ) -> list[RolloutState]:
         tasks: list[asyncio.Task[list[RolloutState]]] = []
         owned: list[RolloutState] = []
         handed_off: bool = False
@@ -465,13 +471,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 )
             with observation.phase("admission/sample") if observation else nullcontext():
                 samples = await self._retain_trainable_trials(samples)
+            # The first pass either keeps completed Attempts or retires every SID into terminal placeholders.
+            # Placeholders cannot become trainable again, so a second pass would only replay the same decision.
+            retention_open = bool(samples) and get_group_status(samples) == Status.COMPLETED
             if self.judger is not None and self.enable_batch_judge and get_group_status(samples) == Status.COMPLETED:
                 samples = await self.run_judger(samples)
             samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
             samples = await self._teacher_scorer.on_group_ready(samples)
             # Postprocessing can fail or filter a previously trainable Attempt.
-            with observation.phase("admission/sample") if observation else nullcontext():
-                samples = await self._retain_trainable_trials(samples)
+            if retention_open:
+                with observation.phase("admission/sample") if observation else nullcontext():
+                    samples = await self._retain_trainable_trials(samples)
             with observation.phase("admission/group") if observation else nullcontext():
                 samples = await self._filter_training_group(samples)
             handed_off = True
@@ -544,6 +554,18 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         return samples
 
 
+def _finish_reason_for(terminal: TrialTerminal, *, trace_truncated: bool = False) -> str:
+    """Map an Agent terminal to the rollout finish reason shared by train and
+    eval."""
+    if terminal == "FormatError":
+        return "parse_error"
+    if terminal == "AgentTimeout":
+        return "timeout"
+    if terminal in _OVERLONG_ATTEMPT_TERMINALS or trace_truncated:
+        return "length"
+    return "stop"
+
+
 def materialize_training_segments(
     source: RolloutState,
     exported: list[TraceData],
@@ -576,13 +598,7 @@ def materialize_training_segments(
             part.routed_experts = item["routed_experts"]
             part.status = Status.COMPLETED
             # Preserve the terminal consumed by OverlongRLOO for every leaf.
-            is_overlong = terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
-            if terminal == "FormatError":
-                part.finish_reason = "parse_error"
-            elif is_overlong:
-                part.finish_reason = "length"
-            else:
-                part.finish_reason = "stop"
+            part.finish_reason = _finish_reason_for(terminal, trace_truncated=item["finish_reason"] == "length")
             part.prompt_ids = item["prompt_ids"]
             part.response_ids = item["response_ids"]
             part.response_model_steps = item["response_model_steps"]

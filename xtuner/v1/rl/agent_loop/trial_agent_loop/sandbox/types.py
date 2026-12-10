@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import mini_agent as ma
 from mini_agent import Failure
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
@@ -157,7 +157,7 @@ class ServiceInput(TypedDict):
     ready: list[str]
 
 
-SampleTimeout: TypeAlias = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+SampleTimeout: TypeAlias = Annotated[StrictFloat | StrictInt, Field(gt=0, allow_inf_nan=False)]
 
 
 class AgentStageInput(TypedDict):

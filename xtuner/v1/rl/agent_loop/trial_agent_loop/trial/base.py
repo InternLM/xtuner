@@ -135,6 +135,11 @@ def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
     """Apply sample-level ``run_agent.timeout_sec`` / ``verify.timeout_sec``
     overrides.
 
+    ``Budgets.agent`` covers the whole wall clock of an Attempt, including the pause of a cross-weight-update
+    rollout, while the sample-level ``run_agent.timeout_sec`` only describes pure execution time. A sample-level
+    declaration therefore only raises the global floor; it never shrinks the pause protection. The verifier runs
+    after the model session settles and is unaffected by weight-update pauses, so its override stays exact.
+
     The attempt deadline and sandbox TTL are widened so a longer per-task Agent or verifier budget cannot be truncated
     by the shorter global defaults. Missing overrides keep the original Budgets object unchanged.
     """
@@ -142,7 +147,7 @@ def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
     verifier = _stage_timeout(data, "verify")
     if agent is None and verifier is None:
         return budgets
-    agent = budgets.agent if agent is None else agent
+    agent = budgets.agent if agent is None else max(budgets.agent, agent)
     verifier = budgets.verifier if verifier is None else verifier
     # Control RPCs, model settlement and cleanup still run inside the attempt.
     overhead = budgets.cleanup + budgets.request

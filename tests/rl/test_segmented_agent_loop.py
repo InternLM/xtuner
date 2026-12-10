@@ -378,6 +378,36 @@ def test_admission_events_are_not_replayed_across_retention_passes(tmp_path):
     asyncio.run(scenario())
 
 
+def test_all_failed_group_records_each_retention_decision_exactly_once(tmp_path):
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build()
+            parts = await loop.generate_group([state(21, "failure"), state(22, "failure")])
+            assert {part.session_id for part in parts} == {21, 22}
+            assert all(part.status == Status.FAILED and part.reward is None for part in parts)
+            for part in parts:
+                discard_rollout_state(part)
+            journal = [
+                json.loads(line)
+                for path in (tmp_path / "observability").glob("events.*.jsonl")
+                for line in path.read_text().splitlines()
+            ]
+            by_sid: dict[str, list[str]] = {}
+            for row in journal:
+                if row["event"] == "admission_decided":
+                    by_sid.setdefault(str(row.get("session_id")), []).append(row["data"]["stage"])
+            # The first retention pass rejects both Attempts; the all-failed placeholders must not
+            # replay the same group rejection in a second pass.
+            assert by_sid == {"21": ["trace", "group"], "22": ["trace", "group"]}
+            assert read_report(tmp_path)["admission"]["group"] == {
+                "accepted": 0,
+                "rejected": 2,
+                "reasons": {"TASK_FAILED": 2},
+            }
+
+    asyncio.run(scenario())
+
+
 def test_failure_returns_one_unscored_state(tmp_path):
     async def scenario():
         async with services(tmp_path) as rig:

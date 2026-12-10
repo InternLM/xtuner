@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import contextvars
 import time
-from collections.abc import Iterable
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,6 +18,59 @@ if TYPE_CHECKING:
 
 
 _attempt: contextvars.ContextVar[TrialObservation | None] = contextvars.ContextVar("rollout_attempt", default=None)
+
+
+class AdmissionJournal:
+    """Deduplicate admission decisions for one ``generate_group`` lifecycle.
+
+    The journal lives only for the duration of a group and is intentionally not stored on ``RolloutState``:
+    ``extra_fields`` is persisted and may be deep-copied by downstream hooks, which would either leak runtime
+    bookkeeping into the rollout payload or silently split the deduplication state.
+    """
+
+    def __init__(self) -> None:
+        self._decisions: dict[tuple[str, str], tuple[bool, str]] = {}
+
+    def decide(self, session_id: str, stage: str, accepted: bool, reason: str) -> bool:
+        """Return whether this ``(SID, stage)`` decision still needs to be
+        emitted.
+
+        Args:
+            session_id (str): Session identifier shared by every segment of an Attempt.
+            stage (str): Admission stage name.
+            accepted (bool): Whether the stage accepted the Attempt.
+            reason (str): Human-readable decision reason.
+
+        Returns:
+            bool: ``True`` for the first decision of a key, ``False`` for an identical replay.
+        """
+        key = (session_id, stage)
+        decision = (accepted, reason)
+        previous = self._decisions.get(key)
+        if previous is None:
+            self._decisions[key] = decision
+            return True
+        if previous != decision:
+            raise ValueError(
+                f"conflicting admission decisions for session {session_id} at stage {stage}: {previous} != {decision}"
+            )
+        return False
+
+
+_admission_journal: contextvars.ContextVar[AdmissionJournal | None] = contextvars.ContextVar(
+    "rollout_admission_journal", default=None
+)
+
+
+@contextmanager
+def admission_journal() -> Iterator[AdmissionJournal]:
+    """Scope admission deduplication to one ``generate_group`` call."""
+    journal = AdmissionJournal()
+    token = _admission_journal.set(journal)
+    try:
+        yield journal
+    finally:
+        _admission_journal.reset(token)
 
 
 class TrialObservation:
@@ -102,23 +155,23 @@ def record_execution_result(outcome) -> None:
 def record_admission_decision(
     states: Iterable[RolloutState], *, stage: str, accepted: bool, reason: str, **attributes: Any
 ) -> None:
-    """Persist at most one decision per (SID, stage) before states or segments
-    can be discarded.
+    """Persist at most one decision per (SID, stage) within the active journal.
 
-    The admission pipeline evaluates a SID more than once (trace conversion, two retention passes and the group
-    policy). The observation reference is shared by every copy of the attempt, so recording the decided stages there
-    keeps the journal exact without touching the training tensors.
+    The admission pipeline evaluates a SID more than once (trace conversion, retention passes and the group policy).
+    Deduplication is scoped to the current ``generate_group`` lifecycle and never written into
+    ``RolloutState.extra_fields``, so deep-copied states still share the same decision journal. A repeated decision
+    must match the first ``(accepted, reason)`` exactly; a conflicting replay raises ``ValueError`` instead of
+    being silently ignored.
     """
+    journal = _admission_journal.get()
     by_session: dict[str, tuple[dict[str, Any], list[RolloutState]]] = {}
     for state in states:
         ref = state.extra_fields.get("rollout_observation")
         if ref is not None and state.session_id is not None:
             by_session.setdefault(str(state.session_id), (ref, []))[1].append(state)
-    for ref, parts in by_session.values():
-        decided_stages = ref.setdefault("admission_stages", [])
-        if stage in decided_stages:
+    for session_id, (ref, parts) in by_session.items():
+        if journal is not None and not journal.decide(session_id, stage, accepted, reason):
             continue
-        decided_stages.append(stage)
         versions = [value for part in parts for value in (part.response_model_steps or [])]
         if versions:
             # Expiry clears response fields. Keep only small correlation
