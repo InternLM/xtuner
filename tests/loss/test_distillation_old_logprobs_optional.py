@@ -73,9 +73,7 @@ class TestDistillationLossWithoutOldLogprobs(unittest.TestCase):
             config = _config(**mode_overrides)
             with self.subTest(**mode_overrides):
                 _, loss_with, emb_grad_with, head_grad_with = _run(config, data, with_old_logprobs=True)
-                _, loss_without, emb_grad_without, head_grad_without = _run(
-                    config, data, with_old_logprobs=False
-                )
+                _, loss_without, emb_grad_without, head_grad_without = _run(config, data, with_old_logprobs=False)
                 torch.testing.assert_close(loss_without, loss_with, atol=0, rtol=0)
                 torch.testing.assert_close(emb_grad_without, emb_grad_with, atol=0, rtol=0)
                 torch.testing.assert_close(head_grad_without, head_grad_with, atol=0, rtol=0)

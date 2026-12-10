@@ -18,9 +18,7 @@ from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry, WorkerLifecycleState
 
 
-def _registry(
-    num_workers: int, actors: list[object] | None = None
-) -> tuple[RolloutWorkerRegistry, list[object]]:
+def _registry(num_workers: int, actors: list[object] | None = None) -> tuple[RolloutWorkerRegistry, list[object]]:
     actors = actors if actors is not None else [object() for _ in range(num_workers)]
     engines = []
     init_results = []
@@ -39,7 +37,9 @@ def _registry(
             )
         )
         init_results.append(
-            RolloutWorkerInitResult(rank=rank, server_url=f"http://worker-{rank}", session_url=f"http://session-{rank}")
+            RolloutWorkerInitResult(
+                rank=rank, server_url=f"http://worker-{rank}", session_url=f"http://session-{rank}"
+            )
         )
     registry = RolloutWorkerRegistry(rollout_topology=RolloutTopology(engines=tuple(engines)))
     registry.register_started_servers(
@@ -140,10 +140,7 @@ class TestRolloutControllerGroupAffinity(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_group_requests_share_one_worker_and_keep_session_id(self) -> None:
         # 行为:同组 8 条并发请求固定到同一 worker,且不改写各自的 session_id。
         controller, served = self._controller(4)
-        states = [
-            _state(group_id=5, session_id=1000 + index, group_affinity=True)
-            for index in range(8)
-        ]
+        states = [_state(group_id=5, session_id=1000 + index, group_affinity=True) for index in range(8)]
 
         results = await asyncio.gather(*(controller.generate(state) for state in states))
 
