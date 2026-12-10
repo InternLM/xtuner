@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Callable, TypeAlias, cast
-from uuid import uuid4
 
 import ray
 from ray.actor import ActorProxy
@@ -20,7 +19,7 @@ from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
 from .request_gate import PendingBackendError
 from .rollout_topology import RolloutTopology
-from .utils import SessionRouter
+from .utils import SessionRouter, routing_key_for
 from .worker import (
     ROLLOUT_CONCURRENCY_GROUP_GENERATE,
     RolloutConfig,
@@ -150,8 +149,8 @@ class RolloutController:
             )
             rollout_state.sample_params = sample_params
 
-        session_id = rollout_state.session_id if rollout_state.session_id is not None else uuid4().int
-        worker = await self.router.get_worker(session_id)
+        session_id = rollout_state.session_id
+        worker = await self.router.get_worker(routing_key_for(rollout_state))
         if worker is None:
             rollout_state.status = Status.FAILED
             rollout_state.error_msg = "No active rollout worker available."

@@ -74,6 +74,11 @@ class SingleTurnAgentLoop(AgentLoop):
         if not rollout_state.tokens:
             rollout_state.tokens = rollout_state.prompt_ids
 
+        # This loop is stateless across turns, so the per-sample session id is
+        # not needed for affinity; routing by group instead pins all copies of
+        # one prompt to one engine and shares its prefix cache.
+        rollout_state.group_affinity = True
+
         # 推理引擎generate, 生成的结果会覆盖到 rollout_state.response_ids 上
         assert self.rollout_ctl is not None
         rollout_state = await trace_rollout_remote(

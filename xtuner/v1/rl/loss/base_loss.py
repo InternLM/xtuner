@@ -219,7 +219,7 @@ class ActorSnapshotLike(Protocol):
     def shifted_labels(self) -> torch.Tensor: ...
 
     @property
-    def old_logprobs(self) -> torch.Tensor: ...
+    def old_logprobs(self) -> torch.Tensor | None: ...
 
     @property
     def is_weights(self) -> torch.Tensor | None: ...
@@ -256,7 +256,8 @@ class BaseRLLossContext(CELossContext):
             raise ValueError("Snapshot belongs to a different local layout")
         device = kwargs.shifted_labels.device
         kwargs.shifted_labels = snapshot.shifted_labels.to(device)
-        kwargs.old_logprobs = snapshot.old_logprobs.to(device)
+        # The pure Top-K OPD fast path freezes snapshots without old logprobs.
+        kwargs.old_logprobs = None if snapshot.old_logprobs is None else snapshot.old_logprobs.to(device)
         for field in ("is_weights", "ref_logprobs", "teacher_logprobs", "target_token_ids"):
             value = getattr(snapshot, field)
             if value is not None:
