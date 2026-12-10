@@ -2,7 +2,8 @@
 ``mtp_block.*`` parameters map onto the ``mtp.*`` checkpoint keys.
 
 Runs on CPU (set ``CUDA_VISIBLE_DEVICES=""``): the eager attention path is selected with
-``XTUNER_HF_IMPL`` because the flash-attention kernels need a GPU.
+``XTUNER_HF_IMPL`` because the flash-attention kernels need a GPU. The switch is on for the test class
+only: left in the environment it would move every later test of the session onto the HF kernels too.
 """
 
 import os
@@ -19,9 +20,6 @@ from xtuner.v1.model.dense.qwen3 import Qwen3DenseConfig
 from xtuner.v1.model.dense.qwen3vl_text import Qwen3VLTextDense
 from xtuner.v1.module.attention.mha import MHAConfig
 from xtuner.v1.module.mtp import MTPConfig
-
-
-os.environ["XTUNER_HF_IMPL"] = "true"
 
 
 class _TinyVLTextDenseConfig(Qwen3DenseConfig):
@@ -77,6 +75,20 @@ def _batch(lengths=(20, 12)):
 
 
 class TestDenseMTP(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Read when a model is built, so it has to be on before the tests and off again afterwards:
+        # left on, the dense compile test of the same session cannot trace the HF kernels.
+        cls._previous_hf_impl = os.environ.get("XTUNER_HF_IMPL")
+        os.environ["XTUNER_HF_IMPL"] = "true"
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_hf_impl is None:
+            os.environ.pop("XTUNER_HF_IMPL", None)
+        else:
+            os.environ["XTUNER_HF_IMPL"] = cls._previous_hf_impl
+
     @parametrize.parametrize("tower", ["dense", "vl"])
     def test_mtp_loss_matches_reference(self, tower):
         """Depth-1 MTP: predict token i+2 from the last decoder layer's hidden state at i and the

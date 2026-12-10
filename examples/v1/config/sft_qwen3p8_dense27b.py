@@ -28,9 +28,10 @@ total_step = int(os.environ["TOTAL_STEP"]) if "TOTAL_STEP" in os.environ else No
 is_multimodal = bool(MEDIA_ROOT)
 
 model_cfg = Qwen3_5_VLDense27BConfig(only_llm_forward=not is_multimodal, compile_cfg=model_compile)
-# The checkpoint ships one MTP layer. Train it (USE_MTP=1, the default), keep it frozen for load and
-# export only (USE_MTP=1 FREEZE_MTP=1), or leave it unbuilt and dropped on export (USE_MTP=0).
-if _get_bool_env("USE_MTP"):
+# The checkpoint ships one MTP layer, and the example trains it by default, as the Qwen3.5 SFT example
+# does. USE_MTP=1 (the default) trains the layer; USE_MTP=1 FREEZE_MTP=1 keeps it frozen for load and
+# export only; USE_MTP=0 leaves it unbuilt, and the layer is dropped on export.
+if _get_bool_env("USE_MTP", True):
     model_cfg.text_config.mtp_config = MTPConfig(
         num_layers=1,
         frozen=_get_bool_env("FREEZE_MTP"),
