@@ -553,6 +553,7 @@ def aggregate_task_results(
     leftover_expired = 0
     failed_samples = 0
     filtered_samples = 0
+    failed_code_samples: dict[str, int] = {}
     total_group_count = 0
     weighted_group_mean_sum = 0.0
     weighted_group_p50_sum = 0.0
@@ -574,6 +575,8 @@ def aggregate_task_results(
         leftover_expired += result.leftover_expired
         failed_samples += result.failed_samples
         filtered_samples += result.filtered_samples
+        for code, count in result.failed_code_samples.items():
+            failed_code_samples[code] = failed_code_samples.get(code, 0) + count
         raw_rewards_sum += result.raw_rewards_sum
         raw_rewards_count += result.raw_rewards_count
         produced_samples += result.produced_samples
@@ -595,6 +598,7 @@ def aggregate_task_results(
         leftover_expired=leftover_expired,
         failed_samples=failed_samples,
         filtered_samples=filtered_samples,
+        failed_code_samples=failed_code_samples,
         raw_rewards_sum=raw_rewards_sum,
         raw_rewards_count=raw_rewards_count,
         produced_samples=produced_samples,

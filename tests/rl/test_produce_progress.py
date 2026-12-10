@@ -17,9 +17,12 @@ Bad Tests:
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from xtuner.v1.data_proto.rl_data import Status
 from xtuner.v1.rl.agent_loop_manager import DisaggProduceProgress, ProduceProgress
+from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult, _TaskRunner, aggregate_task_results
 
 
 class TestProduceProgress(unittest.TestCase):
@@ -158,3 +161,28 @@ class TestProduceProgress(unittest.TestCase):
             progress.consume_failed_codes("task_a"), {"GDP_JUDGE_FAILED": 3, "MODEL_REQUEST_FAILED": 3}
         )
         self.assertEqual(progress.consume_failed_codes("task_a"), {})
+
+    def test_aggregate_task_results_merges_failed_code_counts_across_tasks(self):
+        # 验证多 task 聚合时 failed_code_samples 按失败 code 合并累加，
+        # trainer 侧 async/failed_samples/{code} 指标不会因缺聚合而漏计。
+        def runner(task_name):
+            return _TaskRunner(
+                task_name=task_name,
+                agent_loop=MagicMock(),
+                sampler=MagicMock(),
+                produce_strategy=SimpleNamespace(),
+            )
+
+        aggregated = aggregate_task_results(
+            [runner("task_a"), runner("task_b")],
+            {
+                "task_a": ProduceBatchResult(rollout_states=[], failed_code_samples={"GDP_JUDGE_FAILED": 2}),
+                "task_b": ProduceBatchResult(
+                    rollout_states=[], failed_code_samples={"GDP_JUDGE_FAILED": 1, "MODEL_REQUEST_FAILED": 3}
+                ),
+            },
+        )
+
+        self.assertEqual(
+            aggregated.failed_code_samples, {"GDP_JUDGE_FAILED": 3, "MODEL_REQUEST_FAILED": 3}
+        )

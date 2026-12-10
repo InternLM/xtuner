@@ -540,6 +540,9 @@ class RolloutConfig(BaseModel):
         return self.expert_parallel_size if self.expert_parallel_size > 1 else self.tensor_parallel_size
 
     def model_post_init(self, __context: Any) -> None:
+        if self.enable_multimodal_trace_prefix and self.cross_weight_update_rollout is None:
+            raise ValueError("enable_multimodal_trace_prefix requires cross_weight_update_rollout request leases")
+
         default_allow_over_concurrency_ratio = type(self).model_fields["allow_over_concurrency_ratio"].default
         if self.allow_over_concurrency_ratio != default_allow_over_concurrency_ratio:
             get_logger().warning(

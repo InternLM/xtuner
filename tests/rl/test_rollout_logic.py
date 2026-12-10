@@ -24,13 +24,14 @@ from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop import AgentLoopConfig
 from xtuner.v1.rl.health_manager import RLHealthManager
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
 from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker
 from xtuner.v1.rl.rollout.proxy_manager import RolloutProxyManager
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.sglang import SGLangWorker
 from xtuner.v1.rl.rollout.utils import PartialRolloutHandler, SessionRouter
-from xtuner.v1.rl.rollout.worker import RolloutWorker, RolloutWorkerInitResult
+from xtuner.v1.rl.rollout.worker import RolloutConfig, RolloutWorker, RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import (
     RolloutWorkerRegistry,
     WorkerLifecycleState,
@@ -897,6 +898,24 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
         worker._safe_post_request = AsyncMock(return_value=safe_post_result)
         worker._safe_handle_response = AsyncMock(side_effect=safe_handle_response)
         return worker
+
+    def test_config_rejects_multimodal_trace_prefix_without_cross_weight_update_rollout(self):
+        # fail-fast：enable_multimodal_trace_prefix 依赖 cross_weight_update_rollout 请求租约，
+        # 构造 RolloutConfig 时即报错，而不是等到启动 rollout server 才炸。
+        with self.assertRaisesRegex(ValueError, "enable_multimodal_trace_prefix requires cross_weight_update_rollout"):
+            RolloutConfig(model_path="unused", context_length=2048, enable_multimodal_trace_prefix=True)
+
+        with patch.dict("os.environ", {"XTUNER_USE_LMDEPLOY": "1"}):
+            config = RolloutConfig(
+                model_path="unused",
+                context_length=2048,
+                enable_multimodal_trace_prefix=True,
+                cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(),
+            )
+            self.assertTrue(config.enable_multimodal_trace_prefix)
+
+            disabled = RolloutConfig(model_path="unused", context_length=2048)
+            self.assertFalse(disabled.enable_multimodal_trace_prefix)
 
     async def test_generate_returns_aborted_when_abort_flag_is_set(self):
         # worker 已经收到 abort 时，generate 应直接返回 ABORTED 状态，不再请求后端。
