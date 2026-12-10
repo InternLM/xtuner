@@ -15,11 +15,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from xtuner.v1.rl.utils.misc import find_free_ports
 from xtuner.v1.utils import get_logger
+
+from . import TRACE_ROLLOUT_ENABLED_ENV
 
 
 logger = get_logger()
@@ -27,18 +30,29 @@ logger = get_logger()
 TraceRuntimeMode = Literal["disabled", "driver", "inherited"]
 
 
-TRACE_ENV_KEYS = (
+_TRACE_RUNTIME_ENV_KEYS = (
     "XTUNER_OTEL_ENABLED",
     "XTUNER_OTEL_OUTPUT_DIR",
     "XTUNER_OTEL_RUN_ID",
     "XTUNER_OTEL_RUN_DIR",
-    "XTUNER_TRACE_ENABLE_ROLLOUT",
+    TRACE_ROLLOUT_ENABLED_ENV,
     "OTEL_TRACES_EXPORTER",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
     "OTEL_SERVICE_NAME",
 )
+# Preserve launch-time SDK settings when closing the process-local trace runtime.
+_TRACE_SDK_ENV_KEYS = (
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    "OTEL_EXPORTER_OTLP_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+    "OTEL_BSP_MAX_EXPORT_BATCH_SIZE",
+    "OTEL_BSP_MAX_QUEUE_SIZE",
+    "OTEL_BSP_SCHEDULE_DELAY",
+)
+TRACE_ENV_KEYS = (*_TRACE_RUNTIME_ENV_KEYS, *_TRACE_SDK_ENV_KEYS)
 
 
 DEFAULT_JAEGER_OTLP_GRPC_ENDPOINT = "127.0.0.1:14317"
@@ -108,6 +122,7 @@ def _configure_tracer_provider(
     run_id: str,
     endpoint: str,
     protocol: str,
+    check_receiver: bool = False,
 ) -> Any:
     try:
         from xtuner.v1.rl.trace.otel_utils import configure_tracer_provider
@@ -124,7 +139,24 @@ def _configure_tracer_provider(
         run_id=run_id,
         endpoint=endpoint,
         protocol=protocol,
+        check_receiver=check_receiver,
     )
+
+
+def _validate_otlp_endpoint(endpoint: str) -> str:
+    address = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
+    if (
+        address.scheme not in {"", "http", "https"}
+        or not address.hostname
+        or address.username is not None
+        or address.path not in {"", "/"}
+        or address.query
+        or address.fragment
+        or any(char.isspace() for char in endpoint)
+        or address.port == 0
+    ):
+        raise ValueError("OTLP endpoint must be a gRPC host[:port] or HTTP(S) URL")
+    return endpoint
 
 
 class TraceConfig(BaseModel):
@@ -162,7 +194,7 @@ class TraceConfig(BaseModel):
         endpoint = value.strip()
         if not endpoint:
             raise ValueError("external_otlp_endpoint cannot be empty")
-        return endpoint
+        return _validate_otlp_endpoint(endpoint)
 
     @field_validator("external_trace_jsonl_path")
     @classmethod
@@ -385,6 +417,7 @@ class _TraceRuntimeHandle:
                 run_id=self.runtime.run_id,
                 endpoint=self.endpoint,
                 protocol=self.env_vars["OTEL_EXPORTER_OTLP_PROTOCOL"],
+                check_receiver=self.runtime.mode == "driver" and not self.start_local_collector,
             )
             if self.runtime.mode == "driver" and self.xtuner_viewer_host is not None:
                 assert self.runtime.trace_jsonl_path is not None
@@ -526,12 +559,13 @@ def _build_trace_runtime_handle(config: TraceConfig) -> _TraceRuntimeHandle:
         "XTUNER_OTEL_OUTPUT_DIR": os.fspath(output_dir),
         "XTUNER_OTEL_RUN_ID": run_id,
         "XTUNER_OTEL_RUN_DIR": os.fspath(run_dir),
-        "XTUNER_TRACE_ENABLE_ROLLOUT": "1" if config.enable_rollout_trace else "0",
+        TRACE_ROLLOUT_ENABLED_ENV: "1" if config.enable_rollout_trace else "0",
         "OTEL_TRACES_EXPORTER": "otlp",
         "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": endpoint,
         "OTEL_EXPORTER_OTLP_PROTOCOL": protocol,
         "OTEL_SERVICE_NAME": config.service_name,
+        **{key: os.environ[key] for key in _TRACE_SDK_ENV_KEYS if key in os.environ},
     }
     viewer_host = config.xtuner_viewer_host if config.xtuner_viewer_enabled else None
     return _TraceRuntimeHandle(
@@ -591,10 +625,11 @@ def ensure_trace_runtime_from_env() -> bool:
     if not env_vars:
         return False
 
-    env_vars = {key: str(env_vars[key]) for key in TRACE_ENV_KEYS if key in env_vars}
-    if "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_vars:
-        return False
-    env_vars.setdefault("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", env_vars["OTEL_EXPORTER_OTLP_ENDPOINT"])
+    endpoint = env_vars.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or env_vars.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if not endpoint:
+        raise ValueError("XTuner OTel tracing requires an OTLP endpoint in the worker environment")
+    endpoint = _validate_otlp_endpoint(endpoint)
+    env_vars.setdefault("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
     env_vars.setdefault("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
     env_vars.setdefault("OTEL_TRACES_EXPORTER", "otlp")
 
@@ -610,7 +645,7 @@ def ensure_trace_runtime_from_env() -> bool:
             trace_viewer_url=None,
             trace_viewer_port=None,
         ),
-        endpoint=env_vars["OTEL_EXPORTER_OTLP_ENDPOINT"],
+        endpoint=endpoint,
         env_vars=env_vars,
     )
     runtime_handle.start()
@@ -646,7 +681,7 @@ def apply_trace_env(env_vars: Mapping[str, str]) -> None:
 
 
 def clear_trace_env() -> None:
-    for key in TRACE_ENV_KEYS:
+    for key in _TRACE_RUNTIME_ENV_KEYS:
         os.environ.pop(key, None)
 
 

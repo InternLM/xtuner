@@ -1,0 +1,5 @@
+{"type":"init","text":"460e3d20924c44d7bb7444d5e6600c42","timestamp":1795803178565}
+
+{"type":"ping","text":"pong","timestamp":1795803178565}
+
+{"type":"error","timestamp":1795803178567,"error":{"ename":"CommandExecError","evalue":"7","traceback":["exit status 7"]}}

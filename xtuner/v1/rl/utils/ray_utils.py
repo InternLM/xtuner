@@ -1,4 +1,5 @@
 import atexit
+import os
 import signal
 import subprocess
 from collections.abc import Iterable
@@ -136,10 +137,11 @@ def close_ray():
 def register_cleanup():
     """Register cleanup handlers for Ray on exit and signals."""
     _cleaned = False
+    owner_pid = os.getpid()
 
     def cleanup_once():
         nonlocal _cleaned
-        if not _cleaned:
+        if os.getpid() == owner_pid and not _cleaned:
             _cleaned = True
             close_ray()
 

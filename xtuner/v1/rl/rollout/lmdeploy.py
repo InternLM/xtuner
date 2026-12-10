@@ -12,6 +12,7 @@ from ray.util.placement_group import placement_group_table
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
+from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .worker import RolloutConfig, RolloutWorker
@@ -36,6 +37,29 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
 
 SHARED_STORE = "shared_store"
 SHARED_STORE_NAMESPACE = "lmdeploy"
+
+
+def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
+    """Forward supported SSM options and warn about ignored settings."""
+    supported = {field.name for field in fields(engine_config_type) if field.init}
+    options = {
+        "prefill_save_alignment": config.prefill_save_alignment,
+        "prefill_save_last_only": config.prefill_save_last_only,
+        "prefix_cache_decode_save_first": config.prefix_cache_decode_save_first,
+        "prefix_cache_decode_state_interval": config.prefix_cache_decode_state_interval,
+        "prefix_cache_state_budget": config.prefix_cache_state_budget,
+    }
+    ssm_config = {}
+    ignored = []
+    for name, value in options.items():
+        if name in supported:
+            ssm_config[name] = value
+        else:
+            source = "explicit" if name in config.model_fields_set else "rollout default"
+            ignored.append(f"{name}={value!r} ({source})")
+    if ignored:
+        get_logger().warning(f"LMDeploy PyTorch ignored unsupported SSM prefix-cache options: {', '.join(ignored)}")
+    return ssm_config
 
 
 def run_lmdeploy_server_wrapper(lmdeploy_config_namespace: Namespace):
@@ -328,8 +352,9 @@ class LMDeployWorker(RolloutWorker):
         url = f"{self.server_url}/{self.endpoints['sleep']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
         data = {"level": level}
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
         return response.text
 
     def _wake_up(self, tags: List[str] | None = None):
@@ -345,8 +370,9 @@ class LMDeployWorker(RolloutWorker):
         url = f"{self.server_url}/{self.endpoints['wake_up']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
         data = {"tags": tags}
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy onload failed: HTTP {response.status_code}")
         return response.text
 
     def _request_server_terminate(self) -> bool:
@@ -445,6 +471,8 @@ class LMDeployWorker(RolloutWorker):
             extra_engine_config["max_prefill_token_num"] = self.config.max_prefill_token_num
         if backend == "pytorch" and self.config.enable_prefix_caching:
             extra_engine_config["enable_prefix_caching"] = True
+        if backend == "pytorch":
+            extra_engine_config.update(_build_ssm_prefix_cache_engine_config(self.config, PytorchEngineConfig))
 
         assert self.server_launch_spec is not None
         dp_rank = 0

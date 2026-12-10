@@ -27,7 +27,7 @@ from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
 from xtuner.v1.rl.model_utils import build_frozen_model
 from xtuner.v1.rl.weight_update import WeightUpdater
-from xtuner.v1.utils import get_device, get_torch_device_module
+from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
 from ..rollout_is import merge_rollout_is_metrics
 from .role_worker import RoleContext, RoleWorker
@@ -395,27 +395,36 @@ class ActorWorker(RoleWorker):
         DEVICE_MODULE.empty_cache()
 
         pack_indices = [pack for step in batch.plan.steps for pack in step]
-        seq_ctx_list: list[SequenceContext] = []
-        loss_ctx_list: list[BaseRLLossContext] = []
+        loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext] = {}
         try:
-            for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
-                data = full_pack.full_data
-                seq_ctx = self._to_device_seq(data["seq_ctx"])
-                ctx = self.loss_cfg.build(data, sp_mesh=self.sp_mesh, device=self.device)
-                assert ctx is not None
-                ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
-                seq_ctx_list.append(seq_ctx)
-                loss_ctx_list.append(ctx)
+            with torch.no_grad():
 
-            # Keep the teacher's whole-batch interface: no per-pack on/offload.
-            timings = self._train_teacher_manager.compute_teacher_outputs(seq_ctx_list, loss_ctx_list)
-            for pack, ctx in zip(pack_indices, loss_ctx_list):
+                def _build_loss_ctx(full_pack: FullPack) -> BaseRLLossContext:
+                    ctx = self.loss_cfg.build(full_pack.full_data, sp_mesh=self.sp_mesh, device=self.device)
+                    assert ctx is not None
+                    ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
+                    return ctx
+
+                timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
+                    batch=batch,
+                    pack_indices=pack_indices,
+                    loss_ctx_by_pack=loss_ctx_by_pack,
+                    build_loss_ctx=_build_loss_ctx,
+                    resolve_refs=self._resolve_refs,
+                    sp_mesh=self.sp_mesh,
+                    pack_max_length=self.config.pack_max_length,
+                )
+
+            # The grouped Teacher packs are temporary.  Persist their outputs
+            # in the original pack's loss context/snapshot so a later
+            # iter_cpu_packs() can rebuild a fresh FullPack and bind the same
+            # train-Teacher tensors by stable pack id.
+            for pack, ctx in loss_ctx_by_pack.items():
                 snapshots_by_pack[pack] = self._capture_snapshot(ctx)
         finally:
             # Drop temporary device contexts before restoring the actor engine.
-            seq_ctx_list.clear()
-            loss_ctx_list.clear()
-            del seq_ctx, ctx
+            loss_ctx_by_pack.clear()
+            DEVICE_MODULE.empty_cache()
 
         # Restore only on success; failures propagate and terminate the round.
         self.onload_model()
@@ -596,9 +605,6 @@ class ActorWorker(RoleWorker):
         log_items.append(f"total_loss: {train_step_info['total_loss']:.8f}")
         loss_log_str = ", ".join(log_items)
 
-        max_memory = DEVICE_MODULE.max_memory_allocated()
-        reserved_memory = DEVICE_MODULE.max_memory_reserved()
-
         self.logger.info(
             f"Rank{self.rank} Step {self._rollout_step}: data_time: {data_time:.4f} time: {step_time:.4f} "
             f"text_tokens: {local_step_consumed_tokens} "
@@ -607,8 +613,7 @@ class ActorWorker(RoleWorker):
             f"efficient_attn_ratio: {train_step_info['efficient_attn_ratio']:.4f} "
             f"{loss_log_str} "
             f"grad_norm: {grad_norm:.8f} "
-            f"max_memory: {max_memory / (1024**3):.2f} GB "
-            f"reserved_memory: {reserved_memory / (1024**3):.2f} GB "
+            f"{get_device_memory_stats(peak=True, unit='GB', as_str=True)} "
             f"tgs: {tgs:.4f}"
         )
 

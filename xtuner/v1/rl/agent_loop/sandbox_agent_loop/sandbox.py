@@ -308,7 +308,9 @@ class ShellEntry:
         )
         return entry
 
-    def _finish_record(self, entry: EntryRecord, outcome: EntryOutcome, *, exc: Exception | None = None) -> None:
+    def _finish_record(
+        self, entry: EntryRecord, outcome: EntryOutcome, *, exc: Exception | asyncio.CancelledError | None = None
+    ) -> None:
         entry.finished_at = time.monotonic()
         entry.result = outcome.result
         entry.outcome = outcome

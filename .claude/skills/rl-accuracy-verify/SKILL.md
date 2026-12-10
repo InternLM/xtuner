@@ -1,12 +1,13 @@
 ---
 name: rl-accuracy-verify
-description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k) and OPD (Qwen3-VL-2B multi-teacher MOPD) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD accuracy checks, or do an RL e2e regression before merging.
+description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher MOPD), disaggregated PPO (Qwen3.5-35B-A3B), and colocated PPO (Qwen3-30B-A3B gsm8k) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/PPO accuracy checks, or do an RL e2e regression before merging.
 ---
 
-# RL Accuracy Verification (GRPO + OPD)
+# RL Accuracy Verification (GRPO + OPD + PPO)
 
-Verify a code change keeps GRPO and OPD training accuracy aligned with baselines.
-Both runs need a single 8-GPU node and take ~40 min (GRPO) / up to a few hours (OPD, 50 steps).
+Verify a code change keeps GRPO, OPD, and PPO (disaggregated / colocated) training accuracy aligned with baselines.
+GRPO/OPD need a single 8-GPU node and take ~40 min (GRPO) / up to a few hours (OPD, 50 steps);
+disaggregated PPO (4 train + 4 rollout) takes ~2 h (32 steps), and colocated PPO takes ~35 min (16 steps).
 
 Before launching anything, present an experiment card (目标 / 判读标准 / 最小规模 / 前置条件)
 per the collaboration workflow and wait for confirmation.
@@ -180,7 +181,119 @@ def series(path, metric, marker="response/rewards/mean"):
 # series(path, "eval/gsm8k/acc", marker="eval/gsm8k/acc")
 ```
 
-## 3. Interpreting results
+## 3. Disaggregated PPO accuracy run (Qwen3.5-35B-A3B, 4 train + 4 rollout)
+
+Config: `autotest/config/rl_ppo_qwen35_35b_a3b.py` (CI job `qwen3-5-rl-lmdeploy-ppo-separated` in
+`autotest/config.yaml`). Train and rollout run on separate GPUs of the same node: 4 FSDP-EP4 train
+workers (actor + in-process critic) + 4 LMDeploy rollout workers (EP4, TP1). Data is gsm8k,
+`total_train_steps = 32`, eval at steps 0 and 32 (1320 prompts). One run takes ~2 h on 8xH200;
+run-to-run `time/step` noise is large (~30%, see the calibration note below) — judge speed only on
+step-level distributions, never on a single run.
+
+```bash
+export WORK_DIR=<work dir for this run>
+export MODEL_PATH=${CI_SHARE_MODEL}/Qwen3.5-35B-A3B
+export DATA_PATH=${CI_SHARE_DATA}/gsm8k/train-mini.jsonl
+export EVAL_DATA_PATH=${CI_SHARE_DATA}/gsm8k/test.jsonl
+export XTUNER_USE_LMDEPLOY=1 XTUNER_USE_FA3=1
+bash autotest/utils/ci_run_rl.sh GPU lmdeploy autotest/config/rl_ppo_qwen35_35b_a3b.py \
+    "$MODEL_PATH" "$DATA_PATH" "$EVAL_DATA_PATH"
+```
+
+Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl`.
+
+**Baseline** (32-step run 2026-11-30, work_dirs/qwen3-5-rl-lmdeploy-ppo-separated_new2; copy its
+tracker.jsonl into the e2e baseline store as `qwen3-5-rl-lmdeploy-ppo-separated/tracker.jsonl`
+before comparing). Key golden values:
+
+| metric | value |
+|---|---|
+| `eval/accuracy` step 0 / step 32 | 0.6702 / 0.9659 |
+| `response/rewards/mean` step 1 / last | 0.4141 / 1.0 (saturates ~step 24) |
+| `response/response_len/mean` (mean over steps) | 1203 |
+| `mismatch/mismatch_k3_kl` (mean over steps) | 0.00072 |
+| `response/critic/value_loss` (mean over steps) | 0.0304 |
+| `mismatch/mismatch_rollout_ppl` (mean over steps) | 1.233 |
+| `time/step` (median) | ~165 s |
+
+**Thresholds** (run-to-run deviation across same-config runs x safety margin):
+
+| metric | method | threshold |
+|---|---|---|
+| `eval/accuracy` | absolute | < 0.05 (2 eval points, both checked) |
+| `response/rewards/mean` | absolute | < 0.1 |
+| `response/response_len/mean` | relative | < 25% (length drifts as the policy saturates) |
+| `mismatch/mismatch_k3_kl` | absolute, stepwise | < 0.001 (baseline ~7e-4, measured max run-to-run dev 5e-4) |
+| `response/critic/value_loss` | absolute, aggregate p80 | < 0.03 (baseline ~0.03, measured p80 dev <= 0.014, single-step spikes up to 0.08) |
+| `time/step` | relative, aggregate p80 | < 30% (machine-dependent, reference only) |
+
+Notes:
+- `response/rewards/mean` and `response/response_len/mean` are aggregated at p80 by default
+  (`RL_PERCENTILE_METRICS` in `autotest/utils/check_metric.py`); everything else is stepwise.
+- `mismatch/mismatch_k3_kl` here averages ~7e-4 (the rollout-IS path computes it even with
+  `use_kl_loss=False`); compare it **absolutely**, never relatively — its run-to-run relative
+  deviation reaches 77% while absolute stays under 5e-4. `mismatch/mismatch_rollout_ppl` (~1.23)
+  is also logged if needed for triage.
+- Critic metrics come from `response/critic/*` on the step-summary rows: `value_loss` is asserted
+  (p80, absolute); `grad_norm` is logged but **not asserted** — its run-to-run noise (max dev 7.3
+  vs mean 4.75) exceeds the signal, so treat it as triage data only.
+- The tracker has exactly 2 `eval/accuracy` rows (steps 0/32); `check_rl_result` compares them
+  stepwise, and the baseline must come from the same 32-step config or series lengths mismatch.
+- Trainer-visible memory rows now carry `torch_max_allocated`/`cuda_used` etc. via
+  `get_device_memory_stats` — useful for OOM triage but not asserted.
+- Reward saturates at 1.0 late in training, so `response/rewards/mean` late-step drift is a weak
+  signal; weight step-1/early-step deviations more when diagnosing.
+
+## 4. Colocated PPO accuracy run (Qwen3-30B-A3B, 8 GPUs)
+
+Config: `autotest/config/rl_ppo_qwen3_30b_a3b_colocate.py` (CI job `qwen3-rl-lmdeploy-ppo-colocate` in
+`autotest/config.yaml`). Train (FSDP-EP8, actor + critic) and LMDeploy rollout (EP8, TP1) colocate on
+the same 8 GPUs with IPC weight sync. Data is gsm8k (`train.jsonl` / `test.jsonl`), `total_train_steps = 16`,
+`train_batch_size = 128`, `prompt_repeat_k = 1`, eval at step 0 (~35 min on 8xH200).
+
+```bash
+export WORK_DIR=<work dir for this run>
+export MODEL_PATH=${CI_SHARE_MODEL}/Qwen3-30B-A3B
+export DATA_PATH=${CI_SHARE_DATA}/gsm8k/train.jsonl
+export EVAL_DATA_PATH=${CI_SHARE_DATA}/gsm8k/test.jsonl
+export XTUNER_USE_LMDEPLOY=1
+export XTUNER_DETERMINISTIC=true
+
+bash examples/v1/scripts/run_rl.sh \
+    autotest/config/rl_ppo_qwen3_30b_a3b_colocate.py \
+    lmdeploy \
+    "${MODEL_PATH}" \
+    "${DATA_PATH}" \
+    "${EVAL_DATA_PATH}"
+```
+
+Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl`.
+
+**Baseline** (16-step run 2026-12-02, `work_dirs/qwen3-rl-lmdeploy-ppo-colocated-gsm8k-ipc`; copy its
+`tracker.jsonl` into the e2e baseline store as `qwen3-rl-lmdeploy-ppo-colocate/tracker.jsonl`
+before comparing). Key golden values:
+
+| metric | value |
+|---|---|
+| `response/rewards/mean` step 1 / last | 0.8047 / 0.9766 |
+| `response/raw_rewards/mean` step 1 / last | 0.8047 / 0.9766 |
+| `response/response_len/mean` (mean over steps) | 723.0 |
+| `mismatch/mismatch_k3_kl` (mean over steps) | 0.00072 |
+| `response/critic/value_loss` (mean over steps) | 0.0586 |
+| `time/step` (median) | ~133 s |
+
+**Thresholds**:
+
+| metric | method | threshold |
+|---|---|---|
+| `response/rewards/mean` | absolute | < 0.1 |
+| `response/raw_rewards/mean` | absolute | < 0.1 |
+| `response/response_len/mean` | relative | < 25% |
+| `mismatch/mismatch_k3_kl` | absolute, stepwise | < 0.001 |
+| `response/critic/value_loss` | absolute, aggregate p80 | < 0.03 |
+| `time/step` | relative, aggregate p80 | < 30% (machine-dependent, reference only) |
+
+## 5. Interpreting results
 
 - A metric drifting past threshold at **step 1 / first eval** points to initialization or config
   differences (weight mapping, seed, data order), not the training loop.
@@ -190,14 +303,14 @@ def series(path, metric, marker="response/rewards/mean"):
 - OPD `distill_kl` breach with healthy rewards points at the teacher path (teacher endpoints, sampled
   tokens, distillation loss); rewards-only drift points at rollout/judger, not distillation.
 
-## 4. Report
+## 5. Report
 
 Report per run: PASS/FAIL -> metric table (baseline vs current vs error vs threshold) -> tracker and log
 paths -> commit under test -> suggested next step. Every number must point to a concrete tracker file;
 mark inference vs measurement explicitly. If anything failed or looks abnormal, report immediately
 rather than waiting to be asked.
 
-## 5. Cleanup
+## 6. Cleanup
 
 `ray stop --force`
 if a run died mid-flight, and keep the copied trackers/logs under the project directory for the record.
