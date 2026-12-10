@@ -77,6 +77,7 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
             "labels": [-100, 5, 6],
             "logprobs": [0.0, 0.1, 0.2],
             "routed_experts": None,
+            "routed_experts_shared": False,
             "prompt_ids": [1],
             "response_ids": [2, 3],
         }
@@ -170,6 +171,23 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(result, state)
                     self.assertEqual(result.status, Status.FAILED if outcome is not None else Status.COMPLETED)
                 retire.assert_awaited_once_with(["123"])
+
+    def test_retire_route_on_completion_requires_rollout_ctl(self):
+        with self.assertRaisesRegex(ValueError, "retire_route_on_completion=True requires rollout_ctl"):
+            loop_impl.AgentInLocalhostLoop(
+                rollout_ctl=None,
+                hf_checkpoint="dummy-hf",
+                retire_route_on_completion=True,
+            )
+
+    async def test_require_turn_provenance_rejects_none_request_ids(self):
+        loop = _make_loop()
+        loop.require_turn_provenance = True
+        state = RolloutState(session_id=123, message=[])
+        item = _make_item()
+        item.artifacts["messages"][-1]["request_ids"] = None
+        with self.assertRaisesRegex(ValueError, "request_ids"):
+            await loop._fill_rollout_state(state, item)
 
 
 if __name__ == "__main__":

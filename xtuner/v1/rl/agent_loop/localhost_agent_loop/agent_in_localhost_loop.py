@@ -18,7 +18,7 @@ from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
-from xtuner.v1.rl.utils import await_cancellable_tasks
+from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
 from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
 
@@ -139,6 +139,8 @@ class AgentInLocalhostLoop(AgentLoop):
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
+        if retire_route_on_completion and rollout_ctl is None:
+            raise ValueError("retire_route_on_completion=True requires rollout_ctl.")
         super().__init__(rollout_ctl, sample_params, hf_checkpoint, judger, logger)
         self.max_concurrent_samples = max_concurrent_samples
         self.sample_timeout_s = sample_timeout_s
@@ -205,12 +207,11 @@ class AgentInLocalhostLoop(AgentLoop):
             )
         finally:
             # Retire HTTP ownership after completion/cancellation; training consumers still own the trace.
-            if (
-                self.retire_route_on_completion
-                and self.rollout_ctl is not None
-                and rollout_state.session_id is not None
-            ):
-                await cast(Any, self.rollout_ctl.retire_route_sessions).remote([str(rollout_state.session_id)])
+            if self.retire_route_on_completion and rollout_state.session_id is not None:
+                assert self.rollout_ctl is not None
+                await await_owned_operation(
+                    cast(Any, self.rollout_ctl.retire_route_sessions).remote([str(rollout_state.session_id)])
+                )
 
     async def _generate_sample_impl(self, rollout_state: RolloutState) -> RolloutState:
         item = rollout_state.extra_fields["rollout_item"].model_copy(deep=True)
@@ -282,6 +283,19 @@ class AgentInLocalhostLoop(AgentLoop):
             return
 
         segment = item.artifacts["messages"][-1]
+        expected_request_ids: list[str] | None = None
+        if self.require_turn_provenance:
+            raw_request_ids = segment.get("request_ids")
+            if (
+                not isinstance(raw_request_ids, list)
+                or not raw_request_ids
+                or not all(isinstance(rid, str) and rid for rid in raw_request_ids)
+            ):
+                raise ValueError(
+                    "require_turn_provenance=True requires segment['request_ids'] to be a non-empty list[str]."
+                )
+            expected_request_ids = raw_request_ids
+
         text = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(segment["messages"]),
             tools=segment["tools"],
@@ -292,7 +306,7 @@ class AgentInLocalhostLoop(AgentLoop):
         data = await get_store().export_training_trace.remote(
             str(rollout_state.session_id),
             prompt_text,
-            expected_request_ids=segment.get("request_ids", []) if self.require_turn_provenance else None,
+            expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
         )
 
@@ -307,7 +321,7 @@ class AgentInLocalhostLoop(AgentLoop):
             rollout_state.extra_fields["request_ids"] = data["request_ids"]
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
-        rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
+        rollout_state.routed_experts_shared = data["routed_experts_shared"]
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 
