@@ -53,8 +53,11 @@ def routing_key_for(rollout_state: RolloutState) -> int:
     Returns:
         int: Stable routing key for the assigned session or group.
     """
-    if rollout_state.group_affinity and rollout_state.group_id is not None:
-        return -rollout_state.group_id - 1
+    if rollout_state.group_affinity:
+        group_id = rollout_state.group_id
+        if group_id is None or group_id < 0:
+            raise ValueError(f"group-affinity routing requires a non-negative group_id, got {group_id!r}")
+        return -group_id - 1
     if rollout_state.session_id is not None:
         return rollout_state.session_id
     return uuid4().int

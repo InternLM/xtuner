@@ -7,7 +7,7 @@ import json
 import os
 import time
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
@@ -24,7 +24,7 @@ from xtuner.v1.model.base import ModelItem
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.profiler import profiling_memory, profiling_time
 from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
-from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, DistillationLossConfig, kl_penalty
+from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
 from xtuner.v1.rl.model_utils import build_frozen_model
 from xtuner.v1.rl.weight_update import WeightUpdater
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
@@ -71,6 +71,17 @@ class ActorSnapshot:
     target_token_ids: torch.Tensor | None
 
 
+@dataclass
+class _OldPolicyStats:
+    """Accumulators shared by the full-batch and step-0 old-policy metrics."""
+
+    entropy_sum: torch.Tensor | None = None
+    rollout_entropy_sum: torch.Tensor | None = None
+    grad_tokens: torch.Tensor | None = None
+    mismatch_metrics: list[dict[str, float]] = field(default_factory=list)
+    rollout_is_metrics: list[dict[str, float]] = field(default_factory=list)
+
+
 class ActorWorker(RoleWorker):
     """The policy role: ref model, distillation, MTP, SFT tail and weight sync."""
 
@@ -79,9 +90,9 @@ class ActorWorker(RoleWorker):
 
     def __init__(self, worker_cfg: WorkerConfig, ctx: RoleContext) -> None:
         super().__init__(worker_cfg, ctx)
-        # Pure Top-K OPD gives old logprobs zero loss/gradient weight, so the
-        # recompute forward is pure overhead; see _collect_old_policy_snapshots.
-        self._skip_old_logprobs_forward = self._skips_old_policy_forward(worker_cfg.loss_cfg)
+        # A loss that cannot consume old logprobs makes the recompute forward
+        # pure overhead; see _collect_old_policy_snapshots.
+        self._skip_old_logprobs_forward = not worker_cfg.loss_cfg.requires_old_logprobs
         self.engine = self._build_engine(worker_cfg)
         self.lr_scheduler = None
         if worker_cfg.scheduler_steps is not None:
@@ -272,125 +283,109 @@ class ActorWorker(RoleWorker):
             ref_output = self._ref_model(seq_ctx=seq_ctx, loss_ctx={"lm": loss_ctx})
         return ref_output["loss"]
 
-    @staticmethod
-    def _skips_old_policy_forward(loss_cfg: BaseRLLossConfig | None) -> bool:
-        """Return whether old logprobs cannot affect the loss or its gradients.
-
-        Pure Top-K OPD sets ``use_policy_gradient=False`` and
-        ``task_adv_weight=0``, which removes the sampling-policy term. Without
-        reference-KL and rollout importance sampling, no other field in
-        ``distillation_loss`` or ``base_loss`` reads old logprobs, so the
-        recompute forward only feeds monitoring metrics.
-        """
-        if not isinstance(loss_cfg, DistillationLossConfig):
-            return False
-        if loss_cfg.use_policy_gradient or loss_cfg.task_adv_weight != 0.0 or loss_cfg.use_kl_loss:
-            return False
-        if (loss_cfg.policy_loss_cfg or {}).get("rollout_is"):
-            return False
-        # IS weights and rejection masks derive from old logprobs; only the
-        # unset threshold turns that path into a no-op.
-        return loss_cfg.rollout_is.rollout_is_threshold is None
+    def _accumulate_policy_stats(
+        self,
+        stats: _OldPolicyStats,
+        ctx: BaseRLLossContext,
+        old_logprobs: torch.Tensor,
+        seq_lens_q: torch.Tensor,
+    ) -> None:
+        """Accumulate one pack's entropy and rollout-mismatch metrics."""
+        mask = ctx.loss_kwargs.shifted_labels != self.config.loss_cfg.ignore_idx
+        entropy = -(old_logprobs * mask).sum()
+        stats.entropy_sum = entropy if stats.entropy_sum is None else stats.entropy_sum + entropy
+        stats.grad_tokens = mask.sum() if stats.grad_tokens is None else stats.grad_tokens + mask.sum()
+        if ctx.loss_kwargs.rollout_logprobs is not None:
+            rollout_entropy = -(ctx.loss_kwargs.rollout_logprobs * mask).sum()
+            stats.rollout_entropy_sum = (
+                rollout_entropy if stats.rollout_entropy_sum is None else stats.rollout_entropy_sum + rollout_entropy
+            )
+            mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_lens_q)
+            stats.mismatch_metrics.append(mismatch_metrics)
+            stats.rollout_is_metrics.append(rollout_is_metrics)
 
     def _collect_old_policy_snapshots(
         self, batch: TrainBatch, worker_log_item: WorkerLogItem
     ) -> dict[tuple[int, ...], ActorSnapshot]:
         """Freeze one snapshot per pack, recomputing old logprobs unless the
         loss cannot consume them."""
-        self.engine._maybe_precompute_float8_dynamic_scale_for_fsdp()
-        entropy_sum: torch.Tensor | None = None
-        rollout_entropy_sum: torch.Tensor | None = None
-        grad_tokens: torch.Tensor | None = None
-        all_rollout_is_metrics: list[dict[str, float]] = []
-        all_mismatch_metrics: list[dict[str, float]] = []
-        snapshots: dict[tuple[int, ...], ActorSnapshot] = {}
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         pack_time_begin = time.perf_counter()
+        if self._skip_old_logprobs_forward:
+            # CPU-only snapshots: the loss never reads old logprobs, so nothing
+            # is recomputed and no pack tensor needs to visit the accelerator.
+            snapshots: dict[tuple[int, ...], ActorSnapshot] = {}
+            for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
+                ctx = self.loss_cfg.build(full_pack.full_data, sp_mesh=self.sp_mesh, device="cpu")
+                assert ctx is not None
+                snapshots[full_pack.indices] = self._capture_snapshot(ctx)
+            worker_log_item["packing_pack_time_s"] = time.perf_counter() - pack_time_begin
+            worker_log_item["packing_conversion_time_s"] = 0.0
+            return snapshots
 
+        self.engine._maybe_precompute_float8_dynamic_scale_for_fsdp()
+        stats = _OldPolicyStats()
+        snapshots = {}
         for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
             data = full_pack.full_data
             seq_ctx = self._to_device_seq(data["seq_ctx"])
             ctx = self.loss_cfg.build(data, sp_mesh=self.sp_mesh, device=self.device)
             assert ctx is not None
-            if self._skip_old_logprobs_forward:
-                # Pure Top-K OPD: freeze the snapshot without old logprobs; the
-                # entropy/mismatch metrics fall back to the first optimizer step.
-                snapshots[full_pack.indices] = self._capture_snapshot(ctx)
-                continue
             read_ctx = self.logprob_cfg.build(data, sp_mesh=self.sp_mesh, device=self.device)
             assert read_ctx is not None
             old_logprobs = self.engine.forward_only(seq_ctx=seq_ctx, loss_ctx=read_ctx)["loss"]
             ctx.loss_kwargs.old_logprobs = old_logprobs
-
-            labels = ctx.loss_kwargs.shifted_labels
-            mask = labels != self.config.loss_cfg.ignore_idx
-            entropy = -(old_logprobs * mask).sum()
-            entropy_sum = entropy if entropy_sum is None else entropy_sum + entropy
-            grad_tokens = mask.sum() if grad_tokens is None else grad_tokens + mask.sum()
-            if ctx.loss_kwargs.rollout_logprobs is not None:
-                rollout_entropy = -(ctx.loss_kwargs.rollout_logprobs * mask).sum()
-                rollout_entropy_sum = (
-                    rollout_entropy if rollout_entropy_sum is None else rollout_entropy_sum + rollout_entropy
-                )
-                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_ctx.seq_lens_q)
-                all_rollout_is_metrics.append(rollout_is_metrics)
-                all_mismatch_metrics.append(mismatch_metrics)
-
+            self._accumulate_policy_stats(stats, ctx, old_logprobs, seq_ctx.seq_lens_q)
             snapshots[full_pack.indices] = self._capture_snapshot(ctx)
 
         worker_log_item["packing_pack_time_s"] = time.perf_counter() - pack_time_begin
         worker_log_item["packing_conversion_time_s"] = 0.0
-
-        if not self._skip_old_logprobs_forward:
-            self._finalize_old_policy_metrics(
-                rollout_idx=batch.attrs["rollout_idx"],
-                entropy_sum=cast(torch.Tensor, entropy_sum),
-                rollout_entropy_sum=rollout_entropy_sum,
-                grad_tokens=cast(torch.Tensor, grad_tokens),
-                mismatch_metrics=all_mismatch_metrics,
-                rollout_is_metrics=all_rollout_is_metrics,
-                worker_log_item=worker_log_item,
-            )
+        self._finalize_old_policy_metrics(
+            rollout_idx=batch.attrs["rollout_idx"],
+            stats=stats,
+            scope="full-batch",
+            worker_log_item=worker_log_item,
+        )
+        # The reference-KL stage divides by this full-batch token count.
+        self._global_grad_tokens = cast(torch.Tensor, stats.grad_tokens)
         return snapshots
 
     def _finalize_old_policy_metrics(
         self,
         *,
         rollout_idx: int,
-        entropy_sum: torch.Tensor,
-        rollout_entropy_sum: torch.Tensor | None,
-        grad_tokens: torch.Tensor,
-        mismatch_metrics: list[dict[str, float]],
-        rollout_is_metrics: list[dict[str, float]],
+        stats: _OldPolicyStats,
+        scope: str,
         worker_log_item: WorkerLogItem,
     ) -> None:
         """Reduce and publish the old-policy entropy and mismatch metrics."""
+        assert stats.entropy_sum is not None and stats.grad_tokens is not None, "no packs to score"
+        entropy_sum = stats.entropy_sum
+        grad_tokens = stats.grad_tokens
         dist.all_reduce(entropy_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(grad_tokens, op=dist.ReduceOp.SUM)
         avg_sum_entropy = entropy_sum / grad_tokens if grad_tokens > 0 else torch.tensor(0.0)
         worker_log_item["train_entropy"] = avg_sum_entropy.item()
 
-        logger_msg = f"Rollout {rollout_idx}: avg entropy: {avg_sum_entropy:.4f}"
-        if rollout_entropy_sum is not None:
-            dist.all_reduce(rollout_entropy_sum, op=dist.ReduceOp.SUM)
-            avg_rollout_entropy = rollout_entropy_sum / grad_tokens if grad_tokens > 0 else torch.tensor(0.0)
+        logger_msg = f"Rollout {rollout_idx} [{scope}]: avg entropy: {avg_sum_entropy:.4f}"
+        if stats.rollout_entropy_sum is not None:
+            dist.all_reduce(stats.rollout_entropy_sum, op=dist.ReduceOp.SUM)
+            avg_rollout_entropy = stats.rollout_entropy_sum / grad_tokens if grad_tokens > 0 else torch.tensor(0.0)
             worker_log_item["rollout_entropy"] = avg_rollout_entropy.item()
             logger_msg += f", avg rollout entropy: {avg_rollout_entropy:.4f}"
 
-        if mismatch_metrics:
-            merged_mismatch = merge_rollout_is_metrics(mismatch_metrics, self.device)
+        if stats.mismatch_metrics:
+            merged_mismatch = merge_rollout_is_metrics(stats.mismatch_metrics, self.device)
             if merged_mismatch:
                 worker_log_item["mismatch_metrics"] = merged_mismatch
                 logger_msg += f"\n rollout mismatch metrics:\n{json.dumps(merged_mismatch, indent=4)}"
-        if rollout_is_metrics:
-            merged_rollout_is = merge_rollout_is_metrics(rollout_is_metrics, self.device)
+        if stats.rollout_is_metrics:
+            merged_rollout_is = merge_rollout_is_metrics(stats.rollout_is_metrics, self.device)
             if merged_rollout_is:
                 worker_log_item["rollout_is_metrics"] = merged_rollout_is
                 logger_msg += f"\n rollout importance sampling metrics:\n{json.dumps(merged_rollout_is, indent=4)}"
         if self.rank == 0:
             self.logger.info(logger_msg)
-
-        self._global_grad_tokens = grad_tokens
 
     def _stage_ref_logprobs(
         self,
@@ -513,9 +508,10 @@ class ActorWorker(RoleWorker):
         cadence."""
         for step_idx, step_indices in enumerate(batch.plan.steps):
             packs = iter_cpu_packs(batch, step_indices, self._resolve_refs)
-            items = self._build_step_input(packs, snapshots_by_pack)
+            capture = step_idx == 0 and self._skip_old_logprobs_forward
+            items = self._build_step_input(packs, snapshots_by_pack, capture_start_logprobs=capture)
             worker_log_item["train_metrics"].append(self._train_update(items))
-            if step_idx == 0 and self._skip_old_logprobs_forward:
+            if capture:
                 self._log_start_policy_metrics(batch, items, worker_log_item)
             del items
 
@@ -538,45 +534,21 @@ class ActorWorker(RoleWorker):
         """Report old-policy metrics from the first optimizer step's forward.
 
         The fast path skips the old-policy recompute, but its first optimizer step still runs on the old-policy
-        weights. The logprobs the loss just computed therefore reproduce the recomputed old logprobs, so the same
-        entropy/mismatch/rollout-IS metrics come for free.
+        weights. The logprobs captured there reproduce the recomputed old logprobs, so the same entropy/mismatch/
+        rollout-IS metrics come for free, sampled from this step's packs only.
         """
-        entropy_sum: torch.Tensor | None = None
-        rollout_entropy_sum: torch.Tensor | None = None
-        grad_tokens: torch.Tensor | None = None
-        all_rollout_is_metrics: list[dict[str, float]] = []
-        all_mismatch_metrics: list[dict[str, float]] = []
+        assert items, "step 0 must contain at least one pack on every rank"
+        stats = _OldPolicyStats()
         for item in items:
-            ctx = cast(BaseRLLossContext, (item["loss_ctx"] or {})["lm"])
-            chunks: list[torch.Tensor] | None = getattr(ctx, "start_logprobs_chunks", None)
-            if not chunks:
-                continue
-            old_logprobs = torch.cat(chunks, dim=1)
-            ctx.loss_kwargs.old_logprobs = old_logprobs
-
-            labels = ctx.loss_kwargs.shifted_labels
-            mask = labels != self.config.loss_cfg.ignore_idx
-            entropy = -(old_logprobs * mask).sum()
-            entropy_sum = entropy if entropy_sum is None else entropy_sum + entropy
-            grad_tokens = mask.sum() if grad_tokens is None else grad_tokens + mask.sum()
-            if ctx.loss_kwargs.rollout_logprobs is not None:
-                rollout_entropy = -(ctx.loss_kwargs.rollout_logprobs * mask).sum()
-                rollout_entropy_sum = (
-                    rollout_entropy if rollout_entropy_sum is None else rollout_entropy_sum + rollout_entropy
-                )
-                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, item["seq_ctx"].seq_lens_q)
-                all_rollout_is_metrics.append(rollout_is_metrics)
-                all_mismatch_metrics.append(mismatch_metrics)
-
-        if entropy_sum is None:
-            return
+            loss_ctx = item["loss_ctx"]
+            assert loss_ctx is not None, "step 0 items must carry loss contexts"
+            ctx = cast(BaseRLLossContext, loss_ctx["lm"])
+            old_logprobs = ctx.consume_captured_logprobs()
+            self._accumulate_policy_stats(stats, ctx, old_logprobs, item["seq_ctx"].seq_lens_q)
         self._finalize_old_policy_metrics(
             rollout_idx=batch.attrs["rollout_idx"],
-            entropy_sum=entropy_sum,
-            rollout_entropy_sum=rollout_entropy_sum,
-            grad_tokens=cast(torch.Tensor, grad_tokens),
-            mismatch_metrics=all_mismatch_metrics,
-            rollout_is_metrics=all_rollout_is_metrics,
+            stats=stats,
+            scope="step0-sample",
             worker_log_item=worker_log_item,
         )
 
@@ -584,6 +556,8 @@ class ActorWorker(RoleWorker):
         self,
         full_packs: Iterator[FullPack],
         snapshots_by_pack: dict[tuple[int, ...], ActorSnapshot],
+        *,
+        capture_start_logprobs: bool = False,
     ) -> list[ModelItem]:
         """Consume CPU packs lazily and calibrate one optimizer step's device
         inputs."""
@@ -603,6 +577,7 @@ class ActorWorker(RoleWorker):
                 for cfg in self.mtp_cfgs
             ]
             main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            main_ctx.capture_start_logprobs = capture_start_logprobs
             loss_ctx: dict[str, Any] = {"lm": main_ctx}
             if self.mtp_cfgs:
                 loss_ctx["mtp"] = mtp_ctxs

@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import unittest
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from xtuner.v1.rl.rollout.controller import RolloutController
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.utils import SessionRouter, routing_key_for
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry, WorkerLifecycleState
 
 
-def _registry(num_workers: int) -> tuple[RolloutWorkerRegistry, list[object]]:
-    actors: list[object] = [object() for _ in range(num_workers)]
+def _registry(
+    num_workers: int, actors: list[object] | None = None
+) -> tuple[RolloutWorkerRegistry, list[object]]:
+    actors = actors if actors is not None else [object() for _ in range(num_workers)]
     engines = []
     init_results = []
     for rank, actor in enumerate(actors):
@@ -94,6 +99,59 @@ class TestGroupAffinityRouting(unittest.IsolatedAsyncioTestCase):
         keys = {routing_key_for(_state(group_id=g, group_affinity=True)) for g in range(64)}
         self.assertEqual(len(keys), 64)
 
+    def test_group_affinity_requires_a_valid_group_id(self) -> None:
+        # 行为:开启组亲和却缺失或负的 group_id 时直接报错,不静默退化。
+        with self.assertRaisesRegex(ValueError, "non-negative group_id"):
+            routing_key_for(_state(group_id=None, group_affinity=True))
+        with self.assertRaisesRegex(ValueError, "non-negative group_id"):
+            routing_key_for(_state(group_id=-1, group_affinity=True))
+
+
+class _RecordingWorker:
+    """Minimal Ray worker stand-in that records the routed requests."""
+
+    def __init__(self, name: str, served: list[str]) -> None:
+        self.name = name
+        self._served = served
+        self.generate = self
+
+    def remote(self, *, rollout_state: RolloutState):
+        self._served.append(self.name)
+        rollout_state.status = Status.COMPLETED
+
+        async def _resolved() -> RolloutState:
+            return rollout_state
+
+        return _resolved()
+
+
+class TestRolloutControllerGroupAffinity(unittest.IsolatedAsyncioTestCase):
+    def _controller(self, num_workers: int):
+        served: list[str] = []
+        workers = [_RecordingWorker(f"worker-{rank}", served) for rank in range(num_workers)]
+        registry, _ = _registry(num_workers, workers)
+        controller = RolloutController.__new__(RolloutController)
+        controller.config = SimpleNamespace(rollout_timeout=5.0, random_seed=42)
+        controller.timeout_multiplier = 2.0
+        controller.router = SessionRouter(registry, max_idle_seconds=None)
+        controller.logger = logging.getLogger("test_rollout_controller_group_affinity")
+        return controller, served
+
+    async def test_concurrent_group_requests_share_one_worker_and_keep_session_id(self) -> None:
+        # 行为:同组 8 条并发请求固定到同一 worker,且不改写各自的 session_id。
+        controller, served = self._controller(4)
+        states = [
+            _state(group_id=5, session_id=1000 + index, group_affinity=True)
+            for index in range(8)
+        ]
+
+        results = await asyncio.gather(*(controller.generate(state) for state in states))
+
+        self.assertTrue(all(result is state for result, state in zip(results, states)))
+        self.assertEqual([state.session_id for state in states], list(range(1000, 1008)))
+        self.assertEqual(len(set(served)), 1)
+        self.assertEqual(len(served), 8)
+
 
 class _FakeGenerate:
     def __init__(self) -> None:
@@ -133,6 +191,25 @@ class TestSingleTurnAgentLoopGroupAffinity(unittest.TestCase):
 
         self.assertTrue(result.group_affinity)
         self.assertIs(controller.generate.states[0], state)
+
+    def test_generate_sample_without_group_keeps_session_routing(self) -> None:
+        # 行为:无 group_id 的单轮请求不置组亲和,仍走 session 路由。
+        controller = _FakeController()
+        with (
+            patch("xtuner.v1.rl.agent_loop.agent_loop.load_tokenizer", MagicMock()),
+            patch("xtuner.v1.rl.agent_loop.agent_loop.load_processor", MagicMock()),
+        ):
+            loop = SingleTurnAgentLoop(
+                rollout_ctl=controller,  # type: ignore[arg-type]
+                sample_params=SampleParams(),
+                hf_checkpoint="unused",
+            )
+        state = _state(group_id=None, session_id=123)
+
+        asyncio.run(loop.generate_sample(state))
+
+        self.assertFalse(state.group_affinity)
+        self.assertEqual(routing_key_for(state), 123)
 
 
 if __name__ == "__main__":
