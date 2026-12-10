@@ -19,7 +19,6 @@ set) and no FLA context parallelism. Anything else should keep using FLA's own e
 """
 
 import torch
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd as _fla_chunk_kda_bwd
@@ -29,6 +28,7 @@ from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 from ..fla_compat import fla_state_layout_kwargs
+from ..l2norm import l2norm_bwd, l2norm_fwd
 from .chunk_cumsum import chunk_cumsum
 
 

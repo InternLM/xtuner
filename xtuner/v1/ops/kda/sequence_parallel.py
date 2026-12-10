@@ -9,7 +9,6 @@ trace the surrounding attention module without a graph break.
 import torch
 from fla.modules.conv.cp import CausalConv1dFunctionCP
 from fla.modules.conv.triton.ops import causal_conv1d_bwd, causal_conv1d_fwd
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.cp import build_cp_context
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.utils.index import prepare_chunk_indices
@@ -17,6 +16,7 @@ from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, ten
 from torch.distributed.distributed_c10d import _resolve_process_group
 
 from ..fla_compat import fla_state_layout_kwargs
+from ..l2norm import l2norm_bwd, l2norm_fwd
 from .sequence_parallel_bwd import chunk_kda_bwd
 
 
