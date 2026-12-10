@@ -516,6 +516,60 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(trie.search(different_key, filter_none=True)[0], different_key)
 
 
+class TestStreamPromptTokenIds(unittest.TestCase):
+    @staticmethod
+    def _anthropic_events(prompt_token_ids) -> list[dict]:
+        message_start = {
+            "type": "message_start",
+            "message": {"id": "msg_1", "model": "test-model", "role": "assistant", "usage": {"input_tokens": 3}},
+        }
+        if prompt_token_ids is not None:
+            message_start["prompt_token_ids"] = prompt_token_ids
+        return [
+            message_start,
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+                "output_ids": [71],
+                "output_token_logprobs": [[-0.1, 71]],
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+
+    def test_anthropic_message_start_collects_prompt_token_ids(self) -> None:
+        response = SessionServer._parse_anthropic_stream(self._anthropic_events([11, 12, 13]))
+        self.assertIsNotNone(response)
+        self.assertEqual(response["prompt_token_ids"], [11, 12, 13])
+
+    def test_anthropic_prompt_token_ids_default_to_none(self) -> None:
+        response = SessionServer._parse_anthropic_stream(self._anthropic_events(None))
+        self.assertIsNotNone(response)
+        self.assertIsNone(response["prompt_token_ids"])
+
+    def test_openai_first_chunk_collects_prompt_token_ids(self) -> None:
+        events = [
+            {
+                "id": "completion",
+                "model": "test-model",
+                "prompt_token_ids": [11, 12, 13],
+                "choices": [
+                    {
+                        "delta": {"content": "ok"},
+                        "output_ids": [71],
+                        "output_token_logprobs": [[-0.1, 71]],
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+        response = SessionServer._parse_openai_stream(events, saw_done=True)
+        self.assertEqual(response["prompt_token_ids"], [11, 12, 13])
+
+
 if __name__ == "__main__":
     unittest.main()
 
