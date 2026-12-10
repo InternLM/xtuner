@@ -136,11 +136,14 @@ class TestComposedJudgerUnit(unittest.TestCase):
             judger = RemoteJudger(actor, judger_name="payload-only")
             rollout_state = FAKE_JUDGER_INPUT_ITEM.model_copy(deep=True)
 
-            # payload-only 代理无本地 preprocess_judger，judge()/preprocess() 在调用端立即报错。
+            # payload-only 代理无本地 preprocess_judger，judge()/preprocess()/postprocess()
+            # 在调用端立即报错，不会静默走基类默认契约。
             with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
                 judger.preprocess(rollout_state)
             with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
                 await judger.judge(rollout_state)
+            with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
+                judger.postprocess(rollout_state, {"score": 1.0})
 
             output = await judger.judge_payload({"response": "answer"})
             self.assertEqual(output, {"score": 1.0})

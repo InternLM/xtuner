@@ -83,12 +83,34 @@ def _install_dataset_stubs() -> None:
     dataloader_mod.Dataloader = Dataloader
     dataloader_mod.__all__ = ["Dataloader"]
 
+    # rollout/multimodal.py imports image helpers from mllm_tokenize_fn; keep the
+    # package a non-executing placeholder so lightweight runs never import it.
+    tokenize_fn_mod = _new_module("xtuner.v1.datasets.mllm_tokenize_fn")
+    tokenize_fn_mod.__path__ = []
+
+    def load_image_data_uri(*args: Any, **kwargs: Any):
+        raise RuntimeError("Lightweight RL tests should not decode images.")
+
+    image_mod = _new_module("xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri")
+    image_mod.load_image_data_uri = load_image_data_uri
+    image_mod.__all__ = ["load_image_data_uri"]
+
+    def get_rope_index_3(*args: Any, **kwargs: Any):
+        raise RuntimeError("Lightweight RL tests should not compute multimodal rope indices.")
+
+    rope_mod = _new_module("xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d")
+    rope_mod.get_rope_index_3 = get_rope_index_3
+    rope_mod.__all__ = ["get_rope_index_3"]
+
     datasets_pkg.DataloaderConfig = DataloaderConfig
     datasets_pkg.Dataloader = Dataloader
 
     sys.modules.setdefault("xtuner.v1.datasets", datasets_pkg)
     sys.modules.setdefault("xtuner.v1.datasets.config", config_mod)
     sys.modules.setdefault("xtuner.v1.datasets.dataloader", dataloader_mod)
+    sys.modules.setdefault("xtuner.v1.datasets.mllm_tokenize_fn", tokenize_fn_mod)
+    sys.modules.setdefault("xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri", image_mod)
+    sys.modules.setdefault("xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d", rope_mod)
 
 
 def _install_train_trainer_stub() -> None:

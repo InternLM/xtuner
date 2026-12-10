@@ -70,7 +70,7 @@ threading_lock = threading.Lock()
 
 
 @contextmanager
-def _sync_dcp_apply_errors(stage: str) -> Iterator[None]:
+def _sync_dcp_stage_errors(stage: str) -> Iterator[None]:
     if not dist.is_initialized() or dist.get_world_size() == 1:
         yield
         return
@@ -81,14 +81,15 @@ def _sync_dcp_apply_errors(stage: str) -> Iterator[None]:
     except Exception as exc:
         error = exc
 
-    # 各 rank 确认本阶段应用和释放完成后，才能进入下一阶段。
+    # 各 rank 确认本阶段读盘、应用和释放都完成后，才能进入下一阶段；否则单 rank
+    # 读盘失败时其余 rank 会死等本阶段的 all_gather_object。
     errors: list[str | None] = [None] * dist.get_world_size()
     dist.all_gather_object(errors, f"{type(error).__name__}: {error}" if error is not None else None)
     if error is not None:
         raise error
     for rank, message in enumerate(errors):
         if message is not None:
-            raise RuntimeError(f"DCP {stage} apply failed on rank {rank}: {message}")
+            raise RuntimeError(f"DCP {stage} stage failed on rank {rank}: {message}")
 
 
 class CPUThreadTaskCoordinator:
@@ -583,7 +584,8 @@ class TrainEngine:
         set_options = StateDictOptions(cpu_offload=True, strict=not self.has_freeze_params)
 
         if load_states or load_args:
-            metadata = dcp.FileSystemReader(weights_dir).read_metadata()
+            with _sync_dcp_stage_errors("metadata"):
+                metadata = dcp.FileSystemReader(weights_dir).read_metadata()
             # metadata 确认含优化器条目后才恢复；冷优化器初始化必须早于模型权重恢复。
             if any(key.startswith("optimizer.") for key in metadata.state_dict_metadata):
                 self._load_dcp_optimizer(weights_dir, load_states, load_args, set_options)
@@ -591,13 +593,12 @@ class TrainEngine:
         state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=False)
         with profile_time_and_memory(f"[Load DCP model from {weights_dir}]"):
             log_memory_event("dcp_resume", "stage=model_before_load")
-            dcp.load(
-                state_dict=state_dict,
-                checkpoint_id=weights_dir,
-                planner=InterleavedShardLoadPlanner(),
-            )
-
-            with _sync_dcp_apply_errors("model"):
+            with _sync_dcp_stage_errors("model"):
+                dcp.load(
+                    state_dict=state_dict,
+                    checkpoint_id=weights_dir,
+                    planner=InterleavedShardLoadPlanner(),
+                )
                 set_model_state_dict(self.model, state_dict["model"], options=set_options)
                 log_memory_event("dcp_resume", "stage=model_after_set")
                 del state_dict
@@ -611,13 +612,12 @@ class TrainEngine:
         state_dict = self._get_dcp_state_dict(cpu_offload=True, save_model=False)
         with profile_time_and_memory(f"[Load DCP optimizer from {weights_dir}]"):
             log_memory_event("dcp_resume", "stage=optimizer_before_load")
-            dcp.load(
-                state_dict=state_dict,
-                checkpoint_id=weights_dir,
-                planner=InterleavedShardLoadPlanner(),
-            )
-
-            with _sync_dcp_apply_errors("optimizer"):
+            with _sync_dcp_stage_errors("optimizer"):
+                dcp.load(
+                    state_dict=state_dict,
+                    checkpoint_id=weights_dir,
+                    planner=InterleavedShardLoadPlanner(),
+                )
                 optimizer_state_dict = state_dict["optimizer"]
                 if not load_states:
                     logger.info("Not loading optimizer states")

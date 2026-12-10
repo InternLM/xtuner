@@ -278,3 +278,48 @@ class TestTwoRankDCPResume(DistributedTestBase):
             if self.rank == 0:
                 shutil.rmtree(syncdir[0])
             dist.destroy_process_group()
+
+    @patch.multiple(torch.cpu, reset_peak_memory_stats=lambda: None, max_memory_allocated=lambda: 0, create=True)
+    def test_model_dcp_load_failure_synchronizes_across_gloo_ranks(self):
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{self.file_name}",
+            rank=self.rank,
+            world_size=self.world_size,
+            timeout=timedelta(seconds=15),
+        )
+        tmpdir = tempfile.mkdtemp() if self.rank == 0 else None
+        syncdir = [tmpdir]
+        dist.broadcast_object_list(syncdir, src=0)
+        checkpoint = Path(syncdir[0]) / "checkpoint"
+        try:
+            mesh = init_device_mesh("cpu", (self.world_size,))
+            torch.manual_seed(1234)
+            source = _build_engine(lr=1e-2, eps=1e-7, mesh=mesh)
+            _step(source)
+            source.save_dcp(checkpoint)
+            target = _build_engine(lr=1e-1, eps=1e-5, mesh=mesh)
+
+            real_load = dcp.load
+
+            # Raise only after the real load finished so both ranks keep the same
+            # collective sequence inside dcp.load; the injected error still leaves
+            # rank 0 inside the model load stage of load_dcp.
+            def fail_model_load_on_rank0(*, state_dict, checkpoint_id, planner):
+                result = real_load(state_dict=state_dict, checkpoint_id=checkpoint_id, planner=planner)
+                if "model" in state_dict and self.rank == 0:
+                    raise FileNotFoundError("simulated shard read failure")
+                return result
+
+            # A single rank failing inside the dcp.load stage must surface as a
+            # synchronized error on both ranks instead of the peers waiting at the
+            # next barrier.
+            with patch.object(train_engine_module.dcp, "load", fail_model_load_on_rank0):
+                error_type = FileNotFoundError if self.rank == 0 else RuntimeError
+                with pytest.raises(error_type, match="simulated shard read failure"):
+                    target.load_dcp(checkpoint)
+            dist.barrier()
+        finally:
+            if self.rank == 0:
+                shutil.rmtree(syncdir[0])
+            dist.destroy_process_group()

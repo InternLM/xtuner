@@ -239,9 +239,9 @@ class RemoteJudger(Judger):
     When constructed without ``preprocess_judger`` (e.g. the lightweight proxy
     handed to ``TrialContext``), the proxy is payload-only: it must be driven
     through ``judge_payload`` with a payload prepared by the caller. Calling
-    ``judge`` or ``preprocess`` on such a proxy raises immediately instead of
-    silently applying the default payload contract and failing later on the
-    remote actor.
+    ``judge``, ``preprocess``, or ``postprocess`` on such a proxy raises
+    immediately instead of silently applying the default payload contract and
+    failing later on the remote actor.
     """
 
     def __init__(self, actor: RayJudgerProxy, judger_name: str, preprocess_judger: Judger | None = None):
@@ -254,7 +254,8 @@ class RemoteJudger(Judger):
         if self.preprocess_judger is None:
             raise RuntimeError(
                 f"RemoteJudger '{self._judger_name}' is a payload-only proxy without a local preprocess judger; "
-                "build the payload on the caller side and use judge_payload() instead of judge()/preprocess()."
+                "build the payload on the caller side and use judge_payload() instead of "
+                "judge()/preprocess()/postprocess()."
             )
         return self.preprocess_judger
 
@@ -271,9 +272,7 @@ class RemoteJudger(Judger):
         return self._require_preprocess_judger().preprocess(rollout_state)
 
     def postprocess(self, rollout_state: RolloutState, output: JudgerOutput) -> RolloutState:
-        if self.preprocess_judger is None:
-            return super().postprocess(rollout_state, output)
-        return self.preprocess_judger.postprocess(rollout_state, output)
+        return self._require_preprocess_judger().postprocess(rollout_state, output)
 
     async def judge_payload(self, payload: JudgerPayloadBatch) -> JudgerOutputBatch:
         result = self.actor.judge_payload.remote(payload)
