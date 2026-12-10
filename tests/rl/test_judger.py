@@ -125,6 +125,28 @@ class TestComposedJudgerUnit(unittest.TestCase):
             with self.subTest(cancel_error=cancel_error):
                 asyncio.run(scenario(cancel_error))
 
+    def test_payload_only_remote_judger_rejects_judge_and_preprocess(self):
+        from xtuner.v1.rl.judger import RemoteJudger
+
+        async def scenario():
+            ref = asyncio.get_running_loop().create_future()
+            ref.set_result({"score": 1.0})
+            actor = Mock()
+            actor.judge_payload.remote.return_value = ref
+            judger = RemoteJudger(actor, judger_name="payload-only")
+            rollout_state = FAKE_JUDGER_INPUT_ITEM.model_copy(deep=True)
+
+            # payload-only 代理无本地 preprocess_judger，judge()/preprocess() 在调用端立即报错。
+            with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
+                judger.preprocess(rollout_state)
+            with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
+                await judger.judge(rollout_state)
+
+            output = await judger.judge_payload({"response": "answer"})
+            self.assertEqual(output, {"score": 1.0})
+
+        asyncio.run(scenario())
+
     def test_trial_cancels_only_its_shared_remote_judge_request(self):
         from concurrent.futures import ThreadPoolExecutor
 

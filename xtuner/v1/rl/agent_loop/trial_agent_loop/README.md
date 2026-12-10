@@ -142,7 +142,7 @@ flowchart LR
 
 宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。
 
-`TrialContext.judger` 是可选的共享 `RemoteJudger`：仅当 Loop 配置了单个 RemoteJudger 且 `enable_batch_judge=False` 时传入新的轻量代理，只携带 actor 句柄与名称，不携带父端 `preprocess_judger` 或客户端、线程池等活跃资源；本地 Judge、JudgePool、批量评分及未配置时均为 None。Trial 负责按 Judge 契约完成预处理，再调用 `ctx.judger.judge_payload(payload)`；共享 actor 执行 payload 评分，不接收完整 RolloutState。等待始终 await 原 ObjectRef，协程取消只对该请求调用 `ray.cancel(force=False, recursive=False)`，不 kill 共享 actor；取消请求失败记录原异常，仍传播原取消。执行、模型结算、轨迹导出与释放继续由现有所有者负责。公开回归见 `tests/rl/test_judger.py` 的请求取消和 Trial 上下文传输用例。
+`TrialContext.judger` 是可选的共享 `RemoteJudger`：仅当 Loop 配置了单个 RemoteJudger 且 `enable_batch_judge=False` 时传入新的轻量代理，只携带 actor 句柄与名称，不携带父端 `preprocess_judger` 或客户端、线程池等活跃资源；本地 Judge、JudgePool、批量评分及未配置时均为 None。Trial 负责按 Judge 契约完成预处理，再调用 `ctx.judger.judge_payload(payload)`；该 payload-only 代理调用 `judge()`/`preprocess()` 会在调用端立即抛 `RuntimeError` 提示改用 `judge_payload()`，不再延迟到远端 actor 报错。共享 actor 执行 payload 评分，不接收完整 RolloutState。等待始终 await 原 ObjectRef，协程取消只对该请求调用 `ray.cancel(force=False, recursive=False)`，不 kill 共享 actor；取消请求失败记录原异常，仍传播原取消。执行、模型结算、轨迹导出与释放继续由现有所有者负责。公开回归见 `tests/rl/test_judger.py` 的请求取消和 Trial 上下文传输用例。
 
 ## 单次尝试失败与持续生产
 
