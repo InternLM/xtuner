@@ -1,22 +1,50 @@
+import asyncio
 import copy
 import json
 import re
 import time
-from functools import reduce
+from contextlib import asynccontextmanager, nullcontext
+from functools import cached_property, partial, reduce
 from http import HTTPStatus
 from operator import add
-from typing import Any, List, Optional
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, List, Literal, Optional
 
 import numpy as np
 import ray
-from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, web
+from aiohttp import (
+    ClientConnectionResetError,
+    ClientConnectorError,
+    ClientSession,
+    ClientTimeout,
+    ConnectionTimeoutError,
+    TraceConfig,
+    web,
+)
 
 from transformers import AutoTokenizer
+from xtuner.v1.rl.observability import Observation, observe_phase, otel
+from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
+from xtuner.v1.rl.trace import close_trace, current_trace_runtime
 from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .request_gate import RequestGate, RequestLease, SettlementReceipt
+from .request_gate import (
+    FORWARD_TIMEOUT,
+    PendingBackendError,
+    RequestGate,
+    RequestLease,
+    SessionRetiredError,
+    SettlementReceipt,
+)
+from .session_routing import (
+    DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    bind_session_id,
+    split_session_path,
+    validate_client_max_size,
+)
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -50,7 +78,7 @@ def _is_error_payload(payload: dict) -> bool:
     return payload.get("error") is not None or payload.get("type") == "error" or payload.get("object") == "error"
 
 
-def _is_lmdeploy_context_rejection(status: int, body: bytes) -> bool:
+def _is_lmdeploy_context_rejection(status: int, body: bytes, fmt: str = FMT_OPENAI) -> bool:
     """Recognize the pinned LMDeploy's input check before engine generation.
 
     A finished HTTP error alone does not prove that backend execution ended. LMDeploy bc2c8da's AsyncEngine rejects
@@ -67,10 +95,20 @@ def _is_lmdeploy_context_rejection(status: int, body: bytes) -> bool:
         return False
     if "choices" in payload:
         return False
-    expected = {"object": "error", "type": "invalid_request_error", "code": 400}
-    if any(payload.get(key) != value for key, value in expected.items()):
-        return False
-    message = payload.get("message")
+    if fmt == FMT_ANTHROPIC:
+        error = payload.get("error")
+        if (
+            payload.get("type") != "error"
+            or not isinstance(error, dict)
+            or error.get("type") != "invalid_request_error"
+        ):
+            return False
+        message = error.get("message")
+    else:
+        expected = {"object": "error", "type": "invalid_request_error", "code": 400}
+        if any(payload.get(key) != value for key, value in expected.items()):
+            return False
+        message = payload.get("message")
     if not isinstance(message, str):
         return False
     match = re.fullmatch(
@@ -94,6 +132,21 @@ def _is_complete_turn(response: dict | None) -> bool:
     if not choices:
         return False
     return all(choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
+
+
+def _extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
+    """Normalize successful protocol terminals without changing backend
+    settlement rules."""
+    if response is None or _is_error_payload(response):
+        return None
+    if fmt == FMT_ANTHROPIC:
+        reason = response.get("stop_reason")
+        if reason in {"end_turn", "tool_use", "stop_sequence", "max_tokens"}:
+            return "length" if reason == "max_tokens" else "stop"
+        return None
+    if not _is_complete_turn(response):
+        return None
+    return "length" if any(choice["finish_reason"] == "length" for choice in response["choices"]) else "stop"
 
 
 class _UpstreamResponseError(RuntimeError):
@@ -245,7 +298,9 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
     return {"role": "assistant", "content": normalized}
 
 
-def _anthropic_request_to_openai(req_body: dict) -> tuple[list[dict], Optional[list[dict]]]:
+def _anthropic_request_to_openai(
+    req_body: dict, *, merge_inline_system: bool
+) -> tuple[list[dict], Optional[list[dict]]]:
     """Anthropic request body → OpenAI (messages, tools).
 
     Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` /
@@ -256,7 +311,7 @@ def _anthropic_request_to_openai(req_body: dict) -> tuple[list[dict], Optional[l
     from lmdeploy.serve.anthropic.protocol import MessagesRequest
 
     req = MessagesRequest.model_validate(req_body)
-    messages = to_openai_messages(req)
+    messages = to_openai_messages(req, merge_inline_system=merge_inline_system)
     converted_tools = to_openai_tools(req.tools)
     tools = [t.model_dump() for t in converted_tools] if converted_tools else None
     _normalize_tool_call_arguments(messages)
@@ -284,6 +339,14 @@ def _filter_anthropic_user_tools(tools) -> Optional[list]:
         dropped = [t.get("type") or t.get("name") for t in tools if t not in kept]
         get_logger().debug(f"Dropped {len(tools) - len(kept)} anthropic server-side tool(s): {dropped}")
     return kept
+
+
+def resolve_render_options(body: dict, fmt: str) -> dict:
+    """Use the same native template semantics at all three TITO boundaries."""
+    if fmt == FMT_ANTHROPIC:
+        thinking = body.get("thinking")
+        return {"enable_thinking": thinking["type"] != "disabled"} if thinking is not None else {}
+    return body.get("chat_template_kwargs") or {}
 
 
 class SessionServer:
@@ -316,12 +379,16 @@ class SessionServer:
         port (int): Port for this session server to listen on.
         request_timeout (float): Total timeout in seconds for forwarding requests to the worker.
         read_bufsize (int): Buffer limit for line reader in ClientSession. Default is 64MB (2**26).
+        client_max_size (int): Maximum incoming request body size in bytes. Defaults to 16 MiB.
         enable_return_routed_experts (bool): Whether the worker collects routing data.
         supports_routed_experts_start_len (bool): Whether the worker accepts routing offsets.
     """
 
     supports_routed_experts_start_len: bool = False
     request_gate: RequestGate | None = None
+    defer_forward_timeouts: bool = False
+    observation_dir: str | None = None
+    run_id: str | None = None
 
     def __init__(
         self,
@@ -334,8 +401,16 @@ class SessionServer:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        defer_forward_timeouts: bool = False,
+        observation_dir: str | None = None,
+        run_id: str | None = None,
+        *,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url.rstrip("/")
+        self.observation_dir = observation_dir
+        self.run_id = run_id
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
         self.host = host
         self.port = port
@@ -343,6 +418,7 @@ class SessionServer:
         self.read_bufsize = read_bufsize
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
+        self.defer_forward_timeouts = defer_forward_timeouts
         # Cross-weight-update rollout servers are born closed: no request may observe version zero before the first publish.
         self.request_gate = (
             RequestGate(wait_timeout=cross_weight_update_rollout.wait_timeout, initially_open=False)
@@ -357,6 +433,19 @@ class SessionServer:
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
+    @cached_property
+    def _merge_anthropic_system(self) -> bool:
+        from lmdeploy.serve.anthropic.adapter import detect_inline_system_support
+
+        # Match LMDeploy's native route before replacing messages with raw
+        # tokens. Qwen needs one leading system turn; inline-capable templates
+        # retain message order. Probe once, only when Anthropic is used.
+        template = SimpleNamespace(
+            messages2prompt=partial(self.tokenizer.apply_chat_template, tokenize=False, add_generation_prompt=True)
+        )
+        return not detect_inline_system_support(template)
+
+    @observe_phase("model/prepare")
     async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
@@ -407,7 +496,9 @@ class SessionServer:
         #    we do NOT mutate req_body["messages"] in those cases — the wire
         #    body keeps its native shape.
         if fmt == FMT_ANTHROPIC:
-            openai_messages, openai_tools = _anthropic_request_to_openai(req_body)
+            openai_messages, openai_tools = _anthropic_request_to_openai(
+                req_body, merge_inline_system=self._merge_anthropic_system
+            )
         else:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
@@ -420,11 +511,14 @@ class SessionServer:
             if isinstance(msg, dict) and "content" in msg:
                 msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
 
+        # The backend receives raw input_ids, so template options must already
+        # be applied here and at both response cache boundaries below.
         prompt_text = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(openai_messages),
             tools=openai_tools,
             add_generation_prompt=True,
             tokenize=False,
+            **resolve_render_options(req_body, fmt),
         )
 
         # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
@@ -476,6 +570,7 @@ class SessionServer:
 
         return worker_req
 
+    @observe_phase("model/trace")
     async def on_response(
         self,
         worker_resp: dict,
@@ -505,7 +600,8 @@ class SessionServer:
             dict: The (possibly trimmed) response — currently unused by the
             caller but kept for symmetry.
         """
-        if lease is not None and not _is_complete_turn(worker_resp):
+        turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
+        if lease is not None and turn_finish is None:
             # A leased request may only commit a successful generation terminal. An error terminal is a safe
             # failure handled by the forwarding layer, not a trainable trace node.
             raise RuntimeError(
@@ -521,7 +617,9 @@ class SessionServer:
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
             full_req = copy.deepcopy(orig_req_body)
             full_req.setdefault("messages", []).append(assistant_anthropic_msg)
-            openai_messages, openai_tools = _anthropic_request_to_openai(full_req)
+            openai_messages, openai_tools = _anthropic_request_to_openai(
+                full_req, merge_inline_system=self._merge_anthropic_system
+            )
             assistant_msg = openai_messages[-1]
             messages = openai_messages[:-1]
             tools = openai_tools
@@ -542,7 +640,11 @@ class SessionServer:
 
         # Render OpenAI prompts for the prefix-cache key boundary.
         old_prompt = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages), tools=tools, add_generation_prompt=True, tokenize=False
+            canonicalize_messages_for_chat_template(messages),
+            tools=tools,
+            add_generation_prompt=True,
+            tokenize=False,
+            **resolve_render_options(orig_req_body, fmt),
         )
         if output_token_ids is None:
             raise RuntimeError(
@@ -557,6 +659,7 @@ class SessionServer:
                 tools=tools,
                 add_generation_prompt=False,
                 tokenize=False,
+                **resolve_render_options(orig_req_body, fmt),
             )
         ).rstrip()
         # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.
@@ -616,18 +719,26 @@ class SessionServer:
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
         if delta_ids:
-            await self.store.insert.remote(
-                session_id,
-                key=old_prompt,
-                value=TokenizedSegment(
-                    text=delta_text,
-                    token_ids=delta_ids,
-                    expert_key=delta_expert,
-                    request_id=request_id,
-                    model_step=model_step,
-                    routed_experts_shared=lease is not None,
-                ),
+            delta_segment = TokenizedSegment(
+                text=delta_text,
+                token_ids=delta_ids,
+                expert_key=delta_expert,
+                request_id=request_id,
+                model_step=model_step,
+                routed_experts_shared=lease is not None,
             )
+            empty_turn = not output_token_ids and new_prompt == old_prompt
+            if empty_turn:
+                # A zero-token response can end at the input's text boundary.
+                # Keep its terminal on this new delta rather than writing a
+                # second value at the same key. Cached nodes stay immutable.
+                delta_segment.tool_call_count = len(assistant_msg.get("tool_calls") or [])
+                delta_segment.messages = full_messages if lease is not None else None
+                delta_segment.tools = tools if lease is not None else None
+                delta_segment.finish_reason = turn_finish if lease is not None else None
+            await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
+            if empty_turn:
+                return worker_resp
         await self.store.insert.remote(
             session_id,
             key=new_prompt,
@@ -642,6 +753,9 @@ class SessionServer:
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
                 length=len(output_token_ids),
+                messages=full_messages if lease is not None else None,
+                tools=tools if lease is not None else None,
+                finish_reason=turn_finish if lease is not None else None,
             ),
         )
 
@@ -657,7 +771,7 @@ class SessionServer:
         if self._site is not None:
             return
 
-        self._app = web.Application()
+        self._app = web.Application(client_max_size=self.client_max_size)
         self._app.router.add_route("*", "/{path:.*}", self._handle_request)
 
         self._runner = web.AppRunner(self._app)
@@ -678,20 +792,19 @@ class SessionServer:
     async def _handle_request(self, request: web.Request) -> web.Response:
         """Admit generation requests behind the gate; forward everything else
         directly."""
-        path = request.match_info["path"]
-        if self.request_gate is None or not _is_generation_endpoint(request.method, path):
-            return await self._forward_request(request)
-        fmt = _detect_format(path)
-        # TODO(anthropic-format): The admission/trace path currently rejects Anthropic /v1/messages and only accepts
-        # OpenAI chat completions. Extend gate admission, request normalization and trace assembly to support the
-        # Anthropic format as well. (Review on PR #2297.)
-        if fmt != FMT_OPENAI:
-            return web.json_response(
-                _error_payload(fmt, "cross-weight-update rollout supports OpenAI chat completions only", 400),
-                status=400,
-            )
+        bound_body: dict[str, object] | None = None
         try:
-            body = await request.json()
+            path_session, path = split_session_path(request.path)
+            path = path.lstrip("/")
+            if path_session is not None and request.method == "POST":
+                bound_body = bind_session_id(await request.json(), path_session)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"message": str(exc)}}, status=400)
+        if self.request_gate is None or not _is_generation_endpoint(request.method, path):
+            return await self._forward_request(request, path=path, bound_body=bound_body)
+        fmt = _detect_format(path)
+        try:
+            body = bound_body if bound_body is not None else await request.json()
         except (ValueError, UnicodeDecodeError):
             return web.json_response(_error_payload(fmt, "Invalid generation JSON", 400), status=400)
         # TODO(stream-support): Stream mode is currently rejected, but a streamed response can still be a complete
@@ -702,20 +815,102 @@ class SessionServer:
                 _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
-        async with self.request_gate.request(str(body["session_id"])) as lease:
-            return await self._forward_request(request, lease=lease)
+        tracing = otel.enabled()
+        observation = (
+            Observation(
+                Path(self.observation_dir) if self.observation_dir else None,
+                {"run_id": self.run_id or body.get("model", ""), "session_id": str(body["session_id"])},
+                "model",
+            )
+            if self.observation_dir or tracing
+            else None
+        )
+        parent_carrier = otel.filter_carrier(request.headers) if tracing else None
+        try:
+            with (
+                observation.activate(parent_carrier=parent_carrier) if observation else nullcontext(),
+                ModelRequest(observation) if observation else nullcontext() as metrics,
+            ):
+                async with self.request_gate.request(str(body["session_id"])) as lease:
+                    if metrics is not None:
+                        metrics.admitted(lease.request_id, lease.model_step)
+                    response = await self._forward_request(request, path=path, bound_body=bound_body, lease=lease)
+                    if metrics is not None:
+                        metrics.data["http_status"] = response.status
+                    return response
+        except SessionRetiredError:
+            return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
+        except PendingBackendError as exc:
+            return web.json_response(_error_payload(fmt, str(exc), 409), status=409)
 
-    async def _forward_request(self, request: web.Request, lease: RequestLease | None = None) -> web.Response:
+    @asynccontextmanager
+    async def _forwarding_client(self, lease: RequestLease | None, *, fmt: str):
+        timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
+        headers_sent = False
+        trace_configs = []
+        if lease is not None:
+
+            async def mark_headers_sent(*_):
+                nonlocal headers_sent
+                headers_sent = True
+
+            trace = TraceConfig()
+            trace.on_request_headers_sent.append(mark_headers_sent)
+            trace_configs.append(trace)
+
+        try:
+            async with ClientSession(
+                read_bufsize=self.read_bufsize, timeout=timeout, trace_configs=trace_configs
+            ) as client:
+                yield client
+        except ClientConnectorError as exc:
+            if lease is None or headers_sent:
+                raise
+            # 未发送请求头且 leased POST 不跳转或重试，连接异常可确认后端未启动。
+            lease.settlement = SettlementReceipt(True, "not_started_connector_error")
+            diagnostic = {
+                "request_id": lease.request_id,
+                "exception_type": type(exc).__name__,
+                "backend_headers_sent": False,
+                "upstream_status": None,
+            }
+            get_logger().warning("request_connector_error {}", json.dumps(diagnostic))
+            metrics = current_model_request()
+            if metrics is not None:
+                metrics.data.update(http_status=HTTPStatus.BAD_GATEWAY, backend_ended=True)
+            raise web.HTTPBadGateway(
+                text=json.dumps(_error_payload(fmt, "Upstream connection failed", HTTPStatus.BAD_GATEWAY)),
+                content_type="application/json",
+            ) from exc
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if lease is not None:
+                if isinstance(exc, ConnectionTimeoutError) and not headers_sent:
+                    lease.settlement = SettlementReceipt(True, "not_started_connect_timeout")
+                elif self.defer_forward_timeouts:
+                    lease.settlement = SettlementReceipt(False, FORWARD_TIMEOUT)
+                get_logger().warning(
+                    f"request_forward_timeout id={lease.request_id} "
+                    f"outcome={lease.settlement.outcome if lease.settlement else 'unsettled'}"
+                )
+            raise
+
+    async def _forward_request(
+        self,
+        request: web.Request,
+        *,
+        path: str,
+        bound_body: dict[str, object] | None,
+        lease: RequestLease | None = None,
+    ) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
         request_start = time.perf_counter()
         prepare_s = forward_s = trace_s = 0.0
 
-        req_path = request.match_info["path"]
-        is_generation_endpoint = _is_generation_endpoint(request.method, req_path)
-        fmt = _detect_format(req_path)
+        is_generation_endpoint = _is_generation_endpoint(request.method, path)
+        fmt = _detect_format(path)
 
         # Reject /v1/responses outright — upstream worker doesn't implement it.
-        if req_path.endswith("/responses") or "/v1/responses" in req_path:
+        if path.endswith("/responses") or "/v1/responses" in path:
             return web.json_response(
                 _error_payload(
                     fmt,
@@ -726,8 +921,8 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        # Read the request body
-        request_body = await request.read()
+        # 只有 URL 已绑定 SID 的请求需要重新编码，其他请求沿用原始字节。
+        request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
         request_data = None
         orig_req_body: Optional[dict] = None
         trace_enabled = False
@@ -804,7 +999,7 @@ class SessionServer:
             forward_headers["anthropic-version"] = "2023-06-01"
 
         # Path is forwarded verbatim — each endpoint keeps its native shape.
-        target_url = f"{self.worker_base_url}/{req_path.lstrip('/')}"
+        target_url = f"{self.worker_base_url}/{path}"
         if request.query_string:
             target_url += f"?{request.query_string}"
 
@@ -825,10 +1020,15 @@ class SessionServer:
         )
 
         forward_start = time.perf_counter()
-        timeout = ClientTimeout(total=self.request_timeout, sock_connect=30)
-        async with ClientSession(read_bufsize=self.read_bufsize, timeout=timeout) as client:
+        # Only non-stream generation takes a lease, so this timeout scope owns
+        # upstream I/O and excludes downstream streaming and trace hooks.
+        async with self._forwarding_client(lease if not is_stream else None, fmt=fmt) as client:
             async with client.request(
-                method=request.method, url=target_url, headers=forward_headers, data=request_body
+                method=request.method,
+                url=target_url,
+                headers=forward_headers,
+                data=request_body,
+                allow_redirects=lease is None,
             ) as resp:
                 upstream_status = resp.status
                 is_success_response = HTTPStatus.OK <= upstream_status < HTTPStatus.MULTIPLE_CHOICES
@@ -964,14 +1164,34 @@ class SessionServer:
             # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
-            complete = _is_complete_turn(response_data)
+            complete = _extract_turn_finish_reason(response_data, fmt) is not None
             # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
             # ambiguous in-flight request.
-            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response)
+            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
             backend_ended = complete or rejected_before_generation
+            metrics = current_model_request()
+            if metrics is not None:
+                choices = response_data.get("choices", []) if response_data else []
+                outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
+                output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+                metrics.data.update(
+                    backend_ended=backend_ended,
+                    trace_committed=terminal == "trace_committed",
+                    input_tokens=len(request_data["input_ids"])
+                    if request_data is not None and "input_ids" in request_data
+                    else None,
+                    generated_tokens=sum(len(ids) for ids in output_ids)
+                    if output_ids and all(isinstance(ids, list) for ids in output_ids)
+                    else None,
+                    error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
+                    if session_error_msg
+                    else None,
+                    timing={"prepare_s": prepare_s, "forward_s": forward_s, "trace_s": trace_s},
+                )
             get_logger().info(
-                f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended}"
+                f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
+                f"session={lease.session_id} version={lease.model_step}"
             )
             get_logger().info(
                 f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
@@ -1325,7 +1545,13 @@ class SessionServerActor:
         enable_return_routed_experts: bool = False,
         supports_routed_experts_start_len: bool = False,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        defer_forward_timeouts: bool = False,
+        observation_dir: str | None = None,
+        run_id: str | None = None,
+        *,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
         self.host = host
@@ -1333,7 +1559,10 @@ class SessionServerActor:
         self.request_timeout = request_timeout
         self.enable_return_routed_experts = enable_return_routed_experts
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
+        self.defer_forward_timeouts = defer_forward_timeouts
         self.cross_weight_update_rollout = cross_weight_update_rollout
+        self.observation_dir = observation_dir
+        self.run_id = run_id
         self.server: SessionServer | None = None
 
     @property
@@ -1353,6 +1582,10 @@ class SessionServerActor:
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
             cross_weight_update_rollout=self.cross_weight_update_rollout,
+            defer_forward_timeouts=self.defer_forward_timeouts,
+            observation_dir=self.observation_dir,
+            run_id=self.run_id,
+            client_max_size=self.client_max_size,
         )
         await self.server.start()
         return self.server.url
@@ -1365,11 +1598,17 @@ class SessionServerActor:
     async def request_status(self) -> dict:
         return self._gate().snapshot()
 
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        await self._gate().finish_agent_session(session_id, timeout)
+
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)
 
     async def drain_requests(self, timeout: float) -> dict:
         return await self._gate().drain(timeout)
+
+    async def confirm_offload(self, epoch: int) -> None:
+        await self._gate().confirm_offload(epoch)
 
     async def install_request_version(self, epoch: int, model_step: int) -> None:
         await self._gate().install_version(epoch, model_step)
@@ -1381,3 +1620,7 @@ class SessionServerActor:
         if self.server is not None:
             await self.server.stop()
             self.server = None
+        runtime = current_trace_runtime()
+        if runtime is not None and runtime.mode == "inherited":
+            # The rollout worker kills this actor after stop returns. Drain its trace queue here.
+            await asyncio.to_thread(close_trace)

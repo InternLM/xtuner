@@ -37,7 +37,7 @@ class _FakeSessionServer:
         self.url = url
         self.status = status or {"failures": {}}
         self.seal_requests = _remote(None, calls, f"seal:{url}")
-        self.drain_requests = _remote(None, calls, f"drain:{url}")
+        self.drain_requests = _remote({"pending_backend": {}}, calls, f"drain:{url}")
         self.install_request_version = _remote(None, calls, f"install:{url}")
         self.reopen_requests = _remote(None, calls, f"reopen:{url}")
         self.request_status = _remote(self.status, calls, f"status:{url}")

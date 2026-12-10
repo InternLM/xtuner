@@ -28,10 +28,10 @@ def test_router_preserves_native_request_gate_versions():
                 server.request_gate = gate
                 gates.append(gate)
 
-                async def forward(request, lease, rank=rank):
+                async def forward(request, *, path, bound_body, lease, rank=rank):
                     # Only the model/trace forwarder is mocked. Production router,
                     # SessionServer dispatch and RequestGate all run over real HTTP.
-                    body = await request.json()
+                    body = bound_body if bound_body is not None else await request.json()
                     calls.append((body["session_id"], rank, lease.model_step, lease.request_id))
                     lease.settlement = SettlementReceipt(backend_ended=True, outcome="trace_committed")
                     return web.json_response(
@@ -140,7 +140,8 @@ def test_proxy_registers_one_entry_and_health_updates_only_internal_backends(mon
     class Router:
         url = "http://job-router:1234"
 
-        def __init__(self, host):
+        def __init__(self, host, *, client_max_size):
+            assert client_max_size == 2 * 1024**2
             operations.append(("start", host))
 
         def replace_backends(self, urls):
@@ -170,6 +171,7 @@ def test_proxy_registers_one_entry_and_health_updates_only_internal_backends(mon
         routed_proxy_admin_url="admin",
         worker_log_dir=None,
         session_affinity=True,
+        session_http_max_body_bytes=2 * 1024**2,
     )
     manager = proxy_manager.RolloutProxyManager(config)
     manager.replace_registered_session_urls(["http://dp0", "http://dp1"])

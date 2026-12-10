@@ -98,8 +98,8 @@ def calculate_stale_threshold(max_staleness: int, sync_weights_interval: int) ->
     return (max_staleness + 1) * sync_weights_interval
 
 
-def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
-    """Reject timeout training when expired rerollout is enabled.
+def check_expired_rerollout(agent_loop_config: Any, produce_strategy_config: Any) -> None:
+    """Reject incompatible session reuse before constructing rollout resources.
 
     ``train_on_timeout`` rebuilds a sample from its session's trace-store chain.
     Expired rerollout reuses that ``session_id``, so the exported chain may
@@ -110,7 +110,14 @@ def check_timeout_training_rerollout(agent_loop_config: Any, produce_strategy_co
         produce_strategy_config (Any): The same task's produce strategy configuration.
     """
     tail_batch_trigger_size = getattr(produce_strategy_config, "tail_batch_trigger_size", -1)
-    if getattr(agent_loop_config, "train_on_timeout", False) and tail_batch_trigger_size >= 0:
+    if tail_batch_trigger_size < 0:
+        return
+    if not getattr(agent_loop_config, "supports_expired_rerollout", True):
+        raise ValueError(
+            f"{type(agent_loop_config).__name__} requires tail_batch_trigger_size=-1: "
+            "each Attempt retires its session_id; expired rerollout cannot reuse it."
+        )
+    if getattr(agent_loop_config, "train_on_timeout", False):
         raise ValueError(
             "train_on_timeout=True cannot be combined with tail_batch_trigger_size >= 0: expired "
             "rerollout reuses the sample's session_id, so a timed-out sample's exported trace may "
@@ -128,7 +135,7 @@ class ShouldContinueFn(Protocol):
 class BaseProduceContext:
     """共卡/非共卡共享的 sample、generate、put 能力。"""
 
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     sampler: Sampler
     replay_buffer: ReplayBuffer
     task_batch_size: int
@@ -218,13 +225,15 @@ class BaseProduceContext:
         states = await self.sample_group(from_expired_pool=sample_expired)
         try:
             group = await self.generate_group(states, enable_partial_rollout=enable_partial_rollout)
-        except (Exception, asyncio.CancelledError):
+        except BaseException:
             # F1/F2 guarantee the real Agent and its children stopped before this group is discarded.
             await await_owned_operation(release_and_discard_rollout_groups([states]))
             raise
         return await await_owned_operation(self.put_generated_group(group))
 
     async def put_generated_group(self, group: list[RolloutState]) -> bool:
+        if not group:
+            raise ValueError(f"empty rollout group for task {self.task_name}")
         produced_tokens = sum(
             item.extra_fields.get(
                 "new_response_tokens", max(0, len(item.response_ids or []) - len(item.response_model_steps or []))
@@ -334,7 +343,7 @@ class ProduceBatchResult:
 @dataclass(frozen=True)
 class _TaskRunner:
     task_name: str
-    agent_loop: AgentLoopSpec
+    agent_loop: AgentLoopSpec[Any]
     produce_strategy: Any
     sampler: Sampler
     weight: float = 1.0

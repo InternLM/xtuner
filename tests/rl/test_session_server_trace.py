@@ -170,13 +170,18 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.upstream_content_type = "text/event-stream"
         self.upstream_body = self._openai_stream()
 
-        response = await self.proxy_client.post("/v1/chat/completions", json=self._request_payload(stream=True))
+        for prefix in ("", "/sessions/trace-session"):
+            with self.subTest(prefix=prefix):
+                payload = self._request_payload(stream=True)
+                if prefix:
+                    del payload["session_id"]
+                response = await self.proxy_client.post(prefix + "/v1/chat/completions", json=payload)
 
-        self.assertEqual(response.status, 200)
-        body = await response.read()
-        self.assertIn(b'"content": "ok"', body)
-        self.assertIn(b"data: [DONE]\n\n", body)
-        self.session_server.on_response.assert_awaited_once()
+                self.assertEqual(response.status, 200)
+                body = await response.read()
+                self.assertIn(b'"content": "ok"', body)
+                self.assertIn(b"data: [DONE]\n\n", body)
+        self.assertEqual(self.session_server.on_response.await_count, 2)
 
     def test_data_cleaner_strips_prompt_token_ids_unless_requested(self):
         for fmt in (session_server_module.FMT_OPENAI, session_server_module.FMT_ANTHROPIC):
@@ -297,9 +302,8 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.upstream_body = self._openai_stream()
 
         class Request:
-            is_proxy = True
+            path = "/v1/chat/completions"
             method = "POST"
-            match_info = {"path": "v1/chat/completions"}
             query_string = ""
             headers = {"Content-Type": "application/json"}
 
@@ -336,9 +340,8 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.upstream_body = self._openai_stream()
 
         class Request:
-            is_proxy = True
+            path = "/v1/chat/completions"
             method = "POST"
-            match_info = {"path": "v1/chat/completions"}
             query_string = ""
             headers = {"Content-Type": "application/json"}
 

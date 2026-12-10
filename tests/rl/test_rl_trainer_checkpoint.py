@@ -100,15 +100,17 @@ class _FakeRolloutController:
         self.generate = _RemoteMethod(self._generate, async_result=True)
         self.pause_generation = _RemoteMethod(async_result=True)
         self.continue_generation = _RemoteMethod(async_result=True)
-        self.offload = _RemoteMethod(return_value="rollout_offloaded")
+        # Ray returns an ObjectRef that can be read by ray.get or awaited during cold resume.
+        self.offload = _RemoteMethod(return_value=_AwaitableValue("rollout_offloaded"))
         self.shutdown_inactive_workers = _RemoteMethod(return_value="rollout_inactive_workers_shutdown")
         self.restart_inactive_workers = _RemoteMethod(return_value="rollout_restarted")
-        self.onload_weights = _RemoteMethod(return_value="weights_loaded")
-        self.onload_kvcache = _RemoteMethod(return_value="kvcache_loaded")
+        self.onload_weights = _RemoteMethod(return_value=_AwaitableValue("weights_loaded"))
+        self.onload_kvcache = _RemoteMethod(return_value=_AwaitableValue("kvcache_loaded"))
         self.get_weight_update_targets = _RemoteMethod(return_value=())
         self.mark_worker_groups_lifecycle_state = _RemoteMethod(return_value=None)
         self.set_enable_partial_rollout = _RemoteMethod(return_value=None)
         self.validate_registered_workers_to_proxy = _RemoteMethod(return_value=_AwaitableValue(None))
+        self.shutdown = _RemoteMethod(return_value=_AwaitableValue(None))
 
     def _generate(self, rollout_state):
         # 生成侧只补齐训练真正需要的可观察 rollout 结果，不加载真实推理服务。
