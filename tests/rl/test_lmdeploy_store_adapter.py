@@ -143,6 +143,8 @@ class TestLMDeployStoreAdapter:
 
         from xtuner.v1.rl.rollout.controller import RolloutController
 
-        controller = SimpleNamespace(_broadcast_to_workers=Mock())
+        controller = SimpleNamespace(
+            config=SimpleNamespace(cross_weight_update_rollout=None), _broadcast_to_workers=Mock()
+        )
         RolloutController.offload(controller, preserve_weights=True)
         assert controller._broadcast_to_workers.call_args.kwargs == {"preserve_weights": True}

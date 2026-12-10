@@ -40,6 +40,8 @@
 
 ## 📖  介绍
 
+[开发沙盒任务](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)：声明具名资源与阶段引用；执行顺序由任务动态决定时使用自定义 Trial。
+
 XTuner V1 是一个专为超大规模 MoE 模型打造的新一代大模型训练引擎。与传统 3D 并行训练架构相比，XTuner V1 针对当前学术界主流的 MoE 训练场景进行了深度优化。
 
 

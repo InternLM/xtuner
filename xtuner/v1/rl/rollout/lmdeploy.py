@@ -364,8 +364,9 @@ class LMDeployWorker(RolloutWorker):
         data: dict[str, Any] = {"level": level}
         if weight_version is not None:
             data["weight_version"] = weight_version
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
         return response.text
 
     def _wake_up(self, tags: List[str] | None = None):
@@ -381,8 +382,9 @@ class LMDeployWorker(RolloutWorker):
         url = f"{self.server_url}/{self.endpoints['wake_up']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
         data = {"tags": tags}
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy onload failed: HTTP {response.status_code}")
         return response.text
 
     def _request_server_terminate(self) -> bool:

@@ -11,6 +11,7 @@ The router owns a dedicated event loop in its own thread. The Controller process
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections import Counter
 from typing import Any, Coroutine
@@ -19,6 +20,13 @@ import aiohttp
 from aiohttp import web
 
 from xtuner.v1.utils import get_logger
+
+from .session_routing import (
+    DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    bind_session_id,
+    split_session_path,
+    validate_client_max_size,
+)
 
 
 _HOP_HEADERS = {
@@ -39,6 +47,7 @@ _MODEL_PATHS = {"/v1/models", "/models"}
 
 
 def _headers(headers) -> list[tuple[str, str]]:
+    # End-to-end headers, including W3C trace context and authorization, follow the original request.
     blocked = _HOP_HEADERS | {item.strip().lower() for item in headers.get("Connection", "").split(",")}
     return [(key, value) for key, value in headers.items() if key.lower() not in blocked]
 
@@ -51,7 +60,14 @@ class SessionAffinityRouter:
         max_sessions (int): Capacity for live bindings plus retired tombstones.
     """
 
-    def __init__(self, host: str, *, max_sessions: int = 1_000_000):
+    def __init__(
+        self,
+        host: str,
+        *,
+        max_sessions: int = 1_000_000,
+        client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    ):
+        self.client_max_size = validate_client_max_size(client_max_size)
         self.backends: set[str] = set()
         self.bindings: dict[str, str] = {}
         # Tombstones prevent a late retry from starting a second Trial after cleanup.
@@ -151,15 +167,22 @@ class SessionAffinityRouter:
         return url
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
-        if request.method == "GET" and request.path == "/health":
+        try:
+            path_session, path = split_session_path(request.path)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        if request.method == "GET" and path == "/health":
             return web.json_response({"active_backends": len(self.backends)})
         # Only forward inference APIs. Control-plane gate/version operations remain Ray calls.
-        if request.method == "GET" and request.path in _MODEL_PATHS:
-            body, session_id = b"", None
-        elif request.method == "POST" and request.path in _INFERENCE_PATHS:
+        if request.method == "GET" and path in _MODEL_PATHS:
+            body, session_id = b"", path_session
+        elif request.method == "POST" and path in _INFERENCE_PATHS:
             body = await request.read()
             try:
                 data = await request.json()
+                if path_session is not None:
+                    data = bind_session_id(data, path_session)
+                    body = json.dumps(data).encode()
                 session_id = data.get("session_id")
                 if isinstance(session_id, bool) or not isinstance(session_id, (str, int)) or str(session_id) == "":
                     raise ValueError("missing session_id")
@@ -177,7 +200,7 @@ class SessionAffinityRouter:
         try:
             async with self.client.request(
                 request.method,
-                url + str(request.rel_url),
+                url + str(request.rel_url.with_path(path, keep_query=True)),
                 data=body,
                 headers=_headers(request.headers),
                 allow_redirects=False,
@@ -207,7 +230,7 @@ class SessionAffinityRouter:
             auto_decompress=False,
             trust_env=False,
         )
-        app = web.Application(client_max_size=16 * 1024**2)
+        app = web.Application(client_max_size=self.client_max_size)
         app.router.add_route("*", "/{path:.*}", self._handle)
         self.runner = web.AppRunner(app, handler_cancellation=True, shutdown_timeout=10, access_log=None)
         await self.runner.setup()

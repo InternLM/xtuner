@@ -222,6 +222,7 @@ class TestTrace(unittest.TestCase):
                     run_id=driver_handle.runtime.run_id,
                     endpoint="http://otel-collector.namespace.svc:4317",
                     protocol="grpc",
+                    check_receiver=False,
                 )
                 start_collector.assert_not_called()
                 trace_runtime.close_trace()
@@ -260,6 +261,19 @@ class TestTrace(unittest.TestCase):
         self.assertEqual(output["failure_attributes"]["error"], True)
         self.assertEqual(output["failure_attributes"]["error.type"], "RuntimeError")
         self.assertEqual(output["failure_attributes"]["error.message"], "boom")
+        self.assertEqual(output["type_only_status"], "ERROR")
+        self.assertIsNone(output["type_only_description"])
+        self.assertEqual(output["type_only_attributes"]["error.type"], "RuntimeError")
+        self.assertNotIn("error.message", output["type_only_attributes"])
+        self.assertEqual(output["type_only_events"], {"exception": {"exception.type": "RuntimeError"}})
+
+    def test_rollout_observation_preserves_exceptions_and_cancellation_when_sdk_fails(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        output = _run_trace_utils(repo_root, "observation-faults")
+
+        self.assertEqual(output["attempts"]["failed"], 2)
+        self.assertEqual(output["attempts"]["cancelled"], 1)
+        self.assertIsNone(output["lone_span_parent"])
 
     def test_injected_parent_carrier_links_child_span_in_another_process(self):
         repo_root = Path(__file__).resolve().parents[2]

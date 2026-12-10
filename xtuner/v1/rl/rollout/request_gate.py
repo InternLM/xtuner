@@ -1,12 +1,9 @@
-"""Complete-turn admission barrier for cross-weight-update rollout rollout.
+"""Complete-turn admission barrier for cross-weight-update rollout.
 
-A request may finish only when the backend really ended and its trace committed. Forwarding an HTTP response
-is not proof of settlement: an aborted or cancelled coroutine may leave the backend generating. The gate keeps
-such a lease active and poisons every later drain, so a weight update can never race an unknown-exit request.
+Healthy requests remain active until their response and trace finish. A known forwarding timeout can release its local
+lease while its backend and session remain pending until ordinary offload. Unknown failures still block the barrier.
 
-Admission-accounting reference: matrix72c/sandbox_rl before fd76fba,
-src/sandbox_rl/agents/request_gate.py. This native condition/lease implementation
-adds explicit backend/trace settlement; an unknown outcome poisons the barrier.
+Admission accounting follows matrix72c/sandbox_rl before fd76fba, src/sandbox_rl/agents/request_gate.py.
 """
 
 from __future__ import annotations
@@ -18,12 +15,22 @@ from typing import Any, AsyncIterator
 from uuid import uuid4
 
 
+FORWARD_TIMEOUT = "forward_timeout"
+
+
+class PendingBackendError(RuntimeError):
+    """The session's previous request still needs backend stop confirmation."""
+
+
+class SessionRetiredError(RuntimeError):
+    """A late or queued request belongs to an already retired Attempt."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
-    """Evidence that one admitted request reached a terminal state.
+    """Evidence of local completion and the observed backend outcome.
 
-    The receipt is assigned only after the success/failure terminal state has been handled, so its presence
-    already means "terminal recorded"; only the backend outcome remains to be judged.
+    A forwarding timeout completes the local HTTP attempt while backend execution may still be in progress.
 
     Args:
         backend_ended (bool): The backend finished execution (or provably never started it).
@@ -72,6 +79,8 @@ class RequestGate:
         self._model_step = 0
         self._active: dict[str, RequestLease] = {}
         self._failures: dict[str, str] = {}
+        self._pending_backend: dict[str, str] = {}  # Session ID -> original request ID.
+        self._retired_sessions: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return dict(
@@ -80,6 +89,7 @@ class RequestGate:
             model_step=self._model_step,
             active=list(self._active),
             failures=dict(self._failures),
+            pending_backend=dict(self._pending_backend),
         )
 
     @asynccontextmanager
@@ -87,13 +97,22 @@ class RequestGate:
         async with self._condition:
             try:
                 await asyncio.wait_for(
-                    self._condition.wait_for(lambda: self._open or bool(self._failures)),
+                    self._condition.wait_for(
+                        lambda: self._open
+                        or bool(self._failures)
+                        or session_id in self._pending_backend
+                        or session_id in self._retired_sessions
+                    ),
                     timeout=self.wait_timeout,
                 )
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Request admission timed out after {self.wait_timeout}s") from None
+            if session_id in self._retired_sessions:
+                raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
                 raise RuntimeError(f"Request barrier failed: {self._failures}")
+            if session_id in self._pending_backend:
+                raise PendingBackendError(f"Session {session_id} has a request awaiting backend offload")
             if any(lease.session_id == session_id for lease in self._active.values()):
                 raise RuntimeError("Concurrent generation in the same session is unsupported")
             lease = RequestLease("chatcmpl-" + uuid4().hex, session_id, self._epoch, self._model_step)
@@ -103,13 +122,47 @@ class RequestGate:
         finally:
             async with self._condition:
                 receipt = lease.settlement
-                if receipt is None or not receipt.backend_ended:
-                    # An unknown exit keeps blocking later drains. Do not silently drop the lease.
+                if receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
+                    # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
                     self._open = False
                     self._failures[lease.request_id] = "backend_or_trace_unsettled"
                 else:
+                    if not receipt.backend_ended:
+                        # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
+                        self._pending_backend[lease.session_id] = lease.request_id
                     self._active.pop(lease.request_id)
                 self._condition.notify_all()
+
+    async def confirm_offload(self, epoch: int) -> None:
+        """Acknowledge successful worker offload for this sealed, drained
+        epoch."""
+        async with self._condition:
+            if self._open or epoch != self._epoch or self._active or self._failures:
+                raise RuntimeError("Offload confirmation requires the drained current barrier")
+            self._pending_backend.clear()
+            self._condition.notify_all()
+
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire admission and certify that the session has no unsettled
+        request."""
+        try:
+            async with asyncio.timeout(timeout) as scope:
+                async with self._condition:
+                    self._retired_sessions.add(session_id)
+                    self._condition.notify_all()
+                    await self._condition.wait_for(
+                        lambda: session_id in self._pending_backend
+                        or not any(lease.session_id == session_id for lease in self._active.values())
+                    )
+                    if request_id := self._pending_backend.get(session_id):
+                        # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
+                        raise PendingBackendError(
+                            f"MODEL_UNSETTLED: session {session_id}, request {request_id} awaits ordinary offload"
+                        )
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:
@@ -148,7 +201,7 @@ class RequestGate:
                 raise RuntimeError("Version publication requires the gate to be sealed")
             if epoch != self._epoch:
                 raise RuntimeError("Barrier epoch mismatch")
-            if self._active or self._failures:
+            if self._active or self._failures or self._pending_backend:
                 raise RuntimeError("Barrier has unsettled or failed requests")
             if model_step < self._model_step:
                 raise ValueError("Model versions cannot move backwards")
@@ -163,7 +216,7 @@ class RequestGate:
                 raise RuntimeError("Barrier epoch mismatch")
             if self._installed_epoch != epoch:
                 raise RuntimeError("Cannot reopen an uninstalled barrier")
-            if self._active or self._failures:
+            if self._active or self._failures or self._pending_backend:
                 raise RuntimeError("Cannot reopen a barrier with unsettled or failed requests")
             self._open = True
             self._condition.notify_all()

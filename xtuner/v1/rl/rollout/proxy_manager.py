@@ -39,7 +39,9 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         if config.session_affinity:
             from .affinity_router import SessionAffinityRouter
 
-            self._affinity = SessionAffinityRouter(ray.util.get_node_ip_address())
+            self._affinity = SessionAffinityRouter(
+                ray.util.get_node_ip_address(), client_max_size=config.session_http_max_body_bytes
+            )
 
     def replace_registered_session_urls(self, session_urls: Iterable[str]) -> None:
         if self._affinity is not None:

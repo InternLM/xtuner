@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 from asyncio import AbstractEventLoop, Task
 from collections.abc import Awaitable, Iterable
 from typing import Any, Callable, Coroutine, List, Optional, TypeVar, cast
@@ -291,3 +292,86 @@ def asyncio_run(coro: Coroutine, loop: Optional[AbstractEventLoop] = None) -> An
         except Exception as exc:
             if os.getenv("XTUNER_ASYNCIO_DIAGNOSTICS"):
                 logger.warning(f"[AsyncioDiag] failed to stop asyncio diagnostics: {type(exc).__name__}: {exc}")
+
+
+async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyncio.CancelledError | None]:
+    """等待独占Future真实终态，重复取消不会打断原执行。
+
+    返回的第一个值属于原执行（结果或异常），第二个值属于等待期间的调用方取消； 调用方须在完成其他收尾后统一处理二者，不能把延后取消误当作原执行失败。
+    """
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if not task.cancelled():
+                deferred_cancel = deferred_cancel or exc
+        except BaseException:
+            break
+    try:
+        return task.result(), deferred_cancel
+    except BaseException as exc:
+        return exc, deferred_cancel
+
+
+async def cleanup_owned_task(task: asyncio.Task) -> BaseException | None:
+    """Cancel and collect an owned task, preserving cancellations it already
+    had."""
+    cancel_sent = not task.done() and task.cancelling() == 0 and task.cancel()
+    try:
+        await task
+    except BaseException as task_error:
+        if cancel_sent and isinstance(task_error, asyncio.CancelledError):
+            return None
+        return task_error
+    return None
+
+
+def find_error_original_task(task_error: BaseException | None, *, seen_by_caller: bool) -> BaseException | None:
+    """Keep control signals and errors not yet delivered to the execution
+    owner."""
+    if seen_by_caller and isinstance(task_error, Exception):
+        return None
+    return task_error
+
+
+def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
+    """Run the training owner to completion before the CLI can disconnect Ray.
+
+    Signal callbacks cancel only the main task, once. Cancelling every asyncio task would also cancel shielded
+    ObjectRef waiters and abandon remote finally.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return asyncio.run(coro)
+    import signal
+
+    interrupted: int | None = None
+
+    async def run() -> T:
+        nonlocal interrupted
+        loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        assert owner is not None
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        def cancel(signum: int) -> None:
+            nonlocal interrupted
+            if interrupted is None:
+                interrupted = signum
+                owner.cancel()
+
+        for sig in previous:
+            loop.add_signal_handler(sig, cancel, sig)
+        try:
+            return await coro
+        finally:
+            for sig, handler in previous.items():
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, handler)
+
+    try:
+        return asyncio.run(run())
+    except asyncio.CancelledError:
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted) from None
+        raise

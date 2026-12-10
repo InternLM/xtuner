@@ -147,7 +147,6 @@ class TestSharedStoreEpoch:
         agent.kv_connector = None
         agent.dist_config = SimpleNamespace(world_size=1)
         agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=None)
-        agent._rl_store_needs_shared_commit = True
         agent.patched_model = SimpleNamespace(get_model=lambda: object())
         agent.spec_agent = SimpleNamespace(get_model=lambda: None)
         agent._split_updated_weights = lambda weights: (weights, [])
@@ -172,7 +171,7 @@ class TestSharedStoreEpoch:
             assert extra["weight_version"] == "step-17"
         else:
             assert extra["weight_version"] != "bootstrap"
-        assert agent._rl_store_needs_shared_commit is False
+        assert agent.can_reuse_weight_version(extra["weight_version"])
 
     @pytest.mark.parametrize("failed_replica", [0, 1])
     def test_full_refresh_failure_keeps_replicas_paused_and_retry_uses_fresh_epoch(

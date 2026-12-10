@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+
+if TYPE_CHECKING:
+    from .worker_registry import WorkerSnapshot
+
+RequestBarrierPhase = Literal["sealing", "paused", "offloading", "offloaded", "weights_loaded", "ready"]
 
 
 @dataclass(frozen=True)
@@ -35,16 +41,12 @@ class CrossWeightUpdateRolloutConfig:
                 raise ValueError(f"CrossWeightUpdateRolloutConfig.{name} must be positive")
 
 
-@dataclass(frozen=True)
+@dataclass
 class RequestBarrier:
-    """Fixed entrypoint snapshot that a pause sealed.
-
-    Args:
-        epoch (int): Monotonic admission epoch.
-        endpoints (tuple[str, ...]): SessionServer URLs captured under the freeze.
-        servers (tuple[Any, ...]): SessionServer actor handles for the same endpoints.
-    """
+    """Frozen worker cohort and the lifecycle of one sealed rollout epoch."""
 
     epoch: int
-    endpoints: tuple[str, ...]
+    workers: tuple[WorkerSnapshot, ...]
     servers: tuple[Any, ...]
+    phase: RequestBarrierPhase = "sealing"
+    pending_backend: bool = False
