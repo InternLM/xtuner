@@ -4,10 +4,17 @@ import torch
 from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import llm_grid, num_image_tokens
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
 from xtuner.v1.utils.pad import pad_to_max_length
 
-from .data_item import DataItem, Glm53VLDataItem, InternS1DataItem, QwenVL3DataItem
+from .data_item import (
+    DataItem,
+    DeepseekV41VLDataItem,
+    Glm53VLDataItem,
+    InternS1DataItem,
+    QwenVL3DataItem,
+)
 
 
 logger = get_logger()
@@ -436,6 +443,128 @@ def glm53_vl_sft_collator(
         seq_ctx.image_grid_thw = image_grid_thw
         seq_ctx.pixel_values_videos = pixel_values_videos  # type: ignore
         seq_ctx.video_grid_thw = video_grid_thw
+        seq_ctx.mm_token_type_ids = mm_token_type_ids
+        seq_ctx.num_img_tokens = num_img_tokens
+
+        ret.append(
+            {
+                "seq_ctx": seq_ctx,
+                "shifted_labels": shifted_labels,
+            }
+        )
+
+    return ret
+
+
+def _deepseek_v41_span_tokens(data: DeepseekV41VLDataItem, downsample_ratio: int) -> int:
+    """Tokens the images of one DeepSeek-V4.1 item take in the text."""
+    if "image_grid_thw" not in data:
+        return 0
+    return sum(
+        num_image_tokens(*llm_grid(rows, cols, downsample_ratio)) for _, rows, cols in data["image_grid_thw"].tolist()
+    )
+
+
+def deepseek_v41_vl_sft_collator(
+    instances: list[list[DeepseekV41VLDataItem]],
+    pack_max_length: int,
+    padding_token_idx: int,
+    image_token_id: int,
+    downsample_ratio: int,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+    media_dtype: torch.dtype = torch.bfloat16,
+) -> list[ColateItem]:
+    """Collate DeepSeek-V4.1 packs into text contexts and concatenated image
+    patches.
+
+    Args:
+        instances (list[list[DeepseekV41VLDataItem]]): Tokenized items, one inner list per pack.
+        pack_max_length (int): Maximum packed token length.
+        padding_token_idx (int): Padding token id for ``input_ids``.
+        image_token_id (int): Image token id, re-checked against the patch grids after pack-level
+            truncation.
+        downsample_ratio (int): Patch square edge the aligner merges into one token; it turns the
+            patch grids into the lengths of the image spans.
+        pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
+        pad_chunk_size (int): Padding granularity when ``pack_to_max_length`` is off.
+        media_dtype (torch.dtype): Transport dtype of the image patches, applied before the pack-level
+            concat (worker side, pre-IPC). Keep it equal to the vision tower's parameter dtype
+            (bf16 by default).
+
+    Returns:
+        list[ColateItem]: One ``{"seq_ctx", "shifted_labels"}`` dict per pack.
+    """
+    ret: list[ColateItem] = []
+    for instance in instances:
+        # An item whose placeholders do not match its patch grids would misplace the visual features
+        # at splice time. It is dropped with a warning before packing, so that one bad item does not
+        # halt training; the pack is padded to its length either way, which keeps the collective
+        # sequence of data parallelism in step.
+        kept_instance: list[DeepseekV41VLDataItem] = []
+        for data in instance:
+            placeholders = data["input_ids"].count(image_token_id)
+            expected = _deepseek_v41_span_tokens(data, downsample_ratio)
+            if placeholders != expected:
+                logger.warning(
+                    f"DeepSeek-V4.1 image placeholder count {placeholders} != expected {expected}; "
+                    f"discard sample (num_tokens={data.get('num_tokens')}) from this pack instead of "
+                    "halting training."
+                )
+                continue
+            kept_instance.append(data)
+        if not kept_instance:
+            # Every item of the pack was dropped: fall back to an item without loss. Raising here
+            # would let one bad sample halt training.
+            no_loss_placeholder: DeepseekV41VLDataItem = {
+                "input_ids": [padding_token_idx] * 2,
+                "labels": [IGNORE_INDEX] * 2,
+                "num_tokens": 2,
+                "num_imgs": [0],
+                "num_img_tokens": [0],
+                "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.long),
+            }
+            kept_instance = [no_loss_placeholder]
+        seq_ctx, shifted_labels, instance = build_text_ctx_labels(  # type: ignore
+            kept_instance,
+            pack_max_length,
+            padding_token_idx,
+            pack_to_max_length,
+            pad_chunk_size,
+        )
+
+        num_img_tokens: list[list[int]] = [data.get("num_img_tokens", [0]) for data in instance]
+        pixel_values = _reuse_single_or_cat(
+            [i["pixel_values"].to(media_dtype) for i in instance if "pixel_values" in i]
+        )
+        image_grid_thw = _reuse_single_or_cat([i["image_grid_thw"] for i in instance if "image_grid_thw" in i])
+
+        # The token types go through the same drop of the last token and the same padding as
+        # `input_ids`, and each item is cut to its own token length first: the single-oversized-item
+        # truncation in `build_text_ctx_labels` knows nothing about them.
+        mm_token_type_ids = torch.cat([i["mm_token_type_ids"][:, : len(i["input_ids"])] for i in instance], dim=-1)
+        mm_token_type_ids = mm_token_type_ids[:, :-1]
+        if seq_ctx.num_padding > 0:
+            mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)
+
+        assert seq_ctx.input_ids is not None, "input_ids should not be None"
+        assert mm_token_type_ids.shape[-1] == seq_ctx.input_ids.shape[-1], (
+            f"mm_token_type_ids length {mm_token_type_ids.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
+        )
+
+        # The items that were corrupt on arrival are gone, so a mismatch here means the pack-level
+        # truncation of `build_text_ctx_labels` cut through an image span: a packing bug, which must
+        # stay loud instead of silently training on half a span.
+        for data in instance:
+            placeholders = data["input_ids"].count(image_token_id)
+            expected = _deepseek_v41_span_tokens(data, downsample_ratio)
+            assert placeholders == expected, (
+                f"DeepSeek-V4.1 image placeholder count {placeholders} != expected {expected} after pack "
+                "truncation; pack_max_length is too small to hold this sample's image span."
+            )
+
+        seq_ctx.pixel_values = pixel_values  # type: ignore
+        seq_ctx.image_grid_thw = image_grid_thw
         seq_ctx.mm_token_type_ids = mm_token_type_ids
         seq_ctx.num_img_tokens = num_img_tokens
 
