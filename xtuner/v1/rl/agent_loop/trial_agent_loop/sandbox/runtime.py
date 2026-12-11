@@ -399,31 +399,42 @@ class SandboxRuntime:
             raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox release", errors)
         return cast(Failure | None, outcome)
 
-    async def install_harness(self, resource: ResourceHandle, *, stage: InstallStage) -> Failure | None:
-        """Apply the package mirror once, then the ordered install steps of one
-        stage."""
+    def _offline(self, resource: ResourceHandle) -> bool:
         entry = self._creates.get(resource.name)
         if entry is None:
             raise ValueError(f"unknown sandbox: {resource.name}")
         policy = entry.post_start_network_policy or entry.network_policy
-        offline = policy is not None and policy.default_action == "deny"
-        if stage == "before_prepare" and resource.id not in self._mirrored:
-            mirrored = await run_package_mirror(
-                self.client,
-                resource,
-                self.sandbox_cfg.pkg_mirror,
-                offline=offline,
-                request_timeout=self.budgets.request,
-            )
-            if isinstance(mirrored, Failure):
-                return mirrored
-            self._mirrored.add(resource.id)
+        return policy is not None and policy.default_action == "deny"
+
+    async def apply_package_mirror(self, resource: ResourceHandle) -> Failure | None:
+        """Apply the optional package mirror once per sandbox, before prepare.
+
+        Every box (agent, service, verifier) may need pip/apt mirrors; only the agent box ever receives
+        HarnessSpec.install.
+        """
+        if resource.id in self._mirrored:
+            return None
+        mirrored = await run_package_mirror(
+            self.client,
+            resource,
+            self.sandbox_cfg.pkg_mirror,
+            offline=self._offline(resource),
+            request_timeout=self.budgets.request,
+        )
+        if isinstance(mirrored, Failure):
+            return mirrored
+        self._mirrored.add(resource.id)
+        return None
+
+    async def install_harness(self, resource: ResourceHandle, *, stage: InstallStage) -> Failure | None:
+        """Run the ordered HarnessSpec.install steps of one stage on the agent
+        box."""
         return await run_harness_install(
             self.client,
             resource,
             self.harness,
             stage=stage,
-            offline=offline,
+            offline=self._offline(resource),
             request_timeout=self.budgets.request,
         )
 
@@ -447,7 +458,7 @@ class SandboxRuntime:
         if artifact.get("kind", "file") != "file":
             return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
         return await self.client.upload(
-            resource, artifact.get("dest", artifact["source"]), payload, timeout=self.budgets.request
+            resource, artifact.get("dest") or artifact["source"], payload, timeout=self.budgets.request
         )
 
     async def _release_one(self, entry: _CreateEntry) -> Failure | None:

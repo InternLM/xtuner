@@ -227,16 +227,19 @@ class NativeJob(Job):
         """
         if self.terminal or self._launch is None:
             return None
+        inner_err = None
         if self.resource.compose is not None:
-            killed = await kill_inner_pgid(
+            inner_err = await kill_inner_pgid(
                 self.client,
                 self.resource,
                 self.resource.compose,
                 self.pgid_file or f"{self.directory}/worker.pgid",
                 timeout=min(timeout, 10.0),
             )
-            if isinstance(killed, Failure):
-                return killed
+        outer_err = await self._stop_outer(timeout)
+        return outer_err or inner_err
+
+    async def _stop_outer(self, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
                 if self.command_id is None:

@@ -13,7 +13,7 @@ from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 from typing_extensions import NotRequired, TypedDict
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, SerializedResourceSpec, TrialContext
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, SerializedResourceSpec
 
 
 GatewayCluster: TypeAlias = Literal["pbox", "hbox", "dbox"]
@@ -126,13 +126,6 @@ class SandboxRuntimeConfig(BaseModel):
         if self.tool_user is not None:
             return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": f"/home/{self.tool_user}", "LANG": "C.UTF-8"}
         return {}
-
-    def build(self, ctx: TrialContext, *, default_resources: ResourceSpec):
-        # 运行期动态加载，保持 types 不反向静态依赖 SandboxRuntime（jobs 的 owner 边界）。
-        from importlib import import_module
-
-        runtime = import_module("xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime")
-        return runtime.SandboxRuntime(self, ctx, default_resources)
 
 
 OptsT = TypeVar("OptsT", bound=Mapping[str, object])

@@ -118,7 +118,8 @@ async def kill_inner_pgid(
         f"[ ! -f {shlex.quote(pgid_file)} ] && exit 0; pgid=$(cat {shlex.quote(pgid_file)}); "
         "kill -TERM -- -$pgid 2>/dev/null || true; "
         "for i in $(seq 1 20); do kill -0 -- -$pgid 2>/dev/null || exit 0; sleep 0.1; done; "
-        "kill -KILL -- -$pgid 2>/dev/null || true; ! kill -0 -- -$pgid 2>/dev/null"
+        "kill -KILL -- -$pgid 2>/dev/null || true; "
+        "for j in $(seq 1 10); do kill -0 -- -$pgid 2>/dev/null || exit 0; sleep 0.1; done; exit 1"
     )
     result = await client.exec(outer, wrap_inner_exec(target, script, cwd="/tmp"), cwd="/", timeout=timeout)
     if isinstance(result, Failure):
@@ -169,33 +170,35 @@ def _strip_cpu_limits(bundle: Path, files: list[str], scratch: Path) -> Path:
     root.mkdir()
     with tarfile.open(bundle, "r:gz") as archive:
         archive.extractall(root, filter="data")
-    changed = False
+    any_changed = False
     for relative in files:
         path = root / relative
         if path.suffix not in {".yaml", ".yml"} or not path.is_file():
             continue
         document = yaml.safe_load(path.read_text()) or {}
+        file_changed = False
         for service in (document.get("services") or {}).values():
             if not isinstance(service, dict):
                 continue
             for key in _SERVICE_CPU_KEYS:
-                changed |= service.pop(key, None) is not None
+                file_changed |= service.pop(key, None) is not None
             deploy = service.get("deploy")
             resources = deploy.get("resources") if isinstance(deploy, dict) else None
             if isinstance(resources, dict):
                 for section in ("limits", "reservations"):
                     limits = resources.get(section)
                     if isinstance(limits, dict) and limits.pop("cpus", None) is not None:
-                        changed = True
+                        file_changed = True
                         if not limits:
                             resources.pop(section, None)
                 if not resources and isinstance(deploy, dict):
                     deploy.pop("resources", None)
             if isinstance(deploy, dict) and not deploy:
                 service.pop("deploy")
-        if changed:
+        if file_changed:
             path.write_text(yaml.safe_dump(document, sort_keys=False))
-    if not changed:
+            any_changed = True
+    if not any_changed:
         return bundle
     rewritten = scratch / "compose.tar.gz"
     # tar 根目录逐项写入，避免把 scratch 临时父目录带进归档。
@@ -280,9 +283,9 @@ async def _bring_up_with_private_auth(
     spec: ComposeSpecInput,
     runtime_config: SandboxRuntimeConfig,
 ) -> Failure | None:
-    if isinstance(err := await _login_private_registries(client, outer, runtime_config), Failure):
-        return err
     try:
+        if isinstance(err := await _login_private_registries(client, outer, runtime_config), Failure):
+            return err
         return await _run_compose_up_with_retry(client, outer, target, spec)
     finally:
         await _logout_private_registries(client, outer, runtime_config)
@@ -353,16 +356,30 @@ async def _login_private_registries(
     if not runtime_config.private_registries:
         return None
     username, password = _read_registry_credentials(runtime_config.registry_credential_file)
-    for registry in runtime_config.private_registries:
-        command = (
-            f"printf %s {shlex.quote(password)} | "
-            f"docker login {shlex.quote(registry)} -u {shlex.quote(username)} --password-stdin"
-        )
+    credential = f"/tmp/xt-registry-{uuid4().hex}"
+    uploaded = await client.upload(outer, credential, password.encode(), timeout=30.0)
+    if isinstance(uploaded, Failure):
+        return uploaded
+    try:
         if isinstance(
-            err := await _exec_ok(client, outer, command, code="REGISTRY_LOGIN_FAILED", timeout=60.0), Failure
+            chmod := await _exec_ok(
+                client, outer, f"chmod 600 {shlex.quote(credential)}", code="REGISTRY_LOGIN_FAILED", timeout=30.0
+            ),
+            Failure,
         ):
-            return err
-    return None
+            return chmod
+        for registry in runtime_config.private_registries:
+            command = (
+                f"docker login {shlex.quote(registry)} -u {shlex.quote(username)} "
+                f"--password-stdin < {shlex.quote(credential)}"
+            )
+            if isinstance(
+                err := await _exec_ok(client, outer, command, code="REGISTRY_LOGIN_FAILED", timeout=60.0), Failure
+            ):
+                return err
+        return None
+    finally:
+        await client.exec(outer, f"rm -f {shlex.quote(credential)}", cwd="/", timeout=10.0)
 
 
 async def _logout_private_registries(
@@ -422,43 +439,85 @@ class ComposeAwareClient:
         working_dir = result.stdout.strip().splitlines()[0] if result.stdout.strip() else "/"
         return working_dir if working_dir.startswith("/") else "/"
 
-    async def upload(self, handle: ResourceHandle, path: str, content: bytes, *, timeout: float) -> Failure | None:
+    async def _service_container(self, handle: ResourceHandle, service: str, *, timeout: float) -> str | Failure:
+        assert handle.compose is not None
+        if service == handle.compose.service:
+            return handle.compose.container_id
+        result = await self.inner.exec(
+            handle,
+            shlex.join([*compose_prefix(handle.compose), "ps", "-q", service]),
+            cwd="/",
+            timeout=timeout,
+        )
+        if isinstance(result, Failure):
+            return result
+        cid = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+        return cid or Failure("ARTIFACT_SERVICE_MISSING", "artifact", service)
+
+    async def upload(
+        self,
+        handle: ResourceHandle,
+        path: str,
+        content: bytes,
+        *,
+        timeout: float,
+        service: str | None = None,
+    ) -> Failure | None:
         if handle.compose is None:
             return await self.inner.upload(handle, path, content, timeout=timeout)
+        if service is None or service == handle.compose.service:
+            cid: str | Failure = handle.compose.container_id
+        else:
+            cid = await self._service_container(handle, service, timeout=timeout)
+        if isinstance(cid, Failure):
+            return cid
         stage = f"/tmp/xt-up-{uuid4().hex}"
         if isinstance(up := await self.inner.upload(handle, stage, content, timeout=timeout), Failure):
             return up
         try:
             parent = str(PurePosixPath(path).parent)
             command = (
-                f"{wrap_inner_exec(handle.compose, f'mkdir -p {shlex.quote(parent)}', cwd='/')} && "
-                f"docker cp {shlex.quote(stage)} {shlex.quote(f'{handle.compose.container_id}:{path}')}"
+                f"{wrap_inner_exec(handle.compose, f'mkdir -p {shlex.quote(parent)}', cwd='/', service=service)} && "
+                f"docker cp {shlex.quote(stage)} {shlex.quote(f'{cid}:{path}')}"
             )
             return await _exec_ok(self.inner, handle, command, code="UPLOAD_FAILED", phase="upload", timeout=timeout)
         finally:
             await self.inner.exec(handle, f"rm -f {shlex.quote(stage)}", cwd="/", timeout=10.0)
 
-    async def download(self, handle: ResourceHandle, path: str, *, timeout: float) -> bytes | None | Failure:
+    async def download(
+        self, handle: ResourceHandle, path: str, *, timeout: float, service: str | None = None
+    ) -> bytes | None | Failure:
         if handle.compose is None:
             return await self.inner.download(handle, path, timeout=timeout)
         if path.startswith(SELF_BOUND_LOG_PREFIXES):
             return await self.inner.download(handle, path, timeout=timeout)
+        if service is None or service == handle.compose.service:
+            cid: str | Failure = handle.compose.container_id
+        else:
+            cid = await self._service_container(handle, service, timeout=timeout)
+        if isinstance(cid, Failure):
+            return cid
+        check = f"test -e {shlex.quote(path)}"
+        if service is not None and service != handle.compose.service:
+            exists = await self.inner.exec(
+                handle, wrap_inner_exec(handle.compose, check, cwd=None, service=service), cwd="/", timeout=timeout
+            )
+        else:
+            exists = await self.exec(handle, check, cwd=None, timeout=timeout)
+        if isinstance(exists, Failure) or exists.return_code != 0:
+            return None
         stage = f"/tmp/xt-dl-{uuid4().hex}"
         try:
             result = await self.inner.exec(
                 handle,
-                f"docker cp {shlex.quote(f'{handle.compose.container_id}:{path}')} {shlex.quote(stage)}",
+                f"docker cp {shlex.quote(f'{cid}:{path}')} {shlex.quote(stage)}",
                 cwd="/",
                 timeout=timeout,
             )
             if isinstance(result, Failure):
                 return result
             if result.return_code != 0:
-                return (
-                    None
-                    if ("No such container:path" in result.stderr or "Could not find" in result.stderr)
-                    else Failure("DOWNLOAD_FAILED", "download", result.stderr[-500:])
-                )
+                return Failure("DOWNLOAD_FAILED", "download", result.stderr[-500:])
             return await self.inner.download(handle, stage, timeout=timeout)
         finally:
             await self.inner.exec(handle, f"rm -f {shlex.quote(stage)}", cwd="/", timeout=10.0)
@@ -468,28 +527,58 @@ class ComposeAwareClient:
     ) -> tuple[bytes, str] | Failure:
         kind = artifact.get("kind", "file")
         source = artifact["source"]
+        service = artifact.get("service", "main")
         if kind == "file":
-            payload = await self.download(handle, source, timeout=timeout)
+            payload = await self.download(handle, source, timeout=timeout, service=service)
             if isinstance(payload, Failure):
                 return payload
             if payload is None:
                 return Failure("ARTIFACT_MISSING", "artifact", source)
             return payload, "file"
-        service = artifact.get("service", "main")
-        tar_path = f"/tmp/xt-art-{uuid4().hex}.tar.gz"
-        script = f"tar -czf {shlex.quote(tar_path)} -C {shlex.quote(source)} ."
-        if handle.compose is None:
-            result = await self.inner.exec(handle, script, cwd="/", timeout=timeout)
-        else:
-            result = await self.inner.exec(
-                handle, wrap_inner_exec(handle.compose, script, cwd="/", service=service), cwd="/", timeout=timeout
-            )
-        if isinstance(result, Failure):
-            return result
-        if result.return_code != 0:
-            return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", result.stderr[-500:])
-        payload = await self.inner.download(handle, tar_path, timeout=timeout)
-        await self.inner.exec(handle, f"rm -f {shlex.quote(tar_path)}", cwd="/", timeout=10.0)
+        inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
+        outer_stage = f"/tmp/xt-art-out-{uuid4().hex}.tar.gz"
+        cid: str | None = None
+        if handle.compose is not None:
+            resolved = await self._service_container(handle, service, timeout=timeout)
+            if isinstance(resolved, Failure):
+                return resolved
+            cid = resolved
+        script = f"tar -czf {shlex.quote(inner_tar)} -C {shlex.quote(source)} ."
+        try:
+            if handle.compose is None:
+                result = await self.inner.exec(handle, script, cwd="/", timeout=timeout)
+            else:
+                result = await self.inner.exec(
+                    handle, wrap_inner_exec(handle.compose, script, cwd="/", service=service), cwd="/", timeout=timeout
+                )
+            if isinstance(result, Failure):
+                return result
+            if result.return_code != 0:
+                return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", result.stderr[-500:])
+            if cid is None:
+                payload = await self.inner.download(handle, inner_tar, timeout=timeout)
+            else:
+                copied = await self.inner.exec(
+                    handle,
+                    f"docker cp {shlex.quote(f'{cid}:{inner_tar}')} {shlex.quote(outer_stage)}",
+                    cwd="/",
+                    timeout=timeout,
+                )
+                if isinstance(copied, Failure) or copied.return_code != 0:
+                    detail = copied if isinstance(copied, Failure) else copied.stderr[-500:]
+                    return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", str(detail))
+                payload = await self.inner.download(handle, outer_stage, timeout=timeout)
+        finally:
+            if handle.compose is not None:
+                await self.inner.exec(
+                    handle,
+                    wrap_inner_exec(handle.compose, f"rm -f {shlex.quote(inner_tar)}", cwd="/", service=service),
+                    cwd="/",
+                    timeout=10.0,
+                )
+                await self.inner.exec(handle, f"rm -f {shlex.quote(outer_stage)}", cwd="/", timeout=10.0)
+            else:
+                await self.inner.exec(handle, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0)
         if isinstance(payload, Failure):
             return payload
         if payload is None:
@@ -500,23 +589,48 @@ class ComposeAwareClient:
         self, handle: ResourceHandle, artifact: ArtifactTransfer, payload: bytes, *, timeout: float
     ) -> Failure | None:
         kind = artifact.get("kind", "file")
-        dest = artifact.get("dest", artifact["source"])
-        if kind == "file":
-            return await self.upload(handle, dest, payload, timeout=timeout)
-        tar_path = f"/tmp/xt-art-{uuid4().hex}.tar.gz"
-        if isinstance(up := await self.inner.upload(handle, tar_path, payload, timeout=timeout), Failure):
-            return up
-        script = (
-            f"mkdir -p {shlex.quote(dest)} && tar -xzf {shlex.quote(tar_path)} -C {shlex.quote(dest)} && "
-            f"rm -f {shlex.quote(tar_path)}"
-        )
+        dest = artifact.get("dest") or artifact["source"]
         service = artifact.get("service", "main")
+        if kind == "file":
+            return await self.upload(handle, dest, payload, timeout=timeout, service=service)
+        inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
+        outer_stage = f"/tmp/xt-art-out-{uuid4().hex}.tar.gz"
+        script = f"mkdir -p {shlex.quote(dest)} && tar -xzf {shlex.quote(inner_tar)} -C {shlex.quote(dest)}"
         if handle.compose is None:
-            result = await self.inner.exec(handle, script, cwd="/", timeout=timeout)
+            if isinstance(up := await self.inner.upload(handle, inner_tar, payload, timeout=timeout), Failure):
+                return up
+            try:
+                result = await self.inner.exec(handle, script, cwd="/", timeout=timeout)
+            finally:
+                await self.inner.exec(handle, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0)
         else:
-            result = await self.inner.exec(
-                handle, wrap_inner_exec(handle.compose, script, cwd="/", service=service), cwd="/", timeout=timeout
-            )
+            cid = await self._service_container(handle, service, timeout=timeout)
+            if isinstance(cid, Failure):
+                return cid
+            if isinstance(up := await self.inner.upload(handle, outer_stage, payload, timeout=timeout), Failure):
+                return up
+            try:
+                copied = await self.inner.exec(
+                    handle,
+                    f"docker cp {shlex.quote(outer_stage)} {shlex.quote(f'{cid}:{inner_tar}')}",
+                    cwd="/",
+                    timeout=timeout,
+                )
+                if isinstance(copied, Failure):
+                    return copied
+                if copied.return_code != 0:
+                    return Failure("ARTIFACT_RESTORE_FAILED", "artifact", copied.stderr[-500:])
+                result = await self.inner.exec(
+                    handle, wrap_inner_exec(handle.compose, script, cwd="/", service=service), cwd="/", timeout=timeout
+                )
+            finally:
+                await self.inner.exec(
+                    handle,
+                    wrap_inner_exec(handle.compose, f"rm -f {shlex.quote(inner_tar)}", cwd="/", service=service),
+                    cwd="/",
+                    timeout=10.0,
+                )
+                await self.inner.exec(handle, f"rm -f {shlex.quote(outer_stage)}", cwd="/", timeout=10.0)
         if isinstance(result, Failure):
             return result
         return (
@@ -554,11 +668,14 @@ def wrap_inner_exec(target: ComposeTarget, command: str, *, cwd: str | None, ser
 
 
 def wrap_inner_job_command(target: ComposeTarget, inner_cmd: str, *, cwd: str, pgid_file: str) -> str:
-    body = f"mkdir -p {shlex.quote(str(PurePosixPath(pgid_file).parent))} && exec setsid /bin/sh -c " + shlex.quote(
+    inner = (
         f"printf '%s' $$ > {shlex.quote(pgid_file + '.tmp')} && "
         f"mv {shlex.quote(pgid_file + '.tmp')} {shlex.quote(pgid_file)} && "
         f"exec /bin/sh -c {shlex.quote(inner_cmd)}"
     )
+    # docker compose exec 启动的 sh 已是会话首进程；exec setsid 会 fork 后立即退出并返回 rc=0。
+    # 子 shell 内 pid != pgid，setsid 直接 setsid()+exec，父 sh 等其退出并透传真实退出码。
+    body = f"mkdir -p {shlex.quote(str(PurePosixPath(pgid_file).parent))} && (setsid /bin/sh -c {shlex.quote(inner)})"
     return wrap_inner_exec(target, body, cwd=cwd)
 
 

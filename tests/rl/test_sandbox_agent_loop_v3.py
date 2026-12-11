@@ -669,3 +669,23 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                 ray.kill(worker, no_restart=True)
 
     asyncio.run(scenario())
+
+
+def test_export_session_forwards_require_routed_experts():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import TrialAgentLoop
+
+    loop = TrialAgentLoop.__new__(TrialAgentLoop)
+    loop.require_routed_experts = True
+    loop.config = SimpleNamespace(mode="train", train_on_timeout=False, enable_last_assistant_rollback=False)
+    remote = AsyncMock(return_value=[])
+    loop.trace_store = SimpleNamespace(export_session=SimpleNamespace(remote=remote))
+    ctx = SimpleNamespace(session_id="sid")
+    session = SimpleNamespace(stats=None, confirmed_sid=None)
+
+    result = asyncio.run(loop._export_trace_session(TrialResult(0.0, observed_request_ids=[]), ctx, session))
+    assert result == []
+    assert remote.await_args.kwargs["require_routed_experts"] is True

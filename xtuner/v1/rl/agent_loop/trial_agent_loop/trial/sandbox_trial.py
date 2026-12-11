@@ -110,7 +110,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
     async def run(self) -> TrialResult | Failure:
         ctx = self.ctx
         attempt_resources: ResourceSpec = self.cfg.resolve_task_resources(ctx.task.resources)
-        sandbox_runtime = self.cfg.runtime.build(ctx, default_resources=attempt_resources)
+        sandbox_runtime = SandboxRuntime(self.cfg.runtime, ctx, attempt_resources)
         async with sandbox_runtime:
             try:
                 outcome = await self.run_task(ctx.task, sandbox_runtime)
@@ -149,9 +149,12 @@ class SandboxTrial(Trial, Generic[OptsT]):
             )
             if isinstance(handle, Failure):
                 return handle
-            installed = await rt.install_harness(handle, stage="before_prepare")
-            if isinstance(installed, Failure):
-                return installed
+            if isinstance(err := await rt.apply_package_mirror(handle), Failure):
+                return err
+            if include_harness_mounts:
+                installed = await rt.install_harness(handle, stage="before_prepare")
+                if isinstance(installed, Failure):
+                    return installed
             ws = None
             if name in self._spec.prepare:
                 prep = self._spec.prepare[name]

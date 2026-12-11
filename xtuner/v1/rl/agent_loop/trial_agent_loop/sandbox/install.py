@@ -76,9 +76,9 @@ async def run_harness_install(
     request_timeout: float,
 ) -> Failure | None:
     """Execute the install steps of one stage in declaration order."""
+    if harness.install_stage != stage:
+        return None
     for step in harness.install:
-        if harness.install_stage != stage:
-            continue
         if isinstance(step, ma.MountInstall):
             if step.check_path is not None:
                 checked = await client.exec(handle, f"test -e {shlex.quote(step.check_path)}", cwd="/", timeout=30.0)
