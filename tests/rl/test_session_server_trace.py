@@ -43,6 +43,29 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(forwarded["return_logprob"])
         self.assertEqual(request["messages"], [{"role": "user", "content": "Run pwd"}])
 
+    async def test_raw_anthropic_tokens_strip_output_config(self):
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = Mock()
+        server.tokenizer.apply_chat_template.return_value = "rendered tool prompt"
+        server.tokenizer.encode.return_value = [11, 12, 13]
+        server.stop_word = "<eos>"
+        server.enable_return_routed_experts = True
+        server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        request = {
+            "model": "test-model",
+            "session_id": "output-config-session",
+            "system": "Use the provided tools.",
+            "messages": [{"role": "user", "content": "Run pwd"}],
+            "output_config": {"effort": "high"},
+            "max_tokens": 128,
+        }
+        forwarded = await server.on_request(request, session_server_module.FMT_ANTHROPIC)
+        self.assertEqual(forwarded["input_ids"], [11, 12, 13])
+        self.assertEqual(forwarded["messages"], [])
+        # LMDeploy main (#5261) rejects output_config.effort with raw input_ids.
+        self.assertNotIn("output_config", forwarded)
+        self.assertEqual(request["output_config"], {"effort": "high"})
+
     async def test_routed_experts_flag_follows_engine_configuration(self):
         request = {
             "model": "test-model",

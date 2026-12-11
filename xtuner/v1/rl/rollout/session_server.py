@@ -600,6 +600,10 @@ class SessionServer:
             # tool calls, even though their prompt is already in input_ids.
             worker_req["messages"] = []
             worker_req.pop("system", None)
+            # LMDeploy main (#5261) rejects output_config.effort coexisting
+            # with raw input_ids; raw input_ids already carry the rendered
+            # chat template, so output_config must not reach the worker.
+            worker_req.pop("output_config", None)
         else:
             worker_req["messages"] = []
 
