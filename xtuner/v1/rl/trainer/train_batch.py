@@ -497,6 +497,8 @@ def get_train_seq_ctx(
     Returns:
         SequenceContext: The CPU sequence context of the sample.
     """
+    if prompt_length is not None and not 0 <= prompt_length <= input_ids.size(-1):
+        raise ValueError(f"prompt_length {prompt_length} is outside training sequence length {input_ids.size(-1)}")
     seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
     position_ids_t = _to_cpu_tensor(position_ids, dtype=torch.long)
     if position_ids_t is not None and len(position_ids_t.shape) == 3:
