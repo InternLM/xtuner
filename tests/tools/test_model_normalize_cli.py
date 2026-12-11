@@ -312,3 +312,176 @@ def test_qwen_fp8_rounding_and_scale_storage(tmp_path):
     assert written[key + "_scale_inv"].dtype == torch.bfloat16
     assert torch.equal(written[key + "_scale_inv"], scale.bfloat16().cpu())
     assert written[norm_key].dtype == torch.bfloat16
+
+
+def test_fp8_rounding_options_default_to_rtn():
+    from xtuner.tools.model_normalize.cli import build_parser
+
+    parser = build_parser()
+    argv = ["to-fp8", "--source", "source", "--output", "output", "--reference", "reference"]
+    defaults = parser.parse_args(argv)
+    assert defaults.rounding == "rtn"
+    assert defaults.sr_seed == 0
+
+    sr_args = parser.parse_args(argv + ["--rounding", "sr", "--sr-seed", "42"])
+    assert sr_args.rounding == "sr"
+    assert sr_args.sr_seed == 42
+
+
+@pytest.mark.parametrize("float8_dtype_name", ["float8_e4m3fn", "float8_e4m3fnuz"])
+def test_fp8_sr_picks_adjacent_grid_values_and_preserves_exact_grid(float8_dtype_name):
+    torch = pytest.importorskip("torch")
+    from xtuner.tools.model_normalize.fp8 import _fp8_neighbor_luts_cpu, _to_fp8_stochastic
+
+    float8_dtype = getattr(torch, float8_dtype_name)
+    max_val = torch.finfo(float8_dtype).max
+    # Mix exact grid points (0, -0, +/-max, subnormal, normal) and off-grid values.
+    exact = torch.tensor(
+        [0.0, -0.0, 1.0, -1.0, 2.5, -16.0, max_val, -max_val],
+        dtype=torch.float32,
+    ).to(float8_dtype)
+    exact_f32 = exact.float()
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    exact_out = _to_fp8_stochastic(exact_f32.repeat(128), float8_dtype, generator=gen)
+    assert torch.equal(exact_out.float(), exact_f32.repeat(128))
+    assert torch.isfinite(exact_out.float()).all()
+
+    # Off-grid values across subnormal, normal, negative, and clamped regions.
+    vals = torch.linspace(-max_val * 1.1, max_val * 1.1, 4096, dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(456)
+    sr_out = _to_fp8_stochastic(vals, float8_dtype, generator=gen)
+    assert torch.isfinite(sr_out.float()).all()
+
+    v_clamped = vals.clamp(min=-max_val, max=max_val)
+    q_rtn = v_clamped.to(float8_dtype)
+    q_val = q_rtn.float()
+    next_up, next_down = _fp8_neighbor_luts_cpu(float8_dtype)
+    u_rtn = q_rtn.view(torch.uint8).to(torch.int32)
+    u_alt = torch.where(
+        v_clamped > q_val,
+        next_up[u_rtn],
+        torch.where(v_clamped < q_val, next_down[u_rtn], q_rtn.view(torch.uint8)),
+    )
+    u_out = sr_out.view(torch.uint8)
+    assert ((u_out == q_rtn.view(torch.uint8)) | (u_out == u_alt)).all()
+
+
+def test_fp8_sr_preserves_small_delta_in_expectation():
+    torch = pytest.importorskip("torch")
+    from xtuner.tools.model_normalize.fp8 import per_block_quant_torch
+
+    # Construct a 128x128 block where all weights start on an exact FP8 grid
+    # point (1.0 when scale=1/448 -> 448.0 at [0,0], 16.0 elsewhere) and receive
+    # a tiny perturbation (0.1% of weight, far below the 6.25-12.5% e4m3 step).
+    base = torch.full((128, 128), 16.0, dtype=torch.float32)
+    base[0, 0] = 448.0
+    delta = torch.full((128, 128), 0.05, dtype=torch.float32)
+    delta[0, 0] = 0.0
+    perturbed = base + delta
+
+    rtn_q, rtn_s = per_block_quant_torch(perturbed, block_size=128, rounding="rtn")
+    # RTN snaps the entire interior back to 16.0, erasing the delta.
+    rtn_interior_mean = (rtn_q.float() * rtn_s)[1:, :].mean().item()
+    assert rtn_interior_mean == pytest.approx(16.0, abs=1e-6)
+
+    # SR preserves the small delta in expectation across the matrix.
+    sr_q, sr_s = per_block_quant_torch(perturbed, block_size=128, rounding="sr", seed=2026)
+    assert torch.equal(sr_s, rtn_s)
+    sr_interior_mean = (sr_q.float() * sr_s)[1:, :].mean().item()
+    # Expected value is 16.05; over 127*128=16,256 elements std is ~0.0025.
+    assert abs(sr_interior_mean - 16.05) < 0.015
+
+
+def test_fp8_sr_reproducibility_and_3d_support():
+    torch = pytest.importorskip("torch")
+    from xtuner.tools.model_normalize.fp8 import _sr_tensor_seed, per_block_quant_torch
+
+    assert _sr_tensor_seed("model.layers.0.mlp.up_proj.weight", 0) == _sr_tensor_seed(
+        "model.layers.0.mlp.up_proj.weight", 0
+    )
+    assert _sr_tensor_seed("model.layers.0.mlp.up_proj.weight", 0) != _sr_tensor_seed(
+        "model.layers.0.mlp.up_proj.weight", 1
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    w3d = torch.randn((2, 64, 64), generator=gen, dtype=torch.bfloat16)
+    q1, s1 = per_block_quant_torch(w3d, block_size=64, rounding="sr", seed=99)
+    q2, s2 = per_block_quant_torch(w3d, block_size=64, rounding="sr", seed=99)
+    q3, s3 = per_block_quant_torch(w3d, block_size=64, rounding="sr", seed=100)
+    assert torch.equal(q1.view(torch.uint8), q2.view(torch.uint8))
+    assert torch.equal(s1, s2)
+    assert torch.equal(s1, s3)
+    assert not torch.equal(q1.view(torch.uint8), q3.view(torch.uint8))
+
+    with pytest.raises(ValueError, match="Unsupported rounding mode"):
+        per_block_quant_torch(w3d, block_size=64, rounding="invalid")
+
+
+def test_fp8_sr_convert_end_to_end_cuda(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    if not torch.cuda.is_available():
+        pytest.skip("FP8 SR convert end-to-end test requires CUDA")
+    from safetensors.torch import load_file, save_file
+
+    from xtuner.tools.model_normalize.fp8 import convert
+
+    # Weights starting on an FP8 grid with a small perturbation so RTN snaps
+    # them back while SR flips a subset and preserves the delta in expectation.
+    base = torch.full((128, 128), 16.0, dtype=torch.bfloat16)
+    base[0, 0] = 448.0
+    # 0.125 is exact in BF16 at 16.0 (ULP=0.125), while E4M3FN ULP at 16.0 is 2.0.
+    delta = torch.full((128, 128), 0.125, dtype=torch.bfloat16)
+    delta[0, 0] = 0.0
+    weight = base + delta
+
+    source = tmp_path / "source"
+    source.mkdir()
+    key = "model.language_model.layers.0.mlp.up_proj.weight"
+    norm_key = "model.language_model.layers.0.linear_attn.norm.weight"
+    tensors = {key: weight, norm_key: torch.ones(128, dtype=torch.float32)}
+    save_file(tensors, source / "engine.safetensors")
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "engine.safetensors")})
+    )
+    (source / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    dtype_map = {key: "F8_E4M3", key + "_scale_inv": "BF16", norm_key: "BF16"}
+
+    out_rtn = tmp_path / "out_rtn"
+    out_sr_a = tmp_path / "out_sr_a"
+    out_sr_b = tmp_path / "out_sr_b"
+    out_sr_c = tmp_path / "out_sr_c"
+    for dst, mode, seed in [
+        (out_rtn, "rtn", 0),
+        (out_sr_a, "sr", 0),
+        (out_sr_b, "sr", 0),
+        (out_sr_c, "sr", 1),
+    ]:
+        convert(
+            source,
+            dst,
+            should_quantize=lambda name: name == key,
+            max_workers=1,
+            scale_compute_dtype=torch.float32,
+            dtype_map=dtype_map,
+            rounding=mode,
+            sr_seed=seed,
+        )
+
+    rtn = load_file(out_rtn / "engine.safetensors")
+    sr_a = load_file(out_sr_a / "engine.safetensors")
+    sr_b = load_file(out_sr_b / "engine.safetensors")
+    sr_c = load_file(out_sr_c / "engine.safetensors")
+
+    # Scales and unquantized tensors are identical between RTN and SR.
+    assert torch.equal(sr_a[key + "_scale_inv"], rtn[key + "_scale_inv"])
+    assert torch.equal(sr_a[norm_key], rtn[norm_key])
+    # Same sr_seed reproduces bit-for-bit; different sr_seed differs.
+    assert torch.equal(sr_a[key].view(torch.uint8), sr_b[key].view(torch.uint8))
+    assert not torch.equal(sr_a[key].view(torch.uint8), sr_c[key].view(torch.uint8))
+    # RTN snaps the interior to 16.0; SR preserves the +0.125 delta in expectation.
+    scale_f32 = rtn[key + "_scale_inv"].float()
+    rtn_mean = (rtn[key].float() * scale_f32)[1:, :].mean().item()
+    sr_mean = (sr_a[key].float() * scale_f32)[1:, :].mean().item()
+    assert rtn_mean == pytest.approx(16.0, abs=1e-4)
+    assert abs(sr_mean - 16.125) < 0.03

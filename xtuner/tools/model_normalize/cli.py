@@ -62,6 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="float64",
         help="precision used for amax / FP8_MAX before FP32 scaling; Qwen3.8-27B uses float32",
     )
+    fp8.add_argument(
+        "--rounding",
+        choices=["rtn", "sr"],
+        default="rtn",
+        help="FP8 rounding mode: round-to-nearest (rtn, default) or stochastic rounding (sr)",
+    )
+    fp8.add_argument(
+        "--sr-seed",
+        type=int,
+        default=0,
+        help="integer seed offset added to per-tensor crc32 when --rounding sr is used",
+    )
     fp8.set_defaults(handler=_run_fp8)
     return parser
 
@@ -177,7 +189,9 @@ def _reference_predicate(reference: Path):
 
 def _run_fp8(args: argparse.Namespace) -> None:
     try:
+        import safetensors  # noqa: F401
         import torch
+        import tqdm  # noqa: F401
 
         from .fp8 import convert
         from .heuristics import DEFAULT_QUANTIZE_PATTERNS, build_heuristic_predicate
@@ -210,6 +224,8 @@ def _run_fp8(args: argparse.Namespace) -> None:
     else:
         predicate = build_heuristic_predicate()
         print(f"[model_normalize] using heuristic policy ({len(DEFAULT_QUANTIZE_PATTERNS)} patterns)")
+    if args.rounding == "sr":
+        print(f"[model_normalize] using stochastic rounding (sr_seed={args.sr_seed})")
     with tempfile.TemporaryDirectory(prefix="model_normalize_fp8_", dir=args.output.parent) as tmp:
         staging = Path(tmp)
         convert(
@@ -221,6 +237,8 @@ def _run_fp8(args: argparse.Namespace) -> None:
             quantization_config=quantization_config,
             dtype_map=dtype_map,
             scale_compute_dtype=getattr(torch, args.scale_compute_dtype),
+            rounding=args.rounding,
+            sr_seed=args.sr_seed,
         )
         repack(staging, args.output, shard_size_bytes=int(args.shard_size_gb * 1024**3))
     _apply_base_model_assets(args.base_model_dir, args.output)

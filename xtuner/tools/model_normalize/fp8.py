@@ -21,17 +21,16 @@ CLI (multiple patterns, OR'd):
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import shutil
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Callable
 
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
-from tqdm import tqdm
 
 from .dtypes import align_tensor, alignable_dtype
 
@@ -42,6 +41,54 @@ FP8_TYPES = {
     torch.float8_e4m3fnuz,
     torch.float8_e5m2fnuz,
 }
+
+ROUNDING_MODES = ("rtn", "sr")
+
+
+def _sr_tensor_seed(tensor_name: str, sr_seed: int = 0) -> int:
+    """Derive a deterministic 32-bit seed from a tensor name and offset."""
+    return (zlib.crc32(tensor_name.encode("utf-8")) + int(sr_seed)) & 0xFFFFFFFF
+
+
+@functools.lru_cache(maxsize=None)
+def _fp8_neighbor_luts_cpu(float8_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build 256-entry uint8 lookup tables for adjacent finite FP8 values."""
+    codes = torch.arange(256, dtype=torch.uint8)
+    vals = codes.view(float8_dtype).float()
+
+    finite_entries: list[tuple[float, int]] = []
+    alt_zero_codes: list[int] = []
+    for code in range(256):
+        val = float(vals[code].item())
+        if not torch.isfinite(vals[code]):
+            continue
+        if val == 0.0 and code != 0:
+            alt_zero_codes.append(code)
+            continue
+        finite_entries.append((val, code))
+
+    finite_entries.sort(key=lambda item: item[0])
+    sorted_codes = [code for _, code in finite_entries]
+
+    next_up = torch.arange(256, dtype=torch.uint8)
+    next_down = torch.arange(256, dtype=torch.uint8)
+    last_idx = len(sorted_codes) - 1
+    for i, code in enumerate(sorted_codes):
+        next_up[code] = sorted_codes[min(i + 1, last_idx)]
+        next_down[code] = sorted_codes[max(i - 1, 0)]
+
+    for code in alt_zero_codes:
+        next_up[code] = next_up[0]
+        next_down[code] = next_down[0]
+
+    return next_up, next_down
+
+
+def _fp8_neighbor_luts(float8_dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    next_up, next_down = _fp8_neighbor_luts_cpu(float8_dtype)
+    if device.type == "cpu":
+        return next_up, next_down
+    return next_up.to(device=device), next_down.to(device=device)
 
 
 def convert(
@@ -55,6 +102,8 @@ def convert(
     quantization_config: dict | None = None,
     dtype_map: dict[str, str] | None = None,
     scale_compute_dtype: torch.dtype = torch.float64,
+    rounding: str = "rtn",
+    sr_seed: int = 0,
 ) -> None:
     """Quantize an HF safetensors checkpoint to FP8 in-place into ``target``.
 
@@ -82,7 +131,17 @@ def convert(
             ``*_scale_inv`` tensors control scale storage after quantization.
         scale_compute_dtype (torch.dtype): Precision for computing amax / FP8_MAX.
             Defaults to float64 for existing releases; Qwen3.8-27B uses float32.
+        rounding (str): FP8 rounding mode, ``"rtn"`` (round-to-nearest,
+            default) or ``"sr"`` (unbiased stochastic rounding).
+        sr_seed (int): Integer seed offset added to per-tensor crc32 when
+            ``rounding == "sr"``.
     """
+    if rounding not in ROUNDING_MODES:
+        raise ValueError(f"Unsupported rounding mode: {rounding!r} (expected one of {ROUNDING_MODES})")
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from tqdm import tqdm
+
     with open(source / "model.safetensors.index.json") as f:
         index = json.load(f)
 
@@ -139,11 +198,14 @@ def convert(
                 new_shard[key] = tensor
                 continue
 
+            tensor_seed = _sr_tensor_seed(key, sr_seed) if rounding == "sr" else None
             fp8_tensor, scale = per_block_quant_torch(
                 tensor.cuda(),
                 block_size=block_size,
                 float8_dtype=float8_dtype,
                 scale_compute_dtype=scale_compute_dtype,
+                rounding=rounding,
+                seed=tensor_seed,
             )
             scale_key = f"{key}_scale_inv"
             target_scale_dtype = alignable_dtype(dtype_map or {}, scale_key)
@@ -200,6 +262,8 @@ def per_block_quant_torch(
     block_size: int = 128,
     float8_dtype: torch.dtype = torch.float8_e4m3fn,
     scale_compute_dtype: torch.dtype = torch.float64,
+    rounding: str = "rtn",
+    seed: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-block FP8 quantization for 2D weights and 3D fused-expert weights.
 
@@ -214,19 +278,37 @@ def per_block_quant_torch(
         scale_compute_dtype (torch.dtype): float64 (default) or float32 division
             when computing scales. Stored scale precision is handled separately.
         float8_dtype (torch.dtype): Target FP8 dtype.
+        rounding (str): ``"rtn"`` (round-to-nearest, default) or ``"sr"``
+            (stochastic rounding between adjacent representable FP8 values).
+        seed (int | None): Optional deterministic seed for stochastic rounding.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: ``(fp8_tensor, scale_inv)``.
     """
     if scale_compute_dtype not in (torch.float32, torch.float64):
         raise ValueError("scale_compute_dtype must be torch.float32 or torch.float64")
+    if rounding not in ROUNDING_MODES:
+        raise ValueError(f"Unsupported rounding mode: {rounding!r} (expected one of {ROUNDING_MODES})")
+    generator: torch.Generator | None = None
+    if rounding == "sr" and seed is not None:
+        generator = torch.Generator(device=tensor.device)
+        generator.manual_seed(int(seed))
     if tensor.dim() == 2:
-        return _per_block_quant_2d(tensor, block_size, float8_dtype, scale_compute_dtype)
+        return _per_block_quant_2d(
+            tensor, block_size, float8_dtype, scale_compute_dtype, rounding=rounding, generator=generator
+        )
     if tensor.dim() == 3:
         fp8_slices: list[torch.Tensor] = []
         scale_slices: list[torch.Tensor] = []
         for expert_idx in range(tensor.shape[0]):
-            t, s = _per_block_quant_2d(tensor[expert_idx], block_size, float8_dtype, scale_compute_dtype)
+            t, s = _per_block_quant_2d(
+                tensor[expert_idx],
+                block_size,
+                float8_dtype,
+                scale_compute_dtype,
+                rounding=rounding,
+                generator=generator,
+            )
             fp8_slices.append(t)
             scale_slices.append(s)
         return torch.stack(fp8_slices, dim=0), torch.stack(scale_slices, dim=0)
@@ -234,7 +316,13 @@ def per_block_quant_torch(
 
 
 def _per_block_quant_2d(
-    tensor: torch.Tensor, block_size: int, float8_dtype: torch.dtype, scale_compute_dtype: torch.dtype
+    tensor: torch.Tensor,
+    block_size: int,
+    float8_dtype: torch.dtype,
+    scale_compute_dtype: torch.dtype,
+    *,
+    rounding: str = "rtn",
+    generator: torch.Generator | None = None,
 ):
     dim0, dim1 = tensor.shape
     tensor_pad = _pad_for_block(tensor, (0, 1), block_size)
@@ -247,7 +335,10 @@ def _per_block_quant_2d(
     amax = tensor_pad.abs().amax(-1, True).to(scale_compute_dtype)
     scales = (amax / torch.finfo(float8_dtype).max).to(torch.float32)
     tensor_pad_scaled = tensor_pad.float() / scales
-    fp8 = _to_fp8_saturated(tensor_pad_scaled, float8_dtype)
+    if rounding == "sr":
+        fp8 = _to_fp8_stochastic(tensor_pad_scaled, float8_dtype, generator=generator)
+    else:
+        fp8 = _to_fp8_saturated(tensor_pad_scaled, float8_dtype)
     fp8 = (
         fp8.view(dim0_pad // block_size, dim1_pad // block_size, block_size, block_size)
         .transpose(1, 2)
@@ -278,6 +369,37 @@ def _to_fp8_saturated(x: torch.Tensor, float8_dtype: torch.dtype) -> torch.Tenso
         raise ValueError(f"Unsupported float8_dtype: {float8_dtype}")
     max_value = torch.finfo(float8_dtype).max
     return x.clamp(min=-max_value, max=max_value).to(float8_dtype)
+
+
+def _to_fp8_stochastic(
+    x: torch.Tensor,
+    float8_dtype: torch.dtype,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    # Unbiased stochastic rounding between the two adjacent representable FP8
+    # values bracketing each clamped input. Exact grid values never flip.
+    if float8_dtype not in FP8_TYPES:
+        raise ValueError(f"Unsupported float8_dtype: {float8_dtype}")
+    max_value = torch.finfo(float8_dtype).max
+    v = x.clamp(min=-max_value, max=max_value).float()
+    q_rtn = v.to(float8_dtype)
+    q_val = q_rtn.float()
+    u_rtn = q_rtn.view(torch.uint8)
+
+    gt = v > q_val
+    lt = v < q_val
+    need_sr = gt | lt
+
+    next_up, next_down = _fp8_neighbor_luts(float8_dtype, v.device)
+    idx = u_rtn.to(torch.int32)
+    u_alt = torch.where(gt, next_up[idx], torch.where(lt, next_down[idx], u_rtn))
+    alt_val = u_alt.view(float8_dtype).float()
+
+    denom = (alt_val - q_val).abs().clamp_min(1e-38)
+    prob_alt = torch.where(need_sr, (v - q_val).abs() / denom, torch.zeros_like(v))
+    rand = torch.rand(v.shape, generator=generator, device=v.device, dtype=torch.float32)
+    flip = need_sr & (rand < prob_alt)
+    return torch.where(flip, u_alt, u_rtn).view(float8_dtype)
 
 
 def _copy_others(source: Path, target: Path) -> None:
@@ -319,6 +441,18 @@ def _get_args() -> argparse.Namespace:
         default=[],
         help="alternative to positional regex; can be repeated",
     )
+    parser.add_argument(
+        "--rounding",
+        choices=list(ROUNDING_MODES),
+        default="rtn",
+        help="FP8 rounding mode: round-to-nearest (rtn, default) or stochastic rounding (sr)",
+    )
+    parser.add_argument(
+        "--sr-seed",
+        type=int,
+        default=0,
+        help="integer seed offset added to per-tensor crc32 when --rounding sr is used",
+    )
     args = parser.parse_args()
     args.regex = list(args.regex) + list(args.pattern)
     if not args.regex:
@@ -329,7 +463,13 @@ def _get_args() -> argparse.Namespace:
 def main() -> None:
     args = _get_args()
     pattern = compile_union(args.regex)
-    convert(args.source, args.target, should_quantize=lambda k: pattern.search(k) is not None)
+    convert(
+        args.source,
+        args.target,
+        should_quantize=lambda k: pattern.search(k) is not None,
+        rounding=args.rounding,
+        sr_seed=args.sr_seed,
+    )
 
 
 if __name__ == "__main__":

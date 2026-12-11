@@ -46,6 +46,8 @@ if [[ "${MODE}" != bf16 ]]; then
     --output "${OUTPUT_ROOT}/hf_fp8" \
     --reference "${REFERENCE_DIR}" \
     --scale-compute-dtype float32 \
+    --rounding "${ROUNDING:-rtn}" \
+    --sr-seed "${SR_SEED:-0}" \
     --block-size "${BLOCK_SIZE:-128}" \
     --shard-size-gb "${SHARD_SIZE_GB}" \
     --max-save-workers "${MAX_SAVE_WORKERS:-4}" \

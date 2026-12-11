@@ -68,6 +68,16 @@ python -m xtuner.tools.model_normalize to-fp8 \
 FP8 conversion requires CUDA. Save workers are bounded so conversion and disk
 writes can overlap without submitting an unbounded number of shard writes.
 
+By default `to-fp8` uses round-to-nearest (`--rounding rtn`). Passing
+`--rounding sr` enables unbiased stochastic rounding between adjacent
+representable FP8 values while keeping the block scales, format, and
+`quantization_config` identical to RTN. Per-tensor seeds are derived
+deterministically from `crc32(tensor_name) + sr_seed` (configurable via
+`--sr-seed`, default `0`). Stochastic rounding is opt-in and intended for
+models fine-tuned with small weight updates from an FP8-grid base where RTN
+would snap updates back to the base grid; it is not a general replacement for
+native BF16 bases.
+
 ## Qwen3.8 27B
 
 `examples/run_qwen38_27b.sh {bf16|fp8|both}` provides an explicit-reference
@@ -90,7 +100,9 @@ existing products and does not fall back to heuristic quantization.
 
 FP8 requires both the reference index and config, without downloading its
 weights. `BLOCK_SIZE` defaults to 128 and must match the verified reference's
-square `weight_block_size`; `MAX_SAVE_WORKERS` defaults to 4. The existing
+square `weight_block_size`; `MAX_SAVE_WORKERS` defaults to 4; `ROUNDING`
+defaults to `rtn` (set `ROUNDING=sr` and optionally `SR_SEED` to enable
+stochastic rounding). The existing
 converter emits E4M3FN weights. This wrapper selects
 `--scale-compute-dtype float32`: scales are computed in FP32, weights are divided by the unrounded
 FP32 scales, and scales are then stored as BF16 using `DTYPE_MAP`. The wrapper loads the bundled Qwen3.8-27B FP8 dtype map by default. Set
