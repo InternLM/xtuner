@@ -151,7 +151,10 @@ def decode_generation_reply(
         if not isinstance(reply.get("id"), str) or not reply["id"]:
             raise ValueError("upstream response missing request id")
         return reply
-    except (httpx.HTTPStatusError, ValueError, TypeError, AttributeError) as exc:
+    except httpx.HTTPStatusError as exc:
+        body_preview = exc.response.text[:500] if exc.response is not None else ""
+        return Failure("MODEL_REQUEST_FAILED", "model", f"{exc} | body={body_preview}")
+    except (ValueError, TypeError, AttributeError) as exc:
         return Failure("MODEL_REQUEST_FAILED", "model", str(exc))
 
 
@@ -177,7 +180,9 @@ class SessionBridge:
         self.trace_carrier = allowed_w3c_headers(req.trace_carrier)
         headers = {}
         if req.model.api_key_file is not None:
-            headers["Authorization"] = "Bearer " + Path(req.model.api_key_file).read_text().strip()
+            api_key = Path(req.model.api_key_file).read_text().strip()
+            headers["Authorization"] = "Bearer " + api_key
+            headers["x-api-key"] = api_key
         self.http = httpx.AsyncClient(
             base_url=req.model.url.rstrip("/").removesuffix("/v1"), headers=headers, trust_env=False
         )
