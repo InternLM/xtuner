@@ -414,10 +414,6 @@ class AgentLoopManager:
         for task in self.task_runners:
             task.sampler.resume(task_checkpoint_path(checkpoint_path, task.task_name))
 
-        if self.cross_weight_update_rollout is not None and not manager_state["replay_buffer_saved"]:
-            raise RuntimeError(
-                "Cross-weight-update rollout requires a persisted replay buffer to restore completed groups"
-            )
         if manager_state["replay_buffer_saved"]:
             # replay buffer 恢复是 async I/O，不能在已有 event loop 中再次嵌套 asyncio_run。
             await self.replay_buffer.resume(checkpoint_path)
