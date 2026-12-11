@@ -509,16 +509,22 @@ class TestRolloutProxyManager(unittest.TestCase):
     _ROUTED_PROXY_URL = "http://routed-proxy"
     _ROUTED_PROXY_ADMIN_URL = "http://routed-proxy-admin"
 
-    def _build_manager(self):
+    def _build_manager(self, *, routed_proxy_url=_ROUTED_PROXY_URL, routed_proxy_admin_url=_ROUTED_PROXY_ADMIN_URL):
         config = SimpleNamespace(
             model_name="test-model",
-            routed_proxy_url=self._ROUTED_PROXY_URL,
-            routed_proxy_admin_url=self._ROUTED_PROXY_ADMIN_URL,
+            routed_proxy_url=routed_proxy_url,
+            routed_proxy_admin_url=routed_proxy_admin_url,
             worker_log_dir=None,
             cross_weight_update_rollout=None,
             session_affinity=False,
         )
         return RolloutProxyManager(config)
+
+    def test_missing_proxy_urls_raise_instead_of_falling_back_to_stale_domain(self):
+        with self.assertRaisesRegex(ValueError, r"routed_proxy_url \(e.g. from ROLLOUT_PROXY_URL\)"):
+            self._build_manager(routed_proxy_url="")
+        with self.assertRaisesRegex(ValueError, r"routed_proxy_admin_url \(e.g. from ROLLOUT_PROXY_ADMIN_URL\)"):
+            self._build_manager(routed_proxy_admin_url="")
 
     def test_replace_registered_session_urls_replaces_proxy_registrations(self):
         manager = self._build_manager()
