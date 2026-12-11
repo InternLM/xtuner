@@ -1,0 +1,72 @@
+"""Embedded image trace protocol helpers shared by SessionServer and TraceStore."""
+
+import hashlib
+import json
+
+
+def collect_image_data(messages: list[dict]) -> list[str]:
+    images = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("Training trace messages must be objects")
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                raise ValueError("Training trace content blocks must be objects")
+            if block.get("type") == "image_url":
+                image = block.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                # shortcut: traced sandbox images must be embedded; snapshot external URLs before adding URL support.
+                if not isinstance(url, str) or not url.startswith("data:image/"):
+                    raise ValueError("Training traces require embedded image data URIs")
+                images.append(url)
+            elif block.get("type") in {"image", "video", "video_url"}:
+                raise ValueError("Training traces require OpenAI image_url blocks (images only)")
+    return images
+
+
+def image_trace_metadata(messages: list[dict]) -> tuple[list[dict], list[str]]:
+    """Preserve transcript comparisons and include per-image options in the media identity."""
+    transcript, image_keys = [], []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("Training trace messages must be objects")
+        content = message.get("content")
+        if isinstance(content, list):
+            blocks = []
+            for block in content:
+                if not isinstance(block, dict):
+                    raise ValueError("Training trace content blocks must be objects")
+                if block.get("type") == "image_url":
+                    image = block.get("image_url")
+                    if not isinstance(image, dict):
+                        raise ValueError("Training trace image_url blocks must contain an image_url object")
+                    key = hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
+                    image_keys.append(key)
+                    block = {**block, "image_url": {**image, "url": f"sha256:{key}"}}
+                blocks.append(block)
+            message = {**message, "content": blocks}
+        transcript.append(message)
+    return transcript, image_keys
+
+
+def image_token_spans(prompt_ids: list[int], image_token_id: int, image_count: int) -> list[tuple[int, int]]:
+    spans = []
+    start = None
+    for index, token_id in enumerate(prompt_ids):
+        if token_id == image_token_id:
+            if start is None:
+                start = index
+        elif start is not None:
+            spans.append((start, index))
+            start = None
+    if start is not None:
+        spans.append((start, len(prompt_ids)))
+    # shortcut: one contiguous placeholder run per image, until the backend returns explicit image spans.
+    if len(spans) != image_count:
+        raise ValueError(
+            f"Cannot align native multimodal image token spans: found {len(spans)} spans for {image_count} images"
+        )
+    return spans
