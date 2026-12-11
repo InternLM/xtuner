@@ -87,7 +87,13 @@ class RolloutTeacherClient:
                 if not image_data:
                     logprob_start_len = len(prompt_ids) - 1
                 else:
-                    expanded_prompt_len = len(state.extra_fields["train_prompt_ids"])
+                    # Assembled trace samples (state.input_ids is set) already hold expanded
+                    # tokens up to scoring_start, even when Turn-0 is masked on later branches.
+                    expanded_prompt_len = (
+                        len(prompt_ids)
+                        if state.input_ids is not None
+                        else len(state.extra_fields["train_prompt_ids"])
+                    )
                     logprob_start_len = expanded_prompt_len - 1
             payload = self._construct_payload(
                 prompt_ids,

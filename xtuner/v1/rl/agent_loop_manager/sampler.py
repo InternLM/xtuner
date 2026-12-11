@@ -3,15 +3,15 @@ from pathlib import Path
 from typing import Iterator, Optional, cast
 from uuid import uuid4
 
-import ray
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, Status
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.datasets.dataloader import Dataloader
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
+from xtuner.v1.rl.utils.ray_utils import put_to_ray
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 from xtuner.v1.utils.logger import get_logger
 
@@ -58,18 +58,6 @@ class SamplerConfig(BaseModel):
             tokenizer=tokenizer_obj, dp_mesh=None, global_batch_size=1, micro_batch_size=1, seed=1
         )
         return Sampler(dataloader=dataloader, prompt_repeat_k=self.prompt_repeat_k, replay_buffer=replay_buffer)
-
-
-# TODO: The best solution is to put it in the fake_collator,
-# but it will cause a deadlock problem, so it is temporarily placed here.
-# The best solution should be to start the dataloader using spawn.
-def put_to_ray(data: RolloutState) -> RolloutState:
-    if hasattr(data, "mm_info") and data.mm_info is not None:
-        for name in MM_PIXEL_FIELDS:
-            value = data.mm_info.get(name, None)
-            if value is not None and not isinstance(value, ray.ObjectRef):
-                data.mm_info[name] = ray.put(value)
-    return data
 
 
 class _DatasetSampler:

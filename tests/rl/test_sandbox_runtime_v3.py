@@ -2477,3 +2477,37 @@ def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
     # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
     command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
     assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('  {"access_key_id": "ak1", "secret_key": "sk1"} \n', "ak1:sk1"),
+        ("  ak2:sk2 \n", "ak2:sk2"),
+    ],
+)
+def test_sandbox_clients_parse_json_and_plaintext_credentials(tmp_path, raw, expected):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
+        EnvGatewayClient,
+        OpenSandboxClient,
+        _read_api_key,
+    )
+
+    cred = tmp_path / "credential"
+    cred.write_text(raw)
+    assert _read_api_key(str(cred)) == expected
+
+    cfg = SandboxRuntimeConfig(
+        endpoint="http://127.0.0.1:8080",
+        project="test",
+        credential_file=str(cred),
+        harness=HarnessSpec("mini_swe"),
+    )
+    os_client = OpenSandboxClient(cfg, "session-1")
+    gw_client = EnvGatewayClient(cfg)
+    try:
+        assert os_client.http.headers["OPEN-SANDBOX-API-KEY"] == expected
+        assert gw_client.aksk == expected
+    finally:
+        asyncio.run(os_client.aclose())
+        asyncio.run(gw_client.aclose())

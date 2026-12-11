@@ -87,6 +87,68 @@ class TestMultimodalTrainingInputs:
         assert ctx.mm_token_type_ids.tolist() == type_ids.tolist()
         np.testing.assert_array_equal(info["mm_token_type_ids"], type_ids)
 
+    def test_train_batch_accepts_full_sequence_mm_token_type_ids_with_padding_and_text_mix(self) -> None:
+        def make_batch(states: list[RolloutState], pack_max_length: int) -> TrainBatch:
+            indices = tuple(range(len(states)))
+            batch = TrainBatch(
+                states,
+                RankPlan(global_indices=indices, steps=((indices,),)),
+                {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+                DistillationTrainerAdapter(None),
+                pack_max_length=pack_max_length,
+                model_cfg=SimpleNamespace(),
+                teacher_loss_keys=[],
+                distillation_config=None,
+            )
+            batch.set_advantages([1.0] * len(states))
+            return batch
+
+        prompt = [10, 99, 99, 11]
+        response = [20, 21, 22, 23]
+        full_flags = np.array([[0, 1, 1, 0, 0, 1, 1]])
+        mm_state = RolloutState(
+            message=[],
+            prompt_ids=[10, 99, 11],
+            response_ids=response,
+            extra_fields={"train_prompt_ids": prompt},
+            mm_info={"mm_token_type_ids": full_flags},
+        )
+        labels = [-100] * len(prompt) + response
+        mm_state.set_training_fields(input_ids=prompt + response, labels=labels, logprobs=None)
+
+        padded_pack = make_batch([mm_state], pack_max_length=9).materialize((0,)).full_data
+        assert padded_pack["seq_ctx"].mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0]]
+        assert padded_pack["shifted_labels"][0].tolist() == [*labels[1:], -100, -100]
+
+        text_prompt = [30, 31]
+        text_response = [40]
+        text_labels = [-100, -100, 40]
+        text_state = RolloutState(message=[], prompt_ids=text_prompt, response_ids=text_response)
+        text_state.set_training_fields(input_ids=text_prompt + text_response, labels=text_labels, logprobs=None)
+
+        mixed_pack = make_batch([mm_state, text_state], pack_max_length=11).materialize((0, 1)).full_data
+        assert mixed_pack["seq_ctx"].mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0]]
+        assert mixed_pack["shifted_labels"][0].tolist() == [*labels[1:], *text_labels[1:], -100, -100]
+
+    @pytest.mark.parametrize("with_mm_info", [False, True])
+    @pytest.mark.parametrize("prompt_length", [10, -1])
+    def test_rejects_prompt_length_outside_training_sequence(self, prompt_length: int, with_mm_info: bool) -> None:
+        info = {"mm_token_type_ids": np.zeros((1, 8), dtype=np.int64)} if with_mm_info else None
+        with pytest.raises(ValueError, match="prompt_length"):
+            get_train_seq_ctx(
+                torch.arange(8).view(1, -1),
+                multimodal_train_info=info,
+                prompt_length=prompt_length,
+            )
+
+    def test_rejects_full_sequence_flags_without_last_token_trim(self) -> None:
+        with pytest.raises(ValueError, match="full sequence"):
+            get_train_seq_ctx(
+                torch.arange(7).view(1, -1),
+                multimodal_train_info={"mm_token_type_ids": np.zeros((1, 8), dtype=np.int64)},
+                prompt_length=4,
+            )
+
     def test_media_refs_are_shared_resolved_and_freed(self, monkeypatch) -> None:
         # Real ObjectRef values with a fake object store avoid launching a Ray cluster in a unit test.
         store = {}
