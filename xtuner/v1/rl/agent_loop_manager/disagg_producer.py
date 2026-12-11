@@ -3,7 +3,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,10 +23,6 @@ from .produce_utils import (
     default_should_continue_fn,
     pause_pending_tasks,
 )
-
-
-if TYPE_CHECKING:
-    from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 
 
 logger = get_logger()
@@ -231,7 +227,6 @@ class DisaggProduceStrategyConfig(ABC, BaseModel):
         self,
         *,
         sync_weights_interval: int = 1,
-        rollout_controller: "Optional[RolloutControllerProxy]" = None,
         retain_live_tasks: bool = False,
     ) -> "DisaggProduceStrategy": ...
 
@@ -276,7 +271,6 @@ class DisaggAsyncProduceStrategyConfig(DisaggProduceStrategyConfig):
         self,
         *,
         sync_weights_interval: int = 1,
-        rollout_controller: "Optional[RolloutControllerProxy]" = None,
         retain_live_tasks: bool = False,
     ) -> "DisaggAsyncProduceStrategy":
         if self.max_token_staleness is not None:
@@ -290,10 +284,6 @@ class DisaggAsyncProduceStrategyConfig(DisaggProduceStrategyConfig):
                     "Token-expired groups will be terminally discarded because tail_batch_trigger_size=-1 disables "
                     "rerollout."
                 )
-        if rollout_controller is not None:
-            import ray
-
-            ray.get(rollout_controller.set_enable_partial_rollout.remote(self.enable_partial_rollout))
         return DisaggAsyncProduceStrategy(
             over_sample_threshold=self.over_sample_threshold,
             enable_partial_rollout=self.enable_partial_rollout,

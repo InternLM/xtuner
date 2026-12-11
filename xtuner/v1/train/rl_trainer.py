@@ -21,6 +21,7 @@ from xtuner.v1._writer import get_writer
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, validate_train_group
 from xtuner.v1.patch import patch_default_save_plan
 from xtuner.v1.rl.advantage import BaseAdvantageConfig, GRPOAdvantageConfig
+from xtuner.v1.rl.agent_loop import SingleTurnAgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager import (
     AgentLoopManager,
     AgentLoopManagerConfig,
@@ -31,6 +32,7 @@ from xtuner.v1.rl.agent_loop_manager import (
     ProduceBatchResult,
     ProduceBatchStatus,
 )
+from xtuner.v1.rl.agent_loop_manager.agent_loop_manager import TaskSpecConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import default_should_continue_fn
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 from xtuner.v1.rl.evaluator import EvaluatorConfig
@@ -297,9 +299,30 @@ def _validate_sync_intervals(
             )
 
 
+def _iter_manager_tasks(manager_cfg) -> list[TaskSpecConfig]:
+    tasks = manager_cfg.tasks
+    return tasks if isinstance(tasks, list) else [tasks]
+
+
+def _task_partial_rollout(task) -> bool:
+    return bool(getattr(task.produce_strategy_config, "enable_partial_rollout", False))
+
+
+def _resolve_direct_partial_rollout_flag(manager_cfg) -> bool:
+    flags = {
+        _task_partial_rollout(task)
+        for task in _iter_manager_tasks(manager_cfg)
+        if not task.agent_loop_config.requires_rollout_proxy
+    }
+    if len(flags) > 1:
+        raise ValueError("Direct tasks cannot mix enable_partial_rollout=True and False")
+    return next(iter(flags), False)
+
+
 def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> None:
     """Validate the cross-trainer half of the cross-weight-update rollout
     contract."""
+    _resolve_direct_partial_rollout_flag(cfg.agent_loop_manager_cfg)
     settings = cfg.rollout_config.cross_weight_update_rollout
     if settings is None:
         return
@@ -317,12 +340,25 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
             raise ValueError("Choose explicit checkpoint_path or auto_resume, not both")
         if not load.load_optimizer_states or not load.load_optimizer_args:
             raise ValueError("Cross-weight-update rollout cold resume requires optimizer states and optimizer args")
-    tasks = cfg.agent_loop_manager_cfg.tasks
-    for task in tasks if isinstance(tasks, list) else [tasks]:
-        if not getattr(task.agent_loop_config, "require_turn_provenance", False):
+    has_direct_single_turn = False
+    for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg):
+        loop = task.agent_loop_config
+        partial = _task_partial_rollout(task)
+        if isinstance(loop, SingleTurnAgentLoopConfig):
+            has_direct_single_turn = True
+            if partial and loop.sample_params is not None and not loop.sample_params.return_token_ids:
+                raise ValueError("Partial rollout requires sample_params.return_token_ids=True")
+            continue
+        if not getattr(loop, "require_turn_provenance", False):
             raise ValueError("Cross-weight-update rollout requires complete request provenance and MoE routes")
-        if getattr(task.produce_strategy_config, "enable_partial_rollout", False):
+        if partial:
             raise ValueError("Complete-turn pause cannot use token partial rollout")
+
+    if has_direct_single_turn:
+        if cfg.rollout_config.rollout_backend != "lmdeploy":
+            raise ValueError("Direct SingleTurn cross-weight-update rollout requires LMDeploy backend")
+        if isinstance(cfg.agent_loop_manager_cfg, DisaggAgentLoopManagerConfig):
+            raise ValueError("Direct SingleTurn cross-weight-update rollout does not support disaggregated mode")
 
 
 class BaseRLTrainerConfig(BaseModel):
@@ -788,6 +824,8 @@ class BaseRLTrainer:
             cross_weight_update_rollout=cfg.rollout_config.cross_weight_update_rollout,
         )
         self.agent_loop_manager = cast(AgentLoopManager | DisaggAgentLoopManager, agent_loop_manager)
+        if _resolve_direct_partial_rollout_flag(cfg.agent_loop_manager_cfg):
+            ray.get(self.rollout_controller.set_enable_partial_rollout.remote(True))
 
         if self._enable_evaluate:
             assert cfg.eval_agent_loop_manager_cfg is not None

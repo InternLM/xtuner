@@ -205,6 +205,14 @@ class RolloutController:
         if failures:
             raise RuntimeError(f"Unsettled requests stop this run: {failures}")
 
+    def abort_workers(self) -> None:
+        """Repeat backend abort without re-entering the request barrier."""
+        if self.config.cross_weight_update_rollout is not None:
+            barrier = self._require_request_barrier("paused")
+            self._run_on_barrier_workers(barrier, "pause_generation")
+            return
+        self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
+
     def pause_generation(self) -> None:
         """Pause rollout, settling admitted requests before the backend
         pauses."""

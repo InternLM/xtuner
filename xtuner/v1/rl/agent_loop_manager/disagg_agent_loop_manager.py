@@ -108,8 +108,9 @@ class DisaggAgentLoopManagerConfig(BaseModel):
             )
             produce_strategy = task_cfg.produce_strategy_config.build(
                 sync_weights_interval=sync_weights_interval,
-                rollout_controller=rollout_controller,
-                retain_live_tasks=cross_weight_update_rollout is not None,
+                retain_live_tasks=(
+                    cross_weight_update_rollout is not None and task_cfg.agent_loop_config.requires_rollout_proxy
+                ),
             )
             sampler = task_cfg.sampler_config.build(tokenizer=tokenizer, replay_buffer=replay_buffer)
             task_runners.append(

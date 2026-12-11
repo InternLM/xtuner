@@ -168,8 +168,9 @@ class AgentLoopManagerConfig(BaseModel):
             )
             produce_strategy = task_cfg.produce_strategy_config.build(
                 sync_weights_interval=sync_weights_interval,
-                rollout_controller=rollout_controller,
-                retain_live_tasks=cross_weight_update_rollout is not None,
+                retain_live_tasks=(
+                    cross_weight_update_rollout is not None and task_cfg.agent_loop_config.requires_rollout_proxy
+                ),
             )
             sampler = task_cfg.sampler_config.build(tokenizer=tokenizer, replay_buffer=replay_buffer)
             task_runners.append(
@@ -303,7 +304,9 @@ class AgentLoopManager:
         pause_time_s = 0.0
         for task in self.task_runners:
             produce_strategy = cast(ProduceStrategy, task.produce_strategy)
-            pause_time_s += await produce_strategy.pause_produce(contexts[task.task_name])
+            pause_time_s += await produce_strategy.pause_produce(
+                contexts[task.task_name], fail_on_timeout=self.cross_weight_update_rollout is not None
+            )
         result = await take_train_batch(
             task_runners=self.task_runners,
             replay_buffer=self.replay_buffer,

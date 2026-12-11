@@ -3,7 +3,6 @@ import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,10 +21,6 @@ from .produce_utils import (
     default_should_continue_fn,
     pause_pending_tasks,
 )
-
-
-if TYPE_CHECKING:
-    from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 
 
 logger = get_logger()
@@ -156,7 +151,6 @@ class ProduceStrategyConfig(ABC, BaseModel):
         self,
         *,
         sync_weights_interval: int = 1,
-        rollout_controller: "Optional[RolloutControllerProxy]" = None,
         retain_live_tasks: bool = False,
     ) -> "ProduceStrategy": ...
 
@@ -187,7 +181,6 @@ class SyncProduceStrategyConfig(ProduceStrategyConfig):
         self,
         *,
         sync_weights_interval: int = 1,
-        rollout_controller: "Optional[RolloutControllerProxy]" = None,
         retain_live_tasks: bool = False,
     ) -> "SyncProduceStrategy":
         return SyncProduceStrategy(should_continue_fn=self.should_continue_fn)
@@ -253,7 +246,6 @@ class AsyncProduceStrategyConfig(ProduceStrategyConfig):
         self,
         *,
         sync_weights_interval: int = 1,
-        rollout_controller: "Optional[RolloutControllerProxy]" = None,
         retain_live_tasks: bool = False,
     ) -> "AsyncProduceStrategy":
         if self.max_token_staleness is not None and self.max_token_staleness > self.max_staleness:
@@ -266,10 +258,6 @@ class AsyncProduceStrategyConfig(ProduceStrategyConfig):
                 "Token-expired groups will be terminally discarded because tail_batch_trigger_size=-1 disables "
                 "rerollout."
             )
-        if rollout_controller is not None:
-            import ray
-
-            ray.get(rollout_controller.set_enable_partial_rollout.remote(self.enable_partial_rollout))
         return AsyncProduceStrategy(
             over_sample_threshold=self.over_sample_threshold,
             enable_partial_rollout=self.enable_partial_rollout,
@@ -293,7 +281,7 @@ class ProduceStrategy(ABC):
     @abstractmethod
     async def produce_batch(self, ctx: ProduceContext) -> None: ...
 
-    async def pause_produce(self, ctx: ProduceContext) -> float:
+    async def pause_produce(self, ctx: ProduceContext, *, fail_on_timeout: bool = False) -> float:
         return 0.0
 
     def pending_task_count(self) -> int:
@@ -394,9 +382,11 @@ class AsyncProduceStrategy(ProduceStrategy):
     def pending_task_count(self) -> int:
         return self._pending_tasks.count()
 
-    async def pause_produce(self, ctx: ProduceContext) -> float:
+    async def pause_produce(self, ctx: ProduceContext, *, fail_on_timeout: bool = False) -> float:
         if not self._retain_live_tasks:
-            return await pause_pending_tasks(pending_tasks=self._pending_tasks, ctx=ctx)
+            return await pause_pending_tasks(
+                pending_tasks=self._pending_tasks, ctx=ctx, fail_on_timeout=fail_on_timeout
+            )
         start = time.perf_counter()
         await await_cancellable_tasks(await self._pending_tasks.claim_ready())
         return time.perf_counter() - start

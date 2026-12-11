@@ -381,7 +381,7 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
             rollout_ctl = self.rollout_ctl
             if rollout_ctl is None:
                 return
-            await cast(Any, rollout_ctl.pause_generation).remote()
+            await cast(Any, rollout_ctl.abort_workers).remote()
         finally:
             self._judger_pause_event.clear()
 

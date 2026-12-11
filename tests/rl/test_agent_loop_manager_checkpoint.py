@@ -88,6 +88,7 @@ class _FakeRolloutController:
     def __init__(self):
         self.generate = _RemoteMethod(self._generate)
         self.pause_generation = _RemoteMethod()
+        self.abort_workers = _RemoteMethod()
         self.continue_generation = _RemoteMethod()
         self.assert_request_gates_healthy = _RemoteMethod()
         self.set_enable_partial_rollout = _SyncRemoteMethod()
@@ -185,6 +186,8 @@ class TestAgentLoopManagerCheckpoint(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+        if cross_weight_update_rollout is not None:
+            manager_cfg.tasks[0].agent_loop_config.requires_rollout_proxy = True
         return manager_cfg.build(
             rollout_controller=rollout_controller,
             tokenizer=hf_checkpoint,
