@@ -284,7 +284,7 @@ def test_real_ray_rollout_otlp(cpu_ray_and_tokenizer, isolated_worker_python, tm
                     trial_cfg=SandboxTrialConfig(
                         sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
                         harness=HarnessSpec(
-                            "mini_swe", python=isolated_worker_python, options={"prompt_profile": "default"}
+                            "mini_swe", python=isolated_worker_python, options={"prompt_profile": "mini"}
                         ),
                         decode_grade=grade,
                         require_clean_exit=True,

@@ -70,7 +70,7 @@ class OpenCodeHarness(HarnessAdapter):
                 completed = True
         if not completed:
             return Failure("RESULT_INCOMPLETE", "interpret", "opencode stream ended without completion event")
-        return HarnessOutcome("Submitted", last_text)
+        return HarnessOutcome("Complete", last_text)
 
 
 HARNESS = OpenCodeHarness()

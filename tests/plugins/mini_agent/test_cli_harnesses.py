@@ -18,6 +18,8 @@ from mini_agent import (
     WorkerRequest,
     decode_worker_result,
 )
+from mini_agent.harness_api import HarnessContext
+from mini_agent.harnesses.claude_code import ClaudeCodeHarness
 from test_bridge import model_server
 
 
@@ -133,7 +135,7 @@ def test_installed_cli_worker_uses_its_native_protocol_and_finishes(
             report = decode_worker_result(result.read_bytes())
             (tmp_path / "requests.json").write_text(json.dumps(calls))
             assert isinstance(report, AgentReport), report
-            assert report.terminal == "Submitted"
+            assert report.terminal == "Complete"
             assert report.observed_request_ids == [f"leased-{binary}-{index + 1}" for index in range(len(calls))]
             # Some OpenCode releases close their event stream before the final text event is emitted.
             if harness != "opencode" or report.submission is not None:
@@ -143,3 +145,21 @@ def test_installed_cli_worker_uses_its_native_protocol_and_finishes(
             assert issued_tool and (tmp_path / "marker").read_text() == "actual-cli-tool"
 
     asyncio.run(scenario())
+
+
+def test_claude_code_stream_idle_timeout_tracks_the_request_budget(tmp_path):
+    ctx = HarnessContext(
+        workspace=str(tmp_path),
+        instruction="solve",
+        bridge_url="http://127.0.0.1:41235",
+        bridge_token="token",
+        work_dir=tmp_path / "work",
+        model=ModelSettings("http://127.0.0.1:41235/v1", "sid", "model", {}, SequenceLimits(16384, 16384, 100)),
+        limits=HarnessLimits(agent_seconds=60, request_seconds=3601),
+        tool_user=None,
+        tool_env=dict(os.environ),
+        env={},
+    )
+    invocation = ClaudeCodeHarness().prepare({"claude_bin": "claude"}, ctx)
+    assert invocation.env["API_TIMEOUT_MS"] == str(3601 * 1000)
+    assert invocation.env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == invocation.env["API_TIMEOUT_MS"]

@@ -33,6 +33,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialContext,
     TrialResult,
     TrialTerminal,
+    resolve_task_budgets,
 )
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.observability import (
@@ -77,7 +78,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     mode: Literal["train", "eval"] = "train"
     fail_fast: bool = False
     train_on_timeout: bool = False
-    timeout_reward: float = Field(default=-1.0, allow_inf_nan=False)
+    timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
@@ -169,7 +170,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 task=task,
                 session_id=sid,
                 output_dir=self.config.work_dir / "attempts" / sid,
-                budgets=self.config.budgets,
+                budgets=resolve_task_budgets(self.config.budgets, task.data),
                 model=ModelSettings(
                     url=self.config.model_url,
                     session_id=sid,
@@ -336,11 +337,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 return execution_outcome
             state.status = Status.COMPLETED
             state.reward = {"score": execution_outcome.score}
-            eval_terminal = execution_outcome.terminal
-            if eval_terminal in _OVERLONG_ATTEMPT_TERMINALS:
-                state.finish_reason = "length"
-            else:
-                state.finish_reason = "timeout" if eval_terminal == "AgentTimeout" else "stop"
+            state.finish_reason = _finish_reason_for(execution_outcome.terminal)
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
             return [state]
 
@@ -541,6 +538,18 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         return samples
 
 
+def _finish_reason_for(terminal: TrialTerminal, *, trace_truncated: bool = False) -> str:
+    """Map an Agent terminal to the rollout finish reason shared by train and
+    eval."""
+    if terminal == "FormatError":
+        return "parse_error"
+    if terminal == "AgentTimeout":
+        return "timeout"
+    if terminal in _OVERLONG_ATTEMPT_TERMINALS or trace_truncated:
+        return "length"
+    return "stop"
+
+
 def materialize_training_segments(
     source: RolloutState,
     exported: list[TraceData],
@@ -573,8 +582,7 @@ def materialize_training_segments(
             part.routed_experts = item["routed_experts"]
             part.status = Status.COMPLETED
             # Preserve the terminal consumed by OverlongRLOO for every leaf.
-            is_overlong = terminal in _OVERLONG_ATTEMPT_TERMINALS or item["finish_reason"] == "length"
-            part.finish_reason = "length" if is_overlong else "stop"
+            part.finish_reason = _finish_reason_for(terminal, trace_truncated=item["finish_reason"] == "length")
             part.prompt_ids = item["prompt_ids"]
             part.response_ids = item["response_ids"]
             part.response_model_steps = item["response_model_steps"]

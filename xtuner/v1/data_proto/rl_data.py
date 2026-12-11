@@ -155,6 +155,10 @@ class RolloutState(BaseModel):
     # --- InferEngine 输入 ---
     # Used to route a multi-turn inference session to the same rollout worker.
     session_id: int | None = None
+    # Stateless single-turn loops set this so the router keys on group_id and
+    # keeps the prompt_repeat_k copies of one prompt on one engine, where only
+    # the first copy pays for the prefix prefill.
+    group_affinity: bool = False
     tokens: list[int] | None = None  # 每一次推理引擎的实际输入
     tools: list | None = None
     tool_choice: str | dict[str, Any] | None = None

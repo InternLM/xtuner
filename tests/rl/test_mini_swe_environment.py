@@ -97,8 +97,10 @@ def test_large_output_completes_under_real_memory_limit(tmp_path):
     assert "BOUNDED_OUTPUT_OK" in result.stdout
 
 
-@pytest.mark.parametrize("profile", ["default.yaml", "qwen3.6/qwen_tools.yaml"])
-def test_model_observation_keeps_exact_head_tail_and_elision_count(tmp_path, profile):
+@pytest.mark.parametrize(
+    "profile,xml", [("mini.yaml", True), ("swebench.yaml", True), ("qwen3.6/qwen_tools.yaml", False)]
+)
+def test_model_observation_keeps_exact_head_tail_and_elision_count(tmp_path, profile, xml):
     from importlib import resources
 
     import yaml
@@ -108,11 +110,35 @@ def test_model_observation_keeps_exact_head_tail_and_elision_count(tmp_path, pro
     text = "HEAD-" + "x" * 2000000 + "-TAIL\n"
     result = env.execute({"command": shlex.join([sys.executable, "-c", "print('HEAD-'+'x'*2000000+'-TAIL')"])})
     config = yaml.safe_load(resources.files("mini_agent").joinpath("prompts", profile).read_text())
-    observation = json.loads(Template(config["model"]["observation_template"]).render(output=result))
-    assert observation["output_head"] == text[:5000]
-    assert observation["output_tail"] == text[-5000:]
-    assert observation["elided_chars"] == len(text) - 10000
-    assert observation["returncode"] == 0
+    rendered = Template(config["model"]["observation_template"]).render(output=result)
+    assert result["output_chars"] == len(text)
+    if xml:
+        assert "<returncode>0</returncode>" in rendered
+        assert "<output_head>\n" + text[:5000] + "\n</output_head>" in rendered
+        assert "<output_tail>\n" + text[-5000:] + "\n</output_tail>" in rendered
+        assert f"<elided_chars>\n{len(text) - 10000} characters elided\n</elided_chars>" in rendered
+    else:
+        observation = json.loads(rendered)
+        assert observation["output_head"] == text[:5000]
+        assert observation["output_tail"] == text[-5000:]
+        assert observation["elided_chars"] == len(text) - 10000
+        assert observation["returncode"] == 0
+
+
+@pytest.mark.parametrize("profile", ["mini.yaml", "swebench.yaml"])
+def test_xml_profiles_echo_short_output_verbatim(tmp_path, profile):
+    from importlib import resources
+
+    import yaml
+    from jinja2 import Template
+
+    env = MiniSweEnvironment(cwd=str(tmp_path), tool_user=None, tool_env={})
+    result = env.execute({"command": "printf 'a \"quoted\" value\\n'"})
+    config = yaml.safe_load(resources.files("mini_agent").joinpath("prompts", profile).read_text())
+    rendered = Template(config["model"]["observation_template"]).render(output=result)
+    # XML 原样回显：普通输出不经过 tojson 转义。
+    assert "<returncode>0</returncode>" in rendered
+    assert '<output>\na "quoted" value\n</output>' in rendered
 
 
 def test_ordinary_output_is_unchanged_before_prompt_truncation(tmp_path):

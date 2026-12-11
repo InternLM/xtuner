@@ -2,6 +2,7 @@ import asyncio
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Optional
+from uuid import uuid4
 
 import numpy as np
 import ray
@@ -21,6 +22,7 @@ __all__ = [
     "format_response_body_preview",
     "routed_expert_row_count",
     "merge_incremental_routed_experts",
+    "routing_key_for",
     "PartialRolloutHandler",
     "SessionRouter",
 ]
@@ -34,6 +36,31 @@ def format_response_body_preview(response: Any, limit: int = 512) -> str:
     if len(body) <= limit:
         return repr(body)
     return f"{body[:limit]!r}...(truncated, total_len={len(body)})"
+
+
+def routing_key_for(rollout_state: RolloutState) -> int:
+    """Return the SessionRouter key of one generate request.
+
+    Stateless single-turn samples opt into group affinity: the
+    ``prompt_repeat_k`` copies of one prompt then share one engine, so only the
+    first copy pays for the prefix prefill while distinct groups still spread
+    round-robin. Group keys are negative and can never collide with the
+    non-negative uuid4 session ids of multi-turn sessions.
+
+    Args:
+        rollout_state (RolloutState): The request awaiting worker assignment.
+
+    Returns:
+        int: Stable routing key for the assigned session or group.
+    """
+    if rollout_state.group_affinity:
+        group_id = rollout_state.group_id
+        if group_id is None or group_id < 0:
+            raise ValueError(f"group-affinity routing requires a non-negative group_id, got {group_id!r}")
+        return -group_id - 1
+    if rollout_state.session_id is not None:
+        return rollout_state.session_id
+    return uuid4().int
 
 
 def routed_expert_row_count(token_count: int) -> int:

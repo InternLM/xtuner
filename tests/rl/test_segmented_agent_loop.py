@@ -101,7 +101,7 @@ class ForkRunner(Trial):
             request_ids = [*request_ids, rid]
         return TrialResult(
             task.data.get("score", 1.0),
-            terminal=task.data.get("terminal", "Submitted"),
+            terminal=task.data.get("terminal", "Complete"),
             observed_request_ids=request_ids,
         )
 
@@ -319,7 +319,12 @@ def state(sid, instruction="one", *, score=1, source="test", silent=False):
 
 @pytest.mark.parametrize(
     "mode, terminal, finish_reason",
-    [("local", "MaxTurns", "length"), ("actor", "ContextLimit", "length"), ("router", "Submitted", "stop")],
+    [
+        ("local", "MaxTurns", "length"),
+        ("actor", "ContextLimit", "length"),
+        ("router", "Complete", "stop"),
+        ("local", "FormatError", "parse_error"),
+    ],
 )
 def test_sample_returns_all_segments_through_local_actor_and_router(tmp_path, mode, terminal, finish_reason):
     async def scenario():

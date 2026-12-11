@@ -47,6 +47,15 @@ from xtuner.v1.rl.observability.sandbox_http import observe_sandbox_http
 
 logger = logging.getLogger(__name__)
 PositiveBytes = Annotated[int, Field(strict=True, gt=0)]
+# One Attempt's admission price: (CPU, GiB, boxes) or a passive gate.
+AdmissionUnitCost = (
+    tuple[
+        Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
+        Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
+        Annotated[int, Field(gt=0, strict=True)],
+    ]
+    | Literal["passive"]
+)
 
 
 class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
@@ -65,26 +74,19 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     # Compatibility with experiment configs predating TrialAgentLoopConfig.fail_fast.
     fail_fast_on_worker_crash: bool = False
     require_clean_exit: bool = False
-    # 整个Attempt可能同时占用的资源峰值；None保留原固定并发。
-    admission_peak: (
-        tuple[
-            Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
-            Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
-            Annotated[int, Field(gt=0, strict=True)],
-        ]
-        | Literal["passive"]
-        | None
-    ) = None
+    # 单次 Attempt 的准入资源标价 (CPU, GiB, boxes)。可填资源峰值，也可填异构
+    # 数据集的预估均值；None 保留原固定并发。
+    admission_unit_cost: AdmissionUnitCost | None = None
     quota_tenant: str | None = Field(default=None, min_length=1)
 
     def build_admission_gate(self, max_samples: int) -> AdaptiveConcurrencyGate | None:
-        peak = self.admission_peak
-        if peak is None:
+        unit_cost = self.admission_unit_cost
+        if unit_cost is None:
             return None
         can_probe = self.sandbox.backend == "opensandbox" and (
             self.sandbox.platform == "dbox" or self.quota_tenant is not None
         )
-        cost = peak if can_probe and peak != "passive" else None
+        cost = unit_cost if can_probe and unit_cost != "passive" else None
         return AdaptiveConcurrencyGate(
             max_samples,
             cost=cost,

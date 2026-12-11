@@ -109,4 +109,4 @@ elif sys.argv[1] == 'bridge_crash':
 
     def interpret(self, output, ctx):
         (ctx.work_dir / "interpreted").write_text(str(output.exit_code))
-        return HarnessOutcome("Submitted")
+        return HarnessOutcome("Complete")

@@ -13,10 +13,10 @@ from mini_agent.protocol import JsonValue
 
 INVALID_REPORT_FIELDS: list[tuple[JsonValue, JsonValue, JsonValue]] = [
     ("Unknown", None, ["r1"]),
-    ("Submitted", None, None),
+    ("Complete", None, None),
     ("MaxTurns", None, [{}]),
     ("ContextLimit", 1, ["r1"]),
-    ("Submitted", None, "r1"),
+    ("Complete", None, "r1"),
     ([], None, []),
 ]
 

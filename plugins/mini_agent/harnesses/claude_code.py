@@ -26,7 +26,7 @@ class ClaudeCodeHarness(HarnessAdapter):
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_CODE_MAX_RETRIES": "0",
             "API_TIMEOUT_MS": str(ctx.request_timeout_ms),
-            "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str(min(ctx.request_timeout_ms, 1_800_000)),
+            "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str(ctx.request_timeout_ms),
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(ctx.max_tokens),
         }
         if ctx.command_timeout_ms is not None:
@@ -70,7 +70,7 @@ class ClaudeCodeHarness(HarnessAdapter):
         if not ok:
             return Failure("HARNESS_TERMINAL", "agent", str(result_ev.get("subtype") or "claude error"))
         text = result_ev.get("result")
-        return HarnessOutcome("Submitted", text if isinstance(text, str) else None)
+        return HarnessOutcome("Complete", text if isinstance(text, str) else None)
 
 
 HARNESS = ClaudeCodeHarness()

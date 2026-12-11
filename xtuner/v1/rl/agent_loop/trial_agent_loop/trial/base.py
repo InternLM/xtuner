@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -113,6 +114,54 @@ class Budgets:
     ready: float | None = None  # None retains the attempt limit for existing recipes.
 
 
+def _stage_timeout(data: JsonObject, stage: str) -> float | None:
+    section = data.get(stage)
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ValueError(f"task {stage} stage must be a JSON object")
+    value = section.get("timeout_sec")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"task {stage}.timeout_sec must be a finite positive number")
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"task {stage}.timeout_sec must be a finite positive number")
+    return seconds
+
+
+def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
+    """Apply sample-level ``run_agent.timeout_sec`` / ``verify.timeout_sec``
+    overrides.
+
+    ``Budgets.agent`` covers the whole wall clock of an Attempt, including the pause of a cross-weight-update
+    rollout, while the sample-level ``run_agent.timeout_sec`` only describes pure execution time. A sample-level
+    declaration therefore only raises the global floor; it never shrinks the pause protection. The verifier runs
+    after the model session settles and is unaffected by weight-update pauses, so its override stays exact.
+
+    The attempt deadline and sandbox TTL are widened so a longer per-task Agent or verifier budget cannot be truncated
+    by the shorter global defaults. Missing overrides keep the original Budgets object unchanged.
+    """
+    agent = _stage_timeout(data, "run_agent")
+    verifier = _stage_timeout(data, "verify")
+    if agent is None and verifier is None:
+        return budgets
+    agent = budgets.agent if agent is None else max(budgets.agent, agent)
+    verifier = budgets.verifier if verifier is None else verifier
+    # Control RPCs, model settlement and cleanup still run inside the attempt.
+    overhead = budgets.cleanup + budgets.request
+    attempt = max(budgets.attempt, agent + verifier + overhead)
+    sandbox_ttl = max(budgets.sandbox_ttl, attempt + budgets.cleanup + budgets.create_rpc)
+    return replace(
+        budgets,
+        agent=agent,
+        verifier=verifier,
+        attempt=attempt,
+        sandbox_ttl=sandbox_ttl,
+    )
+
+
 @dataclass(frozen=True)
 class TrialContext:
     """Serializable inputs for one execution; Runtime owns live resources."""
@@ -143,7 +192,7 @@ class TrialContext:
 @dataclass(frozen=True)
 class TrialResult:
     score: float
-    terminal: TrialTerminal = "Submitted"
+    terminal: TrialTerminal = "Complete"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
 
 

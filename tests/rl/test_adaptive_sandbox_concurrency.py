@@ -438,14 +438,18 @@ def test_quota_cancellation_propagates(tmp_path, monkeypatch):
         asyncio.run(read_project_quota(sandbox_config(tmp_path)))
 
 
-@pytest.mark.parametrize("peak", [(0, 6, 1), (2, float("inf"), 1), (2, 6, 0), (2, 6, 1.5), (2, 6), (2, 6, 1, 1), True])
-def test_peak_shape_and_positive_finite_pydantic_contract(tmp_path, peak):
+@pytest.mark.parametrize(
+    "unit_cost", [(0, 6, 1), (2, float("inf"), 1), (2, 6, 0), (2, 6, 1.5), (2, 6), (2, 6, 1, 1), True]
+)
+def test_unit_cost_shape_and_positive_finite_pydantic_contract(tmp_path, unit_cost):
     with pytest.raises(ValueError):
-        SandboxTrialConfig(sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_peak=peak)
+        SandboxTrialConfig(
+            sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=unit_cost
+        )
 
 
 @pytest.mark.parametrize(
-    "backend,platform,tenant,peak,probes",
+    "backend,platform,tenant,unit_cost,probes",
     [
         ("opensandbox", "dbox", None, (2, 6, 1), True),
         ("opensandbox", "dbox", None, (3, 8, 2), True),
@@ -455,23 +459,25 @@ def test_peak_shape_and_positive_finite_pydantic_contract(tmp_path, peak):
         ("opensandbox", "dbox", None, "passive", False),
     ],
 )
-def test_serializable_single_or_multi_box_cost_and_passive_routing(tmp_path, backend, platform, tenant, peak, probes):
+def test_serializable_single_or_multi_box_cost_and_passive_routing(
+    tmp_path, backend, platform, tenant, unit_cost, probes
+):
     cfg = SandboxTrialConfig(
         sandbox=sandbox_config(tmp_path, backend=backend, platform=platform),
         harness=HarnessSpec("mini_swe"),
-        admission_peak=peak,
+        admission_unit_cost=unit_cost,
         quota_tenant=tenant,
     )
     clone = SandboxTrialConfig.model_validate_json(cfg.model_dump_json())
     gate = clone.build_admission_gate(260)
     assert (gate.probe is not None) == probes
-    assert gate.cost == (tuple(peak) if probes else None)
+    assert gate.cost == (tuple(unit_cost) if probes else None)
     assert "probe" not in cfg.model_dump_json()
 
 
 def test_adaptive_config_rejects_multiple_loop_actors_without_changing_default(tmp_path):
     cfg = SandboxTrialConfig(
-        sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_peak=(2, 6, 1)
+        sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=(2, 6, 1)
     )
     kwargs = dict(
         hf_checkpoint="unused",
@@ -484,7 +490,7 @@ def test_adaptive_config_rejects_multiple_loop_actors_without_changing_default(t
     )
     with pytest.raises(ValueError, match="single AgentLoop"):
         TrialAgentLoopConfig(**kwargs)
-    kwargs["trial_cfg"] = cfg.model_copy(update={"admission_peak": None})
+    kwargs["trial_cfg"] = cfg.model_copy(update={"admission_unit_cost": None})
     assert TrialAgentLoopConfig(**kwargs).trial_cfg.build_admission_gate(260) is None
 
 
@@ -540,10 +546,10 @@ class BudgetConfig(ScenarioConfig):
         return BudgetTrial(self, ctx)
 
     def build_admission_gate(self, max_samples):
-        if self.admission_peak is None:
+        if self.admission_unit_cost is None:
             return None
         options = dict(mono=self.clock.mono, utc=self.clock.utc) if self.clock else {}
-        gate = AdaptiveConcurrencyGate(max_samples, self.admission_peak, type(self).reader, **options)
+        gate = AdaptiveConcurrencyGate(max_samples, self.admission_unit_cost, type(self).reader, **options)
         self.gates.append(gate)
         return gate
 
@@ -561,7 +567,7 @@ def test_real_loop_waits_for_quota_before_starting_attempt_budget(tmp_path, monk
         platform = LifecyclePlatform()
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
             cfg = BudgetConfig(
-                sandbox=base.sandbox, harness=base.harness, admission_peak=(2, 6, 1) if adaptive else None
+                sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1) if adaptive else None
             )
             loop, config = rig.build(
                 trial_cfg=cfg,
@@ -647,7 +653,7 @@ def test_real_create_429_reaches_gate_and_preserves_original_failed_sample(tmp_p
         BudgetConfig.reader = quota
         BudgetConfig.gates = []
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
-            cfg = BudgetConfig(sandbox=base.sandbox, harness=base.harness, admission_peak=(2, 6, 1))
+            cfg = BudgetConfig(sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1))
             loop, _ = rig.build(trial_cfg=cfg, observability=False, rate_limit_backoff_s=0.01)
             parts = await loop.generate_sample(attempt(sid=888, scenario="normal"))
             assert len(parts) == 1 and parts[0].extra_fields["agent_failure"]["code"] == "RESOURCE_RATE_LIMITED"

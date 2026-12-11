@@ -259,7 +259,7 @@ def test_model_500_latches_original_failure_without_losing_completed_request_his
                 assert replies[1].json() == replies[2].json()
                 assert replies[1].json()["error"]["code"] == "model_request_failed"
             assert len(calls) == 2 and bridge.observed_request_ids == ["real-first-turn"]
-            failure = bridge.finalize_report(HarnessOutcome("Submitted"))
+            failure = bridge.finalize_report(HarnessOutcome("Complete"))
             assert isinstance(failure, Failure) and failure is bridge.stop and failure.code == "MODEL_REQUEST_FAILED"
 
     asyncio.run(scenario())
