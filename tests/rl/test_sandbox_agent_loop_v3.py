@@ -69,7 +69,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
 
     from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
     from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxRuntimeConfig, cmd
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, TrialContext
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 
@@ -251,15 +251,19 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
             try:
                 async with platform_server(sandbox_api) as endpoint:
                     cfg = SandboxTrialConfig(
-                        sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-                        harness=HarnessSpec(
-                            "mini_swe",
-                            python=isolated_worker_python,
-                            options={"prompt_profile": "mini"},
-                            env={"PYTHONPATH": str(plugins)},
+                        runtime=SandboxRuntimeConfig(
+                            endpoint=endpoint,
+                            project="test",
+                            credential_file=str(key),
+                            harness=HarnessSpec(
+                                "mini_swe",
+                                python=isolated_worker_python,
+                                options={"prompt_profile": "mini"},
+                                env={"PYTHONPATH": str(plugins)},
+                            ),
+                            tool_env={"MINI_AGENT_TEST_RESOURCE_ENV": "2"} if mode == "zero" else {},
+                            max_turns=5,
                         ),
-                        tool_env={"MINI_AGENT_TEST_RESOURCE_ENV": "2"} if mode == "zero" else {},
-                        max_turns=5,
                         decode_grade=decode,
                     )
                     task = TaskInput(

@@ -4,18 +4,38 @@ attempt."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Annotated, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
+from typing import Annotated, Any, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
 import mini_agent as ma
 from mini_agent import Failure
+from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 from typing_extensions import NotRequired, TypedDict
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, SerializedResourceSpec, TrialContext
 
 
 GatewayCluster: TypeAlias = Literal["pbox", "hbox", "dbox"]
+RuntimeClassName: TypeAlias = Literal["runc", "sysbox-runc", "kata"]
+DindMountStrategy: TypeAlias = Literal["bind", "stage_local"]
+KATA_DEFAULT_MEMORY_OVERHEAD_MB: int = 1536
+
+
+def apply_runtime_memory_overhead(
+    resources: ResourceSpec,
+    *,
+    runtime_class: RuntimeClassName,
+    kata_memory_overhead_mb: int = KATA_DEFAULT_MEMORY_OVERHEAD_MB,
+) -> ResourceSpec:
+    """Kata VM 固定内存底噪的唯一补偿入口：单盒、分箱与 DinD 一视同仁。"""
+    if runtime_class != "kata" or kata_memory_overhead_mb <= 0 or resources.memory_mb is None:
+        return resources
+    return ResourceSpec(
+        cpus=resources.cpus,
+        memory_mb=resources.memory_mb + kata_memory_overhead_mb,
+        storage_mb=resources.storage_mb,
+    )
 
 
 class WorkerCrashError(RuntimeError):
@@ -24,26 +44,95 @@ class WorkerCrashError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ComposeTarget:
+    project_name: str
+    project_dir: str
+    compose_files: tuple[str, ...]
+    service: str
+    container_id: str = ""
+
+
+@dataclass(frozen=True)
 class ResourceHandle:
     name: str
     id: str
     url: str = ""
     token: str = field(default="", repr=False)
+    compose: ComposeTarget | None = None
 
 
-class SandboxConfig(BaseModel):
-    """纯沙箱平台连接配置（不包含任务 CPU/内存配额），供各任务 RunnerConfig 共享复用。"""
-
+class SandboxVolume(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    mount_path: str
+    sub_path: str | None = None
+    host_path: str = "@project"
+    read_only: bool = True
+    propagate_to_compose: bool = True
+
+    def to_payload(self) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "host": {"path": self.host_path},
+            "mountPath": self.mount_path,
+            "readOnly": self.read_only,
+        }
+        if self.sub_path is not None:
+            item["subPath"] = self.sub_path
+        return item
+
+
+class PackageMirrorSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    script_path: str | None = Field(default=None, min_length=1)
+    argv: tuple[str, ...] = ()
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout_sec: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    skip_when_offline: bool = True
+
+
+class SandboxRuntimeConfig(BaseModel):
+    """统一沙盒运行时配置（取代旧 SandboxConfig），集中承载全部 SandboxRuntime 专属参数。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+
     backend: Literal["opensandbox", "env_gateway"] = "opensandbox"
-    platform: Literal["dbox", "hbox"] = "dbox"  # OpenSandbox API 的平台差异，不改变命令协议。
-    runtime_class_name: Literal["runc", "sysbox-runc", "kata"] = "sysbox-runc"  # DBox 创建时的 RuntimeClass。
+    platform: Literal["dbox", "hbox"] = "dbox"
+    runtime_class_name: RuntimeClassName = "sysbox-runc"
     command_mode: Literal["detached", "native"] = "detached"
     endpoint: str
     project: str
     credential_file: str
-    cluster_name: GatewayCluster = "hbox"  # env_gateway 专用：pbox / hbox / dbox
-    user: str = "autoolchain"  # env_gateway 专用：用户标识
+    cluster_name: GatewayCluster = "hbox"
+    user: str = "autoolchain"
+
+    kata_memory_overhead_mb: int = Field(default=KATA_DEFAULT_MEMORY_OVERHEAD_MB, ge=0)
+    dind_mount_strategy: DindMountStrategy = "bind"
+    volumes: tuple[SandboxVolume, ...] = ()
+    pkg_mirror: PackageMirrorSpec | None = None
+    private_registries: tuple[str, ...] = ()
+    registry_credential_file: str | None = None
+
+    harness: ma.HarnessSpec
+    max_turns: int | None = 300
+    tool_user: str | None = None
+    tool_env: dict[str, str] | None = None
+    tool_env_command: tuple[str, ...] = ("env", "-0")
+    bridge_max_body_bytes: int = Field(default=DEFAULT_MAX_REQUEST_BODY_BYTES, gt=0, strict=True)
+    fail_fast_on_worker_crash: bool = False
+    require_clean_exit: bool = False
+
+    def resolved_tool_env(self) -> dict[str, str]:
+        if self.tool_env is not None:
+            return dict(self.tool_env)
+        if self.tool_user is not None:
+            return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": f"/home/{self.tool_user}", "LANG": "C.UTF-8"}
+        return {}
+
+    def build(self, ctx: TrialContext, *, default_resources: ResourceSpec):
+        # 运行期动态加载，保持 types 不反向静态依赖 SandboxRuntime（jobs 的 owner 边界）。
+        from importlib import import_module
+
+        runtime = import_module("xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime")
+        return runtime.SandboxRuntime(self, ctx, default_resources)
 
 
 OptsT = TypeVar("OptsT", bound=Mapping[str, object])
@@ -136,10 +225,39 @@ class NetworkPolicy:
         }
 
 
+class SandboxVolumeInput(TypedDict):
+    mount_path: str
+    sub_path: NotRequired[str | None]
+    host_path: NotRequired[str]
+    read_only: NotRequired[bool]
+    propagate_to_compose: NotRequired[bool]
+
+
+class ComposeSpecInput(TypedDict):
+    bundle: str  # 原样打包的 environment.tar.gz 或独立 verifier tests_compose.tar.gz
+    files: list[str]  # docker compose -f 相对路径（原 YAML + 可选补丁）
+    main_service: NotRequired[str]
+    env: NotRequired[dict[str, str]]
+    healthcheck: NotRequired[str | None]
+    allow_build: NotRequired[bool]
+    up_timeout_sec: NotRequired[float]
+
+
+class ArtifactTransfer(TypedDict):
+    source: str
+    dest: NotRequired[str]
+    kind: NotRequired[Literal["file", "dir"]]
+    service: NotRequired[str]
+
+
 class SandboxResourceInput(TypedDict):
     image: str
     resources: NotRequired[SerializedResourceSpec | None]
     network_policy: NotRequired[NetworkPolicyInput]
+    post_start_network_policy: NotRequired[NetworkPolicyInput]
+    runtime_class_name: NotRequired[RuntimeClassName]
+    volumes: NotRequired[list[SandboxVolumeInput]]
+    compose: NotRequired[ComposeSpecInput]
     release: NotRequired[Literal["on_exit", "after_last_use"]]  # 缺省留给 attempt 根清理
 
 
@@ -163,6 +281,7 @@ SampleTimeout: TypeAlias = Annotated[StrictFloat | StrictInt, Field(gt=0, allow_
 class AgentStageInput(TypedDict):
     sandbox: str
     outputs: NotRequired[dict[str, str]]  # 产物名 → 本箱工作区相对源路径
+    artifacts: NotRequired[list[ArtifactTransfer]]  # 目录级 tar 快照（独立 Verifier 双栈）
     timeout_sec: NotRequired[SampleTimeout]  # 样本级 Agent 预算；缺省回退全局 Budgets.agent
 
 

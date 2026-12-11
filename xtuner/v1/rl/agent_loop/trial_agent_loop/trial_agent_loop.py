@@ -663,3 +663,43 @@ _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(
         "MaxTurns",
     }
 )
+
+
+def estimate_attempt_cost(trial_cfg, task) -> tuple[float, float, int] | None:
+    """Admission price from the task's actual boxes, including Kata VM
+    overhead.
+
+    Serial independent-verifier stacks (release="after_last_use") never run at the same time, so they charge the peak
+    of agent and verifier rather than the sum.
+    """
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import apply_runtime_memory_overhead
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, resolve_resources
+
+    sandboxes = task.data.get("sandboxes")
+    if not isinstance(sandboxes, dict) or not sandboxes:
+        return None
+    runtime = trial_cfg.runtime
+    task_res = trial_cfg.resolve_task_resources(task.resources)
+    agent_name = (task.data.get("run_agent") or {}).get("sandbox")
+    verify_name = (task.data.get("verify") or {}).get("sandbox")
+
+    def box_cost(box: dict) -> tuple[float, float, int]:
+        runtime_class = box.get("runtime_class_name") or runtime.runtime_class_name
+        raw = resolve_resources(ResourceSpec(**box["resources"]) if box.get("resources") else None, task_res)
+        effective = apply_runtime_memory_overhead(
+            raw, runtime_class=runtime_class, kata_memory_overhead_mb=runtime.kata_memory_overhead_mb
+        )
+        return (float(effective.cpus or 2), float(effective.memory_mb or 4096) / 1024.0, 1)
+
+    if (
+        agent_name
+        and verify_name
+        and agent_name != verify_name
+        and not task.data.get("services")
+        and sandboxes.get(agent_name, {}).get("release") == "after_last_use"
+    ):
+        agent = box_cost(sandboxes[agent_name])
+        verifier = box_cost(sandboxes[verify_name])
+        return (max(agent[0], verifier[0]), max(agent[1], verifier[1]), max(agent[2], verifier[2]))
+    costs = [box_cost(box) for box in sandboxes.values()]
+    return (sum(c[0] for c in costs), sum(c[1] for c in costs), sum(c[2] for c in costs))

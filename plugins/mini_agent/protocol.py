@@ -87,6 +87,56 @@ class HarnessLimits:
     max_turns: int | None = None
 
 
+InstallStage: TypeAlias = Literal["before_agent", "before_prepare"]
+
+
+@dataclass(frozen=True)
+class MountInstall:
+    """DBox read-only/custom volume; only the agent box attaches it."""
+
+    mount_path: str
+    source: str = "@project"
+    sub_path: str | None = None
+    read_only: bool = True
+    check_path: str | None = None
+    propagate_to_compose: bool = True
+
+
+@dataclass(frozen=True)
+class ArchiveInstall:
+    """Upload a host tar/tar.gz and unpack it into the target main
+    container."""
+
+    source: str
+    dest: str
+    world_readable: bool = True
+
+
+@dataclass(frozen=True)
+class FileInstall:
+    """Upload one host file into the target main container."""
+
+    source: str
+    dest: str
+    mode: int = 0o644
+
+
+@dataclass(frozen=True)
+class CommandInstall:
+    """Probe/install a runtime dependency inside the target main container."""
+
+    argv: tuple[str, ...] = ()
+    cwd: str = "/tmp"
+    env: dict[str, str] = field(default_factory=dict)
+    files: dict[str, str] = field(default_factory=dict)
+    timeout_sec: float = 300.0
+    check_argv: tuple[str, ...] | None = None
+    requires_network: bool = False
+
+
+InstallStep: TypeAlias = MountInstall | ArchiveInstall | FileInstall | CommandInstall
+
+
 @dataclass(frozen=True)
 class HarnessSpec:
     # Built-in alias, or installed "package.module:ConfigClass" whose build()
@@ -95,8 +145,8 @@ class HarnessSpec:
     python: str = "/opt/mini-agent-runtime/bin/python3.11"
     options: dict[str, JsonScalar] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
-    runtime_archive: str | None = None
-    runtime_dir: str = "/opt/mini-agent-runtime"
+    install: tuple[InstallStep, ...] = ()
+    install_stage: InstallStage = "before_agent"
 
 
 @dataclass(frozen=True)
@@ -122,10 +172,12 @@ class WorkerRequest:
         model = dict(raw["model"])
         model["sequence_limits"] = SequenceLimits(**model["sequence_limits"])
         carrier = raw.get("trace_carrier")
+        # install/install_stage 只由宿主 Runtime 消费；worker 不重建安装步骤。
+        harness = {key: value for key, value in raw["harness"].items() if key not in {"install", "install_stage"}}
         return cls(
             workspace=raw["workspace"],
             instruction=raw["instruction"],
-            harness=HarnessSpec(**raw["harness"]),
+            harness=HarnessSpec(**harness),
             model=ModelSettings(**model),
             limits=HarnessLimits(**raw["limits"]),
             tool_user=raw.get("tool_user"),

@@ -39,6 +39,19 @@ worker主流程为读取请求、检查工具环境、打开Bridge、执行Harne
 
 worker 成功输出只证明沙箱内执行已收口；模型会话结算、私有验证器投放、真实任务评分和资源删除由宿主 Runtime 负责。
 
+## 运行时投递与安装
+
+`HarnessSpec.install` 取代旧的 `runtime_archive`/`runtime_dir` 字段，统一描述"沙箱里放什么、怎么放、什么时候放"。`install_stage` 只允许 `before_agent`（默认，进入 Agent 前）和 `before_prepare`（题目 prepare 前，SWE-bench 类任务需要先拿到 guest 运行时）：
+
+| 安装步骤         | 行为                                                                                          | 典型用途                                        |
+| ---------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `MountInstall`   | 声明一个只读卷（默认 `@project` AFS），仅 Agent box 挂载                                      | 已发布的 Python 依赖底座；`check_path` 探测缺卷 |
+| `ArchiveInstall` | 把宿主 tar/tar.gz 上传到主容器并解包，默认世界可读                                            | 未发布的自包含 runtime、guest 逻辑包            |
+| `FileInstall`    | 上传单个宿主文件并设置 `mode`                                                                 | hook 脚本、单个 `.pth`                          |
+| `CommandInstall` | 在容器内执行 argv（`files` 可预置输入），`check_argv` 先探测，`requires_network` 标记联网步骤 | 离线安装探测（如 `claude` preinstalled 回退）   |
+
+投递约定：只读底座卷（`base_py_deps`）只含 CPython 3.12、第三方依赖和指向插件目录的 `mini_agent_plugin.pth`；约 60 KB 的 `plugins/mini_agent` 每次 attempt 通过 `ArchiveInstall` 上传到 `/opt/mini-agent-plugin`，保持 `root:root` 并 `chmod -R a+rX`，不使用 777 或运行时改属主。Compose 任务只有 agent 服务挂载宿主卷（`include_harness_mounts=(service == agent_name)`），文件/归档安装经 `ComposeAwareClient` 两跳落到 `main` 服务；预装缺失、离线安装不支持分别以 `HARNESS_PREINSTALLED_MISSING`、`HARNESS_OFFLINE_INSTALL_UNSUPPORTED` fail-fast。
+
 ## 协议契约与回归
 
 主进程退出码、子工具停止、模型回复是三份独立证据。`run_process_tree` 依次 `find_error_harness_exit`、`cleanup_process_tree`、`resolve_result_process_tree`：只启动一次 Harness，收回整棵工具树和原等待任务，再交付输出。独立 10 秒清理预算不被 Agent 预算消耗，重复取消仍等同一收尾任务。只有停止未确认时返回 AGENT_STOP_UNCONFIRMED；同时有取消或 Bridge 故障时合并上抛。

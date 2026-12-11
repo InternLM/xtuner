@@ -169,8 +169,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                 store.insert.remote(
                     "s",
                     "hello world",
-                    TokenizedSegment(text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3],
-                                     tool_call_count=2),
+                    TokenizedSegment(
+                        text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3], tool_call_count=2
+                    ),
                 )
             )
 
@@ -206,7 +207,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                     "s",
                     "hello there friend",
                     TokenizedSegment(
-                        text="there friend", token_ids=[8, 9, 10, 11], labels=[12, 13, 14, 15],
+                        text="there friend",
+                        token_ids=[8, 9, 10, 11],
+                        labels=[12, 13, 14, 15],
                         logprobs=[0.4, 0.5, 0.6, 0.7],
                     ),
                 )
@@ -305,8 +308,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                 store.insert.remote(
                     "s",
                     "hello world",
-                    TokenizedSegment(text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3],
-                                     tool_call_count=3),
+                    TokenizedSegment(
+                        text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3], tool_call_count=3
+                    ),
                 )
             )
 

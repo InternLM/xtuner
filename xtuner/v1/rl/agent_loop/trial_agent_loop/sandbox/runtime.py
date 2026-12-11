@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import mini_agent as ma
 from mini_agent import Failure
-from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
+from mini_agent.protocol import InstallStage
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import (
@@ -32,18 +32,34 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
     OpenSandboxClient,
     make_sandbox_client,
 )
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import (
+    ComposeAwareClient,
+    start_compose_stack,
+    stop_compose_stack_best_effort,
+)
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
+    collect_create_volumes,
+    run_harness_install,
+    run_package_mirror,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
+    ArtifactTransfer,
     CmdArg,
     CommandSpec,
+    ComposeSpecInput,
+    ComposeTarget,
     GradeEvidence,
     NetworkPolicy,
     NetworkPolicyInput,
     PreparedWorkspace,
     ResourceHandle,
-    SandboxConfig,
+    RuntimeClassName,
+    SandboxRuntimeConfig,
+    SandboxVolume,
     WorkerCrashError,
+    apply_runtime_memory_overhead,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
@@ -80,6 +96,11 @@ class _CreateEntry:
     image: str
     ports: tuple[int, ...]
     network_policy: NetworkPolicy | None
+    runtime_class_name: RuntimeClassName
+    volumes: tuple[SandboxVolume, ...] = ()
+    compose: ComposeSpecInput | None = None
+    post_start_network_policy: NetworkPolicy | None = None
+    compose_target: ComposeTarget | None = None
     receipt: _Known | Literal["UNKNOWN", "REJECTED"] = "UNKNOWN"
     task: asyncio.Task[ResourceHandle | Failure] = field(init=False, repr=False)
     error_observed: bool = False
@@ -123,42 +144,33 @@ def sandbox_release_status(entry: _CreateEntry, delete_outcomes_by_id: dict[str,
 
 
 class SandboxRuntime:
-    def __init__(
-        self,
-        *,
-        ctx: TrialContext,
-        sandbox_cfg: SandboxConfig,
-        default_resources: ResourceSpec,
-        harness: ma.HarnessSpec,
-        max_turns: int | None,
-        tool_user: str | None,
-        tool_env: dict[str, str],
-        fail_fast_on_worker_crash: bool = False,
-        require_clean_exit: bool = False,
-        tool_env_command: Sequence[str] = ("env", "-0"),
-        bridge_max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ) -> None:
+    def __init__(self, cfg: SandboxRuntimeConfig, ctx: TrialContext, default_resources: ResourceSpec) -> None:
         self.ctx: TrialContext = ctx
         ctx.output_dir.mkdir(parents=True, exist_ok=True)
         self.budgets: Budgets = ctx.budgets
         # Attempt 总超时由父端控制；本进程只使用阶段时长，退出清理另用 cleanup。
-        self.sandbox_cfg: SandboxConfig = sandbox_cfg
+        self.sandbox_cfg: SandboxRuntimeConfig = cfg
         self.default_resources: ResourceSpec = default_resources
-        self.harness: ma.HarnessSpec = harness
-        self.max_turns: int | None = max_turns
-        self.tool_user: str | None = tool_user
-        self.tool_env: dict[str, str] = dict(tool_env)
-        self.tool_env_command = tuple(tool_env_command)
-        self.bridge_max_body_bytes = bridge_max_body_bytes
-        self.fail_fast_on_worker_crash = fail_fast_on_worker_crash
-        self.require_clean_exit = require_clean_exit
+        self.harness: ma.HarnessSpec = cfg.harness
+        self.max_turns: int | None = cfg.max_turns
+        self.tool_user: str | None = cfg.tool_user
+        self.tool_env: dict[str, str] = cfg.resolved_tool_env()
+        self.tool_env_command = tuple(cfg.tool_env_command)
+        self.bridge_max_body_bytes = cfg.bridge_max_body_bytes
+        self.fail_fast_on_worker_crash = cfg.fail_fast_on_worker_crash
+        self.require_clean_exit = cfg.require_clean_exit
         self.cleanup_failure: Failure | None = None
         self.observed_request_ids: list[str] | None = None
-        self.client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(sandbox_cfg, ctx.session_id)
-        if sandbox_cfg.command_mode == "native" and not isinstance(self.client, OpenSandboxClient):
+        self.outer_client: OpenSandboxClient | EnvGatewayClient = make_sandbox_client(cfg, ctx.session_id)
+        if cfg.command_mode == "native" and not isinstance(self.outer_client, OpenSandboxClient):
             raise ValueError("This backend does not provide native command IDs")
-        self._job_type = NativeJob if sandbox_cfg.command_mode == "native" else DetachedJob
+        if isinstance(self.outer_client, OpenSandboxClient):
+            self.client: ComposeAwareClient = ComposeAwareClient(self.outer_client)
+        else:
+            self.client = self.outer_client  # type: ignore[assignment]
+        self._job_type = NativeJob if cfg.command_mode == "native" else DetachedJob
         self._creates: dict[str, _CreateEntry] = {}
+        self._mirrored: set[str] = set()
         self._native_workspaces: dict[str, str] = {}
         self._native_workspace_lock = asyncio.Lock()
         self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
@@ -190,13 +202,39 @@ class SandboxRuntime:
         ports: Sequence[int] = (),
         resources: ResourceSpec | None = None,
         network_policy: NetworkPolicyInput | None = None,
+        post_start_network_policy: NetworkPolicyInput | None = None,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
+        compose: ComposeSpecInput | None = None,
+        include_harness_mounts: bool = False,
     ) -> ResourceHandle | Failure:
         if self._close_task is not None:
             raise asyncio.CancelledError()
         if network_policy is not None and self.sandbox_cfg.backend != "opensandbox":
             raise ValueError("create-time network policy requires OpenSandbox")
+        if compose is not None and self.sandbox_cfg.backend != "opensandbox":
+            raise ValueError("compose requires OpenSandbox")
         resolved = NetworkPolicy.resolve(network_policy, self.ctx.model.url) if network_policy is not None else None
-        effective_res = resolve_resources(resources, self.default_resources)
+        post_resolved = (
+            NetworkPolicy.resolve(post_start_network_policy, self.ctx.model.url)
+            if post_start_network_policy is not None
+            else None
+        )
+        effective_rc = runtime_class_name or self.sandbox_cfg.runtime_class_name
+        effective_res = apply_runtime_memory_overhead(
+            resolve_resources(resources, self.default_resources),
+            runtime_class=effective_rc,
+            kata_memory_overhead_mb=self.sandbox_cfg.kata_memory_overhead_mb,
+        )
+        merged_volumes: list[SandboxVolume] = list(self.sandbox_cfg.volumes)
+        merged_volumes.extend(collect_create_volumes(self.harness, include_harness_mounts=include_harness_mounts))
+        merged_volumes.extend(volumes)
+        seen_mounts: dict[str, bool] = {}
+        for volume in merged_volumes:
+            if volume.mount_path in seen_mounts and seen_mounts[volume.mount_path] != volume.read_only:
+                raise ValueError(f"conflicting read-only mount: {volume.mount_path}")
+            seen_mounts[volume.mount_path] = volume.read_only
+        create_volumes = tuple({volume.mount_path: volume for volume in merged_volumes}.values())
         ports = tuple(sorted(set(ports)))
         if name not in self._creates:
             entry = _CreateEntry(
@@ -207,6 +245,10 @@ class SandboxRuntime:
                 image=image,
                 ports=ports,
                 network_policy=resolved,
+                runtime_class_name=effective_rc,
+                volumes=create_volumes,
+                compose=compose,
+                post_start_network_policy=post_resolved,
             )
             # Task's deferred start also bypasses an eager task factory: POST
             # cannot run before this complete entry is published, with no await.
@@ -217,11 +259,24 @@ class SandboxRuntime:
         entry = self._creates[name]
         if entry.release_task is not None or entry.confirmed_release is not None:
             raise ValueError(f"sandbox already released: {name}")
-        if (entry.image, entry.ports, entry.resources, entry.network_policy) != (
+        if (
+            entry.image,
+            entry.ports,
+            entry.resources,
+            entry.network_policy,
+            entry.runtime_class_name,
+            entry.volumes,
+            entry.compose,
+            entry.post_start_network_policy,
+        ) != (
             image,
             ports,
             effective_res,
             resolved,
+            effective_rc,
+            create_volumes,
+            compose,
+            post_resolved,
         ):
             raise ValueError(f"conflicting sandbox specification: {name}")
         task = entry.task
@@ -255,6 +310,8 @@ class SandboxRuntime:
             token=entry.token,
             op_id=entry.op_id,
             timeout=self.budgets.create_rpc,
+            runtime_class_name=entry.runtime_class_name,
+            volumes=entry.volumes,
             **policy_args,
         )
         # 先保存平台互斥回执，再允许释放任务和观察事件读取资源去向。
@@ -298,7 +355,34 @@ class SandboxRuntime:
         handle = ResourceHandle(name=name, id=sid, url=url, token=entry.token)
         ready_budget = self.budgets.ready if self.budgets.ready is not None else self.budgets.attempt
         err = await self.client.wait_ready(handle, timeout=ready_budget)
-        return err if isinstance(err, Failure) else handle
+        if isinstance(err, Failure):
+            return err
+        if entry.compose is not None:
+            if not isinstance(self.outer_client, OpenSandboxClient):
+                return Failure("DIND_RUNTIME_UNSUPPORTED", "compose", "compose requires OpenSandbox")
+            target = await start_compose_stack(
+                self.outer_client,
+                handle,
+                entry.compose,
+                session_id=f"{self.ctx.session_id}-{name}",
+                runtime_class=entry.runtime_class_name,
+                volumes=entry.volumes,
+                runtime_config=self.sandbox_cfg,
+                request_timeout=self.budgets.request,
+            )
+            if isinstance(target, Failure):
+                return target
+            entry.compose_target = target
+            handle = replace(handle, compose=target)
+        if entry.post_start_network_policy is not None:
+            if not isinstance(self.outer_client, OpenSandboxClient):
+                return Failure("NETWORK_POLICY_UPDATE_FAILED", "network", "requires OpenSandbox")
+            updated = await self.outer_client.update_network_policy(
+                handle.id, entry.post_start_network_policy, timeout=self.budgets.request
+            )
+            if isinstance(updated, Failure):
+                return updated
+        return handle
 
     async def release(self, name: str) -> Failure | None:
         entry = self._creates.get(name)
@@ -314,6 +398,57 @@ class SandboxRuntime:
         if errors:
             raise errors[0] if len(errors) == 1 else BaseExceptionGroup("sandbox release", errors)
         return cast(Failure | None, outcome)
+
+    async def install_harness(self, resource: ResourceHandle, *, stage: InstallStage) -> Failure | None:
+        """Apply the package mirror once, then the ordered install steps of one
+        stage."""
+        entry = self._creates.get(resource.name)
+        if entry is None:
+            raise ValueError(f"unknown sandbox: {resource.name}")
+        policy = entry.post_start_network_policy or entry.network_policy
+        offline = policy is not None and policy.default_action == "deny"
+        if stage == "before_prepare" and resource.id not in self._mirrored:
+            mirrored = await run_package_mirror(
+                self.client,
+                resource,
+                self.sandbox_cfg.pkg_mirror,
+                offline=offline,
+                request_timeout=self.budgets.request,
+            )
+            if isinstance(mirrored, Failure):
+                return mirrored
+            self._mirrored.add(resource.id)
+        return await run_harness_install(
+            self.client,
+            resource,
+            self.harness,
+            stage=stage,
+            offline=offline,
+            request_timeout=self.budgets.request,
+        )
+
+    async def capture_artifact(
+        self, resource: ResourceHandle, artifact: ArtifactTransfer
+    ) -> tuple[bytes, str] | Failure:
+        if isinstance(self.client, ComposeAwareClient):
+            return await self.client.capture_artifact(resource, artifact, timeout=self.budgets.request)
+        if artifact.get("kind", "file") != "file":
+            return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
+        payload = await self.client.download(resource, artifact["source"], timeout=self.budgets.request)
+        if isinstance(payload, Failure):
+            return payload
+        return Failure("ARTIFACT_MISSING", "artifact", artifact["source"]) if payload is None else (payload, "file")
+
+    async def restore_artifact(
+        self, resource: ResourceHandle, artifact: ArtifactTransfer, payload: bytes
+    ) -> Failure | None:
+        if isinstance(self.client, ComposeAwareClient):
+            return await self.client.restore_artifact(resource, artifact, payload, timeout=self.budgets.request)
+        if artifact.get("kind", "file") != "file":
+            return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
+        return await self.client.upload(
+            resource, artifact.get("dest", artifact["source"]), payload, timeout=self.budgets.request
+        )
 
     async def _release_one(self, entry: _CreateEntry) -> Failure | None:
         loop = asyncio.get_running_loop()
@@ -340,6 +475,17 @@ class SandboxRuntime:
         errors = [error for error in (original_error, collect_cancel) if error is not None]
         outcome: Failure | BaseException | None = Failure("DELETE_FAILED", "cleanup", "release deadline expired")
         sandbox_id = entry.receipt.id
+        if (
+            entry.compose_target is not None
+            and deadline - loop.time() > 20
+            and isinstance(self.outer_client, OpenSandboxClient)
+        ):
+            await stop_compose_stack_best_effort(
+                self.outer_client,
+                ResourceHandle(entry.name, sandbox_id, token=entry.token),
+                entry.compose_target,
+                timeout=15.0,
+            )
         if sandbox_id in self._delete_tasks_by_id or deadline > loop.time():
             if sandbox_id not in self._delete_tasks_by_id:
                 self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
@@ -488,6 +634,17 @@ class SandboxRuntime:
         if not isinstance(entry.receipt, _Known) or entry.receipt.id in delete_outcomes_by_id:
             return
         sandbox_id = entry.receipt.id
+        if (
+            entry.compose_target is not None
+            and deadline - loop.time() > 20
+            and isinstance(self.outer_client, OpenSandboxClient)
+        ):
+            await stop_compose_stack_best_effort(
+                self.outer_client,
+                ResourceHandle(entry.name, sandbox_id, token=entry.token),
+                entry.compose_target,
+                timeout=15.0,
+            )
         delete_outcomes_by_id[sandbox_id] = "NO_ACK"  # Claim once, before the first DELETE await.
         seconds_left = deadline - loop.time()
         if seconds_left <= 0:
@@ -835,7 +992,7 @@ class SandboxRuntime:
             resource=resource,
             kind=kind,
             directory=f"/private/jobs/{jid}",
-            client=self.client,
+            client=self.outer_client,
             budgets=self.budgets,
             output_dir=self.ctx.output_dir,
             session_id=self.ctx.session_id,
@@ -1244,17 +1401,12 @@ class SandboxRuntime:
         instruction: str,
         tool_environment: dict[str, str],
     ) -> tuple[str, str, str] | Failure:
-        """Deploy the offline runtime and private credentials/request once.
+        """Deploy private credentials/request once.
 
-        The task environment is already captured. Private model keys remain file-backed and are never part of the
-        environment supplied to tools.
+        The task environment is already captured. Runtime assets were installed through HarnessSpec.install; private
+        model keys remain file-backed and are never part of the environment supplied to tools.
         """
         res: ResourceHandle = workspace.resource
-        if self.harness.runtime_archive is not None:
-            installed = await self._unpack_bundle(res, self.harness.runtime_archive, self.harness.runtime_dir)
-            if isinstance(installed, Failure):
-                return installed
-
         if self.tool_user is not None:
             access_err = await self._configure_worker_access(job, workspace.path, self.tool_user)
         else:
@@ -1284,7 +1436,7 @@ class SandboxRuntime:
         worker_req = ma.WorkerRequest(
             workspace=workspace.path,
             instruction=instruction,
-            harness=self.harness,
+            harness=replace(self.harness, install=()),
             model=model_cfg,
             limits=ma.HarnessLimits(
                 agent_seconds=self.budgets.agent,

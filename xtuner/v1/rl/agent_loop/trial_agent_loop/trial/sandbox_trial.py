@@ -9,9 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated, Generic, Literal, Mapping
 
-import mini_agent as ma
 from mini_agent import Failure
-from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
@@ -20,14 +18,16 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime, validate_file_bindings
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentStageInput,
+    ArtifactTransfer,
     CommandSpec,
     GradeDecoder,
     NetworkPolicy,
     OptsT,
     PreparedWorkspace,
     ResourceHandle,
-    SandboxConfig,
     SandboxResourceInput,
+    SandboxRuntimeConfig,
+    SandboxVolume,
     ServiceInput,
     VerifyStageInput,
     WorkerCrashError,
@@ -62,18 +62,8 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     """通用沙箱执行器配置（留在 xtuner）；mini_crg 中常规任务只需继承并预置 decode_grade 与
     default_resources。"""
 
-    sandbox: SandboxConfig
-    harness: ma.HarnessSpec
+    runtime: SandboxRuntimeConfig
     decode_grade: GradeDecoder[OptsT] | None = None  # 走默认 run_task 时必填；子类覆写 run_task 时可省略
-    max_turns: int | None = 300
-    bridge_max_body_bytes: PositiveBytes = DEFAULT_MAX_REQUEST_BODY_BYTES
-    tool_user: str | None = None  # None=免降权直接运行（默认）；安全任务可显式设为 "agent-tools"
-    tool_env: dict[str, str] | None = None
-    # Capture in the image before any SDK/control variables are injected.
-    tool_env_command: tuple[str, ...] = ("env", "-0")
-    # Compatibility with experiment configs predating TrialAgentLoopConfig.fail_fast.
-    fail_fast_on_worker_crash: bool = False
-    require_clean_exit: bool = False
     # 单次 Attempt 的准入资源标价 (CPU, GiB, boxes)。可填资源峰值，也可填异构
     # 数据集的预估均值；None 保留原固定并发。
     admission_unit_cost: AdmissionUnitCost | None = None
@@ -83,18 +73,20 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
         unit_cost = self.admission_unit_cost
         if unit_cost is None:
             return None
-        can_probe = self.sandbox.backend == "opensandbox" and (
-            self.sandbox.platform == "dbox" or self.quota_tenant is not None
+        can_probe = self.runtime.backend == "opensandbox" and (
+            self.runtime.platform == "dbox" or self.quota_tenant is not None
         )
         cost = unit_cost if can_probe and unit_cost != "passive" else None
+        if cost is not None and self.runtime.runtime_class_name == "kata" and self.runtime.kata_memory_overhead_mb > 0:
+            cost = (cost[0], cost[1] + cost[2] * self.runtime.kata_memory_overhead_mb / 1024.0, cost[2])
         return AdaptiveConcurrencyGate(
             max_samples,
             cost=cost,
-            probe=partial(read_project_quota, self.sandbox, self.quota_tenant) if cost is not None else None,
+            probe=partial(read_project_quota, self.runtime, self.quota_tenant) if cost is not None else None,
             context={
-                "backend": self.sandbox.backend,
-                "platform": self.sandbox.platform,
-                "project": self.sandbox.project,
+                "backend": self.runtime.backend,
+                "platform": self.runtime.platform,
+                "project": self.runtime.project,
             },
         )
 
@@ -112,35 +104,13 @@ class SandboxTrial(Trial, Generic[OptsT]):
         if type(self).run_task is SandboxTrial.run_task and cfg.decode_grade is None:
             raise ValueError("Default SandboxTrial.run_task requires decode_grade")
         self._decode_grade: GradeDecoder[OptsT] | None = cfg.decode_grade
-        if cfg.tool_env is not None:
-            self.tool_env: dict[str, str] = dict(cfg.tool_env)
-        elif cfg.tool_user is not None:
-            self.tool_env = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": f"/home/{cfg.tool_user}",
-                "LANG": "C.UTF-8",
-            }
-        else:
-            self.tool_env = {}
 
     @observe_phase("trial/run", failure=Failure)
     @observe_sandbox_http
     async def run(self) -> TrialResult | Failure:
         ctx = self.ctx
         attempt_resources: ResourceSpec = self.cfg.resolve_task_resources(ctx.task.resources)
-        sandbox_runtime = SandboxRuntime(
-            ctx=ctx,
-            sandbox_cfg=self.cfg.sandbox,
-            default_resources=attempt_resources,
-            harness=self.cfg.harness,
-            max_turns=self.cfg.max_turns,
-            tool_user=self.cfg.tool_user,
-            tool_env=self.tool_env,
-            tool_env_command=self.cfg.tool_env_command,
-            fail_fast_on_worker_crash=self.cfg.fail_fast_on_worker_crash,
-            require_clean_exit=self.cfg.require_clean_exit,
-            bridge_max_body_bytes=self.cfg.bridge_max_body_bytes,
-        )
+        sandbox_runtime = self.cfg.runtime.build(ctx, default_resources=attempt_resources)
         async with sandbox_runtime:
             try:
                 outcome = await self.run_task(ctx.task, sandbox_runtime)
@@ -161,7 +131,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
             return sandbox_runtime.cleanup_failure
         return outcome
 
-    async def _use(self, name, rt):
+    async def _use(self, name, rt, *, include_harness_mounts=False):
         # 同名资源沿用首次创建和准备回执，因此不重发 POST 或 setup。
         if name not in self._opened:
             box = self._spec.sandboxes[name]
@@ -171,9 +141,17 @@ class SandboxTrial(Trial, Generic[OptsT]):
                 ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
                 resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
                 network_policy=box.get("network_policy"),
+                post_start_network_policy=box.get("post_start_network_policy"),
+                runtime_class_name=box.get("runtime_class_name"),
+                volumes=tuple(SandboxVolume(**volume) for volume in box.get("volumes") or ()),
+                compose=box.get("compose"),
+                include_harness_mounts=include_harness_mounts,
             )
             if isinstance(handle, Failure):
                 return handle
+            installed = await rt.install_harness(handle, stage="before_prepare")
+            if isinstance(installed, Failure):
+                return installed
             ws = None
             if name in self._spec.prepare:
                 prep = self._spec.prepare[name]
@@ -194,14 +172,17 @@ class SandboxTrial(Trial, Generic[OptsT]):
             raise ValueError("Default SandboxTrial.run_task requires decode_grade")
         rt = sandbox_runtime
         spec = self._spec = TaskSpec.model_validate(task.data)
-        spec.validate_references(self.cfg.sandbox.backend, self.ctx.model.url)
-        spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.require_clean_exit)
+        spec.validate_references(self.cfg.runtime.backend, self.ctx.model.url)
+        spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.runtime.require_clean_exit)
         self._opened: dict[str, tuple[ResourceHandle, PreparedWorkspace | None]] = {}
         self._services: dict[str, str] = {}
         services = self._services
+        agent_stage, verify_stage = spec.run_agent, spec.verify
+        agent_name, verify_name = agent_stage["sandbox"], verify_stage["sandbox"]
 
         for svc in spec.services:
-            bound = await self._use(svc["sandbox"], rt)
+            # agent 盒即使先以 service 身份创建，也必须带上 harness 只读卷。
+            bound = await self._use(svc["sandbox"], rt, include_harness_mounts=(svc["sandbox"] == agent_name))
             if isinstance(bound, Failure):
                 return bound
             handle, ws = bound
@@ -217,12 +198,13 @@ class SandboxTrial(Trial, Generic[OptsT]):
                 return url
             services[svc["name"]] = url
 
-        agent_stage, verify_stage = spec.run_agent, spec.verify
-        agent_name, verify_name = agent_stage["sandbox"], verify_stage["sandbox"]
-        bound = await self._use(agent_name, rt)
+        bound = await self._use(agent_name, rt, include_harness_mounts=True)
         if isinstance(bound, Failure):
             return bound
-        _, ws = bound
+        agent_handle, ws = bound
+        installed = await rt.install_harness(agent_handle, stage="before_agent")
+        if isinstance(installed, Failure):
+            return installed
         outputs = agent_stage.get("outputs", {})
         paths = tuple(dict.fromkeys(outputs.values()))
         agent = await rt.run_agent(ws, task.instruction, **({"outputs": paths} if paths else {}))
@@ -231,6 +213,13 @@ class SandboxTrial(Trial, Generic[OptsT]):
         inputs = bind_agent_inputs(self.ctx.output_dir, outputs, agent.artifacts, verify_stage.get("inputs", {}))
         if isinstance(inputs, Failure):
             return inputs
+        captured: list[tuple[ArtifactTransfer, bytes]] = []
+        for artifact in agent_stage.get("artifacts", []):
+            snapshot = await rt.capture_artifact(agent_handle, artifact)
+            if isinstance(snapshot, Failure):
+                return snapshot
+            payload, _ = snapshot
+            captured.append((artifact, payload))
         # 已核验候选原始 bytes；独立 solver 再取得删除回执后，才允许创建 grader。
         if (
             agent_name != verify_name
@@ -245,6 +234,10 @@ class SandboxTrial(Trial, Generic[OptsT]):
         if isinstance(bound, Failure):
             return bound
         handle, ws = bound
+        for artifact, payload in captured:
+            restored = await rt.restore_artifact(handle, artifact, payload)
+            if isinstance(restored, Failure):
+                return restored
         evidence = await rt.verify(
             handle,
             command=verify_stage["command"],

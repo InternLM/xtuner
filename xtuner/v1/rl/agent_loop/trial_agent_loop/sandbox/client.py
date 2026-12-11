@@ -21,7 +21,9 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     GatewayCluster,
     NetworkPolicy,
     ResourceHandle,
-    SandboxConfig,
+    RuntimeClassName,
+    SandboxRuntimeConfig,
+    SandboxVolume,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec
 from xtuner.v1.rl.observability import current_observation, observe_phase
@@ -31,7 +33,7 @@ from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, record_com
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
 
 
-async def read_project_quota(sandbox_cfg: SandboxConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
+async def read_project_quota(sandbox_cfg: SandboxRuntimeConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
     """One bounded read, separate from owned sandbox lifecycle clients."""
     started = time.time()
     try:
@@ -176,8 +178,8 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
 
 
 class OpenSandboxClient:
-    def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
-        self.cfg: SandboxConfig = cfg
+    def __init__(self, cfg: SandboxRuntimeConfig, session_id: str) -> None:
+        self.cfg: SandboxRuntimeConfig = cfg
         self.base_url: str = cfg.endpoint.rstrip("/")
         self.project: str = cfg.project
         self.session_id: str = session_id
@@ -236,35 +238,54 @@ class OpenSandboxClient:
         op_id: str,
         timeout: float,
         network_policy: NetworkPolicy | None = None,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
+        disable_project_data_mount: bool = True,
         on_status: Callable[[int], None] | None = None,
     ) -> tuple[str, str] | Failure:
         exposed: list[int] = sorted({18080, 44772, *ports})
-        resp = await self._req(
-            "POST",
-            "/v1/sandboxes",
-            timeout=timeout,
-            json_body={
-                **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
-                "image": {"uri": image},
-                "entrypoint": ["sleep", "inf"],
-                "timeout": int(ttl),
-                "resourceRequests": _format_k8s_resources(resources),
-                "ports": [{"containerPort": p, "name": f"p{p}", "protocol": "tcp"} for p in exposed],
-                "env": {"EXECD_ACCESS_TOKEN": token},
-                "extensions": {
-                    "project": self.project,
-                    "sandboxGroup": self.session_id,
-                    "runtimeClassName": self.cfg.runtime_class_name,
-                    "disableProjectDataMount": "true",
-                },
-                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
-            },
-        )
+        effective_runtime = runtime_class_name or self.cfg.runtime_class_name
+        extensions: JsonObject = {
+            "project": self.project,
+            "sandboxGroup": self.session_id,
+            "runtimeClassName": effective_runtime,
+        }
+        if not volumes and disable_project_data_mount:
+            extensions["disableProjectDataMount"] = "true"
+        payload: JsonObject = {
+            **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
+            "image": {"uri": image},
+            "entrypoint": ["sleep", "inf"],
+            "timeout": int(ttl),
+            "resourceRequests": _format_k8s_resources(resources),
+            "ports": [{"containerPort": p, "name": f"p{p}", "protocol": "tcp"} for p in exposed],
+            "env": {"EXECD_ACCESS_TOKEN": token},
+            "extensions": extensions,
+            "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+        }
+        if volumes:
+            if self.cfg.platform != "dbox":
+                raise ValueError("Sandbox volumes require platform='dbox'")
+            payload["volumes"] = [volume.to_payload() for volume in volumes]
+        resp = await self._req("POST", "/v1/sandboxes", timeout=timeout, json_body=payload)
         if isinstance(resp, Failure):
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
         if on_status is not None:
             on_status(resp.status_code)
         return decode_create_response(resp, op_id)
+
+    async def update_network_policy(self, sandbox_id: str, policy: NetworkPolicy, *, timeout: float) -> Failure | None:
+        resp = await self._req(
+            "PUT",
+            f"/v1/sandboxes/{sandbox_id}/network-policy",
+            timeout=timeout,
+            json_body=policy.to_payload(),
+        )
+        if isinstance(resp, Failure):
+            return resp
+        return (
+            None if resp.is_success else Failure("NETWORK_POLICY_UPDATE_FAILED", "network", f"HTTP {resp.status_code}")
+        )
 
     @observe_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
@@ -430,7 +451,7 @@ class HBoxClient(OpenSandboxClient):
     generated token authenticates execd.
     """
 
-    def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
+    def __init__(self, cfg: SandboxRuntimeConfig, session_id: str) -> None:
         super().__init__(cfg, session_id)
         self._access_tokens: dict[str, str] = {}
 
@@ -468,8 +489,12 @@ class HBoxClient(OpenSandboxClient):
         op_id: str,
         timeout: float,
         network_policy: NetworkPolicy | None = None,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
         on_status: Callable[[int], None] | None = None,
     ) -> tuple[str, str] | Failure:
+        if volumes:
+            raise ValueError("hbox does not support sandbox volumes")
         response = await self._req(
             "POST",
             "/v1/sandboxes",
@@ -520,8 +545,8 @@ class EnvGatewayClient:
     """统一沙箱网关 env-gateway (pbox / hbox / dbox) 适配实现（保留 HBox URL query
     token）。"""
 
-    def __init__(self, cfg: SandboxConfig) -> None:
-        self.cfg: SandboxConfig = cfg
+    def __init__(self, cfg: SandboxRuntimeConfig) -> None:
+        self.cfg: SandboxRuntimeConfig = cfg
         self.base_url: str = cfg.endpoint.rstrip("/")
         self.cluster_name: GatewayCluster = cfg.cluster_name
         self.user: str = cfg.user
@@ -563,7 +588,11 @@ class EnvGatewayClient:
         token: str,
         op_id: str,
         timeout: float,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
     ) -> tuple[str, str] | Failure:
+        if volumes:
+            raise ValueError("env_gateway does not support sandbox volumes")
         resp = await self._req(
             "POST",
             f"{self.base_url}/envs",
@@ -751,7 +780,7 @@ class EnvGatewayClient:
         await self.http.aclose()
 
 
-def make_sandbox_client(cfg: SandboxConfig, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
+def make_sandbox_client(cfg: SandboxRuntimeConfig, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
     if cfg.backend == "env_gateway":
         return EnvGatewayClient(cfg)
     if cfg.platform == "hbox":

@@ -86,9 +86,7 @@ def _make_loss_config(**kwargs: Any) -> DistillationLossConfig:
     return DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"}, **kwargs)
 
 
-def _make_distillation_config(
-    loss_config: DistillationLossConfig, **kwargs: Any
-) -> DistillationConfig:
+def _make_distillation_config(loss_config: DistillationLossConfig, **kwargs: Any) -> DistillationConfig:
     return DistillationConfig(
         loss_config=loss_config,
         teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],

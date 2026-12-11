@@ -602,7 +602,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
     from sandbox_http_fixture import SandboxPlatform
     from test_sandbox_runtime_v3 import platform_server
 
-    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxConfig, cmd
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, WORKSPACE, SandboxRuntimeConfig, cmd
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, TrialContext
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.execution import execute_trial
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
@@ -731,14 +731,18 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
             try:
                 async with platform_server(platform_with_late_turn) as endpoint:
                     cfg = SandboxTrialConfig(
-                        sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-                        harness=HarnessSpec(
-                            "mini_swe",
-                            python=isolated_worker_python,
-                            options={"prompt_profile": "mini"},
-                            env={"PYTHONPATH": str(plugins)},
+                        runtime=SandboxRuntimeConfig(
+                            endpoint=endpoint,
+                            project="test",
+                            credential_file=str(key),
+                            harness=HarnessSpec(
+                                "mini_swe",
+                                python=isolated_worker_python,
+                                options={"prompt_profile": "mini"},
+                                env={"PYTHONPATH": str(plugins)},
+                            ),
+                            max_turns=5,
                         ),
-                        max_turns=5,
                         decode_grade=decode,
                     )
                     task = TaskInput(

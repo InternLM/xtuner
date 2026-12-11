@@ -32,7 +32,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import (
     QuotaUnavailable,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project_quota
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import TrialAgentLoopConfig
@@ -336,9 +336,9 @@ def test_hbox_requires_two_positive_samples_and_out_of_order_is_not_credit():
 def sandbox_config(tmp_path, **updates):
     key = tmp_path / "key"
     key.write_text("ak:secret")
-    return SandboxConfig(
-        endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates
-    )
+    updates.setdefault("harness", HarnessSpec("mini_swe"))
+    return SandboxRuntimeConfig(
+        endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates)
 
 
 @pytest.mark.parametrize("platform", ["dbox", "hbox"])
@@ -443,9 +443,7 @@ def test_quota_cancellation_propagates(tmp_path, monkeypatch):
 )
 def test_unit_cost_shape_and_positive_finite_pydantic_contract(tmp_path, unit_cost):
     with pytest.raises(ValueError):
-        SandboxTrialConfig(
-            sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=unit_cost
-        )
+        SandboxTrialConfig(runtime=sandbox_config(tmp_path), admission_unit_cost=unit_cost)
 
 
 @pytest.mark.parametrize(
@@ -463,8 +461,7 @@ def test_serializable_single_or_multi_box_cost_and_passive_routing(
     tmp_path, backend, platform, tenant, unit_cost, probes
 ):
     cfg = SandboxTrialConfig(
-        sandbox=sandbox_config(tmp_path, backend=backend, platform=platform),
-        harness=HarnessSpec("mini_swe"),
+        runtime=sandbox_config(tmp_path, backend=backend, platform=platform),
         admission_unit_cost=unit_cost,
         quota_tenant=tenant,
     )
@@ -476,9 +473,7 @@ def test_serializable_single_or_multi_box_cost_and_passive_routing(
 
 
 def test_adaptive_config_rejects_multiple_loop_actors_without_changing_default(tmp_path):
-    cfg = SandboxTrialConfig(
-        sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=(2, 6, 1)
-    )
+    cfg = SandboxTrialConfig(runtime=sandbox_config(tmp_path), admission_unit_cost=(2, 6, 1))
     kwargs = dict(
         hf_checkpoint="unused",
         trial_cfg=cfg,
@@ -566,9 +561,7 @@ def test_real_loop_waits_for_quota_before_starting_attempt_budget(tmp_path, monk
         BudgetConfig.gates = []
         platform = LifecyclePlatform()
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
-            cfg = BudgetConfig(
-                sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1) if adaptive else None
-            )
+            cfg = BudgetConfig(runtime=base.runtime, admission_unit_cost=(2, 6, 1) if adaptive else None)
             loop, config = rig.build(
                 trial_cfg=cfg,
                 observability=False,
@@ -653,7 +646,7 @@ def test_real_create_429_reaches_gate_and_preserves_original_failed_sample(tmp_p
         BudgetConfig.reader = quota
         BudgetConfig.gates = []
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
-            cfg = BudgetConfig(sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1))
+            cfg = BudgetConfig(runtime=base.runtime, admission_unit_cost=(2, 6, 1))
             loop, _ = rig.build(trial_cfg=cfg, observability=False, rate_limit_backoff_s=0.01)
             parts = await loop.generate_sample(attempt(sid=888, scenario="normal"))
             assert len(parts) == 1 and parts[0].extra_fields["agent_failure"]["code"] == "RESOURCE_RATE_LIMITED"

@@ -22,7 +22,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     TASK_DIR,
     WORKSPACE,
     ResourceHandle,
-    SandboxConfig,
+    SandboxRuntimeConfig,
     cmd,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
@@ -73,13 +73,17 @@ async def runtime_for(tmp_path, platform, *, tool_user=None):
     key.write_text("external-key")
     async with platform_server(platform) as endpoint:
         async with SandboxRuntime(
-            ctx=context(tmp_path, command=2),
-            sandbox_cfg=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-            default_resources=ResourceSpec(),
-            harness=HarnessSpec("mini_swe"),
-            max_turns=1,
-            tool_user=tool_user,
-            tool_env={},
+            SandboxRuntimeConfig(
+                endpoint=endpoint,
+                project="test",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+                max_turns=1,
+                tool_user=tool_user,
+                tool_env={},
+            ),
+            context(tmp_path, command=2),
+            ResourceSpec(),
         ) as runtime:
             yield runtime
 
@@ -216,7 +220,9 @@ def test_gateway_reports_unsupported_native_workspace_without_an_exec(tmp_path):
     async def scenario():
         async with platform_server(platform) as endpoint:
             client = EnvGatewayClient(
-                SandboxConfig(backend="env_gateway", endpoint=endpoint, project="test", credential_file=str(key))
+                SandboxRuntimeConfig(
+                    backend="env_gateway", endpoint=endpoint, project="test", credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),)
             )
             try:
                 result = await client.native_cwd(ResourceHandle("solver", "known"), timeout=2)
@@ -277,14 +283,18 @@ def test_native_workspace_reaches_real_tools_and_verify_cwd(tmp_path, isolated_w
     async def scenario():
         async with platform_server(platform) as endpoint, platform_server(model) as model_url:
             cfg = SandboxTrialConfig(
-                sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-                harness=HarnessSpec(
-                    "mini_swe",
-                    python=isolated_worker_python,
-                    options={"prompt_profile": "mini"},
-                    env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
+                runtime=SandboxRuntimeConfig(
+                    endpoint=endpoint,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec(
+                        "mini_swe",
+                        python=isolated_worker_python,
+                        options={"prompt_profile": "mini"},
+                        env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
+                    ),
+                    max_turns=5,
                 ),
-                max_turns=5,
                 decode_grade=decode,
             )
             expected = "$1" if use_workspace else "$3"
