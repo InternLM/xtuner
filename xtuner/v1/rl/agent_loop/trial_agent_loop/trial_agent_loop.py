@@ -37,6 +37,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.observability import (
     Observation,
+    admission_journal,
     current_observation,
     otel,
     record_admission_decision,
@@ -426,6 +427,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         *,
         enable_partial_rollout: bool = False,
     ) -> list[RolloutState]:
+        # Admission deduplication only spans this group; it is not persisted on RolloutState.extra_fields,
+        # so downstream model_copy(deep=True) hooks cannot split or pollute the journal.
+        with admission_journal():
+            return await self._generate_group(rollout_state, enable_partial_rollout=enable_partial_rollout)
+
+    async def _generate_group(
+        self,
+        rollout_state: list[RolloutState],
+        *,
+        enable_partial_rollout: bool = False,
+    ) -> list[RolloutState]:
         tasks: list[asyncio.Task[list[RolloutState]]] = []
         owned: list[RolloutState] = []
         handed_off: bool = False
@@ -462,13 +474,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 )
             with observation.phase("admission/sample") if observation else nullcontext():
                 samples = await self._retain_trainable_trials(samples)
+            # The first pass either keeps completed Attempts or retires every SID into terminal placeholders.
+            # Placeholders cannot become trainable again, so a second pass would only replay the same decision.
+            retention_open = bool(samples) and get_group_status(samples) == Status.COMPLETED
             if self.judger is not None and self.enable_batch_judge and get_group_status(samples) == Status.COMPLETED:
                 samples = await self.run_judger(samples)
             samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
             samples = await self._teacher_scorer.on_group_ready(samples)
             # Postprocessing can fail or filter a previously trainable Attempt.
-            with observation.phase("admission/sample") if observation else nullcontext():
-                samples = await self._retain_trainable_trials(samples)
+            if retention_open:
+                with observation.phase("admission/sample") if observation else nullcontext():
+                    samples = await self._retain_trainable_trials(samples)
             with observation.phase("admission/group") if observation else nullcontext():
                 samples = await self._filter_training_group(samples)
             handed_off = True
