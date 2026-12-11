@@ -417,6 +417,23 @@ class TrainingController:
         )
         return data_packer.plan(lengths)
 
+    @staticmethod
+    def _session_target_payloads(
+        estimator: TokenAdvantageEstimator,
+        states: list[RolloutState],
+        values: list[torch.Tensor],
+        pack_plan: PackPlan,
+    ) -> tuple[list[torch.Tensor], list[tuple[TokenBatchProto, TokenBatchProto]]]:
+        """Build worker payloads from one globally ordered batch before either role updates."""
+        advantages, returns = session_token_targets(estimator, states, values)
+        return advantages, [
+            (
+                TokenBatchProto.concat([advantages[index] for index in rank.global_indices]),
+                TokenBatchProto.concat([returns[index] for index in rank.global_indices]),
+            )
+            for rank in pack_plan.ranks
+        ]
+
     def _prepare_ppo_targets(
         self,
         prepared: _PreparedBatch,
@@ -470,16 +487,9 @@ class TrainingController:
             value_results[worker_index] for worker_index in range(len(self.workers)) if is_representative[worker_index]
         ]
         values = pack_plan.restore_rows(cast(list[TokenBatchProto], rows_by_dp))
-        advantages, returns = session_token_targets(estimator, prepared["rollout_items"], values)
-        targets_by_dp = [
-            ray.put(
-                (
-                    TokenBatchProto.concat([advantages[index] for index in rank.global_indices]),
-                    TokenBatchProto.concat([returns[index] for index in rank.global_indices]),
-                )
-            )
-            for rank in pack_plan.ranks
-        ]
+        advantages, payloads = self._session_target_payloads(estimator, prepared["rollout_items"], values, pack_plan)
+        targets_by_dp = [ray.put(payload) for payload in payloads]
+        del payloads
         ray.get(
             [
                 worker.set_ppo_targets.remote(targets_by_dp[worker_index // data_replicate_size])  # type: ignore[attr-defined]

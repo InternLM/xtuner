@@ -58,7 +58,7 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
                 assert "project" not in req.query
             else:
                 assert req.query["project"] == "hbox-project"
-            assert req.headers["OPEN-SANDBOX-API-KEY"] == "external-key"
+            assert req.headers["OPEN-SANDBOX-API-KEY"] == "external-id:external-key"
             if req.path == "/v1/sandboxes":
                 creates.append(await req.json())
                 return web.json_response(
@@ -93,7 +93,7 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
             raise AssertionError(req.path)
 
         key = tmp_path / "key"
-        key.write_text("external-key")
+        key.write_text(json.dumps({"access_key_id": "external-id", "secret_key": "external-key"}))
         async with platform_server(platform) as url:
             client = make_sandbox_client(
                 SandboxConfig(

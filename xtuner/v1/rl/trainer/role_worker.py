@@ -15,6 +15,7 @@ from xtuner.v1.model.base import ModelItem
 from xtuner.v1.rl.loss import BaseRLLossConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
+from xtuner.v1.utils.memory_watch import log_memory_event
 
 from .train_batch import resolve_mm_inputs
 
@@ -229,11 +230,13 @@ class RoleWorker(ABC):
         if not (path / ".metadata").is_file():
             raise FileNotFoundError(f"Checkpoint at {path} has no DCP metadata.")
         initial_lrs = self.lr_scheduler.get_last_lr() if self.lr_scheduler is not None else None
+        log_memory_event(f"rank{self.rank}:{self.role_name}", "resume=start")
         self.engine.load_dcp(
             weights_dir=path,
             load_states=cfg.load_optimizer_states,
             load_args=cfg.load_optimizer_args,
         )
+        log_memory_event(f"rank{self.rank}:{self.role_name}", "resume=dcp_complete")
         state_file = path / "role_state.pt"
         if not state_file.is_file():
             raise FileNotFoundError(f"Role checkpoint at {path} has no role_state.pt.")

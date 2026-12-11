@@ -142,6 +142,8 @@ flowchart LR
 
 宿主新入口需将 `<XTuner>/plugins` 加入 `PYTHONPATH`。实际执行与资源管理、模型结算、TITO 导出、采样训练分别保持独立边界，以便检查每一步的完成证据。
 
+`TrialContext.judger` 是可选的共享 `RemoteJudger`：仅当 Loop 配置了单个 RemoteJudger 且 `enable_batch_judge=False` 时传入新的轻量代理，只携带 actor 句柄与名称，不携带父端 `preprocess_judger` 或客户端、线程池等活跃资源；本地 Judge、JudgePool、批量评分及未配置时均为 None。Trial 负责按 Judge 契约完成预处理，再调用 `ctx.judger.judge_payload(payload)`；该 payload-only 代理调用 `judge()`/`preprocess()`/`postprocess()` 会在调用端立即抛 `RuntimeError` 提示改用 `judge_payload()`，不再延迟到远端 actor 报错。共享 actor 执行 payload 评分，不接收完整 RolloutState。等待始终 await 原 ObjectRef，协程取消只对该请求调用 `ray.cancel(force=False, recursive=False)`，不 kill 共享 actor；取消请求失败记录原异常，仍传播原取消。执行、模型结算、轨迹导出与释放继续由现有所有者负责。公开回归见 `tests/rl/test_judger.py` 的请求取消和 Trial 上下文传输用例。
+
 ## 单次尝试失败与持续生产
 
 `TrialAgentLoopConfig.fail_fast` 默认关闭，通过 `TrialContext` 传到本地和 Ray Trial。关闭时，意外做题、轨迹导出或转换异常记录原堆栈和 SID，完成必要收尾后返回单次 Failure。开启时，完成同样的收尾并抛出原异常。明确的业务 Failure 保留原失败码。旧 `SandboxTrialConfig.fail_fast_on_worker_crash=True` 仅在已确认 worker 崩溃处停训，不扩大到评分、清理或转换异常。
@@ -196,6 +198,8 @@ flowchart LR
     E --> F["私有评分"]
     F --> G["真实轨迹交接、按SID准入"]
 ```
+
+原生图片轨迹保留后端实际 token；训练回放同时校验 image token 总数及每张图连续 span 的长度与 HF grid 推导的占位数一致，总数相同但逐图错位也必须拒绝。公开回归见 `tests/rl/test_session_server_multimodal.py`。
 
 SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入Trie。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 

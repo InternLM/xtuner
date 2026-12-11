@@ -77,6 +77,7 @@ import inspect
 from typing import Any, Callable, TypeAlias, cast
 
 import httpx
+import ray
 from pydantic import BaseModel, ConfigDict, Field
 from ray.actor import ActorClass, ActorProxy
 
@@ -234,6 +235,13 @@ class RemoteJudger(Judger):
     ``JudgerActor`` lives in the Ray worker process and owns the real local
     judger instance that executes ``judge_payload``. Batch support is determined
     by that actor-side judger.
+
+    When constructed without ``preprocess_judger`` (e.g. the lightweight proxy
+    handed to ``TrialContext``), the proxy is payload-only: it must be driven
+    through ``judge_payload`` with a payload prepared by the caller. Calling
+    ``judge``, ``preprocess``, or ``postprocess`` on such a proxy raises
+    immediately instead of silently applying the default payload contract and
+    failing later on the remote actor.
     """
 
     def __init__(self, actor: RayJudgerProxy, judger_name: str, preprocess_judger: Judger | None = None):
@@ -241,23 +249,42 @@ class RemoteJudger(Judger):
         self.actor = actor
         self.preprocess_judger = preprocess_judger
 
+    def _require_preprocess_judger(self) -> Judger:
+        # 无本地 preprocess_judger 即为 payload-only 轻量代理，只允许 judge_payload()。
+        if self.preprocess_judger is None:
+            raise RuntimeError(
+                f"RemoteJudger '{self._judger_name}' is a payload-only proxy without a local preprocess judger; "
+                "build the payload on the caller side and use judge_payload() instead of "
+                "judge()/preprocess()/postprocess()."
+            )
+        return self.preprocess_judger
+
+    async def judge(self, rollout_state: RolloutState) -> RolloutState:
+        self._require_preprocess_judger()
+        return await super().judge(rollout_state)
+
     # Preprocess must run on the driver before the Ray call. Otherwise the full
     # RolloutState would be serialized to the actor, and remote branches with
     # custom preprocess logic would lose the payload fields they require.
     # Postprocess also runs on the driver because it writes the output back to
     # the original RolloutState retained by the caller.
     def preprocess(self, rollout_state: RolloutState) -> JudgerPayload:
-        if self.preprocess_judger is None:
-            return super().preprocess(rollout_state)
-        return self.preprocess_judger.preprocess(rollout_state)
+        return self._require_preprocess_judger().preprocess(rollout_state)
 
     def postprocess(self, rollout_state: RolloutState, output: JudgerOutput) -> RolloutState:
-        if self.preprocess_judger is None:
-            return super().postprocess(rollout_state, output)
-        return self.preprocess_judger.postprocess(rollout_state, output)
+        return self._require_preprocess_judger().postprocess(rollout_state, output)
 
     async def judge_payload(self, payload: JudgerPayloadBatch) -> JudgerOutputBatch:
-        return await self.actor.judge_payload.remote(payload)
+        result = self.actor.judge_payload.remote(payload)
+        try:
+            return await result
+        except asyncio.CancelledError:
+            # 已收到本次等待的取消，只请求取消原 Judge 调用，不终止共享 actor。
+            try:
+                ray.cancel(result, force=False, recursive=False)
+            except Exception:
+                logger.exception("Could not cancel the original Judge request")
+            raise
 
 
 class JudgerPool(Judger):

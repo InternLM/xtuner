@@ -518,7 +518,9 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             torch.manual_seed(seed)
             model = config.build().to("cuda")
             model.fully_shard(fsdp)
-            optimizer = MuonConfig(lr=0.01, weight_decay=0.01, swap_optimizer=swap, use_triton=use_triton).build(model)
+            optimizer = MuonConfig(
+                lr=0.01, weight_decay=0.01, swap_optimizer=swap, use_triton=use_triton, offload_non_blocking=False
+            ).build(model)
             return model, optimizer
 
         model, optimizer = build(42, False)
@@ -537,7 +539,7 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
         engine.optimizer = optimizer
         assert engine.put_optimizer_to_device("cpu") is True
         assert all(
-            value.to_local().device.type == "cpu"
+            value.to_local().device.type == "cpu" and not value.to_local().is_pinned()
             for state in optimizer.state.values()
             for value in state.values()
             if isinstance(value, torch.Tensor)
@@ -611,13 +613,17 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
                         assert actual.device.type == "cpu" and actual.is_pinned()
                         assert torch.equal(actual, expected), key
 
-    @parametrize.parametrize("swap", [False, True])
-    def test_adamw_state_device_policy(self, swap: bool):
+    @parametrize.parametrize("policy", ["default", "pageable", "swap"])
+    def test_adamw_state_device_policy(self, policy: str):
         """AdamW moves existing state; SwapAdamW keeps its pinned state on the
         host."""
         self.create_pg("cuda")
         model = ToyMoEModelConfig(compile_cfg=False).build().to("cuda")
-        optimizer = AdamWConfig(lr=0.01, swap_optimizer=swap).build(model)
+        swap = policy == "swap"
+        config = AdamWConfig(lr=0.01, swap_optimizer=swap)
+        if policy == "pageable":
+            config.offload_non_blocking = False
+        optimizer = config.build(model)
         assert isinstance(optimizer, SwapAdamW if swap else AdamW)
         for group in optimizer.param_groups:
             for param in group["params"]:
@@ -640,6 +646,8 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             if isinstance(value, torch.Tensor)
         )
         assert engine.put_optimizer_to_device("cpu") is False
+        for state in optimizer.state.values():
+            assert state["exp_avg"].is_pinned() == (policy != "pageable")
         assert engine.put_optimizer_to_device("cuda") is not swap
         assert engine.put_optimizer_to_device("cuda") is False
         for (param, key), expected in values.items():

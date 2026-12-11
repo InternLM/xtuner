@@ -10,6 +10,7 @@ import torch.distributed as dist
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from xtuner.v1.config.optim import LRConfig, OptimConfig
+from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.loss.utils import sp_gather
 from xtuner.v1.model.base import ModelItem, TransformerConfig
@@ -26,10 +27,14 @@ from .train_batch import TrainBatch, iter_cpu_packs, resolve_mm_inputs
 
 
 if TYPE_CHECKING:
-    from xtuner.v1.data_proto.sequence_context import SequenceContext
     from xtuner.v1.rl.advantage.base import TokenAdvantageEstimator
 
     from .worker import WorkerLogItem
+
+try:
+    from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+except ImportError:
+    DeepEPDispatcher = None  # type: ignore[assignment,misc]
 
 
 DEVICE = get_device()
@@ -84,6 +89,7 @@ class CriticWorker(RoleWorker):
     """
 
     role_name = "critic"
+    _collect_warmed_up = False
 
     def __init__(self, worker_cfg: CriticWorkerConfig, ctx: RoleContext, fsdp_cfg) -> None:
         super().__init__(worker_cfg, ctx)
@@ -137,16 +143,36 @@ class CriticWorker(RoleWorker):
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         rows: list[torch.Tensor | None] = [None] * len(batch.plan.global_indices)
         self.engine._maybe_precompute_float8_dynamic_scale_for_fsdp()
-        for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
-            full_seq = full_pack.full_data["seq_ctx"]
-            pack_length = full_seq.input_ids.shape[1]
-            seq_ctx = self._to_device_seq(full_seq)
-            local = self.forward_only(seq_ctx).squeeze(-1)
-            full = sp_gather(local, self.sp_mesh, dim=1) if self.sp_mesh.size() > 1 else local
-            full = full[:, :pack_length]  # remove SP padding; unpack removes pack padding
-            for sample_index, value in batch.unpack_rows(full_pack, full):
-                rows[sample_index] = value
-            # Empty packs still run the same forward/gather and unpack to [].
+        if not self._collect_warmed_up:
+            length = batch.pack_max_length
+            tokens = cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long))
+            warmup_seq = SequenceContext.from_input_ids((tokens,), device="cpu")
+            if batch.attrs["use_3d_position_ids"]:
+                positions = torch.arange(length).view(1, 1, -1).expand(3, 1, -1).contiguous()
+                warmup_seq.position_ids = cast(torch.LongTensor, positions)
+            self.forward_only(self._to_device_seq(warmup_seq))
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.synchronize(self.device)
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier()
+            # 本地预热和已初始化的全组屏障均已完成，可以开始首批实际取值。
+            self._collect_warmed_up = True
+        try:
+            for pack_ordinal, full_pack in enumerate(iter_cpu_packs(batch, pack_indices, self._resolve_refs)):
+                if DeepEPDispatcher is not None:
+                    DeepEPDispatcher._pack_ordinal = pack_ordinal
+                full_seq = full_pack.full_data["seq_ctx"]
+                pack_length = full_seq.input_ids.shape[1]
+                seq_ctx = self._to_device_seq(full_seq)
+                local = self.forward_only(seq_ctx).squeeze(-1)
+                full = sp_gather(local, self.sp_mesh, dim=1) if self.sp_mesh.size() > 1 else local
+                full = full[:, :pack_length]  # remove SP padding; unpack removes pack padding
+                for sample_index, value in batch.unpack_rows(full_pack, full):
+                    rows[sample_index] = value
+                # Empty packs still run the same forward/gather and unpack to [].
+        finally:
+            if DeepEPDispatcher is not None:
+                DeepEPDispatcher._pack_ordinal = None
         if any(row is None for row in rows):
             raise RuntimeError("pack plan did not cover every local sample")
         resolved = [cast(torch.Tensor, row) for row in rows]

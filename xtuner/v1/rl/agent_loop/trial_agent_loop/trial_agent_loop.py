@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from mini_agent.protocol import SamplingParams
@@ -34,7 +34,8 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialResult,
     TrialTerminal,
 )
-from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
+from xtuner.v1.rl.judger import Judger, RemoteJudger
 from xtuner.v1.rl.observability import (
     Observation,
     current_observation,
@@ -43,6 +44,7 @@ from xtuner.v1.rl.observability import (
     record_execution_result,
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
+from xtuner.v1.rl.rollout.multimodal import image_training_info
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
@@ -52,6 +54,8 @@ from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
+    image_data: NotRequired[list[str]]
+    image_data_in_response: NotRequired[bool]
     input_ids: list[int]
     labels: list[int]
     logprobs: list[float]
@@ -181,6 +185,11 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 ),
                 rollout_ctl=self.rollout_ctl,
                 fail_fast=self.config.fail_fast,
+                judger=(
+                    RemoteJudger(self.judger.actor, self.judger.get_judger_name())
+                    if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
+                    else None
+                ),
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -397,6 +406,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     terminal=terminal,
                     pack=self.config.limits.pack,
                     timeout_failure=timeout_failure,
+                    processor=self.processor,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -549,6 +559,7 @@ def materialize_training_segments(
     terminal: TrialTerminal,
     pack: int,
     timeout_failure: Failure | None = None,
+    processor: Any = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
@@ -588,6 +599,19 @@ def materialize_training_segments(
             if timeout_failure is not None:
                 part.finish_reason = "timeout"
                 part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
+            # 已拿到结算后的轨迹，图片、位置和 prompt 边界都以当前分段为准。
+            part.mm_info = None
+            part.position_ids = None
+            part.extra_fields.pop("image_data", None)
+            part.extra_fields.pop("image_processor_kwargs", None)
+            part.extra_fields.pop("train_prompt_ids", None)
+            if images := item.get("image_data"):
+                part.extra_fields["image_data"] = list(images)
+                part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
+                # 轨迹标记了后缀图片区间，按 TrainBatch 移位后的输入重建图片与位置。
+                image_input_ids = item["input_ids"][:-1] if item.get("image_data_in_response") else item["prompt_ids"]
+                part.mm_info, part.position_ids = image_training_info(processor, images, image_input_ids)
+                put_to_ray(part)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens

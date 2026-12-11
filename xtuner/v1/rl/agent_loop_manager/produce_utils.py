@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol, runtime_checkable
@@ -263,6 +263,7 @@ class BaseProduceContext:
             logger.warning(f"Discard invalid generated group for task={self.task_name!r}: {exc}")
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, Status.FAILED, samples=len(group))
+            self.progress.add_failed_codes(self.task_name, _failure_code_counts(group))
             await release_and_discard_rollout_groups([group])
             return False
 
@@ -270,6 +271,9 @@ class BaseProduceContext:
             # 失败样本和业务过滤样本都不进入 replay buffer。
             self.progress.add_produced(self.task_name, samples=len(group), tokens=produced_tokens)
             self.progress.add_discarded(self.task_name, initial_status, samples=len(group))
+            if initial_status == Status.FAILED:
+                # 已拿到整组的终态回执；按 agent_failure.code 细分（如 judge 失败丢组），供窗口指标独立观测。
+                self.progress.add_failed_codes(self.task_name, _failure_code_counts(group))
             await release_and_discard_rollout_groups([group])
             return False
 
@@ -306,6 +310,7 @@ class ProduceBatchResult:
         leftover_expired (int): Number of expired groups remaining in the replay buffer.
         failed_samples (int): Number of failed samples observed in the current produce window, including replay-buffer leftovers and samples discarded before insertion.
         filtered_samples (int): Number of filtered samples observed in the current produce window, including replay-buffer leftovers and samples discarded before insertion.
+        failed_code_samples (dict[str, int]): Failed samples discarded before insertion, counted per ``agent_failure`` code (e.g. ``GDP_JUDGE_FAILED``); replay-buffer leftovers are not code-split.
         raw_rewards_sum (float): Sum of rewards produced before replay-buffer insertion for the current window.
         raw_rewards_count (int): Number of reward-bearing samples included in ``raw_rewards_sum``.
         produced_samples (int): Number of rollout samples produced in the current produce window.
@@ -330,6 +335,7 @@ class ProduceBatchResult:
     # failed / filtered are produce-window sample counts, not pure buffer leftover snapshots
     failed_samples: int = 0
     filtered_samples: int = 0
+    failed_code_samples: dict[str, int] = field(default_factory=dict)
     # rewards produced during the current produce window, including completed and filtered groups.
     raw_rewards_sum: float = 0.0
     raw_rewards_count: int = 0
@@ -418,6 +424,17 @@ _MANAGER_STATE_PATH = "agent_loop_manager_state.json"
 _STATUS_POLL_INTERVAL_S = 1.0
 
 
+def _failure_code_counts(group: list[RolloutState]) -> dict[str, int]:
+    """Count per-code ``agent_failure`` markers on a group being discarded."""
+    counts: dict[str, int] = {}
+    for item in group:
+        failure = item.extra_fields.get("agent_failure")
+        code = failure.get("code") if isinstance(failure, dict) else None
+        if isinstance(code, str) and code:
+            counts[code] = counts.get(code, 0) + 1
+    return counts
+
+
 def _fill_leftover_counts(result: ProduceBatchResult, status_counts: dict[Status, int]) -> None:
     result.leftover_init = status_counts.get(Status.INIT, 0)
     result.leftover_completed = status_counts.get(Status.COMPLETED, 0)
@@ -435,6 +452,8 @@ def _merge_discarded_counts(
     discarded_failed, discarded_filtered = progress.consume_discarded(task_name)
     result.failed_samples += discarded_failed
     result.filtered_samples += discarded_filtered
+    for code, count in progress.consume_failed_codes(task_name).items():
+        result.failed_code_samples[code] = result.failed_code_samples.get(code, 0) + count
 
 
 def allocate_task_batch_sizes(
@@ -534,6 +553,7 @@ def aggregate_task_results(
     leftover_expired = 0
     failed_samples = 0
     filtered_samples = 0
+    failed_code_samples: dict[str, int] = {}
     total_group_count = 0
     weighted_group_mean_sum = 0.0
     weighted_group_p50_sum = 0.0
@@ -555,6 +575,8 @@ def aggregate_task_results(
         leftover_expired += result.leftover_expired
         failed_samples += result.failed_samples
         filtered_samples += result.filtered_samples
+        for code, count in result.failed_code_samples.items():
+            failed_code_samples[code] = failed_code_samples.get(code, 0) + count
         raw_rewards_sum += result.raw_rewards_sum
         raw_rewards_count += result.raw_rewards_count
         produced_samples += result.produced_samples
@@ -576,6 +598,7 @@ def aggregate_task_results(
         leftover_expired=leftover_expired,
         failed_samples=failed_samples,
         filtered_samples=filtered_samples,
+        failed_code_samples=failed_code_samples,
         raw_rewards_sum=raw_rewards_sum,
         raw_rewards_count=raw_rewards_count,
         produced_samples=produced_samples,

@@ -1,4 +1,5 @@
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
@@ -14,6 +15,7 @@ from .trace_selection import _select_train_trace_segments
 _STORE_NAME = "rollout_trace_store"
 _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
+_MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
 def _free_ray_refs(obj: Any):
@@ -128,6 +130,10 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         trace["input_ids"].extend(node_val.token_ids)
         trace["labels"].extend(node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
+        if node_val.image_data:
+            trace.setdefault("image_data", []).extend(node_val.image_data)
+            if node is not nodes[0]:
+                trace["image_data_in_response"] = True
         expert_keys.append(node_val.expert_key)
         if node_val.tool_call_count is not None:
             tool_call_counts.append(node_val.tool_call_count)
@@ -207,6 +213,9 @@ class TokenizedSegment(BaseModel):
     labels: List[int] | None = Field(default=None, repr=False)
     logprobs: List[float] | None = Field(default=None, repr=False)
     expert_key: Any = Field(default=None, repr=False)
+    expert_layout: tuple[int, int, str] | None = Field(default=None, repr=False)
+    image_data: list[str] | None = Field(default=None, repr=False)
+    image_keys: list[str] | None = Field(default=None, repr=False)
     # Assistant turns only: number of tool calls in that turn (0 = plain reply).
     # ``None`` on prompt-delta segments and on assistant turns written before
     # the field existed; export reports ``None`` when any assistant turn is
@@ -589,6 +598,90 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
+    def find_multimodal_prefix(
+        self,
+        session_id: str,
+        prompt_ids: list[int],
+        image_spans: list[tuple[int, int]],
+        image_keys: list[str],
+        expert_layout: tuple[int, int, str] | None,
+    ) -> tuple[str, int, int]:
+        """Find the longest reusable prefix ending at an unambiguous committed response."""
+        trie = self.sessions.get(session_id)
+        if trie is None:
+            return "", 0, 0
+        image_ends = [end for _, end in image_spans]
+        matches: dict[int, tuple[str, int] | None] = {}
+        stack = [(key, node, 0, 0) for key, node in trie.root.children.items() if key.startswith(_MULTIMODAL_PREFIX)]
+        while stack:
+            key, node, offset, image_offset = stack.pop()
+            segment = node.value
+            if (
+                not isinstance(segment, TokenizedSegment)
+                or segment.image_keys is None
+                or segment.expert_layout != expert_layout
+            ):
+                continue
+            end = offset + len(segment.token_ids)
+            if prompt_ids[offset:end] != segment.token_ids:
+                continue
+            image_end = bisect_right(image_ends, end, lo=image_offset)
+            if image_end < len(image_spans) and image_spans[image_end][0] < end:
+                continue
+            if image_keys[image_offset:image_end] != segment.image_keys:
+                continue
+            if segment.finish_reason is not None and (segment.token_ids or end < len(prompt_ids)):
+                # 同长度有多个已提交回复时，不能猜测该前缀来自哪次采样。
+                matches[end] = (key, image_end) if end not in matches else None
+            stack.extend((key + edge, child, end, image_end) for edge, child in node.children.items())
+        for end in sorted(matches, reverse=True):
+            if matches[end] is not None:
+                key, image_end = matches[end]
+                return key, end, image_end
+        return "", 0, 0
+
+    def commit_multimodal_turn(
+        self, session_id: str, prefix: str, prompt: TokenizedSegment | None, response: TokenizedSegment
+    ) -> None:
+        """Publish both nodes in one actor call so partial exports see only finished turns."""
+        request_id = response.request_id
+        if (
+            not request_id
+            or response.model_step is None
+            or response.finish_reason is None
+            or response.messages is None
+        ):
+            raise ValueError("Multimodal trace turn is missing sampling provenance")
+        if prefix:
+            trie = self.sessions.get(session_id)
+            if trie is None or not prefix.startswith(_MULTIMODAL_PREFIX):
+                raise ValueError("Multimodal trace prefix is missing its committed response")
+            key, parents = trie.search(prefix)
+            if key != prefix or not getattr(parents[-1].value, "finish_reason", None):
+                raise ValueError("Multimodal trace prefix is missing its committed response")
+        elif prompt is None:
+            raise ValueError("Multimodal trace root requires a prompt")
+        trie = self.get_or_create(session_id)
+        stack = list(trie.root.children.values())
+        while stack:
+            node = stack.pop()
+            if getattr(node.value, "request_id", None) == request_id:
+                raise ValueError(f"Conflicting trace write: request_id={request_id}")
+            stack.extend(node.children.values())
+        # 父回复与请求 ID 校验通过后，用寻址边原子提交本轮的 prompt 增量和回复。
+        edge = request_id.encode().hex() + ":"
+        key = prefix or _MULTIMODAL_PREFIX
+        prompt_edge = edge + "p/" if prompt is not None else ""
+        response_edge = edge + "r/"
+        full_key = key + prompt_edge + response_edge
+        if trie.search(full_key)[0] != prefix:
+            raise ValueError("Conflicting trace write: multimodal address overlaps an existing path")
+        if prompt is not None:
+            prompt.text = prompt_edge
+            trie.insert(key + prompt_edge, prompt)
+        response.text = response_edge
+        trie.insert(full_key, response)
+
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.
 
@@ -751,6 +844,8 @@ class RolloutTraceStore:
             "request_ids": path_ids,
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
+            **({"image_data": trace["image_data"]} if "image_data" in trace else {}),
+            **({"image_data_in_response": True} if trace.get("image_data_in_response") else {}),
         }
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:

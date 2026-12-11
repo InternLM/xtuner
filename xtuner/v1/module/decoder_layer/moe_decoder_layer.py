@@ -363,6 +363,8 @@ class MoEDecoderLayer(nn.Module):
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
         )
+        if hasattr(self.dispatcher, "_layer_idx"):
+            self.dispatcher._layer_idx = layer_idx
         # Set by the owning model for the duration of a train step; receives this rank's grouped-GEMM row count
         # (routed token copies landing on its local experts) after every dispatch.
         self.recv_tokens_hook: Callable[[int], None] | None = None

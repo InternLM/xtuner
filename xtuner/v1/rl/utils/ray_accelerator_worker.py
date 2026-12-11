@@ -447,6 +447,10 @@ class AutoAcceleratorWorkers:
     ) -> tuple[list[ActorProxy[T]], list[tuple[int, int]]]:
         """Create workers from an existing placement group.
 
+        Compiler cache defaults are isolated by placement group ID and rank.
+        Actor runtime_env overrides process settings; explicit compiler paths and
+        XTUNER_COMPILE_CACHE_DIR retain their existing import-time semantics.
+
         Args:
             worker_cls: The class of the worker to instantiate.
             worker_config: The configuration for each worker instance.
@@ -461,12 +465,30 @@ class AutoAcceleratorWorkers:
         device_type = cls.get_device_type(pg)
         sorted_bundle_idxs, master_addr, master_port, world_size = cls.get_spmd_info(pg)
 
+        base_runtime_env = worker_cls._default_options.get("runtime_env") or {}
+        cache_root = os.getenv("XTUNER_PER_RANK_CACHE_ROOT") or "/tmp"
         workers_list: list[ActorProxy[T]] = []
         rank_bundle_idx_list: list[tuple[int, int]] = []
         for rank, bundle_idx in enumerate(sorted_bundle_idxs):
+            rank_cache = os.path.join(cache_root, f"cache_pg_{pg.id.hex()}", f"rank_{rank}")
+            env_vars = dict(base_runtime_env.get("env_vars") or {})
+            if "XTUNER_COMPILE_CACHE_DIR" in os.environ:
+                env_vars.setdefault("XTUNER_COMPILE_CACHE_DIR", os.environ["XTUNER_COMPILE_CACHE_DIR"])
+            for name, directory in (
+                ("TRITON_CACHE_DIR", "triton"),
+                ("TILELANG_CACHE_DIR", "tilelang"),
+                ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+                ("PYTORCH_KERNEL_CACHE_PATH", "torch_kernels"),
+            ):
+                if name in os.environ:
+                    env_vars.setdefault(name, os.environ[name])
+                # 已有共享根时由 xtuner.v1 派生编译器路径；kernel cache 不在其派生项内。
+                elif not env_vars.get("XTUNER_COMPILE_CACHE_DIR") or name == "PYTORCH_KERNEL_CACHE_PATH":
+                    env_vars.setdefault(name, os.path.join(rank_cache, directory))
             worker = worker_cls.options(
                 placement_group=pg,
                 placement_group_bundle_index=bundle_idx,
+                runtime_env={**base_runtime_env, "env_vars": env_vars},
                 **pg_options,
             ).remote(worker_config, rank, master_addr, master_port, world_size, device_type)
             workers_list.append(worker)
