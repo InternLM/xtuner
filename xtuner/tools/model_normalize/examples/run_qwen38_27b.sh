@@ -2,8 +2,8 @@
 # Qwen3.8 27B: FP32 scale computation and reference-guided scale storage.
 set -Eeuo pipefail
 
-if [[ $# -ne 1 || ! "$1" =~ ^(bf16|fp8|fp8-sr|both)$ ]]; then
-  echo "usage: $0 {bf16|fp8|fp8-sr|both}" >&2
+if [[ $# -ne 1 || ! "$1" =~ ^(bf16|fp8|fp8-sr|all)$ ]]; then
+  echo "usage: $0 {bf16|fp8|fp8-sr|all}" >&2
   exit 2
 fi
 MODE="$1"
@@ -17,7 +17,7 @@ require_file() {
 require_file "${SOURCE_DIR}/config.json"
 require_file "${SOURCE_DIR}/model.safetensors.index.json"
 
-# Validate both modes before starting a potentially expensive repack.
+# Validate inputs before starting a potentially expensive repack.
 if [[ "${MODE}" != bf16 ]]; then
   : "${REFERENCE_DIR:?set REFERENCE_DIR to the verified FP8 reference}"
   require_file "${REFERENCE_DIR}/config.json"
@@ -33,14 +33,14 @@ if [[ -n "${BASE_MODEL_DIR:-}" ]]; then
   EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL_DIR}")
 fi
 
-if [[ "${MODE}" == bf16 || "${MODE}" == both ]]; then
+if [[ "${MODE}" == bf16 || "${MODE}" == all ]]; then
   bash "${RUNNER}" repack \
     --source "${SOURCE_DIR}" \
     --output "${OUTPUT_ROOT}/hf_bf16" \
     --shard-size-gb "${SHARD_SIZE_GB}" \
     "${EXTRA_ARGS[@]}"
 fi
-if [[ "${MODE}" == fp8 || "${MODE}" == both ]]; then
+if [[ "${MODE}" == fp8 || "${MODE}" == all ]]; then
   bash "${RUNNER}" to-fp8 \
     --source "${SOURCE_DIR}" \
     --output "${OUTPUT_ROOT}/hf_fp8" \
@@ -52,7 +52,7 @@ if [[ "${MODE}" == fp8 || "${MODE}" == both ]]; then
     --max-save-workers "${MAX_SAVE_WORKERS:-4}" \
     "${EXTRA_ARGS[@]}"
 fi
-if [[ "${MODE}" == fp8-sr ]]; then
+if [[ "${MODE}" == fp8-sr || "${MODE}" == all ]]; then
   bash "${RUNNER}" to-fp8 \
     --source "${SOURCE_DIR}" \
     --output "${OUTPUT_ROOT}/hf_fp8_sr" \

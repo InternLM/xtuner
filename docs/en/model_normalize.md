@@ -80,7 +80,7 @@ native BF16 bases.
 
 ## Qwen3.8 27B
 
-`examples/run_qwen38_27b.sh {bf16|fp8|fp8-sr|both}` provides an explicit-reference
+`examples/run_qwen38_27b.sh {bf16|fp8|fp8-sr|all}` provides an explicit-reference
 entry point for `Qwen/Qwen3.8-27B` and `Qwen/Qwen3.8-27B-FP8`. This dense
 vision-language model uses the `qwen3_5` architecture, 64 language layers,
 hidden size 5120, and one MTP layer. Confirm these against the training export.
@@ -90,20 +90,20 @@ SOURCE_DIR=/path/to/hf-training-export \
 OUTPUT_ROOT=/path/to/separate-release-directory \
 REFERENCE_DIR=/path/to/verified-fp8-reference \
 SHARD_SIZE_GB=4 \
-bash xtuner/tools/model_normalize/examples/run_qwen38_27b.sh both
+bash xtuner/tools/model_normalize/examples/run_qwen38_27b.sh all
 ```
 
 The shard size above is illustrative, not an official shard-count match.
 `SHARD_SIZE_GB` defaults to 4 GiB. Products are written to
 `OUTPUT_ROOT/hf_bf16`, `OUTPUT_ROOT/hf_fp8` (RTN), and `OUTPUT_ROOT/hf_fp8_sr`
-(stochastic rounding). `both` generates `hf_bf16` and `hf_fp8` (RTN). The
+(stochastic rounding). `all` generates all three products in sequence. The
 wrapper does not overwrite existing products and does not fall back to
 heuristic quantization.
 
 FP8 requires both the reference index and config, without downloading its
 weights. `BLOCK_SIZE` defaults to 128 and must match the verified reference's
 square `weight_block_size`; `MAX_SAVE_WORKERS` defaults to 4; `SR_SEED`
-defaults to `0` (used by `fp8-sr`). The existing
+defaults to `0` (used by `fp8-sr` and `all`). The existing
 converter emits E4M3FN weights. This wrapper selects
 `--scale-compute-dtype float32`: scales are computed in FP32, weights are divided by the unrounded
 FP32 scales, and scales are then stored as BF16 using `DTYPE_MAP`. The wrapper loads the bundled Qwen3.8-27B FP8 dtype map by default. Set
