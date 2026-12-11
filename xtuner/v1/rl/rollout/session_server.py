@@ -565,6 +565,8 @@ class SessionServer:
             # tool calls, even though their prompt is already in input_ids.
             worker_req["messages"] = []
             worker_req.pop("system", None)
+            # LMDeploy rejects output_config coexisting with raw input_ids.
+            worker_req.pop("output_config", None)
         else:
             worker_req["messages"] = []
 
