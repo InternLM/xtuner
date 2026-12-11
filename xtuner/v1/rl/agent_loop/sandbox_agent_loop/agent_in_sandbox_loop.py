@@ -617,7 +617,7 @@ class AgentInSandboxLoop(AgentLoop):
                 str(rollout_state.session_id),
                 prompt_text,
                 expected_request_ids=record["request_ids"] if self.require_turn_provenance else None,
-                require_routed_experts=self.require_turn_provenance,
+                require_routed_experts=self.require_routed_experts,
             )
             segment_state.input_ids = data["input_ids"]
             segment_state.labels = data["labels"]

@@ -786,6 +786,7 @@ class BaseRLTrainer:
             sync_weights_interval=cfg.sync_weights_interval,
             rollout_teacher_scorer_config=self._distillation.rollout_teacher_scorer_config,
             cross_weight_update_rollout=cfg.rollout_config.cross_weight_update_rollout,
+            enable_return_routed_experts=cfg.rollout_config.enable_return_routed_experts,
         )
         self.agent_loop_manager = cast(AgentLoopManager | DisaggAgentLoopManager, agent_loop_manager)
 

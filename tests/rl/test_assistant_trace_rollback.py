@@ -177,6 +177,12 @@ class TestTraceSelection(unittest.TestCase):
 
 class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
     async def test_selection_preserves_real_export_provenance_reasoning_and_r3(self):
+        await self._check_real_trace_export(require_routed_experts=True)
+
+    async def test_dense_trace_preserves_turn_provenance_without_routed_experts(self):
+        await self._check_real_trace_export(require_routed_experts=False)
+
+    async def _check_real_trace_export(self, *, require_routed_experts):
         store = RolloutTraceStore.__ray_metadata__.modified_class()
         old = [{"role": "user", "content": "P"}, assistant("A", reasoning_content="think")]
         echo = [{"role": "user", "content": "P"}, assistant("A"), {"role": "tool", "content": "T"}, assistant("B")]
@@ -193,7 +199,7 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
                     token_ids=ids,
                     labels=ids if generated else [-100] * len(ids),
                     logprobs=[-0.25] * len(ids),
-                    expert_key="r3-sentinel",
+                    expert_key="r3-sentinel" if require_routed_experts else None,
                     request_id=request_id,
                     model_step=step,
                 ),
@@ -204,7 +210,9 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
         insert(echo[:3], [4, 5], False, "b", 1)
         insert(echo, [6, 7], True, "b", 1)
         before = [
-            store.export_training_trace("123", render(ms), expected_request_ids=[rid], require_routed_experts=True)
+            store.export_training_trace(
+                "123", render(ms), expected_request_ids=[rid], require_routed_experts=require_routed_experts
+            )
             for ms, rid in ((old, "a"), (echo, "b"))
         ]
         exports = []
@@ -216,6 +224,7 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
         loop = AgentInSandboxLoop.__new__(AgentInSandboxLoop)
         loop.mode = "train"
         loop.require_turn_provenance = True
+        loop.require_routed_experts = require_routed_experts
         loop.enable_last_assistant_rollback = True
         loop.tokenizer = Mock()
         loop.tokenizer.apply_chat_template.side_effect = lambda messages, **_: render(messages)
@@ -258,13 +267,13 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(actual.session_id, 123)
         self.assertEqual(item.artifacts, original)
         self.assertEqual([kwargs["expected_request_ids"] for _, kwargs in exports], [["a"], ["b"]])
-        self.assertTrue(all(kwargs["require_routed_experts"] for _, kwargs in exports))
+        self.assertEqual([kwargs["require_routed_experts"] for _, kwargs in exports], [require_routed_experts] * 2)
         self.assertEqual(kept[0].extra_fields["agent_artifacts"], original)
         self.assertNotIn("agent_artifacts", kept[1].extra_fields)
         for ms, rid, expected in ((old, "a", before[0]), (echo, "b", before[1])):
             self.assertEqual(
                 store.export_training_trace(
-                    "123", render(ms), expected_request_ids=[rid], require_routed_experts=True
+                    "123", render(ms), expected_request_ids=[rid], require_routed_experts=require_routed_experts
                 ),
                 expected,
             )

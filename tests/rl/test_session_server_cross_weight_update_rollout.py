@@ -141,14 +141,58 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         await gate.seal(2)
         await gate.drain(timeout=1)
 
+    async def test_anthropic_context_rejection_settles_safely(self):
+        await self._publish()
+        self.upstream_response = web.json_response(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Input length (100) must be smaller than the model context length (50).",
+                },
+            },
+            status=400,
+        )
+        response = await self.proxy_client.post("/v1/messages", json=self._payload())
+        self.assertEqual(response.status, 400)
+        self.on_response.assert_not_awaited()
+
+        gate = self.session_server.request_gate
+        self.assertEqual(gate.snapshot()["active"], [])
+        self.assertEqual(gate.snapshot()["failures"], {})
+        await gate.seal(2)
+        await gate.drain(timeout=1)
+        await gate.install_version(2, 1)
+        await gate.reopen(2)
+
+    async def test_unknown_anthropic_error_still_blocks_weight_update(self):
+        await self._publish()
+        self.upstream_response = web.json_response(
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "Unknown generation failure"}},
+            status=400,
+        )
+        response = await self.proxy_client.post("/v1/messages", json=self._payload())
+        self.assertEqual(response.status, 400)
+        self.on_response.assert_not_awaited()
+
+        gate = self.session_server.request_gate
+        self.assertTrue(gate.snapshot()["failures"])
+        await gate.seal(2)
+        with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
+            await gate.drain(timeout=1)
+
     async def test_cross_weight_update_rollout_rejects_untraced_or_streaming_generation(self):
         await self._publish()
 
-        anthropic = await self.proxy_client.post("/v1/messages", json=self._payload(stream=True))
         streaming = await self.proxy_client.post("/v1/chat/completions", json=self._payload(stream=True))
         untraced = await self.proxy_client.post("/v1/chat/completions", json=self._payload(return_token_ids=False))
+        anthropic_streaming = await self.proxy_client.post("/v1/messages", json=self._payload(stream=True))
+        anthropic_untraced = await self.proxy_client.post("/v1/messages", json=self._payload(return_token_ids=False))
 
-        self.assertEqual([anthropic.status, streaming.status, untraced.status], [400, 400, 400])
+        self.assertEqual(
+            [streaming.status, untraced.status, anthropic_streaming.status, anthropic_untraced.status],
+            [400, 400, 400, 400],
+        )
         self.assertEqual(self.upstream_calls, [])
 
     async def test_connection_timeout_before_send_does_not_hold_the_session(self):
@@ -188,6 +232,28 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
                 await gate.drain(timeout=1)
         finally:
             self.upstream_gate.set()
+
+    async def test_cross_weight_update_rollout_accepts_anthropic_messages(self):
+        await self._publish()
+        self.upstream_response = web.json_response(
+            {
+                "id": "msg_upstream",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "world"}],
+                "stop_reason": "end_turn",
+            }
+        )
+
+        response = await self.proxy_client.post("/v1/messages", json=self._payload())
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertNotEqual(body["id"], "msg_upstream")
+        self.assertEqual(self.on_response.await_count, 1)
+        gate = self.session_server.request_gate
+        self.assertEqual(gate.snapshot()["failures"], {})
+        await gate.seal(2)
+        await gate.drain(timeout=1)
 
     async def test_private_control_fields_are_stripped_from_the_wire_body(self):
         await self._publish()

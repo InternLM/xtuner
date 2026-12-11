@@ -5,7 +5,7 @@ import copy
 import importlib
 import traceback
 import uuid
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from lagent.utils import create_object, ctx_session_id
 
@@ -18,7 +18,7 @@ from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
-from xtuner.v1.rl.utils import create_task
+from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
 from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
 
@@ -95,6 +95,8 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     sample_timeout_s: float | None = None
     mode: Literal["train", "eval"] = "train"
     requires_rollout_proxy: bool = True
+    require_turn_provenance: bool = False
+    retire_route_on_completion: bool = False
 
     def build_local(
         self,
@@ -111,11 +113,16 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             max_concurrent_samples=self.max_concurrent_samples,
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
+            require_turn_provenance=self.require_turn_provenance,
+            retire_route_on_completion=self.retire_route_on_completion,
         )
 
 
 class AgentInLocalhostLoop(AgentLoop):
     """AgentLoop adapter for localhost_agent_loop runners."""
+
+    require_turn_provenance: bool = False
+    retire_route_on_completion: bool = False
 
     def __init__(
         self,
@@ -127,14 +134,20 @@ class AgentInLocalhostLoop(AgentLoop):
         max_concurrent_samples: int | None = None,
         sample_timeout_s: float | None = None,
         mode: Literal["train", "eval"] = "train",
+        require_turn_provenance: bool = False,
+        retire_route_on_completion: bool = False,
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
+        if retire_route_on_completion and rollout_ctl is None:
+            raise ValueError("retire_route_on_completion=True requires rollout_ctl.")
         super().__init__(rollout_ctl, sample_params, hf_checkpoint, judger, logger)
         self.max_concurrent_samples = max_concurrent_samples
         self.sample_timeout_s = sample_timeout_s
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
+        self.require_turn_provenance = require_turn_provenance
+        self.retire_route_on_completion = retire_route_on_completion
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
         async def generate_one(state: RolloutState) -> RolloutState:
@@ -146,13 +159,10 @@ class AgentInLocalhostLoop(AgentLoop):
             state = await self._teacher_scorer.on_sample_ready(state)
             return state
 
-        tasks: list[asyncio.Task[RolloutState]] = []
         for state in rollout_state:
             state.sample_params = self.sample_params
-            task = create_task(generate_one(state))
-            tasks.append(task)
-
-        samples = await asyncio.gather(*tasks)
+        # Wait for every Runner cleanup before completing group cancellation or failure.
+        samples = await await_cancellable_tasks(generate_one(state) for state in rollout_state)
         samples = _drop_failed_train_samples(samples, self.mode)
         samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
         samples = await self._teacher_scorer.on_group_ready(samples)
@@ -195,6 +205,13 @@ class AgentInLocalhostLoop(AgentLoop):
                 error_msg=f"{type(exc).__name__}: {exc}",
                 agent_status="exception",
             )
+        finally:
+            # Retire HTTP ownership after completion/cancellation; training consumers still own the trace.
+            if self.retire_route_on_completion and rollout_state.session_id is not None:
+                assert self.rollout_ctl is not None
+                await await_owned_operation(
+                    cast(Any, self.rollout_ctl.retire_route_sessions).remote([str(rollout_state.session_id)])
+                )
 
     async def _generate_sample_impl(self, rollout_state: RolloutState) -> RolloutState:
         item = rollout_state.extra_fields["rollout_item"].model_copy(deep=True)
@@ -266,6 +283,19 @@ class AgentInLocalhostLoop(AgentLoop):
             return
 
         segment = item.artifacts["messages"][-1]
+        expected_request_ids: list[str] | None = None
+        if self.require_turn_provenance:
+            raw_request_ids = segment.get("request_ids")
+            if (
+                not isinstance(raw_request_ids, list)
+                or not raw_request_ids
+                or not all(isinstance(rid, str) and rid for rid in raw_request_ids)
+            ):
+                raise ValueError(
+                    "require_turn_provenance=True requires segment['request_ids'] to be a non-empty list[str]."
+                )
+            expected_request_ids = raw_request_ids
+
         text = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(segment["messages"]),
             tools=segment["tools"],
@@ -273,7 +303,12 @@ class AgentInLocalhostLoop(AgentLoop):
             add_generation_prompt=False,
         )
         prompt_text = text[:-1] if text.endswith("\n") else text
-        data = await get_store().export_training_trace.remote(str(rollout_state.session_id), prompt_text)
+        data = await get_store().export_training_trace.remote(
+            str(rollout_state.session_id),
+            prompt_text,
+            expected_request_ids=expected_request_ids,
+            require_routed_experts=self.require_routed_experts,
+        )
 
         rollout_state.input_ids = data["input_ids"]
         rollout_state.labels = data["labels"]
@@ -281,8 +316,12 @@ class AgentInLocalhostLoop(AgentLoop):
         # 恢复 input_ids == prompt_ids + response_ids，不依赖 dataset 侧 prompt_ids。
         rollout_state.prompt_ids = list(data["prompt_ids"])
         rollout_state.response_ids = list(data["response_ids"])
+        if self.require_turn_provenance:
+            rollout_state.response_model_steps = data["response_model_steps"]
+            rollout_state.extra_fields["request_ids"] = data["request_ids"]
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
+        rollout_state.routed_experts_shared = data["routed_experts_shared"]
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 

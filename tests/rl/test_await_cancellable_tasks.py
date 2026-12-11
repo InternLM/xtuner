@@ -30,6 +30,7 @@ with patch.dict(
         "lagent.utils.rate_limiter": MagicMock(),
     },
 ):
+    from xtuner.v1.rl.agent_loop.localhost_agent_loop.agent_in_localhost_loop import AgentInLocalhostLoop
     from xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop import AgentInSandboxLoop
 
 
@@ -159,9 +160,15 @@ class TestRemoteCancellation(unittest.TestCase):
         self.assertEqual(list(loads.values()), [0])
 
 
-class TestSandboxGroupCancellation(unittest.IsolatedAsyncioTestCase):
-    async def test_generate_group_waits_for_every_sample_cleanup(self):
-        loop = AgentInSandboxLoop.__new__(AgentInSandboxLoop)
+class TestAgentGroupCancellation(unittest.IsolatedAsyncioTestCase):
+    async def test_sandbox_group_waits_for_every_sample_cleanup(self):
+        await self._check_group_cleanup(AgentInSandboxLoop)
+
+    async def test_localhost_group_waits_for_every_sample_cleanup(self):
+        await self._check_group_cleanup(AgentInLocalhostLoop)
+
+    async def _check_group_cleanup(self, loop_class):
+        loop = loop_class.__new__(loop_class)
         loop.sample_params = None
         loop._sample_semaphore = None
         loop.mode = "train"

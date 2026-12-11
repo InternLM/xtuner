@@ -86,6 +86,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
         *,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
+        require_routed_experts: bool = False,
     ) -> AgentLoopSpec[SampleT]:
         from xtuner.v1.rl.distillation import RolloutTeacherScorer
 
@@ -96,6 +97,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
                 logger=logger,
             )
             agent_loop.is_valid_sample_fn = is_valid_sample_fn
+            agent_loop.require_routed_experts = require_routed_experts
             agent_loop._set_teacher_scorer(
                 rollout_teacher_scorer_config.build(
                     defers_to_filter=is_valid_sample_fn is not None,
@@ -121,6 +123,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
                 logger=logger,
                 is_valid_sample_fn=is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=require_routed_experts,
             )
         return self._build_ray_actor(
             rollout_controller=rollout_controller,
@@ -130,6 +133,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
             logger=logger,
             is_valid_sample_fn=is_valid_sample_fn,
             rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+            require_routed_experts=require_routed_experts,
         )
 
     @abstractmethod
@@ -158,6 +162,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
         logger=None,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
+        require_routed_experts: bool = False,
     ) -> RayAgentLoopProxy[SampleT]:
         return cast(
             "RayAgentLoopProxy[SampleT]",
@@ -173,6 +178,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
                 capture_child_tasks=True,
                 is_valid_sample_fn=is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=require_routed_experts,
             ),
         )
 
@@ -187,6 +193,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
         start_bundle_idx: int = 0,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
+        require_routed_experts: bool = False,
     ) -> list[RayAgentLoopProxy[SampleT]]:
         return cast(
             list["RayAgentLoopProxy[SampleT]"],
@@ -203,6 +210,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
                 capture_child_tasks=True,
                 is_valid_sample_fn=is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=require_routed_experts,
             ),
         )
 
@@ -217,6 +225,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
         start_bundle_idx: int = 0,
         is_valid_sample_fn: IsValidSampleFn | None = None,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
+        require_routed_experts: bool = False,
     ) -> RouterAgentLoop[SampleT]:
         return RouterAgentLoop(
             workers=self._build_ray_actors(
@@ -229,6 +238,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
                 start_bundle_idx=start_bundle_idx,
                 is_valid_sample_fn=is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=require_routed_experts,
             ),
             rollout_ctl=rollout_controller,
         )
@@ -240,6 +250,8 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
     Each loop owns its group orchestration. Single-sample loops reuse AgentLoop; segmented loops return lists without
     changing that contract.
     """
+
+    require_routed_experts: bool = False
 
     def __init__(
         self,
@@ -260,6 +272,7 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
         self.judger = judger
         self.enable_batch_judge = enable_batch_judge
         self.is_valid_sample_fn: IsValidSampleFn | None = None
+        self.require_routed_experts: bool = False
         if logger is None:
             self.logger = get_logger()
         else:
@@ -482,6 +495,7 @@ class AgentLoopActor(Generic[SampleT]):
         is_valid_sample_fn: IsValidSampleFn | None = None,
         *,
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
+        require_routed_experts: bool = False,
     ):
         from xtuner.v1.rl.distillation import RolloutTeacherScorer
 
@@ -491,6 +505,7 @@ class AgentLoopActor(Generic[SampleT]):
             logger=logger,
         )
         self.agent_loop.is_valid_sample_fn = is_valid_sample_fn
+        self.agent_loop.require_routed_experts = require_routed_experts
         self.agent_loop._set_teacher_scorer(
             rollout_teacher_scorer_config.build(
                 defers_to_filter=is_valid_sample_fn is not None,
