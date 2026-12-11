@@ -100,6 +100,18 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         controller._request_state = RolloutRequestState()
         return controller, calls, workers
 
+    def test_repeated_abort_reuses_paused_barrier(self):
+        controller, calls, _ = self._build(worker_count=2)
+        with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
+            controller.pause_generation()
+            calls.clear()
+            controller.abort_workers()
+            controller.abort_workers()
+        self.assertEqual(
+            [label for label, _ in calls],
+            ["pause_backend:http://s0", "pause_backend:http://s1"] * 2,
+        )
+
     def test_pause_seals_every_server_before_pausing_backends(self):
         controller, calls, _ = self._build(worker_count=2)
 

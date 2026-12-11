@@ -854,6 +854,7 @@ async def pause_pending_tasks(
     *,
     pending_tasks: _PendingTasks,
     ctx: BaseProduceContext,
+    fail_on_timeout: bool = False,
 ) -> float:
     """Pause/drain pending；超时后 cancel 剩余任务。
 
@@ -880,6 +881,11 @@ async def pause_pending_tasks(
         elapsed_time = time.perf_counter() - cleanup_start_time
         if elapsed_time > PRODUCER_PAUSE_PENDING_TASK_TIMEOUT_S:
             cancelled_count = await pending.cancel_all()
+            if fail_on_timeout:
+                await cancel_and_drain(list(pending_pause_tasks))
+                raise TimeoutError(
+                    f"Direct task {ctx.task_name!r} failed to drain {cancelled_count} pending task(s) before offload"
+                )
             logger.warning(
                 f"Cleanup timeout of {PRODUCER_PAUSE_PENDING_TASK_TIMEOUT_S}s reached. "
                 f"Forcefully cancelling {cancelled_count} remaining tasks. task={ctx.task_name}"
