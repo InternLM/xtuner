@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import threading
 from asyncio import AbstractEventLoop, Task
 from collections.abc import Awaitable, Iterable
@@ -343,7 +344,6 @@ def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
     """
     if threading.current_thread() is not threading.main_thread():
         return asyncio.run(coro)
-    import signal
 
     interrupted: int | None = None
 
@@ -375,3 +375,113 @@ def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
         if interrupted is not None:
             raise SystemExit(128 + interrupted) from None
         raise
+
+
+def is_ray_task_canceled() -> bool:
+    """Safely query Ray CoreWorker's cancellation flag even when SIGINT is
+    ignored."""
+    try:
+        return bool(ray.get_runtime_context().is_canceled())
+    except Exception:
+        # Driver context, async actor, or Ray builds without is_canceled().
+        return False
+
+
+def run_ray_task_coroutine(
+    coro_fn: Callable[[], Awaitable[T]],
+    *,
+    poll_interval_s: float = 0.5,
+) -> T:
+    """Run an async coroutine inside a synchronous ``@ray.remote`` task with
+    ``SIG_IGN``-safe, single-shot cooperative cancellation.
+
+    Guarantees:
+    1. Works even when Ray workers inherit ``SIGINT=SIG_IGN`` (e.g. ``ray start ... &``).
+    2. Catches pre-entry cancellation races (arrived during Ray arg unpickling) via
+       ``is_ray_task_canceled()``.
+    3. Cancels the root asyncio task at most once so duplicate ``SIGINT`` signals or polls
+       never interrupt async ``__aexit__`` / ``finally`` cleanup (e.g. sandbox deletion).
+    4. Restores the worker's original ``SIGINT`` disposition on exit and raises
+       ``KeyboardInterrupt`` when canceled so Ray reports exact
+       ``RayTaskError(TaskCancelledError(task_id=...))``.
+    """
+    if poll_interval_s <= 0:
+        raise ValueError("poll_interval_s must be positive")
+
+    cancel_requested = False
+    active_loop: AbstractEventLoop | None = None
+    active_task: Task[Any] | None = None
+
+    def request_cancel() -> None:
+        nonlocal cancel_requested
+        if cancel_requested:
+            # Single-shot guard: never double-cancel while async cleanup runs.
+            return
+        cancel_requested = True
+        if (
+            active_loop is not None
+            and not active_loop.is_closed()
+            and active_task is not None
+            and not active_task.done()
+        ):
+            active_loop.call_soon_threadsafe(active_task.cancel)
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        request_cancel()
+
+    async def runner() -> T:
+        nonlocal active_loop, active_task, cancel_requested
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        active_loop = loop
+        active_task = task
+
+        # Close the window between signal install and loop start, plus pre-entry
+        # cancellation that arrived during unpickling while SIGINT was SIG_IGN.
+        if cancel_requested or is_ray_task_canceled():
+            cancel_requested = True
+            raise asyncio.CancelledError()
+
+        wakeup: asyncio.TimerHandle | None = None
+
+        def wake() -> None:
+            nonlocal wakeup
+            if cancel_requested:
+                return
+            if is_ray_task_canceled():
+                request_cancel()
+                return
+            # Periodic select wakeup also services Python SIGINT checks.
+            wakeup = loop.call_later(poll_interval_s, wake)
+
+        wake()
+        try:
+            return await coro_fn()
+        finally:
+            if wakeup is not None:
+                wakeup.cancel()
+
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigint: Any = None
+    installed_sigint = False
+    if is_main:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        try:
+            # Always install our single-shot handler (replaces both SIG_IGN and
+            # default_int_handler so asyncio.Runner._on_sigint cannot overwrite it
+            # or kill cleanup on a second SIGINT).
+            signal.signal(signal.SIGINT, on_sigint)
+            installed_sigint = True
+        except ValueError:
+            installed_sigint = False
+    try:
+        return asyncio.run(runner())
+    except asyncio.CancelledError:
+        if cancel_requested or is_ray_task_canceled():
+            # Ray's synchronous worker translates KeyboardInterrupt + is_canceled
+            # into RayTaskError(TaskCancelledError(task_id=ref.task_id())).
+            raise KeyboardInterrupt() from None
+        raise
+    finally:
+        if installed_sigint and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)

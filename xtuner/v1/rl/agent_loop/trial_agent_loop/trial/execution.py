@@ -19,7 +19,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialConfig, Tri
 from xtuner.v1.rl.observability import Observation, current_observation, observe_phase, otel
 from xtuner.v1.rl.rollout.request_gate import PendingBackendError
 from xtuner.v1.rl.trace import get_trace_env_vars
-from xtuner.v1.rl.utils.async_utils import finish_owned
+from xtuner.v1.rl.utils.async_utils import finish_owned, is_ray_task_canceled, run_ray_task_coroutine
 
 
 async def _await_terminal(ref, started_path: Path | None = None) -> TrialResult | Failure:
@@ -66,6 +66,10 @@ def run_trial(
 ) -> TrialResult | Failure:
     """Construct stateful Runner/client objects inside this CPU worker's
     loop."""
+    # Fast-exit before touching started_path or creating any sandbox if canceled while queued/unpickling.
+    if is_ray_task_canceled():
+        raise KeyboardInterrupt()
+
     if started_path is not None:
         path = Path(started_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,34 +78,20 @@ def run_trial(
         path.write_text(str(ray.get_runtime_context().get_task_id()))
 
     async def run() -> TrialResult | Failure:
-        loop = asyncio.get_running_loop()
-        wakeup: asyncio.TimerHandle | None = None
+        with (
+            Observation.from_dict(observation).activate(role="trial", parent_carrier=observation.get("carrier"))
+            if observation
+            else nullcontext()
+        ) as active:
+            if active:
+                active.emit(
+                    "trial_started",
+                    ray_task_id=ray.get_runtime_context().get_task_id(),
+                    ray_node_id=ray.get_runtime_context().get_node_id(),
+                )
+            return await trial_cfg.build(ctx).run()
 
-        def wake() -> None:
-            nonlocal wakeup
-            wakeup = loop.call_later(1, wake)
-
-        # A synchronous Ray worker needs periodic select wakeups to service
-        # cooperative KeyboardInterrupt cancellation while its loop is idle.
-        wake()
-        try:
-            with (
-                Observation.from_dict(observation).activate(role="trial", parent_carrier=observation.get("carrier"))
-                if observation
-                else nullcontext()
-            ) as active:
-                if active:
-                    active.emit(
-                        "trial_started",
-                        ray_task_id=ray.get_runtime_context().get_task_id(),
-                        ray_node_id=ray.get_runtime_context().get_node_id(),
-                    )
-                return await trial_cfg.build(ctx).run()
-        finally:
-            assert wakeup is not None
-            wakeup.cancel()
-
-    return asyncio.run(run())
+    return run_ray_task_coroutine(run)
 
 
 def start_trial(

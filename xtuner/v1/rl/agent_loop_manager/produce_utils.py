@@ -819,10 +819,15 @@ class _PendingTasks:
 
     @staticmethod
     async def _finish_close(tasks: set[asyncio.Task]) -> None:
+        if not tasks:
+            return
+        t0 = time.monotonic()
+        logger.info(f"Closing {len(tasks)} pending rollout tasks (waiting for sandbox/route cleanup).")
         for task in tasks:
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        logger.info(f"Closed {len(tasks)} pending rollout tasks in {time.monotonic() - t0:.2f}s.")
         for result in results:
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 raise result
