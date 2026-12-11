@@ -42,6 +42,13 @@ class Glm53VLDataItem(BaseMLLMDataItem, total=False):
     mm_token_type_ids: torch.Tensor  # 0=text, 1=image, 2=video
 
 
+class DeepseekV41VLDataItem(BaseMLLMDataItem, total=False):
+    pixel_values: torch.Tensor  # [patches, 3, patch_size, patch_size], bfloat16
+    image_grid_thw: torch.Tensor  # [images, 3]: 1, then the patch rows and columns of each image
+    mm_token_type_ids: torch.Tensor  # TEXT, or IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END; see
+    # `xtuner.v1.data_proto.messages.deepseek_v41_chat`
+
+
 class LongTextDataItem(DataItem):
     char_start: int
     char_end: int
