@@ -1,19 +1,23 @@
 """Rollout worker / utils 的 PR-fast 逻辑测试。
 
 本文件合并旧的 test_rollout_worker.py 和 test_rollout_utils.py 中不依赖真实模型/后端的测试：
-- SGLangWorker pause/continue 对 abort flag 和 server request 的控制。
-- RolloutWorker abort、abort request timeout 和 in-flight request 取消语义。
-- RolloutHealthManager 对 inactive/unhealthy worker 的生命周期标记逻辑。
-- PartialRolloutHandler 拼接 routed_experts 后释放旧 Ray ObjectRef 的逻辑。
+- TestRolloutConfig —— RolloutConfig 多模态前缀开关与 image_token_id 配置校验。
+- TestSGLangWorker —— SGLangWorker pause/continue 对 abort flag 和 server request 的控制。
+- TestRolloutWorker —— RolloutWorker abort、abort request timeout 和 in-flight request 取消语义。
+- TestRolloutHealthManager —— RolloutHealthManager 对 inactive/unhealthy worker 的生命周期标记逻辑。
+- TestPartialRolloutHandler —— PartialRolloutHandler 拼接 routed_experts 后释放旧 Ray ObjectRef 的逻辑。
 
 旧 test_rollout_utils.py 中的 TestRolloutControllerRecover 需要真实 Ray controller / lmdeploy backend，
 不属于 PR-fast，后续应放到 PR-real smoke 或 nightly。
 """
 
 import asyncio
+import json
+import tempfile
 import threading
 import unittest
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -23,13 +27,19 @@ from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop import AgentLoopConfig
 from xtuner.v1.rl.health_manager import RLHealthManager
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
 from xtuner.v1.rl.rollout.lmdeploy import LMDeployWorker
 from xtuner.v1.rl.rollout.proxy_manager import RolloutProxyManager
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.sglang import SGLangWorker
 from xtuner.v1.rl.rollout.utils import PartialRolloutHandler, SessionRouter
-from xtuner.v1.rl.rollout.worker import RolloutWorker, RolloutWorkerInitResult
+from xtuner.v1.rl.rollout.worker import (
+    RolloutConfig,
+    RolloutWorker,
+    RolloutWorkerInitResult,
+    resolve_multimodal_trace_image_token_id,
+)
 from xtuner.v1.rl.rollout.worker_registry import (
     RolloutWorkerRegistry,
     WorkerLifecycleState,
@@ -845,6 +855,53 @@ class TestSGLangWorker(unittest.TestCase):
         self.assertEqual(result, "ok")
         self.assertFalse(worker.receive_abort_request.is_set())
         worker._make_request.assert_called_once_with("continue_generation")
+
+
+class TestRolloutConfig(unittest.TestCase):
+    """RolloutConfig 多模态前缀开关与 model config image_token_id 校验。"""
+
+    def test_config_rejects_multimodal_trace_prefix_without_cross_weight_update_rollout(self):
+        # 行为：enable_multimodal_trace_prefix 依赖请求租约，构造 RolloutConfig 时 fail-fast 拒绝缺失配置。
+        with self.assertRaisesRegex(ValueError, "enable_multimodal_trace_prefix requires cross_weight_update_rollout"):
+            RolloutConfig(model_path="unused", context_length=2048, enable_multimodal_trace_prefix=True)
+
+        with patch.dict(
+            "os.environ",
+            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
+        ):
+            config = RolloutConfig(
+                model_path="unused",
+                context_length=2048,
+                enable_multimodal_trace_prefix=True,
+                cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(),
+            )
+            self.assertTrue(config.enable_multimodal_trace_prefix)
+
+            disabled = RolloutConfig(model_path="unused", context_length=2048)
+            self.assertFalse(disabled.enable_multimodal_trace_prefix)
+            self.assertIsNone(resolve_multimodal_trace_image_token_id(disabled))
+
+    def test_resolve_multimodal_trace_image_token_id_validates_model_config(self):
+        # 行为：开启多模态前缀复用时校验模型 config.json 中的非负整数 image_token_id。
+        with patch.dict(
+            "os.environ",
+            {"XTUNER_USE_LMDEPLOY": "1", "XTUNER_USE_SGLANG": "0", "XTUNER_USE_VLLM": "0"},
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                config_path = Path(tmpdir) / "config.json"
+                cfg = RolloutConfig(
+                    model_path=tmpdir,
+                    context_length=2048,
+                    enable_multimodal_trace_prefix=True,
+                    cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(),
+                )
+                config_path.write_text(json.dumps({"image_token_id": 99}))
+                self.assertEqual(resolve_multimodal_trace_image_token_id(cfg), 99)
+
+                for bad in ({}, {"image_token_id": True}, {"image_token_id": -1}):
+                    config_path.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(ValueError, "image_token_id"):
+                        resolve_multimodal_trace_image_token_id(cfg)
 
 
 class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):

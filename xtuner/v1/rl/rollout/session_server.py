@@ -32,7 +32,7 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .multimodal import collect_image_data, image_trace_metadata
+from .multimodal import collect_image_data, image_token_spans, image_trace_metadata
 from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
@@ -415,6 +415,7 @@ class SessionServer:
     """
 
     supports_routed_experts_start_len: bool = False
+    multimodal_trace_image_token_id: int | None = None
     request_gate: RequestGate | None = None
     defer_forward_timeouts: bool = False
     observation_dir: str | None = None
@@ -436,8 +437,15 @@ class SessionServer:
         run_id: str | None = None,
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+        multimodal_trace_image_token_id: int | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
+        if multimodal_trace_image_token_id is not None:
+            if type(multimodal_trace_image_token_id) is not int or multimodal_trace_image_token_id < 0:
+                raise ValueError("Multimodal trace prefix reuse requires a valid image_token_id")
+            if cross_weight_update_rollout is None:
+                raise ValueError("Multimodal trace prefix reuse requires SessionServer request leases")
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.worker_base_url = worker_base_url.rstrip("/")
         self.observation_dir = observation_dir
         self.run_id = run_id
@@ -863,7 +871,7 @@ class SessionServer:
         routed_experts_start_len: int,
         lease: RequestLease | None,
     ) -> bool:
-        """Record a native multimodal response as an atomic non-prefix snapshot."""
+        """Record a native multimodal response via prefix dedup or atomic non-prefix snapshot."""
         images = collect_image_data(messages)
         if not images:
             return False
@@ -881,6 +889,9 @@ class SessionServer:
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
         if routed_experts_start_len:
             raise ValueError("Native multimodal prompts require complete routing rows")
+        reuse_prefix = self.multimodal_trace_image_token_id is not None
+        if reuse_prefix and lease is None:
+            raise RuntimeError("Multimodal trace prefix reuse requires a SessionServer request lease")
         routes = None
         if raw_routed_expert is not None:
             routes = await self._decode_routed_experts(raw_routed_expert)
@@ -889,24 +900,31 @@ class SessionServer:
             routes = np.concatenate([np.zeros((1, *routes.shape[1:]), dtype=routes.dtype), routes], axis=0)
         elif self.enable_return_routed_experts:
             raise RuntimeError("Multimodal response is missing routed_experts")
-        transcript, _ = image_trace_metadata([*messages, assistant_msg])
+        full_messages = [*messages, assistant_msg]
         response = TokenizedSegment(
             text="",
             token_ids=output_token_ids,
             labels=output_token_ids,
             logprobs=output_logprobs,
             tool_call_count=len(assistant_msg.get("tool_calls") or []),
-            messages=transcript if lease else None,
+            messages=full_messages if lease else None,
             tools=tools if lease else None,
             finish_reason=turn_finish if lease else None,
             request_id=lease.request_id if lease else None,
             model_step=lease.model_step if lease else None,
             routed_experts_shared=lease is not None,
         )
+        if reuse_prefix:
+            await self._commit_multimodal_prefix(session_id, prompt_ids, images, routes, response)
+            return True
+
         prompt_expert = None
         if routes is not None:
             prompt_expert = ray.put(routes[: len(prompt_ids)])
             response.expert_key = ray.put(routes[len(prompt_ids) :])
+        transcript, _ = image_trace_metadata(full_messages)
+        if response.messages is not None:
+            response.messages = transcript
         prompt_key = (
             "native-mm:"
             + (lease.request_id + ":" if lease else "")
@@ -931,6 +949,56 @@ class SessionServer:
         await self.store.insert.remote(session_id, key=prompt_key, value=prompt_seg)
         await self.store.insert.remote(session_id, key=full_key, value=response)
         return True
+
+    async def _commit_multimodal_prefix(
+        self,
+        session_id: str,
+        prompt_ids: list[int],
+        images: list[str],
+        routes: np.ndarray | None,
+        response: TokenizedSegment,
+    ) -> None:
+        image_token_id = self.multimodal_trace_image_token_id
+        assert image_token_id is not None and response.messages is not None
+        if image_token_id in response.token_ids:
+            raise ValueError("Native multimodal response contains an image placeholder without replayable image data")
+        if routes is not None and not all(routes.shape[1:]):
+            raise ValueError("Native multimodal routed experts require token, layer, and expert dimensions")
+        spans = image_token_spans(prompt_ids, image_token_id, len(images))
+        transcript, image_keys = image_trace_metadata(response.messages)
+        if len(image_keys) != len(images):
+            raise ValueError("Native multimodal response adds unsupported image data")
+        response.messages = transcript
+        response.image_keys = []
+        if routes is not None:
+            response.expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str)
+        prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
+            session_id, prompt_ids, spans, image_keys, response.expert_layout
+        )
+
+        prompt = None
+        if matched_len < len(prompt_ids):
+            prompt = TokenizedSegment(
+                text="",
+                token_ids=prompt_ids[matched_len:],
+                image_data=images[matched_images:],
+                image_keys=image_keys[matched_images:],
+                expert_key=ray.put(routes[matched_len : len(prompt_ids)]) if routes is not None else None,
+                expert_layout=response.expert_layout,
+                request_id=response.request_id,
+                model_step=response.model_step,
+                routed_experts_shared=True,
+            )
+        if routes is not None:
+            response.expert_key = ray.put(routes[len(prompt_ids) :])
+        # Store 已确认可复用的回复边界，只提交该边界之后的 token、图片与路由。
+        await self.store.commit_multimodal_turn.remote(session_id, prefix, prompt, response)
+        get_logger().info(
+            f"multimodal_trace_prefix session={session_id!r} request_id={response.request_id!r} "
+            f"prompt_len={len(prompt_ids)} matched_len={matched_len} delta_len={len(prompt_ids) - matched_len} "
+            f"matched_images={matched_images} delta_images={len(images) - matched_images} "
+            f"response_len={len(response.token_ids)}"
+        )
 
     @property
     def url(self) -> str:
@@ -1733,6 +1801,7 @@ class SessionServerActor:
         run_id: str | None = None,
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+        multimodal_trace_image_token_id: int | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
@@ -1746,6 +1815,7 @@ class SessionServerActor:
         self.cross_weight_update_rollout = cross_weight_update_rollout
         self.observation_dir = observation_dir
         self.run_id = run_id
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.server: SessionServer | None = None
 
     @property
@@ -1769,6 +1839,7 @@ class SessionServerActor:
             observation_dir=self.observation_dir,
             run_id=self.run_id,
             client_max_size=self.client_max_size,
+            multimodal_trace_image_token_id=self.multimodal_trace_image_token_id,
         )
         await self.server.start()
         return self.server.url
