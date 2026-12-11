@@ -74,6 +74,7 @@ class RequestGate:
         self.wait_timeout = wait_timeout
         self._condition = asyncio.Condition()
         self._open = initially_open
+        self._closed = False
         self._epoch = 0
         self._installed_epoch = 0
         self._model_step = 0
@@ -85,12 +86,21 @@ class RequestGate:
     def snapshot(self) -> dict[str, Any]:
         return dict(
             open=self._open,
+            closed=self._closed,
             epoch=self._epoch,
             model_step=self._model_step,
             active=list(self._active),
             failures=dict(self._failures),
             pending_backend=dict(self._pending_backend),
         )
+
+    async def close(self) -> None:
+        """Permanently close admission and release parked waiters without
+        draining."""
+        async with self._condition:
+            self._open = False
+            self._closed = True
+            self._condition.notify_all()
 
     @asynccontextmanager
     async def request(self, session_id: str) -> AsyncIterator[RequestLease]:
@@ -99,6 +109,7 @@ class RequestGate:
                 await asyncio.wait_for(
                     self._condition.wait_for(
                         lambda: self._open
+                        or self._closed
                         or bool(self._failures)
                         or session_id in self._pending_backend
                         or session_id in self._retired_sessions
@@ -107,7 +118,7 @@ class RequestGate:
                 )
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Request admission timed out after {self.wait_timeout}s") from None
-            if session_id in self._retired_sessions:
+            if self._closed or session_id in self._retired_sessions:
                 raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
                 raise RuntimeError(f"Request barrier failed: {self._failures}")
@@ -121,16 +132,20 @@ class RequestGate:
             yield lease
         finally:
             async with self._condition:
-                receipt = lease.settlement
-                if receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
-                    # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
-                    self._open = False
-                    self._failures[lease.request_id] = "backend_or_trace_unsettled"
+                if self._closed:
+                    # Training is shutting down: release the aborted lease without poisoning failures.
+                    self._active.pop(lease.request_id, None)
                 else:
-                    if not receipt.backend_ended:
-                        # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
-                        self._pending_backend[lease.session_id] = lease.request_id
-                    self._active.pop(lease.request_id)
+                    receipt = lease.settlement
+                    if receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
+                        # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
+                        self._open = False
+                        self._failures[lease.request_id] = "backend_or_trace_unsettled"
+                    else:
+                        if not receipt.backend_ended:
+                            # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
+                            self._pending_backend[lease.session_id] = lease.request_id
+                        self._active.pop(lease.request_id)
                 self._condition.notify_all()
 
     async def confirm_offload(self, epoch: int) -> None:
@@ -151,9 +166,12 @@ class RequestGate:
                     self._retired_sessions.add(session_id)
                     self._condition.notify_all()
                     await self._condition.wait_for(
-                        lambda: session_id in self._pending_backend
+                        lambda: self._closed
+                        or session_id in self._pending_backend
                         or not any(lease.session_id == session_id for lease in self._active.values())
                     )
+                    if self._closed:
+                        return
                     if request_id := self._pending_backend.get(session_id):
                         # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
                         raise PendingBackendError(
@@ -179,7 +197,7 @@ class RequestGate:
                 raise RuntimeError("Seal admission before draining")
             try:
                 await asyncio.wait_for(
-                    self._condition.wait_for(lambda: not self._active or bool(self._failures)),
+                    self._condition.wait_for(lambda: not self._active or self._closed or bool(self._failures)),
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
@@ -191,6 +209,8 @@ class RequestGate:
                 self._failures["barrier"] = "drain_timeout"
                 self._condition.notify_all()
                 raise TimeoutError(f"Request drain timed out after {timeout}s") from None
+            if self._closed:
+                raise RuntimeError("Request gate closed before drain completed")
             if self._failures:
                 raise RuntimeError(f"Unsettled requests prevent weight update: {self._failures}")
             return self.snapshot()
@@ -212,6 +232,8 @@ class RequestGate:
 
     async def reopen(self, epoch: int) -> None:
         async with self._condition:
+            if self._closed:
+                raise RuntimeError("Cannot reopen a closed request gate")
             if epoch != self._epoch:
                 raise RuntimeError("Barrier epoch mismatch")
             if self._installed_epoch != epoch:

@@ -245,6 +245,7 @@ class AgentLoopManager:
         train_step: int,
         *,
         model_step: int,
+        abort_on_pause: bool = False,
     ) -> ProduceBatchResult:
         # 生产入 buffer -> 安全暂停 rollout -> 取非空训练 batch；live Agent 可跨权重更新继续执行。
         if batch_size <= 0:
@@ -299,16 +300,25 @@ class AgentLoopManager:
         )
         progress.add_produce_time(time.perf_counter() - produce_start)
 
-        await self._rollout_controller.pause_generation.remote()  # type: ignore[attr-defined]
-
-        # Delegate the retain/legacy difference to the strategy: legacy drains, turn mode claims the results that
-        # completed during gate drain. Turn-mode live futures stay in the original PendingTasks, never ABORTED.
         pause_time_s = 0.0
-        for task in self.task_runners:
-            produce_strategy = cast(ProduceStrategy, task.produce_strategy)
-            pause_time_s += await produce_strategy.pause_produce(
-                contexts[task.task_name], fail_on_timeout=self.cross_weight_update_rollout is not None
-            )
+        if abort_on_pause:
+            # Final rollout window with no further rollout/eval: close gates, abort in-flight generation,
+            # and cancel/clean up remaining oversampled tasks immediately instead of draining or holding
+            # their sandboxes through final training.
+            await self._rollout_controller.abort_for_close.remote()  # type: ignore[attr-defined]
+            pause_start = time.perf_counter()
+            await self.close()
+            pause_time_s = time.perf_counter() - pause_start
+        else:
+            await self._rollout_controller.pause_generation.remote()  # type: ignore[attr-defined]
+
+            # Delegate the retain/legacy difference to the strategy: legacy drains, turn mode claims the results that
+            # completed during gate drain. Turn-mode live futures stay in the original PendingTasks, never ABORTED.
+            for task in self.task_runners:
+                produce_strategy = cast(ProduceStrategy, task.produce_strategy)
+                pause_time_s += await produce_strategy.pause_produce(
+                    contexts[task.task_name], fail_on_timeout=self.cross_weight_update_rollout is not None
+                )
         result = await take_train_batch(
             task_runners=self.task_runners,
             replay_buffer=self.replay_buffer,

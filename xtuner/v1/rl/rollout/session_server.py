@@ -1613,6 +1613,9 @@ class SessionServerActor:
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)
 
+    async def close_requests(self) -> None:
+        await self._gate().close()
+
     async def drain_requests(self, timeout: float) -> dict:
         return await self._gate().drain(timeout)
 

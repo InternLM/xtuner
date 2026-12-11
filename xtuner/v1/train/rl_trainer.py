@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -650,6 +651,24 @@ class BaseRLTrainer:
     if TYPE_CHECKING:
 
         async def _fit(self) -> None: ...
+
+    async def _abort_rollout_for_close(self) -> None:
+        """Close request gates and abort active backend generation before
+        closing owned agent tasks so shutdown never drains in-flight LLM
+        requests."""
+        if getattr(self, "_debug_train", False):
+            return
+        controller = getattr(self, "rollout_controller", None)
+        abort = getattr(controller, "abort_for_close", None)
+        remote = getattr(abort, "remote", None)
+        if not callable(remote):
+            return
+        try:
+            ref = remote()
+            if inspect.isawaitable(ref) or isinstance(ref, ray.ObjectRef):
+                await await_owned_operation(cast(Any, ref))
+        except Exception:
+            self.logger.exception("Failed to abort in-flight rollout requests before closing manager.")
 
     async def _fit_and_shutdown_rollout(self) -> None:
         try:
@@ -1765,13 +1784,28 @@ class RLColocateTrainer(BaseRLTrainer):
                         f"[Step {train_step}] start to generate rollout experience for train step {train_step} "
                         f"with model step {model_step}"
                     )
+                    will_evaluate = self._enable_evaluate and train_step % self._evaluate_step == 0
+                    is_final_rollout = (
+                        not self._debug_rollout
+                        and train_step == self._total_train_steps
+                        and not will_evaluate
+                        and self._rollout_config.cross_weight_update_rollout is not None
+                    )
                     try:
                         with timer("produce_batch", step_timer_dict):
-                            produce_result: ProduceBatchResult = await self.agent_loop_manager.produce_batch(
-                                self.train_batch_size,
-                                train_step=train_step,
-                                model_step=model_step,
-                            )
+                            if is_final_rollout:
+                                produce_result: ProduceBatchResult = await self.agent_loop_manager.produce_batch(
+                                    self.train_batch_size,
+                                    train_step=train_step,
+                                    model_step=model_step,
+                                    abort_on_pause=True,
+                                )
+                            else:
+                                produce_result = await self.agent_loop_manager.produce_batch(
+                                    self.train_batch_size,
+                                    train_step=train_step,
+                                    model_step=model_step,
+                                )
                     finally:
                         await await_owned_operation(
                             asyncio.to_thread(self.rl_health_manager.set_rollout_resources_available, False)
@@ -1823,6 +1857,7 @@ class RLColocateTrainer(BaseRLTrainer):
             cleanup_error: BaseException | None = None
             try:
                 if manager is not None:
+                    await self._abort_rollout_for_close()
                     await await_owned_operation(manager.close())
             except (Exception, asyncio.CancelledError) as exc:
                 cleanup_error = exc
@@ -2169,23 +2204,36 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
                         or sync_model_step == self._total_train_steps
                     )
 
+                    will_evaluate = (
+                        self._enable_evaluate and sync_model_step > 0 and sync_model_step % self._evaluate_step == 0
+                    )
+                    skip_final_rollout_sync = (
+                        not empty_expired_batch
+                        and sync_model_step == self._total_train_steps
+                        and not will_evaluate
+                        and self._rollout_config.cross_weight_update_rollout is not None
+                    )
+
                     if need_sync and not self._debug_rollout:
-                        # 停止补采并安全暂停 LLM；live Agent 可继续工具/评分，checkpoint 不保存其进行中状态。
-                        with timer("pause_produce", step_timer_dict):
-                            await manager.pause_produce()
+                        if skip_final_rollout_sync:
+                            # Final train step without scheduled evaluation: skip draining in-flight
+                            # requests, weight transfer, and continue_produce; finally will abort and close.
+                            with timer("save_ckpt", step_timer_dict):
+                                await self._maybe_save_checkpoint(sync_model_step)
+                                await await_owned_operation(asyncio.to_thread(self._maybe_save_hf, sync_model_step))
+                        else:
+                            # 停止补采并安全暂停 LLM；live Agent 可继续工具/评分，checkpoint 不保存其进行中状态。
+                            with timer("pause_produce", step_timer_dict):
+                                await manager.pause_produce()
 
-                        await self._sync_weights_and_save(sync_model_step, step_timer_dict)
+                            await self._sync_weights_and_save(sync_model_step, step_timer_dict)
 
-                        if (
-                            self._enable_evaluate
-                            and sync_model_step > 0
-                            and sync_model_step % self._evaluate_step == 0
-                        ):
-                            # eval 在恢复 producer 前执行，避免资源抢占。
-                            with timer("evaluation", step_timer_dict):
-                                eval_log_info.update(await self._run_evaluation(sync_model_step))
+                            if will_evaluate:
+                                # eval 在恢复 producer 前执行，避免资源抢占。
+                                with timer("evaluation", step_timer_dict):
+                                    eval_log_info.update(await self._run_evaluation(sync_model_step))
 
-                        await manager.continue_produce(model_step=sync_model_step)
+                            await manager.continue_produce(model_step=sync_model_step)
 
                 if empty_expired_batch:
                     # 空 expired 不推进训练步。
@@ -2200,6 +2248,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             async def close() -> None:
                 if manager is not None:
                     manager.shutdown()
+                await self._abort_rollout_for_close()
                 outcome: tuple[Any, ...] = ()
                 if producer_task is not None:
                     # Let the parked producer observe the finish event before forcing cancellation.

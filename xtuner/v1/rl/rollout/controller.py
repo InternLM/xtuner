@@ -212,6 +212,54 @@ class RolloutController:
             return
         self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
 
+    def abort_for_close(self) -> None:
+        """Close request gates and abort active backend generation without
+        draining in-flight requests.
+
+        Idempotent: used both to end the final rollout window before colocate
+        offload (avoiding draining oversampled agent requests that will not be
+        consumed) and on trainer shutdown/cancellation so ``AgentLoopManager.close()``
+        and ``finish_agent_session()`` return promptly.
+        """
+        self.health_manager.pause()
+        settings = self.config.cross_weight_update_rollout
+        barrier = self._request_state.barrier
+        backend_already_paused = barrier is not None and barrier.phase in ("paused", "offloading", "offloaded")
+        servers: list[Any] = []
+        gate_error: Exception | None = None
+        if settings is not None:
+            entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+            if entrypoints:
+                try:
+                    servers = ray.get(
+                        [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
+                        timeout=settings.freeze_timeout,
+                    )
+                    close_refs = [server.close_requests.remote() for server in servers if server is not None]
+                    if close_refs:
+                        ray.get(close_refs, timeout=settings.freeze_timeout)
+                except Exception as exc:
+                    gate_error = exc
+                    self.logger.exception("Failed to close SessionServer request gates during shutdown abort.")
+        if not backend_already_paused:
+            results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
+            if settings is not None and any(result is False for result in results):
+                raise RuntimeError("Backend abort failed during rollout shutdown")
+            if settings is not None:
+                if barrier is None:
+                    state = self._request_state
+                    state.epoch += 1
+                    state.barrier = RequestBarrier(
+                        state.epoch,
+                        self.registry.all_workers(),
+                        tuple(server for server in servers if server is not None),
+                        phase="paused",
+                    )
+                elif barrier.phase == "sealing":
+                    barrier.phase = "paused"
+        if gate_error is not None:
+            raise gate_error
+
     def pause_generation(self) -> None:
         """Pause rollout, settling admitted requests before the backend
         pauses."""
