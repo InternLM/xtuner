@@ -1,0 +1,1140 @@
+"""SessionServer 原生多模态前缀树透传、协议辅助函数与 TraceStore 边界测试。
+
+覆盖的行为（一级为 TestClass，二级为 test 函数）：
+
+- TestMultimodalProtocolHelpers —— 多模态轨迹消息提取、脱敏哈希与图片 token 区间对齐/折叠：
+  - test_collect_image_data_extracts_embedded_uris_and_rejects_external_or_video
+  - test_image_trace_metadata_hashes_options_and_validates_objects
+  - test_image_token_spans_aligns_multiple_images_and_rejects_mismatch
+  - test_collapse_image_token_spans_and_errors
+- TestNativeMultimodalHTTPTrace —— SessionServer 原生多模态前缀树 HTTP 透传、错误边界与回滚：
+  - test_openai_and_anthropic_http_prefix_traces_preserve_tokens_and_observability
+  - test_multimodal_http_rejects_bad_requests_with_400_and_fails_closed_on_500
+  - test_multimodal_prefix_http_shares_named_store_and_preserves_rollback
+- TestMultimodalTITO —— 多模态 TITO 前缀折叠、边界去重、回退与纯文本转多模态衔接：
+  - test_multimodal_tito_recovers_template_drift_across_turns
+  - test_multimodal_tito_dedups_leading_newline_before_observation_boundary
+  - test_multimodal_tito_skips_zero_token_finished_response_on_retry_but_allows_continuation
+  - test_multimodal_tito_fallbacks_on_rewritten_history_or_changed_image
+  - test_pure_text_to_multimodal_transition_reuses_text_prefix
+- TestRolloutTraceStoreMultimodalPrefix —— RolloutTraceStore 多模态前缀匹配、原子提交与隔离语义：
+  - test_three_turns_export_with_route_and_image_deltas
+  - test_partial_lcp_branches_at_last_complete_response
+  - test_same_prompt_retry_keeps_both_responses_and_rejects_duplicate_request
+  - test_commit_response_without_prompt_delta
+  - test_identical_sampled_retries_do_not_guess_ancestor_provenance
+  - test_same_tokens_with_changed_image_placement_do_not_reuse
+  - test_prefix_is_session_local
+"""
+
+import asyncio
+import base64
+import io
+import json
+import socket
+import threading
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+import pytest
+import ray
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
+from PIL import Image
+from test_session_finish_integration import cpu_ray_and_tokenizer, get_store  # noqa: F401
+
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from xtuner.v1.rl.rollout.multimodal import (
+    collapse_image_token_spans,
+    collect_image_data,
+    image_token_spans,
+    image_trace_metadata,
+)
+from xtuner.v1.rl.rollout.request_gate import RequestLease
+from xtuner.v1.rl.rollout.session_server import (
+    FMT_ANTHROPIC,
+    FMT_OPENAI,
+    SessionServer,
+    SessionServerActor,
+    _anthropic_request_to_openai,
+)
+from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment
+from xtuner.v1.rl.trace import get_trace_env_vars
+
+
+def image_uri(color: str = "red") -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def make_openai_request(images: list[str], *, session_id: str = "s") -> dict:
+    content = [{"type": "text", "text": "read"}, *({"type": "image_url", "image_url": {"url": u}} for u in images)]
+    return {"session_id": session_id, "model": "test", "messages": [{"role": "user", "content": content}]}
+
+
+def make_anthropic_request(images: list[str], *, session_id: str = "s") -> dict:
+    content = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": u.split(",", 1)[1]}}
+        for u in images
+    ]
+    return {"session_id": session_id, "model": "test", "max_tokens": 10, "messages": [{"role": "user", "content": content}]}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _spawn_actor(backend_url: str, tokenizer_path: str, *, model_step: int = 0, **options):
+    trace_env = get_trace_env_vars()
+    runtime_env = {"env_vars": trace_env} if trace_env else None
+    actor = ray.remote(num_cpus=0, num_gpus=0, max_restarts=0, runtime_env=runtime_env)(SessionServerActor).remote(
+        backend_url,
+        tokenizer_path,
+        "127.0.0.1",
+        _free_port(),
+        2,
+        cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(wait_timeout=2),
+        **options,
+    )
+    url = ray.get(actor.start.remote())
+    ray.get(actor.seal_requests.remote(1))
+    ray.get(actor.install_request_version.remote(1, model_step))
+    ray.get(actor.reopen_requests.remote(1))
+    return actor, url
+
+
+def _stop_actor(actor) -> None:
+    try:
+        ray.get(actor.stop.remote())
+    finally:
+        ray.kill(actor, no_restart=True)
+
+
+@asynccontextmanager
+async def concurrent_session_actors(specs: list[dict], tokenizer_path: str):
+    """Launch and tear down SessionServerActors."""
+    actors = [_spawn_actor(s["backend_url"], tokenizer_path, model_step=s.get("model_step", 0), **s.get("options", {})) for s in specs]
+    try:
+        yield actors
+    finally:
+        for actor, _ in actors:
+            _stop_actor(actor)
+
+
+class TestMultimodalProtocolHelpers:
+    """原生多模态轨迹协议辅助函数与校验行为（public: collect_image_data / image_trace_metadata / image_token_spans）。"""
+
+    def test_collect_image_data_extracts_embedded_uris_and_rejects_external_or_video(self):
+        # 行为：collect_image_data 提取多轮与 tool 消息中的 data:image/ URI，并拒绝外链、video 及非法块结构。
+        red, blue = image_uri("red"), image_uri("blue")
+        messages = [
+            *make_openai_request([red])["messages"],
+            {"role": "assistant", "content": "checking tool"},
+            {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": blue}}]},
+        ]
+        assert collect_image_data(messages) == [red, blue]
+
+        for bad_messages in (
+            ["not-a-dict"],
+            [{"role": "user", "content": ["not-a-block"]}],
+            make_openai_request(["file:///workspace/image.png"])["messages"],
+            make_openai_request(["https://example.com/image.png"])["messages"],
+            [{"role": "user", "content": [{"type": "image", "image_url": {"url": red}}]}],
+            [{"role": "user", "content": [{"type": "video", "video": {"url": "v.mp4"}}]}],
+            [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "v.mp4"}}]}],
+        ):
+            with pytest.raises(ValueError):
+                collect_image_data(bad_messages)
+
+    def test_image_trace_metadata_hashes_options_and_validates_objects(self):
+        # 行为：image_trace_metadata 将图片 URL 脱敏为 sha256 键并区分图片选项，同时拒绝非法消息结构。
+        red = image_uri("red")
+        low = [{"role": "user", "content": [{"type": "text", "text": "read"}, {"type": "image_url", "image_url": {"url": red, "detail": "low"}}]}]
+        high = [{"role": "user", "content": [{"type": "text", "text": "read"}, {"type": "image_url", "image_url": {"url": red, "detail": "high"}}]}]
+
+        transcript_low, keys_low = image_trace_metadata(low)
+        _, keys_high = image_trace_metadata(high)
+        assert len(keys_low) == 1 and len(keys_high) == 1 and keys_low != keys_high
+        assert transcript_low[0]["content"][0] == {"type": "text", "text": "read"}
+        assert transcript_low[0]["content"][1]["image_url"] == {"url": f"sha256:{keys_low[0]}", "detail": "low"}
+
+        for bad_messages in (
+            ["not-a-dict"],
+            [{"role": "user", "content": ["not-a-block"]}],
+            [{"role": "user", "content": [{"type": "image_url", "image_url": "not-a-dict"}]}],
+        ):
+            with pytest.raises(ValueError):
+                image_trace_metadata(bad_messages)
+
+    def test_image_token_spans_aligns_multiple_images_and_rejects_mismatch(self):
+        # 行为：image_token_spans 识别多图占位区间并在区间数与图片数不匹配时抛错。
+        assert image_token_spans([10, 99, 99, 11, 99, 12], 99, 2) == [(1, 3), (4, 5)]
+        assert image_token_spans([99, 99, 11, 99], 99, 2) == [(0, 2), (3, 4)]
+        with pytest.raises(ValueError, match="image token spans"):
+            image_token_spans([10, 99, 99, 11], 99, 2)
+
+    def test_collapse_image_token_spans_and_errors(self):
+        # 行为：collapse_image_token_spans 折叠变长图片占位区间，并在 0 图含占位符或区间数不匹配时抛错。
+        zero_img = [10, 11, 12]
+        collapsed_zero = collapse_image_token_spans(zero_img, 99, 0)
+        assert collapsed_zero == [10, 11, 12]
+        assert collapsed_zero is not zero_img
+
+        multi_spans = [99, 99, 99, 10, 99, 11, 12, 99, 99, 99, 99, 13]
+        assert collapse_image_token_spans(multi_spans, 99, 3) == [99, 10, 99, 11, 12, 99, 13]
+
+        with pytest.raises(ValueError, match="Unexpected image placeholder"):
+            collapse_image_token_spans([10, 99, 11], 99, 0)
+
+        for bad_tokens, count in (([10, 99, 99, 11], 2), ([10, 99, 11, 99, 12], 1)):
+            with pytest.raises(ValueError, match="image token spans"):
+                collapse_image_token_spans(bad_tokens, 99, count)
+
+
+@pytest.fixture(scope="module")
+def mm_http_actor(cpu_ray_and_tokenizer, tmp_path_factory):  # noqa: F811
+    """Share one prefix-tree SessionServerActor and mutable upstream handler across HTTP tests."""
+    handler_box: list = [lambda _path, _body: (200, {})]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            status, payload = handler_box[0](self.path, body)
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    obs_dir = tmp_path_factory.mktemp("mm-obs")
+    backend_url = f"http://127.0.0.1:{server.server_port}"
+    actor, url = _spawn_actor(
+        backend_url, cpu_ray_and_tokenizer, model_step=7,
+        enable_return_routed_experts=True, supports_routed_experts_start_len=True,
+        observation_dir=str(obs_dir), run_id="mm-http-test", multimodal_trace_image_token_id=99,
+    )
+    try:
+        yield actor, url, backend_url, obs_dir, handler_box
+    finally:
+        _stop_actor(actor)
+        server.shutdown()
+        server.server_close()
+
+
+class TestNativeMultimodalHTTPTrace:
+    """SessionServer 原生多模态前缀树 HTTP 透传、错误边界与跨 actor 复用行为。"""
+
+    def test_openai_and_anthropic_http_prefix_traces_preserve_tokens_and_observability(self, mm_http_actor):
+        # 行为：OpenAI 与 Anthropic 多模态多轮请求共享前缀树原子落盘、复用增量前缀并记录 input_tokens。
+        actor, url, _backend_url, obs_dir, handler_box = mm_http_actor
+
+        async def scenario():
+            red, blue = image_uri(), image_uri("blue")
+            turn_prompts = ([10, 99, 11], [10, 99, 11, 20, 12, 99, 13])
+            turn_images = ([red], [red, blue])
+            sent_by_fmt: dict[str, list[list[dict]]] = {FMT_OPENAI: [], FMT_ANTHROPIC: []}
+            calls_by_fmt: dict[str, list[dict]] = {FMT_OPENAI: [], FMT_ANTHROPIC: []}
+
+            def handle_post(path: str, body: dict) -> tuple[int, dict]:
+                fmt = FMT_ANTHROPIC if path.endswith("/v1/messages") else FMT_OPENAI
+                index = len(calls_by_fmt[fmt])
+                assert body["messages"] == sent_by_fmt[fmt][index]
+                for stripped in ("input_ids", "routed_experts_start_len", "image_data", "session_id"):
+                    assert stripped not in body
+                assert body["return_token_ids"] and body["return_logprob"] and body["return_routed_experts"]
+                calls_by_fmt[fmt].append(body)
+                prompt = turn_prompts[index]
+                fields = {"output_ids": [20 + index], "output_token_logprobs": [[-0.25, 20 + index]], "routed_experts": [[[row + 1]] for row in range(len(prompt))]}
+                payload = (
+                    {"choices": [{**fields, "finish_reason": "stop", "message": {"role": "assistant", "content": f"reply {index}"}}]}
+                    if fmt == FMT_OPENAI
+                    else {**fields, "stop_reason": "end_turn", "content": [{"type": "text", "text": f"reply {index}"}]}
+                )
+                return 200, {"id": "external-id", "prompt_token_ids": prompt, **payload}
+
+            handler_box[0] = handle_post
+            async with ClientSession(trust_env=False) as client:
+                store = get_store()
+                for fmt, path in ((FMT_OPENAI, "/v1/chat/completions"), (FMT_ANTHROPIC, "/v1/messages")):
+                    sid = f"native-{fmt}"
+                    request_ids = []
+                    for images in turn_images:
+                        req = (
+                            make_openai_request(images, session_id=sid)
+                            if fmt == FMT_OPENAI
+                            else make_anthropic_request(images, session_id=sid)
+                        )
+                        req.update(input_ids=[7], routed_experts_start_len=100, image_data=["client-stale"])
+                        sent_by_fmt[fmt].append(req["messages"])
+                        async with client.post(url + path, json=req) as response:
+                            assert response.status == 200, await response.text()
+                            reply = await response.json()
+                        assert "prompt_token_ids" not in reply
+                        request_ids.append(reply["id"])
+
+                    await actor.finish_agent_session.remote(sid, 2)
+                    [part], stats = await store.export_session.remote(
+                        sid, request_ids, require_routed_experts=True, return_stats=True
+                    )
+                    assert await store.release_sessions.remote([sid]) == [sid]
+                    assert stats["supervised_tokens"] == 2
+                    assert part["request_ids"] == request_ids
+                    assert part["image_data"] == [red, blue]
+                    assert part["image_data_in_response"]
+                    assert part["prompt_ids"] == turn_prompts[0]
+                    assert part["input_ids"] == [*turn_prompts[1], 21]
+                    assert part["labels"] == [-100, -100, -100, 20, -100, -100, -100, 21]
+                    assert part["logprobs"] == [0.0, 0.0, 0.0, -0.25, 0.0, 0.0, 0.0, -0.25]
+                    assert part["response_model_steps"] == [7, 7, 7, 7, 7]
+                    routes = np.concatenate([await ref for ref in part["routed_experts"]])
+                    np.testing.assert_array_equal(routes[:, 0, 0], np.arange(len(part["input_ids"])))
+
+                model_events = [
+                    json.loads(line)
+                    for obs_file in Path(obs_dir).rglob("*.jsonl")
+                    for line in obs_file.read_text().splitlines()
+                    if line.strip()
+                ]
+                request_events = [
+                    ev
+                    for ev in model_events
+                    if ev.get("event") == "model_request" and (ev.get("data") or {}).get("input_tokens") is not None
+                ]
+                assert len(request_events) == 2 * len(turn_prompts)
+                assert sorted(ev["data"]["input_tokens"] for ev in request_events) == sorted(
+                    [len(p) for p in turn_prompts] * 2
+                )
+
+        asyncio.run(scenario())
+
+    def test_multimodal_http_rejects_bad_requests_with_400_and_fails_closed_on_500(
+        self, cpu_ray_and_tokenizer, mm_http_actor  # noqa: F811
+    ):
+        # 行为：客户端非法请求返回 HTTP 400；无 lease / 无 image_token_id 或后端响应非法时 fail-closed 返回 HTTP 500。
+        _actor, url, backend_url, _obs_dir, handler_box = mm_http_actor
+
+        with pytest.raises(ValueError, match="non-negative int"):
+            SessionServer(backend_url, cpu_ray_and_tokenizer, multimodal_trace_image_token_id=-1)
+
+        async def scenario():
+            upstream_calls = []
+            next_backend_payload: dict = {}
+
+            def handle_post(_path: str, body: dict) -> tuple[int, dict]:
+                upstream_calls.append(body)
+                return 200, dict(next_backend_payload)
+
+            handler_box[0] = handle_post
+            valid_resp = {
+                "prompt_token_ids": [10, 99],
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                        "output_ids": [2],
+                        "output_token_logprobs": [[-0.1, 2]],
+                        "routed_experts": [[[1]], [[2]]],
+                    }
+                ],
+            }
+
+            async with ClientSession(trust_env=False) as client:
+                # 1. 无 request_gate（无 lease）：stream=True -> 400；非流多模态 -> 500 fail-closed。
+                nongate_server = SessionServer(
+                    backend_url,
+                    cpu_ray_and_tokenizer,
+                    host="127.0.0.1",
+                    port=_free_port(),
+                    multimodal_trace_image_token_id=99,
+                )
+                await nongate_server.start()
+                try:
+                    stream_req = {**make_openai_request([image_uri()], session_id="bad-stream"), "stream": True}
+                    async with client.post(nongate_server.url + "/v1/chat/completions", json=stream_req) as resp:
+                        assert resp.status == 400
+                    next_backend_payload.update(valid_resp)
+                    async with client.post(
+                        nongate_server.url + "/v1/chat/completions",
+                        json=make_openai_request([image_uri()], session_id="no-lease"),
+                    ) as resp:
+                        assert resp.status == 500
+                finally:
+                    await nongate_server.stop()
+
+                # 2. 有 lease 但未配置 multimodal_trace_image_token_id -> 500 fail-closed。
+                async with concurrent_session_actors(
+                    [{"backend_url": backend_url, "model_step": 1}], cpu_ray_and_tokenizer
+                ) as [(_no_tid_actor, no_tid_url)]:
+                    async with client.post(
+                        no_tid_url + "/v1/chat/completions",
+                        json=make_openai_request([image_uri()], session_id="no-img-tid"),
+                    ) as resp:
+                        assert resp.status == 500
+
+                upstream_calls.clear()
+
+                # 3. 客户端校验错误均映射为 HTTP 400，且不触达后端。
+                def ant_bad(sid, block):
+                    return {
+                        "session_id": sid, "model": "test", "max_tokens": 10,
+                        "messages": [{"role": "user", "content": [{"type": "image", "source": block}]}],
+                    }
+                bad_requests = [
+                    ("/v1/chat/completions", {**make_openai_request([image_uri()], session_id="bad-1"), "stream": True}),
+                    ("/v1/chat/completions", {**make_openai_request([image_uri()], session_id="bad-2"), "mm_processor_kwargs": {"max_pixels": 64}}),
+                    ("/v1/chat/completions", {**make_openai_request([image_uri()], session_id="bad-3"), "media_io_kwargs": {"timeout": 1}}),
+                    ("/v1/chat/completions", make_openai_request(["http://example.com/a.png"], session_id="bad-4")),
+                    ("/v1/chat/completions", {"session_id": "bad-5", "model": "test", "messages": [{"role": "user", "content": [{"type": "video", "video": {"url": "v.mp4"}}]}]}),
+                    ("/v1/messages", ant_bad("bad-6", {"type": "base64", "media_type": "image/png", "data": ""})),
+                    ("/v1/messages", ant_bad("bad-7", {"type": "url", "url": "https://example.com/a.png"})),
+                ]
+                for path, payload in bad_requests:
+                    async with client.post(url + path, json=payload) as resp:
+                        assert resp.status == 400, f"expected 400 for {payload['session_id']}, got {resp.status}"
+                assert upstream_calls == []
+
+                # 4. 后端响应缺失 prompt_token_ids / output_ids / routed_experts 时 fail-closed 返回 500，且不留脏 trace。
+                base_choice = {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                full_choice = {**base_choice, "output_ids": [2], "output_token_logprobs": [[-0.1, 2]]}
+                bad_responses = [
+                    ("missing-prompt", {"choices": [{**full_choice, "routed_experts": [[[1]], [[2]]]}]}),
+                    ("missing-output", {"prompt_token_ids": [10, 99], "choices": [base_choice]}),
+                    ("missing-routes", {"prompt_token_ids": [10, 99], "choices": [full_choice]}),
+                ]
+                store = get_store()
+                for sid, resp_payload in bad_responses:
+                    next_backend_payload.clear()
+                    next_backend_payload.update(resp_payload)
+                    async with client.post(
+                        url + "/v1/chat/completions", json=make_openai_request([image_uri()], session_id=sid)
+                    ) as resp:
+                        assert resp.status == 500
+                    assert sid not in await store.list_sessions.remote()
+                assert "no-lease" not in await store.list_sessions.remote()
+                assert "no-img-tid" not in await store.list_sessions.remote()
+
+        asyncio.run(scenario())
+
+    def test_multimodal_prefix_http_shares_named_store_and_preserves_rollback(
+        self, cpu_ray_and_tokenizer  # noqa: F811
+    ):
+        # 行为：跨步号双 SessionServerActor 并发起停共享命名 RolloutTraceStore，完成多模态前缀复用、回滚裁剪与含占位符响应拦截。
+        async def scenario():
+            red, blue = image_uri(), image_uri("blue")
+            first_prompt = [10, 99, 11]
+            second_prompt = [*first_prompt, 20, 12, 99, 13]
+            prompts = iter((first_prompt, second_prompt, [*second_prompt, 24, 14]))
+            calls = []
+
+            async def backend(request):
+                body = await request.json()
+                calls.append(body)
+                is_bad = body.get("model") == "bad-placeholder"
+                token = 99 if is_bad else 19 + len(calls)
+                return web.json_response({
+                    "id": "backend-id",
+                    "prompt_token_ids": first_prompt if is_bad else next(prompts),
+                    "choices": [{"message": {"role": "assistant", "content": f"reply {token}"}, "finish_reason": "stop", "output_ids": [token], "output_token_logprobs": [[-0.25, token]]}],
+                })
+
+            path = "/v1/chat/completions"
+            app = web.Application()
+            app.router.add_post(path, backend)
+            req = make_openai_request([red], session_id="prefix-rollback")
+            async with (
+                TestServer(app) as upstream,
+                concurrent_session_actors(
+                    [{"backend_url": str(upstream.make_url("/")), "model_step": step, "options": {"multimodal_trace_image_token_id": 99}} for step in (7, 8)],
+                    cpu_ray_and_tokenizer,
+                ) as [(first_actor, first_url), (second_actor, second_url)],
+                ClientSession(trust_env=False) as client,
+            ):
+                async with client.post(first_url + path, json=req) as resp:
+                    assert resp.status == 200, await resp.text()
+                    first = await resp.json()
+                req["messages"].extend(
+                    [
+                        {"role": "assistant", "content": "reply 20"},
+                        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": blue}}]},
+                    ]
+                )
+                async with client.post(second_url + path, json=req) as resp:
+                    assert resp.status == 200, await resp.text()
+                    second = await resp.json()
+                req["messages"].extend(
+                    [{"role": "assistant", "content": "edited second reply"}, {"role": "user", "content": "continue"}]
+                )
+                async with client.post(second_url + path, json=req) as resp:
+                    assert resp.status == 200, await resp.text()
+                    third = await resp.json()
+
+                # 后端响应含 image_token_id 占位符时 fail-closed 返回 500，且不污染 store。
+                bad_req = {**make_openai_request([red], session_id="bad-resp-img-token"), "model": "bad-placeholder"}
+                async with client.post(first_url + path, json=bad_req) as resp:
+                    assert resp.status == 500
+
+                sid = req["session_id"]
+                await first_actor.finish_agent_session.remote(sid, 2)
+                await second_actor.finish_agent_session.remote(sid, 2)
+                store = get_store()
+                assert "bad-resp-img-token" not in await store.list_sessions.remote()
+                observed = [first["id"], second["id"], third["id"]]
+                branches = await store.export_session.remote(sid, observed)
+                assert [part["request_ids"] for part in branches] == [[first["id"], rid] for rid in observed[1:]]
+                [part], stats = await store.export_session.remote(
+                    sid, observed, enable_last_assistant_rollback=True, return_stats=True
+                )
+                assert part["request_ids"] == [first["id"], third["id"]]
+                assert part["prompt_ids"] == first_prompt
+                assert part["response_ids"] == [20, 12, 99, 13, 24, 14, 22]
+                assert part["response_model_steps"] == [7, 8, 8, 8, 8, 8, 8]
+                assert part["image_data"] == [red, blue]
+                assert stats["rollback_dropped_request_ids"] == [second["id"]]
+                assert stats["observed_generated_tokens"] == 3
+                assert stats["supervised_tokens"] == 2
+                assert await store.release_sessions.remote([sid]) == [sid]
+
+        asyncio.run(scenario())
+
+
+@pytest.fixture
+def trace_store(cpu_ray_and_tokenizer):  # noqa: F811
+    store = get_store()
+    yield store
+    ray.get(store.release_all.remote())
+
+
+def _commit_store_turn(
+    store, rid: str, prompt: list[int], output: list[int], messages: list[dict], *,
+    session_id: str = "s", step: int = 0, routes: np.ndarray | None = None, image_token_id: int = 99,
+) -> dict:
+    assistant_msg = {"role": "assistant", "content": f"reply {rid}"}
+    images = collect_image_data(messages)
+    spans = image_token_spans(prompt, image_token_id, len(images))
+    transcript, image_keys = image_trace_metadata([*messages, assistant_msg])
+    expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None else None
+    prefix, matched_len, matched_images = ray.get(
+        store.find_multimodal_prefix.remote(session_id, prompt, spans, image_keys, expert_layout)
+    )
+    common = {"text": "", "expert_layout": expert_layout, "request_id": rid, "model_step": step, "routed_experts_shared": True}
+    prompt_seg = (
+        TokenizedSegment(
+            **common, token_ids=prompt[matched_len:], image_data=images[matched_images:], image_keys=image_keys[matched_images:],
+            expert_key=ray.put(routes[matched_len : len(prompt)]) if routes is not None else None,
+        )
+        if matched_len < len(prompt)
+        else None
+    )
+    response_seg = TokenizedSegment(
+        **common, token_ids=output, labels=output, logprobs=[-0.25] * len(output), tool_call_count=0,
+        messages=transcript, finish_reason="stop", expert_key=ray.put(routes[len(prompt) :]) if routes is not None else None, image_keys=[],
+    )
+    edge = f"{rid.encode().hex()}:"
+    base = prefix or _MULTIMODAL_PREFIX
+    prompt_key = base + (f"{edge}p/" if prompt_seg is not None else "")
+    if prompt_seg is not None:
+        prompt_seg.text = f"{edge}p/"
+        ray.get(store.insert.remote(session_id, key=prompt_key, value=prompt_seg))
+    response_seg.text = f"{edge}r/"
+    ray.get(store.insert.remote(session_id, key=prompt_key + f"{edge}r/", value=response_seg))
+    return assistant_msg
+
+
+class TestRolloutTraceStoreMultimodalPrefix:
+    """RolloutTraceStore 多模态前缀匹配、原子提交、分叉去重与导出语义。"""
+
+    def test_three_turns_export_with_route_and_image_deltas(self, trace_store):
+        # 行为：三轮多模态增量写入仅存增量路由与增量图片，导出拼接完整序列、标志与共享 refs。
+        red, blue = image_uri(), image_uri("blue")
+        messages = list(make_openai_request([red])["messages"])
+        prompt0 = [10, 99, 11]
+        prompt1 = [*prompt0, 20, 12, 99, 13]
+        prompt2 = [*prompt1, 21, 14]
+        r0, r1, r2 = (
+            np.arange(len(prompt) + 1).reshape(-1, 1, 1) + base
+            for prompt, base in ((prompt0, 100), (prompt1, 200), (prompt2, 300))
+        )
+        msg0 = _commit_store_turn(trace_store, "r0", prompt0, [20], messages, step=1, routes=r0)
+        messages.extend([msg0, make_openai_request([blue])["messages"][0]])
+        msg1 = _commit_store_turn(trace_store, "r1", prompt1, [21], messages, step=2, routes=r1)
+        messages.extend([msg1, {"role": "tool", "content": "next result"}])
+        _commit_store_turn(trace_store, "r2", prompt2, [22], messages, step=3, routes=r2)
+
+        [trace] = ray.get(trace_store.export_session.remote("s", ["r0", "r1", "r2"], require_routed_experts=True))
+        assert trace["request_ids"] == ["r0", "r1", "r2"]
+        assert trace["prompt_ids"] == prompt0
+        assert trace["input_ids"] == [*prompt2, 22]
+        assert trace["response_ids"] == [20, 12, 99, 13, 21, 14, 22]
+        assert trace["response_model_steps"] == [1, 2, 2, 2, 2, 3, 3]
+        assert trace["labels"] == [-100] * len(prompt0) + [20, -100, -100, -100, 21, -100, 22]
+        assert trace["logprobs"] == [0.0] * len(prompt0) + [-0.25, 0, 0, 0, -0.25, 0, -0.25]
+        assert trace["image_data"] == [red, blue]
+        assert trace["image_data_in_response"]
+        assert trace["finish_reason"] == "stop"
+
+        route_refs = trace["routed_experts"]
+        assert [part.ravel().tolist() for part in ray.get(route_refs)] == [
+            [100, 101, 102],
+            [103],
+            [204, 205, 206],
+            [207],
+            [308],
+            [309],
+        ]
+        partial = ray.get(trace_store.export_partial_training_trace.remote("s"))
+        assert partial["input_ids"] == trace["input_ids"]
+        assert ray.get(trace_store.release_sessions.remote(["s"])) == ["s"]
+        assert ray.get(trace_store.export_partial_training_trace.remote("s"))["input_ids"] == []
+        assert ray.get(route_refs[-1]).item() == 309
+
+    def test_partial_lcp_branches_at_last_complete_response(self, trace_store):
+        # 行为：部分重叠前缀只在最后一个已提交完整回复处分叉，并将共享祖先监督标签置为 -100。
+        messages = make_openai_request([image_uri()])["messages"]
+        initial = [10, 99, 11]
+        shared = [*initial, 20]
+        _commit_store_turn(trace_store, "r0", initial, [20], messages)
+        _commit_store_turn(trace_store, "r1", [*shared, 12], [21, 22], messages)
+        _commit_store_turn(trace_store, "r2", [*shared, 12, 21, 23], [24], messages)
+
+        traces = ray.get(trace_store.export_session.remote("s", ["r0", "r1", "r2"]))
+        assert [trace["request_ids"] for trace in traces] == [["r0", "r1"], ["r0", "r2"]]
+        assert [trace["input_ids"] for trace in traces] == [[*shared, 12, 21, 22], [*shared, 12, 21, 23, 24]]
+        assert [trace["labels"][3:] for trace in traces] == [[20, -100, 21, 22], [-100, -100, -100, -100, 24]]
+
+    def test_same_prompt_retry_keeps_both_responses_and_rejects_duplicate_request(self, trace_store):
+        # 行为：同 prompt 重试保留各自采样分支，并拒绝重复 request_id 覆盖写入。
+        messages = make_openai_request([image_uri()])["messages"]
+        prompt = [10, 99, 11]
+        _commit_store_turn(trace_store, "r0", prompt, [20], messages, step=1)
+        _commit_store_turn(trace_store, "r1", prompt, [21], messages, step=2)
+        with pytest.raises(ValueError, match="Conflicting trace write"):
+            _commit_store_turn(trace_store, "r0", prompt, [22], messages, step=3)
+        traces = ray.get(trace_store.export_session.remote("s", ["r0", "r1"]))
+        assert [trace["request_ids"] for trace in traces] == [["r0"], ["r1"]]
+        assert [trace["input_ids"] for trace in traces] == [[*prompt, 20], [*prompt, 21]]
+        assert ray.get(trace_store.export_partial_training_trace.remote("s"))["input_ids"] == [*prompt, 21]
+
+    def test_commit_response_without_prompt_delta(self, trace_store):
+        # 行为：无新增 prompt token 增量时支持 prompt=None 直接衔接上一轮回复。
+        messages = make_openai_request([image_uri()])["messages"]
+        prompt = [10, 99, 11]
+        _commit_store_turn(trace_store, "r0", prompt, [20], messages)
+        _commit_store_turn(trace_store, "r1", [*prompt, 20], [21], messages)
+        [trace] = ray.get(trace_store.export_session.remote("s", ["r0", "r1"]))
+        assert trace["request_ids"] == ["r0", "r1"]
+        assert trace["labels"] == [-100, -100, -100, 20, 21]
+
+    def test_identical_sampled_retries_do_not_guess_ancestor_provenance(self, trace_store):
+        # 行为：同长度存在多个已提交相同回复时，不猜测祖先归属而是另起分支。
+        messages = make_openai_request([image_uri()])["messages"]
+        prompt = [10, 99, 11]
+        _commit_store_turn(trace_store, "r0", prompt, [20], messages, step=1)
+        _commit_store_turn(trace_store, "r1", prompt, [20], messages, step=2)
+        _commit_store_turn(trace_store, "r2", [*prompt, 20, 12], [21], messages, step=3)
+        traces = ray.get(trace_store.export_session.remote("s", ["r0", "r1", "r2"]))
+        assert [trace["request_ids"] for trace in traces] == [["r0"], ["r1"], ["r2"]]
+        assert [trace["response_model_steps"] for trace in traces] == [[1], [2], [3]]
+
+    @pytest.mark.parametrize("new_images", [("blue",), ("blue", "red")])
+    def test_same_tokens_with_changed_image_placement_do_not_reuse(self, trace_store, new_images):
+        # 行为：相同 token 前缀下若图片内容或位置发生变化则不复用旧前缀。
+        prompt = [10, 99, 11]
+        _commit_store_turn(trace_store, "r0", prompt, [20], make_openai_request([image_uri()])["messages"])
+        images = [image_uri(color) for color in new_images]
+        next_prompt = [*prompt, 20, 12, *([99, 13] if len(images) > 1 else [])]
+        _commit_store_turn(trace_store, "r1", next_prompt, [21], make_openai_request(images)["messages"])
+        first, second = ray.get(trace_store.export_session.remote("s", ["r0", "r1"]))
+        assert first["request_ids"] == ["r0"] and second["request_ids"] == ["r1"]
+        assert first["image_data"] == [image_uri()] and second["image_data"] == images
+        assert second["labels"] == [-100] * len(next_prompt) + [21]
+
+    def test_prefix_is_session_local(self, trace_store):
+        # 行为：不同 session_id 之间互相隔离，不跨会话复用前缀或冲突。
+        messages = make_openai_request([image_uri()])["messages"]
+        prompt = [10, 99, 11]
+        _commit_store_turn(trace_store, "r0", prompt, [20], messages, session_id="s")
+        second_prompt = [*prompt, 20, 12]
+        _commit_store_turn(trace_store, "r0", second_prompt, [21], messages, session_id="other")
+        [first] = ray.get(trace_store.export_session.remote("s", ["r0"]))
+        [second] = ray.get(trace_store.export_session.remote("other", ["r0"]))
+        assert first["input_ids"] == [*prompt, 20]
+        assert second["prompt_ids"] == second_prompt
+        assert second["labels"] == [-100] * len(second_prompt) + [21]
+
+
+class _DriftMockTokenizer:
+    """Mock tokenizer reproducing GLM-5.3's <tool_call> newline drift and <|observation|> boundary."""
+
+    IMAGE_TOKEN_ID = 99
+    OBS_TOKEN_ID = 50
+    EOS_TOKEN_ID = 1
+    _SPECIAL_TOKENS = {
+        "<eos>": EOS_TOKEN_ID,
+        "\n": 13,
+        "<|observation|>": OBS_TOKEN_ID,
+        "<tool_call>": 60,
+        "</tool_call>": 61,
+        "<|image|>": IMAGE_TOKEN_ID,
+    }
+
+    def __init__(self, *, tool_prefix: str = "<|observation|>") -> None:
+        self.eos_token = "<eos>"
+        self.all_special_ids = [self.EOS_TOKEN_ID, self.OBS_TOKEN_ID, self.IMAGE_TOKEN_ID]
+        self._tool_prefix = tool_prefix
+
+    @staticmethod
+    def _render_content(content: object) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        parts = []
+        for block in content:  # type: ignore[union-attr]
+            if block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            elif block.get("type") == "image_url":
+                parts.append("<|image|>")
+        return "".join(parts)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        tools=None,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        **_kwargs,
+    ) -> str:
+        assert not tokenize
+        chunks = [f"<|tools|>{json.dumps(tools, sort_keys=True)}"] if tools else []
+        for msg in messages:
+            role = msg["role"]
+            text = self._render_content(msg.get("content"))
+            if role == "system":
+                chunks.append(f"<|system|>{text}")
+            elif role == "user":
+                chunks.append(f"<|user|>{text}")
+            elif role == "assistant":
+                tc_str = "".join(
+                    f"\n<tool_call>\n{tc['function']['name']}:{json.dumps(tc['function']['arguments'], sort_keys=True)}</tool_call>"
+                    for tc in (msg.get("tool_calls") or [])
+                )
+                chunks.append(f"<|assistant|>{text}{tc_str}")
+            elif role == "tool":
+                chunks.append(f"{self._tool_prefix}<|tool|>{text}")
+        if add_generation_prompt:
+            chunks.append("<|assistant|>")
+        return "".join(chunks)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        tokens: list[int] = []
+        i = 0
+        ordered = sorted(self._SPECIAL_TOKENS.items(), key=lambda kv: len(kv[0]), reverse=True)
+        while i < len(text):
+            for tok, tid in ordered:
+                if text.startswith(tok, i):
+                    tokens.append(tid)
+                    i += len(tok)
+                    break
+            else:
+                tokens.append(1000 + ord(text[i]))
+                i += 1
+        return tokens
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        id_to_special = {tid: tok for tok, tid in self._SPECIAL_TOKENS.items()}
+        special_ids = set(self.all_special_ids) if skip_special_tokens else set()
+        parts: list[str] = []
+        for tid in ids:
+            if tid in special_ids:
+                continue
+            if tid in id_to_special:
+                parts.append(id_to_special[tid])
+            elif tid >= 1000:
+                parts.append(chr(tid - 1000))
+        return "".join(parts)
+
+
+def _expand_image_tokens(
+    token_ids: list[int], image_count: int, image_token_id: int = 99, expand_len: int = 3
+) -> list[int]:
+    assert token_ids.count(image_token_id) == image_count
+    expanded: list[int] = []
+    for tid in token_ids:
+        if tid == image_token_id:
+            expanded.extend([image_token_id] * expand_len)
+        else:
+            expanded.append(tid)
+    return expanded
+
+
+def _make_tito_session_server(store, tokenizer: _DriftMockTokenizer) -> SessionServer:
+    server = SessionServer.__new__(SessionServer)
+    server.tokenizer = tokenizer
+    server.stop_word = tokenizer.eos_token
+    server.store = store
+    server.enable_return_routed_experts = True
+    server.supports_routed_experts_start_len = True
+    server.multimodal_trace_image_token_id = tokenizer.IMAGE_TOKEN_ID
+    server._lmdeploy_actor = None
+    return server
+
+
+def _make_tito_turn1_request(fmt: str, sid: str, user_text: str, image_url: str | None) -> dict:
+    tools_openai = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
+    tools_anthropic = [{"name": "inspect", "input_schema": {"type": "object"}}]
+    if fmt == FMT_OPENAI:
+        content = (
+            [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": image_url}}]
+            if image_url is not None
+            else user_text
+        )
+        return {
+            "session_id": sid,
+            "model": "test",
+            "tools": tools_openai,
+            "messages": [{"role": "user", "content": content}],
+        }
+    content = (
+        [
+            {"type": "text", "text": user_text},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_url.split(",", 1)[1]}},
+        ]
+        if image_url is not None
+        else user_text
+    )
+    return {
+        "session_id": sid,
+        "model": "test",
+        "max_tokens": 64,
+        "system": "You are helpful.",
+        "output_config": {"effort": "high"},
+        "tools": tools_anthropic,
+        "messages": [{"role": "user", "content": content}],
+    }
+
+
+def _make_tito_turn2_request(
+    fmt: str, req1: dict, image_url: str, *, tool_text: str = "observed", override_turn1: tuple[str, str] | None = None
+) -> dict:
+    msg0 = dict(req1["messages"][0])
+    if override_turn1 is not None:
+        new_text, new_img = override_turn1
+        if fmt == FMT_OPENAI:
+            msg0["content"] = [{"type": "text", "text": new_text}, {"type": "image_url", "image_url": {"url": new_img}}]
+        else:
+            msg0["content"] = [
+                {"type": "text", "text": new_text},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": new_img.split(",", 1)[1]}},
+            ]
+    if fmt == FMT_OPENAI:
+        assistant = {
+            "role": "assistant",
+            "content": "calling",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}],
+        }
+        tool_msg = {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": tool_text}, {"type": "image_url", "image_url": {"url": image_url}}],
+        }
+        return {**req1, "messages": [msg0, assistant, tool_msg]}
+    assistant = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "calling"},
+            {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}},
+        ],
+    }
+    tool_msg = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [
+                    {"type": "text", "text": tool_text},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_url.split(",", 1)[1]}},
+                ],
+            }
+        ],
+    }
+    return {**req1, "messages": [msg0, assistant, tool_msg]}
+
+
+def _make_tito_backend_response(
+    fmt: str, prompt_ids: list[int], output_ids: list[int], *, is_tool_turn: bool, logprob: float, route_offset: int
+) -> dict:
+    routes = [[[route_offset + idx]] for idx in range(len(prompt_ids) + len(output_ids) - 1)]
+    fields = {
+        "output_ids": output_ids,
+        "output_token_logprobs": [[logprob, tid] for tid in output_ids],
+        "routed_experts": routes,
+    }
+    if fmt == FMT_OPENAI:
+        msg = (
+            {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}],
+            }
+            if is_tool_turn
+            else {"role": "assistant", "content": "done"}
+        )
+        return {"prompt_token_ids": prompt_ids, "choices": [{**fields, "finish_reason": "tool_calls" if is_tool_turn else "stop", "message": msg}]}
+    content = (
+        [{"type": "text", "text": "calling"}, {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}}]
+        if is_tool_turn
+        else [{"type": "text", "text": "done"}]
+    )
+    return {"prompt_token_ids": prompt_ids, "stop_reason": "tool_use" if is_tool_turn else "end_turn", "content": content, **fields}
+
+
+class TestMultimodalTITO:
+    """多模态 TITO（Token-In-Token-Out）对抗模板漂移、边界去重、回退及纯文本转多模态行为。"""
+
+    @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
+    def test_multimodal_tito_recovers_template_drift_across_turns(self, trace_store, fmt):
+        # 行为：Turn 2 命中多模态文本前缀并折叠 img0 占位区间、去重 <|observation|>，使后端展开后 100% 匹配并导出单条连续轨迹。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0, img1 = image_uri("red"), image_uri("blue")
+            sid = f"tito-{fmt}"
+
+            # Turn 1: raw messages (no input_ids); backend expands img0 -> 3x IMAGE_TOKEN_ID and generates without \n before <tool_call>.
+            req1 = _make_tito_turn1_request(fmt, sid, "read", img0)
+            worker_req1 = await server.on_request(req1, fmt)
+            assert "input_ids" not in worker_req1
+            assert "image_data" not in worker_req1
+            assert worker_req1["messages"] == req1["messages"]
+
+            openai_msgs1, openai_tools = (
+                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                if fmt == FMT_ANTHROPIC
+                else (req1["messages"], req1.get("tools"))
+            )
+            turn1_prompt_raw = tok.encode(tok.apply_chat_template(openai_msgs1, tools=openai_tools, add_generation_prompt=True))
+            turn1_prompt = _expand_image_tokens(turn1_prompt_raw, 1)
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            assert turn1_output[-1] == tok.OBS_TOKEN_ID
+            assert 13 not in turn1_output  # No \n drift in actual generated output_ids.
+
+            resp1 = _make_tito_backend_response(fmt, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100)
+            lease1 = RequestLease("req-1", sid, 1, 5)
+            await server.on_response(resp1, fmt, req1, lease=lease1)
+
+            # Turn 2: img0 + img1 -> hits find_multimodal_text_prefix, collapses img0, deduplicates <|observation|>.
+            req2 = _make_tito_turn2_request(fmt, req1, img1)
+            worker_req2 = await server.on_request(req2, fmt)
+            assert worker_req2["messages"] == []
+            assert worker_req2["image_data"] == [img0, img1]
+            assert worker_req2["input_ids"].count(tok.IMAGE_TOKEN_ID) == 2
+            if fmt == FMT_ANTHROPIC:
+                assert "system" not in worker_req2
+                assert "output_config" not in worker_req2
+
+            # Boundary <|observation|> appears once, and no template-injected \n precedes <tool_call>.
+            sent_ids = worker_req2["input_ids"]
+            assert sent_ids[len(turn1_prompt_raw) + len(turn1_output) - 1] == tok.OBS_TOKEN_ID
+            assert sent_ids[len(turn1_prompt_raw) + len(turn1_output)] != tok.OBS_TOKEN_ID
+            assert sent_ids[len(turn1_prompt_raw) + len("calling")] == 60
+            assert 13 not in sent_ids[len(turn1_prompt_raw) : len(turn1_prompt_raw) + len(turn1_output)]
+
+            # Mock backend expands each single IMAGE_TOKEN_ID back to 3x IMAGE_TOKEN_ID.
+            turn2_prompt = _expand_image_tokens(sent_ids, 2)
+            turn2_output = tok.encode("done")
+            resp2 = _make_tito_backend_response(fmt, turn2_prompt, turn2_output, is_tool_turn=False, logprob=-0.3, route_offset=200)
+
+            openai_msgs2, _ = (
+                _anthropic_request_to_openai(req2, merge_inline_system=server._merge_anthropic_system)
+                if fmt == FMT_ANTHROPIC
+                else (req2["messages"], req2.get("tools"))
+            )
+            _, img_keys2 = image_trace_metadata(openai_msgs2)
+            _, matched_len, matched_images = await trace_store.find_multimodal_prefix.remote(
+                sid, turn2_prompt, image_token_spans(turn2_prompt, tok.IMAGE_TOKEN_ID, 2), img_keys2, (1, 1, "<i8")
+            )
+            assert matched_len == len(turn1_prompt) + len(turn1_output)
+            assert matched_images == 1
+
+            lease2 = RequestLease("req-2", sid, 1, 5)
+            await server.on_response(resp2, fmt, req2, lease=lease2)
+
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["request_ids"] == ["req-1", "req-2"]
+            assert trace["image_data"] == [img0, img1]
+            assert trace["image_data_in_response"]
+            assert trace["prompt_ids"] == turn1_prompt
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+            delta_prompt_len = len(turn2_prompt) - len(turn1_prompt) - len(turn1_output)
+            assert trace["labels"] == [-100] * len(turn1_prompt) + turn1_output + [-100] * delta_prompt_len + turn2_output
+            assert trace["logprobs"] == [0.0] * len(turn1_prompt) + [-0.2] * len(turn1_output) + [0.0] * delta_prompt_len + [-0.3] * len(turn2_output)
+            routes = np.concatenate(await asyncio.gather(*trace["routed_experts"]))
+            assert len(routes) == len(trace["input_ids"])
+            assert routes[1, 0, 0] == 100 and routes[len(turn1_prompt) + len(turn1_output), 0, 0] == 200 + len(turn1_prompt) + len(turn1_output) - 1
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
+    @pytest.mark.parametrize("mismatch_kind", ["history_rewritten", "image_bytes_modified"])
+    def test_multimodal_tito_fallbacks_on_rewritten_history_or_changed_image(self, trace_store, fmt, mismatch_kind):
+        # 行为：历史文本被改写或早期图片字节变化（渲染文本完全一致但 SHA256 失配）时，on_request 回退到原始 messages。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0, img1, img0_edited = image_uri("red"), image_uri("blue"), image_uri("green")
+            sid = f"fallback-{fmt}-{mismatch_kind}"
+
+            req1 = _make_tito_turn1_request(fmt, sid, "read", img0)
+            await server.on_request(req1, fmt)
+            openai_msgs1, openai_tools = (
+                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                if fmt == FMT_ANTHROPIC
+                else (req1["messages"], req1.get("tools"))
+            )
+            turn1_prompt = _expand_image_tokens(
+                tok.encode(tok.apply_chat_template(openai_msgs1, tools=openai_tools, add_generation_prompt=True)), 1
+            )
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(fmt, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100)
+            await server.on_response(resp1, fmt, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            override = ("rewritten", img0) if mismatch_kind == "history_rewritten" else ("read", img0_edited)
+            req2 = _make_tito_turn2_request(fmt, req1, img1, override_turn1=override)
+            worker_req2 = await server.on_request(req2, fmt)
+            assert "input_ids" not in worker_req2
+            assert "image_data" not in worker_req2
+            assert worker_req2["messages"] == req2["messages"]
+            if fmt == FMT_ANTHROPIC:
+                assert worker_req2["system"] == req2["system"]
+                assert worker_req2["output_config"] == req2["output_config"]
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
+    def test_pure_text_to_multimodal_transition_reuses_text_prefix(self, trace_store, fmt):
+        # 行为：gdp_pdf 模式中纯文本 Turn 1 写入纯文本 Trie，Turn 2 tool response 引入图片时命中纯文本前缀并注入 1x 占位符的 input_ids。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0 = image_uri("red")
+            sid = f"text-to-mm-{fmt}"
+
+            req1 = _make_tito_turn1_request(fmt, sid, "open gdp.pdf", None)
+            worker_req1 = await server.on_request(req1, fmt)
+            turn1_prompt = worker_req1["input_ids"]
+            assert worker_req1["messages"] == []
+            assert tok.IMAGE_TOKEN_ID not in turn1_prompt
+
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(fmt, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100)
+            await server.on_response(resp1, fmt, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            req2 = _make_tito_turn2_request(fmt, req1, img0, tool_text="page 1")
+            worker_req2 = await server.on_request(req2, fmt)
+            assert worker_req2["messages"] == []
+            assert worker_req2["image_data"] == [img0]
+            assert worker_req2["input_ids"].count(tok.IMAGE_TOKEN_ID) == 1
+            assert worker_req2["input_ids"][: len(turn1_prompt) + len(turn1_output)] == turn1_prompt + turn1_output
+            expected_delta = tok.encode("<|tool|>page 1<|image|><|assistant|>")
+            assert worker_req2["input_ids"][len(turn1_prompt) + len(turn1_output) :] == expected_delta
+            if fmt == FMT_ANTHROPIC:
+                assert "system" not in worker_req2
+                assert "output_config" not in worker_req2
+
+        asyncio.run(scenario())
+
+    def test_multimodal_tito_dedups_leading_newline_before_observation_boundary(self, trace_store):
+        # 行为：当 delta_text 以 "\n<|observation|>" 开头且 prefix_ids 末位为 OBS_TOKEN_ID 时，去重并保留后续正文；无匹配边界时不误删 "\n"。
+        async def scenario():
+            tok = _DriftMockTokenizer(tool_prefix="\n<|observation|>")
+            server = _make_tito_session_server(trace_store, tok)
+            img0, img1 = image_uri("red"), image_uri("blue")
+            sid = "tito-leading-nl"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "read", img0)
+            await server.on_request(req1, FMT_OPENAI)
+            turn1_prompt_raw = tok.encode(
+                tok.apply_chat_template(req1["messages"], tools=req1.get("tools"), add_generation_prompt=True)
+            )
+            turn1_prompt = _expand_image_tokens(turn1_prompt_raw, 1)
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
+            )
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            req2 = _make_tito_turn2_request(FMT_OPENAI, req1, img1)
+            worker_req2 = await server.on_request(req2, FMT_OPENAI)
+            assert worker_req2["messages"] == []
+            assert worker_req2["image_data"] == [img0, img1]
+            boundary_idx = len(turn1_prompt_raw) + len(turn1_output)
+            assert worker_req2["input_ids"][boundary_idx - 1] == tok.OBS_TOKEN_ID
+            assert worker_req2["input_ids"][boundary_idx:] == tok.encode("<|tool|>observed<|image|><|assistant|>")
+            assert server._strip_duplicate_turn_boundary("\n<|tool|>ok", tok.OBS_TOKEN_ID, tok.IMAGE_TOKEN_ID) == "\n<|tool|>ok"
+
+        asyncio.run(scenario())
+
+    def test_multimodal_tito_skips_zero_token_finished_response_on_retry_but_allows_continuation(self, trace_store):
+        # 行为：零 token 已完成响应在同 prompt 重试时被 find_multimodal_text_prefix 跳过，而在后续续写时可正常命中复用。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0 = image_uri("red")
+            sid = "tito-zero-token"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "read", img0)
+            await server.on_request(req1, FMT_OPENAI)
+            prompt_text1 = tok.apply_chat_template(req1["messages"], tools=req1.get("tools"), add_generation_prompt=True)
+            turn1_prompt_raw = tok.encode(prompt_text1)
+            turn1_prompt = _expand_image_tokens(turn1_prompt_raw, 1)
+            resp1 = {
+                "prompt_token_ids": turn1_prompt,
+                "choices": [
+                    {
+                        "output_ids": [],
+                        "output_token_logprobs": [],
+                        "routed_experts": [[[100 + idx]] for idx in range(len(turn1_prompt) - 1)],
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": ""},
+                    }
+                ],
+            }
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            _, img_keys1 = image_trace_metadata(req1["messages"])
+            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text1, img_keys1) == ("", [], 0)
+            worker_retry = await server.on_request(req1, FMT_OPENAI)
+            assert "input_ids" not in worker_retry
+            assert worker_retry["messages"] == req1["messages"]
+
+            req_cont = {
+                **req1,
+                "messages": [*req1["messages"], {"role": "assistant", "content": ""}, {"role": "user", "content": "try again"}],
+            }
+            prompt_text_cont = tok.apply_chat_template(
+                req_cont["messages"], tools=req_cont.get("tools"), add_generation_prompt=True
+            )
+            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text_cont, img_keys1) == (
+                prompt_text1,
+                turn1_prompt,
+                1,
+            )
+            worker_cont = await server.on_request(req_cont, FMT_OPENAI)
+            assert worker_cont["messages"] == []
+            assert worker_cont["image_data"] == [img0]
+            assert worker_cont["input_ids"] == turn1_prompt_raw + tok.encode("<|user|>try again<|assistant|>")
+
+        asyncio.run(scenario())

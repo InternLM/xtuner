@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from typing_extensions import Annotated
 
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PretrainedConfig
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     SampleParams,
@@ -837,6 +837,11 @@ class RolloutWorker(SingleAcceleratorWorker):
         if not self.server_launch_spec.accepts_rollout_requests or self.session_server_actor is not None:
             return
 
+        try:
+            img_tid = PretrainedConfig.get_config_dict(str(self.config.model_path))[0].get("image_token_id")
+        except OSError:
+            img_tid = None
+
         from xtuner.v1.rl.trace import get_trace_env_vars
 
         options = {}
@@ -881,6 +886,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 if self.config.cross_weight_update_rollout is not None
                 else None,
                 run_id=self.config.model_name,
+                multimodal_trace_image_token_id=img_tid if type(img_tid) is int and img_tid >= 0 else None,
             )
         )
         self.session_server_url = ray.get(

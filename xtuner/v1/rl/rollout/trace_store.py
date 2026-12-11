@@ -1,4 +1,5 @@
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
@@ -14,6 +15,7 @@ from .trace_selection import _select_train_trace_segments
 _STORE_NAME = "rollout_trace_store"
 _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
+_MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
 def _free_ray_refs(obj: Any):
@@ -128,6 +130,10 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         trace["input_ids"].extend(node_val.token_ids)
         trace["labels"].extend(node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
+        if node_val.image_data:
+            trace.setdefault("image_data", []).extend(node_val.image_data)
+            if node is not nodes[0]:
+                trace["image_data_in_response"] = True
         expert_keys.append(node_val.expert_key)
         if node_val.tool_call_count is not None:
             tool_call_counts.append(node_val.tool_call_count)
@@ -207,6 +213,10 @@ class TokenizedSegment(BaseModel):
     labels: List[int] | None = Field(default=None, repr=False)
     logprobs: List[float] | None = Field(default=None, repr=False)
     expert_key: Any = Field(default=None, repr=False)
+    expert_layout: tuple[int, int, str] | None = Field(default=None, repr=False)
+    image_data: list[str] | None = Field(default=None, repr=False)
+    image_keys: list[str] | None = Field(default=None, repr=False)
+    rendered_prompt: str | None = Field(default=None, repr=False)
     # Assistant turns only: number of tool calls in that turn (0 = plain reply).
     # ``None`` on prompt-delta segments and on assistant turns written before
     # the field existed; export reports ``None`` when any assistant turn is
@@ -287,7 +297,6 @@ class Trie:
                 node = node.children[key]
                 break
 
-        node.written_at = time.time()
         if node.value is not None and (
             getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
         ):
@@ -296,6 +305,7 @@ class Trie:
                 f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
                 f"new_request_id={getattr(value, 'request_id', None)}"
             )
+        node.written_at = time.time()
         node.value = value
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
@@ -589,6 +599,83 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
+    def find_multimodal_prefix(
+        self,
+        session_id: str,
+        prompt_ids: list[int],
+        image_spans: list[tuple[int, int]],
+        image_keys: list[str],
+        expert_layout: tuple[int, int, str] | None,
+    ) -> tuple[str, int, int]:
+        """Find the longest reusable prefix ending at an unambiguous committed response."""
+        trie = self.sessions.get(session_id)
+        if trie is None:
+            return "", 0, 0
+        image_ends = [end for _, end in image_spans]
+        matches: dict[int, tuple[str, int] | None] = {}
+        stack = [(k, n, 0, 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
+        while stack:
+            key, node, offset, img_off = stack.pop()
+            seg = node.value
+            if not isinstance(seg, TokenizedSegment) or seg.image_keys is None or seg.expert_layout != expert_layout:
+                continue
+            end = offset + len(seg.token_ids)
+            if prompt_ids[offset:end] != seg.token_ids:
+                continue
+            img_end = bisect_right(image_ends, end, lo=img_off)
+            if (img_end < len(image_spans) and image_spans[img_end][0] < end) or (
+                image_keys[img_off:img_end] != seg.image_keys
+            ):
+                continue
+            if seg.finish_reason is not None and (seg.token_ids or end < len(prompt_ids)):
+                # 同长度有多个已提交回复时，不能猜测该前缀来自哪次采样。
+                matches[end] = (key, img_end) if end not in matches else None
+            stack.extend((key + edge, child, end, img_end) for edge, child in node.children.items())
+        best = max(((e, v) for e, v in matches.items() if v is not None), default=None)
+        return (best[1][0], best[0], best[1][1]) if best is not None else ("", 0, 0)
+
+    def find_multimodal_text_prefix(
+        self,
+        session_id: str,
+        prompt_text: str,
+        image_keys: list[str],
+    ) -> tuple[str, list[int], int]:
+        """Find the longest committed prefix by rendered prompt text and image keys for multimodal TITO."""
+        trie = self.sessions.get(session_id)
+        if trie is None or not prompt_text:
+            return "", [], 0
+        matches: dict[int, tuple[str, list[TokenizedSegment], int] | None] = {}
+        stack = [(n, [], 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
+        while stack:
+            node, path, img_off = stack.pop()
+            seg = node.value
+            if not isinstance(seg, TokenizedSegment) or seg.image_keys is None:
+                continue
+            img_end = img_off + len(seg.image_keys)
+            if img_end > len(image_keys) or image_keys[img_off:img_end] != seg.image_keys:
+                continue
+            next_path = [*path, seg]
+            if seg.finish_reason is not None and seg.rendered_prompt and prompt_text.startswith(seg.rendered_prompt):
+                plen = len(seg.rendered_prompt)
+                if seg.token_ids or plen < len(prompt_text):
+                    matches[plen] = (seg.rendered_prompt, next_path, img_end) if plen not in matches else None
+            stack.extend((child, next_path, img_end) for child in node.children.values())
+        best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
+        if best is not None:
+            rendered, segs, img_count = best[1]
+            return rendered, [tok for s in segs for tok in s.token_ids], img_count
+        prefix, nodes = trie.search(prompt_text, filter_none=True)
+        if (
+            prefix
+            and not prefix.startswith(_MULTIMODAL_PREFIX)
+            and nodes
+            and all(isinstance(n.value, TokenizedSegment) and n.value.image_keys is None for n in nodes)
+        ):
+            tokens = [tok for n in nodes for tok in n.value.token_ids]
+            if tokens or len(prefix) < len(prompt_text):
+                return prefix, tokens, 0
+        return "", [], 0
+
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.
 
@@ -751,6 +838,8 @@ class RolloutTraceStore:
             "request_ids": path_ids,
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
+            **({"image_data": trace["image_data"]} if "image_data" in trace else {}),
+            **({"image_data_in_response": True} if trace.get("image_data_in_response") else {}),
         }
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:
