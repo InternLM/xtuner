@@ -31,6 +31,12 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from .multimodal import (
+    collapse_image_token_spans,
+    collect_image_data,
+    image_token_spans,
+    image_trace_metadata,
+)
 from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
@@ -45,7 +51,7 @@ from .session_routing import (
     split_session_path,
     validate_client_max_size,
 )
-from .trace_store import TokenizedSegment, get_store
+from .trace_store import _MULTIMODAL_PREFIX, TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
 
@@ -156,6 +162,17 @@ def _extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["sto
 
 class _UpstreamResponseError(RuntimeError):
     """Internal marker for an error explicitly returned by the upstream."""
+
+
+class _BadRequestError(ValueError):
+    """Client request validation failure mapped to HTTP 400."""
+
+
+def _count_anthropic_image_blocks(messages: Any) -> int:
+    """Count explicit ``image`` blocks (including nested in ``tool_result``) in raw Anthropic messages."""
+    blocks = [b for m in (messages if isinstance(messages, list) else ()) if isinstance(m, dict) and isinstance(m.get("content"), list) for b in m["content"] if isinstance(b, dict)]
+    nested = [n for b in blocks if b.get("type") == "tool_result" and isinstance(b.get("content"), list) for n in b["content"] if isinstance(n, dict)]
+    return sum(b.get("type") == "image" for b in (*blocks, *nested))
 
 
 def _error_payload(fmt: str, message: str, status: int = 500, error_type: str = "internal_server_error") -> dict:
@@ -390,6 +407,7 @@ class SessionServer:
     """
 
     supports_routed_experts_start_len: bool = False
+    multimodal_trace_image_token_id: int | None = None
     request_gate: RequestGate | None = None
     defer_forward_timeouts: bool = False
     observation_dir: str | None = None
@@ -411,8 +429,14 @@ class SessionServer:
         run_id: str | None = None,
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+        multimodal_trace_image_token_id: int | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
+        if multimodal_trace_image_token_id is not None and (
+            type(multimodal_trace_image_token_id) is not int or multimodal_trace_image_token_id < 0
+        ):
+            raise ValueError("multimodal_trace_image_token_id must be a non-negative int")
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.worker_base_url = worker_base_url.rstrip("/")
         self.observation_dir = observation_dir
         self.run_id = run_id
@@ -501,12 +525,21 @@ class SessionServer:
         #    we do NOT mutate req_body["messages"] in those cases — the wire
         #    body keeps its native shape.
         if fmt == FMT_ANTHROPIC:
-            openai_messages, openai_tools = _anthropic_request_to_openai(
-                req_body, merge_inline_system=self._merge_anthropic_system
-            )
+            try:
+                openai_messages, openai_tools = _anthropic_request_to_openai(
+                    req_body, merge_inline_system=self._merge_anthropic_system
+                )
+            except ValueError as exc:
+                raise _BadRequestError(str(exc)) from exc
         else:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
+
+        multimodal_req = await self._prepare_multimodal_request(
+            session_id, req_body, fmt, openai_messages, openai_tools
+        )
+        if multimodal_req is not None:
+            return multimodal_req
 
         # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
@@ -543,12 +576,7 @@ class SessionServer:
         #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
         #    dropped because we always force ``return_logprob=True`` to drive
         #    the trace_store; their original values would just shadow ours.
-        worker_req = {
-            k: v for k, v in req_body.items() if k not in _SESSION_SERVER_ONLY_KEYS | {"logprobs", "top_logprobs"}
-        }
-        worker_req["input_ids"] = input_ids
-        # Client-provided crops cannot authorize dropping training history.
-        worker_req.pop("routed_experts_start_len", None)
+        worker_req = self._build_worker_request(req_body, input_ids=input_ids, messages=[])
         if (
             self.supports_routed_experts_start_len
             and self.enable_return_routed_experts
@@ -559,21 +587,14 @@ class SessionServer:
             start_len = routed_expert_row_count(sum(len(node.value.token_ids) for node in nodes))
             if start_len > 0:
                 worker_req["routed_experts_start_len"] = start_len
-        worker_req["return_token_ids"] = True
-        worker_req["return_routed_experts"] = self.enable_return_routed_experts
-        worker_req["return_logprob"] = True
-        worker_req["include_stop_str_in_output"] = True
 
         if fmt == FMT_ANTHROPIC:
             # Raw tokens replace message rendering. Retain the tool schema
             # and choice: LMDeploy still needs them to parse/validate output
             # tool calls, even though their prompt is already in input_ids.
-            worker_req["messages"] = []
             worker_req.pop("system", None)
             # LMDeploy rejects output_config coexisting with raw input_ids.
             worker_req.pop("output_config", None)
-        else:
-            worker_req["messages"] = []
 
         return worker_req
 
@@ -647,6 +668,72 @@ class SessionServer:
             if isinstance(msg, dict) and "content" in msg:
                 msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
 
+        if not isinstance(output_token_ids, list):
+            raise RuntimeError(
+                "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
+            )
+        output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
+
+        if images := collect_image_data(messages):
+            image_token_id = self.multimodal_trace_image_token_id
+            if lease is None or image_token_id is None:
+                raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
+            prompt_ids = worker_resp.get("prompt_token_ids")
+            if not isinstance(prompt_ids, list) or not prompt_ids or any(type(t) is not int or t < 0 for t in (*prompt_ids, *output_token_ids)):
+                raise RuntimeError("Multimodal traces require actual prompt_token_ids and output_ids from the backend")
+            if image_token_id in output_token_ids:
+                raise ValueError("Native multimodal response contains an image placeholder without replayable image data")
+            if routed_experts_start_len:
+                raise ValueError("Native multimodal prompts require complete routing rows")
+            routes = await self._decode_trace_routed_experts(
+                raw_routed_expert, len(prompt_ids) + len(output_token_ids), 0, self.enable_return_routed_experts, require_3d=True
+            )
+            expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None else None
+            spans = image_token_spans(prompt_ids, image_token_id, len(images))
+            transcript, image_keys = image_trace_metadata([*messages, assistant_msg])
+            if len(image_keys) != len(images):
+                raise ValueError("Native multimodal response adds unsupported image data")
+            prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
+                session_id, prompt_ids, spans, image_keys, expert_layout
+            )
+            common = {"text": "", "expert_layout": expert_layout, "request_id": lease.request_id, "model_step": lease.model_step, "routed_experts_shared": True}
+            prompt = (
+                TokenizedSegment(
+                    **common,
+                    token_ids=prompt_ids[matched_len:],
+                    image_data=images[matched_images:],
+                    image_keys=image_keys[matched_images:],
+                    expert_key=ray.put(routes[matched_len : len(prompt_ids)]) if routes is not None else None,
+                )
+                if matched_len < len(prompt_ids)
+                else None
+            )
+            rendered_prompt = self._try_render_multimodal_prompt(
+                transcript, tools, orig_req_body, fmt, add_generation_prompt=False
+            )
+            response = TokenizedSegment(
+                **common,
+                token_ids=output_token_ids,
+                labels=output_token_ids,
+                logprobs=output_logprobs,
+                expert_key=ray.put(routes[len(prompt_ids) :]) if routes is not None else None,
+                image_keys=[],
+                rendered_prompt=rendered_prompt,
+                tool_call_count=len(assistant_msg.get("tool_calls") or []),
+                messages=transcript,
+                tools=tools,
+                finish_reason=turn_finish,
+            )
+            edge = f"{lease.request_id.encode().hex()}:"
+            base = prefix or _MULTIMODAL_PREFIX
+            prompt_key = base + (f"{edge}p/" if prompt is not None else "")
+            if prompt is not None:
+                prompt.text = f"{edge}p/"
+                await self.store.insert.remote(session_id, key=prompt_key, value=prompt)
+            response.text = f"{edge}r/"
+            await self.store.insert.remote(session_id, key=prompt_key + f"{edge}r/", value=response)
+            return worker_resp
+
         # Render OpenAI prompts for the prefix-cache key boundary.
         old_prompt = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(messages),
@@ -655,11 +742,6 @@ class SessionServer:
             tokenize=False,
             **resolve_render_options(orig_req_body, fmt),
         )
-        if output_token_ids is None:
-            raise RuntimeError(
-                "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
-            )
-        output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
         full_messages = [*messages, assistant_msg]
         new_prompt = (
@@ -690,36 +772,23 @@ class SessionServer:
 
         delta_expert: Any = None
         response_expert: Any = None
-        if raw_routed_expert is not None:
-            raw_routed_expert = await self._decode_routed_experts(raw_routed_expert)
-            expected_len = (
-                routed_expert_row_count(prefix_len + delta_len + len(output_token_ids)) - routed_experts_start_len
-            )
-            if len(raw_routed_expert) != expected_len:
-                raise ValueError("R3 response length does not match the requested offset")
-            if routed_experts_start_len:
-                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
-                    node.value.expert_key is not None for node in prefix_nodes
-                ):
-                    raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
-                route_base = 0
-            else:
-                route_base = prefix_len
-            if not routed_experts_start_len and len(raw_routed_expert) > 0:
-                num_layers = raw_routed_expert.shape[1]
-                topk_experts = raw_routed_expert.shape[2]
-                dummy_expert = np.full((1, num_layers, topk_experts), 0, dtype=raw_routed_expert.dtype)
-                raw_routed_expert = np.concatenate([dummy_expert, raw_routed_expert], axis=0)
+        routes = await self._decode_trace_routed_experts(
+            raw_routed_expert,
+            prefix_len + delta_len + len(output_token_ids),
+            routed_experts_start_len,
+            self.enable_return_routed_experts
+            and (lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)),
+        )
+        if routes is not None:
+            if routed_experts_start_len and (
+                routed_experts_start_len != routed_expert_row_count(prefix_len)
+                or not all(node.value.expert_key is not None for node in prefix_nodes)
+            ):
+                raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+            route_base = 0 if routed_experts_start_len else prefix_len
             if delta_len > 0:
-                delta_expert = ray.put(raw_routed_expert[route_base : route_base + delta_len])
-            response_expert = ray.put(raw_routed_expert[route_base + delta_len :])
-        elif self.enable_return_routed_experts and (
-            lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)
-        ):
-            raise RuntimeError(
-                "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
-                " The upstream worker may encounter an LLM call error."
-            )
+                delta_expert = ray.put(routes[route_base : route_base + delta_len])
+            response_expert = ray.put(routes[route_base + delta_len :])
 
         # Single-phase write: nodes are persisted only now, already carrying their
         # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
@@ -769,6 +838,114 @@ class SessionServer:
         )
 
         return worker_resp
+
+    def _build_worker_request(self, req_body: dict, **extra: Any) -> dict:
+        drop = _SESSION_SERVER_ONLY_KEYS | {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len", "image_data"}
+        return {
+            **{k: v for k, v in req_body.items() if k not in drop},
+            "return_token_ids": True,
+            "return_routed_experts": self.enable_return_routed_experts,
+            "return_logprob": True,
+            "include_stop_str_in_output": True,
+            **extra,
+        }
+
+    def _try_render_multimodal_prompt(
+        self, transcript: list[dict], tools: Any, req_body: dict, fmt: str, *, add_generation_prompt: bool
+    ) -> str | None:
+        if not hasattr(self.tokenizer, "apply_chat_template"):
+            return None
+        canonical = canonicalize_messages_for_chat_template(transcript)
+        for msg in canonical:
+            if isinstance(msg, dict) and "content" in msg:
+                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+        try:
+            rendered = self.tokenizer.apply_chat_template(
+                canonical,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **resolve_render_options(req_body, fmt),
+            )
+        except Exception:
+            return None
+        if not isinstance(rendered, str):
+            return None
+        return rendered if add_generation_prompt else rendered.rstrip()
+
+    def _strip_duplicate_turn_boundary(self, delta_text: str, last_token_id: int, image_token_id: int) -> str:
+        if not delta_text or last_token_id == image_token_id or not hasattr(self.tokenizer, "decode"):
+            return delta_text
+        last_tok_str = self.tokenizer.decode([last_token_id], skip_special_tokens=False)
+        if not isinstance(last_tok_str, str) or not last_tok_str.strip():
+            return delta_text
+        special_ids = getattr(self.tokenizer, "all_special_ids", ()) or ()
+        is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
+        if is_special:
+            stripped = delta_text.lstrip("\n")
+            if stripped.startswith(last_tok_str):
+                return stripped[len(last_tok_str) :]
+        return delta_text
+
+    async def _prepare_multimodal_request(
+        self, session_id: str, req_body: dict, fmt: str, openai_messages: list[dict], openai_tools: Any
+    ) -> dict | None:
+        """Validate native multimodal requests and build a TITO or passthrough worker payload."""
+        try:
+            images = collect_image_data(openai_messages)
+        except ValueError as exc:
+            raise _BadRequestError(str(exc)) from exc
+        if fmt == FMT_ANTHROPIC and _count_anthropic_image_blocks(req_body.get("messages")) != len(images):
+            raise _BadRequestError("Anthropic multimodal training traces require valid non-empty base64 image blocks")
+        if not images:
+            return None
+        if req_body.get("stream") or req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
+            raise _BadRequestError("Multimodal training traces require non-stream generation with default image processing")
+        image_token_id = self.multimodal_trace_image_token_id
+        if image_token_id is not None:
+            transcript, image_keys = image_trace_metadata(openai_messages)
+            prompt_text = self._try_render_multimodal_prompt(
+                transcript, openai_tools, req_body, fmt, add_generation_prompt=True
+            )
+            if prompt_text:
+                matched_text, prefix_ids, matched_images = await self.store.find_multimodal_text_prefix.remote(
+                    session_id, prompt_text, image_keys
+                )
+                if matched_text and prefix_ids:
+                    try:
+                        collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
+                    except ValueError:
+                        collapsed = None
+                    if collapsed is not None:
+                        delta_text = self._strip_duplicate_turn_boundary(
+                            prompt_text[len(matched_text) :], prefix_ids[-1], image_token_id
+                        )
+                        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+                        input_ids = collapsed + delta_ids
+                        if input_ids and input_ids.count(image_token_id) == len(images):
+                            worker_req = self._build_worker_request(
+                                req_body, input_ids=input_ids, image_data=images, messages=[]
+                            )
+                            if fmt == FMT_ANTHROPIC:
+                                worker_req.pop("system", None)
+                                worker_req.pop("output_config", None)
+                            return worker_req
+        return self._build_worker_request(req_body)
+
+    async def _decode_trace_routed_experts(
+        self, raw_routed_expert: Any, total_tokens: int, routed_experts_start_len: int, require_routed_experts: bool, *, require_3d: bool = False
+    ) -> np.ndarray | None:
+        if raw_routed_expert is None:
+            if require_routed_experts:
+                raise RuntimeError("SessionServer response is missing routed_experts, but enable_return_routed_experts is True.")
+            return None
+        routes = await self._decode_routed_experts(raw_routed_expert)
+        expected_len = routed_expert_row_count(total_tokens) - routed_experts_start_len
+        if len(routes) != expected_len or (require_3d and (routes.ndim != 3 or not all(routes.shape[1:]))):
+            raise ValueError("R3 response shape does not match the expected token count")
+        if not routed_experts_start_len and (len(routes) > 0 or require_3d):
+            routes = np.concatenate([np.zeros((1, *routes.shape[1:]), dtype=routes.dtype), routes], axis=0)
+        return routes
 
     @property
     def url(self) -> str:
@@ -988,6 +1165,15 @@ class SessionServer:
                     request_body = json.dumps(request_data).encode("utf-8")
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
+            except _BadRequestError as exc:
+                message = f"SessionServer invalid request: {exc}"
+                get_logger().warning(message)
+                if lease is not None:
+                    lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+                return web.json_response(
+                    _error_payload(fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"),
+                    status=HTTPStatus.BAD_REQUEST,
+                )
             except Exception as exc:
                 message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
                 get_logger().error(message)
@@ -1184,12 +1370,15 @@ class SessionServer:
                 choices = response_data.get("choices", []) if response_data else []
                 outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
                 output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+                prompt_ids = (
+                    request_data["input_ids"]
+                    if request_data and "input_ids" in request_data
+                    else (response_data or {}).get("prompt_token_ids")
+                )
                 metrics.data.update(
                     backend_ended=backend_ended,
                     trace_committed=terminal == "trace_committed",
-                    input_tokens=len(request_data["input_ids"])
-                    if request_data is not None and "input_ids" in request_data
-                    else None,
+                    input_tokens=len(prompt_ids) if isinstance(prompt_ids, list) else None,
                     generated_tokens=sum(len(ids) for ids in output_ids)
                     if output_ids and all(isinstance(ids, list) for ids in output_ids)
                     else None,
@@ -1559,6 +1748,7 @@ class SessionServerActor:
         run_id: str | None = None,
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+        multimodal_trace_image_token_id: int | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
@@ -1572,6 +1762,7 @@ class SessionServerActor:
         self.cross_weight_update_rollout = cross_weight_update_rollout
         self.observation_dir = observation_dir
         self.run_id = run_id
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.server: SessionServer | None = None
 
     @property
@@ -1595,6 +1786,7 @@ class SessionServerActor:
             observation_dir=self.observation_dir,
             run_id=self.run_id,
             client_max_size=self.client_max_size,
+            multimodal_trace_image_token_id=self.multimodal_trace_image_token_id,
         )
         await self.server.start()
         return self.server.url
