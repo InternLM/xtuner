@@ -2,8 +2,8 @@
 # Qwen3.8 27B: FP32 scale computation and reference-guided scale storage.
 set -Eeuo pipefail
 
-if [[ $# -ne 1 || ! "$1" =~ ^(bf16|fp8|both)$ ]]; then
-  echo "usage: $0 {bf16|fp8|both}" >&2
+if [[ $# -ne 1 || ! "$1" =~ ^(bf16|fp8|fp8-sr|both)$ ]]; then
+  echo "usage: $0 {bf16|fp8|fp8-sr|both}" >&2
   exit 2
 fi
 MODE="$1"
@@ -33,20 +33,32 @@ if [[ -n "${BASE_MODEL_DIR:-}" ]]; then
   EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL_DIR}")
 fi
 
-if [[ "${MODE}" != fp8 ]]; then
+if [[ "${MODE}" == bf16 || "${MODE}" == both ]]; then
   bash "${RUNNER}" repack \
     --source "${SOURCE_DIR}" \
     --output "${OUTPUT_ROOT}/hf_bf16" \
     --shard-size-gb "${SHARD_SIZE_GB}" \
     "${EXTRA_ARGS[@]}"
 fi
-if [[ "${MODE}" != bf16 ]]; then
+if [[ "${MODE}" == fp8 || "${MODE}" == both ]]; then
   bash "${RUNNER}" to-fp8 \
     --source "${SOURCE_DIR}" \
     --output "${OUTPUT_ROOT}/hf_fp8" \
     --reference "${REFERENCE_DIR}" \
     --scale-compute-dtype float32 \
-    --rounding "${ROUNDING:-rtn}" \
+    --rounding rtn \
+    --block-size "${BLOCK_SIZE:-128}" \
+    --shard-size-gb "${SHARD_SIZE_GB}" \
+    --max-save-workers "${MAX_SAVE_WORKERS:-4}" \
+    "${EXTRA_ARGS[@]}"
+fi
+if [[ "${MODE}" == fp8-sr ]]; then
+  bash "${RUNNER}" to-fp8 \
+    --source "${SOURCE_DIR}" \
+    --output "${OUTPUT_ROOT}/hf_fp8_sr" \
+    --reference "${REFERENCE_DIR}" \
+    --scale-compute-dtype float32 \
+    --rounding sr \
     --sr-seed "${SR_SEED:-0}" \
     --block-size "${BLOCK_SIZE:-128}" \
     --shard-size-gb "${SHARD_SIZE_GB}" \
