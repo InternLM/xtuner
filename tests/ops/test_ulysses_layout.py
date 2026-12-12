@@ -43,6 +43,8 @@ from torch.utils.checkpoint import checkpoint
 _DTYPES = (torch.float32, torch.bfloat16)
 _LAYOUTS = ("contiguous", "offset", "noncontiguous")
 _SWAP_SHAPES = ((37, 2, 17), (64, 1, 128), (65, 8, 32))
+# (storage shape whose axis 0 holds the chunks, feed the movedim view, scatter axis, gather axis)
+_REGROUP_CASES = (((24, 1, 64, 32), True, 2, 1), ((24, 1, 37), True, 1, 2), ((64, 1, 24), False, 0, 2))
 _OPCHECK_TESTS = ("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic")
 _GATHER_TOKENS = 1024
 _Layout = Literal["contiguous", "offset", "noncontiguous"]
@@ -92,12 +94,14 @@ assert callable(module['all_to_all_single_autograd'])
                     with (
                         patch.object(module, "_A2A_TRITON_PACK", pack),
                         patch.object(module, "_A2A_TOKEN_MAJOR", token),
+                        patch.object(module, "_regroup_chunks", wraps=module._regroup_chunks) as regroup_calls,
                     ):
                         x = torch.randn(1, 37, 128, requires_grad=True)
                         upstream = torch.randn_like(x)
                         y = module.ulysses_all_to_all(x, 2, 1, mesh)
                         torch.testing.assert_close(y, x, atol=0, rtol=0)
                         torch.testing.assert_close(torch.autograd.grad(y, x, upstream)[0], upstream, atol=0, rtol=0)
+                        assert regroup_calls.call_count == 0, "the CUDA-only regroup must stay off the CPU path"
             finally:
                 dist.destroy_process_group()
 
@@ -121,10 +125,12 @@ class TestUlyssesDistributed(DistributedTestBase):
                 with (
                     patch.object(module, "_transpose_pack_2d", wraps=module._transpose_pack_2d) as pack_calls,
                     patch.object(module, "_swap_groups", wraps=module._swap_groups) as swap_calls,
+                    patch.object(module, "_regroup_chunks", wraps=module._regroup_chunks) as regroup_calls,
                 ):
                     _check_layout(mesh, case)
                     assert bool(swap_calls.call_count) == token
                     assert bool(pack_calls.call_count) == (pack and not token)
+                    assert bool(regroup_calls.call_count) == (not token)
         _check_layout(mesh, _LayoutCase(37, 128, torch.float64, True, False, False, "contiguous", triton_pack=True))
 
 
@@ -182,6 +188,17 @@ class TestUlyssesLayout:
         dx = torch.autograd.grad(y, x, dy)[0]
         for start in range(0, x.shape[0], 4096):
             _assert_exact(dx[start : start + 4096], dy[:, start : start + 4096].t(), "large transpose VJP")
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    @pytest.mark.parametrize("shape, moved, scatter_dim, gather_dim", _REGROUP_CASES)
+    def test_regroup_chunks(
+        self, dtype: torch.dtype, shape: tuple[int, ...], moved: bool, scatter_dim: int, gather_dim: int
+    ) -> None:
+        """Check the regroup custom-op contract and the exact VJP on the strided
+        A2A output layout."""
+        if not torch.cuda.is_available():
+            pytest.skip("a2a_regroup is registered only for CUDA")
+        _check_regroup(shape, moved, scatter_dim, gather_dim, dtype)
 
     def test_distributed_layout(self) -> None:
         """Run the layout matrix when pytest itself is launched under
@@ -330,6 +347,37 @@ def _check_swap_edges() -> dict[str, object]:
     _assert_exact(y, x.transpose(0, 1), "zero-stride swap")
     _assert_exact(torch.autograd.grad(y, x, dy)[0], dy.transpose(0, 1), "zero-stride backward")
     return {"empty": "exact", "zero_stride": "exact"}
+
+
+def _regroup_reference(x: torch.Tensor, world_size: int, scatter_dim: int, gather_dim: int) -> torch.Tensor:
+    # Explicit slice/cat oracle, not a call to the op under test.
+    chunk = x.size(scatter_dim) // world_size
+    return torch.cat([x.narrow(scatter_dim, index * chunk, chunk) for index in range(world_size)], dim=gather_dim)
+
+
+def _check_regroup(
+    shape: tuple[int, ...], moved: bool, scatter_dim: int, gather_dim: int, dtype: torch.dtype
+) -> dict[str, object]:
+    with _isolated_case():
+        regroup = _a2a_module()._regroup_chunks
+        world_size = 8
+        # Axis 0 holds the source-rank chunks; ulysses_all_to_all hands the regroup their movedim view.
+        chunks = torch.randn(shape, dtype=dtype, device=_device())
+        x = (chunks.movedim(0, scatter_dim) if moved else chunks).detach().requires_grad_()
+        # opcheck checks registration contracts, not mathematical correctness.
+        args = (x, world_size, scatter_dim, gather_dim)
+        checks = torch.library.opcheck(regroup, args, test_utils=_OPCHECK_TESTS, raise_exception=True)
+        assert set(checks) == set(_OPCHECK_TESTS)
+        assert all(value == "SUCCESS" for value in checks.values()), checks
+        y = regroup(*args)
+        expected = _regroup_reference(x, world_size, scatter_dim, gather_dim)
+        _assert_exact(y, expected, "regroup forward", contiguous=True)
+        assert y.untyped_storage().data_ptr() != x.untyped_storage().data_ptr(), "regroup must not alias its input"
+        dy = torch.randn_like(y)
+        dx = torch.autograd.grad(y, x, dy, retain_graph=True)[0]
+        _assert_exact(torch.autograd.grad(expected, x, dy)[0], dx, "regroup VJP")
+        _assert_exact(torch.autograd.grad(y, x, dy)[0], dx, "regroup repeated backward")
+        return {"opcheck": checks, "forward": "exact", "backward": "exact", "repeat_backward": "exact"}
 
 
 @torch.no_grad()
@@ -567,6 +615,18 @@ def _main() -> None:
                 record(
                     {"kind": "swap", "shape": list(shape), "dtype": str(dtype), "layout": layout},
                     lambda: _check_swap(shape, dtype, layout),
+                )
+            for (shape, moved, scatter_dim, gather_dim), dtype in product(_REGROUP_CASES, _DTYPES):
+                record(
+                    {
+                        "kind": "regroup",
+                        "shape": list(shape),
+                        "moved": moved,
+                        "scatter_dim": scatter_dim,
+                        "gather_dim": gather_dim,
+                        "dtype": str(dtype),
+                    },
+                    lambda: _check_regroup(shape, moved, scatter_dim, gather_dim, dtype),
                 )
             for case in _layout_cases():
                 record(

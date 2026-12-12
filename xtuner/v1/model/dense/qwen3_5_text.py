@@ -13,29 +13,31 @@ from .qwen3vl_text import Qwen3VLTextDense
 class Qwen3_5_VLTextDense(Qwen3VLTextDense):
     mtp_decoder_layer_type = "full_attention"
 
+    def _mtp_hf_keys(self, key: str) -> list[str] | None:
+        layer_prefix = "mtp_block.layers.0."
+        if not key.startswith("mtp_block."):
+            return None
+        # HF shares the projections and norms across its MTP decoder layers. XTuner's independent
+        # layers have distinct values for these parameters, which would collide in the HF checkpoint.
+        if not key.startswith(layer_prefix):
+            raise ValueError("Qwen3.5 HF MTP layout requires a single physical MTP layer")
+        name, _, parameter = key.removeprefix(layer_prefix).partition(".")
+        if name == "decoder_layer":
+            return [f"mtp.layers.0.{parameter}"]
+        hf_name = {
+            "enorm": "pre_fc_norm_embedding",
+            "hnorm": "pre_fc_norm_hidden",
+            "eh_proj": "fc",
+            "final_layernorm": "norm",
+        }[name]
+        return [f"mtp.{hf_name}.{parameter}"]
+
     def _model_hf_keys(self, key: str) -> list[str]:
         # Emit the standalone language-model layout (``model.<...>``). The VLM nesting
         # under ``model.language_model.`` is applied by the config's ``hf_key_mapping``
         # so this tower stays unaware of how it is composed into the VLM.
         if self.config.tie_word_embeddings and "lm_head" in key:
             key = key.replace("lm_head", "embed_tokens")
-
-        if key.startswith("mtp_block."):
-            layer_prefix = "mtp_block.layers.0."
-            # HF shares the projections and norms across its MTP decoder layers. XTuner's independent
-            # layers have distinct values for these parameters, which would collide in the HF checkpoint.
-            if not key.startswith(layer_prefix):
-                raise ValueError("Qwen3.5 HF MTP layout requires a single physical MTP layer")
-            name, _, parameter = key.removeprefix(layer_prefix).partition(".")
-            if name == "decoder_layer":
-                return [f"mtp.layers.0.{parameter}"]
-            hf_name = {
-                "enorm": "pre_fc_norm_embedding",
-                "hnorm": "pre_fc_norm_hidden",
-                "eh_proj": "fc",
-                "final_layernorm": "norm",
-            }[name]
-            return [f"mtp.{hf_name}.{parameter}"]
 
         if "layers" in key:
             # HF stores the GatedDeltaNet under ``linear_attn`` while XTuner keeps the
@@ -92,6 +94,49 @@ class Qwen3_5_VLTextDense4BConfig(Qwen3_5_VLTextDenseConfig):
     )
     linear_attention: GatedDeltaNetConfig = GatedDeltaNetConfig(
         num_value_heads=32,
+        num_key_heads=16,
+        key_head_dim=128,
+        value_head_dim=128,
+        conv_kernel_dim=4,
+        hidden_act="silu",
+        rms_norm_eps=1e-6,
+    )
+    rope_parameters_cfg: RopeParametersConfig = Field(
+        default_factory=lambda: RopeParametersConfig(
+            rope_theta=10000000.0,
+            rope_type="qwen3_vl",
+            mrope_section=[11, 11, 10],
+            partial_rotary_factor=0.25,
+        )
+    )
+
+
+class Qwen3_5_VLTextDense27BConfig(Qwen3_5_VLTextDenseConfig):
+    # Qwen3.5-27B and Qwen3.8-27B share this text tower. Both checkpoints are `model_type:
+    # qwen3_5` / `qwen3_5_text`; Qwen3.8 only adds fields with no XTuner counterpart
+    # (`bos_token_id`, `pad_token_id=null`, `output_gate_type="swish"`, a redundant
+    # `partial_rotary_factor`) and drops the empty `mlp_only_layers`.
+    vocab_size: int = 248320
+    max_position_embeddings: int = 262144
+    pad_token_id: int | None = None
+    eos_token_id: int = 248044
+    num_hidden_layers: int = 64
+    hidden_size: int = 5120
+    intermediate_size: int = 17408
+    rms_norm_eps: float = 1e-6
+    hidden_act: str = "silu"
+    tie_word_embeddings: bool = False
+    attention: MHAConfig = MHAConfig(
+        with_gate=True,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        head_dim=256,
+        qk_norm=True,
+        rms_norm_eps=1e-6,
+        rms_norm_type="zero_centered",
+    )
+    linear_attention: GatedDeltaNetConfig = GatedDeltaNetConfig(
+        num_value_heads=48,
         num_key_heads=16,
         key_head_dim=128,
         value_head_dim=128,

@@ -193,5 +193,9 @@ class RLQwen3VLTokenizeFnConfig(Qwen3VLTokenizeFnConfig):
             ignore_multimodal_info=self.ignore_multimodal_info,
             add_generation_prompt=self.add_generation_prompt,
             enable_thinking=self.enable_thinking,
+            reasoning_effort=self.reasoning_effort,
+            preserve_thinking=self.preserve_thinking,
+            literal_special_tokens=self.literal_special_tokens,
+            keep_mid_system_messages=self.keep_mid_system_messages,
             data_judger_mapping=self.data_judger_mapping,
         )

@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from cyclopts import Parameter
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict
 from torch import nn
 from torch.distributed._functional_collectives import all_reduce
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -183,13 +183,6 @@ class MoEConfig(TransformerConfig):
     # Compose models call `self.embed_tokens` multiple times per step, so default to
     # keeping it unsharded after forward to avoid repeated all-gathers.
     embed_reshard_after_forward: bool = True
-
-    @model_validator(mode="after")
-    def _validate_critic_head(self) -> Self:
-        """Reject MTP on value-head (critic) models."""
-        if self.head_config.type == "value_head" and self.mtp_config is not None:
-            raise ValueError("head_config.type='value_head' does not support MTP; set mtp_config=None")
-        return self
 
     def build(self) -> "MoE":
         from xtuner.v1.model.moe.moe import MoE

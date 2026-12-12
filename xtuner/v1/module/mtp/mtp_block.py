@@ -203,13 +203,17 @@ class MTPBlock(nn.Module):
             )
             previous_layer_results = layer_results
             current_hidden_states = layer_results["hidden_states"]
+            # A dense decoder layer reports hidden states only; its routing outputs are not read.
             mtp_outputs.append(
-                {
-                    "hidden_states": current_hidden_states,
-                    "router_logits": layer_results["router_logits"],
-                    "router_weights": layer_results["router_weights"],
-                    "router_topk_ids": layer_results["router_topk_ids"],
-                }
+                cast(
+                    MTPDepthOutput,
+                    {
+                        "hidden_states": current_hidden_states,
+                        "router_logits": layer_results.get("router_logits"),
+                        "router_weights": layer_results.get("router_weights"),
+                        "router_topk_ids": layer_results.get("router_topk_ids"),
+                    },
+                )
             )
 
         if raw_inputs_embeds is not None:

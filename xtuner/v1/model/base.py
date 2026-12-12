@@ -295,6 +295,8 @@ class TransformerConfig(XTunerBaseModelConfig):
     mlp_bias: Annotated[bool, Parameter(group="model")] = False
     tie_word_embeddings: Annotated[bool, Parameter(group="model")] = False
     head_config: Annotated[HeadConfig, Parameter(group="model")] = Field(default_factory=HeadConfig)
+    # Multi-Token Prediction head built by the model (``Dense`` / ``MoE``); ``None`` = no MTP.
+    mtp_config: Annotated[MTPConfig | None, Parameter(group="model")] = None
     model_type: Annotated[str | None, Parameter(group="model")] = None  # TODO: yehaochen maybe should be removed
     generate_config: GenerateConfig | None = None
     return_hidden_states: Annotated[bool, Parameter(group="model")] = False
@@ -306,7 +308,13 @@ class TransformerConfig(XTunerBaseModelConfig):
     mesh_prefix: Annotated[str, Parameter(help="Prefix for device mesh configuration in distributed training")] = (
         "default"
     )
-    mtp_config: MTPConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_mtp_head(self) -> Self:
+        """Reject MTP on value-head (critic) models."""
+        if self.head_config.type == "value_head" and self.mtp_config is not None:
+            raise ValueError("head_config.type='value_head' does not support MTP; set mtp_config=None")
+        return self
 
     @model_validator(mode="before")
     @classmethod

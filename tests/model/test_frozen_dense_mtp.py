@@ -104,9 +104,9 @@ def test_frozen_dense_mtp_produces_only_the_main_model_loss_context(loss_type):
 @pytest.mark.parametrize(
     "mtp_config, error",
     [
-        (MTPConfig(num_layers=1), "requires frozen=True"),
         (MTPConfig(num_layers=0, frozen=True), "requires a positive num_layers"),
         (MTPConfig(num_layers=2, frozen=True), "requires a single physical MTP layer"),
+        (MTPConfig(num_layers=2, frozen=False), "requires a single physical MTP layer"),
     ],
 )
 def test_dense_mtp_rejects_unsupported_configs(mtp_config, error):
@@ -114,6 +114,24 @@ def test_dense_mtp_rejects_unsupported_configs(mtp_config, error):
     cfg.mtp_config = mtp_config
     with torch.device("meta"), pytest.raises(ValueError, match=error):
         cfg.build()
+
+
+def test_trained_dense_mtp_is_built_when_not_frozen():
+    """``frozen=False`` adds the MTP loss on top of the checkpoint contract tested above: same
+    parameters, same HF keys, now trainable."""
+    cfg = tiny_config()
+    cfg.mtp_config = MTPConfig(num_layers=1, frozen=False)
+    with torch.device("meta"):
+        model = cfg.build()
+        frozen = tiny_config().build()
+    mtp = {name: parameter for name, parameter in model.named_parameters() if name.startswith("mtp_block.")}
+    frozen_mtp = [name for name in frozen.state_dict() if name.startswith("mtp_block.")]
+    assert len(mtp) == 15 and list(mtp) == frozen_mtp
+    assert all(parameter.requires_grad for parameter in mtp.values())
+    assert {name for name, _ in model.trainable_parameters()} >= mtp.keys()
+    assert {key for name in mtp for key in model.to_hf_key_list(name)} == {
+        key for name in frozen_mtp for key in frozen.to_hf_key_list(name)
+    }
 
 
 def test_dense_without_mtp_keeps_its_original_parameter_set():
