@@ -322,20 +322,37 @@ def session_token_targets(
     advantages: list[torch.Tensor | None] = [None] * len(states)
     returns: list[torch.Tensor | None] = [None] * len(states)
     for members in groups.values():
+        seen_request_ids: set[str] = set()
+        for index in members:
+            raw_request_ids = states[index].extra_fields.get("request_ids")
+            if isinstance(raw_request_ids, (list, tuple)):
+                segment_request_ids = {rid for rid in raw_request_ids if isinstance(rid, str)}
+                if seen_request_ids & segment_request_ids:
+                    raise ValueError(
+                        "Branching multi-leaf sessions with shared request_ids are unsupported; "
+                        "reward_scope='session' requires a single linear trajectory per session_id."
+                    )
+                seen_request_ids.update(segment_request_ids)
         indexed_members = [(index, _segment_index(states[index])) for index in members]
         explicit_indices = [seg_idx for _, seg_idx in indexed_members if seg_idx is not None]
+        if explicit_indices and len(explicit_indices) != len(indexed_members):
+            raise ValueError(
+                "Mixed explicit and missing segment_index within one session is unsupported; "
+                "reward_scope='session' requires consistent segment ordering per session_id."
+            )
         if len(explicit_indices) != len(set(explicit_indices)):
             raise ValueError(
                 "Duplicate segment_index within one session is unsupported; "
                 "reward_scope='session' requires a single linear trajectory per session_id."
             )
-        ordered = [
-            index
-            for _, index in sorted(
-                (index if seg_idx is None else seg_idx, index)
-                for index, seg_idx in indexed_members
-            )
-        ]
+        ordered = (
+            [
+                index
+                for _, index in sorted((seg_idx, index) for index, seg_idx in indexed_members if seg_idx is not None)
+            ]
+            if explicit_indices
+            else list(members)
+        )
         widths = [full_values[index].numel() for index in ordered]
         values = torch.cat([full_values[index].flatten().float().cpu() for index in ordered])
         mask = torch.cat([masks[index] for index in ordered])

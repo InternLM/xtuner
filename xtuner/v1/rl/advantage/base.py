@@ -77,9 +77,11 @@ class TokenAdvantageEstimator(ABC):
     @staticmethod
     def validate_reward_scope(reward_scope: str) -> Literal["segment", "session"]:
         """Ensure ``reward_scope`` is either ``'segment'`` or ``'session'``."""
-        if reward_scope not in ("segment", "session"):
-            raise ValueError(f"reward_scope must be 'segment' or 'session', got {reward_scope!r}.")
-        return reward_scope
+        if reward_scope == "segment":
+            return "segment"
+        if reward_scope == "session":
+            return "session"
+        raise ValueError(f"reward_scope must be 'segment' or 'session', got {reward_scope!r}.")
 
     @abstractmethod
     def compute_segment_gae(
