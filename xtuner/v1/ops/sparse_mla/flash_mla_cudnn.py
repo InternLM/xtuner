@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """FlashMLA forward + cuDNN backward SparseMLA backend for GLM-5.3-Flash's NoPE
-DSA.
+DSA, with the attention sink of DeepSeek-V4.1 as an option.
 
 Design doc section 3.5.2: NoPE's absorbed latent is 512-wide (``qk_rope_head_dim=0``, no
 rope tail to concatenate), which FlashMLA supports natively (Automodel's
@@ -15,12 +15,21 @@ This module intentionally does not import ``flash_mla.py``'s ``_flash_mla_sparse
 that op's ``register_autograd`` is permanently wired to the TileLang backward. Instead it
 calls the same underlying ``flash_mla_sparse_fwd`` kernel through its own custom op, paired
 with cuDNN's backward custom op from ``cudnn_dsa.py``.
+
+The attention sink (``attn_sink``) is one more logit in every query's softmax, per head, with
+a zero value vector. FlashMLA's forward takes it and returns the output already weighing the
+sink; cuDNN's backward returns the gradients of the query, of the K/V and of the sink. Without
+``attn_sink`` nothing changes for GLM.
 """
 
 import torch
 from torch import Tensor
 
-from .cudnn_dsa import _cudnn_dsa_sparse_mla_backward_op, ensure_cudnn_dsa_runtime_available
+from .cudnn_dsa import (
+    _cudnn_dsa_sparse_mla_backward_op,
+    _cudnn_dsa_sparse_mla_backward_with_sink_op,
+    ensure_cudnn_dsa_runtime_available,
+)
 from .flash_mla import _FLASH_MLA_HEAD_ALIGNMENT, ensure_flash_mla_runtime_available
 from .protocol import SparseMLAOutputs
 from .tilelang import validate_sparse_mla_inputs
@@ -32,9 +41,34 @@ def flash_mla_cudnn_sparse_mla(
     indices: torch.Tensor,
     scaling: float | None,
     value_dim: int | None = None,
+    *,
+    attn_sink: torch.Tensor | None = None,
 ) -> SparseMLAOutputs:
-    """FlashMLA forward + cuDNN backward, for NoPE (512-wide) absorbed
-    latents."""
+    """FlashMLA forward + cuDNN backward, for NoPE (512-wide) absorbed latents.
+
+    Args:
+        q (torch.Tensor): BF16 queries of shape ``(seq_len, heads, head_dim)``. ``heads`` is a
+            multiple of 64.
+        kv (torch.Tensor): BF16 shared K/V of shape ``(kv_len, kv_group, head_dim)`` with
+            ``kv_group == 1``.
+        indices (torch.Tensor): Selected K/V rows of shape ``(seq_len, kv_group, topk)``, ``-1``
+            for an absent slot; ``topk`` is a multiple of 64.
+        scaling (float | None): Multiplier of the query-key dot products; the default is
+            ``head_dim ** -0.5``.
+        value_dim (int | None): Width of the value vectors, 512 or ``None``.
+        attn_sink (torch.Tensor | None): FP32 logits of shape ``(heads,)``: one more entry in
+            every query's softmax, with a zero value vector. ``None`` leaves the softmax to the
+            keys.
+
+    Returns:
+        SparseMLAOutputs: ``raw_output`` of shape ``(seq_len, heads, value_dim)`` in the dtype
+        of ``q``, zero at a query without a single valid slot; and ``softmax_lse`` of shape
+        ``(seq_len, heads)`` in FP32, the natural-log logsumexp of the scores, sink included
+        when there is one.
+
+    Shapes or dtypes that are not the kernels' raise ``RuntimeError``, and so does, in
+    deterministic mode, the backward of a sink.
+    """
     num_q_heads = q.shape[1]
     if num_q_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
         raise RuntimeError(
@@ -44,12 +78,27 @@ def flash_mla_cudnn_sparse_mla(
     validate_sparse_mla_inputs(q, kv, indices, value_dim)
     if kv.shape[1] != 1 or indices.shape[1] != 1:
         raise RuntimeError("flash_mla_cudnn SparseMLA currently supports kv_group=1 only.")
+    if attn_sink is not None and (attn_sink.dtype != torch.float32 or attn_sink.shape != (num_q_heads,)):
+        raise RuntimeError(f"attn_sink must be an FP32 tensor of shape ({num_q_heads},), got {attn_sink.shape}.")
 
     indices = indices.to(torch.int32).contiguous()
     scale = float(scaling) if scaling is not None else q.shape[-1] ** -0.5
+    sink = None if attn_sink is None else attn_sink.contiguous()
 
-    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(q, kv, indices, scale, value_dim or 512)
+    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(q, kv, indices, scale, value_dim or 512, sink)
+    if sink is not None:
+        softmax_lse = _sink_extended_lse(softmax_lse, sink)
     return SparseMLAOutputs(raw_output=raw_output, softmax_lse=softmax_lse)
+
+
+def _sink_extended_lse(keys_lse: torch.Tensor, attn_sink: torch.Tensor) -> torch.Tensor:
+    """Natural-log logsumexp of the scores and the sink.
+
+    The kernel's LSE covers the keys only. It reports ``+inf`` for a query without a single valid
+    slot; such a query has nothing but the sink.
+    """
+    sink = attn_sink.view(1, -1)
+    return torch.where(torch.isinf(keys_lse), sink, torch.logaddexp(keys_lse, sink))
 
 
 @torch.library.custom_op("sparse_mla::flash_mla_cudnn_forward", mutates_args=(), device_types="cuda")
@@ -59,24 +108,28 @@ def _flash_mla_cudnn_forward(
     indices: Tensor,
     scaling: float,
     value_dim: int,
+    attn_sink: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     from flash_mla import flash_mla_sparse_fwd
 
+    # FlashMLA returns a natural-log LSE over the keys, sink or not. cuDNN's backward (below) takes that
+    # one, since b03bf018 switched _cudnn_dsa_sparse_mla_backward_op off the log2 contract; the third
+    # slot keeps the legacy log2 value only for custom-op schema stability.
     raw_output, _, softmax_lse = flash_mla_sparse_fwd(
         q.contiguous(),
         kv.contiguous(),
         indices.to(torch.int32).contiguous(),
         scaling,
         d_v=value_dim,
+        attn_sink=attn_sink,
     )
-    # FlashMLA returns natural-log LSE. cuDNN's backward (below) also expects natural-log
-    # LSE since b03bf018 switched _cudnn_dsa_sparse_mla_backward_op off the log2 contract;
-    # the third slot keeps the legacy log2 value only for custom-op schema stability.
     return raw_output, softmax_lse, softmax_lse * 1.4426950408889634
 
 
 @_flash_mla_cudnn_forward.register_fake
-def _(q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int) -> tuple[Tensor, Tensor, Tensor]:
+def _(
+    q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int, attn_sink: Tensor | None
+) -> tuple[Tensor, Tensor, Tensor]:
     out = q.new_empty((*q.shape[:-1], value_dim))
     softmax_lse = q.new_empty(q.shape[:-1], dtype=torch.float32)
     lse_log2 = q.new_empty(q.shape[:-1], dtype=torch.float32)
@@ -84,24 +137,22 @@ def _(q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int) ->
 
 
 def _setup_flash_mla_cudnn_context(ctx, inputs, output) -> None:
-    q, kv, indices, scaling, _ = inputs
+    q, kv, indices, scaling, _, attn_sink = inputs
     raw_output, softmax_lse, _ = output
     ctx.scaling = scaling
-    ctx.save_for_backward(q, kv, indices, raw_output, softmax_lse)
+    ctx.save_for_backward(q, kv, indices, raw_output, softmax_lse, attn_sink)
 
 
 def _flash_mla_cudnn_backward(ctx, grad_output: Tensor, grad_lse: Tensor, grad_lse_log2: Tensor):
-    q, kv, indices, raw_output, softmax_lse = ctx.saved_tensors
-    dq, dkv = _cudnn_dsa_sparse_mla_backward_op(
-        q,
-        kv,
-        raw_output,
-        grad_output.contiguous(),
-        indices,
-        softmax_lse,
-        ctx.scaling,
+    q, kv, indices, raw_output, softmax_lse, attn_sink = ctx.saved_tensors
+    grad_output = grad_output.contiguous()
+    if attn_sink is None:
+        dq, dkv = _cudnn_dsa_sparse_mla_backward_op(q, kv, raw_output, grad_output, indices, softmax_lse, ctx.scaling)
+        return dq, dkv, None, None, None, None
+    dq, dkv, d_sink = _cudnn_dsa_sparse_mla_backward_with_sink_op(
+        q, kv, raw_output, grad_output, indices, softmax_lse, ctx.scaling, attn_sink
     )
-    return dq, dkv, None, None, None
+    return dq, dkv, None, None, None, d_sink
 
 
 _flash_mla_cudnn_forward.register_autograd(

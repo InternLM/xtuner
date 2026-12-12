@@ -35,7 +35,29 @@ def build_dispatcher(
     ep_tp_group: dist.ProcessGroup | None = None,
     training_dtype: Literal["bf16", "fp8"] = "bf16",
     generate_dtype: Literal["bf16", "fp8"] = "bf16",
+    router_weight_in_activation: bool = False,
 ) -> DispacherInterface:
+    """Build the dispatcher of the experts.
+
+    Args:
+        dispatcher (Literal["deepep", "all2all", "agrs"] | None): Which one; ``None`` is ``all2all``.
+        n_routed_experts (int): Number of routed experts over all the ranks.
+        ep_group (torch.distributed.ProcessGroup | None): The expert-parallel group.
+        tp_group (torch.distributed.ProcessGroup | None): The expert-tensor-parallel group.
+        ep_tp_group (torch.distributed.ProcessGroup | None): The flattened expert × tensor parallel group.
+        training_dtype (Literal["bf16", "fp8"]): Dtype of the activations while training.
+        generate_dtype (Literal["bf16", "fp8"]): Dtype of the activations while generating.
+        router_weight_in_activation (bool): Have the routing weights applied in the experts'
+            activation and the experts' outputs added in float32 (the naive and the all2all dispatchers).
+
+    Returns:
+        DispacherInterface: The dispatcher.
+    """
+    if router_weight_in_activation:
+        if dispatcher not in ("all2all", None):
+            raise NotImplementedError("router_weight_in_activation needs the all2all dispatcher")
+        if tp_group is not None and tp_group.size() > 1:
+            raise NotImplementedError("router_weight_in_activation is not implemented with expert tensor parallelism")
     if ep_group is None or ep_group.size() == 1:
         if dispatcher is not None:
             log_rank0.warning(f"{dispatcher} will not be used because the ep group is None.")
@@ -45,6 +67,7 @@ def build_dispatcher(
             tp_group=tp_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore[return-value]
 
     if dispatcher is None:
@@ -83,6 +106,7 @@ def build_dispatcher(
             tp_group=tp_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore[return-value]
     elif dispatcher == "agrs":
         assert ep_group is not None, "MoEAGRSDispatcher requires a non-null process group."
