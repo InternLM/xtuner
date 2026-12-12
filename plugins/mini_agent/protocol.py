@@ -225,6 +225,8 @@ def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
         if not isinstance(data, dict):
             raise ValueError("worker report/failure must be an object")
         if raw["ok"]:
+            if data.get("terminal") == "Submitted":
+                data = {**data, "terminal": "Complete"}
             if data.get("terminal") not in ("Complete", "MaxTurns", "ContextLimit", "FormatError"):
                 raise ValueError("invalid worker terminal")
             if data.get("submission") is not None and not isinstance(data["submission"], str):
