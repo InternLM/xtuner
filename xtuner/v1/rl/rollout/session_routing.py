@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-DEFAULT_SESSION_HTTP_MAX_BODY_BYTES = 16 * 1024**2
+DEFAULT_SESSION_HTTP_MAX_BODY_BYTES = 64 * 1024**2
 
 
 def validate_client_max_size(value: int) -> int:

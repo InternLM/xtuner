@@ -64,7 +64,7 @@ async def test_configured_session_http_limit_precedes_model_and_admission(
         routed_proxy_admin_url="http://127.0.0.1",
         **config_options,
     )
-    assert config.session_http_max_body_bytes == (16 * 1024**2 if limit is None else limit)
+    assert config.session_http_max_body_bytes == (64 * 1024**2 if limit is None else limit)
     # Keep the downstream server unconstrained by the test cap when exercising Router.
     server_options = {"client_max_size": config.session_http_max_body_bytes} if limit and not via_router else {}
     monkeypatch.setattr(proxy_manager.ray.util, "get_node_ip_address", lambda: "127.0.0.1")
