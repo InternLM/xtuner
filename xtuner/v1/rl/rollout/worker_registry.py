@@ -114,12 +114,6 @@ class RolloutWorkerRegistry:
         with self._lock:
             return tuple(worker for worker in self.all_workers() if not worker.is_active())
 
-    def all_actors(self) -> tuple[RolloutWorker, ...]:
-        """Return actor handles for all registered workers, including inactive
-        ones."""
-        with self._lock:
-            return tuple(info.actor for info in self._workers.values())
-
     def active_workers(self) -> tuple[WorkerSnapshot, ...]:
         """Return workers whose lifecycle state is active."""
         return self.get_target_state_workers(WorkerLifecycleState.ACTIVE)

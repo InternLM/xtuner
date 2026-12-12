@@ -25,10 +25,12 @@ def _render_unpicklable_exception(record: "loguru.Record") -> None:
         return
     try:
         pickle.dumps(exception.type)
-    except Exception:
-        record["message"] += "\n" + "".join(
-            traceback.format_exception(exception.type, exception.value, exception.traceback)
+    except (pickle.PicklingError, TypeError, AttributeError):
+        # 除 PicklingError 外，局部类在 Python 3.12 会抛 AttributeError；TypeError 覆盖其他不可序列化对象。
+        formatted = "".join(traceback.format_exception(exception.type, exception.value, exception.traceback)).rstrip(
+            "\n"
         )
+        record["message"] += "\n" + formatted
         record["exception"] = None
 
 

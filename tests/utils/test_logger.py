@@ -1,7 +1,8 @@
 """XTuner logger 的公开行为测试。
 
-TestEnqueueLogger: `get_logger()` 在真实 `enqueue=True` 下记录可 pickle 与不可 pickle 异常时，
-都完整保留原始异常与堆栈。
+TestEnqueueLogger:
+- test_unpicklable_ray_exception_keeps_full_traceback: Ray 动态异常类不可 pickle 时日志仍完整落盘。
+- test_picklable_exception_keeps_structured_traceback: 普通异常仍由 {exception} 渲染，message 不追加堆栈。
 """
 
 from ray.exceptions import ActorDiedError, RayTaskError
@@ -35,7 +36,7 @@ class TestEnqueueLogger:
         logger = get_logger()
         log_file = tmp_path / "normal.log"
         handler_id = logger.add(
-            log_file, format="{message}\n{exception}", enqueue=True, backtrace=False, diagnose=False
+            log_file, format="MSG={message} | EXC={exception}", enqueue=True, backtrace=False, diagnose=False
         )
         try:
             try:
@@ -45,6 +46,6 @@ class TestEnqueueLogger:
         finally:
             logger.remove(handler_id)
         text = log_file.read_text()
-        assert text.startswith("shutdown failed\nTraceback (most recent call last)")
+        assert text.startswith("MSG=shutdown failed | EXC=Traceback (most recent call last)")
         assert "ValueError: normal backend failure" in text
         assert text.count("shutdown failed") == 1

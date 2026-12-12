@@ -2480,24 +2480,37 @@ def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
 
 
 class TestWaitReadyDiagnostics:
-    """Sandbox/ready 失败终态保留平台诊断，排障时不再只剩 sandbox id。"""
+    """Sandbox/ready 失败终态保留平台诊断，且绝不泄露凭据或非诊断字段。"""
 
-    @pytest.mark.parametrize(
-        ("info", "expected_detail"),
-        [
-            (
-                {
-                    "state": "failed",
-                    "status": {"state": "failed", "reason": "ImagePullBackOff", "message": "pull failed"},
-                },
-                'failed-id: {"message": "pull failed", "reason": "ImagePullBackOff"}',
-            ),
-            ({"state": "failed", "message": "ImagePullBackOff"}, 'failed-id: {"message": "ImagePullBackOff"}'),
-            ({"state": "failed"}, "failed-id"),
-        ],
-    )
-    def test_failed_state_reports_platform_diagnostics(self, tmp_path, info, expected_detail):
-        # 失败终态应把平台 reason/message 拼进 Failure.detail，无诊断字段时仍返回裸 id。
+    @staticmethod
+    def _dbox_info(**overrides):
+        # DBox 真实失败报文的最小完整形状：env.token、image 等非诊断字段不得进入 detail。
+        info = {
+            "id": "failed-id",
+            "sandboxID": "failed-id",
+            "state": "failed",
+            "status": {"state": "failed"},
+            "runtimeType": "container",
+            "capabilities": {"snapshot": False, "pause": False},
+            "projectID": "test",
+            "createdBy": "user",
+            "image": {"uri": "registry.example/secret-image:1"},
+            "metadata": {"operation_id": "op", "purpose": "agent-rl-attempt"},
+            "timeout": 600,
+            "maxLifeTime": 600,
+            "entrypoint": ["sleep", "inf"],
+            "resourceLimits": {"cpu": "1", "memory": "1024Mi"},
+            "env": {"EXECD_ACCESS_TOKEN": "sha256:secret-token"},
+            "ports": [{"containerPort": 18080, "name": "p18080", "protocol": "tcp"}],
+            "extensions": {"project": "test", "runtimeClassName": "sysbox-runc"},
+            "backendName": "opensandbox",
+        }
+        info.update(overrides)
+        return info
+
+    @staticmethod
+    def _wait_ready(tmp_path, info):
+        # 走真实 OpenSandboxClient 与本地 HTTP 平台替身，只替换外部平台报文。
         from mini_agent import Failure
 
         from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
@@ -2525,23 +2538,76 @@ class TestWaitReadyDiagnostics:
 
         result = asyncio.run(scenario())
         assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
-        assert result.detail == expected_detail
+        return result
+
+    @pytest.mark.parametrize(
+        ("info", "expected_detail"),
+        [
+            (
+                {
+                    "state": "failed",
+                    "status": {"state": "failed", "reason": "ImagePullBackOff", "message": "pull failed"},
+                },
+                'failed-id: {"message": "pull failed", "reason": "ImagePullBackOff"}',
+            ),
+            ({"state": "failed", "message": "ImagePullBackOff"}, 'failed-id: {"message": "ImagePullBackOff"}'),
+            ({"state": "failed"}, "failed-id"),
+        ],
+    )
+    def test_failed_state_reports_platform_diagnostics(self, tmp_path, info, expected_detail):
+        # 失败终态应把平台 status 或顶层 reason/message 拼进 detail，无诊断字段时返回裸 id。
+        assert self._wait_ready(tmp_path, info).detail == expected_detail
+
+    def test_full_dbox_payload_never_leaks_env_token(self, tmp_path):
+        # 完整 DBox 报文必须使用平铺 message，且 detail 不包含 env 凭据或 image 等非诊断字段。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="ImagePullBackOff: image not found")).detail
+        assert detail == 'failed-id: {"message": "ImagePullBackOff: image not found"}'
+        assert "secret-token" not in detail
+        assert "secret-image" not in detail
+
+    def test_empty_status_fields_fall_back_to_metadata_failure_reason(self, tmp_path):
+        # status 的 reason/message 为空串时不得阻止回退，应保留 metadata.failureReason。
+        info = self._dbox_info(
+            status={"state": "failed", "reason": "", "message": ""},
+            metadata={"failureReason": "exitCode=137", "operation_id": "op"},
+        )
+        detail = self._wait_ready(tmp_path, info).detail
+        assert detail == 'failed-id: {"failureReason": "exitCode=137"}'
+        assert "secret-token" not in detail
+
+    def test_full_payload_without_diagnostics_returns_bare_id(self, tmp_path):
+        # 完整报文没有任何诊断字段时必须严格返回裸 sandbox_id，不 dump 其他配置。
+        assert self._wait_ready(tmp_path, self._dbox_info()).detail == "failed-id"
 
     def test_long_platform_diagnostics_are_truncated(self, tmp_path):
         # 平台报文可能很长，Failure.detail 只保留前 500 个诊断字符。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="x" * 600)).detail
+        assert len(detail) == len("failed-id: ") + 500
+        assert detail.startswith('failed-id: {"message": "xxxx')
+
+    def test_hbox_failed_state_reports_diagnostics_without_access_token(self, tmp_path):
+        # HBox 嵌套 status 失败终态同样保留 reason/message，且不泄露 create 返回的 accessToken。
         from mini_agent import Failure
 
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
         from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
         async def scenario():
             async def platform(req):
-                return web.json_response({"state": "failed", "message": "x" * 600})
+                assert req.query["project"] == "test"
+                if req.method == "POST":
+                    return web.json_response(
+                        {"id": "hbox-failed", "status": {"state": "Pending"}, "accessToken": "server-secret-sat"},
+                        status=202,
+                    )
+                return web.json_response({"status": {"state": "Failed", "reason": "OOMKilled", "message": "killed"}})
 
             key = tmp_path / "key"
             key.write_text("external-key")
             async with platform_server(platform) as url:
-                client = OpenSandboxClient(
+                client = HBoxClient(
                     SandboxRuntimeConfig(
+                        platform="hbox",
                         endpoint=url,
                         project="test",
                         credential_file=str(key),
@@ -2550,11 +2616,21 @@ class TestWaitReadyDiagnostics:
                     "attempt-1",
                 )
                 try:
-                    return await client.wait_ready(ResourceHandle("main", "failed-id", token="execd"), timeout=2)
+                    created = await client.create(
+                        image="swe-image",
+                        ports=(),
+                        resources=ResourceSpec(cpus=1, memory_mb=1024),
+                        ttl=60,
+                        token="execd-token",
+                        op_id="op",
+                        timeout=2,
+                    )
+                    assert created == ("hbox-failed", "")
+                    return await client.wait_ready(ResourceHandle("main", created[0], token="execd-token"), timeout=2)
                 finally:
                     await client.aclose()
 
         result = asyncio.run(scenario())
         assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
-        assert len(result.detail) == len("failed-id: ") + 500
-        assert result.detail.startswith('failed-id: {"message": "xxxx')
+        assert result.detail == 'hbox-failed: {"message": "killed", "reason": "OOMKilled"}'
+        assert "server-secret-sat" not in result.detail
