@@ -1,4 +1,3 @@
-import copy
 import json
 from errno import EEXIST, ENOTEMPTY
 from pathlib import Path
@@ -66,32 +65,53 @@ def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str |
 
 
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
-    """Render a copied, trace-store-only view of agent messages.
+    """Render a trace-store-only view of agent messages without mutating them.
 
     Some LLM tool-call messages are not directly accepted by Qwen-style
     Jinja chat templates, but trace-store writes and reads both need a stable
-    prompt string key. This helper hardcodes the copied messages into a
+    prompt string key. This helper rewrites the messages into a
     template-renderable shape before ``apply_chat_template``. It must not
     mutate model responses returned to the agent/client, nor the generated
     token ids, labels, or raw rollout artifacts used for training.
 
     ``tool_calls[].function.arguments`` strings are parsed to dicts so the
-    template's ``tojson`` filter sees a real object.
+    template's ``tojson`` filter sees a real object. Copy-on-write: only the
+    messages/tool calls on the path to a rewritten argument are copied.
     """
 
-    messages = copy.deepcopy(messages)
-    for message in messages:
+    result: list[dict] | None = None
+    for idx, message in enumerate(messages):
         tool_calls = message.get("tool_calls")
         if not isinstance(tool_calls, list):
+            if result is not None:
+                result.append(message)
             continue
-        for tool_call in tool_calls:
+        new_tool_calls: list | None = None
+        for tc_idx, tool_call in enumerate(tool_calls):
             if not isinstance(tool_call, dict):
+                if new_tool_calls is not None:
+                    new_tool_calls.append(tool_call)
                 continue
             function = tool_call.get("function")
-            if not isinstance(function, dict) or "arguments" not in function:
+            if (
+                not isinstance(function, dict)
+                or "arguments" not in function
+                or isinstance(function["arguments"], dict)
+            ):
+                if new_tool_calls is not None:
+                    new_tool_calls.append(tool_call)
                 continue
-            function["arguments"] = canonicalize_tool_arguments(function["arguments"])
-    return messages
+            if new_tool_calls is None:
+                new_tool_calls = list(tool_calls[:tc_idx])
+            new_function = {**function, "arguments": canonicalize_tool_arguments(function["arguments"])}
+            new_tool_calls.append({**tool_call, "function": new_function})
+        if new_tool_calls is not None:
+            if result is None:
+                result = list(messages[:idx])
+            result.append({**message, "tool_calls": new_tool_calls})
+        elif result is not None:
+            result.append(message)
+    return messages if result is None else result
 
 
 def canonicalize_tool_arguments(arguments: Any) -> dict[str, Any]:
