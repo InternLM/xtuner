@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import socket
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -191,6 +192,10 @@ class SessionBridge:
         self.anthropic_tool_inputs: dict[tuple[str, str], tuple[JsonObject, JsonObject]] = {}
         self._crash_signal: asyncio.Future[int] | None = None
         self.observed_request_ids: list[str] = []
+        # 在途模型请求数：>0 时 turn 间空闲计时完全冻结（RequestGate 排队/权重更新/长 GPU 推理）。
+        self.in_flight_requests = 0
+        self._idle_since = time.monotonic()
+        self._activity = asyncio.Event()
         self.stop: Failure | ContextLimitReached | None = None
         self._runner: web.AppRunner | None = None
         self._sock: socket.socket | None = None
@@ -210,6 +215,7 @@ class SessionBridge:
 
     async def __aenter__(self) -> SessionBridge:
         self._crash_signal = asyncio.get_running_loop().create_future()
+        self._idle_since = time.monotonic()
         app = web.Application(client_max_size=self.req.max_request_body_bytes)
         app.router.add_post(
             {"anthropic": "/v1/messages", "chat": "/v1/chat/completions", "responses": "/v1/responses"}[self.protocol],
@@ -245,6 +251,36 @@ class SessionBridge:
                 self._sock.close()
             self._runner = self._sock = self._url = None
             await self.http.aclose()
+
+    def _begin_request(self) -> None:
+        self.in_flight_requests += 1
+        self._activity.set()
+
+    def _end_request(self) -> None:
+        self.in_flight_requests -= 1
+        if not self.in_flight_requests:
+            self._idle_since = time.monotonic()
+        self._activity.set()
+
+    async def wait_idle_timeout(self, timeout_s: float) -> None:
+        """Return only after ``timeout_s`` with no model request in flight."""
+        # harness 启动即开始计时；若已有请求在途，其结束时会重新刷新起点。
+        self._idle_since = time.monotonic()
+        while True:
+            self._activity.clear()
+            if self.in_flight_requests:
+                # 在途请求期间不计时：等任意一次状态变化后重新判断。
+                await self._activity.wait()
+                continue
+            remaining = timeout_s - (time.monotonic() - self._idle_since)
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._activity.wait(), timeout=remaining)
+            except TimeoutError:
+                # 事件与超时同时到达时，以在途请求为准，绝不误杀。
+                if not self.in_flight_requests:
+                    return
 
     def _remember_anthropic_tool_inputs(self, body: JsonObject, reply: JsonObject) -> None:
         tools, content = body.get("tools"), reply.get("content")
@@ -411,6 +447,14 @@ class SessionBridge:
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
         self._authenticate(request)
+        # 真实模型入口：在等待 generate 锁与上游 HTTP 之前登记在途请求，空闲看门狗随即冻结。
+        self._begin_request()
+        try:
+            return await self._forward(request)
+        finally:
+            self._end_request()
+
+    async def _forward(self, request: web.Request) -> web.StreamResponse:
         try:
             try:
                 payload = await request.json()

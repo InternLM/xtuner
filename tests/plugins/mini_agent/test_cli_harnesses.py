@@ -169,6 +169,8 @@ def test_claude_code_stream_idle_timeout_tracks_the_request_budget(tmp_path):
     invocation = ClaudeCodeHarness().prepare({"claude_bin": "claude"}, ctx)
     assert invocation.env["API_TIMEOUT_MS"] == str(3601 * 1000)
     assert invocation.env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == invocation.env["API_TIMEOUT_MS"]
+    # 未禁用后台任务时, claude 2.1.119/2.1.337 会在后台任务存活时拒绝退出并静默挂起。
+    assert invocation.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
 
 
 def _claude_context(tmp_path, tool_user=None):
@@ -369,4 +371,5 @@ def test_claude_code_keeps_restricted_tool_users_out_of_sandbox_mode(tmp_path, m
     tool_env = json.loads(invocation.argv[5])
     assert "IS_SANDBOX" not in tool_env
     assert tool_env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
+    assert tool_env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
     assert "--settings" in invocation.argv

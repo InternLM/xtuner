@@ -100,6 +100,21 @@ elif sys.argv[1] == 'bridge_crash':
         data=b'{"messages": []}', headers={'Authorization': 'Bearer ' + sys.argv[3],
         'Content-Type': 'application/json'})
     urllib.request.urlopen(request)
+elif sys.argv[1] == 'idle_silent':
+    import subprocess
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path('idle-descendant.pid').write_text(str(child.pid))
+    time.sleep(60)
+elif sys.argv[1] in ('idle_slow', 'idle_gaps'):
+    import json
+    for index in range(2 if sys.argv[1] == 'idle_slow' else 3):
+        request = urllib.request.Request(sys.argv[2] + '/v1/chat/completions',
+            data=json.dumps({'messages': []}).encode(),
+            headers={'Authorization': 'Bearer ' + sys.argv[3], 'Content-Type': 'application/json'})
+        urllib.request.urlopen(request).read()
+        if sys.argv[1] == 'idle_gaps':
+            time.sleep(0.2)
 """
         return Invocation(
             (sys.executable, "-c", script, self.mode, ctx.bridge_url, ctx.bridge_token),

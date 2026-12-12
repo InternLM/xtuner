@@ -25,6 +25,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
+- **空闲看门狗**：`HarnessLimits.idle_seconds`（默认 900s，`None`/`<=0` 关闭）只在**没有**在途模型请求时计时；请求在途（RequestGate 排队、跨权重更新暂停、长 GPU 推理）期间计时完全冻结。静默超时取消 Harness 并等进程树完整收割，确认干净时返回 `AGENT_IDLE_TIMEOUT`，收割失败仍返回 `AGENT_STOP_UNCONFIRMED`；外部取消与 `agent_seconds` 预算语义不变。
 - 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
 - 外部配置类可使用标准库dataclass或自行携带Pydantic；`build()`返回实现`prepare(options, ctx)`与`interpret(proc, ctx)`的`HarnessAdapter`。构造参数由配置类校验，prepare仍收到原options以保持现有适配接口。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
 
@@ -32,6 +33,7 @@ worker主流程为读取请求、检查工具环境、打开Bridge、执行Harne
 
 部署的worker、mini-swe控制子进程和工具降权包装器均通过独立解释器加`-I`启动。`WorkerRequest.tool_env`是宿主在注入控制变量前取得的完整题目环境；普通与降权工具都只使用该基线加工具配置，不继承SDK的私有HOME、PYTHONPATH或凭据。直接调用worker的CLI也须显式提供其题目环境。工具输出持续排空，只保留有界UTF-8头尾；截断不修改命令退出码。
 
+- Claude Code 固定注入 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`：2.1.119/2.1.337 在后台任务存活时会拒绝退出（即使已吐最终答复或撞 `--max-turns`），禁用后 `BASH_*_TIMEOUT_MS` 恢复为真正的杀进程超时。
 - Claude Code 使用 Anthropic Messages；OpenCode 使用 Chat Completions；Codex 使用 Responses。桥接只在完整上游响应提交后发送生成内容。Anthropic 流式等待期间发送 ping，已开始的流用 error event 交付上游失败。连接中断不会重放生成。Responses 的普通文本、函数调用和连续轮次映射至 Chat，未支持的服务端工具明确失败。
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
 - mini-swe 控制进程在私有工作目录启动，避免题目目录中的同名包（如 `requests`）遮蔽其 SDK 依赖；工具命令仍由原生环境在题目 workspace 执行。
@@ -61,6 +63,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 | 公开入口                      | 行为测试                                                                                                                       |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布     |
+| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭               |
 | Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、完整回复和计数隔离                                              |
 | 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障 |
 

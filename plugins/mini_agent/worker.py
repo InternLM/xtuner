@@ -91,11 +91,51 @@ async def _run_harness_in_bridge(
         invocation: Invocation | Failure = adapter.prepare(req.harness.options, ctx)
     if isinstance(invocation, Failure):
         return invocation
+    idle_seconds = req.limits.idle_seconds
+    idle_fired = False
+    watcher: asyncio.Task[None] | None = None
+    if idle_seconds is not None and idle_seconds > 0:
+        owner = asyncio.current_task()
+        assert owner is not None
+
+        async def watch_idle() -> None:
+            nonlocal idle_fired
+            await bridge.wait_idle_timeout(idle_seconds)
+            idle_fired = True
+            # 取消执行它的 worker task：走与 agent 预算超时相同的 run_process_tree 取消收割路径。
+            owner.cancel()
+
+        watcher = asyncio.create_task(watch_idle())
     try:
-        proc_out = await run_process_tree(invocation, bridge.crash_signal, stderr_log=work_dir / "harness.stderr")
+        try:
+            proc_out = await run_process_tree(invocation, bridge.crash_signal, stderr_log=work_dir / "harness.stderr")
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
     except AgentStopUnconfirmed as exc:
         # 只拿到停止未确认这一份错误，可以交回对应失败码；混有取消的异常组继续上抛。
         return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
+    except asyncio.CancelledError:
+        if not idle_fired:
+            raise
+        assert idle_seconds is not None
+        return Failure(
+            "AGENT_IDLE_TIMEOUT", "harness", f"agent idle for {idle_seconds:g}s with no in-flight model request"
+        )
+    except BaseExceptionGroup as exc:
+        # 只有空闲取消才转换异常组；外部取消/Bridge 故障保持原有上抛路径。
+        if not idle_fired:
+            raise
+        # 收割失败不能因为空闲取消而丢失；取消与残留进程并存时仍报告停止未确认。
+        if any(isinstance(error, AgentStopUnconfirmed) for error in exc.exceptions):
+            return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
+        if all(isinstance(error, asyncio.CancelledError) for error in exc.exceptions):
+            assert idle_seconds is not None
+            return Failure(
+                "AGENT_IDLE_TIMEOUT", "harness", f"agent idle for {idle_seconds:g}s with no in-flight model request"
+            )
+        raise
     if isinstance(proc_out, Failure):
         return proc_out
     return diagnose_harness_outcome(bridge.finalize_report(adapter.interpret(proc_out, ctx)), proc_out)

@@ -85,6 +85,8 @@ class HarnessLimits:
     request_seconds: float
     command_seconds: float | None = None
     max_turns: int | None = None
+    # 模型请求之间的静默上限（秒）；None 或 <=0 关闭看门狗。旧 JSON 缺省时沿用 900s。
+    idle_seconds: float | None = 900.0
 
 
 InstallStage: TypeAlias = Literal["before_agent", "before_prepare"]

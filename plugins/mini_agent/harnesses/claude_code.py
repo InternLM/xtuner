@@ -38,6 +38,9 @@ class ClaudeCodeHarness(HarnessAdapter):
             # 关闭动态计费头，同时关闭 Message Threads 增量模式，保证每轮发送完整历史以复用 TITO 前缀。
             "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
             "CLAUDE_CODE_MAX_RETRIES": "0",
+            # 2.1.119/2.1.337 在有存活后台任务时拒绝退出（即使已吐最终答复或撞 --max-turns）；
+            # 禁用后台任务后 BASH_*_TIMEOUT_MS 恢复为真正的杀进程超时。
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
             "API_TIMEOUT_MS": str(ctx.request_timeout_ms),
             "CLAUDE_STREAM_IDLE_TIMEOUT_MS": str(ctx.request_timeout_ms),
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(ctx.max_tokens),
