@@ -4,6 +4,12 @@
   - test_context_limit_allows_compact_and_continues_to_complete
   - test_unrecovered_context_limit_settles_with_or_without_history
   - test_real_failure_after_context_limit_latches_and_blocks_followup
+- TestBridgePreSendRetry
+  - test_connect_errors_retry_and_observe_only_the_completed_request
+  - test_not_started_receipts_retry_then_complete
+  - test_generation_or_ambiguous_http_errors_never_replay
+  - test_errors_after_generation_may_have_started_never_replay
+  - test_connect_timeouts_give_up_after_two_retries
 """
 
 import asyncio
@@ -461,9 +467,10 @@ def test_native_sse_returns_committed_text_and_tool_blocks_without_another_model
         asyncio.run(scenario(protocol))
 
 
-@pytest.mark.parametrize("status", [200, 400, 503])
+@pytest.mark.parametrize("status", [200, 400, 500])
 def test_anthropic_stream_keeps_one_generation_alive_until_its_reply(monkeypatch, status):
-    # Anthropic 流式请求等待期间发 ping；已开始流以 error event 交付 400/503，400 放行后续请求，503 仍锁存。
+    # Anthropic 流式请求等待期间发 ping；已开始流以 error event 交付 400/500，400 放行后续请求，500 仍锁存。
+    # 503 属于预发送可重试回执，由 TestBridgePreSendRetry 覆盖。
     from mini_agent import bridge as bridge_module
 
     monkeypatch.setattr(bridge_module, "_ANTHROPIC_PING_INTERVAL_SECONDS", 0.01)
@@ -902,5 +909,154 @@ class TestAnthropicContextLimitRecovery:
                 expected_code = "PROTOCOL_INVALID_JSON" if failure_kind == "invalid_json" else "MODEL_REQUEST_FAILED"
                 assert report.code == expected_code
                 assert bridge.observed_request_ids == ["msg_1"]
+
+        asyncio.run(scenario())
+
+
+class TestBridgePreSendRetry:
+    """连接级预发送错误最多重试两次；已可能进入生成的错误绝不重放。"""
+
+    @staticmethod
+    def _chat_reply(request_id: str) -> dict:
+        return {
+            "id": request_id,
+            "object": "chat.completion",
+            "model": "actual-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }
+
+    @staticmethod
+    def _bridge(monkeypatch, handler) -> SessionBridge:
+        from mini_agent import bridge as bridge_module
+
+        monkeypatch.setattr(bridge_module, "_PRE_SEND_RETRY_DELAYS", (0.0, 0.0))
+        bridge = SessionBridge(request("http://model"), "chat")
+        bridge.http = httpx.AsyncClient(
+            base_url="http://model", transport=httpx.MockTransport(handler), trust_env=False
+        )
+        return bridge
+
+    def test_connect_errors_retry_and_observe_only_the_completed_request(self, monkeypatch):
+        # 前两次连接失败可重发；第三次成功只记录一个真实请求 ID。
+        calls = []
+
+        def handler(_request):
+            calls.append(1)
+            if len(calls) < 3:
+                raise httpx.ConnectError("backend not started")
+            return httpx.Response(200, json=self._chat_reply("retried-3"))
+
+        async def scenario():
+            bridge = self._bridge(monkeypatch, handler)
+            try:
+                reply = await bridge.generate({"messages": []})
+                assert reply["id"] == "retried-3"
+                assert bridge.observed_request_ids == ["retried-3"]
+            finally:
+                await bridge.aclose()
+            assert len(calls) == 3
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [(502, "Upstream connection failed: connector not started"), (503, "proxy has no backend")],
+    )
+    def test_not_started_receipts_retry_then_complete(self, monkeypatch, status, message):
+        # 502 Upstream connection failed / 503 证明后端未开始生成，两次失败后第三次成功。
+        calls = []
+
+        def handler(_request):
+            calls.append(1)
+            if len(calls) < 3:
+                return httpx.Response(status, json={"error": {"message": message}})
+            return httpx.Response(200, json=self._chat_reply(f"retried-{len(calls)}"))
+
+        async def scenario():
+            bridge = self._bridge(monkeypatch, handler)
+            try:
+                reply = await bridge.generate({"messages": []})
+                assert reply["id"] == "retried-3"
+                assert bridge.observed_request_ids == ["retried-3"]
+            finally:
+                await bridge.aclose()
+            assert len(calls) == 3
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("status", [500, 409, 410, 502])
+    def test_generation_or_ambiguous_http_errors_never_replay(self, monkeypatch, status):
+        # 500/409/410 与非 “Upstream connection failed” 的 502 不满足预发送证明，只发送一次并锁存。
+        from mini_agent import Failure
+
+        calls = []
+
+        def handler(_request):
+            calls.append(1)
+            return httpx.Response(status, json={"error": {"message": "upstream failed"}})
+
+        async def scenario():
+            bridge = self._bridge(monkeypatch, handler)
+            try:
+                reply = await bridge.generate({"messages": []})
+                assert isinstance(reply, Failure) and reply.code == "MODEL_REQUEST_FAILED"
+                assert bridge.stop is reply
+                assert await bridge.generate({"messages": []}) is reply
+                assert bridge.observed_request_ids == []
+            finally:
+                await bridge.aclose()
+            assert len(calls) == 1
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("read timed out"),
+            httpx.ReadError("read failed"),
+            httpx.RemoteProtocolError("protocol broken"),
+        ],
+    )
+    def test_errors_after_generation_may_have_started_never_replay(self, monkeypatch, error):
+        # 请求可能已进入后端生成，读超时/读错误/协议中断都只发送一次。
+        from mini_agent import Failure
+
+        calls = []
+
+        def handler(_request):
+            calls.append(1)
+            raise error
+
+        async def scenario():
+            bridge = self._bridge(monkeypatch, handler)
+            try:
+                reply = await bridge.generate({"messages": []})
+                assert isinstance(reply, Failure) and reply.detail == type(error).__name__
+                assert bridge.stop is reply
+            finally:
+                await bridge.aclose()
+            assert len(calls) == 1
+
+        asyncio.run(scenario())
+
+    def test_connect_timeouts_give_up_after_two_retries(self, monkeypatch):
+        # 连接超时最多重发两次（共三次尝试），仍失败时返回 MODEL_REQUEST_FAILED。
+        from mini_agent import Failure
+
+        calls = []
+
+        def handler(_request):
+            calls.append(1)
+            raise httpx.ConnectTimeout("connect timed out")
+
+        async def scenario():
+            bridge = self._bridge(monkeypatch, handler)
+            try:
+                reply = await bridge.generate({"messages": []})
+                assert isinstance(reply, Failure) and reply.code == "MODEL_REQUEST_FAILED"
+                assert bridge.stop is reply
+            finally:
+                await bridge.aclose()
+            assert len(calls) == 3
 
         asyncio.run(scenario())

@@ -101,6 +101,17 @@ def prepare_generation_request(
     return body
 
 
+# 只有连接层能证明后端尚未开始生成的错误才允许有界重发；生成中的错误绝不重放。
+_PRE_SEND_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+
+
+def _stopped_before_generation(response: httpx.Response) -> bool:
+    """Proxy/SessionServer receipts proving no backend worker started."""
+    return response.status_code == 503 or (
+        response.status_code == 502 and "Upstream connection failed" in response.text
+    )
+
+
 async def forward_model_once(
     http: httpx.AsyncClient,
     body: JsonObject,
@@ -114,14 +125,23 @@ async def forward_model_once(
     headers = dict(trace_carrier or {})
     if protocol == "anthropic":
         headers["anthropic-version"] = "2023-06-01"
+    path = "/v1/messages" if protocol == "anthropic" else "/v1/chat/completions"
     try:
         async with asyncio.timeout(timeout):
-            return await http.post(
-                "/v1/messages" if protocol == "anthropic" else "/v1/chat/completions",
-                json=body,
-                headers=headers,
-                timeout=timeout,
-            )
+            attempt = 0
+            while True:
+                try:
+                    response = await http.post(path, json=body, headers=headers, timeout=timeout)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    # 连接未建立，后端必然未开始生成；最后一次尝试仍失败则保留原错误。
+                    if attempt == len(_PRE_SEND_RETRY_DELAYS):
+                        raise
+                else:
+                    if attempt == len(_PRE_SEND_RETRY_DELAYS) or not _stopped_before_generation(response):
+                        return response
+                # 已拿到“未开始生成”的回执，允许退避后在同一总预算内重发。
+                await asyncio.sleep(_PRE_SEND_RETRY_DELAYS[attempt])
+                attempt += 1
     except (httpx.HTTPError, TimeoutError) as exc:
         return Failure("MODEL_REQUEST_FAILED", "model", type(exc).__name__)
 

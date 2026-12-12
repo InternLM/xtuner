@@ -12,8 +12,8 @@ JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 ProtocolName: TypeAlias = Literal["chat", "anthropic", "responses"]
-TerminalStatus: TypeAlias = Literal["Complete", "MaxTurns", "ContextLimit", "FormatError"]
-DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024**2
+TerminalStatus: TypeAlias = Literal["Complete", "MaxTurns", "MaxOutputTokens", "ContextLimit", "FormatError"]
+DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024**2
 
 
 def allowed_w3c_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -231,7 +231,7 @@ def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
         if not isinstance(data, dict):
             raise ValueError("worker report/failure must be an object")
         if raw["ok"]:
-            if data.get("terminal") not in ("Complete", "MaxTurns", "ContextLimit", "FormatError"):
+            if data.get("terminal") not in ("Complete", "MaxTurns", "MaxOutputTokens", "ContextLimit", "FormatError"):
                 raise ValueError("invalid worker terminal")
             if data.get("submission") is not None and not isinstance(data["submission"], str):
                 raise ValueError("submission must be a string or null")

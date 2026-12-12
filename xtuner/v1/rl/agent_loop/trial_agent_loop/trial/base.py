@@ -113,6 +113,14 @@ class Budgets:
     # None preserves the existing request budget; platform RPCs use request.
     model_request: float | None = None
     ready: float | None = None  # None retains the attempt limit for existing recipes.
+    # 模型请求之间的静默上限（秒）；None 或 <=0 关闭空闲看门狗，默认保留既有 900s。
+    idle: float | None = 900.0
+
+    def __post_init__(self) -> None:
+        if self.idle is not None and (
+            isinstance(self.idle, bool) or not isinstance(self.idle, (int, float)) or not math.isfinite(self.idle)
+        ):
+            raise ValueError("idle budget must be a finite number or None")
 
 
 def _stage_timeout(data: JsonObject, stage: str) -> float | None:

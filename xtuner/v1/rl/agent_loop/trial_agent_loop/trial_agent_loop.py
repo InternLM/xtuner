@@ -264,7 +264,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             return None
         request_ids: list[str] | None
         if isinstance(execution_outcome, Failure):
-            if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
+            if not (self.config.train_on_timeout and execution_outcome.code in _TRAINABLE_TIMEOUT_CODES):
                 return None
             if not isfinite(self.config.timeout_reward):
                 return Failure("INVALID_TIMEOUT_REWARD", "trace", "timeout_reward must be finite")
@@ -347,7 +347,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
         timeout_failure = None
         if isinstance(execution_outcome, Failure):
-            if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
+            if not (self.config.train_on_timeout and execution_outcome.code in _TRAINABLE_TIMEOUT_CODES):
                 return execution_outcome
             timeout_failure = execution_outcome
             score = self.config.timeout_reward
@@ -532,12 +532,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         if len(attempts) < self.config.min_valid_attempts:
             record_admission_decision(samples, stage="group", accepted=False, reason="too_few_attempts")
             return await _discard_training_group(samples)
-        if (
-            self.config.require_reward_variation
-            and len({cast(dict[str, Any], part.reward)["score"] for part in attempts.values()}) < 2
-        ):
-            record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
-            return await _discard_training_group(samples)
+        if self.config.require_reward_variation:
+            # 连续浮点奖励用极差判同，避免 1e-16 级解析差被当成有效梯度。
+            scores = [float(cast(dict[str, Any], part.reward)["score"]) for part in attempts.values()]
+            if max(scores) - min(scores) <= 1e-8:
+                record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
+                return await _discard_training_group(samples)
         record_admission_decision(samples, stage="group", accepted=True, reason="accepted")
         return samples
 
@@ -661,9 +661,13 @@ async def _discard_training_group(samples: list[RolloutState]) -> list[RolloutSt
     return list(placeholders.values())
 
 
+# 已结算的 Agent 自身超时；train_on_timeout 只恢复这两类，基础设施失败永不折算 0 分。
+_TRAINABLE_TIMEOUT_CODES: frozenset[str] = frozenset({"AGENT_TIMEOUT", "AGENT_IDLE_TIMEOUT"})
+
 _OVERLONG_ATTEMPT_TERMINALS: frozenset[str] = frozenset(
     {
         "ContextLimit",
         "MaxTurns",
+        "MaxOutputTokens",
     }
 )

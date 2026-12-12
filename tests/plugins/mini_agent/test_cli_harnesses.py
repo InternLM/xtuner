@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ from mini_agent import (
     WorkerRequest,
     decode_worker_result,
 )
-from mini_agent.harness_api import HarnessContext, ProcessOutput
+from mini_agent.harness_api import HarnessContext, HarnessOutcome, ProcessOutput
 from mini_agent.harnesses import claude_code_text_only_hook
 from mini_agent.harnesses.claude_code import ClaudeCodeHarness
 from mini_agent.protocol import Failure
@@ -171,6 +171,23 @@ def test_claude_code_stream_idle_timeout_tracks_the_request_budget(tmp_path):
     assert invocation.env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == invocation.env["API_TIMEOUT_MS"]
     # 未禁用后台任务时, claude 2.1.119/2.1.337 会在后台任务存活时拒绝退出并静默挂起。
     assert invocation.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+
+
+def test_claude_code_pins_model_aliases_and_thinking_budget(tmp_path):
+    # 别名、子代理与思考预算显式指向实验模型；思考预算随输出上限缩放并夹在 [1024, 31999]。
+    env = ClaudeCodeHarness().prepare({"claude_bin": "claude"}, _claude_context(tmp_path)).env
+    aliases = (
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    )
+    assert {key: env[key] for key in aliases} == dict.fromkeys(aliases, "model")
+    assert env["CLAUDE_CODE_DISABLE_THINKING"] == "0"
+    assert env["MAX_THINKING_TOKENS"] == "99"  # max_tokens=100 时思考预算不超过输出上限
+    large = _claude_context(tmp_path)
+    large = replace(large, model=replace(large.model, sequence_limits=SequenceLimits(65536, 65536, 32768)))
+    assert ClaudeCodeHarness().prepare({"claude_bin": "claude"}, large).env["MAX_THINKING_TOKENS"] == "31999"
 
 
 def _claude_context(tmp_path, tool_user=None):
@@ -380,8 +397,9 @@ def test_claude_code_rejects_invalid_effort(tmp_path, effort):
     assert not (tmp_path / "work" / "claude_home").exists()
 
 
-def test_claude_code_reports_max_output_tokens_separately_from_process_failure(tmp_path):
-    # 真实 2.1.x JSONL：subtype 仍是 success，is_error 且 api_error=max_output_tokens，退出码 1。
+def test_claude_code_reports_max_output_tokens_as_a_verifiable_terminal(tmp_path):
+    # 真实 2.1.x JSONL：subtype 仍是 success，is_error 且 api_error=max_output_tokens，退出码 1；
+    # 输出触顶是可验分终态，不再按进程失败提前结束业务。
     event = {
         "type": "result",
         "subtype": "success",
@@ -391,8 +409,8 @@ def test_claude_code_reports_max_output_tokens_separately_from_process_failure(t
         "result": "API Error: Claude's response exceeded the 16384 output token maximum.",
     }
     proc = ProcessOutput(1, (json.dumps(event) + "\n").encode(), b"[claude-code:unrecognized_model]\n")
-    assert ClaudeCodeHarness().interpret(proc, _claude_context(tmp_path)) == Failure(
-        "HARNESS_MAX_OUTPUT_TOKENS", "agent", event["result"]
+    assert ClaudeCodeHarness().interpret(proc, _claude_context(tmp_path)) == HarnessOutcome(
+        "MaxOutputTokens", event["result"]
     )
 
 

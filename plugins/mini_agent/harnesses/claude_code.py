@@ -38,6 +38,13 @@ class ClaudeCodeHarness(HarnessAdapter):
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
             "ANTHROPIC_MODEL": ctx.model.name,
+            # 别名、子代理与思考预算都显式钉在实验模型上，避免 CLI 默认别名路由到官方模型。
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": ctx.model.name,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": ctx.model.name,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": ctx.model.name,
+            "CLAUDE_CODE_SUBAGENT_MODEL": ctx.model.name,
+            "CLAUDE_CODE_DISABLE_THINKING": "0",
+            "MAX_THINKING_TOKENS": str(min(31999, max(1, ctx.max_tokens - 1))),
             "ENABLE_TOOL_SEARCH": "false",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
@@ -98,14 +105,10 @@ class ClaudeCodeHarness(HarnessAdapter):
         if result_ev is not None and result_ev.get("subtype") == "error_max_turns":
             text: JsonValue = result_ev.get("result")
             return HarnessOutcome("MaxTurns", text if isinstance(text, str) else None)
-        # 撞输出上限时 claude 以 exit=1 退出（subtype 仍是 success），需与真实进程崩溃区分开。
+        # 撞输出上限时 claude 以 exit=1 退出（subtype 仍是 success）：这是可验分的超长终态，不是进程崩溃。
         if result_ev is not None and result_ev.get("api_error") == "max_output_tokens":
             detail = result_ev.get("result")
-            return Failure(
-                "HARNESS_MAX_OUTPUT_TOKENS",
-                "agent",
-                detail if isinstance(detail, str) and detail else "max_output_tokens",
-            )
+            return HarnessOutcome("MaxOutputTokens", detail if isinstance(detail, str) else None)
         # 2) 非 max-turns 场景仍要求退出码为 0。
         if (err := proc.require_zero_exit("claude")) is not None:
             return err

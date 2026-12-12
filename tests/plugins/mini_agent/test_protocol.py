@@ -79,7 +79,7 @@ del legacy["max_request_body_bytes"]
 del legacy["reap_descendants"]
 default_request = ma.WorkerRequest.from_json(json.dumps(legacy))
 assert default_request.trace_carrier == {}
-assert default_request.max_request_body_bytes == 16 * 1024**2
+assert default_request.max_request_body_bytes == 64 * 1024**2
 # 旧请求文件缺少 reap_descendants 时保持既有隔离语义（默认 True）。
 assert default_request.reap_descendants is True
 opt_out = dict(asdict(request), reap_descendants=False)
@@ -117,6 +117,9 @@ assert ma.WorkerRequest.from_json(json.dumps(external)).harness.module == "my_pa
 report = ma.AgentReport("MaxTurns", None, ["turn-1"])
 assert ma.decode_worker_result(ma.encode_worker_result(report)) == report
 assert set(json.loads(ma.encode_worker_result(report))["report"]) == {"terminal", "submission", "observed_request_ids"}
+# 输出触顶是可验分终态，必须能完整穿过 worker wire。
+overlong = ma.AgentReport("MaxOutputTokens", "partial", ["turn-1"])
+assert ma.decode_worker_result(ma.encode_worker_result(overlong)) == overlong
 assert ma.decode_worker_result(b"truncated").code == "RESULT_INCOMPLETE"
 assert not {"torch", "ray", "xtuner", "httpx", "minisweagent", "opentelemetry"} & set(sys.modules)
 """

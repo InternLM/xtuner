@@ -514,6 +514,68 @@ def test_private_verifier_waits_for_tools_and_model_receipts(
     asyncio.run(scenario())
 
 
+def test_max_output_tokens_report_still_reaches_the_private_verifier(tmp_path, cpu_ray_and_tokenizer):  # noqa: F811
+    async def scenario():
+        platform = SandboxPlatform(tmp_path / "platform")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        marker = tmp_path / "verified"
+        task = TaskInput(
+            ("test", "max-output-tokens"),
+            "run",
+            {
+                "sandboxes": {"main": {"image": "test"}},
+                "prepare": {"main": {"workspace": str(workspace)}},
+                "services": [],
+                "run_agent": {"sandbox": "main"},
+                "verify": {
+                    "sandbox": "main",
+                    "command": cmd(
+                        sys.executable,
+                        "-c",
+                        f"from pathlib import Path; Path({str(marker)!r}).write_text('verified')",
+                    ),
+                    "outputs": [],
+                },
+                "grade_options": {},
+            },
+        )
+
+        async def provider(request):
+            if request.method == "POST" and request.path.endswith("/command"):
+                command = await request.json()
+                if command.get("background"):
+                    # 平台真实执行非 worker 的后台命令（验证器）；worker 结果由固定回执注入。
+                    if "mini_agent.worker" not in command["command"]:
+                        process = await asyncio.create_subprocess_exec(
+                            "bash",
+                            "-c",
+                            platform.path(command["command"]),
+                            cwd=platform.path(command["cwd"]),
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await process.communicate()
+                    return web.Response(text='data: {"type":"init","text":"worker-id"}\n\n')
+            if "/command/status/" in request.path:
+                return web.json_response({"running": False, "exit_code": 0})
+            if request.path.endswith("/files/download") and request.query["path"].endswith("result.json"):
+                # 外部 worker 已提交“输出触顶”报告：宿主必须继续投放私有验证器。
+                return web.Response(body=encode_worker_result(AgentReport("MaxOutputTokens", "partial", ["turn-1"])))
+            return await platform(request)
+
+        async with (
+            model_session(tmp_path / "attempt", cpu_ray_and_tokenizer, task=task, request_budget=2) as (ctx, *_),
+            sandbox_config(tmp_path, provider, native=True) as scenario_cfg,
+        ):
+            cfg = SandboxTrialConfig(runtime=scenario_cfg.runtime, decode_grade=lambda *_: 0.5)
+            result = await cfg.build(ctx).run()
+        assert result == TrialResult(0.5, terminal="MaxOutputTokens", observed_request_ids=["turn-1"])
+        assert marker.read_text() == "verified" and platform.deleted
+
+    asyncio.run(scenario())
+
+
 def test_known_business_failures_are_not_reclassified(tmp_path):
     async def scenario():
         platform = SandboxPlatform(tmp_path / "platform")
@@ -1238,6 +1300,81 @@ def test_timeout_training_and_evaluation_matrix(
             assert read_report(tmp_path)["execution"]["attempts"]["started"] == 3
 
     asyncio.run(scenario())
+
+
+def test_max_output_tokens_exports_segments_with_length_finish_reason(tmp_path):
+    async def scenario():
+        async with services(tmp_path, r3=True) as rig, sandbox_config(tmp_path, LifecyclePlatform()) as cfg:
+            loop, _ = rig.build(trial_cfg=cfg, observability=False)
+            # 已结算的输出触顶仍按真实轨迹导出，并映射为超长 finish_reason。
+            parts = await loop.generate_sample(
+                attempt(scenario="timeout", normal=True, score=0.5, terminal="MaxOutputTokens")
+            )
+            assert len(parts) == 2
+            assert all(part.status == Status.COMPLETED and part.reward == {"score": 0.5} for part in parts)
+            assert all(
+                part.finish_reason == "length" and part.extra_fields["agent_terminal"] == "MaxOutputTokens"
+                for part in parts
+            )
+            assert not await get_store().list_sessions.remote()
+            for part in parts:
+                discard_rollout_state(part)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("mode", "train_on_timeout", "recovered"),
+    [("train", True, True), ("train", False, False), ("eval", True, False)],
+)
+def test_idle_timeout_recovers_only_as_a_trainable_timeout(tmp_path, mode, train_on_timeout, recovered):
+    async def scenario():
+        async with services(tmp_path, r3=True) as rig, sandbox_config(tmp_path, LifecyclePlatform()) as cfg:
+            loop, _ = rig.build(
+                trial_cfg=cfg,
+                mode=mode,
+                train_on_timeout=train_on_timeout,
+                timeout_reward=-0.25,
+                budgets=Budgets(attempt=20, agent=2, request=5),
+                observability=False,
+            )
+            parts = await loop.generate_sample(attempt(scenario="timeout", failure_code="AGENT_IDLE_TIMEOUT"))
+            if recovered:
+                assert len(parts) == 2 and all(part.reward == {"score": -0.25} for part in parts)
+                assert all(part.finish_reason == "timeout" for part in parts)
+                assert all(part.extra_fields["agent_timeout"]["code"] == "AGENT_IDLE_TIMEOUT" for part in parts)
+            else:
+                assert failure_code(parts) == "AGENT_IDLE_TIMEOUT"
+            assert not await get_store().list_sessions.remote()
+            for part in parts:
+                discard_rollout_state(part)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("delta", "filtered"), [(1e-9, True), (1e-3, False)])
+def test_reward_variation_uses_float_tolerance(tmp_path, delta, filtered):
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build(require_reward_variation=True, observability=False)
+            # 1e-9 的奖励差视为无梯度；1e-3 的差异保留为有效组。
+            parts = await loop.generate_group([attempt(21, score=1.0), attempt(22, score=1.0 + delta)])
+            expected = Status.FILTERED if filtered else Status.COMPLETED
+            assert len(parts) == (2 if filtered else 4) and all(part.status == expected for part in parts)
+            for part in parts:
+                discard_rollout_state(part)
+
+    asyncio.run(scenario())
+
+
+def test_budgets_idle_defaults_and_rejects_non_finite_values():
+    # 默认保留既有 900s 空闲预算；None/<=0 交由运行时关闭看门狗，非有限值在构造期拒绝。
+    assert Budgets().idle == 900.0 and Budgets().agent == 7200.0
+    for disabled in (None, 0, -1):
+        assert Budgets(idle=disabled).idle == disabled
+    for invalid in (float("nan"), float("inf"), True, "900"):
+        with pytest.raises(ValueError, match="idle"):
+            Budgets(idle=invalid)
 
 
 @pytest.mark.parametrize("strategy_name", ["sync", "async", "disagg"])
