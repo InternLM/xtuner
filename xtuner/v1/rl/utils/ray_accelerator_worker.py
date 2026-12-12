@@ -156,6 +156,12 @@ class AcceleratorResourcesConfig(BaseModel):
         )
 
 
+def ensure_pytorch_kernel_cache_dir() -> None:
+    """Create PYTORCH_KERNEL_CACHE_PATH before first CUDA JIT."""
+    if kernel_cache := os.getenv("PYTORCH_KERNEL_CACHE_PATH"):
+        os.makedirs(kernel_cache, exist_ok=True)
+
+
 class SingleAcceleratorWorker:
     """A base class for a worker that utilizes a single accelerator and
     initializes a distributed process group."""
@@ -182,6 +188,7 @@ class SingleAcceleratorWorker:
             accelerator (str): The type of accelerator being used ('GPU' or
                 'NPU'). Defaults to "GPU".
         """
+        ensure_pytorch_kernel_cache_dir()
         self.config = config
         self.accelerator = accelerator
         self.setup_distributed(rank, master_addr, master_port, world_size)

@@ -9,10 +9,12 @@ from ray._raylet import PlacementGroupID
 from ray.util.placement_group import PlacementGroup
 
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.rollout import worker as rollout_worker_module
+from xtuner.v1.rl.rollout.worker import RolloutWorker
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
 from xtuner.v1.rl.trainer.train_batch import TrainBatch
-from xtuner.v1.rl.utils.ray_accelerator_worker import AutoAcceleratorWorkers
+from xtuner.v1.rl.utils.ray_accelerator_worker import AutoAcceleratorWorkers, SingleAcceleratorWorker
 
 
 CACHE_DIRS = {
@@ -91,6 +93,37 @@ def test_shared_compile_cache_keeps_import_time_defaults(cache_actor, monkeypatc
         assert "TILELANG_CACHE_DIR" not in env
         assert "TORCHINDUCTOR_CACHE_DIR" not in env
         assert env["PYTORCH_KERNEL_CACHE_PATH"] == f"/tmp/cache_pg_{pg.id.hex()}/rank_{rank}/torch_kernels"
+
+
+def test_worker_init_creates_pytorch_kernel_cache_dir(monkeypatch, tmp_path):
+    train_cache_dir = tmp_path / "train" / "rank_0" / "torch_kernels"
+    monkeypatch.setenv("PYTORCH_KERNEL_CACHE_PATH", str(train_cache_dir))
+    monkeypatch.setattr(SingleAcceleratorWorker, "setup_distributed", lambda *args: None)
+    SingleAcceleratorWorker({}, 0, "127.0.0.1", 29500, 1)
+    assert train_cache_dir.is_dir()
+
+    rollout_cache_dir = tmp_path / "rollout" / "rank_0" / "torch_kernels"
+    monkeypatch.setenv("PYTORCH_KERNEL_CACHE_PATH", str(rollout_cache_dir))
+    monkeypatch.setattr(rollout_worker_module, "get_logger", lambda **kwargs: Mock())
+    monkeypatch.setattr(rollout_worker_module.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: Mock())
+    monkeypatch.setattr(rollout_worker_module, "get_eos_token", lambda _: 0)
+
+    class _DummyRolloutWorker(RolloutWorker):
+        @classmethod
+        def build_rollout_topology(cls, *args, **kwargs):
+            raise NotImplementedError
+
+    rollout_cfg = SimpleNamespace(
+        skip_load_weights=True,
+        rollout_timeout=1.0,
+        worker_log_dir=None,
+        tokenizer_path="dummy",
+        enable_return_routed_experts=False,
+        model_path="dummy",
+        model_dump_json=lambda indent=2: "{}",
+    )
+    _DummyRolloutWorker(rollout_cfg, 0, "127.0.0.1", 29500, 1)
+    assert rollout_cache_dir.is_dir()
 
 
 @pytest.mark.parametrize("use_3d_position_ids", [False, True])

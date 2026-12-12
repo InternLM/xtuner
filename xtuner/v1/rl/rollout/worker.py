@@ -39,6 +39,7 @@ from xtuner.v1.rl.utils import (
     register_cpu_resources,
 )
 from xtuner.v1.rl.utils.misc import validate_image_only_rollout
+from xtuner.v1.rl.utils.ray_accelerator_worker import ensure_pytorch_kernel_cache_dir
 from xtuner.v1.utils import get_logger
 from xtuner.v1.utils.httpx_utils import HttpRequestErrorType, HttpRequestResult
 
@@ -644,6 +645,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             accelerator (str): The type of accelerator to use.
                 Defaults to "GPU".
         """
+        ensure_pytorch_kernel_cache_dir()
         self.config = config
         self._default_skip_load_weights = config.skip_load_weights
         self.rank = rank
