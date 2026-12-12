@@ -1,5 +1,10 @@
-"""Real HTTP bridge requests; only the external model endpoint is
-substituted."""
+"""Real HTTP bridge requests; only the external model endpoint is substituted.
+
+- TestAnthropicContextLimitRecovery
+  - test_context_limit_allows_compact_and_continues_to_complete
+  - test_unrecovered_context_limit_settles_with_or_without_history
+  - test_real_failure_after_context_limit_latches_and_blocks_followup
+"""
 
 import asyncio
 import json
@@ -458,6 +463,7 @@ def test_native_sse_returns_committed_text_and_tool_blocks_without_another_model
 
 @pytest.mark.parametrize("status", [200, 400, 503])
 def test_anthropic_stream_keeps_one_generation_alive_until_its_reply(monkeypatch, status):
+    # Anthropic 流式请求等待期间发 ping；已开始流以 error event 交付 400/503，400 放行后续请求，503 仍锁存。
     from mini_agent import bridge as bridge_module
 
     monkeypatch.setattr(bridge_module, "_ANTHROPIC_PING_INTERVAL_SECONDS", 0.01)
@@ -503,10 +509,15 @@ def test_anthropic_stream_keeps_one_generation_alive_until_its_reply(monkeypatch
                 else:
                     assert len(frames) == 1 and frames[0]["type"] == "error"
                     assert frames[0]["error"]["type"] == ("invalid_request_error" if status == 400 else "api_error")
+                    if status == 400:
+                        assert frames[0]["error"]["message"] == "prompt is too long"
                     assert bridge.observed_request_ids == []
-                    retry = await client.post(endpoint, headers=headers, json={"stream": True})
+                    retry = await client.post(endpoint, headers=headers, json={})
                     assert retry.status_code == (400 if status == 400 else 502)
-            assert len(calls) == 1 and calls[0]["stream"] is False
+                    if status == 400:
+                        assert retry.json()["error"]["message"] == "prompt is too long"
+            assert len(calls) == (2 if status == 400 else 1)
+            assert all(call["stream"] is False for call in calls)
             bridge.raise_if_crashed()
 
     asyncio.run(scenario())
@@ -720,3 +731,176 @@ def test_anthropic_replay_preserves_generated_tool_input_when_cli_fills_schema_d
             assert payload["messages"][1]["content"] == [thinking, echoed]
 
     asyncio.run(scenario())
+
+
+def _anthropic_message(request_id: str, text: str = "ok") -> web.Response:
+    return web.json_response(
+        {
+            "id": request_id,
+            "type": "message",
+            "role": "assistant",
+            "model": "actual-model",
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        }
+    )
+
+
+def _lmdeploy_context_limit_400() -> web.Response:
+    return web.json_response(
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Input length (262150) must be smaller than the model context length (262144).",
+            },
+        },
+        status=400,
+    )
+
+
+class TestAnthropicContextLimitRecovery:
+    """Anthropic 上下文超长：返回 prompt is too long，放行压缩续跑，未恢复时结算，真失败仍锁存。"""
+
+    def test_context_limit_allows_compact_and_continues_to_complete(self):
+        # Anthropic 完整成功后遇真实 LMDeploy 400，改写文案并放行摘要与新分支直到 Complete。
+        from mini_agent import AgentReport
+        from mini_agent.harness_api import HarnessOutcome
+
+        async def scenario():
+            calls = []
+
+            async def model(req):
+                body = await req.json()
+                calls.append(body["messages"])
+                turn = len(calls)
+                if turn == 2:
+                    return _lmdeploy_context_limit_400()
+                return _anthropic_message(f"msg_{turn}", text=f"reply-{turn}")
+
+            async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                    endpoint = bridge.url + "/v1/messages"
+                    headers = {"x-api-key": bridge.token}
+                    sequence = [
+                        [{"role": "user", "content": "turn-1"}],
+                        [{"role": "user", "content": "turn-2-too-long"}],
+                        [{"role": "user", "content": "compact-summary"}],
+                        [{"role": "user", "content": "new-branch-with-summary"}],
+                    ]
+                    replies = [
+                        await client.post(endpoint, headers=headers, json={"messages": messages})
+                        for messages in sequence
+                    ]
+                assert [reply.status_code for reply in replies] == [200, 400, 200, 200]
+                assert replies[1].json() == {
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": "prompt is too long"},
+                }
+                assert calls == sequence
+                assert bridge.finalize_report(HarnessOutcome("Complete", "done")) == AgentReport(
+                    "Complete", "done", ["msg_1", "msg_3", "msg_4"]
+                )
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize(("completed_turns", "rejections"), [(1, 1), (1, 2), (0, 1)])
+    def test_unrecovered_context_limit_settles_with_or_without_history(self, completed_turns, rejections):
+        # Anthropic 遇单次或连续 400 后直接退出：有历史时结算 ContextLimit，首轮超长返回 CONTEXT_LIMIT。
+        from mini_agent import AgentReport, Failure
+        from mini_agent.harness_api import HarnessOutcome
+
+        async def scenario():
+            calls = []
+
+            async def model(req):
+                calls.append(await req.json())
+                if len(calls) <= completed_turns:
+                    return _anthropic_message(f"msg_{len(calls)}")
+                return _lmdeploy_context_limit_400()
+
+            async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                    endpoint = bridge.url + "/v1/messages"
+                    headers = {"x-api-key": bridge.token}
+                    replies = [
+                        await client.post(
+                            endpoint, headers=headers, json={"messages": [{"role": "user", "content": f"req-{i}"}]}
+                        )
+                        for i in range(completed_turns + rejections)
+                    ]
+                assert len(calls) == completed_turns + rejections
+                assert [reply.status_code for reply in replies] == [200] * completed_turns + [400] * rejections
+                for rejected in replies[completed_turns:]:
+                    assert rejected.json() == {
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": "prompt is too long"},
+                    }
+                report = bridge.finalize_report(HarnessOutcome("MaxTurns"))
+                if completed_turns:
+                    assert report == AgentReport("ContextLimit", None, ["msg_1"])
+                else:
+                    assert isinstance(report, Failure)
+                    assert (report.code, report.phase) == ("CONTEXT_LIMIT", "model")
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("failure_kind", ["upstream_500", "invalid_json"])
+    def test_real_failure_after_context_limit_latches_and_blocks_followup(self, failure_kind):
+        # Anthropic 超长后若后续出现上游 500 或客户端坏 JSON，必须覆写并锁存真实 Failure 且阻断后续转发。
+        from mini_agent import Failure
+        from mini_agent.harness_api import HarnessOutcome
+
+        async def scenario():
+            calls = []
+
+            async def model(req):
+                calls.append(await req.json())
+                if len(calls) == 1:
+                    return _anthropic_message("msg_1")
+                if len(calls) == 2:
+                    return _lmdeploy_context_limit_400()
+                return web.json_response(
+                    {"type": "error", "error": {"type": "api_error", "message": "upstream failed"}}, status=500
+                )
+
+            async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                    endpoint = bridge.url + "/v1/messages"
+                    headers = {"x-api-key": bridge.token}
+                    first = await client.post(
+                        endpoint, headers=headers, json={"messages": [{"role": "user", "content": "1"}]}
+                    )
+                    too_long = await client.post(
+                        endpoint, headers=headers, json={"messages": [{"role": "user", "content": "2"}]}
+                    )
+                    if failure_kind == "invalid_json":
+                        failed = await client.post(endpoint, headers=headers, content="{")
+                    else:
+                        failed = await client.post(
+                            endpoint, headers=headers, json={"messages": [{"role": "user", "content": "3"}]}
+                        )
+                    followup = await client.post(
+                        endpoint, headers=headers, json={"messages": [{"role": "user", "content": "4"}]}
+                    )
+                assert first.status_code == 200
+                assert too_long.status_code == 400 and too_long.json()["error"]["message"] == "prompt is too long"
+                expected_status = 400 if failure_kind == "invalid_json" else 502
+                assert failed.status_code == expected_status
+                assert followup.status_code == expected_status
+                assert followup.json() == failed.json()
+                if failure_kind == "invalid_json":
+                    assert failed.json()["error"]["message"] == "invalid JSON body"
+                    assert len(calls) == 2
+                else:
+                    assert failed.json()["error"]["type"] == "api_error"
+                    assert len(calls) == 3
+                report = bridge.finalize_report(HarnessOutcome("Complete"))
+                assert isinstance(report, Failure)
+                expected_code = "PROTOCOL_INVALID_JSON" if failure_kind == "invalid_json" else "MODEL_REQUEST_FAILED"
+                assert report.code == expected_code
+                assert bridge.observed_request_ids == ["msg_1"]
+
+        asyncio.run(scenario())
