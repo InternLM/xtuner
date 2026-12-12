@@ -265,14 +265,16 @@ class TrainTeacherManager:
         pack_indices: Sequence[Sequence[int]],
         loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext],
         build_loss_ctx: Callable[[FullPack], BaseRLLossContext],
-        resolve_refs: Callable[[SequenceContext], None],
         sp_mesh=None,
         pack_max_length: int,
     ) -> TrainTeacherTimings:
         """Scan original training packs, regroup samples by Teacher, and fill
         loss contexts."""
         from xtuner.v1.rl.trainer.pack import get_lpt_pack_infos
-        from xtuner.v1.rl.trainer.train_batch import iter_cpu_packs
+        from xtuner.v1.rl.trainer.train_batch import iter_cpu_packs, resolve_mm_inputs
+
+        def _skip_resolve_refs(_seq_ctx: SequenceContext) -> None:
+            return None
 
         # Step 1: 扫描原始 pack,记录原始 pack 与 Teacher repack 的对应关系,
         # Teacher 输出通过该映射 scatter 回原始 pack。
@@ -284,7 +286,9 @@ class TrainTeacherManager:
         # token offsets) for scattering outputs back.
         sample_locations: dict[int, tuple[tuple[int, ...], int, int]] = {}
 
-        for full_pack in iter_cpu_packs(batch, pack_indices, resolve_refs):
+        # Step 1 only reads CPU teacher_indices and lengths; skip resolving
+        # pixel_values and rollout_routed_experts ObjectRefs.
+        for full_pack in iter_cpu_packs(batch, pack_indices, _skip_resolve_refs):
             loss_ctx_by_pack[full_pack.indices] = build_loss_ctx(full_pack)
             teacher_indices = full_pack.full_data["teacher_indices"]
             offset = 0
@@ -316,17 +320,27 @@ class TrainTeacherManager:
                 num_bins=1,
                 dp_size=1,
             )
+            # Teacher forward never uses rollout_routed_experts, and pure-text
+            # teachers do not use pixel_values either.
+            teacher_resolve_refs = (
+                resolve_mm_inputs if self._teacher_is_composed[teacher_index] else _skip_resolve_refs
+            )
             teacher_packs[teacher_index] = []
             for chunk_indices in logical_chunks:
                 if not chunk_indices:
                     continue
-                for full_pack in iter_cpu_packs(batch, [chunk_indices], resolve_refs):
+                for full_pack in iter_cpu_packs(batch, [chunk_indices], teacher_resolve_refs):
                     data = full_pack.full_data
+                    # Clear unresolved routed-expert refs before SP split checks rollout_routed_experts.
+                    seq_ctx = data["seq_ctx"].copy(
+                        rollout_routed_experts=None,
+                        offload_rollout_routed_experts=False,
+                    )
                     teacher_packs[teacher_index].append(
                         TrainTeacherPack(
                             # Keep regrouped packs on CPU; the manager
                             # moves one chunk at a time before forward.
-                            seq_ctx=data["seq_ctx"].copy(),
+                            seq_ctx=seq_ctx,
                             shifted_labels=data["shifted_labels"],
                             sample_indices=full_pack.indices,
                             sample_lengths=full_pack.lengths,
