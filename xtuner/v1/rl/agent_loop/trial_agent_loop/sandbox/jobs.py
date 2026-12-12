@@ -9,7 +9,7 @@ import logging
 import shlex
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Literal, Mapping, Sequence, TypeAlias
 
@@ -32,6 +32,15 @@ from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_origin
 
 JobKind: TypeAlias = Literal["setup", "service", "agent", "grader"]
 logger = logging.getLogger(__name__)
+
+
+def job_private_dirs(directory: str) -> tuple[str, str, str]:
+    # 只锁紧 <root>/jobs/<jid> 这三层，不能把 / 或 /tmp 一并传给 install。
+    path = PurePosixPath(directory)
+    root = path.parent.parent
+    if path.parent.name != "jobs" or str(root) in {"/", "/tmp"}:
+        raise ValueError(f"Invalid private job directory: {directory}")
+    return str(root), str(path.parent), directory
 
 
 def shell_command(env: Mapping[str, str], argv: Sequence[str]) -> str:
@@ -62,7 +71,7 @@ class Job:
     async def start(self, argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout: float) -> Failure | None:
         prepared = await self.client.exec(
             self.resource,
-            "install -d -m 700 " + shlex.join(("/private", "/private/jobs", self.directory)),
+            "install -d -m 700 " + shlex.join(job_private_dirs(self.directory)),
             cwd="/tmp",
             timeout=self.budgets.request,
         )
