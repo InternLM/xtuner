@@ -857,14 +857,25 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 (Path(tmpdir) / "config.json").write_text(json.dumps(cfg_json))
                 worker = RolloutWorker.__new__(RolloutWorker)
-                worker.server_launch_spec = SimpleNamespace(accepts_rollout_requests=True, placement_group_bundle_idxs=[0])
+                worker.server_launch_spec = SimpleNamespace(
+                    accepts_rollout_requests=True, placement_group_bundle_idxs=[0]
+                )
                 worker.session_server_actor = None
-                worker.server_url, worker.host, worker.session_server_port, worker.rank = "http://127.0.0.1:8000", "127.0.0.1", 8080, 0
+                worker.server_url, worker.host, worker.session_server_port, worker.rank = (
+                    "http://127.0.0.1:8000",
+                    "127.0.0.1",
+                    8080,
+                    0,
+                )
                 worker.enable_return_routed_experts = worker.supports_routed_experts_start_len = False
                 worker.config = SimpleNamespace(
-                    model_path=tmpdir, tokenizer_path=None, session_server_timeout=10.0,
-                    session_http_max_body_bytes=1024, cross_weight_update_rollout=None,
-                    worker_log_dir=Path(tmpdir), model_name="test",
+                    model_path=tmpdir,
+                    tokenizer_path=None,
+                    session_server_timeout=10.0,
+                    session_http_max_body_bytes=1024,
+                    cross_weight_update_rollout=None,
+                    worker_log_dir=Path(tmpdir),
+                    model_name="test",
                 )
                 actor_cls = MagicMock()
                 actor_cls.options.return_value.remote.return_value = MagicMock()
@@ -875,7 +886,9 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
                     patch("xtuner.v1.rl.rollout.worker.ray.get", return_value="http://127.0.0.1:8080"),
                 ):
                     worker._start_session_server()
-                self.assertEqual(actor_cls.options.return_value.remote.call_args.kwargs["multimodal_trace_image_token_id"], expected)
+                self.assertEqual(
+                    actor_cls.options.return_value.remote.call_args.kwargs["multimodal_trace_image_token_id"], expected
+                )
 
     def _build_partial_rollout_worker(self, *, eos_token: list[int] | None = None):
         worker = RolloutWorker.__new__(RolloutWorker)

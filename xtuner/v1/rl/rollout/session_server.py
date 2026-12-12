@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import json
 import re
 import time
@@ -24,6 +23,7 @@ from aiohttp import (
 )
 
 from transformers import AutoTokenizer
+from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 from xtuner.v1.rl.observability import Observation, observe_phase, otel
 from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
 from xtuner.v1.rl.trace import close_trace, current_trace_runtime
@@ -169,9 +169,22 @@ class _BadRequestError(ValueError):
 
 
 def _count_anthropic_image_blocks(messages: Any) -> int:
-    """Count explicit ``image`` blocks (including nested in ``tool_result``) in raw Anthropic messages."""
-    blocks = [b for m in (messages if isinstance(messages, list) else ()) if isinstance(m, dict) and isinstance(m.get("content"), list) for b in m["content"] if isinstance(b, dict)]
-    nested = [n for b in blocks if b.get("type") == "tool_result" and isinstance(b.get("content"), list) for n in b["content"] if isinstance(n, dict)]
+    """Count explicit ``image`` blocks (including nested in ``tool_result``) in
+    raw Anthropic messages."""
+    blocks = [
+        b
+        for m in (messages if isinstance(messages, list) else ())
+        if isinstance(m, dict) and isinstance(m.get("content"), list)
+        for b in m["content"]
+        if isinstance(b, dict)
+    ]
+    nested = [
+        n
+        for b in blocks
+        if b.get("type") == "tool_result" and isinstance(b.get("content"), list)
+        for n in b["content"]
+        if isinstance(n, dict)
+    ]
     return sum(b.get("type") == "image" for b in (*blocks, *nested))
 
 
@@ -193,8 +206,8 @@ def _error_payload(fmt: str, message: str, status: int = 500, error_type: str = 
 def _bool_request_value(value: Any, default: bool = False) -> bool:
     """Coerce an opaque request-body value (bool / int / str / None) to bool.
 
-    Mirrors how lmdeploy validates flag-style fields — accepts ``"true"``, ``"1"`` etc. as true,
-    ``"false"``, ``"0"``, ``""`` etc. as false, and falls back to the default value for unrecognized strings.
+    Mirrors how lmdeploy validates flag-style fields — accepts ``"true"``, ``"1"`` etc. as true, ``"false"``, ``"0"``,
+    ``""`` etc. as false, and falls back to the default value for unrecognized strings.
     """
     if value is None:
         return default
@@ -207,9 +220,8 @@ def _request_uses_trace_store(req_body: dict) -> bool:
     """Whether this request should drive the trace_store / token-in-token-out
     path.
 
-    Evaluate-mode callers opt out by setting ``return_token_ids=False`` on the
-    request body; tracing then becomes a passthrough proxy with parameter-name
-    hygiene (``logprobs`` → ``return_logprob``) and the upstream worker handles
+    Evaluate-mode callers opt out by setting ``return_token_ids=False`` on the request body; tracing then becomes a
+    passthrough proxy with parameter-name hygiene (``logprobs`` → ``return_logprob``) and the upstream worker handles
     its own tokenization.
     """
     if req_body.get("session_id") is None or "messages" not in req_body:
@@ -249,8 +261,8 @@ def _maybe_json_loads(value):
 def _normalize_tool_call_arguments(messages) -> None:
     """In-place: parse ``tool_calls[].function.arguments`` strings into dicts.
 
-    lmdeploy stringifies tool-call arguments; the standard OpenAI/chat_template
-    path expects dicts. Normalize so both paths share one shape.
+    lmdeploy stringifies tool-call arguments; the standard OpenAI/chat_template path expects dicts. Normalize so both
+    paths share one shape.
     """
     for msg in messages:
         if not isinstance(msg, dict):
@@ -267,14 +279,12 @@ def _strip_stop_word(content, stop_word: str):
     """Remove ``stop_word`` from a message ``content`` field (any OpenAI
     shape).
 
-    OpenAI ``content`` accepts both a plain string and a list of typed parts
-    (``[{"type": "text", "text": "..."}, ...]``); the latter shows up after we
-    pass anthropic messages through ``to_openai_messages`` — multiple anthropic
-    text blocks inside one assistant turn become multiple ``text`` parts. The
-    stop_word can land in any of those ``text`` fields, so we walk both shapes.
+    OpenAI ``content`` accepts both a plain string and a list of typed parts (``[{"type": "text", "text": "..."},
+    ...]``); the latter shows up after we pass anthropic messages through ``to_openai_messages`` — multiple anthropic
+    text blocks inside one assistant turn become multiple ``text`` parts. The stop_word can land in any of those
+    ``text`` fields, so we walk both shapes.
 
-    Returns ``(content, modified)``. List parts are mutated in place; for str
-    a new string is returned (the original is left untouched).
+    Returns ``(content, modified)`` without mutating the input containers.
     """
     if not stop_word or content is None:
         return content, False
@@ -283,12 +293,17 @@ def _strip_stop_word(content, stop_word: str):
             return content.replace(stop_word, ""), True
         return content, False
     if isinstance(content, list):
-        modified = False
-        for part in content:
+        new_parts = None
+        for idx, part in enumerate(content):
             if isinstance(part, dict) and isinstance(part.get("text"), str) and stop_word in part["text"]:
-                part["text"] = part["text"].replace(stop_word, "")
-                modified = True
-        return content, modified
+                if new_parts is None:
+                    new_parts = list(content[:idx])
+                new_parts.append({**part, "text": part["text"].replace(stop_word, "")})
+            elif new_parts is not None:
+                new_parts.append(part)
+        if new_parts is not None:
+            return new_parts, True
+        return content, False
     return content, False
 
 
@@ -296,9 +311,8 @@ def _anthropic_response_to_assistant_message(response: dict) -> dict:
     """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
     assistant message.
 
-    The returned dict can be appended to ``MessagesRequest.messages`` so the
-    full conversation (input + this assistant turn) survives a round-trip
-    through ``MessagesRequest.model_validate`` + ``to_openai_messages``.
+    The returned dict can be appended to ``MessagesRequest.messages`` so the full conversation (input + this assistant
+    turn) survives a round-trip through ``MessagesRequest.model_validate`` + ``to_openai_messages``.
     """
     blocks = response.get("content") or []
     normalized: List[dict] = []
@@ -325,9 +339,8 @@ def _anthropic_request_to_openai(
 ) -> tuple[list[dict], Optional[list[dict]]]:
     """Anthropic request body → OpenAI (messages, tools).
 
-    Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` /
-    ``to_openai_tools`` to keep all anthropic content-block / tool-use /
-    tool-result / system handling consistent with what the worker would do.
+    Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` / ``to_openai_tools`` to keep all anthropic content-
+    block / tool-use / tool-result / system handling consistent with what the worker would do.
     """
     from lmdeploy.serve.anthropic.adapter import to_openai_messages, to_openai_tools
     from lmdeploy.serve.anthropic.protocol import MessagesRequest
@@ -344,11 +357,10 @@ def _filter_anthropic_user_tools(tools) -> Optional[list]:
     """Drop Anthropic server-side tools (``web_search_*`` / ``computer_*`` /
     ``bash_*`` / ``text_editor_*``).
 
-    ``ToolParam`` in lmdeploy's anthropic protocol requires ``input_schema``;
-    server-side built-ins are managed by Anthropic itself and only carry
-    ``type`` + ``name``, so they fail ``MessagesRequest.model_validate`` and
-    the worker can't execute them anyway. Keep only entries that have an
-    ``input_schema`` (= user-defined tools the worker can route to).
+    ``ToolParam`` in lmdeploy's anthropic protocol requires ``input_schema``; server-side built-ins are managed by
+    Anthropic itself and only carry ``type`` + ``name``, so they fail ``MessagesRequest.model_validate`` and the worker
+    can't execute them anyway. Keep only entries that have an ``input_schema`` (= user-defined tools the worker can
+    route to).
 
     Returns the filtered list (possibly empty), or ``None`` if input was None.
     """
@@ -367,8 +379,21 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
     """Use the same native template semantics at all three TITO boundaries."""
     if fmt == FMT_ANTHROPIC:
         thinking = body.get("thinking")
-        return {"enable_thinking": thinking["type"] != "disabled"} if thinking is not None else {}
-    return body.get("chat_template_kwargs") or {}
+        if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+            return {"enable_thinking": False}
+        opts: dict[str, Any] = {"enable_thinking": True} if isinstance(thinking, dict) else {}
+        output_config = body.get("output_config")
+        effort = output_config.get("effort") if isinstance(output_config, dict) else None
+        if isinstance(effort, str) and effort:
+            opts["reasoning_effort"] = effort
+        return opts
+    opts = dict(body.get("chat_template_kwargs") or {})
+    if body.get("enable_thinking") is not None and opts.get("enable_thinking") is None:
+        opts["enable_thinking"] = body["enable_thinking"]
+    effort = body.get("reasoning_effort")
+    if isinstance(effort, str) and effort:
+        opts["reasoning_effort"] = effort
+    return opts
 
 
 class SessionServer:
@@ -474,6 +499,39 @@ class SessionServer:
         )
         return not detect_inline_system_support(template)
 
+    @cached_property
+    def _reorders_parallel_tool_results(self) -> bool:
+        """Detect whether the chat template reorders contiguous tool results to
+        match preceding tool_calls.
+
+        Mirrors the custom tokenizer/processor ``can_sort`` rule (e.g. GLM-5.3 ``chat_template.jinja`` /
+        ``processing_glm5.py``) and backend media extraction: when parallel ``tool_calls`` [A, B] receive out-of-order
+        tool results [B, A] containing images, SessionServer must sort via ``sort_tool_messages`` before extracting
+        ``image_data`` so trace storage and multimodal TITO replay stay aligned with the backend's ``<|image|>``
+        placeholder order.
+        """
+        probe = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "f", "arguments": {}}},
+                    {"id": "call_b", "type": "function", "function": {"name": "f", "arguments": {}}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_b", "content": "__XTUNER_PROBE_B__"},
+            {"role": "tool", "tool_call_id": "call_a", "content": "__XTUNER_PROBE_A__"},
+        ]
+        try:
+            rendered = self.tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
+        except Exception:
+            return False
+        if not isinstance(rendered, str):
+            return False
+        pos_a = rendered.find("__XTUNER_PROBE_A__")
+        pos_b = rendered.find("__XTUNER_PROBE_B__")
+        return 0 <= pos_a < pos_b
+
     @observe_phase("model/prepare")
     async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
@@ -545,14 +603,17 @@ class SessionServer:
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
         # the client echoes that block back to us, the chat template would emit
         # the stop_word twice and break tokenization.
-        for msg in openai_messages:
+        openai_messages = canonicalize_messages_for_chat_template(openai_messages)
+        for idx, msg in enumerate(openai_messages):
             if isinstance(msg, dict) and "content" in msg:
-                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
+                if changed:
+                    openai_messages[idx] = {**msg, "content": stripped}
 
         # The backend receives raw input_ids, so template options must already
         # be applied here and at both response cache boundaries below.
         prompt_text = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(openai_messages),
+            openai_messages,
             tools=openai_tools,
             add_generation_prompt=True,
             tokenize=False,
@@ -576,27 +637,14 @@ class SessionServer:
         #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
         #    dropped because we always force ``return_logprob=True`` to drive
         #    the trace_store; their original values would just shadow ours.
-        worker_req = self._build_worker_request(req_body, input_ids=input_ids, messages=[])
-        if (
-            self.supports_routed_experts_start_len
-            and self.enable_return_routed_experts
-            and nodes
-            and all(node.value.expert_key is not None for node in nodes)
-        ):
-            # Full responses are shifted by one dummy row below; start at prefix_len - 1.
-            start_len = routed_expert_row_count(sum(len(node.value.token_ids) for node in nodes))
-            if start_len > 0:
-                worker_req["routed_experts_start_len"] = start_len
-
-        if fmt == FMT_ANTHROPIC:
-            # Raw tokens replace message rendering. Retain the tool schema
-            # and choice: LMDeploy still needs them to parse/validate output
-            # tool calls, even though their prompt is already in input_ids.
-            worker_req.pop("system", None)
-            # LMDeploy rejects output_config coexisting with raw input_ids.
-            worker_req.pop("output_config", None)
-
-        return worker_req
+        prefix_len = (
+            sum(len(node.value.token_ids) for node in nodes)
+            if nodes and all(node.value.expert_key is not None for node in nodes)
+            else 0
+        )
+        return self._build_worker_request(
+            req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
+        )
 
     @observe_phase("model/trace")
     async def on_response(
@@ -645,14 +693,21 @@ class SessionServer:
             output_token_logprobs = worker_resp.get("output_token_logprobs")
             raw_routed_expert = worker_resp.get("routed_experts")
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            full_req = copy.deepcopy(orig_req_body)
-            full_req.setdefault("messages", []).append(assistant_anthropic_msg)
-            openai_messages, openai_tools = _anthropic_request_to_openai(
-                full_req, merge_inline_system=self._merge_anthropic_system
+            has_assistant = any(
+                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
+                for b in assistant_anthropic_msg["content"]
             )
-            assistant_msg = openai_messages[-1]
-            messages = openai_messages[:-1]
-            tools = openai_tools
+            if has_assistant:
+                full_req = {**orig_req_body, "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg]}
+                openai_messages, tools = _anthropic_request_to_openai(
+                    full_req, merge_inline_system=self._merge_anthropic_system
+                )
+                assistant_msg, messages = openai_messages[-1], openai_messages[:-1]
+            else:
+                messages, tools = _anthropic_request_to_openai(
+                    orig_req_body, merge_inline_system=self._merge_anthropic_system
+                )
+                assistant_msg = {"role": "assistant", "content": ""}
         else:
             choice = worker_resp["choices"][0]
             output_token_ids = choice.get("output_ids")
@@ -663,10 +718,15 @@ class SessionServer:
             tools = orig_req_body.get("tools", None)
 
         if isinstance(assistant_msg.get("content"), (str, list)):
-            assistant_msg["content"], _ = _strip_stop_word(assistant_msg["content"], self.stop_word)
-        for msg in messages:
+            stripped_content, changed = _strip_stop_word(assistant_msg["content"], self.stop_word)
+            if changed:
+                assistant_msg = {**assistant_msg, "content": stripped_content}
+        messages = list(messages)
+        for idx, msg in enumerate(messages):
             if isinstance(msg, dict) and "content" in msg:
-                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
+                if changed:
+                    messages[idx] = {**msg, "content": stripped}
 
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
@@ -675,48 +735,78 @@ class SessionServer:
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
         if images := collect_image_data(messages):
+            if self._reorders_parallel_tool_results:
+                messages = sort_tool_messages(messages)
+                images = collect_image_data(messages)
             image_token_id = self.multimodal_trace_image_token_id
             if lease is None or image_token_id is None:
                 raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
             prompt_ids = worker_resp.get("prompt_token_ids")
-            if not isinstance(prompt_ids, list) or not prompt_ids or any(type(t) is not int or t < 0 for t in (*prompt_ids, *output_token_ids)):
+            if (
+                not isinstance(prompt_ids, list)
+                or not prompt_ids
+                or any(type(t) is not int or t < 0 for t in (*prompt_ids, *output_token_ids))
+            ):
                 raise RuntimeError("Multimodal traces require actual prompt_token_ids and output_ids from the backend")
             if image_token_id in output_token_ids:
-                raise ValueError("Native multimodal response contains an image placeholder without replayable image data")
-            if routed_experts_start_len:
-                raise ValueError("Native multimodal prompts require complete routing rows")
+                raise ValueError(
+                    "Native multimodal response contains an image placeholder without replayable image data"
+                )
             routes = await self._decode_trace_routed_experts(
-                raw_routed_expert, len(prompt_ids) + len(output_token_ids), 0, self.enable_return_routed_experts, require_3d=True
+                raw_routed_expert,
+                len(prompt_ids) + len(output_token_ids),
+                routed_experts_start_len,
+                self.enable_return_routed_experts,
+                require_3d=True,
             )
             expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None else None
-            spans = image_token_spans(prompt_ids, image_token_id, len(images))
-            transcript, image_keys = image_trace_metadata([*messages, assistant_msg])
+            spans, transcript, image_keys = await asyncio.to_thread(
+                lambda: (
+                    image_token_spans(prompt_ids, image_token_id, len(images)),
+                    *image_trace_metadata([*messages, assistant_msg]),
+                )
+            )
             if len(image_keys) != len(images):
                 raise ValueError("Native multimodal response adds unsupported image data")
             prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
                 session_id, prompt_ids, spans, image_keys, expert_layout
             )
-            common = {"text": "", "expert_layout": expert_layout, "request_id": lease.request_id, "model_step": lease.model_step, "routed_experts_shared": True}
+            if routed_experts_start_len and routed_experts_start_len != routed_expert_row_count(matched_len):
+                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
+            route_base = 0 if routed_experts_start_len else matched_len
+            delta_len = len(prompt_ids) - matched_len
+            common = {
+                "text": "",
+                "expert_layout": expert_layout,
+                "request_id": lease.request_id,
+                "model_step": lease.model_step,
+                "routed_experts_shared": True,
+            }
             prompt = (
                 TokenizedSegment(
                     **common,
                     token_ids=prompt_ids[matched_len:],
                     image_data=images[matched_images:],
                     image_keys=image_keys[matched_images:],
-                    expert_key=ray.put(routes[matched_len : len(prompt_ids)]) if routes is not None else None,
+                    expert_key=ray.put(routes[route_base : route_base + delta_len]) if routes is not None else None,
                 )
                 if matched_len < len(prompt_ids)
                 else None
             )
-            rendered_prompt = self._try_render_multimodal_prompt(
-                transcript, tools, orig_req_body, fmt, add_generation_prompt=False
+            rendered_prompt = await asyncio.to_thread(
+                self._try_render_multimodal_prompt,
+                transcript,
+                tools,
+                orig_req_body,
+                fmt,
+                add_generation_prompt=False,
             )
             response = TokenizedSegment(
                 **common,
                 token_ids=output_token_ids,
                 labels=output_token_ids,
                 logprobs=output_logprobs,
-                expert_key=ray.put(routes[len(prompt_ids) :]) if routes is not None else None,
+                expert_key=ray.put(routes[route_base + delta_len :]) if routes is not None else None,
                 image_keys=[],
                 rendered_prompt=rendered_prompt,
                 tool_call_count=len(assistant_msg.get("tool_calls") or []),
@@ -839,9 +929,22 @@ class SessionServer:
 
         return worker_resp
 
-    def _build_worker_request(self, req_body: dict, **extra: Any) -> dict:
-        drop = _SESSION_SERVER_ONLY_KEYS | {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len", "image_data"}
-        return {
+    def _build_worker_request(
+        self,
+        req_body: dict,
+        *,
+        fmt: str | None = None,
+        routed_experts_prefix_len: int = 0,
+        **extra: Any,
+    ) -> dict:
+        drop = _SESSION_SERVER_ONLY_KEYS | {
+            "input_ids",
+            "logprobs",
+            "top_logprobs",
+            "routed_experts_start_len",
+            "image_data",
+        }
+        worker_req = {
             **{k: v for k, v in req_body.items() if k not in drop},
             "return_token_ids": True,
             "return_routed_experts": self.enable_return_routed_experts,
@@ -849,16 +952,33 @@ class SessionServer:
             "include_stop_str_in_output": True,
             **extra,
         }
+        if (
+            self.supports_routed_experts_start_len
+            and self.enable_return_routed_experts
+            and routed_experts_prefix_len > 0
+        ):
+            # Full responses are shifted by one dummy row below; start at prefix_len - 1.
+            start_len = routed_expert_row_count(routed_experts_prefix_len)
+            if start_len > 0:
+                worker_req["routed_experts_start_len"] = start_len
+        if fmt == FMT_ANTHROPIC and "input_ids" in extra:
+            # Raw tokens replace message rendering. Retain the tool schema
+            # and choice: LMDeploy still needs them to parse/validate output
+            # tool calls, even though their prompt is already in input_ids.
+            worker_req.pop("system", None)
+            # LMDeploy rejects output_config coexisting with raw input_ids.
+            worker_req.pop("output_config", None)
+        return worker_req
 
     def _try_render_multimodal_prompt(
         self, transcript: list[dict], tools: Any, req_body: dict, fmt: str, *, add_generation_prompt: bool
     ) -> str | None:
-        if not hasattr(self.tokenizer, "apply_chat_template"):
-            return None
         canonical = canonicalize_messages_for_chat_template(transcript)
-        for msg in canonical:
+        for idx, msg in enumerate(canonical):
             if isinstance(msg, dict) and "content" in msg:
-                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
+                if changed:
+                    canonical[idx] = {**msg, "content": stripped}
         try:
             rendered = self.tokenizer.apply_chat_template(
                 canonical,
@@ -890,7 +1010,8 @@ class SessionServer:
     async def _prepare_multimodal_request(
         self, session_id: str, req_body: dict, fmt: str, openai_messages: list[dict], openai_tools: Any
     ) -> dict | None:
-        """Validate native multimodal requests and build a TITO or passthrough worker payload."""
+        """Validate native multimodal requests and build a TITO or passthrough
+        worker payload."""
         try:
             images = collect_image_data(openai_messages)
         except ValueError as exc:
@@ -899,45 +1020,70 @@ class SessionServer:
             raise _BadRequestError("Anthropic multimodal training traces require valid non-empty base64 image blocks")
         if not images:
             return None
+        if self._reorders_parallel_tool_results:
+            openai_messages = sort_tool_messages(openai_messages)
+            images = collect_image_data(openai_messages)
         if req_body.get("stream") or req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
-            raise _BadRequestError("Multimodal training traces require non-stream generation with default image processing")
+            raise _BadRequestError(
+                "Multimodal training traces require non-stream generation with default image processing"
+            )
         image_token_id = self.multimodal_trace_image_token_id
         if image_token_id is not None:
-            transcript, image_keys = image_trace_metadata(openai_messages)
-            prompt_text = self._try_render_multimodal_prompt(
-                transcript, openai_tools, req_body, fmt, add_generation_prompt=True
-            )
-            if prompt_text:
-                matched_text, prefix_ids, matched_images = await self.store.find_multimodal_text_prefix.remote(
-                    session_id, prompt_text, image_keys
+
+            def _prepare_prefix_lookup() -> tuple[list[str], str | None]:
+                transcript, keys = image_trace_metadata(openai_messages)
+                rendered = self._try_render_multimodal_prompt(
+                    transcript, openai_tools, req_body, fmt, add_generation_prompt=True
                 )
+                return keys, rendered
+
+            image_keys, prompt_text = await asyncio.to_thread(_prepare_prefix_lookup)
+            if prompt_text:
+                (
+                    matched_text,
+                    prefix_ids,
+                    matched_images,
+                    prefix_expert_ready,
+                ) = await self.store.find_multimodal_text_prefix.remote(session_id, prompt_text, image_keys)
                 if matched_text and prefix_ids:
-                    try:
-                        collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
-                    except ValueError:
-                        collapsed = None
-                    if collapsed is not None:
+
+                    def _build_tito_input_ids() -> list[int] | None:
+                        try:
+                            collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
+                        except ValueError:
+                            return None
                         delta_text = self._strip_duplicate_turn_boundary(
                             prompt_text[len(matched_text) :], prefix_ids[-1], image_token_id
                         )
                         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-                        input_ids = collapsed + delta_ids
-                        if input_ids and input_ids.count(image_token_id) == len(images):
-                            worker_req = self._build_worker_request(
-                                req_body, input_ids=input_ids, image_data=images, messages=[]
-                            )
-                            if fmt == FMT_ANTHROPIC:
-                                worker_req.pop("system", None)
-                                worker_req.pop("output_config", None)
-                            return worker_req
+                        return collapsed + delta_ids
+
+                    input_ids = await asyncio.to_thread(_build_tito_input_ids)
+                    if input_ids and input_ids.count(image_token_id) == len(images):
+                        return self._build_worker_request(
+                            req_body,
+                            fmt=fmt,
+                            routed_experts_prefix_len=len(prefix_ids) if prefix_expert_ready else 0,
+                            input_ids=input_ids,
+                            image_data=images,
+                            messages=[],
+                        )
         return self._build_worker_request(req_body)
 
     async def _decode_trace_routed_experts(
-        self, raw_routed_expert: Any, total_tokens: int, routed_experts_start_len: int, require_routed_experts: bool, *, require_3d: bool = False
+        self,
+        raw_routed_expert: Any,
+        total_tokens: int,
+        routed_experts_start_len: int,
+        require_routed_experts: bool,
+        *,
+        require_3d: bool = False,
     ) -> np.ndarray | None:
         if raw_routed_expert is None:
             if require_routed_experts:
-                raise RuntimeError("SessionServer response is missing routed_experts, but enable_return_routed_experts is True.")
+                raise RuntimeError(
+                    "SessionServer response is missing routed_experts, but enable_return_routed_experts is True."
+                )
             return None
         routes = await self._decode_routed_experts(raw_routed_expert)
         expected_len = routed_expert_row_count(total_tokens) - routed_experts_start_len
@@ -1020,7 +1166,9 @@ class SessionServer:
                 async with self.request_gate.request(str(body["session_id"])) as lease:
                     if metrics is not None:
                         metrics.admitted(lease.request_id, lease.model_step)
-                    response = await self._forward_request(request, path=path, bound_body=bound_body, lease=lease)
+                    response = await self._forward_request(
+                        request, path=path, bound_body=bound_body, parsed_body=body, lease=lease
+                    )
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
                     return response
@@ -1086,6 +1234,7 @@ class SessionServer:
         *,
         path: str,
         bound_body: dict[str, object] | None,
+        parsed_body: Any = None,
         lease: RequestLease | None = None,
     ) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
@@ -1107,8 +1256,18 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        # 只有 URL 已绑定 SID 的请求需要重新编码，其他请求沿用原始字节。
-        request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
+        if parsed_body is None and bound_body is not None:
+            parsed_body = bound_body
+        # 只有 URL 已绑定 SID 且未复用的请求需要重新编码，其他请求沿用原始字节。
+        request_body = (
+            await request.read()
+            if parsed_body is None
+            else (
+                b""
+                if is_generation_endpoint and isinstance(parsed_body, dict)
+                else json.dumps(parsed_body).encode("utf-8")
+            )
+        )
         request_data = None
         orig_req_body: Optional[dict] = None
         trace_enabled = False
@@ -1132,9 +1291,9 @@ class SessionServer:
                                 if key not in _SESSION_SERVER_ONLY_KEYS
                             }
                             request_body = json.dumps(request_data).encode("utf-8")
-        elif request_body:
+        elif parsed_body is not None or request_body:
             try:
-                parsed_request_data = json.loads(request_body)
+                parsed_request_data = parsed_body if parsed_body is not None else json.loads(request_body)
                 if isinstance(parsed_request_data, dict):
                     request_data = parsed_request_data
                     # Anthropic server-side built-ins (web_search_*, computer_, ...)
@@ -1147,7 +1306,7 @@ class SessionServer:
                             request_data["tools"] = filtered
                         else:
                             request_data.pop("tools", None)
-                    orig_req_body = copy.deepcopy(request_data)
+                    orig_req_body = request_data
 
                     trace_enabled = _request_uses_trace_store(request_data)
                     # Accept either ``return_logprob`` (canonical) or the legacy
@@ -1297,25 +1456,18 @@ class SessionServer:
                     raw_response = b"".join(response_chunks) if trace_response else b""
                 else:
                     raw_response = await resp.read()
-                    final_raw_response = raw_response
-
-                    if is_success_response and clean_data is not None and request_data is not None:
+                    resp_headers = {
+                        k: v
+                        for k, v in resp.headers.items()
+                        if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
+                    }
+                    parsed_non_stream: Any = None
+                    parse_error: Exception | None = None
+                    if is_success_response and request_data is not None and (clean_data is not None or trace_response):
                         try:
-                            parsed = json.loads(raw_response)
-                            if isinstance(parsed, dict) and not _is_error_payload(parsed) and clean_data(parsed):
-                                final_raw_response = json.dumps(parsed).encode("utf-8")
-                        except Exception:
-                            pass
-
-                    response = web.Response(
-                        status=resp.status,
-                        headers={
-                            k: v
-                            for k, v in resp.headers.items()
-                            if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
-                        },
-                        body=final_raw_response,
-                    )
+                            parsed_non_stream = json.loads(raw_response)
+                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                            parse_error = exc
 
         forward_s = time.perf_counter() - forward_start
         # Apply abstract on_response processing
@@ -1336,17 +1488,17 @@ class SessionServer:
                     session_error_msg = f"SessionServer stream trace failed: {type(exc).__name__}: {exc}"
                     skip_done = True
             else:
-                try:
-                    parsed_response = json.loads(raw_response)
-                    if not isinstance(parsed_response, dict):
-                        raise TypeError(
-                            f"generation response body must be a JSON object; got {type(parsed_response).__name__}"
-                        )
-                except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
-                    session_error_msg = f"SessionServer response trace failed: {type(exc).__name__}: {exc}"
-                else:
-                    if not _is_error_payload(parsed_response):
-                        response_data = parsed_response
+                if parse_error is not None:
+                    session_error_msg = (
+                        f"SessionServer response trace failed: {type(parse_error).__name__}: {parse_error}"
+                    )
+                elif not isinstance(parsed_non_stream, dict):
+                    session_error_msg = (
+                        "SessionServer response trace failed: TypeError: "
+                        f"generation response body must be a JSON object; got {type(parsed_non_stream).__name__}"
+                    )
+                elif not _is_error_payload(parsed_non_stream):
+                    response_data = parsed_non_stream
 
             if response_data is not None:
                 try:
@@ -1362,6 +1514,7 @@ class SessionServer:
                 except Exception as exc:
                     session_error_msg = f"SessionServer response hook failed: {type(exc).__name__}: {exc}"
 
+        inject_request_id = False
         if lease is not None:
             # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
@@ -1377,10 +1530,8 @@ class SessionServer:
                 choices = response_data.get("choices", []) if response_data else []
                 outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
                 output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
-                prompt_ids = (
-                    request_data["input_ids"]
-                    if request_data and "input_ids" in request_data
-                    else (response_data or {}).get("prompt_token_ids")
+                prompt_ids = (response_data or {}).get("prompt_token_ids") or (
+                    request_data.get("input_ids") if request_data else None
                 )
                 metrics.data.update(
                     backend_ended=backend_ended,
@@ -1398,18 +1549,10 @@ class SessionServer:
                 f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
                 f"session={lease.session_id} version={lease.model_step}"
             )
-            get_logger().info(
-                f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
-                f"forward_s={forward_s:.6f} trace_s={trace_s:.6f} "
-                f"total_s={time.perf_counter() - request_start:.6f}"
-            )
             # The receipt is assigned only after the terminal outcome above is handled; its presence means
             # "terminal recorded", so only the backend outcome needs to be judged by the gate.
             lease.settlement = SettlementReceipt(backend_ended=backend_ended, outcome=terminal)
-            if terminal == "trace_committed":
-                payload = json.loads(response.body)
-                payload["id"] = lease.request_id
-                response.body = json.dumps(payload).encode("utf-8")
+            inject_request_id = terminal == "trace_committed"
 
         if session_error_msg:
             get_logger().error(session_error_msg)
@@ -1431,10 +1574,38 @@ class SessionServer:
                     await response.write_eof()
             except (ConnectionError, ClientConnectionResetError):
                 pass
-        elif session_error_msg:
+            return response
+
+        final_raw_response = raw_response
+        if (
+            not session_error_msg
+            and is_success_response
+            and isinstance(parsed_non_stream, dict)
+            and not _is_error_payload(parsed_non_stream)
+        ):
+            modified = False
+            if clean_data is not None:
+                try:
+                    modified = bool(clean_data(parsed_non_stream))
+                except Exception:
+                    pass
+            if inject_request_id and lease is not None:
+                parsed_non_stream["id"] = lease.request_id
+                modified = True
+            if modified:
+                final_raw_response = json.dumps(parsed_non_stream).encode("utf-8")
+
+        if lease is not None:
+            get_logger().info(
+                f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
+                f"forward_s={forward_s:.6f} trace_s={trace_s:.6f} "
+                f"total_s={time.perf_counter() - request_start:.6f}"
+            )
+
+        if session_error_msg:
             return web.json_response(_error_payload(fmt, session_error_msg), status=500)
 
-        return response
+        return web.Response(status=upstream_status, headers=resp_headers, body=final_raw_response)
 
     async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray:
         if isinstance(routed_experts, str):
@@ -1523,8 +1694,8 @@ class SessionServer:
     def _parse_stream_response(raw: bytes, fmt: str) -> Optional[dict]:
         """Parse an SSE stream and reconstruct the final response object.
 
-        Returns ``None`` when no complete response can be reconstructed. The
-        caller treats that as a local trace failure for trace-enabled requests.
+        Returns ``None`` when no complete response can be reconstructed. The caller treats that as a local trace
+        failure for trace-enabled requests.
         """
         text = raw.decode("utf-8", errors="replace")
         events: list[dict] = []
