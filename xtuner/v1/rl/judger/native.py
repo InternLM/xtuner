@@ -242,21 +242,20 @@ class RemoteJudger(Judger):
         self.actor = actor
         self.preprocess_judger = preprocess_judger
 
-    def _require_preprocess_judger(self) -> Judger:
-        if self.preprocess_judger is None:
-            raise RuntimeError(f"RemoteJudger '{self._judger_name}' is a payload-only proxy; use judge_payload().")
-        return self.preprocess_judger
-
     # Preprocess must run on the driver before the Ray call. Otherwise the full
     # RolloutState would be serialized to the actor, and remote branches with
     # custom preprocess logic would lose the payload fields they require.
     # Postprocess also runs on the driver because it writes the output back to
     # the original RolloutState retained by the caller.
     def preprocess(self, rollout_state: RolloutState) -> JudgerPayload:
-        return self._require_preprocess_judger().preprocess(rollout_state)
+        if self.preprocess_judger is None:
+            return super().preprocess(rollout_state)
+        return self.preprocess_judger.preprocess(rollout_state)
 
     def postprocess(self, rollout_state: RolloutState, output: JudgerOutput) -> RolloutState:
-        return self._require_preprocess_judger().postprocess(rollout_state, output)
+        if self.preprocess_judger is None:
+            return super().postprocess(rollout_state, output)
+        return self.preprocess_judger.postprocess(rollout_state, output)
 
     async def judge_payload(self, payload: JudgerPayloadBatch) -> JudgerOutputBatch:
         result = self.actor.judge_payload.remote(payload)
