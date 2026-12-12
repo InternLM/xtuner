@@ -410,7 +410,6 @@ class ActorWorker(RoleWorker):
                     pack_indices=pack_indices,
                     loss_ctx_by_pack=loss_ctx_by_pack,
                     build_loss_ctx=_build_loss_ctx,
-                    resolve_refs=self._resolve_refs,
                     sp_mesh=self.sp_mesh,
                     pack_max_length=self.config.pack_max_length,
                 )

@@ -1,6 +1,6 @@
 import copy
 from pathlib import Path
-from typing import Iterator, Optional, cast
+from typing import Any, Iterator, Optional, cast
 from uuid import uuid4
 
 import torch
@@ -60,6 +60,18 @@ class SamplerConfig(BaseModel):
         return Sampler(dataloader=dataloader, prompt_repeat_k=self.prompt_repeat_k, replay_buffer=replay_buffer)
 
 
+def _clone_rollout_state(data: RolloutState) -> RolloutState:
+    """Clone a prompt ``RolloutState`` without per-element deepcopy over large
+    prompt token-ID lists."""
+    memo: dict[int, Any] = {}
+    train_prompt_ids = data.extra_fields.get("train_prompt_ids")
+    if isinstance(train_prompt_ids, list):
+        memo[id(train_prompt_ids)] = list(train_prompt_ids)
+    if data.prompt_ids is not None:
+        memo[id(data.prompt_ids)] = list(data.prompt_ids)
+    return copy.deepcopy(data, memo)
+
+
 class _DatasetSampler:
     def __init__(self, dataloader: Dataloader, prompt_repeat_k: int):
         self.dataloader = dataloader
@@ -93,7 +105,7 @@ class _DatasetSampler:
 
         group_data = []
         for item_idx in range(self.prompt_repeat_k):
-            new_data = copy.deepcopy(data)
+            new_data = _clone_rollout_state(data)
             rollout_id = rollout_id_base + item_idx
             new_data.group_id = group_id
             new_data.rollout_id = rollout_id

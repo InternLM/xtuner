@@ -707,8 +707,11 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 self.input_ids = ids
                 self.sequence_parallel_mesh = sp_mesh
 
-            def copy(self) -> "_FakeSeqCtx":
-                return _FakeSeqCtx(self.input_ids.clone(), self.sequence_parallel_mesh)
+            def copy(self, **overrides: Any) -> "_FakeSeqCtx":
+                copied = _FakeSeqCtx(self.input_ids.clone(), self.sequence_parallel_mesh)
+                for k, v in overrides.items():
+                    setattr(copied, k, v)
+                return copied
 
             def to(self, _device: Any) -> "_FakeSeqCtx":
                 return self
@@ -1059,16 +1062,10 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         self.assertEqual(dummy_split_meshes, [sp_mesh])
 
     def test_compute_teacher_outputs_for_batch_regroups_samples_by_teacher(self) -> None:
-        # 行为:batch 入口扫描原始 pack,校验 Teacher 归属,按 Teacher 重组并
-        # 记录 sample -> 原始 pack 区间映射。
+        # 行为:batch 入口扫描原始 pack,校验 Teacher 归属,按 Teacher 生成轻量延迟
+        # pack 构造器并记录 sample -> 原始 pack 区间映射(Step 2 不提前物化)。
         manager = self._make_grouped_manager(teachers=[MagicMock(), MagicMock()], mode="sampled_token")
         captured: dict[str, Any] = {}
-
-        def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None):
-            captured["teacher_packs"] = teacher_packs
-            captured["loss_ctx_by_pack"] = dict(loss_ctx_by_pack)
-            captured["sample_locations"] = dict(sample_locations)
-            return TrainTeacherTimings()
 
         original_pack = SimpleNamespace(
             indices=(0, 1),
@@ -1096,30 +1093,466 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             ),
         }
 
-        def fake_iter_cpu_packs(_batch, pack_indices, _resolve_refs):
-            for chunk in pack_indices:
-                key = tuple(chunk)
-                yield original_pack if key == (0, 1) else regrouped_by_chunk[key]
+        batch = MagicMock()
+        batch.materialize.side_effect = (
+            lambda chunk: original_pack if tuple(chunk) == (0, 1) else regrouped_by_chunk[tuple(chunk)]
+        )
+
+        def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None):
+            captured["materialize_calls_before_step3"] = [call.args[0] for call in batch.materialize.call_args_list]
+            captured["teacher_packs"] = {k: list(v) for k, v in teacher_packs.items()}
+            captured["loss_ctx_by_pack"] = dict(loss_ctx_by_pack)
+            captured["sample_locations"] = dict(sample_locations)
+            return TrainTeacherTimings()
 
         loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
-        with (
-            patch("xtuner.v1.rl.trainer.train_batch.iter_cpu_packs", side_effect=fake_iter_cpu_packs),
-            patch.object(manager, "compute_teacher_outputs_grouped", side_effect=fake_grouped),
-        ):
+        with patch.object(manager, "compute_teacher_outputs_grouped", side_effect=fake_grouped):
             manager.compute_teacher_outputs_for_batch(
-                batch=MagicMock(),
+                batch=batch,
                 pack_indices=[[0, 1]],
                 loss_ctx_by_pack=loss_ctx_by_pack,
                 build_loss_ctx=lambda pack: SimpleNamespace(pack_id=pack.indices),
-                resolve_refs=lambda _seq: None,
                 sp_mesh=None,
                 pack_max_length=6,
             )
 
+        self.assertEqual(captured["materialize_calls_before_step3"], [(0, 1)])
         self.assertEqual(captured["sample_locations"], {0: ((0, 1), 0, 2), 1: ((0, 1), 2, 5)})
         self.assertEqual(list(captured["loss_ctx_by_pack"].keys()), [(0, 1)])
-        self.assertEqual([p.sample_indices for p in captured["teacher_packs"][0]], [(1,)])
-        self.assertEqual([p.sample_indices for p in captured["teacher_packs"][1]], [(0,)])
+        materialized_0 = [entry() for entry in captured["teacher_packs"][0]]
+        materialized_1 = [entry() for entry in captured["teacher_packs"][1]]
+        self.assertEqual([p.sample_indices for p in materialized_0], [(1,)])
+        self.assertEqual([p.sample_indices for p in materialized_1], [(0,)])
+
+    def test_compute_teacher_outputs_for_batch_real_train_batch_skips_redundant_refs(self) -> None:
+        # 行为:经由真实 TrainBatch -> iter_cpu_packs -> manager -> SP split/scatter:
+        # Step 1 不解析任何 ObjectRef; Step 2 仅 composed teacher 解析 pixel_values,
+        # 纯文本 teacher 不解析 pixel_values, 两种 teacher 均不解析 rollout_routed_experts;
+        # teacher 执行后 student 再次 materialize 仍能完整解析未改动的源 refs。
+        import numpy as np
+        import ray
+
+        from xtuner.v1.rl.trainer.pack import RankPlan
+        from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_pack_refs
+
+        for mode, top_k in (("sampled_token", None), ("topk", 2)):
+            with self.subTest(mode=mode):
+                px_0 = np.full((2, 4), 1.5, dtype=np.float32)
+                px_1 = np.full((2, 4), 2.5, dtype=np.float32)
+                exp_0 = np.arange(3 * 2 * 2, dtype=np.uint16).reshape(3, 2, 2)
+                exp_1 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 1).reshape(3, 2, 2)
+                px_ref_0 = ray.ObjectRef.from_random()
+                px_ref_1 = ray.ObjectRef.from_random()
+                exp_ref_0 = ray.ObjectRef.from_random()
+                exp_ref_1 = ray.ObjectRef.from_random()
+                store: dict[Any, Any] = {
+                    px_ref_0: px_0,
+                    px_ref_1: px_1,
+                    exp_ref_0: exp_0,
+                    exp_ref_1: exp_1,
+                }
+                resolved_refs: list[Any] = []
+
+                def fake_ray_get(refs: Any) -> Any:
+                    if isinstance(refs, list):
+                        resolved_refs.extend(refs)
+                        return [store[r] for r in refs]
+                    resolved_refs.append(refs)
+                    return store[refs]
+
+                def make_state(tokens: list[int], px_ref: Any, exp_ref: Any, data_source: str) -> RolloutState:
+                    state = RolloutState(
+                        message=[],
+                        prompt_ids=tokens[:2],
+                        response_ids=tokens[2:],
+                        mm_info={"pixel_values": px_ref},
+                        extra_fields={"origin_data_source": data_source},
+                        routed_experts=exp_ref,
+                    )
+                    state.set_training_fields(
+                        input_ids=tokens,
+                        labels=[-100, -100] + tokens[2:],
+                        logprobs=None,
+                    )
+                    return state
+
+                # Sample 0 -> teacher 1 (pure text); Sample 1 -> teacher 0 (composed VLM).
+                # Each sample has 4 tokens -> shifted_labels length 3; combined pack len 6, padded to 8 (SP=2).
+                s0 = make_state([10, 11, 12, 13], px_ref_0, exp_ref_0, "text_src")
+                s1 = make_state([20, 21, 22, 23], px_ref_1, exp_ref_1, "vl_src")
+
+                teacher_cfg_0 = TrainTeacherConfig(
+                    name="vl_teacher", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig()
+                )
+                teacher_cfg_1 = TrainTeacherConfig(
+                    name="text_teacher", model_path="/tmp/t1", model_cfg=Qwen3Dense4BConfig()
+                )
+                distill_cfg = DistillationConfig(
+                    loss_config=_make_loss_config(),
+                    teachers=[teacher_cfg_0, teacher_cfg_1],
+                    data_source_teacher_map={"vl_src": "vl_teacher", "text_src": "text_teacher"},
+                )
+                adapter = DistillationTrainerAdapter(distill_cfg)
+                model_cfg = SimpleNamespace(n_routed_experts=8, num_hidden_layers=2, num_experts_per_tok=2)
+                batch = TrainBatch(
+                    [s0, s1],
+                    RankPlan(global_indices=(0, 1), steps=(((0, 1),),)),
+                    {
+                        "rollout_idx": 0,
+                        "use_3d_position_ids": False,
+                        "pack_loss_keys": [],
+                        "has_routed_experts": True,
+                    },
+                    adapter,
+                    pack_max_length=8,
+                    model_cfg=model_cfg,
+                    teacher_loss_keys=["teacher_indices"],
+                    distillation_config=distill_cfg,
+                )
+
+                seen_seq_ctx: dict[int, Any] = {}
+                sp_rank = 0
+                sp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: sp_rank)
+
+                def make_teacher(teacher_idx: int) -> Any:
+                    def _forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+                        seen_seq_ctx[teacher_idx] = seq_ctx
+                        shard_len = seq_ctx.input_ids.shape[1]
+                        base = torch.arange(shard_len, dtype=torch.float32).unsqueeze(0) + (teacher_idx + 1) * 10.0
+                        if mode == "sampled_token":
+                            return SimpleNamespace(loss=base, logits=None)
+                        topk_lp = torch.stack([base, base + 0.5], dim=-1)
+                        topk_ids = torch.stack([base.long(), base.long() + 100], dim=-1)
+                        return SimpleNamespace(loss=topk_lp, logits=topk_ids)
+
+                    return MagicMock(side_effect=_forward)
+
+                manager = self._make_grouped_manager(
+                    teachers=[make_teacher(0), make_teacher(1)],
+                    mode=mode,
+                    top_k=top_k,
+                )
+                manager._teacher_is_composed = [True, False]
+
+                def fake_sp_gather(tensor: torch.Tensor, _mesh: Any, dim: int = 1) -> torch.Tensor:
+                    # Simulate rank 0 + rank 1 shards forming length-8 global tensor.
+                    return torch.cat([tensor, tensor + 100.0], dim=dim)
+
+                def fake_sp_split(
+                    tensor: torch.Tensor, _mesh: Any, split_dim: int = 1, padding_value: Any = 0
+                ) -> torch.Tensor:
+                    chunk = tensor.shape[1] // 2
+                    return tensor.narrow(1, sp_rank * chunk, chunk).clone()
+
+                loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
+
+                def build_loss_ctx(full_pack: Any) -> Any:
+                    # Step 1 must trigger 0 ray.get calls.
+                    self.assertEqual(resolved_refs, [])
+                    return SimpleNamespace(
+                        loss_kwargs=SimpleNamespace(
+                            shifted_labels=torch.zeros((1, 4), dtype=torch.long),
+                            teacher_logprobs=None,
+                            target_token_ids=None,
+                        )
+                    )
+
+                def fake_split_for_sp(tensor: torch.Tensor, dim: int, sp_mesh: Any) -> torch.Tensor:
+                    chunk = tensor.shape[dim] // sp_mesh.size()
+                    return tensor.narrow(dim, sp_mesh.get_local_rank() * chunk, chunk).clone()
+
+                with (
+                    patch.object(ray, "get", side_effect=fake_ray_get),
+                    patch(
+                        "xtuner.v1.data_proto.sequence_context.split_for_sequence_parallel",
+                        side_effect=fake_split_for_sp,
+                    ),
+                    patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+                    patch.object(train_teacher_manager_module, "sp_gather", side_effect=fake_sp_gather),
+                    patch.object(train_teacher_manager_module, "sp_split", side_effect=fake_sp_split),
+                    patch.object(manager, "_onload_fp8_scales"),
+                    patch.object(manager, "_synchronize_device"),
+                    patch.object(manager, "_offload_to_cpu"),
+                ):
+                    manager.compute_teacher_outputs_for_batch(
+                        batch=batch,
+                        pack_indices=[[0, 1]],
+                        loss_ctx_by_pack=loss_ctx_by_pack,
+                        build_loss_ctx=build_loss_ctx,
+                        sp_mesh=sp_mesh,
+                        pack_max_length=8,
+                    )
+
+                # Only composed teacher 0's sample 1 pixel_values was resolved via ray.get.
+                self.assertEqual(resolved_refs, [px_ref_1])
+                self.assertNotIn(px_ref_0, resolved_refs)
+                self.assertNotIn(exp_ref_0, resolved_refs)
+                self.assertNotIn(exp_ref_1, resolved_refs)
+
+                # Composed teacher 0 saw resolved pixel_values and cleared routed_experts.
+                torch.testing.assert_close(seen_seq_ctx[0].pixel_values, torch.as_tensor(px_1))
+                self.assertIsNone(seen_seq_ctx[0].rollout_routed_experts)
+                # Pure-text teacher 1 saw neither pixel_values nor routed_experts.
+                self.assertIsNone(seen_seq_ctx[1].pixel_values)
+                self.assertIsNone(seen_seq_ctx[1].rollout_routed_experts)
+
+                # SP scatter populated rank 0's local shard: sample 0 (teacher 1: 20,21,22) + sample 1[0] (teacher 0: 10).
+                loss_ctx = loss_ctx_by_pack[(0, 1)]
+                expected_shard_lp = torch.tensor([[20.0, 21.0, 22.0, 10.0]])
+                if mode == "sampled_token":
+                    torch.testing.assert_close(loss_ctx.loss_kwargs.teacher_logprobs, expected_shard_lp)
+                    self.assertIsNone(loss_ctx.loss_kwargs.target_token_ids)
+                else:
+                    expected_topk_lp = torch.stack([expected_shard_lp, expected_shard_lp + 0.5], dim=-1)
+                    expected_topk_ids = torch.tensor([[[20, 120], [21, 121], [22, 122], [10, 110]]], dtype=torch.long)
+                    torch.testing.assert_close(loss_ctx.loss_kwargs.teacher_logprobs, expected_topk_lp)
+                    torch.testing.assert_close(loss_ctx.loss_kwargs.target_token_ids, expected_topk_ids)
+
+                # Student re-materialization afterwards still sees untouched source refs and resolves them cleanly.
+                resolved_refs.clear()
+                with patch.object(ray, "get", side_effect=fake_ray_get):
+                    student_pack = batch.materialize((0, 1)).full_data["seq_ctx"]
+                    self.assertEqual(student_pack.pixel_values, [px_ref_0, px_ref_1])
+                    self.assertEqual(student_pack.rollout_routed_experts[:2], [exp_ref_0, exp_ref_1])
+                    resolve_pack_refs(student_pack, model_cfg=model_cfg, pack_max_length=8)
+                torch.testing.assert_close(
+                    student_pack.pixel_values,
+                    torch.cat([torch.as_tensor(px_0), torch.as_tensor(px_1)], dim=0),
+                )
+                torch.testing.assert_close(student_pack.rollout_routed_experts[:3], torch.as_tensor(exp_0))
+                torch.testing.assert_close(student_pack.rollout_routed_experts[3:6], torch.as_tensor(exp_1))
+
+    def test_compute_teacher_outputs_for_batch_lazy_per_chunk_pixel_lifetime(self) -> None:
+        # 行为:真实 TrainBatch 多 chunk 场景下:
+        # 1. Step 1 触发 0 次 ray.get;
+        # 2. 纯文本 Teacher (is_composed=False) 对 pixel_values 与 R3 触发 0 次 ray.get;
+        # 3. 多模态 Teacher (is_composed=True) 每个 chunk 仅触发 1 次 pixel_values ray.get,
+        #    0 次 R3 ray.get, 且同一时刻 CPU 上最多仅驻留 1 个 chunk 的已解析 pixel_values;
+        # 4. scatter 输出与 eager baseline 完全一致。
+        import weakref
+
+        import numpy as np
+        import ray
+
+        from xtuner.v1.rl.trainer.pack import RankPlan
+        from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_mm_inputs
+
+        px_0 = np.full((2, 4), 1.0, dtype=np.float32)
+        px_1 = np.full((2, 4), 2.0, dtype=np.float32)
+        px_2 = np.full((2, 4), 3.0, dtype=np.float32)
+        exp_0 = np.arange(3 * 2 * 2, dtype=np.uint16).reshape(3, 2, 2)
+        exp_1 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 1).reshape(3, 2, 2)
+        exp_2 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 2).reshape(3, 2, 2)
+        px_ref_0 = ray.ObjectRef.from_random()
+        px_ref_1 = ray.ObjectRef.from_random()
+        px_ref_2 = ray.ObjectRef.from_random()
+        exp_ref_0 = ray.ObjectRef.from_random()
+        exp_ref_1 = ray.ObjectRef.from_random()
+        exp_ref_2 = ray.ObjectRef.from_random()
+        store: dict[Any, Any] = {
+            px_ref_0: px_0,
+            px_ref_1: px_1,
+            px_ref_2: px_2,
+            exp_ref_0: exp_0,
+            exp_ref_1: exp_1,
+            exp_ref_2: exp_2,
+        }
+        resolved_calls: list[list[Any]] = []
+
+        def fake_ray_get(refs: Any) -> Any:
+            if isinstance(refs, list):
+                resolved_calls.append(list(refs))
+                return [store[r] for r in refs]
+            resolved_calls.append([refs])
+            return store[refs]
+
+        def make_state(tokens: list[int], px_ref: Any, exp_ref: Any, data_source: str) -> RolloutState:
+            state = RolloutState(
+                message=[],
+                prompt_ids=tokens[:2],
+                response_ids=tokens[2:],
+                mm_info={"pixel_values": px_ref},
+                extra_fields={"origin_data_source": data_source},
+                routed_experts=exp_ref,
+            )
+            state.set_training_fields(
+                input_ids=tokens,
+                labels=[-100, -100] + tokens[2:],
+                logprobs=None,
+            )
+            return state
+
+        # Sample 0 -> text_teacher; Samples 1 & 2 -> vl_teacher.
+        # Each sample has 4 tokens -> shifted length 3; pack_max_length=5 forces LPT to
+        # place sample 1 and sample 2 into two separate logical chunks for vl_teacher.
+        s0 = make_state([10, 11, 12, 13], px_ref_0, exp_ref_0, "text_src")
+        s1 = make_state([20, 21, 22, 23], px_ref_1, exp_ref_1, "vl_src")
+        s2 = make_state([30, 31, 32, 33], px_ref_2, exp_ref_2, "vl_src")
+
+        teacher_cfg_0 = TrainTeacherConfig(name="vl_teacher", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig())
+        teacher_cfg_1 = TrainTeacherConfig(name="text_teacher", model_path="/tmp/t1", model_cfg=Qwen3Dense4BConfig())
+        distill_cfg = DistillationConfig(
+            loss_config=_make_loss_config(),
+            teachers=[teacher_cfg_0, teacher_cfg_1],
+            data_source_teacher_map={"vl_src": "vl_teacher", "text_src": "text_teacher"},
+        )
+        adapter = DistillationTrainerAdapter(distill_cfg)
+        model_cfg = SimpleNamespace(n_routed_experts=8, num_hidden_layers=2, num_experts_per_tok=2)
+        batch = TrainBatch(
+            [s0, s1, s2],
+            RankPlan(global_indices=(0, 1, 2), steps=(((0,), (1,), (2,)),)),
+            {
+                "rollout_idx": 0,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": [],
+                "has_routed_experts": True,
+            },
+            adapter,
+            pack_max_length=5,
+            model_cfg=model_cfg,
+            teacher_loss_keys=["teacher_indices"],
+            distillation_config=distill_cfg,
+        )
+
+        live_vl_pixel_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+        vl_chunk_ray_get_counts: list[int] = []
+        vl_pixel_values_seen: list[float] = []
+
+        def vl_forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+            # Previous chunk's resolved pixel_values must already be freed before this chunk runs.
+            self.assertTrue(
+                all(ref() is None for ref in live_vl_pixel_refs),
+                "More than one chunk's resolved pixel_values tensor stayed alive simultaneously",
+            )
+            self.assertIsNone(seq_ctx.rollout_routed_experts)
+            self.assertIsInstance(seq_ctx.pixel_values, torch.Tensor)
+            vl_chunk_ray_get_counts.append(len(resolved_calls))
+            vl_pixel_values_seen.append(float(seq_ctx.pixel_values[0, 0].item()))
+            live_vl_pixel_refs.append(weakref.ref(seq_ctx.pixel_values))
+            return SimpleNamespace(loss=seq_ctx.input_ids.to(torch.float32) + 100.0, logits=None)
+
+        def text_forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+            self.assertIsNone(seq_ctx.pixel_values)
+            self.assertIsNone(seq_ctx.rollout_routed_experts)
+            return SimpleNamespace(loss=seq_ctx.input_ids.to(torch.float32) + 200.0, logits=None)
+
+        class _StatelessTeacher:
+            """Callable teacher stub that does not retain call_args references."""
+
+            def __init__(self, fn: Any) -> None:
+                self._fn = fn
+
+            def to_device(self, _device: Any) -> None:
+                return None
+
+            def __call__(self, *, seq_ctx: Any, loss_ctx: Any) -> Any:
+                return self._fn(seq_ctx, loss_ctx)
+
+        manager = self._make_grouped_manager(
+            teachers=[_StatelessTeacher(vl_forward), _StatelessTeacher(text_forward)],
+            mode="sampled_token",
+        )
+        manager._teacher_is_composed = [True, False]
+
+        step1_ray_get_counts: list[int] = []
+        loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
+
+        def build_loss_ctx(full_pack: Any) -> Any:
+            step1_ray_get_counts.append(len(resolved_calls))
+            return SimpleNamespace(
+                loss_kwargs=SimpleNamespace(
+                    shifted_labels=full_pack.full_data["shifted_labels"],
+                    teacher_logprobs=None,
+                    target_token_ids=None,
+                )
+            )
+
+        with (
+            patch.object(ray, "get", side_effect=fake_ray_get),
+            patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+            patch.object(manager, "_onload_fp8_scales"),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_offload_to_cpu"),
+        ):
+            manager.compute_teacher_outputs_for_batch(
+                batch=batch,
+                pack_indices=[[0], [1], [2]],
+                loss_ctx_by_pack=loss_ctx_by_pack,
+                build_loss_ctx=build_loss_ctx,
+                sp_mesh=None,
+                pack_max_length=5,
+            )
+
+        # Step 1 triggered 0 ray.get calls.
+        self.assertEqual(step1_ray_get_counts, [0, 0, 0])
+        # Lazy per-chunk resolution: chunk 0 resolved only 1 ref before forward, chunk 1 resolved the 2nd.
+        self.assertEqual(vl_chunk_ray_get_counts, [1, 2])
+        # Total ray.get calls: 1 per multimodal chunk (2 total), 0 for text teacher, 0 for R3.
+        self.assertEqual(resolved_calls, [[px_ref_1], [px_ref_2]])
+        self.assertEqual(vl_pixel_values_seen, [2.0, 3.0])
+        # After forward finishes, no chunk's resolved pixel tensor remains alive.
+        self.assertTrue(all(ref() is None for ref in live_vl_pixel_refs))
+
+        # Verify scattered outputs match an eager concrete-pack baseline.
+        eager_loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
+        eager_packs: dict[int, list[TrainTeacherPack]] = {0: [], 1: []}
+        with patch.object(ray, "get", side_effect=fake_ray_get):
+            for idx, teacher_idx in ((0, 1), (1, 0), (2, 0)):
+                full_pack = batch.materialize((idx,))
+                eager_loss_ctx_by_pack[(idx,)] = SimpleNamespace(
+                    loss_kwargs=SimpleNamespace(
+                        shifted_labels=full_pack.full_data["shifted_labels"],
+                        teacher_logprobs=None,
+                        target_token_ids=None,
+                    )
+                )
+                seq_ctx = full_pack.full_data["seq_ctx"]
+                if teacher_idx == 0:
+                    resolve_mm_inputs(seq_ctx)
+                eager_packs[teacher_idx].append(
+                    TrainTeacherPack(
+                        seq_ctx=seq_ctx,
+                        shifted_labels=full_pack.full_data["shifted_labels"],
+                        sample_indices=full_pack.indices,
+                        sample_lengths=full_pack.lengths,
+                    )
+                )
+
+        eager_manager = self._make_grouped_manager(
+            teachers=[
+                MagicMock(
+                    side_effect=lambda seq_ctx, loss_ctx: SimpleNamespace(
+                        loss=seq_ctx.input_ids.to(torch.float32) + 100.0, logits=None
+                    )
+                ),
+                MagicMock(
+                    side_effect=lambda seq_ctx, loss_ctx: SimpleNamespace(
+                        loss=seq_ctx.input_ids.to(torch.float32) + 200.0, logits=None
+                    )
+                ),
+            ],
+            mode="sampled_token",
+        )
+        eager_manager._teacher_is_composed = [True, False]
+        with (
+            patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+            patch.object(eager_manager, "_onload_fp8_scales"),
+            patch.object(eager_manager, "_synchronize_device"),
+            patch.object(eager_manager, "_offload_to_cpu"),
+        ):
+            eager_manager.compute_teacher_outputs_grouped(
+                eager_packs,
+                eager_loss_ctx_by_pack,
+                {0: ((0,), 0, 3), 1: ((1,), 0, 3), 2: ((2,), 0, 3)},
+                sp_mesh=None,
+                pack_max_length=5,
+            )
+
+        for pack_id in ((0,), (1,), (2,)):
+            torch.testing.assert_close(
+                loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
+                eager_loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
+            )
 
 
 class TestDistillationLossMetrics(unittest.TestCase):
