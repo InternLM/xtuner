@@ -25,6 +25,24 @@ def _is_message_prefix(seg_messages: list[dict[str, Any]] | None, current_keys: 
     return current_keys[: len(seg_keys)] == seg_keys
 
 
+def _has_unrendered_committed_descendant(node: "TreeNode") -> bool:
+    """Return True if any committed multimodal descendant lacks a
+    rendered_prompt."""
+    stack = list(node.children.values())
+    while stack:
+        cur = stack.pop()
+        seg = cur.value
+        if (
+            isinstance(seg, TokenizedSegment)
+            and seg.finish_reason is not None
+            and seg.image_keys is not None
+            and seg.rendered_prompt is None
+        ):
+            return True
+        stack.extend(cur.children.values())
+    return False
+
+
 def _free_ray_refs(obj: Any):
     """Recursively free ray.ObjectRef instances trapped inside an object.
 
@@ -696,7 +714,9 @@ class RolloutTraceStore:
             segs.append(cur.value)
             cur = cur.parent
         segs.reverse()
-        prefix_expert_ready = all(s.expert_key is not None for s in segs)
+        prefix_expert_ready = all(s.expert_key is not None for s in segs) and not _has_unrendered_committed_descendant(
+            leaf
+        )
         return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
 
     def search(self, session_id: str, text: str, filter_none: bool = False):

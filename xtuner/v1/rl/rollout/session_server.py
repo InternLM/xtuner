@@ -21,6 +21,7 @@ from aiohttp import (
     TraceConfig,
     web,
 )
+from jinja2 import TemplateError
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
@@ -447,7 +448,10 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
         if isinstance(effort, str) and effort:
             opts["reasoning_effort"] = effort
         return opts
-    opts = dict(body.get("chat_template_kwargs") or {})
+    raw_kwargs = body.get("chat_template_kwargs")
+    if raw_kwargs is not None and not isinstance(raw_kwargs, dict):
+        raise _BadRequestError("chat_template_kwargs must be a JSON object")
+    opts = dict(raw_kwargs or {})
     if body.get("enable_thinking") is not None and opts.get("enable_thinking") is None:
         opts["enable_thinking"] = body["enable_thinking"]
     effort = body.get("reasoning_effort")
@@ -1057,15 +1061,20 @@ class SessionServer:
                 stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
                 if changed:
                     canonical[idx] = {**msg, "content": stripped}
+        render_options = resolve_render_options(req_body, fmt)
         try:
             rendered = self.tokenizer.apply_chat_template(
                 canonical,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 tokenize=False,
-                **resolve_render_options(req_body, fmt),
+                **render_options,
             )
-        except Exception:
+        except (TemplateError, TypeError, ValueError) as exc:
+            get_logger().warning(
+                f"Multimodal chat template render failed ({type(exc).__name__}: {exc}); "
+                "falling back without rendered prompt prefix."
+            )
             return None
         if not isinstance(rendered, str):
             return None

@@ -59,6 +59,8 @@ from xtuner.v1.rl.rollout.session_server import (
     SessionServer,
     SessionServerActor,
     _anthropic_request_to_openai,
+    _BadRequestError,
+    resolve_render_options,
 )
 from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment
 from xtuner.v1.rl.trace import get_trace_env_vars
@@ -523,6 +525,42 @@ class TestNativeMultimodalHTTPTrace:
                     assert sid not in await store.list_sessions.remote()
                 assert "no-lease" not in await store.list_sessions.remote()
                 assert "no-img-tid" not in await store.list_sessions.remote()
+
+        asyncio.run(scenario())
+
+    def test_resolve_render_options_rejects_non_dict_chat_template_kwargs(self, mm_http_actor):
+        # 行为：非 dict 的 chat_template_kwargs 在 resolve_render_options 中抛出 _BadRequestError，且在纯文本与多模态 HTTP 路径均返回 400。
+        for bad_kwargs in ("invalid", [1, 2]):
+            with pytest.raises(_BadRequestError, match="chat_template_kwargs must be a JSON object"):
+                resolve_render_options({"chat_template_kwargs": bad_kwargs}, FMT_OPENAI)
+
+        _actor, url, _backend_url, _obs_dir, handler_box = mm_http_actor
+
+        async def scenario():
+            upstream_calls = []
+
+            def handle_post(_path: str, body: dict) -> tuple[int, dict]:
+                upstream_calls.append(body)
+                return 200, {}
+
+            handler_box[0] = handle_post
+            red = image_uri("red")
+            async with ClientSession(trust_env=False) as client:
+                for idx, bad_kwargs in enumerate(("invalid", [1, 2])):
+                    mm_req = {
+                        **make_openai_request([red], session_id=f"bad-ctk-mm-{idx}"),
+                        "chat_template_kwargs": bad_kwargs,
+                    }
+                    text_req = {
+                        "session_id": f"bad-ctk-text-{idx}",
+                        "model": "test",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "chat_template_kwargs": bad_kwargs,
+                    }
+                    for payload in (mm_req, text_req):
+                        async with client.post(url + "/v1/chat/completions", json=payload) as resp:
+                            assert resp.status == 400, f"expected 400 for {payload['session_id']}, got {resp.status}"
+            assert upstream_calls == []
 
         asyncio.run(scenario())
 
@@ -1763,6 +1801,83 @@ class TestMultimodalTITO:
             assert trace["labels"] == [-100] * len(t1_prompt) + t1_out + [-100] * (
                 len(t2_prompt) - len(t1_prompt) - len(t1_out)
             )
+
+        asyncio.run(scenario())
+
+    def test_multimodal_tito_disables_incremental_r3_after_unrendered_turn(self, trace_store):
+        # 行为：Turn 1 正常渲染并落盘 MoE 路由，Turn 2 模板渲染失败（rendered_prompt=None）后仍落盘路由，
+        # Turn 3 必须禁用增量 R3（不设置 routed_experts_start_len），避免命中浅层 Turn 1 前缀而在 on_response 触发失配 500。
+        from jinja2 import TemplateError
+
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0, img1 = image_uri("red"), image_uri("blue")
+            sid = "tito-unrendered-turn2"
+
+            # Turn 1: renders OK and commits with MoE routes.
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "read", img0)
+            await server.on_request(req1, FMT_OPENAI)
+            t1_prompt = _expand_image_tokens(
+                tok.encode(
+                    tok.apply_chat_template(req1["messages"], tools=req1.get("tools"), add_generation_prompt=True)
+                ),
+                1,
+            )
+            t1_out = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, t1_prompt, t1_out, is_tool_turn=True, logprob=-0.2, route_offset=100
+            )
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("u-1", sid, 1, 5))
+
+            # Turn 2: on_request succeeds, but on_response render raises TemplateError -> rendered_prompt=None.
+            req2 = _make_tito_turn2_request(FMT_OPENAI, req1, img1)
+            w2 = await server.on_request(req2, FMT_OPENAI)
+            start2 = w2["routed_experts_start_len"]
+            t2_prompt = _expand_image_tokens(w2["input_ids"], 2)
+            t2_out = tok.encode("interim")
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI, t2_prompt, t2_out, is_tool_turn=False, logprob=-0.3, route_offset=200
+            )
+            resp2["choices"][0]["routed_experts"] = resp2["choices"][0]["routed_experts"][start2:]
+
+            orig_apply = tok.apply_chat_template
+
+            def _fail_render(*args, **kwargs):
+                raise TemplateError("simulated template failure")
+
+            tok.apply_chat_template = _fail_render  # type: ignore[method-assign]
+            try:
+                await server.on_response(
+                    resp2, FMT_OPENAI, req2, routed_experts_start_len=start2, lease=RequestLease("u-2", sid, 1, 5)
+                )
+            finally:
+                tok.apply_chat_template = orig_apply  # type: ignore[method-assign]
+
+            # Turn 3: render succeeds again; must NOT set routed_experts_start_len because Turn 2 has rendered_prompt=None.
+            req3 = {
+                **req2,
+                "messages": [
+                    *req2["messages"],
+                    {"role": "assistant", "content": "interim"},
+                    {"role": "user", "content": "finalize"},
+                ],
+            }
+            w3 = await server.on_request(req3, FMT_OPENAI)
+            assert "routed_experts_start_len" not in w3
+
+            t3_prompt = [*t2_prompt, *t2_out, *tok.encode("<|user|>finalize<|assistant|>")]
+            t3_out = tok.encode("done")
+            resp3 = _make_tito_backend_response(
+                FMT_OPENAI, t3_prompt, t3_out, is_tool_turn=False, logprob=-0.4, route_offset=300
+            )
+            await server.on_response(resp3, FMT_OPENAI, req3, lease=RequestLease("u-3", sid, 1, 5))
+
+            [trace] = await trace_store.export_session.remote(sid, ["u-1", "u-2", "u-3"], require_routed_experts=True)
+            assert trace["request_ids"] == ["u-1", "u-2", "u-3"]
+            assert trace["input_ids"] == [*t3_prompt, *t3_out]
+            routes = np.concatenate(await asyncio.gather(*trace["routed_experts"]))
+            assert len(routes) == len(trace["input_ids"])
 
         asyncio.run(scenario())
 
