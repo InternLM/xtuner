@@ -48,7 +48,7 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
         # 2. 复用 SFT 父类：runtime 生成展开后的训练 token 和媒体字段，cache 只计算长度等元信息。
         try:
             data = super().__call__(sft_item, media_root=media_root)
-        except (FileNotFoundError, UnidentifiedImageError) as error:
+        except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
             if self.state != "runtime":
                 raise
             return failed_image_rollout(

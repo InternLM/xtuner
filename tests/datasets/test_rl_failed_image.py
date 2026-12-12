@@ -83,6 +83,23 @@ def test_adapters_convert_real_local_image_errors(tmp_path, monkeypatch, cls, pa
 
 
 @pytest.mark.parametrize("cls,parent", ADAPTERS)
+def test_adapters_convert_malformed_data_uri_to_failed_rollout(monkeypatch, cls, parent):
+    from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import load_image_data_uri
+
+    bad_uri = "data:image/png;base64,not_valid_base64!!!"
+
+    def decode_uri(self, item, media_root=""):
+        self._image_path = [bad_uri]
+        load_image_data_uri(bad_uri)
+        raise AssertionError("Expected malformed data URI to fail")
+
+    monkeypatch.setattr(parent, "__call__", decode_uri)
+    state = adapter_stub(cls)(image_item(bad_uri))
+    assert state.status == Status.FAILED
+    assert "Invalid image data URI:" in state.error_msg
+
+
+@pytest.mark.parametrize("cls,parent", ADAPTERS)
 @pytest.mark.parametrize(
     "error",
     [

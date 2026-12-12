@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import httpx
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets, get_group_status
+from xtuner.v1.rl.rollout.multimodal import collapse_image_token_spans
 from xtuner.v1.rl.utils import create_task
 from xtuner.v1.rl.utils.misc import validate_image_only_rollout
 from xtuner.v1.utils import get_logger
@@ -45,10 +46,17 @@ class RolloutTeacherReplicaRouter:
 class RolloutTeacherClient:
     """Asynchronous teacher client scoped to one AgentLoop."""
 
-    def __init__(self, config: RolloutTeacherConfig, target_config: TeacherTargetConfig) -> None:
+    def __init__(
+        self,
+        config: RolloutTeacherConfig,
+        target_config: TeacherTargetConfig,
+        *,
+        image_token_id: int | None = None,
+    ) -> None:
         self.config = config
         self.target_config = target_config
         self.name = config.name
+        self.image_token_id = image_token_id
         self.backend = self._resolve_backend_from_env()
         if self.target_config.uses_topk_targets and self.backend != "lmdeploy":
             raise RuntimeError("Rollout Teacher Top-K targets currently require LMDeploy")
@@ -80,21 +88,45 @@ class RolloutTeacherClient:
             )
             image_data = state.extra_fields.get("image_data")
             expanded_prompt_len = None
+            if image_data:
+                if state.input_ids is not None:
+                    # Assembled trace samples (state.input_ids is set) already hold expanded
+                    # tokens up to scoring_start, even when Turn-0 is masked on later branches.
+                    expanded_prompt_len = len(prompt_ids)
+                elif "train_prompt_ids" in state.extra_fields:
+                    expanded_prompt_len = len(state.extra_fields["train_prompt_ids"])
+                elif self.config.enable_prefix_caching:
+                    raise ValueError(f"Teacher {self.name!r} requires train_prompt_ids when prefix caching is enabled")
             # Recompute the final prompt token so the first response token's
             # logprob remains available while the earlier prompt can be reused.
             logprob_start_len = 0
             if self.config.enable_prefix_caching:
-                if not image_data:
-                    logprob_start_len = len(prompt_ids) - 1
-                else:
-                    expanded_prompt_len = len(state.extra_fields["train_prompt_ids"])
-                    logprob_start_len = expanded_prompt_len - 1
+                logprob_start_len = (expanded_prompt_len if expanded_prompt_len is not None else len(prompt_ids)) - 1
+            wire_input_ids = None
+            if state.input_ids is not None and image_data:
+                image_token_id = state.extra_fields.get("image_token_id")
+                if image_token_id is None:
+                    image_token_id = self.image_token_id
+                if image_token_id is None:
+                    raise ValueError(f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces")
+                try:
+                    wire_input_ids = collapse_image_token_spans(
+                        prompt_ids + response_ids,
+                        image_token_id,
+                        len(image_data),
+                    )
+                except ValueError as exc:
+                    state.status = Status.FAILED
+                    state.error_msg = f"Teacher {self.name!r} multimodal wire alignment failed: {exc}"
+                    logger.warning(state.error_msg)
+                    return state
             payload = self._construct_payload(
                 prompt_ids,
                 response_ids,
                 logprob_start_len=logprob_start_len,
                 image_data=image_data,
                 image_processor_kwargs=state.extra_fields.get("image_processor_kwargs"),
+                wire_input_ids=wire_input_ids,
             )
 
             attempt_idx = 0
@@ -194,6 +226,7 @@ class RolloutTeacherClient:
         logprob_start_len: int,
         image_data: Any | None = None,
         image_processor_kwargs: dict[str, Any] | None = None,
+        wire_input_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         if self.backend == "sglang":
             payload = self._construct_sglang_payload(
@@ -209,6 +242,8 @@ class RolloutTeacherClient:
             )
         else:
             raise RuntimeError(f"Unsupported teacher backend: {self.backend}")
+        if wire_input_ids is not None:
+            payload["input_ids"] = wire_input_ids
         if image_data:
             payload["image_data"] = image_data
         if image_processor_kwargs is not None and self.backend == "lmdeploy":
@@ -481,10 +516,12 @@ class RolloutTeacherScorer:
         config: RolloutTeacherScorerConfig,
         *,
         defers_to_filter: bool,
+        image_token_id: int | None = None,
     ) -> RolloutTeacherScorer:
         """Build a scorer from its serializable configuration."""
         teacher_clients = {
-            teacher.name: RolloutTeacherClient(teacher, config.target_config) for teacher in config.teachers
+            teacher.name: RolloutTeacherClient(teacher, config.target_config, image_token_id=image_token_id)
+            for teacher in config.teachers
         }
         return cls(
             teacher_clients=teacher_clients,

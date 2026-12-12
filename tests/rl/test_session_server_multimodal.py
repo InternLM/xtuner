@@ -25,6 +25,16 @@
   - test_identical_sampled_retries_do_not_guess_ancestor_provenance
   - test_same_tokens_with_changed_image_placement_do_not_reuse
   - test_prefix_is_session_local
+- TestTrialAgentLoopMultimodal —— TrialAgentLoop 公开链路与多模态训练回放重组行为：
+  - test_trial_agent_loop_generate_sample_attaches_multimodal_training_inputs
+  - test_materialize_training_segments_handles_response_images_and_text_retry_cleanup
+  - test_materialize_rejects_missing_processor_or_per_image_span_mismatch_and_cleans_refs
+  - test_rollout_teacher_scores_single_and_multibranch_traces
+  - test_image_training_info_mutually_exclusive_mrope_and_mm_token_type_ids
+- TestMultimodalTrainingEndToEnd —— 多模态轨迹到 TrainBatch packing、resolve_pack_refs 与 CriticWorker 的训练全链路：
+  - test_materialize_train_batch_and_resolve_pack_refs_preserve_refs_and_positions
+  - test_three_turn_response_images_materialize_and_resolve_with_routes
+  - test_critic_worker_collect_values_handles_multimodal_batch_with_object_refs
 """
 
 import asyncio
@@ -36,15 +46,37 @@ import threading
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import httpx
 import numpy as np
 import pytest
 import ray
+import torch
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
+from mini_agent import SequenceLimits
 from PIL import Image
 from test_session_finish_integration import cpu_ray_and_tokenizer, get_store  # noqa: F401
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
+from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VLProcessor
+from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
+from xtuner.v1.rl.agent_loop.trial_agent_loop.multimodal import image_training_info
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, Trial, TrialConfig, TrialResult
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (
+    TrialAgentLoopConfig,
+    materialize_training_segments,
+)
+from xtuner.v1.rl.distillation import (
+    DistillationTrainerAdapter,
+    RolloutTeacherClient,
+    RolloutTeacherConfig,
+    TeacherTargetConfig,
+)
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.multimodal import (
     collapse_image_token_spans,
@@ -64,11 +96,14 @@ from xtuner.v1.rl.rollout.session_server import (
 )
 from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment
 from xtuner.v1.rl.trace import get_trace_env_vars
+from xtuner.v1.rl.trainer.critic_worker import CriticWorker
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_pack_refs
 
 
-def image_uri(color: str = "red") -> str:
+def image_uri(color: str = "red", size: tuple[int, int] = (8, 8)) -> str:
     buf = io.BytesIO()
-    Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+    Image.new("RGB", size, color).save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
@@ -377,6 +412,25 @@ class TestNativeMultimodalHTTPTrace:
                     assert part["response_model_steps"] == [7, 7, 7, 7, 7]
                     routes = np.concatenate([await ref for ref in part["routed_experts"]])
                     np.testing.assert_array_equal(routes[:, 0, 0], np.arange(len(part["input_ids"])))
+                    proc = _make_mm_processor()
+                    states = materialize_training_segments(
+                        RolloutState(message=[]), [part], score=1.0, terminal="Submitted", pack=128, processor=proc
+                    )
+                    model_cfg = SimpleNamespace(n_routed_experts=8, num_hidden_layers=1, num_experts_per_tok=1)
+                    pack_len = len(part["input_ids"]) - 1
+                    batch = _make_mm_train_batch(
+                        states,
+                        pack_max_length=pack_len,
+                        model_cfg=model_cfg,
+                        pack_loss_keys=["rollout_logprobs"],
+                    )
+                    pack = batch.materialize((0,)).full_data
+                    assert pack["seq_ctx"].input_ids.tolist() == [part["input_ids"][:-1]]
+                    assert pack["shifted_labels"].tolist() == [part["labels"][1:]]
+                    assert pack["rollout_logprobs"].tolist() == [part["logprobs"][1:]]
+                    resolve_pack_refs(pack["seq_ctx"], model_cfg=model_cfg, pack_max_length=pack_len)
+                    assert pack["seq_ctx"].pixel_values.shape == (4 * len(part["image_data"]), 3)
+                    assert pack["seq_ctx"].rollout_routed_experts.shape == (pack_len, 1, 1)
 
                 model_events = [
                     json.loads(line)
@@ -1887,6 +1941,7 @@ _REAL_GLM53_PATHS = (
     "/mnt/shared-storage-user/llmrazor-share/model/GLM-5.3-Flash-4layer",
 )
 _REAL_QWEN3_VL_PATHS = ("/mnt/shared-storage-user/llmrazor-share/model/Qwen3-VL-2B-Instruct",)
+_REAL_QWEN36_PATHS = ("/mnt/shared-storage-user/llmrazor-share/model/Qwen3.6-35B-A3B",)
 
 
 def _find_model_dir(candidates: tuple[str, ...]) -> str | None:
@@ -2258,3 +2313,1109 @@ class TestRealModelMultimodalTito:
             assert exported[0]["input_ids"] == [1, tok.IMAGE_TOKEN_ID, tok.IMAGE_TOKEN_ID, 2, 42]
 
         asyncio.run(scenario())
+
+
+class _FakeImageProcessor:
+    merge_size = 2
+
+    def __call__(self, *, images, return_tensors):
+        return {
+            "pixel_values": torch.ones((4 * len(images), 3)),
+            "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+        }
+
+
+def _fake_ray_object_store(monkeypatch) -> dict[ray.ObjectRef, object]:
+    store: dict[ray.ObjectRef, object] = {}
+
+    def put(value):
+        ref = ray.ObjectRef.from_random()
+        store[ref] = value
+        return ref
+
+    monkeypatch.setattr(ray, "put", put)
+    monkeypatch.setattr(
+        ray,
+        "get",
+        lambda refs: store[refs] if isinstance(refs, ray.ObjectRef) else [store[ref] for ref in refs],
+    )
+    return store
+
+
+def _make_mm_processor(*, use_3d: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        image_token_id=99,
+        vision_start_token_id=10 if use_3d else None,
+        video_token_id=98,
+        image_processor=_FakeImageProcessor(),
+        create_mm_token_type_ids=lambda ids: [[int(token == 99) for token in ids[0]]],
+    )
+
+
+def _make_mm_train_batch(
+    states: list[RolloutState],
+    *,
+    pack_max_length: int,
+    model_cfg: SimpleNamespace,
+    use_3d: bool = False,
+    pack_loss_keys: list[str] | None = None,
+    with_advantages: bool = True,
+) -> TrainBatch:
+    indices = tuple(range(len(states)))
+    batch = TrainBatch(
+        states,
+        RankPlan(global_indices=indices, steps=((indices,),)),
+        {
+            "rollout_idx": 0,
+            "use_3d_position_ids": use_3d,
+            "pack_loss_keys": [] if pack_loss_keys is None else pack_loss_keys,
+            "has_routed_experts": True,
+        },
+        DistillationTrainerAdapter(None),
+        pack_max_length=pack_max_length,
+        model_cfg=model_cfg,
+        teacher_loss_keys=[],
+        distillation_config=None,
+    )
+    if with_advantages:
+        batch.set_advantages([1.0] * len(states))
+    return batch
+
+
+class _SingleImageHttpTrial(Trial):
+    async def run(self) -> TrialResult:
+        req = make_openai_request([image_uri()], session_id=self.ctx.session_id)
+        async with ClientSession(trust_env=False) as client:
+            async with client.post(self.ctx.model.url + "/v1/chat/completions", json=req) as resp:
+                assert resp.status == 200, await resp.text()
+                reply = await resp.json()
+        await self.ctx.finish_session()
+        return TrialResult(score=1.0, terminal="Submitted", observed_request_ids=[reply["id"]])
+
+
+class _SingleImageHttpTrialConfig(TrialConfig):
+    def build(self, ctx) -> Trial:
+        return _SingleImageHttpTrial(self, ctx)
+
+
+@pytest.fixture(scope="module")
+def qwen_trial_processor_dir(tmp_path_factory):
+    """Build a minimal local Qwen3VLProcessor directory for TrialAgentLoop
+    multimodal tests."""
+    vocab = {
+        "<unk>": 0,
+        "<|endoftext|>": 1,
+        "<|im_start|>": 2,
+        "<|im_end|>": 3,
+        "<|vision_start|>": 4,
+        "<|vision_end|>": 5,
+        "<|image_pad|>": 6,
+        "<|video_pad|>": 7,
+        "ok": 8,
+    }
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")),
+        unk_token="<unk>",
+        eos_token="<|im_end|>",
+    )
+    proc = Qwen3VLProcessor(
+        image_processor=Qwen2VLImageProcessor(
+            patch_size=16,
+            merge_size=2,
+            min_pixels=4 * 32 * 32,
+            max_pixels=16384 * 32 * 32,
+        ),
+        tokenizer=tok,
+        video_processor=Qwen3VLVideoProcessor(patch_size=16, merge_size=2),
+    )
+    proc_dir = tmp_path_factory.mktemp("trial-qwen-proc")
+    proc.save_pretrained(proc_dir)
+    return str(proc_dir), proc.image_token_id
+
+
+class TestTrialAgentLoopMultimodal:
+    """TrialAgentLoop 公开链路与多模态训练回放重组行为。"""
+
+    def test_trial_agent_loop_generate_sample_attaches_multimodal_training_inputs(
+        self,
+        cpu_ray_and_tokenizer,  # noqa: F811
+        mm_http_actor,
+        qwen_trial_processor_dir,
+        tmp_path,
+    ):
+        # 行为：TrialAgentLoop.generate_sample 经真实 SessionServer 与 TraceStore 导出轨迹并重建像素 ref 与 3D position_ids。
+        _actor, _url, backend_url, _obs_dir, handler_box = mm_http_actor
+        proc_dir, image_token_id = qwen_trial_processor_dir
+        # 64x64 patch=16 merge=2 -> grid=(1,4,4) -> 4 个 image_pad token
+        prompt_ids = [4, *[image_token_id] * 4, 5]
+
+        def handle_post(_path: str, _body: dict) -> tuple[int, dict]:
+            routes = [[[row + 1]] for row in range(len(prompt_ids))]
+            return 200, {
+                "id": "backend-trial-1",
+                "prompt_token_ids": prompt_ids,
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                        "output_ids": [8],
+                        "output_token_logprobs": [[-0.2, 8]],
+                        "routed_experts": routes,
+                    }
+                ],
+            }
+
+        handler_box[0] = handle_post
+
+        async def scenario():
+            async with concurrent_session_actors(
+                [
+                    {
+                        "backend_url": backend_url,
+                        "model_step": 7,
+                        "options": {
+                            "enable_return_routed_experts": True,
+                            "multimodal_trace_image_token_id": image_token_id,
+                        },
+                    }
+                ],
+                cpu_ray_and_tokenizer,
+            ) as [(actor, url)]:
+                cfg = TrialAgentLoopConfig(
+                    hf_checkpoint=proc_dir,
+                    trial_cfg=_SingleImageHttpTrialConfig(),
+                    model_name="test-mm",
+                    model_url=url,
+                    work_dir=tmp_path / "loop-work",
+                    limits=SequenceLimits(context=64, pack=128, max_output=64),
+                )
+                loop = cfg.build_local(rollout_controller=actor)
+                task = TaskInput(("mm", "t1"), "read", {}).to_dict()
+                state = RolloutState(
+                    message=[],
+                    session_id=7001,
+                    rollout_id=0,
+                    extra_fields={"task": task, "image_processor_kwargs": {"max_pixels": 42}},
+                )
+                [part] = await loop.generate_sample(state)
+                assert part.status == Status.COMPLETED
+                assert part.prompt_ids == prompt_ids
+                assert part.input_ids == [*prompt_ids, 8]
+                assert "image_processor_kwargs" not in part.extra_fields
+                assert part.extra_fields["image_data"] == [image_uri()]
+                assert isinstance(part.mm_info["pixel_values"], ray.ObjectRef)
+                assert part.mm_info["image_grid_thw"].tolist() == [[1, 4, 4]]
+                assert part.position_ids.shape == (3, 1, len(prompt_ids))
+                assert part.train_meta.position_layout == "mrope_3d"
+                assert "7001" not in await get_store().list_sessions.remote()
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("qwen_positions", [False, True])
+    def test_materialize_training_segments_handles_response_images_and_text_retry_cleanup(
+        self, qwen_positions: bool, monkeypatch
+    ):
+        # 行为：materialize_training_segments 按 image_data_in_response 边界重建像素与位置并放入 Ray，纯文本重试不继承旧媒体字段。
+        store = _fake_ray_object_store(monkeypatch)
+        proc = SimpleNamespace(
+            image_token_id=99,
+            image_processor=_FakeImageProcessor(),
+            create_mm_token_type_ids=lambda ids: [[int(x == 99) for x in ids[0]]],
+        )
+        if qwen_positions:
+            proc.vision_start_token_id = 10
+            proc.video_token_id = 98
+        data = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20, 10, 99, 13],
+            "input_ids": [10, 99, 11, 20, 10, 99, 13],
+            "labels": [-100, -100, -100, 20, -100, -100, 13],
+            "logprobs": [0.0, 0.0, 0.0, -0.3, 0.0, 0.0, -0.4],
+            "routed_experts": None,
+            "response_model_steps": [2, 2, 2, 2],
+            "request_ids": ["r0", "r1"],
+            "finish_reason": "stop",
+            "image_data": [image_uri(), image_uri("blue")],
+            "image_data_in_response": True,
+        }
+        source = RolloutState(
+            message=[],
+            extra_fields={"train_prompt_ids": [10, 11], "image_processor_kwargs": {"max_pixels": 42}},
+        )
+        [part] = materialize_training_segments(
+            source, [data], score=1.0, terminal="Submitted", pack=128, processor=proc
+        )
+        ref = part.mm_info["pixel_values"]
+        assert isinstance(ref, ray.ObjectRef)
+        assert store[ref].shape == (8, 3)
+        assert part.extra_fields["image_data"] == data["image_data"]
+        assert "image_processor_kwargs" not in part.extra_fields
+        assert part.train_meta.prompt_length == len(data["prompt_ids"])
+        if qwen_positions:
+            assert "mm_token_type_ids" not in part.mm_info
+            assert part.position_ids.shape == (3, 1, len(data["input_ids"]) - 1)
+            assert part.train_meta.position_layout == "mrope_3d"
+        else:
+            assert part.mm_info["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 0, 1]]
+            assert part.position_ids is None
+            assert part.train_meta.position_layout == "1d"
+
+        # 纯文本重试分段不继承 source 上的图片元数据，也不改动 source 自身字段。
+        text_source = RolloutState(
+            message=[],
+            mm_info={"mm_token_type_ids": np.array([[0, 1, 0]])},
+            position_ids=np.zeros((3, 1, 3)),
+            extra_fields={"image_data": [image_uri()], "train_prompt_ids": [10, 99, 11]},
+        )
+        text_trace = {
+            "prompt_ids": [10, 11],
+            "response_ids": [20, 21],
+            "input_ids": [10, 11, 20, 21],
+            "labels": [-100, -100, 20, 21],
+            "logprobs": [0.0, 0.0, -0.3, -0.3],
+            "routed_experts": None,
+            "response_model_steps": [2, 2],
+            "request_ids": ["r"],
+            "finish_reason": "stop",
+        }
+        [text_part] = materialize_training_segments(
+            text_source, [text_trace], score=1.0, terminal="Submitted", pack=128
+        )
+        assert text_part.mm_info is None and text_part.position_ids is None
+        assert "image_data" not in text_part.extra_fields and "train_prompt_ids" not in text_part.extra_fields
+        assert text_source.mm_info["mm_token_type_ids"].tolist() == [[0, 1, 0]]
+
+    def test_materialize_rejects_missing_processor_or_per_image_span_mismatch_and_cleans_refs(self, monkeypatch):
+        # 行为：缺少 processor、token 总数或逐图跨度不匹配时抛错拒绝，且异常发生时释放已写入 Ray 的前置分段引用。
+        _fake_ray_object_store(monkeypatch)
+        freed_refs: list[ray.ObjectRef] = []
+        monkeypatch.setattr("xtuner.v1.rl.utils.ray_utils.free_object_refs", lambda refs: freed_refs.extend(refs))
+
+        two_image_proc = SimpleNamespace(
+            image_token_id=99,
+            image_processor=Mock(
+                merge_size=2,
+                side_effect=lambda *, images, return_tensors: {
+                    "pixel_values": torch.ones((32 if images[0].getpixel((0, 0))[0] > 128 else 16, 3)),
+                    "image_grid_thw": torch.tensor([[1, 4, 8] if images[0].getpixel((0, 0))[0] > 128 else [1, 4, 4]]),
+                },
+            ),
+        )
+        images = [image_uri(), image_uri("blue")]
+        info, positions = image_training_info(two_image_proc, images, [10, *[99] * 8, 11, *[99] * 4, 12])
+        assert info["num_img_tokens"] == [32, 16]
+        assert info["image_grid_thw"].tolist() == [[1, 4, 8], [1, 4, 4]]
+        assert positions is None
+
+        # 总数同为 12 个占位符，但两图跨度对调 (4, 8) vs (8, 4)，必须逐图拒绝。
+        with pytest.raises(ValueError, match="per-image token counts.*4, 8.*8, 4"):
+            image_training_info(two_image_proc, images, [10, *[99] * 4, 11, *[99] * 8, 12])
+
+        valid_trace = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20],
+            "input_ids": [10, 99, 11, 20],
+            "labels": [-100, -100, -100, 20],
+            "logprobs": [0.0, 0.0, 0.0, -0.3],
+            "routed_experts": None,
+            "response_model_steps": [2],
+            "request_ids": ["r0"],
+            "finish_reason": "stop",
+            "image_data": [image_uri()],
+        }
+        with pytest.raises(ValueError, match="require a multimodal HF processor"):
+            materialize_training_segments(
+                RolloutState(message=[]), [valid_trace], score=1.0, terminal="Submitted", pack=128, processor=None
+            )
+
+        bad_second_trace = {
+            **valid_trace,
+            "prompt_ids": [10, 11],
+            "input_ids": [10, 11, 20],
+            "labels": [-100, -100, 20],
+            "request_ids": ["r1"],
+        }
+        proc_ok = SimpleNamespace(image_token_id=99, image_processor=_FakeImageProcessor())
+        with pytest.raises(ValueError, match="token count"):
+            materialize_training_segments(
+                RolloutState(message=[]),
+                [valid_trace, bad_second_trace],
+                score=1.0,
+                terminal="Submitted",
+                pack=128,
+                processor=proc_ok,
+            )
+        assert len(freed_refs) == 1 and isinstance(freed_refs[0], ray.ObjectRef)
+
+    def test_materialize_early_validation_error_preserves_source_shared_mm_ref(self, monkeypatch):
+        # 行为：materialize_training_segments 在构建早期校验失败时，不得修改或误释放 source 上共享的 mm_info ObjectRef。
+        shared_ref = ray.ObjectRef.from_random()
+        freed_refs: list[ray.ObjectRef] = []
+        monkeypatch.setattr("xtuner.v1.rl.utils.ray_utils.free_object_refs", lambda refs: freed_refs.extend(refs))
+
+        source = RolloutState(
+            message=[],
+            mm_info={"pixel_values": shared_ref},
+            extra_fields={"keep": 1},
+        )
+        bad_steps_trace = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20, 21],
+            "input_ids": [10, 99, 11, 20, 21],
+            "labels": [-100, -100, -100, 20, 21],
+            "logprobs": [0.0, 0.0, 0.0, -0.3, -0.3],
+            "routed_experts": None,
+            "response_model_steps": [2],  # mismatch with len(response_ids) == 2
+            "request_ids": ["r0"],
+            "finish_reason": "stop",
+        }
+        with pytest.raises(ValueError, match="response_model_steps"):
+            materialize_training_segments(
+                source, [bad_steps_trace], score=1.0, terminal="Submitted", pack=128, processor=None
+            )
+        assert source.mm_info is not None and source.mm_info["pixel_values"] is shared_ref
+        assert freed_refs == []
+
+    def test_rollout_teacher_scores_single_and_multibranch_traces(self, monkeypatch):
+        # 行为：RolloutTeacherClient 开启前缀缓存时，同时支持单分支、首轮无监督多分支与响应含图轨迹打分；
+        # HTTP 传输层将展开图片 token 折叠为每图 1 个占位符，同时 logprob_start_len 与训练标签保持展开坐标。
+        monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+        monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+        monkeypatch.setenv("XTUNER_USE_VLLM", "0")
+        _fake_ray_object_store(monkeypatch)
+
+        class _FourTokenImageProcessor:
+            merge_size = 2
+
+            def __call__(self, *, images, return_tensors):
+                return {
+                    "pixel_values": torch.zeros((16 * len(images), 3), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 4, 4]] * len(images), dtype=torch.int64),
+                }
+
+        proc = SimpleNamespace(image_token_id=99, image_processor=_FourTokenImageProcessor())
+        img1, img2 = image_uri("red"), image_uri("blue")
+
+        # Case 1: 首轮有监督（4 个展开图片 token -> wire 折叠为 1 个）；
+        # Case 2: 首轮被祖先遮罩，第二轮才开始有监督；
+        # Case 3: 多图且响应区含工具图片（image_data_in_response=True）。
+        cases = [
+            (
+                {
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
+                    "response_ids": [20, 21],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 21],
+                    "labels": [-100, -100, -100, -100, -100, -100, 20, 21],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.3],
+                    "routed_experts": None,
+                    "response_model_steps": [2, 2],
+                    "request_ids": ["r0"],
+                    "finish_reason": "stop",
+                    "image_data": [img1],
+                },
+                [10, 99, 11, 20, 21],
+                6,
+                [20, 21],
+            ),
+            (
+                {
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
+                    "response_ids": [20, 12, 21, 22],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 12, 21, 22],
+                    "labels": [-100, -100, -100, -100, -100, -100, -100, -100, 21, 22],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, -0.3, -0.4],
+                    "routed_experts": None,
+                    "response_model_steps": [1, 2, 2, 2],
+                    "request_ids": ["r0", "r1"],
+                    "finish_reason": "stop",
+                    "image_data": [img1],
+                },
+                [10, 99, 11, 20, 12, 21, 22],
+                8,
+                [21, 22],
+            ),
+            (
+                {
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
+                    "response_ids": [20, 12, 99, 99, 99, 99, 13, 21, 22],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 12, 99, 99, 99, 99, 13, 21, 22],
+                    "labels": [-100, -100, -100, -100, -100, -100, 20, -100, -100, -100, -100, -100, -100, 21, 22],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4],
+                    "routed_experts": None,
+                    "response_model_steps": [1, 2, 2, 2, 2, 2, 2, 2, 2],
+                    "request_ids": ["r0", "r1"],
+                    "finish_reason": "stop",
+                    "image_data": [img1, img2],
+                    "image_data_in_response": True,
+                },
+                [10, 99, 11, 20, 12, 99, 13, 21, 22],
+                6,
+                [20, 12, 99, 99, 99, 99, 13, 21, 22],
+            ),
+        ]
+
+        async def score_case(trace_item, expected_wire_ids, expected_scoring_start, expected_targets):
+            [state] = materialize_training_segments(
+                RolloutState(message=[]), [trace_item], score=1.0, terminal="Submitted", pack=128, processor=proc
+            )
+
+            def respond(request):
+                payload = json.loads(request.content)
+                assert payload["input_ids"] == expected_wire_ids
+                assert payload["input_ids"].count(proc.image_token_id) == len(trace_item["image_data"])
+                assert payload["logprob_start_len"] == expected_scoring_start - 1
+                assert payload["image_data"] == trace_item["image_data"]
+                assert "mm_processor_kwargs" not in payload
+                scored_suffix = trace_item["input_ids"][expected_scoring_start:]
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta_info": {
+                            "prompt_tokens": len(trace_item["input_ids"]),
+                            "input_token_logprobs": [[-0.5 - 0.1 * i, tok] for i, tok in enumerate(scored_suffix)],
+                        }
+                    },
+                )
+
+            client = RolloutTeacherClient(
+                RolloutTeacherConfig(
+                    name="test",
+                    endpoints=["http://teacher.test"],
+                    enable_prefix_caching=True,
+                    max_retry_per_sample=0,
+                ),
+                TeacherTargetConfig(mode="sampled_token"),
+            )
+            await client.aclose()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client._client:
+                await client.compute_logprobs(state)
+            assert state.status == Status.COMPLETED, state.error_msg
+            assert state.input_ids == trace_item["input_ids"]
+            assert state.labels == trace_item["labels"]
+            assert state.teacher_targets is not None
+            assert state.teacher_targets.tokens == expected_targets
+            assert len(state.teacher_targets.logprobs) == len(trace_item["input_ids"]) - expected_scoring_start
+
+        async def run_all():
+            for trace_item, expected_wire_ids, start_idx, expected_targets in cases:
+                await score_case(trace_item, expected_wire_ids, start_idx, expected_targets)
+
+        asyncio.run(run_all())
+
+    def test_rollout_teacher_topk_length_check_no_prefix_cache_missing_token_id_and_span_failure(self, monkeypatch):
+        # 行为：关闭前缀缓存时 Top-K 仍校验展开长度；缺 image_token_id 显式报错且不发请求；span 不匹配仅标单样本 FAILED。
+        monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+        monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+        monkeypatch.setenv("XTUNER_USE_VLLM", "0")
+        img1, img2 = image_uri("red"), image_uri("blue")
+
+        async def scenario():
+            http_calls = 0
+
+            def respond_mismatch(request):
+                nonlocal http_calls
+                http_calls += 1
+                # Student expects 8 total tokens (3 prompt + 5 response), teacher reports 9 with 8 consistent rows.
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta_info": {
+                            "prompt_tokens": 9,
+                            "input_top_logprobs": [[[1, -0.1], [2, -0.9]] for _ in range(8)],
+                        }
+                    },
+                )
+
+            cfg = RolloutTeacherConfig(
+                name="test",
+                endpoints=["http://teacher.test"],
+                enable_prefix_caching=False,
+                max_retry_per_sample=0,
+            )
+            client = RolloutTeacherClient(cfg, TeacherTargetConfig(mode="topk", top_k=2))
+            await client.aclose()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond_mismatch)) as client._client:
+                # (a) enable_prefix_caching=False Top-K length mismatch rejected.
+                s_mismatch = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20, 12, 99, 13, 21],
+                    labels=[-100, -100, -100, 20, -100, -100, -100, 21],
+                    extra_fields={"image_data": [img1, img2], "image_token_id": 99},
+                )
+                await client.compute_logprobs(s_mismatch)
+                assert http_calls == 1
+                assert s_mismatch.status == Status.FAILED
+                assert "expanded prompt length mismatch" in s_mismatch.error_msg
+
+                # (b) missing image_token_id raises ValueError with 0 HTTP calls.
+                http_calls = 0
+                s_no_tok = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20],
+                    labels=[-100, -100, -100, 20],
+                    extra_fields={"image_data": [img1]},
+                )
+                with pytest.raises(ValueError, match="requires image_token_id"):
+                    await client.compute_logprobs(s_no_tok)
+                assert http_calls == 0
+
+                # (c) collapse_image_token_spans mismatch marks only that sample FAILED with 0 HTTP calls.
+                s_bad_span = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20],
+                    labels=[-100, -100, -100, 20],
+                    extra_fields={"image_data": [img1, img2], "image_token_id": 99},
+                )
+                await client.compute_logprobs(s_bad_span)
+                assert http_calls == 0
+                assert s_bad_span.status == Status.FAILED
+                assert "multimodal wire alignment failed" in s_bad_span.error_msg
+
+        asyncio.run(scenario())
+
+    def test_image_training_info_mutually_exclusive_mrope_and_mm_token_type_ids(self):
+        # 行为：vision_start_token_id 与 create_mm_token_type_ids 互斥，Qwen 仅输出 3D position_ids，GLM 仅输出 mm_token_type_ids。
+        common = {
+            "image_token_id": 99,
+            "video_token_id": 98,
+            "image_processor": _FakeImageProcessor(),
+            "create_mm_token_type_ids": lambda ids: [[int(x == 99) for x in ids[0]]],
+        }
+        qwen_proc = SimpleNamespace(vision_start_token_id=10, **common)
+        qwen_info, qwen_pos = image_training_info(qwen_proc, [image_uri()], [10, 99, 11, 20])
+        assert qwen_pos is not None and qwen_pos.shape == (3, 1, 4)
+        assert "mm_token_type_ids" not in qwen_info
+
+        glm_proc = SimpleNamespace(vision_start_token_id=None, **common)
+        glm_info, glm_pos = image_training_info(glm_proc, [image_uri()], [10, 99, 11, 20])
+        assert glm_pos is None
+        assert glm_info["mm_token_type_ids"].tolist() == [[0, 1, 0, 0]]
+
+    def test_image_training_info_handles_trailing_vision_start_hallucinated_video_and_glm_video_tag(self):
+        # 行为：模型输出尾部 <|vision_start|>、幻觉 <|vision_start|><|video_pad|> 以及 GLM 未闭合
+        # <|begin_of_video|> 均不得破坏纯图轨迹的位置编码或 mm_token_type_ids。
+        img = image_uri()
+        qwen_proc = SimpleNamespace(
+            vision_start_token_id=10,
+            image_token_id=99,
+            video_token_id=98,
+            image_processor=_FakeImageProcessor(),
+        )
+        # 1) 尾部孤立 <|vision_start|> 不越界；2) 幻觉 <|vision_start|><|video_pad|> 不触发 video_grid_thw 断言。
+        _, pos_trailing = image_training_info(qwen_proc, [img], [10, 99, 11, 20, 10])
+        assert pos_trailing is not None and pos_trailing.shape == (3, 1, 5)
+        _, pos_video_hallucination = image_training_info(qwen_proc, [img], [10, 99, 11, 10, 98, 20])
+        assert pos_video_hallucination is not None and pos_video_hallucination.shape == (3, 1, 6)
+
+        # 3) GLM 纯图轨迹即使上游 create_mm_token_type_ids 会把未闭合视频后的图片标成 2，仍严格输出 0/1。
+        def _leaky_glm_types(batch_ids):
+            out = []
+            in_video = False
+            for tok in batch_ids[0]:
+                if tok == 77:  # <|begin_of_video|>
+                    in_video = True
+                out.append(2 if (tok == 99 and in_video) else int(tok == 99))
+            return [out]
+
+        glm_proc = SimpleNamespace(
+            vision_start_token_id=None,
+            image_token_id=99,
+            image_processor=_FakeImageProcessor(),
+            create_mm_token_type_ids=_leaky_glm_types,
+        )
+        glm_info, glm_pos = image_training_info(glm_proc, [img, img], [10, 99, 77, 20, 99, 11])
+        assert glm_pos is None
+        assert glm_info["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 1, 0]]
+
+    def test_single_image_cache_byte_budget_oversized_skip_and_single_flight(self, monkeypatch):
+        # 行为：单图缓存按字节预算淘汰、跳过超限单图，并在并发冷缓存下对同一 key 单飞去重。
+        from concurrent.futures import ThreadPoolExecutor
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop import multimodal as mm_mod
+
+        class _SizedProc:
+            merge_size = 2
+
+            def __init__(self, rows: int, gate: threading.Event | None = None):
+                self.rows = rows
+                self.gate = gate
+                self.calls = 0
+                self._lock = threading.Lock()
+
+            def __call__(self, *, images, return_tensors):
+                with self._lock:
+                    self.calls += 1
+                if self.gate is not None:
+                    self.gate.wait(timeout=5)
+                return {
+                    "pixel_values": torch.zeros((self.rows, 4), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.int64),
+                }
+
+        # 每图 pv=(4,4)*4B=64B + grid=(1,3)*8B=24B -> 88B；预算 180B 最多留 2 图。
+        small_cache = mm_mod._SingleImageCache(max_bytes=180, max_entries=16)
+        monkeypatch.setattr(mm_mod, "_IMAGE_CACHE", small_cache)
+        proc = _SizedProc(rows=4)
+        u1, u2, u3 = image_uri("red"), image_uri("green"), image_uri("blue")
+        mm_mod._process_single_image_cached(proc, u1)
+        mm_mod._process_single_image_cached(proc, u2)
+        mm_mod._process_single_image_cached(proc, u3)  # 应淘汰 u1
+        assert proc.calls == 3
+        mm_mod._process_single_image_cached(proc, u2)  # 命中
+        assert proc.calls == 3
+        mm_mod._process_single_image_cached(proc, u1)  # 已淘汰，重新计算
+        assert proc.calls == 4
+
+        # 超限单图（pv=(64,4)*4B=1024B > 180B）不写入缓存。
+        big_proc = _SizedProc(rows=64)
+        mm_mod._process_single_image_cached(big_proc, u1)
+        mm_mod._process_single_image_cached(big_proc, u1)
+        assert big_proc.calls == 2
+
+        # 并发冷缓存单飞：8 线程同时请求同一未缓存图片，仅调用一次 processor。
+        started = threading.Event()
+        release = threading.Event()
+
+        class _BarrierProc(_SizedProc):
+            def __call__(self, *, images, return_tensors):
+                started.set()
+                return super().__call__(images=images, return_tensors=return_tensors)
+
+        sf_cache = mm_mod._SingleImageCache(max_bytes=1024 * 1024, max_entries=16)
+        monkeypatch.setattr(mm_mod, "_IMAGE_CACHE", sf_cache)
+        sf_proc = _BarrierProc(rows=4, gate=release)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(mm_mod._process_single_image_cached, sf_proc, u1) for _ in range(8)]
+            assert started.wait(timeout=5)
+            release.set()
+            results = [f.result(timeout=5) for f in futs]
+        assert sf_proc.calls == 1
+        assert all(r[0].shape == (4, 4) for r in results)
+
+    def test_single_image_cache_gc_reentrancy_no_deadlock_and_non_weakref_skip(self, monkeypatch):
+        # 行为：持锁期间 GC 触发 processor 终结器不死锁且在下一次持锁时清理；不可弱引用 processor 跳过缓存避免地址复用串图。
+        import gc
+        from concurrent.futures import ThreadPoolExecutor
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop import multimodal as mm_mod
+
+        cache = mm_mod._SingleImageCache(max_bytes=1024 * 1024, max_entries=16)
+        u1 = image_uri("red")
+        dummy = (np.zeros((2, 2), dtype=np.float32), np.array([[1, 2, 2]], dtype=np.int64))
+
+        class _CyclicProc:
+            def __init__(self):
+                self.self_ref = self
+
+        dead_proc = _CyclicProc()
+        dead_id = id(dead_proc)
+        cache.get_or_compute(dead_proc, u1, lambda: dummy)
+        assert dead_id in cache._finalizers
+        del dead_proc  # only reachable via reference cycle until gc.collect()
+
+        orig_inflight = mm_mod._InFlight
+
+        class _GcTriggerInFlight(orig_inflight):
+            def __init__(self) -> None:
+                gc.collect()
+                super().__init__()
+
+        monkeypatch.setattr(mm_mod, "_InFlight", _GcTriggerInFlight)
+        live_proc = _CyclicProc()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            res = pool.submit(cache.get_or_compute, live_proc, u1, lambda: dummy).result(timeout=5)
+        assert res[0].shape == (2, 2)
+        assert dead_id not in cache._finalizers
+        assert all(k[0] != dead_id for k in cache._entries)
+
+        # Non-weakrefable __slots__=() processor must bypass cache cleanly.
+        class _NoWeakRefProc:
+            __slots__ = ()
+
+        calls = 0
+
+        def _count():
+            nonlocal calls
+            calls += 1
+            return dummy
+
+        p1 = _NoWeakRefProc()
+        cache.get_or_compute(p1, u1, _count)
+        cache.get_or_compute(p1, u1, _count)
+        assert calls == 2
+        assert all(k[0] != id(p1) for k in cache._entries)
+
+    def test_image_training_info_caches_per_image_across_turns(self):
+        # 行为：多轮轨迹重复携带历史图片时，单图 LRU 缓存仅对新增图片调用 image_processor，且拼接输出与全量计算一致。
+        class _ColorImageProcessor:
+            merge_size = 2
+
+            def __init__(self):
+                self.batch_sizes: list[int] = []
+
+            def __call__(self, *, images, return_tensors):
+                self.batch_sizes.append(len(images))
+                pvs = [torch.full((4, 3), float(img.getpixel((0, 0))[0])) for img in images]
+                return {
+                    "pixel_values": torch.cat(pvs, dim=0),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+                }
+
+        img_red, img_blue = image_uri("red"), image_uri("blue")
+        cached_proc = SimpleNamespace(image_token_id=99, image_processor=_ColorImageProcessor())
+        info_t1, _ = image_training_info(cached_proc, [img_red], [10, 99, 11])
+        info_t2, _ = image_training_info(cached_proc, [img_red, img_blue], [10, 99, 11, 99, 12])
+        info_t3, _ = image_training_info(cached_proc, [img_red, img_blue], [10, 99, 11, 99, 12])
+        assert cached_proc.image_processor.batch_sizes == [1, 1]
+        assert info_t1["pixel_values"].shape == (4, 3)
+
+        fresh_proc = SimpleNamespace(image_token_id=99, image_processor=_ColorImageProcessor())
+        expected, _ = image_training_info(fresh_proc, [img_red, img_blue], [10, 99, 11, 99, 12])
+        np.testing.assert_array_equal(info_t2["pixel_values"], expected["pixel_values"])
+        np.testing.assert_array_equal(info_t2["image_grid_thw"], expected["image_grid_thw"])
+        np.testing.assert_array_equal(info_t3["pixel_values"], expected["pixel_values"])
+
+    @pytest.mark.parametrize("build_raises", [False, True])
+    def test_cancel_during_to_thread_settlement_waits_and_discards_owned_segments(
+        self, build_raises, monkeypatch, tmp_path
+    ):
+        # 行为：多模态 _build_rollout_states 在 to_thread 中执行时若外层被取消，须等线程完成后接管并清理分段再释放会话。
+        import threading
+
+        from mini_agent import SequenceLimits
+
+        from xtuner.v1.data_proto.rl_data import SampleParams
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput, TrialResult
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import TrialAgentLoop
+
+        started = threading.Event()
+        release = threading.Event()
+        events: list[str] = []
+        built_segment = RolloutState(message=[])
+
+        async def fake_execute_trial(*args, **kwargs):
+            return TrialResult(score=1.0, terminal="Submitted")
+
+        monkeypatch.setattr(
+            "xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop.execute_trial", fake_execute_trial
+        )
+        monkeypatch.setattr(
+            "xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop._discard_training_segments",
+            lambda segs: events.append(f"discard:{len(segs)}"),
+        )
+
+        loop = TrialAgentLoop.__new__(TrialAgentLoop)
+        loop._admission = None
+        loop._semaphore = asyncio.Semaphore(1)
+        loop.sample_params = SampleParams()
+        loop.rollout_ctl = None
+        loop.processor = None
+        loop.judger = None
+        loop.config = SimpleNamespace(
+            trial_cfg=SimpleNamespace(harness="dummy"),
+            model_url="http://127.0.0.1:8000",
+            model_name="m",
+            model_template={},
+            model_api_key_file=None,
+            limits=SequenceLimits(context=128, pack=128, max_output=32),
+            budgets=Budgets(),
+            work_dir=tmp_path,
+            mode="train",
+            dispatch_mode="local",
+            trial_cpus=1,
+            fail_fast=False,
+            rate_limit_backoff_s=0.0,
+            timeout_reward=0.0,
+            observability=None,
+        )
+
+        async def fake_export(*args, **kwargs):
+            return [{"image_data": [image_uri("red")], "prompt_ids": [1, 2], "input_ids": [1, 2, 3]}]
+
+        async def fake_release(*args, **kwargs):
+            events.append("release")
+
+        def slow_build(*args, **kwargs):
+            started.set()
+            release.wait(timeout=5.0)
+            events.append("build_done")
+            if build_raises:
+                raise RuntimeError("boom")
+            return [built_segment]
+
+        loop._export_trace_session = fake_export
+        loop._release_trace_session = fake_release
+        loop._build_rollout_states = slow_build
+
+        async def scenario():
+            task_dict = TaskInput(("mm", "t1"), "read", {}).to_dict()
+            state = RolloutState(message=[], session_id=7002, rollout_id=0, extra_fields={"task": task_dict})
+            task = asyncio.create_task(loop.generate_sample(state))
+            while not started.is_set() and not task.done():
+                await asyncio.sleep(0.01)
+            if task.done():
+                await task
+            task.cancel()
+            await asyncio.sleep(0.05)
+            # Release must NOT have happened while thread is still running.
+            assert events == []
+            release.set()
+            if build_raises:
+                with pytest.raises(BaseExceptionGroup) as exc_info:
+                    await task
+                types = {type(e) for e in exc_info.value.exceptions}
+                assert types == {asyncio.CancelledError, RuntimeError}
+                assert events == ["build_done", "release", "discard:0"]
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert events == ["build_done", "release", "discard:1"]
+
+        asyncio.run(scenario())
+
+    def test_qwen_missing_vision_start_token_rejected(self):
+        # 行为：Qwen 分支缺少 vision_start_token_id 时必须报错，不能静默退化为线性位置编码。
+        proc = SimpleNamespace(
+            image_token_id=99,
+            video_token_id=98,
+            vision_start_token_id=10,
+            image_processor=_FakeImageProcessor(),
+        )
+        with pytest.raises(ValueError, match="vision-start boundary"):
+            image_training_info(proc, [image_uri("red")], [11, 99, 12])
+
+    @pytest.mark.parametrize("model_kind", ["glm53", "qwen3_vl", "qwen36"])
+    def test_real_processor_cold_warm_cache_equivalence_and_glm_mm_token_type_ids(self, model_kind, monkeypatch):
+        # 行为：真实 GLM-5.3-Flash / Qwen3-VL / Qwen3.6 processor 冷热缓存与直接批处理逐元素等价，Qwen 验证非线性 3D MRoPE。
+        paths = {"glm53": _REAL_GLM53_PATHS, "qwen3_vl": _REAL_QWEN3_VL_PATHS, "qwen36": _REAL_QWEN36_PATHS}[
+            model_kind
+        ]
+        model_dir = _find_model_dir(paths)
+        if model_dir is None:
+            pytest.skip(f"{model_kind} processor not available locally")
+        from contextlib import closing
+
+        from PIL.ImageOps import exif_transpose
+
+        from transformers import AutoProcessor
+        from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import load_image_data_uri
+        from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.multimodal import _process_single_image_cached
+
+        proc = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+        _process_single_image_cached.cache_clear()
+        imgs = [image_uri("red"), image_uri("green", size=(64, 32)), image_uri("red")]
+
+        # Reference uncached batch call.
+        pil_imgs = []
+        for uri in imgs:
+            with closing(load_image_data_uri(uri)) as src:
+                pil_imgs.append(exif_transpose(src))
+        ref_media = proc.image_processor(images=pil_imgs, return_tensors="pt")
+        ref_pv = ref_media["pixel_values"].detach().cpu().numpy()
+        ref_grid = ref_media["image_grid_thw"].detach().cpu().numpy()
+        merge = proc.image_processor.merge_size**2
+        per_img_tokens = (ref_grid.prod(axis=-1) // merge).tolist()
+        vision_start = getattr(proc, "vision_start_token_id", None)
+        vision_end = getattr(proc, "vision_end_token_id", None)
+        input_ids: list[int] = [10]
+        for cnt in per_img_tokens:
+            if vision_start is not None:
+                input_ids.append(vision_start)
+            input_ids.extend([proc.image_token_id] * cnt)
+            if vision_end is not None:
+                input_ids.append(vision_end)
+            input_ids.append(11)
+
+        cold_info, cold_pos = image_training_info(proc, imgs, input_ids)
+        warm_info, warm_pos = image_training_info(proc, imgs, input_ids)
+        np.testing.assert_array_equal(cold_info["pixel_values"], ref_pv)
+        np.testing.assert_array_equal(cold_info["image_grid_thw"], ref_grid)
+        np.testing.assert_array_equal(warm_info["pixel_values"], ref_pv)
+        np.testing.assert_array_equal(warm_info["image_grid_thw"], ref_grid)
+        if model_kind != "glm53":
+            assert cold_pos is not None and warm_pos is not None
+            ref_pos = get_rope_index_3(
+                torch.tensor([input_ids]),
+                image_grid_thw=torch.as_tensor(ref_grid),
+                spatial_merge_size=proc.image_processor.merge_size,
+                image_token_id=proc.image_token_id,
+                video_token_id=proc.video_token_id,
+                vision_start_token_id=vision_start,
+            ).numpy()
+            np.testing.assert_array_equal(cold_pos, ref_pos)
+            np.testing.assert_array_equal(warm_pos, ref_pos)
+            assert not np.array_equal(cold_pos[1], cold_pos[2])
+        else:
+            assert "mm_token_type_ids" in cold_info
+            np.testing.assert_array_equal(cold_info["mm_token_type_ids"], warm_info["mm_token_type_ids"])
+            # materialize_training_segments produces matching GLM mm_token_type_ids.
+            _fake_ray_object_store(monkeypatch)
+            src = RolloutState(
+                message=[],
+                mm_info=dict(cold_info),
+                position_ids=None,
+                extra_fields={"train_prompt_ids": list(input_ids), "image_data": list(imgs)},
+            )
+            trace = {
+                "prompt_ids": list(input_ids),
+                "response_ids": [20],
+                "input_ids": [*input_ids, 20],
+                "labels": [-100] * len(input_ids) + [20],
+                "logprobs": [0.0] * len(input_ids) + [-0.2],
+                "routed_experts": None,
+                "response_model_steps": [1],
+                "request_ids": ["r0"],
+                "finish_reason": "stop",
+                "image_data": list(imgs),
+            }
+            [reused] = materialize_training_segments(
+                src, [trace], score=1.0, terminal="Submitted", pack=4096, processor=proc
+            )
+            np.testing.assert_array_equal(reused.mm_info["mm_token_type_ids"], cold_info["mm_token_type_ids"])
+
+
+class _InputValueCritic(CriticWorker):
+    def __init__(self) -> None:
+        self.sp_mesh = SimpleNamespace(size=lambda: 1)
+        self.device = torch.device("cpu")
+        self.config = SimpleNamespace(offload_rollout_routed_experts=False)
+        self.engine = SimpleNamespace(_maybe_precompute_float8_dynamic_scale_for_fsdp=lambda: None)
+        self._collect_warmed_up = True
+        self.seen_contexts: list = []
+
+    def forward_only(self, seq_ctx):
+        self.seen_contexts.append(seq_ctx)
+        return seq_ctx.input_ids.float().unsqueeze(-1)
+
+
+class TestMultimodalTrainingEndToEnd:
+    """多模态轨迹经 TrainBatch packing、resolve_pack_refs 与 CriticWorker 采集 values
+    的训练侧端到端行为。"""
+
+    @pytest.mark.parametrize("use_3d", [False, True])
+    def test_materialize_train_batch_and_resolve_pack_refs_preserve_refs_and_positions(
+        self, use_3d: bool, monkeypatch
+    ):
+        # 行为：materialize_training_segments 到 TrainBatch.materialize 与 resolve_pack_refs 保持源 ref 不变，并正确拼接像素、模态标记、3D 位置与路由专家（含尾 padding）。
+        store = _fake_ray_object_store(monkeypatch)
+        proc = _make_mm_processor(use_3d=use_3d)
+        routes = np.arange(6, dtype=np.uint16).reshape(-1, 1, 1)
+        data = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20, 21, 22],
+            "input_ids": [10, 99, 11, 20, 21, 22],
+            "labels": [-100, -100, -100, 20, 21, 22],
+            "logprobs": [0.0, 0.0, 0.0, -0.3, -0.3, -0.3],
+            "routed_experts": [ray.put(routes)],
+            "response_model_steps": [2, 2, 2],
+            "request_ids": ["r"],
+            "finish_reason": "stop",
+            "image_data": [image_uri()],
+        }
+        parts = materialize_training_segments(
+            RolloutState(message=[]), [data], score=1.0, terminal="Submitted", pack=128, processor=proc
+        )
+        pixel_ref = parts[0].mm_info["pixel_values"]
+        assert isinstance(pixel_ref, ray.ObjectRef)
+        model_cfg = SimpleNamespace(n_routed_experts=8, num_hidden_layers=1, num_experts_per_tok=1)
+        batch = _make_mm_train_batch(
+            [parts[0], parts[0]],
+            pack_max_length=12,
+            model_cfg=model_cfg,
+            use_3d=use_3d,
+            pack_loss_keys=["rollout_logprobs"],
+        )
+
+        for _ in range(2):
+            packed = batch.materialize((0, 1))
+            seq_ctx = packed.full_data["seq_ctx"]
+            assert seq_ctx.pixel_values == [pixel_ref, pixel_ref]
+            if use_3d:
+                assert seq_ctx.mm_token_type_ids is None
+            else:
+                assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
+            resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=12)
+            torch.testing.assert_close(seq_ctx.pixel_values, torch.from_numpy(store[pixel_ref]).repeat(2, 1))
+            assert seq_ctx.rollout_routed_experts.shape == (12, 1, 1)
+            assert seq_ctx.rollout_routed_experts[:10, 0, 0].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+            if use_3d:
+                assert seq_ctx.position_ids.shape == (3, 1, 12)
+
+    def test_three_turn_response_images_materialize_and_resolve_with_routes(self, monkeypatch):
+        # 行为：包含后缀图片的多轮轨迹在 TrainBatch 与 resolve_pack_refs 后保留 prompt 与 response 的多图像素与路由张量。
+        _fake_ray_object_store(monkeypatch)
+        prompt0 = [10, 99, 11]
+        prompt2 = [10, 99, 11, 20, 12, 99, 13, 21, 14]
+        trace = {
+            "prompt_ids": prompt0,
+            "response_ids": [20, 12, 99, 13, 21, 14, 22],
+            "input_ids": [*prompt2, 22],
+            "labels": [-100] * len(prompt0) + [20, -100, -100, -100, 21, -100, 22],
+            "logprobs": [0.0] * len(prompt0) + [-0.25, 0.0, 0.0, 0.0, -0.25, 0.0, -0.25],
+            "routed_experts": [ray.put(np.arange(len(prompt2) + 1, dtype=np.uint16).reshape(-1, 1, 1) + 10)],
+            "response_model_steps": [1, 2, 2, 2, 2, 3, 3],
+            "request_ids": ["r0", "r1", "r2"],
+            "finish_reason": "stop",
+            "image_data": [image_uri(), image_uri("blue")],
+            "image_data_in_response": True,
+        }
+        states = materialize_training_segments(
+            RolloutState(message=[]),
+            [trace],
+            score=1.0,
+            terminal="Submitted",
+            pack=128,
+            processor=_make_mm_processor(),
+        )
+        model_cfg = SimpleNamespace(n_routed_experts=32, num_hidden_layers=1, num_experts_per_tok=1)
+        batch = _make_mm_train_batch(states, pack_max_length=len(prompt2), model_cfg=model_cfg)
+        seq_ctx = batch.materialize((0,)).full_data["seq_ctx"]
+        resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=len(prompt2))
+        assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 1, 0, 0, 0]]
+        assert seq_ctx.pixel_values.shape == (8, 3)
+        assert seq_ctx.rollout_routed_experts.ravel().tolist() == list(range(11, 11 + len(prompt2)))
+
+    @pytest.mark.parametrize("use_3d", [False, True])
+    def test_critic_worker_collect_values_handles_multimodal_batch_with_object_refs(self, use_3d: bool, monkeypatch):
+        # 行为：CriticWorker._resolve_refs 与 collect_values 解析多模态像素 ref、保留模态/位置标记并丢弃 rollout_routed_experts 后采集完整 value 行。
+        store = _fake_ray_object_store(monkeypatch)
+        proc = _make_mm_processor(use_3d=use_3d)
+        routes = np.arange(5, dtype=np.uint16).reshape(-1, 1, 1)
+        data = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20, 21],
+            "input_ids": [10, 99, 11, 20, 21],
+            "labels": [-100, -100, -100, 20, 21],
+            "logprobs": [0.0, 0.0, 0.0, -0.3, -0.3],
+            "routed_experts": [ray.put(routes)],
+            "response_model_steps": [1, 1],
+            "request_ids": ["r0"],
+            "finish_reason": "stop",
+            "image_data": [image_uri()],
+        }
+        [state] = materialize_training_segments(
+            RolloutState(message=[]), [data], score=1.0, terminal="Submitted", pack=128, processor=proc
+        )
+        pixel_ref = state.mm_info["pixel_values"]
+        model_cfg = SimpleNamespace(n_routed_experts=8, num_hidden_layers=1, num_experts_per_tok=1)
+        batch = _make_mm_train_batch(
+            [state],
+            pack_max_length=6,
+            model_cfg=model_cfg,
+            use_3d=use_3d,
+            with_advantages=False,
+        )
+        critic = _InputValueCritic()
+        proto = critic.collect_values(batch, return_values=True)
+        assert proto is not None
+        assert len(critic.seen_contexts) == 1
+        seen_seq = critic.seen_contexts[0]
+        torch.testing.assert_close(seen_seq.pixel_values, torch.from_numpy(store[pixel_ref]))
+        if use_3d:
+            assert seen_seq.mm_token_type_ids is None
+            assert seen_seq.position_ids.shape == (3, 1, 6)
+        else:
+            assert seen_seq.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0]]
+        assert seen_seq.rollout_routed_experts is None
+        assert [row.tolist() for row in proto.chunk()] == [[10.0, 99.0, 11.0, 20.0]]

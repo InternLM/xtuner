@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from mini_agent.protocol import SamplingParams
@@ -49,10 +49,13 @@ from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
 from .error_handling import record_production_exception
+from .multimodal import attach_trace_multimodal_inputs
 from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
+    image_data: NotRequired[list[str]]
+    image_data_in_response: NotRequired[bool]
     input_ids: list[int]
     labels: list[int]
     logprobs: list[float]
@@ -202,9 +205,32 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     # Record its original score before training conversion can fail.
                     record_execution_result(execution_outcome)
                     exported = await self._export_trace_session(execution_outcome, ctx, trace_session)
-                    training_result = self._build_rollout_states(
-                        rollout_state, execution_outcome, ctx, exported, trace_session.stats
-                    )
+                    if isinstance(exported, list) and any(item.get("image_data") for item in exported):
+                        build_task: asyncio.Future[Any] = asyncio.create_task(
+                            asyncio.to_thread(
+                                self._build_rollout_states,
+                                rollout_state,
+                                execution_outcome,
+                                ctx,
+                                exported,
+                                trace_session.stats,
+                            )
+                        )
+                        outcome, deferred_cancel = await finish_owned(build_task)
+                        if isinstance(outcome, BaseException):
+                            if deferred_cancel is not None:
+                                raise BaseExceptionGroup(
+                                    "training settlement failed during cancellation",
+                                    [deferred_cancel, outcome],
+                                )
+                            raise outcome
+                        training_result = outcome
+                        if deferred_cancel is not None:
+                            raise deferred_cancel
+                    else:
+                        training_result = self._build_rollout_states(
+                            rollout_state, execution_outcome, ctx, exported, trace_session.stats
+                        )
                 finally:
                     # A completed list owns its R3 refs before this first release
                     # await; conversion still owns any list it has not returned.
@@ -398,6 +424,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     terminal=terminal,
                     pack=self.config.limits.pack,
                     timeout_failure=timeout_failure,
+                    processor=self.processor,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -562,6 +589,7 @@ def materialize_training_segments(
     terminal: TrialTerminal,
     pack: int,
     timeout_failure: Failure | None = None,
+    processor: Any = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
@@ -578,10 +606,14 @@ def materialize_training_segments(
     try:
         for index, item in enumerate(exported):
             part = source.model_copy(deep=False)
+            part.mm_info = None
+            part.position_ids = None
+            part.routed_experts = None
+            part.routed_experts_shared = False
+            part.extra_fields = dict(source.extra_fields)
             # Register before attaching refs and validating fields: both the
             # current half-built part and previous parts belong to this scope.
             segments.append(part)
-            part.extra_fields = dict(source.extra_fields)
             part.routed_experts_shared = True
             part.routed_experts = item["routed_experts"]
             part.status = Status.COMPLETED
@@ -600,6 +632,7 @@ def materialize_training_segments(
             if timeout_failure is not None:
                 part.finish_reason = "timeout"
                 part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
+            attach_trace_multimodal_inputs(part, item, processor)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens

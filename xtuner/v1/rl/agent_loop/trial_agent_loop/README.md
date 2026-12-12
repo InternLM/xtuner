@@ -214,6 +214,8 @@ flowchart LR
     F --> G["真实轨迹交接、按SID准入"]
 ```
 
+原生图片轨迹保留后端实际 token；训练回放同时校验 image token 总数及每张图连续 span 的长度与 HF grid 推导的占位数一致，总数相同但逐图错位也必须拒绝。公开回归见 `tests/rl/test_session_server_multimodal.py`。
+
 SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入Trie。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 
 `TrialAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：训练成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。评测模式返回单个轻量结果，每个SID只记录一次真实执行成绩。
