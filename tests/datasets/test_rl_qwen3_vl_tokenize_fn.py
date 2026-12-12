@@ -24,7 +24,8 @@ from xtuner.v1.datasets.rl_tokenize_fn.qwen3_vl_tokenize_fn import RLQwen3VLToke
 
 @pytest.fixture(scope="module")
 def qwen_processor_env(tmp_path_factory):
-    """Build a self-contained local Qwen3VLProcessor directory without mocking parent tokenization."""
+    """Build a self-contained local Qwen3VLProcessor directory without mocking
+    parent tokenization."""
     root = tmp_path_factory.mktemp("qwen3-vl-proc")
     vocab = {
         "<unk>": 0,
@@ -90,9 +91,7 @@ def _text_item(words: int = 8) -> dict:
 
 
 def _image_item(images: list[str], text: str = "hello") -> dict:
-    content: list[dict] = [
-        {"type": "image_url", "image_url": {"url": path, "image_wh": [64, 64]}} for path in images
-    ]
+    content: list[dict] = [{"type": "image_url", "image_url": {"url": path, "image_wh": [64, 64]}} for path in images]
     placeholders = " ".join(["<IMG_CONTEXT>"] * len(images))
     content.append({"type": "text", "text": f"{placeholders} {text}"})
     return {"prompt": [{"role": "user", "content": content}], "data_source": "vl"}

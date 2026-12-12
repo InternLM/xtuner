@@ -117,8 +117,9 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
 
 
 def put_to_ray(data: RolloutState) -> RolloutState:
-    """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object store."""
-    if hasattr(data, "mm_info") and data.mm_info is not None:
+    """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object
+    store."""
+    if data.mm_info is not None:
         for name in MM_PIXEL_FIELDS:
             value = data.mm_info.get(name, None)
             if value is not None and not isinstance(value, ray.ObjectRef):

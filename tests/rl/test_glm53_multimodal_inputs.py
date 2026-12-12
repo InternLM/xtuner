@@ -1,4 +1,5 @@
-"""GLM53 RL media must survive sampler, packing, materialization, and teacher construction."""
+"""GLM53 RL media must survive sampler, packing, materialization, and teacher
+construction."""
 
 import asyncio
 from types import SimpleNamespace

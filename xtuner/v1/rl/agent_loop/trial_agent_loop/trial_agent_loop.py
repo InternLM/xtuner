@@ -202,9 +202,32 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     # Record its original score before training conversion can fail.
                     record_execution_result(execution_outcome)
                     exported = await self._export_trace_session(execution_outcome, ctx, trace_session)
-                    training_result = self._build_rollout_states(
-                        rollout_state, execution_outcome, ctx, exported, trace_session.stats
-                    )
+                    if isinstance(exported, list) and any(item.get("image_data") for item in exported):
+                        build_task: asyncio.Future[Any] = asyncio.create_task(
+                            asyncio.to_thread(
+                                self._build_rollout_states,
+                                rollout_state,
+                                execution_outcome,
+                                ctx,
+                                exported,
+                                trace_session.stats,
+                            )
+                        )
+                        outcome, deferred_cancel = await finish_owned(build_task)
+                        if isinstance(outcome, BaseException):
+                            if deferred_cancel is not None:
+                                raise BaseExceptionGroup(
+                                    "training settlement failed during cancellation",
+                                    [deferred_cancel, outcome],
+                                )
+                            raise outcome
+                        training_result = outcome
+                        if deferred_cancel is not None:
+                            raise deferred_cancel
+                    else:
+                        training_result = self._build_rollout_states(
+                            rollout_state, execution_outcome, ctx, exported, trace_session.stats
+                        )
                 finally:
                     # A completed list owns its R3 refs before this first release
                     # await; conversion still owns any list it has not returned.
