@@ -11,6 +11,8 @@
 | CLI、模板、worker wire | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试 |
 | 诊断、统计与增量产物 | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py` |
 
+只读挂载按平台区分：DBox 用 `SandboxVolume(host_path="@project|@shared|@user", sub_path=...)`；HBox 只接受 `SandboxVolume(host_path="gpfs://gpfs1|gpfs2/<真实路径>")`，客户端把 `sub_path` 拼进 `host.path` 且请求体不发 `subPath`（HBox 会静默忽略该字段），路径须先 `resolve()` 掉 symlink。
+
 创建和命令不重放；取消等待原任务收尾；工具停止、模型结算后才投放私有验证材料；真实 token/logprob/版本/路由不能用重建文本替代。内部不一致必须暴露，合法0分与基础设施失败分别处理。
 
 运行 `.dev_scripts/check_agent_boundaries.py` 检查导入边界；共享协议用现有 `python -S` 测试验证。测试走公开 API 和真实项目路径，仅替换外部依赖。必要说明与测试保存在本仓库，独立设计仓库仅补充历史。

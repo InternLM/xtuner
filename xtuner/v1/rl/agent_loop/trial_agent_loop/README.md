@@ -131,6 +131,15 @@ flowchart LR
 - OpenSandbox明确创建429仍返回`RESOURCE_RATE_LIMITED`、无分数并沿用占槽退避，保留至多2048字符的服务端响应正文用于区分配额或限流原因；不重放创建、不把它误报为未知创建。正文缺失的历史429保留原因未知，不能用后来的配额快照反推具体维度。
 - HBox直连接口使用`backend="opensandbox"`、`platform="hbox"`、`command_mode="native"`，endpoint为`https://h.pjlab.org.cn/brainbox`。平台适配只在XTuner客户端内完成，不修改OpenSandbox SDK：控制面附加项目查询参数，代理面使用服务端SAT且不附加project，状态由`status.state`归一化；资源使用`resources`、TTL转为`lifecycleMinutes`。默认`platform="dbox"`保留原连接行为。真实HBox已验证文件往返、原生命令非零退出与日志、SWE私有评分和删除。
 - HBox返回的裸`PodIP:port`业务地址使用HTTP，不继承控制面的HTTPS；显式协议、带路径的代理地址和DBox行为保留。真实Gym双沙箱复现确认仅改scheme即可使原setup成功；公开地址契约见`test_service_endpoint.py`。
+- **HBox 与 DBox 只读挂载**：`MountInstall` 经 `collect_create_volumes` 转成一个只读 `SandboxVolume`，两个平台写法与路径约束不同：
+
+| 平台 | `MountInstall` / `SandboxVolume` 写法                                        | 路径约束                                                                         |
+| ---- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| DBox | `source="@project"`/`"@shared"`/`"@user"`，可加 `sub_path="..."`             | AFS 相对路径；`subPath` 随请求体下发                                             |
+| HBox | `source="gpfs://gpfs1/<path>"` 或 `"gpfs://gpfs2/<path>"`，`sub_path` 可留空 | 仅 GPFS 真实规范路径；客户端把 `sub_path` 拼进 `host.path`，请求体不含 `subPath` |
+
+- HBox 不识别 `@project` 和裸本地路径；本地 GPFS 目录要先映射成 `gpfs://gpfs1|gpfs2/...` 并 `resolve()` 掉中间 symlink，否则服务端 `mkdir` 报 `file exists` 导致创建失败。
+- `sub_path` 不得为绝对路径或包含 `..`；HBox 会静默忽略 `subPath` 并挂载整个父目录，因此拼接进 `host.path` 是唯一可靠写法。两平台的卷都只读，`check_path` 在容器内用 `test -e` 探测挂载是否生效。
 - 时间参数统一为秒数。父端拥有 Attempt 总超时；阶段拥有者用一次外层超时覆盖启动、轮询与收集。创建交接和全部并发删除共用一次 cleanup 预算，连接关闭另限 2 秒。记录未确认删除的 ID 与未拿到 ID 的创建操作，平台 TTL 提供最终回收。
 - `Budgets.model_request` 控制 worker 单次模型 HTTP 的总等待，包含换权期间的准入等待和后端生成；未指定时沿用 `request`。长训练批次应覆盖这两个服务端预算之和，平台命令、文件和状态 RPC 继续使用 `request`。公开真实 worker/Bridge/SessionServer 回归见 `test_model_pause_budget.py`。
 - **跨权重更新停顿的预算 Sizing**：启用 `cross_weight_update_rollout` 时，训练期间推理引擎整体暂停（如 MOPD 双 Teacher 单步训练可达 40–60 分钟），而 `model_request`、`agent`、`attempt`、`sandbox_ttl` 仍在计时。配置 `Budgets` 必须把跨步训练间隔算进去：`model_request >= cross_weight_update_rollout.wait_timeout`（避免停顿期间客户端流式空闲超时被误判为 `MODEL_REQUEST_FAILED`）；`agent`/`attempt`/`sandbox_ttl` 覆盖「推理 + 停顿 + 验分」；单题 `agent.timeout_sec` 只向上抬高 agent 下限，不得压低全局 `Budgets.agent` 的停顿底线。

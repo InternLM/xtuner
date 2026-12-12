@@ -444,6 +444,27 @@ class OpenSandboxClient:
         return resp.content if resp.is_success else Failure("DOWNLOAD_FAILED", "download", str(resp.status_code))
 
 
+def _hbox_volume_payload(volume: SandboxVolume) -> JsonObject:
+    """HBox 只支持 `gpfs://gpfs1|gpfs2/...` 只读卷，且会静默忽略 `subPath`。
+
+    HBox 服务端直接按 `host.path` mkdir/挂载：`@project`、裸本地路径或中间经过
+    symlink 的路径都会失败，调用方必须传入真实规范路径。`sub_path` 不能作为独立
+    字段下发，这里拼进 `host.path`，请求体因此不含 `subPath`。
+    """
+    host_path = volume.host_path.strip()
+    if not host_path.startswith("gpfs://"):
+        raise ValueError(
+            f"HBox volumes require a gpfs:// host_path (gpfs://gpfs1/... or gpfs://gpfs2/...), got {host_path!r}; "
+            "@project and bare local paths are unsupported"
+        )
+    sub_path = (volume.sub_path or "").strip()
+    if sub_path:
+        if sub_path.startswith("/") or ".." in sub_path.split("/"):
+            raise ValueError(f"HBox volume sub_path must be relative without '..': {sub_path!r}")
+        host_path = f"{host_path.rstrip('/')}/{sub_path.strip('/')}"
+    return {"host": {"path": host_path}, "mountPath": volume.mount_path, "readOnly": volume.read_only}
+
+
 class HBoxClient(OpenSandboxClient):
     """HBox's OpenSandbox API: explicit project, nested state and server SAT.
 
@@ -493,24 +514,20 @@ class HBoxClient(OpenSandboxClient):
         volumes: Sequence[SandboxVolume] = (),
         on_status: Callable[[int], None] | None = None,
     ) -> tuple[str, str] | Failure:
+        payload: JsonObject = {
+            **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
+            "image": {"uri": image},
+            "entrypoint": ["sleep", "inf"],
+            "resources": _format_k8s_resources(resources),
+            "lifecycleMinutes": ceil(ttl / 60),
+            "ratio": 1,
+            "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
+            "env": {"EXECD_ACCESS_TOKEN": token},
+            "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+        }
         if volumes:
-            raise ValueError("hbox does not support sandbox volumes")
-        response = await self._req(
-            "POST",
-            "/v1/sandboxes",
-            timeout=timeout,
-            json_body={
-                **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
-                "image": {"uri": image},
-                "entrypoint": ["sleep", "inf"],
-                "resources": _format_k8s_resources(resources),
-                "lifecycleMinutes": ceil(ttl / 60),
-                "ratio": 1,
-                "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
-                "env": {"EXECD_ACCESS_TOKEN": token},
-                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
-            },
-        )
+            payload["volumes"] = [_hbox_volume_payload(volume) for volume in volumes]
+        response = await self._req("POST", "/v1/sandboxes", timeout=timeout, json_body=payload)
         if isinstance(response, Failure):
             return Failure("CREATE_FAILED", "create", f"{op_id}: {response.code}/{response.phase}: {response.detail}")
         if on_status is not None:

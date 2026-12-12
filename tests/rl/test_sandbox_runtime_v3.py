@@ -140,6 +140,201 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
     asyncio.run(scenario())
 
 
+def test_hbox_create_sends_gpfs_read_only_volumes(tmp_path):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxVolume
+
+    async def scenario():
+        creates = []
+
+        async def platform(req):
+            assert req.query["project"] == "hbox-project"
+            assert req.method == "POST" and req.path == "/v1/sandboxes"
+            creates.append(await req.json())
+            return web.json_response({"id": "hbox-vol", "accessToken": "sat"}, status=202)
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            client = HBoxClient(
+                SandboxRuntimeConfig(
+                    platform="hbox",
+                    endpoint=url,
+                    project="hbox-project",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "attempt-1",
+            )
+            try:
+                created = await client.create(
+                    image="swe-image",
+                    ports=(),
+                    resources=ResourceSpec(cpus=2, memory_mb=8192),
+                    ttl=60,
+                    token="execd-token",
+                    op_id="op-vol",
+                    timeout=2,
+                    volumes=(
+                        SandboxVolume(
+                            mount_path="/opt/mini-agent-runtime",
+                            host_path="gpfs://gpfs1/llmrazor-share/runtime",
+                        ),
+                        SandboxVolume(
+                            mount_path="/opt/checkpoints",
+                            host_path="gpfs://gpfs2/models/",
+                            sub_path="checkpoints/2026/",
+                        ),
+                    ),
+                )
+            finally:
+                await client.aclose()
+        assert created == ("hbox-vol", "")
+        assert creates[0]["volumes"] == [
+            {
+                "host": {"path": "gpfs://gpfs1/llmrazor-share/runtime"},
+                "mountPath": "/opt/mini-agent-runtime",
+                "readOnly": True,
+            },
+            {
+                "host": {"path": "gpfs://gpfs2/models/checkpoints/2026"},
+                "mountPath": "/opt/checkpoints",
+                "readOnly": True,
+            },
+        ]
+        assert all("subPath" not in volume for volume in creates[0]["volumes"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("host_path", "sub_path", "match"),
+    [
+        ("@project", None, "gpfs://"),
+        ("/mnt/shared-storage-user/zhaopenghao/runtime", None, "gpfs://"),
+        ("gpfs://gpfs1/runtime", "../escape", "sub_path"),
+        ("gpfs://gpfs1/runtime", "/absolute", "sub_path"),
+    ],
+)
+def test_hbox_create_rejects_unsupported_volumes(tmp_path, host_path, sub_path, match):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxVolume
+
+    async def scenario():
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        client = HBoxClient(
+            SandboxRuntimeConfig(
+                platform="hbox",
+                endpoint="http://127.0.0.1:9",
+                project="hbox-project",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            ),
+            "attempt-1",
+        )
+        try:
+            with pytest.raises(ValueError, match=match):
+                await client.create(
+                    image="swe-image",
+                    ports=(),
+                    resources=ResourceSpec(cpus=2, memory_mb=8192),
+                    ttl=60,
+                    token="execd-token",
+                    op_id="op-bad-volume",
+                    timeout=2,
+                    volumes=(SandboxVolume(mount_path="/opt/runtime", host_path=host_path, sub_path=sub_path),),
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_hbox_runtime_acquires_harness_mount_and_checks_it(tmp_path):
+    from mini_agent import MountInstall
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        creates, commands, deleted = [], [], []
+
+        async def platform(req):
+            if "/proxy/" in req.path:
+                assert req.headers["X-Sandbox-Access-Token"] == "sat"
+            if req.path == "/v1/sandboxes":
+                creates.append(await req.json())
+                return web.json_response(
+                    {"id": "hbox-mount", "status": {"state": "Pending"}, "accessToken": "sat"}, status=202
+                )
+            if req.method == "DELETE":
+                deleted.append("hbox-mount")
+                return web.Response(status=204)
+            if req.path == "/v1/sandboxes/hbox-mount":
+                return web.Response(status=404) if deleted else web.json_response({"status": {"state": "Running"}})
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.path.endswith("/command"):
+                commands.append(await req.json())
+                return web.Response(
+                    text="\n".join(
+                        json.dumps(event)
+                        for event in (
+                            {"type": "stdout", "text": ""},
+                            {"type": "execution_complete"},
+                        )
+                    )
+                )
+            raise AssertionError(req.path)
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        harness = HarnessSpec(
+            "mini_swe",
+            install=(
+                MountInstall(
+                    mount_path="/opt/mini-agent-runtime",
+                    source="gpfs://gpfs1/llmrazor-share/runtime",
+                    read_only=True,
+                    check_path="/opt/mini-agent-runtime/pr.md",
+                ),
+            ),
+        )
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                SandboxRuntimeConfig(
+                    platform="hbox",
+                    endpoint=url,
+                    project="hbox-project",
+                    credential_file=str(key),
+                    harness=harness,
+                    tool_env={},
+                ),
+                context(tmp_path, attempt=3, cleanup=2),
+                ResourceSpec(cpus=2, memory_mb=8192),
+            ) as runtime:
+                handle = await runtime.acquire("main", image="swe-image", include_harness_mounts=True)
+                assert isinstance(handle, ResourceHandle)
+                assert await runtime.install_harness(handle, stage="before_agent") is None
+        assert deleted == ["hbox-mount"]
+        assert creates[0]["volumes"] == [
+            {
+                "host": {"path": "gpfs://gpfs1/llmrazor-share/runtime"},
+                "mountPath": "/opt/mini-agent-runtime",
+                "readOnly": True,
+            }
+        ]
+        assert commands == [
+            {
+                "command": "test -e /opt/mini-agent-runtime/pr.md",
+                "cwd": "/",
+                "timeout": 30000,
+            }
+        ]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("sat_present", [False, True])
 def test_hbox_failed_or_missing_sat_keeps_known_id_for_cleanup(tmp_path, sat_present):
     from mini_agent import Failure
