@@ -365,6 +365,8 @@ class SandboxRuntime:
     async def _bootstrap_compose_and_policy(
         self, handle: ResourceHandle, entry: _CreateEntry
     ) -> ResourceHandle | Failure:
+        if entry.spec.compose is None and entry.spec.post_start_network_policy is None:
+            return handle
         assert isinstance(self.outer_client, OpenSandboxClient)
         if entry.spec.compose is not None:
             target = await start_compose_stack(

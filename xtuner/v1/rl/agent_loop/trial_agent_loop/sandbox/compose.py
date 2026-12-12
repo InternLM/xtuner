@@ -74,13 +74,6 @@ async def start_compose_stack(
     return await _resolve_and_probe_main(client, outer, target, spec)
 
 
-async def _ensure_log_dirs(client: OpenSandboxClient, outer: ResourceHandle) -> Failure | None:
-    command = (
-        "mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 777 /logs/agent /logs/verifier /logs/artifacts"
-    )
-    return await _exec_ok(client, outer, command, code="COMPOSE_LOG_DIR_FAILED", timeout=15.0)
-
-
 async def ensure_dockerd_ready(
     client: OpenSandboxClient,
     outer: ResourceHandle,
@@ -111,40 +104,11 @@ async def ensure_dockerd_ready(
     return Failure("DOCKERD_NOT_READY", "compose", detail)
 
 
-async def kill_inner_pgid(
-    client: OpenSandboxClient | EnvGatewayClient,
-    outer: ResourceHandle,
-    target: ComposeTarget,
-    pgid_file: str,
-    *,
-    timeout: float = 10.0,
-) -> Failure | None:
-    script = (
-        f"[ ! -f {shlex.quote(pgid_file)} ] && exit 0; pgid=$(cat {shlex.quote(pgid_file)}); "
-        "kill -TERM -- -$pgid 2>/dev/null || true; "
-        "for i in $(seq 1 20); do kill -0 -- -$pgid 2>/dev/null || exit 0; sleep 0.1; done; "
-        "kill -KILL -- -$pgid 2>/dev/null || true; "
-        "for j in $(seq 1 10); do kill -0 -- -$pgid 2>/dev/null || exit 0; sleep 0.1; done; exit 1"
+async def _ensure_log_dirs(client: OpenSandboxClient, outer: ResourceHandle) -> Failure | None:
+    command = (
+        "mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 777 /logs/agent /logs/verifier /logs/artifacts"
     )
-    result = await client.exec(outer, wrap_inner_exec(target, script, cwd="/tmp"), cwd="/", timeout=timeout)
-    if isinstance(result, Failure):
-        return result
-    return None if result.return_code == 0 else Failure("STOP_UNCONFIRMED", "stop", "inner pgid alive")
-
-
-async def stop_compose_stack_best_effort(
-    client: OpenSandboxClient, outer: ResourceHandle, target: ComposeTarget, *, timeout: float = 15.0
-) -> None:
-    try:
-        async with asyncio.timeout(timeout):
-            await client.exec(
-                outer,
-                shlex.join([*compose_prefix(target), "down", "-v", "--remove-orphans"]),
-                cwd=target.project_dir,
-                timeout=timeout,
-            )
-    except TimeoutError:
-        return
+    return await _exec_ok(client, outer, command, code="COMPOSE_LOG_DIR_FAILED", timeout=15.0)
 
 
 async def _stage_compose_context(
@@ -435,6 +399,47 @@ def _read_registry_credentials(path: str | None) -> tuple[str, str]:
     return stored_username, stored_password
 
 
+async def kill_inner_pgid(
+    client: OpenSandboxClient | EnvGatewayClient,
+    outer: ResourceHandle,
+    target: ComposeTarget,
+    pgid_file: str,
+    *,
+    timeout: float = 10.0,
+) -> Failure | None:
+    # dash 不认 `kill -- -PGID`；且容器 PID 1（如 sleep infinity）不回收孤儿，leader 死后会以
+    # 僵尸留在组内使 `kill -0` 始终成功，因此按 /proc 扫描并忽略 Z 状态才代表真实存活。
+    script = (
+        f"[ ! -f {shlex.quote(pgid_file)} ] && exit 0; pgid=$(cat {shlex.quote(pgid_file)}); "
+        "alive() { kill -0 -$pgid 2>/dev/null || return 1; "
+        'for f in /proc/[0-9]*/stat; do l=$(cat "$f" 2>/dev/null); [ -n "$l" ] || continue; '
+        'l=${l##*\') \'}; set -- $l; [ "$3" = "$pgid" ] && [ "$1" != Z ] && return 0; done; return 1; }; '
+        "kill -TERM -$pgid 2>/dev/null || true; "
+        "for i in $(seq 1 20); do alive || exit 0; sleep 0.1; done; "
+        "kill -KILL -$pgid 2>/dev/null || true; "
+        "for j in $(seq 1 10); do alive || exit 0; sleep 0.1; done; exit 1"
+    )
+    result = await client.exec(outer, wrap_inner_exec(target, script, cwd="/tmp"), cwd="/", timeout=timeout)
+    if isinstance(result, Failure):
+        return result
+    return None if result.return_code == 0 else Failure("STOP_UNCONFIRMED", "stop", "inner pgid alive")
+
+
+async def stop_compose_stack_best_effort(
+    client: OpenSandboxClient, outer: ResourceHandle, target: ComposeTarget, *, timeout: float = 15.0
+) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            await client.exec(
+                outer,
+                shlex.join([*compose_prefix(target), "down", "-v", "--remove-orphans"]),
+                cwd=target.project_dir,
+                timeout=timeout,
+            )
+    except TimeoutError:
+        return
+
+
 # ---------------------------------------------------------------------------
 # Section 2: ComposeAwareClient two-hop proxy and artifact transfer
 # ---------------------------------------------------------------------------
@@ -527,14 +532,14 @@ class ComposeAwareClient:
         if isinstance(cid, Failure):
             return cid
         inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
-        snap = await self.exec(
-            handle,
-            f"tar -czf {shlex.quote(inner_tar)} -C {shlex.quote(source)} .",
-            cwd="/",
-            timeout=timeout,
-            service=service,
-        )
         try:
+            snap = await self.exec(
+                handle,
+                f"tar -czf {shlex.quote(inner_tar)} -C {shlex.quote(source)} .",
+                cwd="/",
+                timeout=timeout,
+                service=service,
+            )
             if isinstance(snap, Failure):
                 return snap
             if snap.return_code != 0:

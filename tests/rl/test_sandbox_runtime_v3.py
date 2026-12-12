@@ -1578,6 +1578,50 @@ def test_create_time_network_policy_and_ready_budget(tmp_path, platform, status)
     asyncio.run(scenario())
 
 
+def test_env_gateway_acquire_returns_handle_after_create_and_wait_ready(tmp_path):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        creates, deleted = [], []
+
+        async def platform(req):
+            if req.method == "POST" and req.path == "/envs":
+                creates.append(await req.json())
+                return web.json_response({"env": {"env_id": "gw-main", "url": f"{url}/gw-main?token=gw-token"}})
+            if req.method == "GET" and req.path == "/envs/gw-main":
+                return web.json_response({"status": "ready"})
+            if req.method == "GET" and req.path == "/gw-main/health":
+                assert req.query["token"] == "gw-token"
+                return web.json_response({"ok": True})
+            if req.method == "DELETE" and req.path == "/envs/gw-main":
+                deleted.append("gw-main")
+                return web.json_response({"ok": True})
+            raise AssertionError(f"{req.method} {req.path}")
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                SandboxRuntimeConfig(
+                    backend="env_gateway",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                context(tmp_path),
+                ResourceSpec(cpus=1),
+            ) as rt:
+                handle = await rt.acquire("main", image="lean")
+                assert isinstance(handle, ResourceHandle)
+                assert handle.id == "gw-main" and handle.url.endswith("/gw-main?token=gw-token")
+        assert len(creates) == 1
+        assert deleted == ["gw-main"]
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
 def test_unsupported_policy_backend_fails_without_a_post(tmp_path):
     async def scenario():
         calls = []

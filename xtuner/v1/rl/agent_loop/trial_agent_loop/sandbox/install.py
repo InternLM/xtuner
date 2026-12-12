@@ -103,6 +103,22 @@ async def _check_mount(client: Any, handle: Any, step: ma.MountInstall) -> Failu
     return None if checked.return_code == 0 else Failure("HARNESS_MOUNT_MISSING", "install", step.check_path)
 
 
+# ArchiveInstall needs the remote path for unpacking; implement it in a dedicated helper so the
+# upload return contract (Failure | None) stays untouched.
+async def install_archive(client: Any, handle: Any, step: ma.ArchiveInstall, *, timeout: float) -> Failure | None:
+    remote = f"/tmp/xt-install-{uuid4().hex}.tar"
+    uploaded = await client.upload(handle, remote, Path(step.source).read_bytes(), timeout=timeout)
+    if isinstance(uploaded, Failure):
+        return uploaded
+    chmod = " && chmod -R a+rX " + shlex.quote(step.dest) if step.world_readable else ""
+    command = (
+        f"mkdir -p {shlex.quote(step.dest)} && "
+        f"tar --no-same-owner -xf {shlex.quote(remote)} -C {shlex.quote(step.dest)}"
+        f"{chmod} && rm -f {shlex.quote(remote)}"
+    )
+    return await _exec_ok(client, handle, command, timeout=timeout, code="HARNESS_INSTALL_FAILED")
+
+
 async def _install_file(client: Any, handle: Any, step: ma.FileInstall, *, timeout: float) -> Failure | None:
     uploaded = await client.upload(handle, step.dest, Path(step.source).read_bytes(), timeout=timeout)
     if isinstance(uploaded, Failure):
@@ -185,19 +201,3 @@ async def _exec_ok(
         if result.return_code == 0
         else Failure(code, "install", f"rc={result.return_code}: {result.stderr[-1500:]}")
     )
-
-
-# ArchiveInstall needs the remote path for unpacking; implement it in a dedicated helper so the
-# upload return contract (Failure | None) stays untouched.
-async def install_archive(client: Any, handle: Any, step: ma.ArchiveInstall, *, timeout: float) -> Failure | None:
-    remote = f"/tmp/xt-install-{uuid4().hex}.tar"
-    uploaded = await client.upload(handle, remote, Path(step.source).read_bytes(), timeout=timeout)
-    if isinstance(uploaded, Failure):
-        return uploaded
-    chmod = " && chmod -R a+rX " + shlex.quote(step.dest) if step.world_readable else ""
-    command = (
-        f"mkdir -p {shlex.quote(step.dest)} && "
-        f"tar --no-same-owner -xf {shlex.quote(remote)} -C {shlex.quote(step.dest)}"
-        f"{chmod} && rm -f {shlex.quote(remote)}"
-    )
-    return await _exec_ok(client, handle, command, timeout=timeout, code="HARNESS_INSTALL_FAILED")

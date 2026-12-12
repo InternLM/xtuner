@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shlex
+import signal
 import subprocess
 import tarfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from mini_agent import Failure
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox import compose as compose_mod
@@ -111,6 +115,78 @@ def test_capture_and_restore_dir_use_service_container_and_clean_temporary_files
         assert any(command.startswith("rm -f /tmp/xt-art-out-") for command in commands)
 
     asyncio.run(scenario())
+
+
+def test_capture_dir_still_removes_inner_tar_when_snapshot_is_cancelled():
+    class CancelledTarInner(FakeInner):
+        async def exec(self, handle, command, *, cwd=None, timeout=None):
+            if "tar -czf" in command:
+                self.calls.append(("exec", command))
+                raise asyncio.CancelledError()
+            return await super().exec(handle, command, cwd=cwd, timeout=timeout)
+
+    async def scenario():
+        inner = CancelledTarInner()
+        client = ComposeAwareClient(inner)
+        with pytest.raises(asyncio.CancelledError):
+            await client.capture_artifact(_handle(), {"kind": "dir", "source": "/workspace"}, timeout=5.0)
+        commands = [call[1] for call in inner.calls if call[0] == "exec"]
+        assert any("rm -f /tmp/xt-art-in-" in command for command in commands)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        "/bin/sh",
+        # Ubuntu/Debian 容器的 /bin/sh 是 dash；本机 /bin/sh 可能被改成 bash，因此显式再测 dash。
+        pytest.param(
+            "/usr/bin/dash",
+            marks=pytest.mark.skipif(not Path("/usr/bin/dash").exists(), reason="dash not installed"),
+        ),
+    ],
+)
+def test_kill_inner_pgid_script_kills_setsid_group_under_posix_shell(tmp_path, shell):
+    pgid_file = tmp_path / "worker.pgid"
+    child = subprocess.Popen(
+        [shell, "-c", f"printf '%s' $$ > {shlex.quote(str(pgid_file))}; exec sleep 60"],
+        start_new_session=True,
+    )
+    # 宿主机测试进程是直接父进程：必须及时 reap，否则僵尸进程让 `kill -0` 一直成功。
+    reaper = threading.Thread(target=child.wait)
+    reaper.start()
+    shells: list[subprocess.CompletedProcess] = []
+
+    class RealShellClient:
+        async def exec(self, handle, command, *, cwd=None, timeout=None):
+            body = shlex.split(command)[-1]
+            completed = subprocess.run(
+                [shell, "-c", body], capture_output=True, text=True, timeout=timeout or 10
+            )
+            shells.append(completed)
+            return _result(completed.returncode, completed.stdout, completed.stderr)
+
+    async def scenario():
+        return await compose_mod.kill_inner_pgid(RealShellClient(), _handle(), _target(), str(pgid_file))
+
+    try:
+        deadline = time.monotonic() + 5
+        while not pgid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        pgid = int(pgid_file.read_text())
+        assert os.getpgid(child.pid) == pgid
+        assert asyncio.run(scenario()) is None
+        assert "Illegal number" not in shells[0].stderr
+        reaper.join(timeout=5)
+        assert child.returncode == -signal.SIGTERM
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        reaper.join(timeout=5)
 
 
 def test_capture_file_honours_secondary_service():

@@ -133,53 +133,6 @@ class SandboxTrial(Trial, Generic[OptsT]):
             return sandbox_runtime.cleanup_failure
         return outcome
 
-    async def _use(self, name, rt, *, include_harness_mounts=False):
-        # 同名资源沿用首次创建和准备回执，因此不重发 POST 或 setup。
-        if name in self._opened:
-            return self._opened[name]
-        box = self._spec.sandboxes[name]
-        handle = await rt.acquire(
-            name,
-            image=box["image"],
-            ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
-            resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
-            network_policy=box.get("network_policy"),
-            post_start_network_policy=box.get("post_start_network_policy"),
-            runtime_class_name=box.get("runtime_class_name"),
-            volumes=tuple(SandboxVolume(**volume) for volume in box.get("volumes") or ()),
-            compose=box.get("compose"),
-            include_harness_mounts=include_harness_mounts,
-        )
-        if isinstance(handle, Failure):
-            return handle
-        if isinstance(err := await rt.apply_package_mirror(handle), Failure):
-            return err
-        if include_harness_mounts:
-            if isinstance(err := await rt.install_harness(handle, stage="before_prepare"), Failure):
-                return err
-        ws = None
-        if name in self._spec.prepare:
-            prep = self._spec.prepare[name]
-            ws = await rt.prepare(
-                handle,
-                workspace=prep["workspace"],
-                setup=prep.get("setup"),
-                public_bundle=prep.get("public_bundle"),
-                services=self._services,
-            )
-            if isinstance(ws, Failure):
-                return ws
-        self._opened[name] = (handle, ws)
-        return self._opened[name]
-
-    def _prepare_spec(self, task: TaskInput) -> TaskSpec:
-        spec = self._spec = TaskSpec.model_validate(task.data)
-        spec.validate_references(self.cfg.runtime.backend, self.ctx.model.url)
-        spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.runtime.require_clean_exit)
-        self._opened: dict[str, tuple[ResourceHandle, PreparedWorkspace | None]] = {}
-        self._services: dict[str, str] = {}
-        return spec
-
     async def run_task(self, task: TaskInput, sandbox_runtime: SandboxRuntime) -> TrialResult | Failure:
         if self._decode_grade is None:
             raise ValueError("Default SandboxTrial.run_task requires decode_grade")
@@ -200,6 +153,14 @@ class SandboxTrial(Trial, Generic[OptsT]):
         return TrialResult(
             score=score, terminal=agent.report.terminal, observed_request_ids=agent.report.observed_request_ids
         )
+
+    def _prepare_spec(self, task: TaskInput) -> TaskSpec:
+        spec = self._spec = TaskSpec.model_validate(task.data)
+        spec.validate_references(self.cfg.runtime.backend, self.ctx.model.url)
+        spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.runtime.require_clean_exit)
+        self._opened: dict[str, tuple[ResourceHandle, PreparedWorkspace | None]] = {}
+        self._services: dict[str, str] = {}
+        return spec
 
     async def _start_services(self, spec: TaskSpec, rt: SandboxRuntime) -> Failure | None:
         agent_name = spec.run_agent["sandbox"]
@@ -286,6 +247,45 @@ class SandboxTrial(Trial, Generic[OptsT]):
                 if isinstance(failure := await rt.release(name), Failure):
                     return failure
         return evidence
+
+    async def _use(self, name, rt, *, include_harness_mounts=False):
+        # 同名资源沿用首次创建和准备回执，因此不重发 POST 或 setup。
+        if name in self._opened:
+            return self._opened[name]
+        box = self._spec.sandboxes[name]
+        handle = await rt.acquire(
+            name,
+            image=box["image"],
+            ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
+            resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
+            network_policy=box.get("network_policy"),
+            post_start_network_policy=box.get("post_start_network_policy"),
+            runtime_class_name=box.get("runtime_class_name"),
+            volumes=tuple(SandboxVolume(**volume) for volume in box.get("volumes") or ()),
+            compose=box.get("compose"),
+            include_harness_mounts=include_harness_mounts,
+        )
+        if isinstance(handle, Failure):
+            return handle
+        if isinstance(err := await rt.apply_package_mirror(handle), Failure):
+            return err
+        if include_harness_mounts:
+            if isinstance(err := await rt.install_harness(handle, stage="before_prepare"), Failure):
+                return err
+        ws = None
+        if name in self._spec.prepare:
+            prep = self._spec.prepare[name]
+            ws = await rt.prepare(
+                handle,
+                workspace=prep["workspace"],
+                setup=prep.get("setup"),
+                public_bundle=prep.get("public_bundle"),
+                services=self._services,
+            )
+            if isinstance(ws, Failure):
+                return ws
+        self._opened[name] = (handle, ws)
+        return self._opened[name]
 
 
 class TaskSpec(BaseModel, Generic[OptsT]):
