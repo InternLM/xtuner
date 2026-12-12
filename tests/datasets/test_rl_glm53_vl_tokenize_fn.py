@@ -4,7 +4,7 @@ import copy
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -148,3 +148,139 @@ class TestRLGlm53VLTokenize:
         fn.set_state("runtime")
         with pytest.raises(ValueError, match="exceeds max_length"):
             fn(item)
+
+    def test_rl_tokenize_calls_render_base_once_and_matches_baseline(self, tokenizer, tmp_path: Path) -> None:
+        from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig
+
+        image_path = tmp_path / "img.png"
+        Image.new("RGB", (112, 112), (10, 20, 30)).save(image_path)
+        frames = tmp_path / "frames"
+        frames.mkdir()
+        for i in range(4):
+            Image.new("RGB", (112, 112), (i * 30, 20, 50)).save(frames / f"{i:08d}.jpg")
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_weather",
+                    "description": "Get weather for a city",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        samples = [
+            {
+                "prompt": [{"role": "user", "content": [{"type": "text", "text": "First text prompt."}]}],
+                "data_source": "text",
+            },
+            {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": {"url": image_path.name, "image_wh": [112, 112]}},
+                            {"type": "text", "text": "Second image prompt."},
+                        ],
+                    }
+                ],
+                "data_source": "vl",
+            },
+            {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video",
+                                "video": {
+                                    "url": "frames/",
+                                    "image_wh": [112, 112],
+                                    "origin_video_length": 4,
+                                    "origin_fps": 2.0,
+                                },
+                            },
+                            {"type": "text", "text": "Third video prompt."},
+                        ],
+                    }
+                ],
+                "data_source": "vl",
+            },
+            {
+                "prompt": {
+                    "messages": [
+                        {"role": "user", "content": "Check Shanghai weather."},
+                        {"role": "assistant", "content": "Let me look it up."},
+                        {"role": "user", "content": "Thanks, also check Beijing."},
+                    ],
+                    "tools": tools,
+                },
+                "data_source": "tool",
+            },
+        ]
+
+        model_path = os.environ["GLM_5_3_FLASH_PATH"]
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=model_path).build(tokenizer)
+        baseline = Glm53VLTokenizeFnConfig(processor_path=model_path, add_generation_prompt=True).build(tokenizer)
+        baseline.set_state("runtime")
+
+        seen_raw_prompts: list[str] = []
+        for item in samples:
+            # Interleave cache -> runtime on the same instance to ensure no stale raw_prompt capture leaks.
+            fn.set_state("cache")
+            cached = fn(item, media_root=str(tmp_path))
+
+            fn.set_state("runtime")
+            with patch.object(fn, "_render_base", wraps=fn._render_base) as spy:
+                state = fn(item, media_root=str(tmp_path))
+            assert spy.call_count == 1
+
+            # Independent baseline via parent SFT tokenizer on a fresh copy.
+            prompt_copy = copy.deepcopy(item["prompt"])
+            sft_item = (
+                {"messages": prompt_copy["messages"], "tools": prompt_copy.get("tools")}
+                if isinstance(prompt_copy, dict)
+                else {"messages": prompt_copy, "tools": item.get("tools")}
+            )
+            expected_raw, _ = baseline._render_base(copy.deepcopy(sft_item))
+            expected_sft = baseline(copy.deepcopy(sft_item), media_root=str(tmp_path))
+
+            assert state.extra_fields["raw_prompt"] == expected_raw
+            assert state.prompt_ids == tokenizer.encode(expected_raw, add_special_tokens=False)
+            assert state.extra_fields["train_prompt_ids"] == expected_sft["input_ids"]
+            assert state.num_tokens == cached["num_tokens"] == expected_sft["num_tokens"]
+            seen_raw_prompts.append(state.extra_fields["raw_prompt"])
+
+        # All consecutive samples on the same instance produced distinct prompts.
+        assert len(set(seen_raw_prompts)) == len(samples)
+
+    def test_rl_tokenize_reentrant_calls_do_not_contaminate_raw_prompt(self, tokenizer) -> None:
+        model_path = os.environ["GLM_5_3_FLASH_PATH"]
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=model_path).build(tokenizer)
+        fn.set_state("runtime")
+
+        item_a = {"prompt": [{"role": "user", "content": "Prompt Alpha"}], "data_source": "text"}
+        item_b = {"prompt": [{"role": "user", "content": "Prompt Beta"}], "data_source": "text"}
+
+        expected_a = fn(item_a).extra_fields["raw_prompt"]
+        expected_b = fn(item_b).extra_fields["raw_prompt"]
+        assert expected_a != expected_b
+
+        inner_states = []
+        reentered = False
+        orig_finalize = fn._finalize
+
+        def reentrant_finalize(*args, **kwargs):
+            nonlocal reentered
+            if not reentered:
+                reentered = True
+                inner_states.append(fn(item_b))
+            return orig_finalize(*args, **kwargs)
+
+        with patch.object(fn, "_finalize", side_effect=reentrant_finalize):
+            outer_state = fn(item_a)
+
+        assert len(inner_states) == 1
+        assert inner_states[0].extra_fields["raw_prompt"] == expected_b
+        assert outer_state.extra_fields["raw_prompt"] == expected_a
+        assert outer_state.prompt_ids == tokenizer.encode(expected_a, add_special_tokens=False)
