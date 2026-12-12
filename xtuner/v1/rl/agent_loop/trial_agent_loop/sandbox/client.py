@@ -33,19 +33,11 @@ from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, record_com
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
 
 
-def _read_api_key(credential_file: str) -> str:
-    api_key = Path(credential_file).read_text().strip()
-    if api_key.startswith("{"):
-        credential = json.loads(api_key)
-        api_key = f"{credential['access_key_id']}:{credential['secret_key']}"
-    return api_key
-
-
 async def read_project_quota(sandbox_cfg: SandboxRuntimeConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
     """One bounded read, separate from owned sandbox lifecycle clients."""
     started = time.time()
     try:
-        key = _read_api_key(sandbox_cfg.credential_file)
+        key = Path(sandbox_cfg.credential_file).read_text().strip()
         if not key:
             raise QuotaUnavailable("credential_empty")
         endpoint = sandbox_cfg.endpoint.rstrip("/")
@@ -191,7 +183,7 @@ class OpenSandboxClient:
         self.base_url: str = cfg.endpoint.rstrip("/")
         self.project: str = cfg.project
         self.session_id: str = session_id
-        api_key: str = _read_api_key(cfg.credential_file)
+        api_key: str = Path(cfg.credential_file).read_text().strip()
         self.http: httpx.AsyncClient = httpx.AsyncClient(
             headers={"OPEN-SANDBOX-API-KEY": api_key}, timeout=20.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS
         )
@@ -576,7 +568,7 @@ class EnvGatewayClient:
         self.cluster_name: GatewayCluster = cfg.cluster_name
         self.user: str = cfg.user
         self.project: str = cfg.project
-        self.aksk: str = _read_api_key(cfg.credential_file)
+        self.aksk: str = Path(cfg.credential_file).read_text().strip()
         self.http: httpx.AsyncClient = httpx.AsyncClient(timeout=30.0, trust_env=False, event_hooks=HTTP_EVENT_HOOKS)
 
     @staticmethod

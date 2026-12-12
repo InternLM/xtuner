@@ -1,8 +1,7 @@
 """Worker-local training batch: the single complete CPU sample source.
 
-``TrainBatch`` owns the one-time next-token shift, the CPU sample records and the
-pack materialization round-trip. The training worker only holds a
-``TrainBatch | None``; roles and consumers borrow it through method arguments.
+``TrainBatch`` owns the one-time next-token shift, the CPU sample records and the pack materialization round-trip. The
+training worker only holds a ``TrainBatch | None``; roles and consumers borrow it through method arguments.
 """
 
 from __future__ import annotations
@@ -35,9 +34,8 @@ _UINT16_CAPACITY = 1 << 16
 class TrainSample:
     """CPU training tensors of one rollout sample.
 
-    ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by
-    later stages. The source ``seq_ctx`` keeps object refs unresolved; each pack
-    resolves them again from the pristine cache.
+    ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by later stages. The source ``seq_ctx``
+    keeps object refs unresolved; each pack resolves them again from the pristine cache.
     """
 
     seq_ctx: SequenceContext
@@ -54,9 +52,8 @@ class TrainSample:
 class FullPack:
     """One packed CPU training unit.
 
-    ``indices`` address ``TrainBatch`` samples, ``lengths`` are their real
-    (unpadded) token counts and ``full_data`` holds the complete packed
-    ``seq_ctx`` plus the aligned loss fields.
+    ``indices`` address ``TrainBatch`` samples, ``lengths`` are their real (unpadded) token counts and ``full_data``
+    holds the complete packed ``seq_ctx`` plus the aligned loss fields.
     """
 
     indices: tuple[int, ...]
