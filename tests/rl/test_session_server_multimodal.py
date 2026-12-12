@@ -25,6 +25,10 @@
   - test_identical_sampled_retries_do_not_guess_ancestor_provenance
   - test_same_tokens_with_changed_image_placement_do_not_reuse
   - test_prefix_is_session_local
+- TestMultimodalStreamPromptIds —— 流式 SSE prompt_token_ids 聚合与多模态 stream=True 透传写回：
+  - test_stream_aggregators_recover_prompt_token_ids
+  - test_multimodal_stream_on_request_passthrough_and_missing_prompt_ids_fail_closed
+  - test_multimodal_stream_turns_commit_prefix_and_delta_images
 """
 
 import asyncio
@@ -36,6 +40,7 @@ import threading
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -420,7 +425,7 @@ class TestNativeMultimodalHTTPTrace:
             }
 
             async with ClientSession(trust_env=False) as client:
-                # 1. 无 request_gate（无 lease）：stream=True -> 400；非流多模态 -> 500 fail-closed。
+                # 1. 无 request_gate（无 lease）：非流多模态 -> 500 fail-closed；流式无 lease 亦 fail-closed 不落盘。
                 nongate_server = SessionServer(
                     backend_url,
                     cpu_ray_and_tokenizer,
@@ -432,7 +437,7 @@ class TestNativeMultimodalHTTPTrace:
                 try:
                     stream_req = {**make_openai_request([image_uri()], session_id="bad-stream"), "stream": True}
                     async with client.post(nongate_server.url + "/v1/chat/completions", json=stream_req) as resp:
-                        assert resp.status == 400
+                        assert b"SessionServer" in await resp.read()
                     next_backend_payload.update(valid_resp)
                     async with client.post(
                         nongate_server.url + "/v1/chat/completions",
@@ -513,6 +518,7 @@ class TestNativeMultimodalHTTPTrace:
                     ) as resp:
                         assert resp.status == 500
                     assert sid not in await store.list_sessions.remote()
+                assert "bad-stream" not in await store.list_sessions.remote()
                 assert "no-lease" not in await store.list_sessions.remote()
                 assert "no-img-tid" not in await store.list_sessions.remote()
 
@@ -1859,3 +1865,177 @@ class TestRealModelMultimodalTito:
             assert exported[0]["input_ids"] == [1, tok.IMAGE_TOKEN_ID, tok.IMAGE_TOKEN_ID, 2, 42]
 
         asyncio.run(scenario())
+
+
+def _stream_sse(
+    fmt: str, prompt: list[int], output: list[int], routes=None, *, include_prompt_ids: bool = True
+) -> bytes:
+    if routes is not None and hasattr(routes, "tolist"):
+        routes = routes.tolist()
+    logprobs = [[-0.25, tok] for tok in output]
+    if fmt == FMT_ANTHROPIC:
+        start = {
+            "type": "message_start",
+            "message": {
+                "id": "msg_b",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "test",
+                "usage": {"input_tokens": len(prompt), "output_tokens": 0},
+            },
+        }
+        if include_prompt_ids:
+            start["prompt_token_ids"] = prompt
+        events = [
+            ("message_start", start),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "ok"},
+                    "output_ids": output,
+                    "output_token_logprobs": logprobs,
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": len(output)},
+                    "routed_experts": routes,
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+    first = {
+        "id": "chatcmpl-b",
+        "model": "test",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+    }
+    if include_prompt_ids:
+        first["prompt_token_ids"] = prompt
+    chunks = [
+        first,
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "ok"},
+                    "output_ids": output,
+                    "output_token_logprobs": logprobs,
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "routed_experts": routes}]},
+    ]
+    return ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+
+
+class TestMultimodalStreamPromptIds:
+    """流式 SSE prompt_token_ids 聚合与多模态 stream=True 透传写回。"""
+
+    @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
+    def test_stream_aggregators_recover_prompt_token_ids(self, fmt):
+        routes = [[[1]], [[2]], [[3]]]
+        payload = SessionServer._parse_stream_response(_stream_sse(fmt, [10, 99, 11], [20], routes), fmt)
+        assert payload["prompt_token_ids"] == [10, 99, 11]
+        holder = payload if fmt == FMT_ANTHROPIC else payload["choices"][0]
+        assert holder["output_ids"] == [20]
+        assert holder["output_token_logprobs"] == [[-0.25, 20]]
+        assert holder["routed_experts"] == routes
+
+        absent = SessionServer._parse_stream_response(
+            _stream_sse(fmt, [10, 99, 11], [20], include_prompt_ids=False), fmt
+        )
+        assert absent.get("prompt_token_ids") is None
+
+    def test_multimodal_stream_on_request_passthrough_and_missing_prompt_ids_fail_closed(
+        self,
+        cpu_ray_and_tokenizer,
+        trace_store,  # noqa: F811
+    ):
+        srv = SessionServer(
+            "http://127.0.0.1:1",
+            cpu_ray_and_tokenizer,
+            enable_return_routed_experts=True,
+            multimodal_trace_image_token_id=99,
+        )
+        for fmt, req_fn in ((FMT_OPENAI, make_openai_request), (FMT_ANTHROPIC, make_anthropic_request)):
+            forwarded = asyncio.run(srv.on_request({**req_fn([image_uri()]), "stream": True}, fmt))
+            assert forwarded["stream"] is True
+            assert forwarded["return_token_ids"] and forwarded["return_logprob"] and forwarded["return_routed_experts"]
+
+        missing = SessionServer._parse_stream_response(
+            _stream_sse(FMT_ANTHROPIC, [10, 99, 11], [20], include_prompt_ids=False), FMT_ANTHROPIC
+        )
+        with pytest.raises(RuntimeError, match="actual prompt_token_ids"):
+            asyncio.run(
+                srv.on_response(
+                    missing,
+                    FMT_ANTHROPIC,
+                    make_anthropic_request([image_uri()]),
+                    lease=SimpleNamespace(request_id="r0", model_step=0),
+                )
+            )
+        assert ray.get(trace_store.list_sessions.remote()) == []
+
+    @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
+    def test_multimodal_stream_turns_commit_prefix_and_delta_images(self, cpu_ray_and_tokenizer, trace_store, fmt):  # noqa: F811
+        srv = SessionServer(
+            "http://127.0.0.1:1",
+            cpu_ray_and_tokenizer,
+            enable_return_routed_experts=True,
+            multimodal_trace_image_token_id=99,
+        )
+        red, blue = image_uri(), image_uri("blue")
+        req = {
+            **(make_anthropic_request([red]) if fmt == FMT_ANTHROPIC else make_openai_request([red])),
+            "stream": True,
+        }
+        prompt0 = [10, 99, 11]
+        prompt1 = [*prompt0, 20, 12, 99, 13]
+        for rid, step, prompt, output, next_imgs in (
+            ("r0", 1, prompt0, [20], None),
+            ("r1", 2, prompt1, [21], [blue]),
+        ):
+            if next_imgs is not None:
+                req["messages"].append(
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}] if fmt == FMT_ANTHROPIC else "ok",
+                    }
+                )
+                req["messages"].extend(
+                    (make_anthropic_request(next_imgs) if fmt == FMT_ANTHROPIC else make_openai_request(next_imgs))[
+                        "messages"
+                    ]
+                )
+            forwarded = asyncio.run(srv.on_request(req, fmt))
+            assert forwarded["stream"] is True
+            routes = np.arange(len(prompt) + len(output)).reshape(-1, 1, 1) + step * 100
+            resp = SessionServer._parse_stream_response(_stream_sse(fmt, prompt, output, routes[1:]), fmt)
+            asyncio.run(srv.on_response(resp, fmt, req, lease=SimpleNamespace(request_id=rid, model_step=step)))
+
+        [trace] = ray.get(trace_store.export_session.remote("s", ["r0", "r1"], require_routed_experts=True))
+        assert trace["request_ids"] == ["r0", "r1"]
+        assert trace["prompt_ids"] == prompt0
+        assert trace["input_ids"] == [*prompt1, 21]
+        assert trace["labels"] == [-100] * len(prompt0) + [20, -100, -100, -100, 21]
+        assert trace["logprobs"] == [0.0] * len(prompt0) + [-0.25, 0, 0, 0, -0.25]
+        assert trace["image_data"] == [red, blue]
+        assert [p.ravel().tolist() for p in ray.get(trace["routed_experts"])] == [
+            [0, 101, 102],
+            [103],
+            [204, 205, 206],
+            [207],
+        ]
