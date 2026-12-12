@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import shlex
 from pathlib import Path
 from typing import Any
@@ -47,23 +48,31 @@ async def run_package_mirror(
     spec: PackageMirrorSpec | None,
     *,
     offline: bool,
-    request_timeout: float,
 ) -> Failure | None:
     """Apply the optional package mirror once, before any install step."""
     if spec is None or (offline and spec.skip_when_offline):
         return None
     if spec.script_path is not None:
-        script = Path(spec.script_path).read_bytes()
-        remote = f"/tmp/xt-mirror-{uuid4().hex}.sh"
-        uploaded = await client.upload(handle, remote, script, timeout=request_timeout)
-        if isinstance(uploaded, Failure):
-            return uploaded
-        command = f"sh {shlex.quote(remote)}"
-    elif spec.argv:
-        command = shlex.join(spec.argv)
-    else:
+        # stdin 注入而非上传临时脚本：DinD 内层 /tmp 常是 tmpfs，docker cp 落盘对 exec 不可见
+        # （`sh: cannot open /tmp/xt-mirror-*.sh`），单盒与 DinD 统一走零临时文件路径。
+        # 脚本仅几 KB，base64 内联远低于 ARG_MAX；POSIX 管道退出码就是 sh -s 的真实退出码。
+        encoded = base64.b64encode(Path(spec.script_path).read_bytes()).decode("ascii")
+        runner = "sh"
+        if spec.env:
+            # env 必须挂到 sh -s 本身；若放在 printf 前只会影响 printf，脚本进程读不到。
+            runner = "/usr/bin/env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(spec.env.items())) + " sh"
+        return await _exec_ok(
+            client,
+            handle,
+            f"printf '%s' {shlex.quote(encoded)} | base64 -d | {runner} -s",
+            timeout=spec.timeout_sec,
+            code="PKG_MIRROR_FAILED",
+        )
+    if not spec.argv:
         return None
-    return await _exec_ok(client, handle, command, env=spec.env, timeout=spec.timeout_sec, code="PKG_MIRROR_FAILED")
+    return await _exec_ok(
+        client, handle, shlex.join(spec.argv), env=spec.env, timeout=spec.timeout_sec, code="PKG_MIRROR_FAILED"
+    )
 
 
 async def run_harness_install(

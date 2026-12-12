@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import shlex
+import subprocess
 import tarfile
 from types import SimpleNamespace
 
@@ -20,10 +23,11 @@ from mini_agent import (
     SequenceLimits,
 )
 
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import run_harness_install
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import run_harness_install, run_package_mirror
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
     GradeEvidence,
+    PackageMirrorSpec,
     ResourceHandle,
     SandboxRuntimeConfig,
     apply_runtime_memory_overhead,
@@ -117,6 +121,71 @@ def test_file_install_sets_declared_mode(tmp_path):
     assert result is None
     assert ("upload", "/opt/hook.py", source.read_bytes()) in client.calls
     assert any(kind == "exec" and "chmod 600 /opt/hook.py" in command for kind, command, _cwd in client.calls)
+
+
+class LocalShellClient:
+    """Executes the emitted POSIX command locally, so the stdin pipeline is real."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def exec(self, handle, command, *, cwd, timeout):
+        self.calls.append(("exec", command, cwd))
+        done = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=timeout)
+        return SimpleNamespace(return_code=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+    async def upload(self, handle, path, content, *, timeout):
+        self.calls.append(("upload", path, bytes(content)))
+        return None
+
+
+def test_package_mirror_streams_script_to_stdin_without_upload(tmp_path):
+    script = tmp_path / "mirror.sh"
+    script.write_text('printf "%s" "$MIRROR_TOKEN" > "$MIRROR_OUT"\n')
+    out = tmp_path / "out.txt"
+    client = LocalShellClient()
+    spec = PackageMirrorSpec(
+        script_path=str(script),
+        env={"MIRROR_TOKEN": "nexus:8081", "MIRROR_OUT": str(out)},
+        timeout_sec=5.0,
+    )
+    assert asyncio.run(run_package_mirror(client, _handle(), spec, offline=False)) is None
+    assert [kind for kind, *_ in client.calls] == ["exec"], "package mirror must not upload any temporary file"
+    command = client.calls[0][1]
+    assert "base64 -d |" in command and command.endswith(" sh -s") and "xt-mirror" not in command
+    assert "/usr/bin/env MIRROR_OUT=" in command and "MIRROR_TOKEN=nexus:8081" in command
+    assert base64.b64decode(shlex.split(command)[2]) == script.read_bytes()
+    assert out.read_text() == "nexus:8081"
+
+
+def test_package_mirror_propagates_script_exit_code(tmp_path):
+    script = tmp_path / "fail.sh"
+    script.write_text("echo boom >&2\nexit 7\n")
+    result = asyncio.run(
+        run_package_mirror(
+            LocalShellClient(), _handle(), PackageMirrorSpec(script_path=str(script), timeout_sec=5.0), offline=False
+        )
+    )
+    assert isinstance(result, Failure) and result.code == "PKG_MIRROR_FAILED"
+    assert "rc=7" in result.detail
+
+
+def test_package_mirror_offline_skip_and_argv_fallback(tmp_path):
+    script = tmp_path / "mirror.sh"
+    script.write_text("exit 0\n")
+    client = LocalShellClient()
+    skipped = PackageMirrorSpec(script_path=str(script), skip_when_offline=True)
+    assert asyncio.run(run_package_mirror(client, _handle(), skipped, offline=True)) is None
+    assert client.calls == []
+
+    forced = PackageMirrorSpec(script_path=str(script), skip_when_offline=False)
+    assert asyncio.run(run_package_mirror(client, _handle(), forced, offline=True)) is None
+    assert [kind for kind, *_ in client.calls] == ["exec"]
+
+    client.calls.clear()
+    argv_spec = PackageMirrorSpec(argv=("sh", "-c", "exit 0"), env={"FLAG": "on"}, skip_when_offline=True)
+    assert asyncio.run(run_package_mirror(client, _handle(), argv_spec, offline=True)) is None
+    assert client.calls == []
 
 
 def test_command_install_skips_when_check_hits_and_fails_fast_offline(tmp_path):

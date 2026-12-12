@@ -426,7 +426,6 @@ class SandboxRuntime:
             resource,
             self.sandbox_cfg.pkg_mirror,
             offline=self._offline(resource),
-            request_timeout=self.budgets.request,
         )
         if isinstance(mirrored, Failure):
             return mirrored

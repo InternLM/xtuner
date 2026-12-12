@@ -26,9 +26,11 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import (
     _strip_cpu_limits,
     wrap_inner_job_command,
 )
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import run_package_mirror
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import NativeJob
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     ComposeTarget,
+    PackageMirrorSpec,
     ResourceHandle,
 )
 
@@ -161,9 +163,7 @@ def test_kill_inner_pgid_script_kills_setsid_group_under_posix_shell(tmp_path, s
     class RealShellClient:
         async def exec(self, handle, command, *, cwd=None, timeout=None):
             body = shlex.split(command)[-1]
-            completed = subprocess.run(
-                [shell, "-c", body], capture_output=True, text=True, timeout=timeout or 10
-            )
+            completed = subprocess.run([shell, "-c", body], capture_output=True, text=True, timeout=timeout or 10)
             shells.append(completed)
             return _result(completed.returncode, completed.stdout, completed.stderr)
 
@@ -259,6 +259,37 @@ def test_download_propagates_probe_failure_instead_of_missing_file():
         client = ComposeAwareClient(FailingProbeInner())
         result = await client.download(_handle(), "/workspace/report.txt", timeout=5.0)
         assert isinstance(result, Failure) and result.code == "EXECD_UNAVAILABLE"
+
+    asyncio.run(scenario())
+
+
+def test_package_mirror_injects_script_into_inner_container_without_upload(tmp_path):
+    script = tmp_path / "mirror.sh"
+    script.write_text('printf "%s" "$MIRROR_TOKEN" > "$MIRROR_OUT"\n')
+    out = tmp_path / "out.txt"
+    spec = PackageMirrorSpec(
+        script_path=str(script), env={"MIRROR_TOKEN": "nexus", "MIRROR_OUT": str(out)}, timeout_sec=5.0
+    )
+
+    async def scenario():
+        inner = FakeInner()
+        client = ComposeAwareClient(inner)
+        assert await run_package_mirror(client, _handle(), spec, offline=False) is None
+        assert not [call for call in inner.calls if call[0] == "upload"]
+        (wrapped,) = [call[1] for call in inner.calls if call[0] == "exec"]
+        assert "docker compose" in wrapped and "exec -T -w /tmp main /bin/sh -c" in wrapped
+        assert "xt-mirror" not in wrapped
+        body = shlex.split(wrapped)[-1]
+        assert subprocess.run(["/bin/sh", "-c", body], capture_output=True, text=True, timeout=5).returncode == 0
+        assert out.read_text() == "nexus"
+
+        # 单盒（compose=None）同样零上传，直接向目标盒的 sh -s 注入。
+        inner.calls.clear()
+        assert await run_package_mirror(client, ResourceHandle("main", "sid"), spec, offline=False) is None
+        assert not [call for call in inner.calls if call[0] == "upload"]
+        (direct,) = [call[1] for call in inner.calls if call[0] == "exec"]
+        assert direct.startswith("printf '%s'") and "docker compose" not in direct
+        assert subprocess.run(["/bin/sh", "-c", direct], capture_output=True, text=True, timeout=5).returncode == 0
 
     asyncio.run(scenario())
 

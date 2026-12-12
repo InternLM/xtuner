@@ -130,7 +130,10 @@ class AdaptiveConcurrencyGate:
         usable = max(1, k * 9 // 10) if k else 0
         spare = usable - len(self.unseen)
         self.credit = max(0, spare)
-        self.control("quota", max(0, min(self.max, self.n + spare, self.limit + 8)), "fresh")
+        # 冷启动倍增爬坡：首步 32，随后逐轮翻倍（0->32->64->128->160 仅 4 个 20s tick），
+        # 取代固定 +8 的 ~400s 冷启动；n+spare 与 max 仍封顶，配额紧张时步长自动收窄。
+        step = max(32, self.limit)
+        self.control("quota", max(0, min(self.max, self.n + spare, self.limit + step)), "fresh")
 
     def passive(self, ceiling, reason):
         first = self.mode != "passive"
