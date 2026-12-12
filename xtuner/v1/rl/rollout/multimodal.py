@@ -38,8 +38,10 @@ def collect_image_data(messages: list[dict]) -> list[str]:
         if not isinstance(content, list):
             continue
         for block in content:
+            if isinstance(block, str):
+                continue
             if not isinstance(block, dict):
-                raise ValueError("Training trace content blocks must be objects")
+                raise ValueError("Training trace content blocks must be objects or strings")
             if block.get("type") == "image_url":
                 image = block.get("image_url")
                 url = image.get("url") if isinstance(image, dict) else None
@@ -63,8 +65,11 @@ def image_trace_metadata(messages: list[dict]) -> tuple[list[dict], list[str]]:
         if isinstance(content, list):
             blocks = []
             for block in content:
+                if isinstance(block, str):
+                    blocks.append(block)
+                    continue
                 if not isinstance(block, dict):
-                    raise ValueError("Training trace content blocks must be objects")
+                    raise ValueError("Training trace content blocks must be objects or strings")
                 if block.get("type") == "image_url":
                     image = block.get("image_url")
                     if not isinstance(image, dict):

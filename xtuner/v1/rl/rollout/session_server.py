@@ -51,6 +51,7 @@ from .session_routing import (
     split_session_path,
     validate_client_max_size,
 )
+from .trace_selection import _trace_message_key
 from .trace_store import _MULTIMODAL_PREFIX, TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -229,21 +230,22 @@ class _BadRequestError(ValueError):
 def _count_anthropic_image_blocks(messages: Any) -> int:
     """Count explicit ``image`` blocks (including nested in ``tool_result``) in
     raw Anthropic messages."""
-    blocks = [
-        b
-        for m in (messages if isinstance(messages, list) else ())
-        if isinstance(m, dict) and isinstance(m.get("content"), list)
-        for b in m["content"]
-        if isinstance(b, dict)
-    ]
-    nested = [
-        n
-        for b in blocks
-        if b.get("type") == "tool_result" and isinstance(b.get("content"), list)
-        for n in b["content"]
-        if isinstance(n, dict)
-    ]
-    return sum(b.get("type") == "image" for b in (*blocks, *nested))
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "image":
+                total += 1
+            elif btype == "tool_result" and isinstance(block.get("content"), list):
+                total += sum(isinstance(n, dict) and n.get("type") == "image" for n in block["content"])
+    return total
 
 
 def _error_payload(fmt: str, message: str, status: int = 500, error_type: str = "internal_server_error") -> dict:
@@ -591,7 +593,14 @@ class SessionServer:
         return 0 <= pos_a < pos_b
 
     @observe_phase("model/prepare")
-    async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
+    async def on_request(
+        self,
+        req_body: dict,
+        fmt: str,
+        *,
+        trace_enabled: bool = True,
+        request_state: dict[str, Any] | None = None,
+    ) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
         nodes; evaluation requests strip caller-provided routing offsets.
@@ -655,7 +664,11 @@ class SessionServer:
             session_id, req_body, fmt, openai_messages, openai_tools
         )
         if multimodal_req is not None:
+            if request_state is not None:
+                request_state["is_multimodal"] = True
             return multimodal_req
+        if request_state is not None:
+            request_state["is_multimodal"] = False
 
         # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
@@ -713,6 +726,7 @@ class SessionServer:
         *,
         routed_experts_start_len: int = 0,
         lease: RequestLease | None = None,
+        is_multimodal: bool | None = None,
     ) -> dict:
         """Trace the assistant turn into ``trace_store`` (always in OpenAI
         shape).
@@ -792,7 +806,8 @@ class SessionServer:
             )
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
-        if images := collect_image_data(messages):
+        images = [] if is_multimodal is False else collect_image_data(messages)
+        if images:
             if self._reorders_parallel_tool_results:
                 messages = sort_tool_messages(messages)
                 images = collect_image_data(messages)
@@ -942,6 +957,9 @@ class SessionServer:
         # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
         # raise above runs before any write, so a dropped turn leaves nothing
         # half-written in the store (and no orphan placeholder to clean up).
+        text_expert_layout = (
+            (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None and routes.ndim == 3 else None
+        )
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
         if delta_ids:
@@ -949,6 +967,7 @@ class SessionServer:
                 text=delta_text,
                 token_ids=delta_ids,
                 expert_key=delta_expert,
+                expert_layout=text_expert_layout,
                 request_id=request_id,
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
@@ -974,6 +993,7 @@ class SessionServer:
                 logprobs=output_logprobs,
                 labels=output_token_ids,
                 expert_key=response_expert,
+                expert_layout=text_expert_layout,
                 tool_call_count=len(assistant_msg.get("tool_calls") or []),
                 request_id=request_id,
                 model_step=model_step,
@@ -1088,21 +1108,32 @@ class SessionServer:
         image_token_id = self.multimodal_trace_image_token_id
         if image_token_id is not None:
 
-            def _prepare_prefix_lookup() -> tuple[list[str], str | None]:
+            def _prepare_prefix_lookup() -> tuple[list[str], str | None, list[str]]:
                 transcript, keys = image_trace_metadata(openai_messages)
+                cleaned_transcript = list(transcript)
+                for idx, msg in enumerate(cleaned_transcript):
+                    if isinstance(msg, dict) and "content" in msg:
+                        stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
+                        if changed:
+                            cleaned_transcript[idx] = {**msg, "content": stripped}
+                msg_keys = [
+                    _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in cleaned_transcript
+                ]
                 rendered = self._try_render_multimodal_prompt(
-                    transcript, openai_tools, req_body, fmt, add_generation_prompt=True
+                    cleaned_transcript, openai_tools, req_body, fmt, add_generation_prompt=True
                 )
-                return keys, rendered
+                return keys, rendered, msg_keys
 
-            image_keys, prompt_text = await asyncio.to_thread(_prepare_prefix_lookup)
+            image_keys, prompt_text, message_keys = await asyncio.to_thread(_prepare_prefix_lookup)
             if prompt_text:
                 (
                     matched_text,
                     prefix_ids,
                     matched_images,
                     prefix_expert_ready,
-                ) = await self.store.find_multimodal_text_prefix.remote(session_id, prompt_text, image_keys)
+                ) = await self.store.find_multimodal_text_prefix.remote(
+                    session_id, prompt_text, image_keys, message_keys
+                )
                 if matched_text and prefix_ids:
 
                     def _build_tito_input_ids() -> list[int] | None:
@@ -1224,9 +1255,7 @@ class SessionServer:
                 async with self.request_gate.request(str(body["session_id"])) as lease:
                     if metrics is not None:
                         metrics.admitted(lease.request_id, lease.model_step)
-                    response = await self._forward_request(
-                        request, path=path, bound_body=bound_body, parsed_body=body, lease=lease
-                    )
+                    response = await self._forward_request(request, path=path, bound_body=body, lease=lease)
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
                     return response
@@ -1292,7 +1321,6 @@ class SessionServer:
         *,
         path: str,
         bound_body: dict[str, object] | None,
-        parsed_body: Any = None,
         lease: RequestLease | None = None,
     ) -> web.Response:
         """Proxy handler: detect format, run hooks, forward, stream back."""
@@ -1314,90 +1342,98 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        if parsed_body is None and bound_body is not None:
-            parsed_body = bound_body
-        # 只有 URL 已绑定 SID 且未复用的请求需要重新编码，其他请求沿用原始字节。
-        request_body = (
-            await request.read()
-            if parsed_body is None
-            else (
-                b""
-                if is_generation_endpoint and isinstance(parsed_body, dict)
-                else json.dumps(parsed_body).encode("utf-8")
-            )
-        )
         request_data = None
         orig_req_body: Optional[dict] = None
         trace_enabled = False
+        request_is_multimodal: bool | None = None
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
-        if request_body and not is_generation_endpoint:
-            # Only inspect object-shaped JSON. Lists, scalars and malformed
-            # bodies stay byte-for-byte untouched for the upstream validator.
-            if request_body.lstrip().startswith(b"{"):
+        if not is_generation_endpoint:
+            if bound_body is not None:
+                request_data = (
+                    {k: v for k, v in bound_body.items() if k not in _SESSION_SERVER_ONLY_KEYS}
+                    if _SESSION_SERVER_ONLY_KEYS.intersection(bound_body)
+                    else bound_body
+                )
+                request_body = json.dumps(request_data).encode("utf-8")
+            else:
+                request_body = await request.read()
+                # Only inspect object-shaped JSON. Lists, scalars and malformed
+                # bodies stay byte-for-byte untouched for the upstream validator.
+                if request_body and request_body.lstrip().startswith(b"{"):
+                    try:
+                        parsed_request_data = json.loads(request_body)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                    else:
+                        if isinstance(parsed_request_data, dict):
+                            request_data = parsed_request_data
+                            if _SESSION_SERVER_ONLY_KEYS.intersection(request_data):
+                                request_data = {
+                                    key: value
+                                    for key, value in request_data.items()
+                                    if key not in _SESSION_SERVER_ONLY_KEYS
+                                }
+                                request_body = json.dumps(request_data).encode("utf-8")
+        else:
+            request_body = b"" if bound_body is not None else await request.read()
+            if bound_body is not None or request_body:
                 try:
-                    parsed_request_data = json.loads(request_body)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
-                else:
+                    parsed_request_data = bound_body if bound_body is not None else json.loads(request_body)
                     if isinstance(parsed_request_data, dict):
                         request_data = parsed_request_data
-                        if _SESSION_SERVER_ONLY_KEYS.intersection(request_data):
-                            request_data = {
-                                key: value
-                                for key, value in request_data.items()
-                                if key not in _SESSION_SERVER_ONLY_KEYS
-                            }
-                            request_body = json.dumps(request_data).encode("utf-8")
-        elif parsed_body is not None or request_body:
-            try:
-                parsed_request_data = parsed_body if parsed_body is not None else json.loads(request_body)
-                if isinstance(parsed_request_data, dict):
-                    request_data = parsed_request_data
-                    # Anthropic server-side built-ins (web_search_*, computer_, ...)
-                    # don't carry ``input_schema`` and the lmdeploy worker can't
-                    # route them anyway — drop them before anything downstream
-                    # (orig_req_body / on_request / wire forward) sees them.
-                    if fmt == FMT_ANTHROPIC and "tools" in request_data:
-                        filtered = _filter_anthropic_user_tools(request_data["tools"])
-                        if filtered:
-                            request_data["tools"] = filtered
-                        else:
-                            request_data.pop("tools", None)
-                    orig_req_body = request_data
+                        # Anthropic server-side built-ins (web_search_*, computer_, ...)
+                        # don't carry ``input_schema`` and the lmdeploy worker can't
+                        # route them anyway — drop them before anything downstream
+                        # (orig_req_body / on_request / wire forward) sees them.
+                        if fmt == FMT_ANTHROPIC and "tools" in request_data:
+                            filtered = _filter_anthropic_user_tools(request_data["tools"])
+                            if filtered:
+                                request_data["tools"] = filtered
+                            else:
+                                request_data.pop("tools", None)
+                        orig_req_body = request_data
 
-                    trace_enabled = _request_uses_trace_store(request_data)
-                    # Accept either ``return_logprob`` (canonical) or the legacy
-                    # ``logprobs`` alias when deciding whether the client wanted
-                    # logprobs forwarded back.
-                    orig_return_logprob = _bool_request_value(
-                        request_data.get("return_logprob", request_data.get("logprobs")), False
+                        trace_enabled = _request_uses_trace_store(request_data)
+                        # Accept either ``return_logprob`` (canonical) or the legacy
+                        # ``logprobs`` alias when deciding whether the client wanted
+                        # logprobs forwarded back.
+                        orig_return_logprob = _bool_request_value(
+                            request_data.get("return_logprob", request_data.get("logprobs")), False
+                        )
+                        orig_return_token_ids = _bool_request_value(request_data.get("return_token_ids"), False)
+                        orig_return_routed_experts = _bool_request_value(
+                            request_data.get("return_routed_experts"), True
+                        )
+
+                        request_state: dict[str, Any] = {}
+                        prepare_start = time.perf_counter()
+                        request_data = await self.on_request(
+                            request_data, fmt, trace_enabled=trace_enabled, request_state=request_state
+                        )
+                        prepare_s = time.perf_counter() - prepare_start
+                        request_is_multimodal = request_state.get("is_multimodal")
+                        request_body = json.dumps(request_data).encode("utf-8")
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                except _BadRequestError as exc:
+                    message = f"SessionServer invalid request: {exc}"
+                    get_logger().warning(message)
+                    if lease is not None:
+                        lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+                    return web.json_response(
+                        _error_payload(
+                            fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"
+                        ),
+                        status=HTTPStatus.BAD_REQUEST,
                     )
-                    orig_return_token_ids = _bool_request_value(request_data.get("return_token_ids"), False)
-                    orig_return_routed_experts = _bool_request_value(request_data.get("return_routed_experts"), True)
-
-                    prepare_start = time.perf_counter()
-                    request_data = await self.on_request(request_data, fmt, trace_enabled=trace_enabled)
-                    prepare_s = time.perf_counter() - prepare_start
-                    request_body = json.dumps(request_data).encode("utf-8")
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-            except _BadRequestError as exc:
-                message = f"SessionServer invalid request: {exc}"
-                get_logger().warning(message)
-                if lease is not None:
-                    lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
-                return web.json_response(
-                    _error_payload(fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"),
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-            except Exception as exc:
-                message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
-                get_logger().error(message)
-                if lease is not None:
-                    # Preparation failed before any backend send.
-                    lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
-                return web.json_response(_error_payload(fmt, message), status=500)
+                except Exception as exc:
+                    message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
+                    get_logger().error(message)
+                    if lease is not None:
+                        # Preparation failed before any backend send.
+                        lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+                    return web.json_response(_error_payload(fmt, message), status=500)
 
         trace_active = is_generation_endpoint and trace_enabled
 
@@ -1567,6 +1603,7 @@ class SessionServer:
                         orig_req_body,
                         lease=lease,
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
+                        is_multimodal=request_is_multimodal,
                     )
                     trace_s = time.perf_counter() - trace_start
                 except Exception as exc:
@@ -1580,11 +1617,19 @@ class SessionServer:
             complete = _extract_turn_finish_reason(response_data, fmt) is not None
             # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
             # ambiguous in-flight request.
-            rejected_before_generation = _is_lmdeploy_pre_generation_rejection(
-                upstream_status,
-                raw_response,
-                fmt,
-                is_multimodal=_is_multimodal_request(orig_req_body, fmt),
+            rejected_before_generation = (
+                False
+                if complete or upstream_status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR)
+                else _is_lmdeploy_pre_generation_rejection(
+                    upstream_status,
+                    raw_response,
+                    fmt,
+                    is_multimodal=(
+                        request_is_multimodal
+                        if request_is_multimodal is not None
+                        else _is_multimodal_request(orig_req_body, fmt)
+                    ),
+                )
             )
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
             backend_ended = complete or rejected_before_generation

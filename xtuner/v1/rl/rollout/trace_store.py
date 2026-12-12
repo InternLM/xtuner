@@ -9,13 +9,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.utils import get_logger
 
-from .trace_selection import _select_train_trace_segments
+from .trace_selection import _select_train_trace_segments, _trace_message_key
 
 
 _STORE_NAME = "rollout_trace_store"
 _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
+
+
+def _is_message_prefix(seg_messages: list[dict[str, Any]] | None, current_keys: list[str]) -> bool:
+    if not seg_messages or len(seg_messages) > len(current_keys):
+        return False
+    seg_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in seg_messages]
+    return current_keys[: len(seg_keys)] == seg_keys
 
 
 def _free_ray_refs(obj: Any):
@@ -608,29 +615,38 @@ class RolloutTraceStore:
         expert_layout: tuple[int, int, str] | None,
     ) -> tuple[str, int, int]:
         """Find the longest reusable prefix ending at an unambiguous committed
-        response."""
+        response.
+
+        Walks the entire session Trie (including zero-image pure-text ancestors)
+        so a pure-text Turn 1 transitions seamlessly into a multimodal Turn 2.
+        When the matched parent is a pure-text segment (``image_keys is None``),
+        the returned insertion base includes ``_MULTIMODAL_PREFIX`` to isolate
+        multimodal child edges from plain-text ``Trie.search``.
+        """
         trie = self.sessions.get(session_id)
         if trie is None:
             return "", 0, 0
         image_ends = [end for _, end in image_spans]
         matches: dict[int, tuple[str, int] | None] = {}
-        stack = [(k, n, 0, 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
+        stack = [(k, n, 0, 0) for k, n in trie.root.children.items()]
         while stack:
             key, node, offset, img_off = stack.pop()
             seg = node.value
-            if not isinstance(seg, TokenizedSegment) or seg.image_keys is None or seg.expert_layout != expert_layout:
+            if not isinstance(seg, TokenizedSegment) or seg.expert_layout != expert_layout:
                 continue
             end = offset + len(seg.token_ids)
             if prompt_ids[offset:end] != seg.token_ids:
                 continue
+            seg_image_keys = seg.image_keys or []
             img_end = bisect_right(image_ends, end, lo=img_off)
             if (img_end < len(image_spans) and image_spans[img_end][0] < end) or (
-                image_keys[img_off:img_end] != seg.image_keys
+                image_keys[img_off:img_end] != seg_image_keys
             ):
                 continue
             if seg.finish_reason is not None and (seg.token_ids or end < len(prompt_ids)):
                 # 同长度有多个已提交回复时，不能猜测该前缀来自哪次采样。
-                matches[end] = (key, img_end) if end not in matches else None
+                insert_base = key if seg.image_keys is not None else key + _MULTIMODAL_PREFIX
+                matches[end] = (insert_base, img_end) if end not in matches else None
             stack.extend((key + edge, child, end, img_end) for edge, child in node.children.items())
         best = max(((e, v) for e, v in matches.items() if v is not None), default=None)
         return (best[1][0], best[0], best[1][1]) if best is not None else ("", 0, 0)
@@ -640,50 +656,48 @@ class RolloutTraceStore:
         session_id: str,
         prompt_text: str,
         image_keys: list[str],
+        message_keys: list[str],
     ) -> tuple[str, list[int], int, bool]:
-        """Find the longest committed prefix by rendered prompt text and image
-        keys for multimodal TITO."""
+        """Find the longest committed prefix by rendered prompt text, image
+        keys, and message keys for multimodal TITO."""
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
             return "", [], 0, False
         matches: dict[int, tuple[str, TreeNode, int] | None] = {}
-        stack = [(n, 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
+        stack = [(k, n, 0) for k, n in trie.root.children.items()]
         while stack:
-            node, img_off = stack.pop()
+            key, node, img_off = stack.pop()
             seg = node.value
-            if not isinstance(seg, TokenizedSegment) or seg.image_keys is None:
+            if not isinstance(seg, TokenizedSegment):
                 continue
-            img_end = img_off + len(seg.image_keys)
-            if img_end > len(image_keys) or image_keys[img_off:img_end] != seg.image_keys:
+            seg_image_keys = seg.image_keys or []
+            img_end = img_off + len(seg_image_keys)
+            if img_end > len(image_keys) or image_keys[img_off:img_end] != seg_image_keys:
                 continue
-            if seg.finish_reason is not None and seg.rendered_prompt and prompt_text.startswith(seg.rendered_prompt):
-                plen = len(seg.rendered_prompt)
+            node_rendered = seg.rendered_prompt if seg.image_keys is not None else key
+            if (
+                seg.finish_reason is not None
+                and node_rendered
+                and prompt_text.startswith(node_rendered)
+                and _is_message_prefix(seg.messages, message_keys)
+            ):
+                plen = len(node_rendered)
                 if seg.token_ids or plen < len(prompt_text):
-                    matches[plen] = (seg.rendered_prompt, node, img_end) if plen not in matches else None
-            stack.extend((child, img_end) for child in node.children.values())
+                    matches[plen] = (node_rendered, node, img_end) if plen not in matches else None
+            stack.extend((key + edge, child, img_end) for edge, child in node.children.items())
         best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
-        if best is not None:
-            rendered, leaf, img_count = best[1]
-            segs: list[TokenizedSegment] = []
-            cur: TreeNode | None = leaf
-            while cur is not None and cur is not trie.root:
-                assert isinstance(cur.value, TokenizedSegment)
-                segs.append(cur.value)
-                cur = cur.parent
-            segs.reverse()
-            prefix_expert_ready = all(s.expert_key is not None for s in segs)
-            return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
-        prefix, nodes = trie.search(prompt_text, filter_none=True)
-        if (
-            prefix
-            and not prefix.startswith(_MULTIMODAL_PREFIX)
-            and nodes
-            and all(isinstance(n.value, TokenizedSegment) and n.value.image_keys is None for n in nodes)
-        ):
-            tokens = [tok for n in nodes if isinstance(n.value, TokenizedSegment) for tok in n.value.token_ids]
-            if tokens or len(prefix) < len(prompt_text):
-                return prefix, tokens, 0, False
-        return "", [], 0, False
+        if best is None:
+            return "", [], 0, False
+        rendered, leaf, img_count = best[1]
+        segs: list[TokenizedSegment] = []
+        cur: TreeNode | None = leaf
+        while cur is not None and cur is not trie.root:
+            assert isinstance(cur.value, TokenizedSegment)
+            segs.append(cur.value)
+            cur = cur.parent
+        segs.reverse()
+        prefix_expert_ready = all(s.expert_key is not None for s in segs)
+        return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.

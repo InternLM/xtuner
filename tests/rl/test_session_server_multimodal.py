@@ -148,9 +148,11 @@ class TestMultimodalProtocolHelpers:
         ]
         assert collect_image_data(messages) == [red, blue]
 
+        assert collect_image_data([{"role": "user", "content": ["plain text"]}]) == []
+
         for bad_messages in (
             ["not-a-dict"],
-            [{"role": "user", "content": ["not-a-block"]}],
+            [{"role": "user", "content": [123]}],
             make_openai_request(["file:///workspace/image.png"])["messages"],
             make_openai_request(["https://example.com/image.png"])["messages"],
             [{"role": "user", "content": [{"type": "image", "image_url": {"url": red}}]}],
@@ -188,9 +190,15 @@ class TestMultimodalProtocolHelpers:
         assert transcript_low[0]["content"][0] == {"type": "text", "text": "read"}
         assert transcript_low[0]["content"][1]["image_url"] == {"url": f"sha256:{keys_low[0]}", "detail": "low"}
 
+        str_transcript, str_keys = image_trace_metadata(
+            [{"role": "user", "content": ["plain text", {"type": "image_url", "image_url": {"url": red}}]}]
+        )
+        assert str_transcript[0]["content"][0] == "plain text"
+        assert len(str_keys) == 1
+
         for bad_messages in (
             ["not-a-dict"],
-            [{"role": "user", "content": ["not-a-block"]}],
+            [{"role": "user", "content": [123]}],
             [{"role": "user", "content": [{"type": "image_url", "image_url": "not-a-dict"}]}],
         ):
             with pytest.raises(ValueError):
@@ -835,7 +843,9 @@ class _DriftMockTokenizer:
             return content
         parts = []
         for block in content:  # type: ignore[union-attr]
-            if block.get("type") == "text":
+            if isinstance(block, str):
+                parts.append(block)
+            elif block.get("type") == "text":
                 parts.append(block.get("text", ""))
             elif block.get("type") == "image_url":
                 parts.append("<|image|>")
@@ -1202,15 +1212,19 @@ class TestMultimodalTITO:
 
     @pytest.mark.parametrize("fmt", [FMT_OPENAI, FMT_ANTHROPIC])
     def test_pure_text_to_multimodal_transition_reuses_text_prefix(self, trace_store, fmt):
-        # 行为：gdp_pdf 模式中纯文本 Turn 1 写入纯文本 Trie，Turn 2 tool response 引入图片时命中纯文本前缀并注入 1x 占位符的 input_ids。
+        # 行为：gdp_pdf 模式中纯文本 Turn 1 写入纯文本 Trie，Turn 2 tool response 引入图片并提交，Turn 3 继续多模态续写；
+        # 最终 export_session 导出单条合并轨迹（保留 Turn 1 labels、image_data_in_response=True），export_partial_training_trace 同样完整。
         async def scenario():
             tok = _DriftMockTokenizer()
             server = _make_tito_session_server(trace_store, tok)
-            img0 = image_uri("red")
+            img0, img1 = image_uri("red"), image_uri("blue")
             sid = f"text-to-mm-{fmt}"
 
+            # Turn 1: pure text
             req1 = _make_tito_turn1_request(fmt, sid, "open gdp.pdf", None)
-            worker_req1 = await server.on_request(req1, fmt)
+            state1: dict = {}
+            worker_req1 = await server.on_request(req1, fmt, request_state=state1)
+            assert state1 == {"is_multimodal": False}
             turn1_prompt = worker_req1["input_ids"]
             assert worker_req1["messages"] == []
             assert tok.IMAGE_TOKEN_ID not in turn1_prompt
@@ -1219,20 +1233,220 @@ class TestMultimodalTITO:
             resp1 = _make_tito_backend_response(
                 fmt, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
             )
-            await server.on_response(resp1, fmt, req1, lease=RequestLease("req-1", sid, 1, 5))
+            await server.on_response(
+                resp1, fmt, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=state1["is_multimodal"]
+            )
 
+            # Turn 2: multimodal tool response -> reuses pure-text Turn 1 prefix + incremental R3
             req2 = _make_tito_turn2_request(fmt, req1, img0, tool_text="page 1")
-            worker_req2 = await server.on_request(req2, fmt)
+            state2: dict = {}
+            worker_req2 = await server.on_request(req2, fmt, request_state=state2)
+            assert state2 == {"is_multimodal": True}
             assert worker_req2["messages"] == []
             assert worker_req2["image_data"] == [img0]
-            assert "routed_experts_start_len" not in worker_req2
+            expected_start2 = len(turn1_prompt) + len(turn1_output) - 1
+            assert worker_req2["routed_experts_start_len"] == expected_start2
             assert worker_req2["input_ids"].count(tok.IMAGE_TOKEN_ID) == 1
             assert worker_req2["input_ids"][: len(turn1_prompt) + len(turn1_output)] == turn1_prompt + turn1_output
-            expected_delta = tok.encode("<|tool|>page 1<|image|><|assistant|>")
-            assert worker_req2["input_ids"][len(turn1_prompt) + len(turn1_output) :] == expected_delta
+            expected_delta2 = tok.encode("<|tool|>page 1<|image|><|assistant|>")
+            assert worker_req2["input_ids"][len(turn1_prompt) + len(turn1_output) :] == expected_delta2
             if fmt == FMT_ANTHROPIC:
                 assert "system" not in worker_req2
                 assert "output_config" not in worker_req2
+
+            turn2_prompt = _expand_image_tokens(worker_req2["input_ids"], 1)
+            turn2_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp2 = _make_tito_backend_response(
+                fmt, turn2_prompt, turn2_output, is_tool_turn=True, logprob=-0.3, route_offset=200
+            )
+            # Slice routed_experts to simulate backend honoring routed_experts_start_len
+            if fmt == FMT_ANTHROPIC:
+                resp2["routed_experts"] = resp2["routed_experts"][expected_start2:]
+            else:
+                resp2["choices"][0]["routed_experts"] = resp2["choices"][0]["routed_experts"][expected_start2:]
+            await server.on_response(
+                resp2,
+                fmt,
+                req2,
+                routed_experts_start_len=expected_start2,
+                lease=RequestLease("req-2", sid, 1, 5),
+                is_multimodal=state2["is_multimodal"],
+            )
+
+            # Partial export after Turn 2 preserves Turn 1 labels and sets image_data_in_response=True
+            partial = await trace_store.export_partial_training_trace.remote(sid)
+            assert partial["prompt_ids"] == turn1_prompt
+            assert partial["input_ids"] == [*turn2_prompt, *turn2_output]
+            assert partial["image_data"] == [img0]
+            assert partial["image_data_in_response"] is True
+            turn2_delta_len = len(turn2_prompt) - len(turn1_prompt) - len(turn1_output)
+            assert (
+                partial["labels"]
+                == [-100] * len(turn1_prompt) + turn1_output + [-100] * turn2_delta_len + turn2_output
+            )
+
+            # Turn 3: continues from Turn 2 (hanging under pure-text Turn 1) with a second image
+            if fmt == FMT_OPENAI:
+                assistant2 = {
+                    "role": "assistant",
+                    "content": "calling",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
+                    ],
+                }
+                tool2 = {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [{"type": "text", "text": "page 2"}, {"type": "image_url", "image_url": {"url": img1}}],
+                }
+            else:
+                assistant2 = {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "calling"},
+                        {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}},
+                    ],
+                }
+                tool2 = {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": [
+                                {"type": "text", "text": "page 2"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": img1.split(",", 1)[1],
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                }
+            req3 = {**req2, "messages": [*req2["messages"], assistant2, tool2]}
+            worker_req3 = await server.on_request(req3, fmt)
+            assert worker_req3["messages"] == []
+            assert worker_req3["image_data"] == [img0, img1]
+            expected_start3 = len(turn2_prompt) + len(turn2_output) - 1
+            assert worker_req3["routed_experts_start_len"] == expected_start3
+            assert worker_req3["input_ids"].count(tok.IMAGE_TOKEN_ID) == 2
+
+            turn3_prompt = _expand_image_tokens(worker_req3["input_ids"], 2)
+            turn3_output = tok.encode("done")
+            resp3 = _make_tito_backend_response(
+                fmt, turn3_prompt, turn3_output, is_tool_turn=False, logprob=-0.4, route_offset=300
+            )
+            if fmt == FMT_ANTHROPIC:
+                resp3["routed_experts"] = resp3["routed_experts"][expected_start3:]
+            else:
+                resp3["choices"][0]["routed_experts"] = resp3["choices"][0]["routed_experts"][expected_start3:]
+            await server.on_response(
+                resp3,
+                fmt,
+                req3,
+                routed_experts_start_len=expected_start3,
+                lease=RequestLease("req-3", sid, 1, 5),
+                is_multimodal=True,
+            )
+
+            # Single merged trace across Turn 1 (pure text) -> Turn 2 (mm) -> Turn 3 (mm)
+            traces = await trace_store.export_session.remote(
+                sid, ["req-1", "req-2", "req-3"], require_routed_experts=True
+            )
+            assert len(traces) == 1
+            trace = traces[0]
+            assert trace["request_ids"] == ["req-1", "req-2", "req-3"]
+            assert trace["image_data"] == [img0, img1]
+            assert trace["image_data_in_response"] is True
+            assert trace["prompt_ids"] == turn1_prompt
+            assert trace["input_ids"] == [*turn3_prompt, *turn3_output]
+            turn3_delta_len = len(turn3_prompt) - len(turn2_prompt) - len(turn2_output)
+            assert trace["labels"] == (
+                [-100] * len(turn1_prompt)
+                + turn1_output
+                + [-100] * turn2_delta_len
+                + turn2_output
+                + [-100] * turn3_delta_len
+                + turn3_output
+            )
+            routes = np.concatenate(await asyncio.gather(*trace["routed_experts"]))
+            assert len(routes) == len(trace["input_ids"])
+
+        asyncio.run(scenario())
+
+    def test_string_list_content_turn1_to_multimodal_turn2_export(self, trace_store):
+        # 行为：Turn 1 使用 content: ["plain text"] 字符串列表块，Turn 2 引入图片后 collect_image_data 与
+        # image_trace_metadata 均放行并保留正文，最终成功导出单条合并轨迹。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0 = image_uri("red")
+            sid = "str-list-to-mm"
+
+            req1 = {
+                "session_id": sid,
+                "model": "test",
+                "tools": [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}],
+                "messages": [{"role": "user", "content": ["open gdp.pdf"]}],
+            }
+            worker_req1 = await server.on_request(req1, FMT_OPENAI)
+            turn1_prompt = worker_req1["input_ids"]
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
+            )
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            req2 = _make_tito_turn2_request(FMT_OPENAI, req1, img0, tool_text="page 1")
+            worker_req2 = await server.on_request(req2, FMT_OPENAI)
+            assert worker_req2["messages"] == []
+            assert worker_req2["image_data"] == [img0]
+            start2 = worker_req2["routed_experts_start_len"]
+            turn2_prompt = _expand_image_tokens(worker_req2["input_ids"], 1)
+            turn2_output = tok.encode("done")
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI, turn2_prompt, turn2_output, is_tool_turn=False, logprob=-0.3, route_offset=200
+            )
+            resp2["choices"][0]["routed_experts"] = resp2["choices"][0]["routed_experts"][start2:]
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, routed_experts_start_len=start2, lease=RequestLease("req-2", sid, 1, 5)
+            )
+
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["request_ids"] == ["req-1", "req-2"]
+            assert trace["image_data"] == [img0]
+            assert trace["image_data_in_response"] is True
+            assert trace["prompt_ids"] == turn1_prompt
+
+        asyncio.run(scenario())
+
+    def test_pure_text_on_response_skips_collect_image_data_when_flag_false(self, trace_store, monkeypatch):
+        # 行为：当 is_multimodal=False 由请求阶段透传至 on_response 时，纯文本响应路径 O(1) 跳过 collect_image_data。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "skip-mm-scan"
+            req = _make_tito_turn1_request(FMT_OPENAI, sid, "hello", None)
+            state: dict = {}
+            worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
+            assert state == {"is_multimodal": False}
+            prompt_ids = worker_req["input_ids"]
+            output_ids = tok.encode("done")
+            resp = _make_tito_backend_response(
+                FMT_OPENAI, prompt_ids, output_ids, is_tool_turn=False, logprob=-0.1, route_offset=10
+            )
+
+            def _fail_if_called(_messages):
+                raise AssertionError("collect_image_data should be skipped when is_multimodal is False")
+
+            monkeypatch.setattr("xtuner.v1.rl.rollout.session_server.collect_image_data", _fail_if_called)
+            await server.on_response(
+                resp, FMT_OPENAI, req, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+            )
 
         asyncio.run(scenario())
 
@@ -1299,8 +1513,11 @@ class TestMultimodalTITO:
             }
             await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
 
-            _, img_keys1 = image_trace_metadata(req1["messages"])
-            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text1, img_keys1) == (
+            from xtuner.v1.rl.rollout.trace_selection import _trace_message_key
+
+            transcript1, img_keys1 = image_trace_metadata(req1["messages"])
+            msg_keys1 = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript1]
+            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text1, img_keys1, msg_keys1) == (
                 "",
                 [],
                 0,
@@ -1321,7 +1538,13 @@ class TestMultimodalTITO:
             prompt_text_cont = tok.apply_chat_template(
                 req_cont["messages"], tools=req_cont.get("tools"), add_generation_prompt=True
             )
-            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text_cont, img_keys1) == (
+            transcript_cont, _ = image_trace_metadata(req_cont["messages"])
+            msg_keys_cont = [
+                _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript_cont
+            ]
+            assert await trace_store.find_multimodal_text_prefix.remote(
+                sid, prompt_text_cont, img_keys1, msg_keys_cont
+            ) == (
                 prompt_text1,
                 turn1_prompt,
                 1,
@@ -1331,6 +1554,67 @@ class TestMultimodalTITO:
             assert worker_cont["messages"] == []
             assert worker_cont["image_data"] == [img0]
             assert worker_cont["input_ids"] == turn1_prompt_raw + tok.encode("<|user|>try again<|assistant|>")
+
+        asyncio.run(scenario())
+
+    def test_multimodal_tito_rejects_assistant_prefix_extension_and_reuses_stop_word_echo(self, trace_store):
+        # 行为：Turn 2 将 Turn 1 助手正文由 "ok" 扩写为 "okay" 时，尽管 rendered_prompt 字符串前缀仍成立，
+        # 但消息边界校验拒绝复用并回退原始 messages；正常回显 stop_word 时剥离后消息键一致，TITO 正常复用。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            img0 = image_uri("red")
+            sid = "tito-msg-boundary"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "read", img0)
+            await server.on_request(req1, FMT_OPENAI)
+            turn1_prompt_raw = tok.encode(
+                tok.apply_chat_template(req1["messages"], tools=req1.get("tools"), add_generation_prompt=True)
+            )
+            turn1_prompt = _expand_image_tokens(turn1_prompt_raw, 1)
+            turn1_output = tok.encode("ok<|observation|>")
+            resp1 = {
+                "prompt_token_ids": turn1_prompt,
+                "choices": [
+                    {
+                        "output_ids": turn1_output,
+                        "output_token_logprobs": [[-0.2, tid] for tid in turn1_output],
+                        "routed_experts": [[[100 + idx]] for idx in range(len(turn1_prompt) + len(turn1_output) - 1)],
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": f"ok{tok.eos_token}"},
+                    }
+                ],
+            }
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
+
+            # Assistant reply extended "ok" -> "okay": must NOT splice <|observation|> into "ok<|observation|>ay".
+            req_extended = {
+                **req1,
+                "messages": [
+                    *req1["messages"],
+                    {"role": "assistant", "content": "okay"},
+                    {"role": "user", "content": "next"},
+                ],
+            }
+            worker_extended = await server.on_request(req_extended, FMT_OPENAI)
+            assert "input_ids" not in worker_extended
+            assert worker_extended["messages"] == req_extended["messages"]
+
+            # Normal turn echoing stop_word on assistant message: strips stop_word before key comparison and reuses TITO.
+            req_echo = {
+                **req1,
+                "messages": [
+                    *req1["messages"],
+                    {"role": "assistant", "content": f"ok{tok.eos_token}"},
+                    {"role": "user", "content": "next"},
+                ],
+            }
+            worker_echo = await server.on_request(req_echo, FMT_OPENAI)
+            assert worker_echo["messages"] == []
+            assert worker_echo["image_data"] == [img0]
+            assert worker_echo["input_ids"] == turn1_prompt_raw + turn1_output + tok.encode(
+                "<|user|>next<|assistant|>"
+            )
 
         asyncio.run(scenario())
 
