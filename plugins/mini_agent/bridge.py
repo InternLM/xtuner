@@ -278,9 +278,7 @@ class SessionBridge:
             try:
                 await asyncio.wait_for(self._activity.wait(), timeout=remaining)
             except TimeoutError:
-                # 事件与超时同时到达时，以在途请求为准，绝不误杀。
-                if not self.in_flight_requests:
-                    return
+                pass  # 回到循环顶部统一复核 in_flight_requests 与刷新后的 _idle_since。
 
     def _remember_anthropic_tool_inputs(self, body: JsonObject, reply: JsonObject) -> None:
         tools, content = body.get("tools"), reply.get("content")

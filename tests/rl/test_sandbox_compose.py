@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from mini_agent import Failure
+from mini_agent import ArchiveInstall, Failure
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox import compose as compose_mod
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox import jobs as jobs_mod
@@ -26,7 +26,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import (
     _strip_cpu_limits,
     wrap_inner_job_command,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import run_package_mirror
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import install_archive, run_package_mirror
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import NativeJob
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     ComposeTarget,
@@ -100,7 +100,8 @@ def test_capture_and_restore_dir_use_service_container_and_clean_temporary_files
         assert kind == "dir" and payload == b"payload"
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
         assert any(" ps -q controller" in command for command in commands)
-        assert any("docker cp cid-controller:" in command for command in commands)
+        # docker exec cat 走目标容器 mount namespace，tmpfs /tmp 与普通路径都可读。
+        assert any("docker exec cid-controller cat /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("rm -f /tmp/xt-art-out-") for command in commands)
         assert any(call[0] == "download" for call in inner.calls)
@@ -111,7 +112,12 @@ def test_capture_and_restore_dir_use_service_container_and_clean_temporary_files
         )
         assert restored is None
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
-        assert any("docker cp /tmp/xt-art-out-" in command and "cid-controller:" in command for command in commands)
+        assert any(
+            "docker exec -i cid-controller /bin/sh -c" in command
+            and "/tmp/xt-art-in-" in command
+            and "< /tmp/xt-art-out-" in command
+            for command in commands
+        )
         assert any("tar -xzf /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("rm -f /tmp/xt-art-out-") for command in commands)
@@ -204,7 +210,127 @@ def test_capture_file_honours_secondary_service():
         assert any(
             "test -e /trusted/expected_flag.txt" in command and "exec -T controller" in command for command in commands
         )
-        assert any("docker cp cid-controller:/trusted/expected_flag.txt" in command for command in commands)
+        assert any("docker exec cid-controller cat /trusted/expected_flag.txt" in command for command in commands)
+
+    asyncio.run(scenario())
+
+
+_FAKE_DOCKER = """#!/usr/bin/env python3
+import os, re, subprocess, sys
+
+ROOT = os.environ["FAKE_INNER_ROOT"]
+
+
+def rewrite(text):
+    for name in ("tmp", "opt", "workspace", "private"):
+        text = re.sub(rf"(?<![\\w./])/{name}(?=/|$|[\\s'\\"])", ROOT + f"/{name}", text)
+    return text
+
+
+args = sys.argv[1:]
+if args and args[0] == "compose":
+    rest = args[args.index("exec") + 1:]
+    if rest and rest[0] == "-T":
+        rest = rest[1:]
+    if len(rest) >= 2 and rest[0] == "-w":
+        rest = rest[2:]
+    sys.exit(subprocess.run(["/bin/sh", "-c", rewrite(rest[-1])]).returncode)
+if args and args[0] == "exec":
+    rest = args[1:]
+    stdin = None
+    if rest and rest[0] == "-i":
+        rest, stdin = rest[1:], sys.stdin.buffer
+    argv = rest[1:]
+    if argv[:1] == ["/bin/sh"]:
+        code = subprocess.run(
+            ["/bin/sh", "-c", rewrite(argv[2]), *map(rewrite, argv[3:])], stdin=stdin
+        ).returncode
+        sys.exit(code)
+    if argv[:1] == ["cat"]:
+        sys.exit(subprocess.run(["/bin/cat", rewrite(argv[1])]).returncode)
+sys.exit("fake docker: unsupported " + repr(args))
+"""
+
+
+class ShellInner:
+    """Executes outer-box docker commands locally; fake docker owns the inner mount namespace.
+
+    `inner_root` acts as the container's real mount namespace (the tmpfs /tmp case),
+    while `outer_root` is the outer box filesystem used for stage files.
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.outer_root = tmp_path / "outer"
+        self.inner_root = tmp_path / "inner"
+        (self.outer_root / "tmp").mkdir(parents=True)
+        (self.inner_root / "tmp").mkdir(parents=True)
+        self.bin = tmp_path / "fakebin"
+        self.bin.mkdir()
+        docker = self.bin / "docker"
+        docker.write_text(_FAKE_DOCKER)
+        docker.chmod(0o755)
+        self.calls: list[tuple] = []
+
+    async def upload(self, handle, path, content, *, timeout=None):
+        self.calls.append(("upload", path))
+        target = self.outer_root / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(bytes(content))
+        return None
+
+    async def download(self, handle, path, *, timeout=None):
+        self.calls.append(("download", path))
+        return (self.outer_root / path.lstrip("/")).read_bytes()
+
+    async def exec(self, handle, command, *, cwd=None, timeout=None):
+        self.calls.append(("exec", command))
+        # 外盒 stage 路径改写到临时根；内层 /tmp、/opt 由 fake docker 映射到 inner_root。
+        for prefix in ("/tmp/xt-up-", "/tmp/xt-dl-", "/tmp/xt-art-out-"):
+            command = command.replace(prefix, str(self.outer_root) + prefix)
+        env = {
+            **os.environ,
+            "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+            "FAKE_INNER_ROOT": str(self.inner_root),
+        }
+        proc = subprocess.run(
+            ["/bin/sh", "-c", command], capture_output=True, text=True, env=env, timeout=timeout or 10
+        )
+        return _result(proc.returncode, proc.stdout, proc.stderr)
+
+
+def test_copy_roundtrip_streams_through_inner_container_mount_namespace(tmp_path):
+    async def scenario():
+        inner = ShellInner(tmp_path)
+        client = ComposeAwareClient(inner)
+        payload = b"\x00binary\xffpayload"
+        assert await client.upload(_handle(), "/tmp/nested/dir/file.bin", payload, timeout=5.0) is None
+        # 内容落在内层 mount namespace（tmpfs /tmp 情形），而不是外层 stage 所在 rootfs。
+        assert (inner.inner_root / "tmp/nested/dir/file.bin").read_bytes() == payload
+        assert await client.download(_handle(), "/tmp/nested/dir/file.bin", timeout=5.0) == payload
+        assert not list((inner.outer_root / "tmp").iterdir())
+        commands = [call[1] for call in inner.calls if call[0] == "exec"]
+        assert commands and all("docker cp" not in command for command in commands)
+
+    asyncio.run(scenario())
+
+
+def test_install_archive_extracts_into_tmpfs_like_inner_tmp(tmp_path):
+    source = tmp_path / "runtime.tar.gz"
+    with tarfile.open(source, "w:gz") as archive:
+        member = tarfile.TarInfo("bin/tool.txt")
+        data = b"tool"
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+
+    async def scenario():
+        inner = ShellInner(tmp_path)
+        client = ComposeAwareClient(inner)
+        result = await install_archive(
+            client, _handle(), ArchiveInstall(source=str(source), dest="/opt/runtime"), timeout=10.0
+        )
+        assert result is None, result
+        assert (inner.inner_root / "opt/runtime/bin/tool.txt").read_text() == "tool"
+        assert not list((inner.inner_root / "tmp").glob("xt-install-*.tar"))
 
     asyncio.run(scenario())
 
@@ -288,7 +414,7 @@ def test_package_mirror_injects_script_into_inner_container_without_upload(tmp_p
         assert await run_package_mirror(client, ResourceHandle("main", "sid"), spec, offline=False) is None
         assert not [call for call in inner.calls if call[0] == "upload"]
         (direct,) = [call[1] for call in inner.calls if call[0] == "exec"]
-        assert direct.startswith("printf '%s'") and "docker compose" not in direct
+        assert direct.startswith("command -v base64 >/dev/null && printf '%s'") and "docker compose" not in direct
         assert subprocess.run(["/bin/sh", "-c", direct], capture_output=True, text=True, timeout=5).returncode == 0
 
     asyncio.run(scenario())

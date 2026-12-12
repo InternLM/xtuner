@@ -68,6 +68,7 @@ class AdaptiveConcurrencyGate:
         self.changed = asyncio.Event()
         self.health = None
         self.rate_limited_count = 0
+        self.ssthresh: int | None = None  # 429 减半后的线性恢复阈值；None 表示尚未拥塞。
 
     def pulse(self):
         old, self.changed = self.changed, asyncio.Event()
@@ -130,9 +131,9 @@ class AdaptiveConcurrencyGate:
         usable = max(1, k * 9 // 10) if k else 0
         spare = usable - len(self.unseen)
         self.credit = max(0, spare)
-        # 冷启动倍增爬坡：首步 32，随后逐轮翻倍（0->32->64->128->160 仅 4 个 20s tick），
-        # 取代固定 +8 的 ~400s 冷启动；n+spare 与 max 仍封顶，配额紧张时步长自动收窄。
-        step = max(32, self.limit)
+        # 冷启动倍增爬坡：首步 32，随后逐轮翻倍（0->32->64->128->160 仅 4 个 20s tick）；
+        # 429 减半后改回线性 +8，避免冷却结束一跳翻倍造成锯齿振荡。
+        step = max(32, self.limit) if self.ssthresh is None or self.limit < self.ssthresh else 8
         self.control("quota", max(0, min(self.max, self.n + spare, self.limit + step)), "fresh")
 
     def passive(self, ceiling, reason):
@@ -204,6 +205,7 @@ class AdaptiveConcurrencyGate:
         self.cool_until, self.success = self.mono() + 40, False
         self.rate_limited_count += 1
         if first:
+            self.ssthresh = max(1, self.limit // 2)
             self.control(self.mode, max(1, self.limit // 2) if self.limit else 0, "create_429")
         self.pulse()
 

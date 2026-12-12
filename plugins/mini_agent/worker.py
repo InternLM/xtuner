@@ -78,6 +78,13 @@ def diagnose_harness_outcome(report: AgentReport | Failure, proc_out: ProcessOut
     return report
 
 
+def _idle_timeout_failure(idle_seconds: float | None) -> Failure:
+    assert idle_seconds is not None
+    return Failure(
+        "AGENT_IDLE_TIMEOUT", "harness", f"agent idle for {idle_seconds:g}s with no in-flight model request"
+    )
+
+
 async def _run_harness_in_bridge(
     adapter: HarnessAdapter, req: WorkerRequest, ctx: HarnessContext, bridge: SessionBridge, work_dir: Path
 ) -> AgentReport | Failure:
@@ -92,11 +99,13 @@ async def _run_harness_in_bridge(
     if isinstance(invocation, Failure):
         return invocation
     idle_seconds = req.limits.idle_seconds
+    owner = asyncio.current_task()
+    assert owner is not None
+    # 记录看门狗发出取消前的计数；收尾期间到达的外部取消必须继续传播。
+    base_cancels = owner.cancelling()
     idle_fired = False
     watcher: asyncio.Task[None] | None = None
     if idle_seconds is not None and idle_seconds > 0:
-        owner = asyncio.current_task()
-        assert owner is not None
 
         async def watch_idle() -> None:
             nonlocal idle_fired
@@ -116,26 +125,21 @@ async def _run_harness_in_bridge(
     except AgentStopUnconfirmed as exc:
         # 只拿到停止未确认这一份错误，可以交回对应失败码；混有取消的异常组继续上抛。
         return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, BaseExceptionGroup) as exc:
         if not idle_fired:
             raise
-        assert idle_seconds is not None
-        return Failure(
-            "AGENT_IDLE_TIMEOUT", "harness", f"agent idle for {idle_seconds:g}s with no in-flight model request"
-        )
-    except BaseExceptionGroup as exc:
-        # 只有空闲取消才转换异常组；外部取消/Bridge 故障保持原有上抛路径。
-        if not idle_fired:
+        # 先抵消本次 watch_idle 发出的那一次取消；仍有剩余计数说明另有外部 SIGTERM/外层超时，必须继续传播。
+        if owner.uncancel() > base_cancels:
             raise
-        # 收割失败不能因为空闲取消而丢失；取消与残留进程并存时仍报告停止未确认。
-        if any(isinstance(error, AgentStopUnconfirmed) for error in exc.exceptions):
+        if isinstance(exc, asyncio.CancelledError):
+            return _idle_timeout_failure(idle_seconds)
+        # 异常组仅在全成员属于取消/停止未确认时才转换；混有独立异常原样上抛。
+        handled, other = exc.split((asyncio.CancelledError, AgentStopUnconfirmed))
+        if other is not None:
+            raise
+        if handled is not None and handled.subgroup(AgentStopUnconfirmed) is not None:
             return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(exc))
-        if all(isinstance(error, asyncio.CancelledError) for error in exc.exceptions):
-            assert idle_seconds is not None
-            return Failure(
-                "AGENT_IDLE_TIMEOUT", "harness", f"agent idle for {idle_seconds:g}s with no in-flight model request"
-            )
-        raise
+        return _idle_timeout_failure(idle_seconds)
     if isinstance(proc_out, Failure):
         return proc_out
     return diagnose_harness_outcome(bridge.finalize_report(adapter.interpret(proc_out, ctx)), proc_out)

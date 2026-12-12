@@ -153,8 +153,10 @@ def test_package_mirror_streams_script_to_stdin_without_upload(tmp_path):
     assert [kind for kind, *_ in client.calls] == ["exec"], "package mirror must not upload any temporary file"
     command = client.calls[0][1]
     assert "base64 -d |" in command and command.endswith(" sh -s") and "xt-mirror" not in command
+    assert command.startswith("command -v base64 >/dev/null && ")
     assert "/usr/bin/env MIRROR_OUT=" in command and "MIRROR_TOKEN=nexus:8081" in command
-    assert base64.b64decode(shlex.split(command)[2]) == script.read_bytes()
+    tokens = shlex.split(command)
+    assert base64.b64decode(tokens[tokens.index("printf") + 2]) == script.read_bytes()
     assert out.read_text() == "nexus:8081"
 
 

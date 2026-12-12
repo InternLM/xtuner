@@ -57,14 +57,13 @@ async def run_package_mirror(
         # （`sh: cannot open /tmp/xt-mirror-*.sh`），单盒与 DinD 统一走零临时文件路径。
         # 脚本仅几 KB，base64 内联远低于 ARG_MAX；POSIX 管道退出码就是 sh -s 的真实退出码。
         encoded = base64.b64encode(Path(spec.script_path).read_bytes()).decode("ascii")
-        runner = "sh"
-        if spec.env:
-            # env 必须挂到 sh -s 本身；若放在 printf 前只会影响 printf，脚本进程读不到。
-            runner = "/usr/bin/env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(spec.env.items())) + " sh"
+        # env 必须挂到 sh -s 本身；若放在 printf 前只会影响 printf，脚本进程读不到。
+        runner = _env_prefix(spec.env) + "sh"
+        # 缺少 base64 时显式失败：管道无 pipefail，空流会让 sh -s 以 rc=0 静默跳过镜像配置。
         return await _exec_ok(
             client,
             handle,
-            f"printf '%s' {shlex.quote(encoded)} | base64 -d | {runner} -s",
+            f"command -v base64 >/dev/null && printf '%s' {shlex.quote(encoded)} | base64 -d | {runner} -s",
             timeout=spec.timeout_sec,
             code="PKG_MIRROR_FAILED",
         )
@@ -189,6 +188,12 @@ async def _probe_command(
     return result if isinstance(result, Failure) else result.return_code == 0
 
 
+def _env_prefix(env: dict[str, str] | None) -> str:
+    if not env:
+        return ""
+    return "/usr/bin/env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items())) + " "
+
+
 async def _exec_ok(
     client: Any,
     handle: Any,
@@ -199,10 +204,7 @@ async def _exec_ok(
     env: dict[str, str] | None = None,
     cwd: str = "/tmp",
 ) -> Failure | None:
-    prefix = ""
-    if env:
-        prefix = "/usr/bin/env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items())) + " "
-    result = await client.exec(handle, prefix + command, cwd=cwd, timeout=timeout)
+    result = await client.exec(handle, _env_prefix(env) + command, cwd=cwd, timeout=timeout)
     if isinstance(result, Failure):
         return result
     return (

@@ -8,16 +8,20 @@
   - test_three_times_idle_slow_request_freezes_the_timer
   - test_round_gaps_shorter_than_idle_do_not_trip
   - test_disabled_watchdog_defers_to_agent_budget
+  - test_idle_timeout_does_not_leak_cancellation_count
+  - test_external_cancel_during_idle_cleanup_propagates
 """
 
 import asyncio
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
 import httpx
 import psutil
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from mini_agent import (
@@ -31,6 +35,8 @@ from mini_agent import (
     decode_worker_result,
 )
 from mini_agent.bridge import SessionBridge
+from mini_agent.harness_api import HarnessAdapter, HarnessContext, HarnessOutcome, Invocation
+from mini_agent.worker import _run_harness_in_bridge
 from test_bridge import model_server, request
 
 
@@ -200,3 +206,90 @@ class TestWorkerIdleWatchdog:
         )
         assert isinstance(outcome, Failure) and outcome.code == "AGENT_TIMEOUT", outcome
         assert not psutil.pid_exists(int((tmp_path / "idle-descendant.pid").read_text()))
+
+
+class _SilentHarness(HarnessAdapter):
+    """测试内真实子进程 Harness：静默等待，不发模型请求。"""
+
+    protocol = "chat"
+
+    def __init__(self, marker: Path | None = None) -> None:
+        self.marker = marker
+
+    def prepare(self, options, ctx):
+        if self.marker is None:
+            script = "import time; time.sleep(60)"
+        else:
+            script = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'], "
+                "start_new_session=True)\n"
+                f"open({str(self.marker)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n"
+            )
+        return Invocation((sys.executable, "-c", script), ctx.workspace, dict(os.environ))
+
+    def interpret(self, output, ctx):
+        return HarnessOutcome("Complete")
+
+
+def _worker_request(tmp_path: Path, *, idle_seconds: float) -> WorkerRequest:
+    return WorkerRequest(
+        str(tmp_path),
+        "idle",
+        HarnessSpec("unused"),
+        ModelSettings("http://127.0.0.1:1", "idle", "mock", {}, SequenceLimits(100, 100, 10)),
+        HarnessLimits(30, 5, idle_seconds=idle_seconds),
+    )
+
+
+def _harness_context(tmp_path: Path, bridge: SessionBridge, req: WorkerRequest) -> HarnessContext:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    return HarnessContext(
+        workspace=str(tmp_path),
+        instruction="idle",
+        bridge_url=bridge.url,
+        bridge_token=bridge.token,
+        work_dir=work_dir,
+        model=req.model,
+        limits=req.limits,
+        tool_user=None,
+        tool_env=dict(os.environ),
+        env={},
+    )
+
+
+class TestWorkerIdleCancellation:
+    """Worker 层：空闲取消必须抵消自身计数，且不能吞掉收尾期间的外部取消。"""
+
+    def test_idle_timeout_does_not_leak_cancellation_count(self, tmp_path):
+        # 空闲超时返回 AGENT_IDLE_TIMEOUT 后，主任务 cancelling() 必须回到 0。
+        async def scenario():
+            req = _worker_request(tmp_path, idle_seconds=0.2)
+            async with SessionBridge(req, "chat") as bridge:
+                ctx = _harness_context(tmp_path, bridge, req)
+                owner = asyncio.current_task()
+                result = await _run_harness_in_bridge(_SilentHarness(), req, ctx, bridge, tmp_path / "work")
+                assert isinstance(result, Failure) and result.code == "AGENT_IDLE_TIMEOUT", result
+                assert owner.cancelling() == 0
+
+        asyncio.run(scenario())
+
+    def test_external_cancel_during_idle_cleanup_propagates(self, tmp_path):
+        # 空闲收割期间到达的外部取消必须继续传播，不能被吞成 AGENT_IDLE_TIMEOUT。
+        async def scenario():
+            req = _worker_request(tmp_path, idle_seconds=0.2)
+            marker = tmp_path / "child.pid"
+            async with SessionBridge(req, "chat") as bridge:
+                ctx = _harness_context(tmp_path, bridge, req)
+                owner = asyncio.current_task()
+                # 子进程忽略 SIGTERM，收割至少等待 2s；此时补发一次外部取消。
+                asyncio.get_running_loop().call_later(0.6, owner.cancel)
+                with pytest.raises(BaseExceptionGroup):
+                    await _run_harness_in_bridge(_SilentHarness(marker), req, ctx, bridge, tmp_path / "work")
+                assert marker.exists()
+                assert not psutil.pid_exists(int(marker.read_text()))
+
+        asyncio.run(scenario())

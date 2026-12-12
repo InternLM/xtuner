@@ -25,7 +25,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
-- **空闲看门狗**：`HarnessLimits.idle_seconds`（默认 900s，`None`/`<=0` 关闭）只在**没有**在途模型请求时计时；请求在途（RequestGate 排队、跨权重更新暂停、长 GPU 推理）期间计时完全冻结。静默超时取消 Harness 并等进程树完整收割，确认干净时返回 `AGENT_IDLE_TIMEOUT`，收割失败仍返回 `AGENT_STOP_UNCONFIRMED`；外部取消与 `agent_seconds` 预算语义不变。
+- **空闲看门狗**：`HarnessLimits.idle_seconds`（默认 900s，`None`/`<=0` 关闭）只在**没有**在途模型请求时计时；请求在途（RequestGate 排队、跨权重更新暂停、长 GPU 推理）期间计时完全冻结。静默超时取消 Harness 并等进程树完整收割，确认干净时返回 `AGENT_IDLE_TIMEOUT`，收割失败仍返回 `AGENT_STOP_UNCONFIRMED`；空闲取消会 `uncancel()` 自身计数，收割期间到达的外部取消/外层超时继续传播，不会被吞成空闲超时。
 - 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
 - 外部配置类可使用标准库dataclass或自行携带Pydantic；`build()`返回实现`prepare(options, ctx)`与`interpret(proc, ctx)`的`HarnessAdapter`。构造参数由配置类校验，prepare仍收到原options以保持现有适配接口。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
 

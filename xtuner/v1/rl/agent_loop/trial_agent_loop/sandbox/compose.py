@@ -497,7 +497,6 @@ class ComposeAwareClient:
             "upload",
             timeout,
             ensure_parent=True,
-            service=service,
         )
 
     async def download(
@@ -630,18 +629,30 @@ class ComposeAwareClient:
         *,
         stage_suffix: str = "",
         ensure_parent: bool = False,
-        service: str | None = None,
     ) -> Failure | None:
         stage = f"{stage_prefix}{uuid4().hex}{stage_suffix}"
         if isinstance(up := await self.inner.upload(handle, stage, content, timeout=timeout), Failure):
             return up
         try:
-            command = f"docker cp {shlex.quote(stage)} {shlex.quote(f'{cid}:{dest}')}"
+            # docker exec -i 在目标容器真实 mount namespace 内落盘：docker cp 只写 overlayfs，
+            # 看不到内层 tmpfs /tmp，会静默写进被挂载遮蔽的底层而让后续读取找不到文件。
             if ensure_parent:
-                assert handle.compose is not None
                 parent = str(PurePosixPath(dest).parent)
-                mkdir = wrap_inner_exec(handle.compose, f"mkdir -p {shlex.quote(parent)}", cwd="/", service=service)
-                command = f"{mkdir} && {command}"
+                inner = [
+                    "docker",
+                    "exec",
+                    "-i",
+                    cid,
+                    "/bin/sh",
+                    "-c",
+                    'mkdir -p "$2" && rm -f "$1" && cat > "$1"',
+                    "_",
+                ]
+                args = [*inner, dest, parent]
+            else:
+                inner = ["docker", "exec", "-i", cid, "/bin/sh", "-c", 'rm -f "$1" && cat > "$1"', "_"]
+                args = [*inner, dest]
+            command = f"{shlex.join(args)} < {shlex.quote(stage)}"
             return await _exec_ok(self.inner, handle, command, code=code, phase=phase, timeout=timeout)
         finally:
             await self.inner.exec(handle, f"rm -f {shlex.quote(stage)}", cwd="/", timeout=10.0)
@@ -660,7 +671,8 @@ class ComposeAwareClient:
     ) -> bytes | None | Failure:
         stage = f"{stage_prefix}{uuid4().hex}{stage_suffix}"
         try:
-            command = f"docker cp {shlex.quote(f'{cid}:{source}')} {shlex.quote(stage)}"
+            # 直接从目标容器 mount namespace 读出文件流，支持 tmpfs /tmp 内的临时 tar 与文件。
+            command = f"{shlex.join(['docker', 'exec', cid, 'cat', source])} > {shlex.quote(stage)}"
             err = await _exec_ok(self.inner, handle, command, code=code, phase=phase, timeout=timeout)
             if isinstance(err, Failure):
                 return err

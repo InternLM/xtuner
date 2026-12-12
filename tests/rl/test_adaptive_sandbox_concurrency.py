@@ -292,6 +292,34 @@ def test_same_wave_429_halves_once_and_cooldown_expiry_wakes_before_next_poll(ca
     assert sum('"reason": "create_429"' in r.message for r in caplog.records) == 1
 
 
+def test_429_recovery_is_linear_to_ssthresh_instead_of_jumping_back():
+    async def scenario():
+        clock = Clock()
+        provider = Provider(clock, (2000, 6000, 1000))
+        gate = AdaptiveConcurrencyGate(160, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
+        async with occupants(gate, 1600) as (entered, releases, _):
+            # 冷启动倍增到 160，随后 429 折半并记录 ssthresh=80；充足等待者持续驱动轮询与准入。
+            assert len(entered) == 32
+            await clock.advance(20)
+            await clock.advance(20)
+            await clock.advance(20)
+            assert gate.limit == 160
+            await clock.advance(1)
+            gate.on_rate_limited()
+            for i in list(entered):
+                releases[i].set()
+            await settle()
+            assert gate.limit == 80 and gate.ssthresh == 80 and gate.n == 0
+            recovered = []
+            for _ in range(12):
+                await clock.advance(20)
+                recovered.append(gate.limit)
+            # 冷却期内保持 80；到期后按 +8 线性恢复，绝不 80 -> 160 一跳。
+            assert recovered == [80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 160]
+
+    asyncio.run(scenario())
+
+
 def test_cancelling_the_probe_owner_preserves_other_waiters_and_poll_throttle():
     async def scenario():
         clock = Clock()
