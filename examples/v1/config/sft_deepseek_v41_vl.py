@@ -1,0 +1,213 @@
+"""Supervised fine-tuning of DeepSeek-V4.1-Flash with images: the vision tower,
+the aligner and the text backbone, all trained.
+
+Three things make this the vision-language counterpart of ``sft_deepseek_v41.py``.
+``DeepseekV41BaseConfig.from_hf`` builds the vision tower, the aligner and the text backbone, where
+the text-only configuration builds the backbone alone and leaves the other two in the checkpoint.
+``DeepseekV41VLTokenizeFnConfig`` reads the image settings and the image token from the
+checkpoint: the release has no processor file. And ``deepseek_v41_vl_sft_collator`` concatenates
+the pixel patches of a pack and checks every image span against its patch grid.
+
+The data is a JSONL file of conversations in the format of the text configuration, where a user
+message may carry image blocks::
+
+    {"messages": [
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "a.jpg", "image_wh": [896, 672]}},
+            {"type": "text", "text": "What is shown?"}]},
+        {"role": "assistant", "content": "…"}]}
+
+``image_wh`` is the pixel size of the image. The number of tokens of a sample is counted from it,
+before the image is read; a sample whose image turns out to have another size is refused, and the
+dataset replaces it with a fake sample and logs a warning. Paths are relative to ``VL_MEDIA_ROOT``.
+
+A pack may hold images and text-only samples alike. The vision side runs on every pack, also on
+one without images, so that its parameters take part in the forward and the backward pass on every
+GPU alike. Under ``SP_SIZE`` every GPU of a row encodes all the images of the pack and reads what
+the tokens of its own stretch take.
+
+Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``VL_DATA_PATH``. The rest is as in the text
+configuration, Muon included (``OPTIMIZER=muon``; ``LR`` defaults to AdamW's value, Muon needs a
+larger one). The release does not fit a node;
+``xtuner/tools/model_converters/make_deepseek_v41_crop.py --vision`` writes a directory with its
+first layers and their vision side. On the first four layers with it (125.5 GiB as published, one
+node of eight H200, ``EP_SIZE`` 8, ``PACK_MAX_LENGTH`` 8192, ``GLOBAL_BATCH_SIZE`` 8, Muon at 3e-5),
+the peak memory was 117 GiB on the first rank (118 GiB on the largest of the eight) and an update
+took 15 s and 16 s at the median (2026-12-15, twenty updates, twice, on the stack as re-cut). The
+gradient norm spikes in one update of some runs, two of the six that day; it is not located (the
+design note, §9.7).
+
+Nothing is compiled: ``TORCH_COMPILE`` is refused as in the text configuration, and while
+``FSDPConfig.torch_compile`` is false the trainer turns torch.compile off for the whole model, the
+blocks of the vision tower included. Those blocks compile on their own by default once it is true,
+and change the numbers when they do: in the run above with them compiled, the first loss differed by
+2.3e-4 relative and an update took 14.6 s at the median against 15.2 s and 16.1 s with them eager
+(on the stack before the re-cut, the same day: 14.7 s against 15.9 s and 15.8 s).
+
+Nothing is saved unless an interval is given in the environment (``CHECKPOINT_INTERVAL``,
+``HF_INTERVAL``, ``SNAPSHOT_INTERVAL``): the trainer would save once, at the last step, were it given
+no interval at all. An interval for the training state alone (``CHECKPOINT_INTERVAL`` or
+``SNAPSHOT_INTERVAL`` without ``HF_INTERVAL``) is refused: the trainer would then still write the
+model in HuggingFace format once, at the last step, which the released model does not fit on one
+node (``docs/design/model/deepseek_v41_flash.md``, §9.7). The trainer's switch is
+``DEBUG_SKIP_SAVE``, on here unless an interval is given; given as off with no interval it is
+refused, since the trainer would then save once, at the last step.
+"""
+
+import os
+
+from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
+from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
+from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
+from xtuner.v1.loss import CELossConfig
+from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
+from xtuner.v1.train import TrainerConfig
+
+
+def _get_bool_env(name: str, default: bool = False) -> bool:
+    return os.environ.get(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
+
+
+def _get_gib_env(name: str) -> int | None:
+    return None if name not in os.environ else round(float(os.environ[name]) * 2**30)
+
+
+def _get_interval_env(name: str) -> int | None:
+    return int(os.environ[name]) if name in os.environ else None
+
+
+# The trainer saves once, at the last step, when a model that can be saved is given no interval at
+# all. Here nothing is saved unless an interval is asked for; and the training state alone is not
+# saved either, since the trainer would add the model in HuggingFace format at the last step.
+SAVE_INTERVALS = ("CHECKPOINT_INTERVAL", "HF_INTERVAL", "SNAPSHOT_INTERVAL")
+STATE_INTERVALS = ("CHECKPOINT_INTERVAL", "SNAPSHOT_INTERVAL")
+save_asked = any(name in os.environ for name in SAVE_INTERVALS)
+if any(name in os.environ for name in STATE_INTERVALS) and "HF_INTERVAL" not in os.environ:
+    raise ValueError(
+        "CHECKPOINT_INTERVAL and SNAPSHOT_INTERVAL save the training state, and the trainer then writes the "
+        "model in HuggingFace format once more, at the last step; the released model does not fit on one node "
+        "that way. Give HF_INTERVAL too, or save nothing (docs/design/model/deepseek_v41_flash.md, §9.7)."
+    )
+# `DEBUG_SKIP_SAVE` is what the trainer reads. It is on here unless an interval is given; given as off
+# with no interval, it would have the trainer save once, at the last step, like no switch at all.
+skip_save = _get_bool_env("DEBUG_SKIP_SAVE", not save_asked)
+if "DEBUG_SKIP_SAVE" in os.environ and not skip_save and not save_asked:
+    raise ValueError(
+        "DEBUG_SKIP_SAVE is off and no interval is given: the trainer would then write the model in "
+        "HuggingFace format once, at the last step. Give an interval, or leave DEBUG_SKIP_SAVE alone."
+    )
+
+
+DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
+VL_DATA_PATH = os.environ["VL_DATA_PATH"]
+VL_MEDIA_ROOT = os.environ.get("VL_MEDIA_ROOT", VL_DATA_PATH)
+EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
+
+work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_vl_sft")
+global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
+sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
+pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
+total_step = int(os.environ.get("TOTAL_STEP", "10"))
+
+loss_cfg = CELossConfig(
+    mode=os.environ.get("LOSS_MODE", "chunk"),
+    chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
+)
+
+model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH)
+# The settings of the text backbone are those of the text configuration.
+text = model_cfg.text_config
+text.lm_loss_cfg = loss_cfg
+text.ep_size = EP_SIZE
+text.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+text.compile_cfg = False
+text.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
+block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
+text.hc.projection_block_size = text.router_projection_block_size = block
+model_cfg.vision_config.attn_impl = os.environ.get("VISION_ATTN_IMPL", "flash_attention").strip().lower()
+
+dataset_config = [
+    {
+        "dataset": DatasetConfig(
+            name="deepseek_v41_vl",
+            anno_path=VL_DATA_PATH,
+            class_name="VLMJsonlDataset",
+            media_root=VL_MEDIA_ROOT,
+            sample_ratio=1.0,
+            cache_dir=os.path.join(work_dir, "jsonl_cache"),
+            cache_tag=f"deepseek_v41_vl_{sample_max_length}",
+        ),
+        "tokenize_fn": DeepseekV41VLTokenizeFnConfig(model_path=DEEPSEEK_V41_MODEL_PATH, max_length=sample_max_length),
+    }
+]
+
+dataloader_config = DataloaderConfig(
+    dataset_config_list=dataset_config,
+    collator="deepseek_v41_vl_sft_collator",
+    collator_kwargs={
+        "image_token_id": model_cfg.image_token_id,
+        "downsample_ratio": model_cfg.projector_config.downsample_ratio,
+    },
+    pack_level=os.environ.get("PACK_LEVEL", "soft"),
+    pack_max_length=pack_max_length,
+    pack_chunk_size=int(os.environ.get("PACK_CHUNK_SIZE", "10000")),
+    pack_workers=int(os.environ.get("PACK_WORKERS", "4")),
+    global_pack=_get_bool_env("GLOBAL_PACK", True),
+    group_by_length=_get_bool_env("GROUP_BY_LENGTH", True),
+    num_workers=int(os.environ.get("DATALOADER_NUM_WORKERS", "4")),
+)
+
+lr = float(os.environ.get("LR", "1e-6"))
+optimizer = os.environ.get("OPTIMIZER", "adamw").lower()
+if _get_bool_env("TORCH_COMPILE", False):
+    raise NotImplementedError("torch.compile is not validated for DeepSeek-V4.1; unset TORCH_COMPILE")
+if optimizer == "muon":
+    # The Muon conventions of the text configuration, which this model's numerical alignment with
+    # AutoModel settled on.
+    optim_cfg = MuonConfig(
+        lr=lr,
+        clip_grad_mode="all",
+        lm_head_lr=lr / (text.hidden_size**0.5),
+        split_fused_projections=False,
+        embed_weight_decay=0.0,
+        lm_head_weight_decay=0.0,
+        moe_gate_up_joint=True,
+        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+        swap_optimizer_bytes=_get_gib_env("SWAP_OPTIMIZER_GIB"),
+    )
+elif optimizer == "adamw":
+    optim_cfg = AdamWConfig(
+        lr=lr,
+        foreach=_get_bool_env("ADAMW_FOREACH", False),
+        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+    )
+else:
+    raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
+lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
+fsdp_cfg = FSDPConfig(cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=False, ep_size=EP_SIZE)
+
+trainer = TrainerConfig(
+    model_cfg=model_cfg,
+    load_from=DEEPSEEK_V41_MODEL_PATH,
+    tokenizer_path=DEEPSEEK_V41_MODEL_PATH,
+    strict_load=True,
+    optim_cfg=optim_cfg,
+    dataloader_cfg=dataloader_config,
+    lr_cfg=lr_cfg,
+    loss_cfg=loss_cfg,
+    fsdp_cfg=fsdp_cfg,
+    global_batch_size=global_batch_size,
+    total_step=total_step,
+    # Intra-layer micro-batches are not supported by this model.
+    intra_layer_micro_batch=1,
+    sp_size=int(os.environ.get("SP_SIZE", "1")),
+    checkpoint_interval=_get_interval_env("CHECKPOINT_INTERVAL"),
+    checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
+    hf_interval=_get_interval_env("HF_INTERVAL"),
+    hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
+    snapshot_interval=_get_interval_env("SNAPSHOT_INTERVAL"),
+    work_dir=work_dir,
+    profile_time=_get_bool_env("PROFILE_TIME", False),
+    profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
+    debug_skip_save=skip_save,
+)
