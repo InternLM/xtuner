@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -42,12 +43,28 @@ def test_invalid_worker_envelopes_are_failures(payload):
     assert result.code == "RESULT_INCOMPLETE"
 
 
+def test_worker_request_rejects_non_boolean_reap_descendants():
+    # wire 入口收到 int/字符串/null 时必须报错，不能按真值静默反转保留语义。
+    from mini_agent import HarnessLimits, HarnessSpec, ModelSettings, SequenceLimits, WorkerRequest
+
+    request = WorkerRequest(
+        "/workspace",
+        "x",
+        HarnessSpec(module="mini_swe"),
+        ModelSettings("http://model/v1", "s", "m", {}, SequenceLimits(10, 10, 1)),
+        HarnessLimits(agent_seconds=1, request_seconds=1),
+    )
+    for bad in (1, "false", None):
+        with pytest.raises(ValueError, match="reap_descendants"):
+            WorkerRequest.from_json(json.dumps(dict(asdict(request), reap_descendants=bad)))
+
+
 def test_worker_contract_roundtrips_in_stdlib_only_python():
     plugins = Path(__file__).resolve().parents[3] / "plugins"
     program = """
 import json
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import mini_agent as ma
 request = ma.WorkerRequest(
     workspace="/workspace", instruction="fix the bug",
@@ -67,6 +84,14 @@ assert default_request.max_request_body_bytes == 16 * 1024**2
 assert default_request.reap_descendants is True
 opt_out = dict(asdict(request), reap_descendants=False)
 assert ma.WorkerRequest.from_json(json.dumps(opt_out)).reap_descendants is False
+# 非 bool（int/字符串/null）必须快速失败，不能静默反转保留语义。
+for bad in (1, "false", None):
+    try:
+        replace(request, reap_descendants=bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"reap_descendants accepted {bad!r}")
 # 旧请求文件缺少 idle_seconds 时沿用 900s 默认，保持向后兼容。
 assert ma.HarnessLimits(agent_seconds=30, request_seconds=10).idle_seconds == 900.0
 legacy_limits = {key: value for key, value in legacy["limits"].items() if key != "idle_seconds"}

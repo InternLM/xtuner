@@ -28,12 +28,12 @@ async def run_process_tree(
     stderr_log: Path,
     reap_descendants: bool = True,
 ) -> ProcessOutput | Failure:
-    # 保留常驻服务时不能把自己设为 subreaper：setsid 守护进程一旦被收编就会随收尾被杀。
-    if reap_descendants and ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+    # 始终做 subreaper：正常退出时内核把存活后代托付给 PID 1（常驻服务得以保留），
+    # 异常收尾时全部后代（含 detached 新 session）都已在本 worker 名下，可一次收干净。
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
     exit_wait: asyncio.Task[int] | None = None
-    proc: asyncio.subprocess.Process | None = None
     stdout_log = stderr_log.with_suffix(".stdout")
     # Pipes inherited by an escaped tool can stay open after the Harness exits.
     # Files let us observe the Harness PID itself, then reap tools before reading.
@@ -44,8 +44,8 @@ async def run_process_tree(
                 cwd=invocation.cwd,
                 env=invocation.env,
                 start_new_session=True,
-                # 保留模式不继承 execd 的 stdin 管道；stdout/stderr 已落普通文件。
-                stdin=None if reap_descendants else asyncio.subprocess.DEVNULL,
+                # 不继承 execd 的 stdin 管道；stdout/stderr 已落普通文件。
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
             )
@@ -56,8 +56,9 @@ async def run_process_tree(
             # 已拿到启动或等待的原错误，仍须收回本 worker 名下的子工具。
             return_code, run_error = None, exc
         finally:
-            # 主进程退出码不能证明工具已停，先等同一个进程树收尾任务的回执。
-            stop_error, wait_cancel = await cleanup_process_tree(exit_wait, proc, reap_descendants)
+            # 仅正常退出且显式保留时跳过收割；异常收尾必须走完整进程树回收。
+            should_reap = reap_descendants or run_error is not None or return_code is None
+            stop_error, wait_cancel = await cleanup_process_tree(exit_wait, should_reap)
     return resolve_result_process_tree(return_code, run_error, stop_error, wait_cancel, stdout_log, stderr_log)
 
 
@@ -85,20 +86,15 @@ def find_error_harness_exit(
 
 async def cleanup_process_tree(
     exit_wait: asyncio.Task[int] | None,
-    proc: asyncio.subprocess.Process | None = None,
-    reap_descendants: bool = True,
+    reap: bool = True,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     async def cleanup() -> None:
         try:
-            with phase("worker/tools/stop"):
-                # 保留模式只回收 Harness 自身进程组，已脱离 PGID 的常驻服务不受影响。
-                stopped = (
-                    await reap_all_descendants(timeout=10.0)
-                    if reap_descendants
-                    else await stop_process_group(proc, exit_wait)
-                )
-            if not stopped:
-                raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
+            if reap:
+                with phase("worker/tools/stop"):
+                    reaped = await reap_all_descendants(timeout=10.0)
+                if not reaped:
+                    raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
         finally:
             if exit_wait is not None:
                 if not exit_wait.done():
@@ -162,32 +158,3 @@ async def reap_all_descendants(timeout: float) -> bool:
             return True
         await asyncio.sleep(0.05)
     return not me.children(recursive=True)
-
-
-async def stop_process_group(proc: asyncio.subprocess.Process | None, exit_wait: asyncio.Task[int] | None) -> bool:
-    """保留模式只回收 Harness 自身进程组；主进程已正常退出时原样保留常驻服务。"""
-    if proc is None or exit_wait is None or exit_wait.done():
-        return True
-    pgid = proc.pid
-
-    def live_group_member() -> bool:
-        # 僵尸仍留在进程组里使 killpg 成功，只有存活成员才代表收尾未完成。
-        for candidate in psutil.process_iter(["pid", "status"]):
-            try:
-                if candidate.info["status"] != psutil.STATUS_ZOMBIE and os.getpgid(candidate.info["pid"]) == pgid:
-                    return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
-                continue
-        return False
-
-    started: float = monotonic()
-    while monotonic() - started < 10.0:
-        sig = signal.SIGTERM if monotonic() - started < 2.0 else signal.SIGKILL
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            return True
-        if exit_wait.done() and not live_group_member():
-            return True
-        await asyncio.sleep(0.05)
-    return exit_wait.done() and not live_group_member()

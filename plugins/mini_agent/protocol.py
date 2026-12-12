@@ -169,6 +169,9 @@ class WorkerRequest:
     def __post_init__(self) -> None:
         if type(self.max_request_body_bytes) is not int or self.max_request_body_bytes <= 0:
             raise ValueError("max_request_body_bytes must be a positive integer")
+        # 非 bool 的真值/字符串会静默反转保留语义，必须在 wire 入口快速失败。
+        if type(self.reap_descendants) is not bool:
+            raise ValueError("reap_descendants must be a boolean")
 
     @classmethod
     def from_json(cls, raw_text: str) -> WorkerRequest:

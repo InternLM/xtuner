@@ -372,11 +372,12 @@ def test_claude_code_effort_is_forwarded_only_when_configured(tmp_path, effort):
 
 @pytest.mark.parametrize("effort", ["ultra", "", 3, True])
 def test_claude_code_rejects_invalid_effort(tmp_path, effort):
-    # 非枚举值在 prepare 阶段快速失败，不会带着错误参数启动 CLI。
+    # 非枚举值在 prepare 阶段快速失败，不会带着错误参数启动 CLI，也不白建隔离 HOME。
     failure = ClaudeCodeHarness().prepare({"claude_bin": "claude", "effort": effort}, _claude_context(tmp_path))
     assert failure == Failure(
         "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
     )
+    assert not (tmp_path / "work" / "claude_home").exists()
 
 
 def test_claude_code_reports_max_output_tokens_separately_from_process_failure(tmp_path):

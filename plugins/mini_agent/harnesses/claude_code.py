@@ -21,6 +21,12 @@ class ClaudeCodeHarness(HarnessAdapter):
         text_only = options.get("text_only", False)
         if type(text_only) is not bool:
             return Failure("CONFIG_INVALID", "prepare", "claude_code option text_only must be a boolean")
+        # 2.1.337 另有 xhigh 档；实验与评测口径为 low/medium/high/max，暂不放宽。
+        effort = options.get("effort")
+        if effort is not None and (not isinstance(effort, str) or effort not in {"low", "medium", "high", "max"}):
+            return Failure(
+                "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
+            )
         home: Path = ctx.make_cli_home("claude_home")
         # 注意：ANTHROPIC_BASE_URL 不能带 /v1，SDK 会自动拼接 /v1/messages；
         # 必须禁用非必要遥测流量（防止发 POST /api/event_logging/batch）并关闭 SDK 重试与联网工具。
@@ -52,11 +58,6 @@ class ClaudeCodeHarness(HarnessAdapter):
         if ctx.command_timeout_ms is not None:
             cli_env["BASH_DEFAULT_TIMEOUT_MS"] = str(ctx.command_timeout_ms)
             cli_env["BASH_MAX_TIMEOUT_MS"] = str(ctx.command_timeout_ms)
-        effort = options.get("effort")
-        if effort is not None and (not isinstance(effort, str) or effort not in {"low", "medium", "high", "max"}):
-            return Failure(
-                "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
-            )
         argv: list[str] = [
             str(options.get("claude_bin") or "claude"),
             "--print",
@@ -101,7 +102,9 @@ class ClaudeCodeHarness(HarnessAdapter):
         if result_ev is not None and result_ev.get("api_error") == "max_output_tokens":
             detail = result_ev.get("result")
             return Failure(
-                "HARNESS_MAX_OUTPUT_TOKENS", "agent", detail if isinstance(detail, str) else "max_output_tokens"
+                "HARNESS_MAX_OUTPUT_TOKENS",
+                "agent",
+                detail if isinstance(detail, str) and detail else "max_output_tokens",
             )
         # 2) 非 max-turns 场景仍要求退出码为 0。
         if (err := proc.require_zero_exit("claude")) is not None:
