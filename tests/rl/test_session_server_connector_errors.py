@@ -1,5 +1,6 @@
 """Public HTTP receipts for failures before and after a leased POST reaches the model."""
 
+import asyncio
 import json
 import socket
 from contextlib import asynccontextmanager
@@ -75,6 +76,66 @@ def successful_reply():
             ],
         }
     )
+
+
+class _BlockingSearch:
+    """Trace-store search double that holds on_request() open until released."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def remote(self, session_id, prompt_text, *, filter_none):
+        self.entered.set()
+        await self.release.wait()
+        return "", []
+
+
+class _BlockingTraceStore:
+    def __init__(self) -> None:
+        self.search = _BlockingSearch()
+
+
+class TestClosedGateShortCircuit:
+    """Admission-then-close: a closed gate must reject before any backend send."""
+
+    @pytest.mark.asyncio
+    async def test_closed_gate_after_admission_returns_410_without_forwarding(
+        self,
+        trace_store_and_tokenizer,  # noqa: F811
+    ):
+        """已准入请求在 on_request 等待前缀缓存期间遇到关闸时返回 410 且不转发后端。"""
+        _, tokenizer = trace_store_and_tokenizer
+        calls = []
+
+        async def backend(request):
+            calls.append(await request.json())
+            return successful_reply()
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", backend)
+        async with TestServer(app) as upstream:
+            async with session_proxy(str(upstream.make_url("")), tokenizer) as (server, http, url):
+                # 用可控的 trace store 复刻 on_request 异步查前缀缓存的窗口。
+                store = _BlockingTraceStore()
+                server.server.store = store
+
+                async def post():
+                    async with http.post(url + "/v1/chat/completions", json=generation("closed-gate")) as response:
+                        return response.status, await response.json()
+
+                request_task = asyncio.create_task(post())
+                await asyncio.wait_for(store.search.entered.wait(), 5)
+                await server.close_requests()
+                store.search.release.set()
+
+                status, payload = await asyncio.wait_for(request_task, 5)
+                assert status == 410
+                assert payload["message"] == "Agent session is retired"
+                assert calls == []
+                state = await server.request_status()
+                assert state["closed"] is True
+                assert state["active"] == [] and state["failures"] == {} and state["pending_backend"] == {}
 
 
 @pytest.mark.asyncio

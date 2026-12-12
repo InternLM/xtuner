@@ -152,14 +152,14 @@ class TestQwen35VLMoECheckpointEngineRecoveryE2E(unittest.TestCase):
     def _install_rollout_probe(self, trainer: Any) -> None:
         original_produce_batch = trainer.agent_loop_manager.produce_batch
 
-        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int) -> Any:
+        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int, **kwargs) -> Any:
             batch_size = TRAIN_BATCH_SIZE_BY_STEP.get(train_step, batch_size)
             self._record_event(f"rollout_{train_step}_started")
             if train_step == 2:
                 self._rollout_step_2_started.set()
 
             try:
-                result = await original_produce_batch(batch_size, train_step, model_step=model_step)
+                result = await original_produce_batch(batch_size, train_step, model_step=model_step, **kwargs)
                 self._produce_calls.append(
                     {
                         "batch_size": batch_size,

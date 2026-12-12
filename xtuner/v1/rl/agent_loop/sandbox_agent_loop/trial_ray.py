@@ -15,6 +15,8 @@ from typing import Callable, Literal
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from xtuner.v1.rl.utils.async_utils import run_ray_task_coroutine
+
 from .schemas import AgentRolloutItem
 
 
@@ -28,27 +30,10 @@ async def _run_local(item: AgentRolloutItem) -> AgentRolloutItem:
 
 
 def _execute_item(item_data: dict) -> dict:
-    # A synchronous Ray task occupies one worker while asyncio.run gives this
-    # invocation its own event loop. Construct all stateful clients in that loop.
+    # A synchronous Ray task occupies one worker while run_ray_task_coroutine gives this
+    # invocation its own event loop with SIG_IGN-safe cooperative cancellation.
     item = AgentRolloutItem.model_validate(item_data)
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        wakeup = None
-
-        def wake():
-            nonlocal wakeup
-            wakeup = loop.call_later(1, wake)
-
-        # Ray interrupts this synchronous worker with KeyboardInterrupt. A loop
-        # waiting indefinitely in select otherwise cannot service that signal.
-        wake()
-        try:
-            return await _run_local(item)
-        finally:
-            wakeup.cancel()
-
-    return asyncio.run(run()).model_dump(mode="python")
+    return run_ray_task_coroutine(lambda: _run_local(item)).model_dump(mode="python")
 
 
 _remote_item = ray.remote(num_cpus=1, num_gpus=0, max_retries=0, retry_exceptions=False)(_execute_item)

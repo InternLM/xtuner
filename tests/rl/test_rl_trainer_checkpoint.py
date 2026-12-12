@@ -110,6 +110,7 @@ class _FakeRolloutController:
         self.mark_worker_groups_lifecycle_state = _RemoteMethod(return_value=None)
         self.set_enable_partial_rollout = _RemoteMethod(return_value=None)
         self.validate_registered_workers_to_proxy = _RemoteMethod(return_value=_AwaitableValue(None))
+        self.abort_for_close = _RemoteMethod(return_value=_AwaitableValue(None))
         self.shutdown = _RemoteMethod(return_value=_AwaitableValue(None))
 
     def _generate(self, rollout_state):

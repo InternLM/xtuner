@@ -326,8 +326,8 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
     def _record_produce_batch(self, trainer) -> None:
         original_produce_batch = trainer.agent_loop_manager.produce_batch
 
-        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int):
-            result = await original_produce_batch(batch_size, train_step, model_step=model_step)
+        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int, **kwargs):
+            result = await original_produce_batch(batch_size, train_step, model_step=model_step, **kwargs)
             self.produce_calls.append(
                 {
                     "batch_size": batch_size,
