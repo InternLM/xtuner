@@ -17,6 +17,25 @@ TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导
     同时返回首段 prompt_ids,满足 input_ids == prompt_ids + response_ids。
 - test_empty_session_returns_empty_trace:
     不存在的 session 返回空 trace 而不是报错。
+TestTraceStorePrefixRpc —— 轻量前缀 RPC 与 commit_turn 原子写入
+- test_search_prefix_ids_returns_packed_tokens_and_expert_flag:
+    search_prefix_ids 只回传匹配长度、int32 打包 token ids 与专家完整标记；miss 返回空 buffer。
+- test_search_prefix_meta_matches_full_search:
+    标量查询的 matched_len/prefix_len/专家标记与 filter_none 搜索结果一致。
+- test_commit_turn_writes_delta_and_response:
+    一次 commit_turn 写入 delta 与 response,导出等价于两次顺序 insert。
+- test_commit_turn_fails_closed_on_prefix_drift:
+    前缀在查询后被改变时 commit_turn 拒绝写入,Trie 保持原状。
+- test_commit_turn_rejects_response_conflict_without_writing_delta:
+    response 目标节点冲突时整轮失败,delta 不会被半写入。
+- test_commit_turn_rejects_same_node_double_write_with_request_id:
+    delta 与 response 落在同一节点时,带 request_id 的覆盖与原两次 insert 一样被拒绝。
+- test_commit_turn_requires_complete_experts:
+    require_complete_experts 遇到缺 expert_key 的前缀节点时 fail-closed。
+- test_commit_turn_empty_turn_single_write_and_duplicate_conflict:
+    空回复只在 delta 节点写一次终止信息;同 key 重复空回复触发 Conflicting trace write。
+- test_commit_turn_creates_response_path_without_delta_segment:
+    delta 段为空但 old_prompt 未完全命中时,response 仍写入 old_prompt+后缀。
 """
 
 import asyncio
@@ -35,6 +54,7 @@ from xtuner.v1.rl.rollout.trace_store import (
     get_existing_store,
     release_and_discard_rollout_groups,
     release_existing_sessions,
+    unpack_token_ids,
 )
 
 
@@ -169,8 +189,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                 store.insert.remote(
                     "s",
                     "hello world",
-                    TokenizedSegment(text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3],
-                                     tool_call_count=2),
+                    TokenizedSegment(
+                        text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3], tool_call_count=2
+                    ),
                 )
             )
 
@@ -206,7 +227,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                     "s",
                     "hello there friend",
                     TokenizedSegment(
-                        text="there friend", token_ids=[8, 9, 10, 11], labels=[12, 13, 14, 15],
+                        text="there friend",
+                        token_ids=[8, 9, 10, 11],
+                        labels=[12, 13, 14, 15],
                         logprobs=[0.4, 0.5, 0.6, 0.7],
                     ),
                 )
@@ -305,8 +328,9 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
                 store.insert.remote(
                     "s",
                     "hello world",
-                    TokenizedSegment(text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3],
-                                     tool_call_count=3),
+                    TokenizedSegment(
+                        text="world", token_ids=[3, 4], labels=[6, 7], logprobs=[0.2, 0.3], tool_call_count=3
+                    ),
                 )
             )
 
@@ -405,5 +429,235 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
             self.assertEqual(trace["response_ids"], [3, 4, 5, 6])
             self.assertEqual(trace["input_ids"], trace["prompt_ids"] + trace["response_ids"])
             self.assertEqual(trace["tool_call_count"], 1)
+        finally:
+            ray.kill(store)
+
+
+class TestTraceStorePrefixRpc(unittest.TestCase):
+    """轻量前缀 RPC 与 commit_turn 原子写入行为。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.started_ray = False
+        try:
+            if not ray.is_initialized():
+                ray.init(address="local", num_cpus=1, include_dashboard=False, ignore_reinit_error=True)
+                cls.started_ray = True
+        except Exception as exc:
+            raise unittest.SkipTest(f"Ray init failed for trace-store tests: {exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.started_ray and ray.is_initialized():
+            ray.shutdown()
+
+    @staticmethod
+    def _prompt_segment(token_ids, request_id=None, expert_key=None):
+        return TokenizedSegment(
+            text="P",
+            token_ids=token_ids,
+            labels=[-100] * len(token_ids),
+            logprobs=[0.0] * len(token_ids),
+            request_id=request_id,
+            expert_key=expert_key,
+        )
+
+    def test_search_prefix_ids_returns_packed_tokens_and_expert_flag(self):
+        # 行为: 轻量查询只回传匹配长度、int32 打包 token ids 与专家完整标记
+        store = RolloutTraceStore.remote()
+        try:
+            ray.get(store.insert.remote("s", "hello ", self._prompt_segment([1, 2], expert_key="prompt-ref")))
+            ray.get(
+                store.insert.remote(
+                    "s",
+                    "hello world",
+                    TokenizedSegment(
+                        text="world", token_ids=[3, 4], labels=[3, 4], logprobs=[-0.1, -0.2], expert_key="ref"
+                    ),
+                )
+            )
+
+            matched_len, packed, all_have_experts = ray.get(store.search_prefix_ids.remote("s", "hello world!"))
+
+            self.assertEqual(matched_len, len("hello world"))
+            self.assertEqual(unpack_token_ids(packed), [1, 2, 3, 4])
+            self.assertTrue(all_have_experts)
+            # 任一命中节点缺 expert_key 时标记为不完整
+            ray.get(store.insert.remote("mixed", "P", self._prompt_segment([5])))
+            self.assertFalse(ray.get(store.search_prefix_ids.remote("mixed", "P"))[2])
+            self.assertEqual(ray.get(store.search_prefix_ids.remote("missing", "abc")), (0, b"", False))
+        finally:
+            ray.kill(store)
+
+    def test_search_prefix_meta_matches_full_search(self):
+        # 行为: 标量查询与 filter_none 全量搜索结果一致
+        store = RolloutTraceStore.remote()
+        try:
+            ray.get(store.insert.remote("s", "hello ", self._prompt_segment([1, 2])))
+            ray.get(
+                store.insert.remote(
+                    "s",
+                    "hello world",
+                    TokenizedSegment(text="world", token_ids=[3, 4], labels=[3, 4], logprobs=[-0.1, -0.2]),
+                )
+            )
+
+            prefix, nodes = ray.get(store.search.remote("s", "hello world!", filter_none=True))
+            meta = ray.get(store.search_prefix_meta.remote("s", "hello world!"))
+
+            self.assertEqual(meta[0], len(prefix))
+            self.assertEqual(meta[1], sum(len(node.value.token_ids) for node in nodes))
+            self.assertFalse(meta[2])  # response 节点缺 expert_key
+
+            ray.get(store.release_sessions.remote(["s"]))
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_writes_delta_and_response(self):
+        # 行为: 一次 commit_turn 写入 delta 与 response,导出等价于两次顺序 insert
+        store = RolloutTraceStore.remote()
+        try:
+            delta = self._prompt_segment([1, 2])
+            response = TokenizedSegment(text="world", token_ids=[3], labels=[3], logprobs=[-0.1], tool_call_count=1)
+            ray.get(store.commit_turn.remote("s", "hello ", delta, "world", response))
+
+            trace = ray.get(store.export_partial_training_trace.remote("s"))
+
+            self.assertEqual(trace["input_ids"], [1, 2, 3])
+            self.assertEqual(trace["labels"], [-100, -100, 3])
+            self.assertEqual(trace["tool_call_count"], 1)
+            self.assertEqual(trace["prompt_ids"], [1, 2])
+            self.assertEqual(trace["response_ids"], [3])
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_fails_closed_on_prefix_drift(self):
+        # 行为: 前缀在 on_request 查询后被改变时拒绝写入,Trie 保持原状
+        store = RolloutTraceStore.remote()
+        try:
+            ray.get(store.insert.remote("s", "P", self._prompt_segment([1, 2])))
+            ray.get(
+                store.insert.remote("s", "PX", TokenizedSegment(text="X", token_ids=[3], labels=[3], logprobs=[-0.1]))
+            )
+            before = ray.get(store.export_partial_training_trace.remote("s"))
+
+            with self.assertRaisesRegex(ValueError, "expected matched_len=1, got 2"):
+                ray.get(
+                    store.commit_turn.remote("s", "PX", self._prompt_segment([9]), "", None, expected_matched_len=1)
+                )
+
+            self.assertEqual(set(ray.get(store.keys.remote("s"))), {"P", "PX"})
+            self.assertEqual(ray.get(store.export_partial_training_trace.remote("s")), before)
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_rejects_response_conflict_without_writing_delta(self):
+        # 行为: response 目标节点冲突时整轮失败,delta 不会被半写入
+        store = RolloutTraceStore.remote()
+        try:
+            ray.get(store.insert.remote("s", "P", self._prompt_segment([1, 2])))
+            ray.get(store.insert.remote("s", "PA", self._prompt_segment([3], request_id="r1")))
+
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(store.commit_turn.remote("s", "P", self._prompt_segment([9]), "A", self._prompt_segment([7])))
+
+            # P 节点仍是原 prompt 段,而不是失败的 delta 段
+            _, nodes = ray.get(store.search.remote("s", "P", filter_none=True))
+            self.assertEqual(nodes[0].value.token_ids, [1, 2])
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_rejects_same_node_double_write_with_request_id(self):
+        # 行为: delta 与 response 落在同一节点时,带 request_id 的覆盖与原两次 insert 一样被拒绝
+        store = RolloutTraceStore.remote()
+        try:
+            delta = TokenizedSegment(
+                text="P", token_ids=[1], labels=[-100], logprobs=[0.0], request_id="r1", model_step=0
+            )
+            response = TokenizedSegment(
+                text="", token_ids=[2], labels=[2], logprobs=[-0.1], request_id="r1", model_step=0
+            )
+
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(store.commit_turn.remote("s", "P", delta, "", response))
+
+            self.assertEqual(ray.get(store.keys.remote("s")), [])
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_requires_complete_experts(self):
+        # 行为: require_complete_experts 遇到缺 expert_key 的前缀节点时 fail-closed
+        store = RolloutTraceStore.remote()
+        try:
+            ray.get(store.insert.remote("s", "P", self._prompt_segment([1, 2])))
+
+            with self.assertRaisesRegex(ValueError, "Incremental R3 requires an unchanged, complete trace prefix"):
+                ray.get(
+                    store.commit_turn.remote(
+                        "s",
+                        "P",
+                        self._prompt_segment([9]),
+                        "",
+                        None,
+                        expected_prefix_len=2,
+                        require_complete_experts=True,
+                    )
+                )
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_empty_turn_single_write_and_duplicate_conflict(self):
+        # 行为: 空回复只在 delta 节点写一次终止信息;同 key 重复空回复触发冲突
+        store = RolloutTraceStore.remote()
+        try:
+            terminal = TokenizedSegment(
+                text="P",
+                token_ids=[1],
+                labels=[-100],
+                logprobs=[0.0],
+                request_id="r1",
+                model_step=0,
+                tool_call_count=0,
+                finish_reason="stop",
+            )
+            ray.get(store.commit_turn.remote("s", "P", terminal, "", None))
+
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(
+                    store.commit_turn.remote(
+                        "s",
+                        "P",
+                        None,
+                        "",
+                        TokenizedSegment(
+                            text="",
+                            token_ids=[],
+                            request_id="r1",
+                            model_step=0,
+                            finish_reason="stop",
+                            tool_call_count=0,
+                        ),
+                    )
+                )
+
+            trace = ray.get(store.export_partial_training_trace.remote("s"))
+            self.assertEqual(trace["input_ids"], [1])
+            self.assertEqual(trace["tool_call_count"], 0)
+            self.assertEqual(trace["response_ids"], [])
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_creates_response_path_without_delta_segment(self):
+        # 行为: delta 段为空但 old_prompt 未完全命中时,response 仍写入 old_prompt+后缀
+        store = RolloutTraceStore.remote()
+        try:
+            response = TokenizedSegment(text="A", token_ids=[3], labels=[3], logprobs=[-0.1], tool_call_count=1)
+            ray.get(store.commit_turn.remote("s", "P", None, "A", response))
+
+            prefix, nodes = ray.get(store.search.remote("s", "PA", filter_none=True))
+
+            self.assertEqual(prefix, "PA")
+            self.assertEqual([node.value.text for node in nodes], ["A"])
+            self.assertEqual(ray.get(store.search_prefix_meta.remote("s", "PA")), (2, 1, False))
         finally:
             ray.kill(store)

@@ -1,12 +1,11 @@
 import asyncio
-import copy
 import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
-from functools import cached_property, partial, reduce
+from dataclasses import dataclass
+from functools import cached_property, partial
 from http import HTTPStatus
-from operator import add
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, Optional
@@ -45,7 +44,7 @@ from .session_routing import (
     split_session_path,
     validate_client_max_size,
 )
-from .trace_store import TokenizedSegment, get_store
+from .trace_store import TokenizedSegment, get_store, unpack_token_ids
 from .utils import routed_expert_row_count
 
 
@@ -275,6 +274,63 @@ def _strip_stop_word(content, stop_word: str):
     return content, False
 
 
+def _scrub_messages_stop_word(messages: list[dict], stop_word: str) -> list[dict]:
+    """Copy-on-write stop-word scrub; never mutates input messages or parts."""
+    if not stop_word:
+        return messages
+    result: list[dict] | None = None
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or "content" not in msg:
+            if result is not None:
+                result.append(msg)
+            continue
+        content = msg["content"]
+        if isinstance(content, str):
+            if stop_word in content:
+                if result is None:
+                    result = list(messages[:idx])
+                result.append({**msg, "content": content.replace(stop_word, "")})
+            elif result is not None:
+                result.append(msg)
+        elif isinstance(content, list):
+            new_parts: list | None = None
+            for p_idx, part in enumerate(content):
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and stop_word in part["text"]:
+                    if new_parts is None:
+                        new_parts = list(content[:p_idx])
+                    new_parts.append({**part, "text": part["text"].replace(stop_word, "")})
+                elif new_parts is not None:
+                    new_parts.append(part)
+            if new_parts is not None:
+                if result is None:
+                    result = list(messages[:idx])
+                result.append({**msg, "content": new_parts})
+            elif result is not None:
+                result.append(msg)
+        elif result is not None:
+            result.append(msg)
+    return messages if result is None else result
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPrompt:
+    """Immutable per-request prompt facts shared from ``on_request`` to
+    ``on_response``.
+
+    Holds only values the request already computed, so a gated turn needs no second full-history render and no second
+    prefix-store lookup.
+    """
+
+    old_prompt: str
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] | None
+    matched_len: int
+    prefix_len: int
+    delta_text: str
+    delta_ids: list[int]
+    all_have_experts: bool
+
+
 def _anthropic_response_to_assistant_message(response: dict) -> dict:
     """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
     assistant message.
@@ -451,7 +507,14 @@ class SessionServer:
         return not detect_inline_system_support(template)
 
     @observe_phase("model/prepare")
-    async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
+    async def on_request(
+        self,
+        req_body: dict,
+        fmt: str,
+        *,
+        trace_enabled: bool = True,
+        prepared_out: list[_PreparedPrompt] | None = None,
+    ) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
         nodes; evaluation requests strip caller-provided routing offsets.
@@ -468,6 +531,9 @@ class SessionServer:
             trace_enabled (bool): Whether the request should populate the
                 trace_store. Disabled when the caller sets
                 ``return_token_ids=False`` (evaluate path).
+            prepared_out (list[_PreparedPrompt] | None): Optional single-slot
+                box; the frozen prompt facts are appended for ``on_response``
+                so a gated turn needs no second render/lookup.
 
         Returns:
             dict: The forward-ready request body. The wire shape still
@@ -512,9 +578,7 @@ class SessionServer:
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
         # the client echoes that block back to us, the chat template would emit
         # the stop_word twice and break tokenization.
-        for msg in openai_messages:
-            if isinstance(msg, dict) and "content" in msg:
-                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+        openai_messages = _scrub_messages_stop_word(openai_messages, self.stop_word)
 
         # The backend receives raw input_ids, so template options must already
         # be applied here and at both response cache boundaries below.
@@ -526,18 +590,40 @@ class SessionServer:
             **resolve_render_options(req_body, fmt),
         )
 
-        # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
-        #    node before generation would leave it with ``expert_key=None`` (routed
-        #    experts don't exist yet), which is exactly the orphan the trace store
-        #    must never keep. ``delta_ids`` is only needed locally to build
-        #    ``input_ids``; ``on_response`` re-derives and persists the delta node
-        #    once its routed experts are known (single-phase write).
-        prefix, nodes = await self.store.search.remote(session_id, prompt_text, filter_none=True)
-        if prefix:
+        # 2. Prefix-cache lookup. The actor returns only the matched length and
+        #    int32-packed token ids, never the Trie graph. The delta tail is NOT
+        #    persisted here: writing a node before generation would leave it with
+        #    ``expert_key=None`` (routed experts don't exist yet), which is exactly
+        #    the orphan the trace store must never keep. ``delta_ids`` is only
+        #    needed locally to build ``input_ids``; ``on_response`` re-derives and
+        #    persists the delta node once its routed experts are known.
+        matched_len, prefix_ids_bytes, all_have_experts = await self.store.search_prefix_ids.remote(
+            session_id, prompt_text
+        )
+        if matched_len:
             get_logger().debug(f"Hit prefix cache for session {session_id}")
-        delta = prompt_text[len(prefix) :]
-        delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
-        input_ids = reduce(add, [node.value.token_ids for node in nodes] + [delta_ids])
+        prefix_ids = unpack_token_ids(prefix_ids_bytes)
+        prefix_len = len(prefix_ids)
+        delta_text = prompt_text[matched_len:]
+        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+        input_ids = prefix_ids
+        input_ids.extend(delta_ids)  # O(N) append instead of reduce(add) O(T^2) copies.
+
+        # 冻结本次请求的渲染与前缀事实；门控路径的 on_response 直接复用，省去第二次
+        # 全历史渲染与 Store 查询（前缀漂移由 commit_turn 写前 fail-closed 复核）。
+        if prepared_out is not None:
+            prepared_out.append(
+                _PreparedPrompt(
+                    old_prompt=prompt_text,
+                    messages=openai_messages,
+                    tools=openai_tools,
+                    matched_len=matched_len,
+                    prefix_len=prefix_len,
+                    delta_text=delta_text,
+                    delta_ids=delta_ids,
+                    all_have_experts=all_have_experts,
+                )
+            )
 
         # 3. Inject extension fields on the forwarded request. The body still
         #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
@@ -549,14 +635,9 @@ class SessionServer:
         worker_req["input_ids"] = input_ids
         # Client-provided crops cannot authorize dropping training history.
         worker_req.pop("routed_experts_start_len", None)
-        if (
-            self.supports_routed_experts_start_len
-            and self.enable_return_routed_experts
-            and nodes
-            and all(node.value.expert_key is not None for node in nodes)
-        ):
+        if self.supports_routed_experts_start_len and self.enable_return_routed_experts and all_have_experts:
             # Full responses are shifted by one dummy row below; start at prefix_len - 1.
-            start_len = routed_expert_row_count(sum(len(node.value.token_ids) for node in nodes))
+            start_len = routed_expert_row_count(prefix_len)
             if start_len > 0:
                 worker_req["routed_experts_start_len"] = start_len
         worker_req["return_token_ids"] = True
@@ -586,6 +667,7 @@ class SessionServer:
         *,
         routed_experts_start_len: int = 0,
         lease: RequestLease | None = None,
+        prepared: _PreparedPrompt | None = None,
     ) -> dict:
         """Trace the assistant turn into ``trace_store`` (always in OpenAI
         shape).
@@ -602,6 +684,8 @@ class SessionServer:
             routed_experts_start_len (int): Expanded routing rows skipped by the worker.
             lease (RequestLease | None): Admission lease of this request. Its identity is written to every
                 trace node; a non-``None`` lease makes routed-expert refs shared with sibling segments.
+            prepared (_PreparedPrompt | None): Prompt facts frozen by ``on_request``. With a lease,
+                they remove the second render/prefix lookup and are re-verified by ``commit_turn``.
 
         Returns:
             dict: The (possibly trimmed) response — currently unused by the
@@ -624,36 +708,60 @@ class SessionServer:
             output_token_logprobs = worker_resp.get("output_token_logprobs")
             raw_routed_expert = worker_resp.get("routed_experts")
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            full_req = copy.deepcopy(orig_req_body)
-            full_req.setdefault("messages", []).append(assistant_anthropic_msg)
-            openai_messages, openai_tools = _anthropic_request_to_openai(
-                full_req, merge_inline_system=self._merge_anthropic_system
-            )
-            assistant_msg = openai_messages[-1]
-            messages = openai_messages[:-1]
-            tools = openai_tools
+            if prepared is not None:
+                # 快速路径：历史 messages/tools/old_prompt 已在 on_request 渲染好，这里只需把
+                # 新增的一条 assistant 转成 OpenAI 形状（lmdeploy 的转换逐条无状态）。
+                single_req = {
+                    "model": orig_req_body["model"],
+                    "max_tokens": orig_req_body["max_tokens"],
+                    "messages": [assistant_anthropic_msg],
+                }
+                openai_messages, _ = _anthropic_request_to_openai(
+                    single_req, merge_inline_system=self._merge_anthropic_system
+                )
+                assistant_msg = openai_messages[-1]
+                messages, tools = prepared.messages, prepared.tools
+            else:
+                # 直调兼容路径：浅拷贝出带新 assistant 的完整请求，绝不修改调用方入参。
+                full_req = {
+                    **orig_req_body,
+                    "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg],
+                }
+                openai_messages, openai_tools = _anthropic_request_to_openai(
+                    full_req, merge_inline_system=self._merge_anthropic_system
+                )
+                assistant_msg = openai_messages[-1]
+                messages = openai_messages[:-1]
+                tools = openai_tools
         else:
             choice = worker_resp["choices"][0]
             output_token_ids = choice.get("output_ids")
             output_token_logprobs = choice.get("output_token_logprobs")
             raw_routed_expert = choice.get("routed_experts")
             assistant_msg = choice["message"]
-            messages = orig_req_body["messages"]
-            tools = orig_req_body.get("tools", None)
+            if prepared is not None:
+                messages, tools = prepared.messages, prepared.tools
+            else:
+                messages = orig_req_body["messages"]
+                tools = orig_req_body.get("tools", None)
 
         if isinstance(assistant_msg.get("content"), (str, list)):
             assistant_msg["content"], _ = _strip_stop_word(assistant_msg["content"], self.stop_word)
-        for msg in messages:
-            if isinstance(msg, dict) and "content" in msg:
-                msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
+        if prepared is None:
+            # prepared.messages 已在 on_request 用同一 COW 清洗；直调路径在此补做。
+            messages = _scrub_messages_stop_word(messages, self.stop_word)
 
         # Render OpenAI prompts for the prefix-cache key boundary.
-        old_prompt = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages),
-            tools=tools,
-            add_generation_prompt=True,
-            tokenize=False,
-            **resolve_render_options(orig_req_body, fmt),
+        old_prompt = (
+            prepared.old_prompt
+            if prepared is not None
+            else self.tokenizer.apply_chat_template(
+                canonicalize_messages_for_chat_template(messages),
+                tools=tools,
+                add_generation_prompt=True,
+                tokenize=False,
+                **resolve_render_options(orig_req_body, fmt),
+            )
         )
         if output_token_ids is None:
             raise RuntimeError(
@@ -677,15 +785,22 @@ class SessionServer:
         if not new_prompt.startswith(old_prompt):
             raise RuntimeError("SessionServer response template does not preserve the generation prompt prefix.")
 
-        # Re-derive the input delta the worker processed. on_request no longer
-        # persists it (that would leave a None-expert placeholder in the store),
-        # so recompute it from the current prefix and split the routed experts
-        # across (prefix, delta, response) using the same boundaries on_request
-        # used to build ``input_ids``.
-        matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        delta_text = old_prompt[len(matched_prefix) :]
-        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-        prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
+        # 前缀元数据：门控 + prepared 快路径复用 on_request 的结果（RequestGate 保证同
+        # session 单飞）；其余路径仍取一次标量元数据。两条路径的边界划分完全一致。
+        if prepared is not None and lease is not None:
+            verify_prefix_on_commit = True
+            matched_len = prepared.matched_len
+            prefix_len = prepared.prefix_len
+            delta_text = prepared.delta_text
+            delta_ids = prepared.delta_ids
+            all_have_experts = prepared.all_have_experts
+        else:
+            verify_prefix_on_commit = False
+            matched_len, prefix_len, all_have_experts = await self.store.search_prefix_meta.remote(
+                session_id, old_prompt
+            )
+            delta_text = old_prompt[matched_len:]
+            delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
         delta_len = len(delta_ids)
 
         delta_expert: Any = None
@@ -698,9 +813,7 @@ class SessionServer:
             if len(raw_routed_expert) != expected_len:
                 raise ValueError("R3 response length does not match the requested offset")
             if routed_experts_start_len:
-                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all(
-                    node.value.expert_key is not None for node in prefix_nodes
-                ):
+                if routed_experts_start_len != routed_expert_row_count(prefix_len) or not all_have_experts:
                     raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
                 route_base = 0
             else:
@@ -727,6 +840,9 @@ class SessionServer:
         # half-written in the store (and no orphan placeholder to clean up).
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
+        response_suffix = new_prompt[len(old_prompt) :]
+        empty_turn = bool(delta_ids) and not output_token_ids and new_prompt == old_prompt
+        delta_segment: TokenizedSegment | None = None
         if delta_ids:
             delta_segment = TokenizedSegment(
                 text=delta_text,
@@ -736,7 +852,6 @@ class SessionServer:
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
             )
-            empty_turn = not output_token_ids and new_prompt == old_prompt
             if empty_turn:
                 # A zero-token response can end at the input's text boundary.
                 # Keep its terminal on this new delta rather than writing a
@@ -745,14 +860,10 @@ class SessionServer:
                 delta_segment.messages = full_messages if lease is not None else None
                 delta_segment.tools = tools if lease is not None else None
                 delta_segment.finish_reason = turn_finish if lease is not None else None
-            await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
-            if empty_turn:
-                return worker_resp
-        await self.store.insert.remote(
-            session_id,
-            key=new_prompt,
-            value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
+        response_segment: TokenizedSegment | None = None
+        if not empty_turn:
+            response_segment = TokenizedSegment(
+                text=response_suffix,
                 token_ids=output_token_ids,
                 logprobs=output_logprobs,
                 labels=output_token_ids,
@@ -765,7 +876,17 @@ class SessionServer:
                 messages=full_messages if lease is not None else None,
                 tools=tools if lease is not None else None,
                 finish_reason=turn_finish if lease is not None else None,
-            ),
+            )
+        # 单次 RPC 原子写入；门控路径由 Actor 按最新 Trie 复核前缀未漂移。
+        await self.store.commit_turn.remote(
+            session_id,
+            old_prompt,
+            delta_segment,
+            response_suffix,
+            response_segment,
+            expected_matched_len=matched_len if verify_prefix_on_commit else None,
+            expected_prefix_len=prefix_len if verify_prefix_on_commit else None,
+            require_complete_experts=bool(routed_experts_start_len) if verify_prefix_on_commit else False,
         )
 
         return worker_resp
@@ -934,6 +1055,7 @@ class SessionServer:
         request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
         request_data = None
         orig_req_body: Optional[dict] = None
+        prepared: _PreparedPrompt | None = None
         trace_enabled = False
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
@@ -957,7 +1079,9 @@ class SessionServer:
                             request_body = json.dumps(request_data).encode("utf-8")
         elif request_body:
             try:
-                parsed_request_data = json.loads(request_body)
+                # URL-bound bodies are already parsed; reuse them instead of a
+                # redundant json.dumps + json.loads round trip.
+                parsed_request_data = bound_body if bound_body is not None else json.loads(request_body)
                 if isinstance(parsed_request_data, dict):
                     request_data = parsed_request_data
                     # Anthropic server-side built-ins (web_search_*, computer_, ...)
@@ -970,7 +1094,8 @@ class SessionServer:
                             request_data["tools"] = filtered
                         else:
                             request_data.pop("tools", None)
-                    orig_req_body = copy.deepcopy(request_data)
+                    # on_request and the COW helpers never mutate the request body.
+                    orig_req_body = request_data
 
                     trace_enabled = _request_uses_trace_store(request_data)
                     # Accept either ``return_logprob`` (canonical) or the legacy
@@ -982,9 +1107,13 @@ class SessionServer:
                     orig_return_token_ids = _bool_request_value(request_data.get("return_token_ids"), False)
                     orig_return_routed_experts = _bool_request_value(request_data.get("return_routed_experts"), True)
 
+                    prepared_box: list[_PreparedPrompt] = []
                     prepare_start = time.perf_counter()
-                    request_data = await self.on_request(request_data, fmt, trace_enabled=trace_enabled)
+                    request_data = await self.on_request(
+                        request_data, fmt, trace_enabled=trace_enabled, prepared_out=prepared_box
+                    )
                     prepare_s = time.perf_counter() - prepare_start
+                    prepared = prepared_box[0] if prepared_box else None
                     request_body = json.dumps(request_data).encode("utf-8")
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
@@ -1164,6 +1293,7 @@ class SessionServer:
                         orig_req_body,
                         lease=lease,
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
+                        prepared=prepared,
                     )
                     trace_s = time.perf_counter() - trace_start
                 except Exception as exc:

@@ -1,4 +1,5 @@
 import time
+from array import array
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
@@ -56,6 +57,27 @@ def _compact_text(text: str, limit: int = 256) -> str:
         return text
     half = limit // 2
     return f"{text[:half]} ... {text[-half:]}"
+
+
+def _pack_token_ids(segments: Sequence[Any]) -> bytes:
+    """Pack segment token ids into one int32 buffer.
+
+    The lightweight prefix RPC returns only this buffer plus two scalars, so
+    callers never receive ``TreeNode`` / ``TokenizedSegment`` metadata.
+    """
+    buf = array("i")
+    for segment in segments:
+        buf.extend(segment.token_ids)
+    return buf.tobytes()
+
+
+def unpack_token_ids(raw: bytes) -> list[int]:
+    """Decode an int32 buffer produced by ``_pack_token_ids``."""
+    if not raw:
+        return []
+    buf = array("i")
+    buf.frombytes(raw)
+    return buf.tolist()
 
 
 def _mismatch_window(left: str, right: str, *, radius: int = 160) -> dict[str, Any]:
@@ -253,6 +275,64 @@ class Trie:
         """Initialize the prefix tree (Trie)."""
         self.root = TreeNode(value=None, parent=None)
 
+    def _walk(self, text: str, start: TreeNode | None = None) -> tuple[int, TreeNode, list[TreeNode]]:
+        """Walk ``text`` with an integer cursor instead of slicing off
+        prefixes.
+
+        Returns ``(matched_char_len, last_node, matched_nodes)``. ``matched_nodes``
+        holds every traversed node in path order; callers filter on ``node.value``
+        when they only want segments.
+
+        The mutation-free walk and the accumulated ``matched_char_len`` make
+        ``search_prefix_*`` and ``commit_turn`` cheap: the lightweight RPCs
+        return no ``TreeNode`` graph and copy no prompt string.
+        """
+        node = self.root if start is None else start
+        pos = 0
+        text_len = len(text)
+        matched_nodes: list[TreeNode] = []
+        while pos < text_len:
+            best_prefix = ""
+            for token in node.children:
+                if text.startswith(token, pos) and len(token) > len(best_prefix):
+                    best_prefix = token
+            if not best_prefix:
+                break
+            node = node.children[best_prefix]
+            matched_nodes.append(node)
+            pos += len(best_prefix)
+        return pos, node, matched_nodes
+
+    @staticmethod
+    def _check_conflict_values(old_value: Any, new_value: Any) -> None:
+        if old_value is not None and (
+            getattr(old_value, "request_id", None) is not None or getattr(new_value, "request_id", None) is not None
+        ):
+            # A committed request owns its path prefix; another request must never overwrite or erase it.
+            raise ValueError(
+                f"Conflicting trace write: old_request_id={getattr(old_value, 'request_id', None)} "
+                f"new_request_id={getattr(new_value, 'request_id', None)}"
+            )
+
+    @staticmethod
+    def _check_conflict(node: TreeNode, value: Any) -> None:
+        Trie._check_conflict_values(node.value, value)
+
+    def _walk_from(self, start: TreeNode, suffix: str) -> tuple[int, TreeNode]:
+        """Walk ``suffix`` from ``start`` without creating any node."""
+        pos, node, _ = self._walk(suffix, start)
+        return pos, node
+
+    def _ensure_from(self, start: TreeNode, suffix: str) -> TreeNode:
+        """Walk ``suffix`` from ``start``, creating one node for the
+        remainder."""
+        pos, node = self._walk_from(start, suffix)
+        if pos < len(suffix):
+            child = TreeNode(value=None, parent=node)
+            node.children[suffix[pos:]] = child
+            node = child
+        return node
+
     def keys(self) -> List[str]:
         """Get all keys (i.e., strings) stored in the Trie."""
         result = []
@@ -271,31 +351,24 @@ class Trie:
             key (str): The key string to insert.
             value (Any): The value to store at the destination node.
         """
-        node = self.root
-        while key:
+        node, pos = self.root, 0
+        while pos < len(key):
             best_prefix = ""
             for token in node.children:
-                if key.startswith(token) and len(token) > len(best_prefix):
+                if key.startswith(token, pos) and len(token) > len(best_prefix):
                     best_prefix = token
 
             if best_prefix:
                 node = node.children[best_prefix]
-                key = key[len(best_prefix) :]
+                pos += len(best_prefix)
             else:
                 # create a new child node for the remaining key
-                node.children[key] = TreeNode(value=None, parent=node)
-                node = node.children[key]
+                node.children[key[pos:]] = TreeNode(value=None, parent=node)
+                node = node.children[key[pos:]]
                 break
 
         node.written_at = time.time()
-        if node.value is not None and (
-            getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
-        ):
-            # A committed request owns its path prefix; another request must never overwrite or erase it.
-            raise ValueError(
-                f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
-                f"new_request_id={getattr(value, 'request_id', None)}"
-            )
+        self._check_conflict(node, value)
         node.value = value
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
@@ -310,27 +383,10 @@ class Trie:
             Tuple[str, List["TreeNode"]]: A tuple containing the matched longest prefix string
             and a list of nodes along the matched path (excluding the root).
         """
-        node = self.root
-        key_path, matched_nodes = [], []
-
-        while text:
-            best_prefix = ""
-            for token in node.children:
-                if text.startswith(token) and len(token) > len(best_prefix):
-                    best_prefix = token
-
-            if best_prefix:
-                node = node.children[best_prefix]
-                matched_nodes.append(node)
-                key_path.append(best_prefix)
-                text = text[len(best_prefix) :]
-            else:
-                break
-
+        pos, _, matched_nodes = self._walk(text)
         if filter_none:
             matched_nodes = [n for n in matched_nodes if n.value is not None]
-
-        return "".join(key_path), matched_nodes
+        return text[:pos], matched_nodes
 
     def release(self, key: str | None = None):
         """Drop trace ownership; exported and sibling route references remain
@@ -357,18 +413,18 @@ class Trie:
                 node.parent = None
             return
 
-        node = self.root
+        node, pos = self.root, 0
         path = []
-        while key:
+        while pos < len(key):
             best_prefix = ""
             for token in node.children:
-                if key.startswith(token) and len(token) > len(best_prefix):
+                if key.startswith(token, pos) and len(token) > len(best_prefix):
                     best_prefix = token
 
             if best_prefix:
                 path.append((node, best_prefix))
                 node = node.children[best_prefix]
-                key = key[len(best_prefix) :]
+                pos += len(best_prefix)
             else:
                 return
 
@@ -602,6 +658,115 @@ class RolloutTraceStore:
         """
         trie = self.get_or_create(session_id)
         return trie.search(text, filter_none)
+
+    def search_prefix_ids(self, session_id: str, text: str) -> tuple[int, bytes, bool]:
+        """Lightweight lookup for ``SessionServer.on_request``.
+
+        Returns ``(matched_char_len, packed_int32_token_ids, all_have_experts)``
+        under ``filter_none=True`` semantics without serializing any ``TreeNode``
+        or ``TokenizedSegment`` metadata.
+        """
+        trie = self.get_or_create(session_id)
+        pos, _, matched_nodes = trie._walk(text)
+        valued_segments = []
+        for node in matched_nodes:
+            if node.value is not None:
+                valued_segments.append(node.value)
+        return (
+            pos,
+            _pack_token_ids(valued_segments),
+            bool(valued_segments) and all(segment.expert_key is not None for segment in valued_segments),
+        )
+
+    def search_prefix_meta(self, session_id: str, text: str) -> tuple[int, int, bool]:
+        """Scalar-only prefix lookup for non-gated or direct
+        ``on_response``."""
+        trie = self.get_or_create(session_id)
+        pos, _, matched_nodes = trie._walk(text)
+        valued_segments = []
+        for node in matched_nodes:
+            if node.value is not None:
+                valued_segments.append(node.value)
+        return (
+            pos,
+            sum(len(segment.token_ids) for segment in valued_segments),
+            bool(valued_segments) and all(segment.expert_key is not None for segment in valued_segments),
+        )
+
+    def commit_turn(
+        self,
+        session_id: str,
+        old_prompt: str,
+        delta_segment: Any | None,
+        response_suffix: str,
+        response_segment: Any | None,
+        *,
+        expected_matched_len: int | None = None,
+        expected_prefix_len: int | None = None,
+        require_complete_experts: bool = False,
+    ) -> None:
+        """Atomically verify prefix guards, pre-check conflicts, and persist
+        one turn.
+
+        The gated ``on_response`` fast path skips its second prefix lookup, so the
+        actor re-walks the latest Trie and fails closed on any drift. Conflict
+        checks run for every target node before the first mutation, keeping the
+        turn atomic (also covers the ``empty_turn`` single-segment write).
+        """
+        trie = self.get_or_create(session_id)
+        pos, base_node, matched_nodes = trie._walk(old_prompt)
+        valued_segments = []
+        for node in matched_nodes:
+            if node.value is not None:
+                valued_segments.append(node.value)
+
+        # 1. Fail-closed prefix / incremental R3 guards against the latest Trie.
+        if expected_matched_len is not None or expected_prefix_len is not None or require_complete_experts:
+            actual_prefix_len = sum(len(segment.token_ids) for segment in valued_segments)
+            if require_complete_experts:
+                all_have_experts = bool(valued_segments) and all(
+                    segment.expert_key is not None for segment in valued_segments
+                )
+                if actual_prefix_len != expected_prefix_len or not all_have_experts:
+                    raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+            if expected_matched_len is not None and pos != expected_matched_len:
+                raise ValueError(
+                    f"Trace prefix changed before commit: expected matched_len={expected_matched_len}, got {pos}"
+                )
+            if expected_prefix_len is not None and actual_prefix_len != expected_prefix_len:
+                raise ValueError(
+                    f"Trace prefix changed before commit: expected prefix_len={expected_prefix_len}, "
+                    f"got {actual_prefix_len}"
+                )
+
+        # 2. Pre-check conflicts on existing target nodes before mutating the Trie.
+        old_prompt_exists = pos == len(old_prompt)
+        if delta_segment is not None and old_prompt_exists:
+            trie._check_conflict(base_node, delta_segment)
+        if response_segment is not None:
+            if not response_suffix:
+                if delta_segment is None:
+                    # Duplicate empty-turn response landing on the existing old_prompt node.
+                    if old_prompt_exists:
+                        trie._check_conflict(base_node, response_segment)
+                else:
+                    # 两个段落在同一节点：与原两次 insert 的覆盖语义一致，已有 request_id 时拒绝。
+                    trie._check_conflict_values(delta_segment, response_segment)
+            elif old_prompt_exists:
+                rpos, resp_existing = trie._walk_from(base_node, response_suffix)
+                if rpos == len(response_suffix):
+                    trie._check_conflict(resp_existing, response_segment)
+
+        # 3. Single-phase mutation: delta and response share one write timestamp.
+        now = time.time()
+        delta_node = base_node if old_prompt_exists else trie._ensure_from(base_node, old_prompt[pos:])
+        if delta_segment is not None:
+            delta_node.written_at = now
+            delta_node.value = delta_segment
+        if response_segment is not None:
+            resp_node = delta_node if not response_suffix else trie._ensure_from(delta_node, response_suffix)
+            resp_node.written_at = now
+            resp_node.value = response_segment
 
     def release(self, session_id: str, key: str | None = None):
         """Release Trie nodes and free associated resources for a session.
