@@ -607,7 +607,8 @@ class RolloutTraceStore:
         image_keys: list[str],
         expert_layout: tuple[int, int, str] | None,
     ) -> tuple[str, int, int]:
-        """Find the longest reusable prefix ending at an unambiguous committed response."""
+        """Find the longest reusable prefix ending at an unambiguous committed
+        response."""
         trie = self.sessions.get(session_id)
         if trie is None:
             return "", 0, 0
@@ -639,31 +640,39 @@ class RolloutTraceStore:
         session_id: str,
         prompt_text: str,
         image_keys: list[str],
-    ) -> tuple[str, list[int], int]:
-        """Find the longest committed prefix by rendered prompt text and image keys for multimodal TITO."""
+    ) -> tuple[str, list[int], int, bool]:
+        """Find the longest committed prefix by rendered prompt text and image
+        keys for multimodal TITO."""
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
-            return "", [], 0
-        matches: dict[int, tuple[str, list[TokenizedSegment], int] | None] = {}
-        stack = [(n, [], 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
+            return "", [], 0, False
+        matches: dict[int, tuple[str, TreeNode, int] | None] = {}
+        stack = [(n, 0) for k, n in trie.root.children.items() if k.startswith(_MULTIMODAL_PREFIX)]
         while stack:
-            node, path, img_off = stack.pop()
+            node, img_off = stack.pop()
             seg = node.value
             if not isinstance(seg, TokenizedSegment) or seg.image_keys is None:
                 continue
             img_end = img_off + len(seg.image_keys)
             if img_end > len(image_keys) or image_keys[img_off:img_end] != seg.image_keys:
                 continue
-            next_path = [*path, seg]
             if seg.finish_reason is not None and seg.rendered_prompt and prompt_text.startswith(seg.rendered_prompt):
                 plen = len(seg.rendered_prompt)
                 if seg.token_ids or plen < len(prompt_text):
-                    matches[plen] = (seg.rendered_prompt, next_path, img_end) if plen not in matches else None
-            stack.extend((child, next_path, img_end) for child in node.children.values())
+                    matches[plen] = (seg.rendered_prompt, node, img_end) if plen not in matches else None
+            stack.extend((child, img_end) for child in node.children.values())
         best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
         if best is not None:
-            rendered, segs, img_count = best[1]
-            return rendered, [tok for s in segs for tok in s.token_ids], img_count
+            rendered, leaf, img_count = best[1]
+            segs: list[TokenizedSegment] = []
+            cur: TreeNode | None = leaf
+            while cur is not None and cur is not trie.root:
+                assert isinstance(cur.value, TokenizedSegment)
+                segs.append(cur.value)
+                cur = cur.parent
+            segs.reverse()
+            prefix_expert_ready = all(s.expert_key is not None for s in segs)
+            return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
         prefix, nodes = trie.search(prompt_text, filter_none=True)
         if (
             prefix
@@ -671,10 +680,10 @@ class RolloutTraceStore:
             and nodes
             and all(isinstance(n.value, TokenizedSegment) and n.value.image_keys is None for n in nodes)
         ):
-            tokens = [tok for n in nodes for tok in n.value.token_ids]
+            tokens = [tok for n in nodes if isinstance(n.value, TokenizedSegment) for tok in n.value.token_ids]
             if tokens or len(prefix) < len(prompt_text):
-                return prefix, tokens, 0
-        return "", [], 0
+                return prefix, tokens, 0, False
+        return "", [], 0, False
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.

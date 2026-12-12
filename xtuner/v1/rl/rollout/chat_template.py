@@ -1,4 +1,3 @@
-import copy
 import json
 from errno import EEXIST, ENOTEMPTY
 from pathlib import Path
@@ -68,30 +67,34 @@ def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str |
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     """Render a copied, trace-store-only view of agent messages.
 
-    Some LLM tool-call messages are not directly accepted by Qwen-style
-    Jinja chat templates, but trace-store writes and reads both need a stable
-    prompt string key. This helper hardcodes the copied messages into a
-    template-renderable shape before ``apply_chat_template``. It must not
-    mutate model responses returned to the agent/client, nor the generated
-    token ids, labels, or raw rollout artifacts used for training.
+    Some LLM tool-call messages are not directly accepted by Qwen-style Jinja chat templates, but trace-store writes
+    and reads both need a stable prompt string key. This helper hardcodes the copied messages into a template-
+    renderable shape before ``apply_chat_template``. It must not mutate model responses returned to the agent/client,
+    nor the generated token ids, labels, or raw rollout artifacts used for training.
 
-    ``tool_calls[].function.arguments`` strings are parsed to dicts so the
-    template's ``tojson`` filter sees a real object.
+    ``tool_calls[].function.arguments`` strings are parsed to dicts so the template's ``tojson`` filter sees a real
+    object.
     """
-
-    messages = copy.deepcopy(messages)
-    for message in messages:
-        tool_calls = message.get("tool_calls")
+    # Copy-on-write equivalent of ``copy.deepcopy(messages)``:
+    # 1. Messages without ``tool_calls`` (e.g. user/tool turns carrying images) are untouched and shared by reference.
+    # 2. For messages with ``tool_calls``, only the mutated 4-level path
+    #    ``messages -> message -> tool_calls -> tc -> function`` is shallow-cloned so the caller's input is never mutated.
+    result = list(messages)
+    for idx, message in enumerate(result):
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
         if not isinstance(tool_calls, list):
             continue
-        for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                continue
-            function = tool_call.get("function")
-            if not isinstance(function, dict) or "arguments" not in function:
-                continue
-            function["arguments"] = canonicalize_tool_arguments(function["arguments"])
-    return messages
+        new_tool_calls = [
+            {
+                **tc,
+                "function": {**tc["function"], "arguments": canonicalize_tool_arguments(tc["function"]["arguments"])},
+            }
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
+            else tc
+            for tc in tool_calls
+        ]
+        result[idx] = {**message, "tool_calls": new_tool_calls}
+    return result
 
 
 def canonicalize_tool_arguments(arguments: Any) -> dict[str, Any]:
