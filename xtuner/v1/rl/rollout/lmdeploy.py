@@ -471,6 +471,9 @@ class LMDeployWorker(RolloutWorker):
             extra_engine_config["max_prefill_token_num"] = self.config.max_prefill_token_num
         if backend == "pytorch" and self.config.enable_prefix_caching:
             extra_engine_config["enable_prefix_caching"] = True
+        if backend == "pytorch" and "language_model_only" in lmdeploy_config_kwargs:
+            # serve(**kwargs) 不认识该键，必须传入 PytorchEngineConfig 才能跳过视觉塔加载。
+            extra_engine_config["language_model_only"] = lmdeploy_config_kwargs.pop("language_model_only")
         if backend == "pytorch":
             extra_engine_config.update(_build_ssm_prefix_cache_engine_config(self.config, PytorchEngineConfig))
 
