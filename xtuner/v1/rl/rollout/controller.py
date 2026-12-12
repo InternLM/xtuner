@@ -301,16 +301,19 @@ class RolloutController:
         self._broadcast_to_workers("continue_generation", WorkerLifecycleState.ACTIVE)
         self.health_manager.resume()
 
-    def offload(self):
+    def offload(self, weight_version: str | None = None, *, preserve_weights: bool = False):
+        kwargs: dict[str, Any] = {"weight_version": weight_version} if weight_version is not None else {}
+        if preserve_weights:
+            kwargs["preserve_weights"] = True
         settings = self.config.cross_weight_update_rollout
         if settings is None:
-            self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+            self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE, **kwargs)
             return
 
         barrier = self._require_request_barrier("paused")
         # 任一 offload RPC 失败时保留密封，所有后端成功后才确认待结算请求。
         barrier.phase = "offloading"
-        self._run_on_barrier_workers(barrier, "offload")
+        self._run_on_barrier_workers(barrier, "offload", **kwargs)
         if barrier.pending_backend:
             ray.get(
                 [server.confirm_offload.remote(barrier.epoch) for server in barrier.servers],
@@ -345,9 +348,9 @@ class RolloutController:
         self._run_on_barrier_workers(barrier, method)
         barrier.phase = next_phase
 
-    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str) -> None:
+    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str, **kwargs: Any) -> None:
         results = ray.get(
-            [getattr(worker.actor, method).remote() for worker in barrier.workers],
+            [getattr(worker.actor, method).remote(**kwargs) for worker in barrier.workers],
             timeout=ROLLOUT_RAY_GET_TIMEOUT,
         )
         self._check_barrier_workers(barrier)

@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import ray
 import torch
@@ -75,7 +75,7 @@ def _build_fake_rollout_controller():
     return rollout_ctl
 
 
-def _ray_get_none_ref():
+def _ray_get_none_ref(*args, **kwargs):
     return ray.put(None) if ray.is_initialized() else None
 
 
@@ -111,7 +111,11 @@ class TestRLColocateTrainer(unittest.TestCase):
     def _make_trainer(self, agent_loop_manager, *, total_train_steps: int = 1, sync_weights_interval: int = 1):
         trainer = RLColocateTrainer.__new__(RLColocateTrainer)
         trainer._rollout_config = SimpleNamespace(
-            weight_transport_type="ipc", cross_weight_update_rollout=None, skip_load_weights=False
+            extra_rollout_config={},
+            rollout_backend="lmdeploy",
+            weight_transport_type="ipc",
+            cross_weight_update_rollout=None,
+            skip_load_weights=False,
         )
         trainer._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
         trainer.logger = MagicMock()
@@ -256,30 +260,65 @@ class TestRLColocateTrainer(unittest.TestCase):
                 self.assertEqual(trainer._cur_step, 0)
 
     def test_fit_uses_sync_interval_and_passes_rollout_model_step(self):
-        # 验证 rollout 看到的是按 sync interval 推进后的 model_step。
-        produce_calls = []
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                # 验证 rollout 看到的是按 sync interval 推进后的 model_step。
+                produce_calls = []
 
-        async def _produce_batch(batch_size, train_step, *, model_step, **kwargs):
-            produce_calls.append((batch_size, train_step, model_step))
-            state = _FakeRolloutState(train_step)
+                async def _produce_batch(batch_size, train_step, *, model_step, **kwargs):
+                    produce_calls.append((batch_size, train_step, model_step))
+                    state = _FakeRolloutState(train_step)
+                    state.status = Status.COMPLETED
+                    state.response_ids = [1, 2, 3]
+                    state.response_model_steps = [model_step] * len(state.response_ids)
+                    state.input_ids = [10, 11, 1, 2, 3]
+                    state.labels = [-100, -100, 1, 2, 3]
+                    state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=None)
+                    return ProduceBatchResult(rollout_states=[[state]])
+
+                trainer = self._make_trainer(
+                    SimpleNamespace(produce_batch=_produce_batch, close=AsyncMock()),
+                    total_train_steps=3,
+                    sync_weights_interval=2,
+                )
+                if shared:
+                    trainer._rollout_config.extra_rollout_config = {
+                        "lmdeploy_kv_transfer_config": {"kv_connector_extra_config": {"rl_share_across_engines": True}}
+                    }
+                    trainer.train_controller.get_committed_weight_version = MagicMock(return_value="committed-v1")
+                with patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj):
+                    trainer.fit()
+
+                self.assertEqual(produce_calls, [(1, 1, 0), (1, 2, 0), (1, 3, 2)])
+                self.assertEqual(trainer._cur_step, 3)
+                self.assertEqual(
+                    trainer.rollout_controller.offload.remote.call_args_list,
+                    [
+                        call(preserve_weights=True, **({"weight_version": "committed-v1"} if shared else {})),
+                        call(),
+                        call(),
+                    ],
+                )
+
+    def test_preserving_offload_timeout_does_not_train(self):
+        async def produce_batch(*args, **kwargs):
+            state = _FakeRolloutState(1)
             state.status = Status.COMPLETED
-            state.response_ids = [1, 2, 3]
-            state.response_model_steps = [model_step] * len(state.response_ids)
-            state.input_ids = [10, 11, 1, 2, 3]
-            state.labels = [-100, -100, 1, 2, 3]
-            state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=None)
+            state.set_training_fields(input_ids=[10, 11, 1], labels=[-100, -100, 1], logprobs=None)
             return ProduceBatchResult(rollout_states=[[state]])
 
         trainer = self._make_trainer(
-            SimpleNamespace(produce_batch=_produce_batch, close=AsyncMock()),
+            SimpleNamespace(produce_batch=produce_batch, close=AsyncMock()),
             total_train_steps=3,
             sync_weights_interval=2,
         )
+        trainer.rollout_controller.offload.remote.side_effect = TimeoutError("sleep timed out")
         with patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj):
-            trainer.fit()
-
-        self.assertEqual(produce_calls, [(1, 1, 0), (1, 2, 0), (1, 3, 2)])
-        self.assertEqual(trainer._cur_step, 3)
+            with self.assertRaisesRegex(TimeoutError, "sleep timed out"):
+                trainer.fit()
+        trainer.rollout_controller.offload.remote.assert_called_once_with(preserve_weights=True)
+        trainer.train_controller.fit.assert_not_called()
+        self.assertEqual(trainer._cur_step, 0)
 
     def test_debug_rollout_saves_raw_batch_and_skips_training(self):
         # 验证 debug_rollout 通过 fit() 将原始 rollout batch 落盘且不启动训练。
