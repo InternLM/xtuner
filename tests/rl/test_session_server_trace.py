@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import ClientConnectionResetError, web
 from aiohttp.test_utils import TestClient, TestServer
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, pre_tokenizers
 from tokenizers.models import WordLevel
 
 from transformers import PreTrainedTokenizerFast
@@ -514,6 +514,98 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                     tokenize=False,
                 ).rstrip()
                 self.assertNotEqual(trie.search(different_key, filter_none=True)[0], different_key)
+
+
+class TestAnthropicOutputConfigEffort(unittest.IsolatedAsyncioTestCase):
+    """Anthropic output_config.effort 在 TITO 模板边界生效，且不进入上游 wire body。"""
+
+    @staticmethod
+    def _server() -> SessionServer:
+        backend = Tokenizer(WordLevel({"[UNK]": 0, "effort": 1, "low": 2, "max": 3}, unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        trie = Trie()
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            chat_template=(
+                "{% if reasoning_effort is defined %}effort {{ reasoning_effort }} {% endif %}"
+                "{% for message in messages %}{{ message['role'] }} {{ message.get('content') or '' }} "
+                "{% endfor %}{% if add_generation_prompt %}assistant{% endif %}"
+            ),
+        )
+        server.stop_word = ""
+        server.enable_return_routed_experts = False
+        server.store = SimpleNamespace(
+            search=SimpleNamespace(
+                remote=AsyncMock(side_effect=lambda session_id, key, **kwargs: trie.search(key, **kwargs))
+            ),
+            insert=SimpleNamespace(
+                remote=AsyncMock(side_effect=lambda session_id, key, value: trie.insert(key, value))
+            ),
+        )
+        return server
+
+    async def test_effort_reaches_request_and_response_templates_and_leaves_the_wire_body(self):
+        # on_request 按 effort 渲染 prompt 并移除 output_config；on_response 用同一份 effort 保住生成前缀。
+        server = self._server()
+        request = {
+            "model": "test-model",
+            "max_tokens": 16,
+            "session_id": "effort-trace",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "low"},
+        }
+        forwarded = await server.on_request(request, session_server_module.FMT_ANTHROPIC)
+        self.assertNotIn("output_config", forwarded)
+        expected = server.tokenizer.apply_chat_template(
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=True,
+            tokenize=False,
+            reasoning_effort="low",
+        )
+        self.assertEqual(forwarded["input_ids"], server.tokenizer.encode(expected, add_special_tokens=False))
+
+        response = {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "output_ids": [10, 11],
+            "output_token_logprobs": [[-0.25, 10], [-0.5, 11]],
+        }
+        await server.on_response(response, session_server_module.FMT_ANTHROPIC, request)
+        _, nodes = await server.store.search.remote("effort-trace", expected.rstrip())
+        self.assertTrue(nodes)
+
+    def test_render_options_only_add_present_non_empty_effort(self):
+        # 只有 output_config.effort 是非空字符串才映射 reasoning_effort；空值与其他格式保持原语义。
+        self.assertEqual(session_server_module.resolve_render_options({}, session_server_module.FMT_ANTHROPIC), {})
+        self.assertEqual(
+            session_server_module.resolve_render_options(
+                {"thinking": {"type": "disabled"}, "output_config": {"effort": "max"}},
+                session_server_module.FMT_ANTHROPIC,
+            ),
+            {"enable_thinking": False},
+        )
+        self.assertEqual(
+            session_server_module.resolve_render_options(
+                {"thinking": {"type": "enabled"}, "output_config": {"effort": "max"}},
+                session_server_module.FMT_ANTHROPIC,
+            ),
+            {"enable_thinking": True, "reasoning_effort": "max"},
+        )
+        for output_config in ({"effort": ""}, {"effort": None}, "max"):
+            with self.subTest(output_config=output_config):
+                self.assertEqual(
+                    session_server_module.resolve_render_options(
+                        {"output_config": output_config}, session_server_module.FMT_ANTHROPIC
+                    ),
+                    {},
+                )
+        self.assertEqual(
+            session_server_module.resolve_render_options(
+                {"chat_template_kwargs": {"reasoning_effort": "low"}}, session_server_module.FMT_OPENAI
+            ),
+            {"reasoning_effort": "low"},
+        )
 
 
 if __name__ == "__main__":
