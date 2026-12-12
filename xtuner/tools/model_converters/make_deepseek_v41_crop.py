@@ -16,6 +16,11 @@ links the files of the release and writes the two small files: it takes no space
 release to stay where it is. The first four layers hold one Engram table, the one of layer 1;
 the second is in layer 14.
 
+``--vision`` also keeps the vision side, for training with images
+(``examples/v1/config/sft_deepseek_v41_vl.py``): the vision tower, the aligner and the image
+delimiters, 0.9 GiB more in the release. The router bias of the image tokens of a layer is kept
+with its layer either way.
+
 Usage::
 
     python xtuner/tools/model_converters/make_deepseek_v41_crop.py \\
@@ -37,6 +42,7 @@ from safetensors.torch import save_file
 INDEX_NAME = "model.safetensors.index.json"
 LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
 TOP_LEVEL_KEYS = ("embed.weight", "norm.weight", "head.weight")
+VISION_KEY = re.compile(r"^(?:vision\.|aligner\.|image_(?:start|end|newline)$)")
 SHARD_BYTES = 5 * 2**30
 
 
@@ -45,6 +51,11 @@ def parse_args():
     parser.add_argument("--source", type=Path, required=True, help="The released checkpoint, read only")
     parser.add_argument("--save", type=Path, required=True, help="Directory to write the cropped checkpoint")
     parser.add_argument("--layers", type=int, default=4, help="How many layers to keep, from layer 0")
+    parser.add_argument(
+        "--vision",
+        action="store_true",
+        help="Also keep the vision tower, the aligner and the image delimiters, for training with images",
+    )
     parser.add_argument(
         "--mode", choices=("copy", "symlink"), default="copy", help="copy writes a directory of its own"
     )
@@ -56,9 +67,12 @@ def parse_args():
     return parser.parse_args()
 
 
-def kept(key: str, layers: int) -> bool:
+def kept(key: str, layers: int, vision: bool = False) -> bool:
     """Whether a released key is one of the first ``layers`` layers, the
-    embedding, the norm or the head."""
+    embedding, the norm or the head; with ``vision``, of the vision side
+    too."""
+    if VISION_KEY.match(key):
+        return vision
     match = LAYER_KEY.match(key)
     if match is None:
         return key in TOP_LEVEL_KEYS
@@ -81,8 +95,8 @@ def tensor_bytes(path: Path) -> dict[str, int]:
 class Crop:
     """What the first ``layers`` layers of a release take from it."""
 
-    def __init__(self, source: Path, layers: int):
-        self.source, self.layers = source, layers
+    def __init__(self, source: Path, layers: int, vision: bool = False):
+        self.source, self.layers, self.vision = source, layers, vision
         self.index = json.loads((source / INDEX_NAME).read_text())
         self.weight_map: "OrderedDict[str, str]" = OrderedDict()
         self.sizes: dict[str, dict[str, int]] = {}
@@ -93,7 +107,7 @@ class Crop:
             keys_of_shard[shard].append(key)
         selected_of_shard = defaultdict(list)
         for key, shard in self.index["weight_map"].items():
-            if kept(key, layers):
+            if kept(key, layers, vision):
                 selected_of_shard[shard].append(key)
         for shard, keys in selected_of_shard.items():
             self.sizes[shard] = tensor_bytes(source / shard)
@@ -103,8 +117,9 @@ class Crop:
 
     def describe(self) -> str:
         lines = [
-            f"{sum(len(k) for k in self.selected_of_shard.values())} keys of the first {self.layers} layers, "
-            f"{self.total / 2**30:.1f} GiB; {len(self.whole)} shards copied whole, "
+            f"{sum(len(k) for k in self.selected_of_shard.values())} keys of the first {self.layers} layers"
+            + (", vision side included" if self.vision else "")
+            + f", {self.total / 2**30:.2f} GiB; {len(self.whole)} shards copied whole, "
             f"{len(self.partial)} with tensors extracted:"
         ]
         for shard in self.partial:
@@ -197,7 +212,7 @@ def main():
         raise SystemExit(f"--layers must be between 1 and the checkpoint's {available} layers, got {args.layers}")
     if args.shard_bytes <= 0:
         raise SystemExit(f"--shard-bytes must be positive, got {args.shard_bytes}")
-    crop = Crop(args.source, args.layers)
+    crop = Crop(args.source, args.layers, args.vision)
     if args.dry_run:
         print(crop.describe())
         return
