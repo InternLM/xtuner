@@ -32,6 +32,12 @@ from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, record_com
 
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
 
+# failed 已失败，terminated/deleted 表示沙箱不可再服务命令；三者都必须立即结束等待。
+_TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated", "deleted"})
+# 仅幂等 GET 原地重试：创建与命令投递不可重放（AGENTS.md 非重放不变量）。
+_GET_RETRY_BACKOFF: tuple[float, ...] = (0.5, 1.0)
+_GET_RETRY_STATUSES = frozenset({502, 503, 504})
+
 
 async def read_project_quota(sandbox_cfg: SandboxRuntimeConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
     """One bounded read, separate from owned sandbox lifecycle clients."""
@@ -177,24 +183,31 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
     return {"running": running, "return_code": rc}
 
 
-def _failed_sandbox_detail(sandbox_id: str, info: JsonObject) -> str:
-    """提取平台失败诊断摘要；只认白名单字段，绝不序列化完整 Sandbox 对象。"""
+def _sandbox_diagnostics(info: JsonObject) -> dict[str, JsonValue]:
+    """按白名单顺序提取平台诊断；status.reason/message → 顶层 reason/message/error →
+    metadata.failureReason。"""
     status = info.get("status")
     metadata = info.get("metadata")
     # 1) DBox/HBox 标准失败原因，过滤 None 与空串。
-    details: dict[str, JsonValue] = (
-        {key: value for key in ("reason", "message") if (value := status.get(key)) not in (None, "")}
-        if isinstance(status, dict)
-        else {}
-    )
+    if isinstance(status, dict):
+        details = {key: value for key in ("reason", "message") if (value := status.get(key)) not in (None, "")}
+        if details:
+            return details
     # 2) 顶层平铺诊断字段。
-    if not details:
-        details = {key: value for key in ("reason", "message", "error") if (value := info.get(key)) not in (None, "")}
+    details = {key: value for key in ("reason", "message", "error") if (value := info.get(key)) not in (None, "")}
+    if details:
+        return details
     # 3) DBox 官方失败原因字段。
-    if not details and isinstance(metadata, dict):
+    if isinstance(metadata, dict):
         failure_reason = metadata.get("failureReason")
         if failure_reason not in (None, ""):
-            details = {"failureReason": failure_reason}
+            return {"failureReason": failure_reason}
+    return {}
+
+
+def _failed_sandbox_detail(sandbox_id: str, info: JsonObject) -> str:
+    """提取平台失败诊断摘要；只认白名单字段，绝不序列化完整 Sandbox 对象。"""
+    details = _sandbox_diagnostics(info)
     # 无诊断字段时保持裸 id，避免 env/token 等非诊断字段进入日志。
     if not details:
         return sandbox_id
@@ -234,20 +247,37 @@ class OpenSandboxClient:
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, str] | None = None,
         files: Sequence[UploadFileField] | None = None,
+        retry_status: bool = True,
     ) -> httpx.Response | Failure:
+        # 只有幂等 GET 在传输抖动或 502/503/504 时重试；重试退避计入本次 RPC 的总预算。
+        retries = len(_GET_RETRY_BACKOFF) if method.upper() == "GET" else 0
         try:
             async with asyncio.timeout(timeout):
-                return await self.http.request(
-                    method,
-                    self.base_url + path,
-                    json=json_body,
-                    headers=headers,
-                    params=params,
-                    files=files,
-                    # The caller's total RPC budget owns cancellation; HTTPX's
-                    # client default must not impose an earlier read deadline.
-                    timeout=None,
-                )
+                attempt = 0
+                while True:
+                    if attempt:
+                        await asyncio.sleep(_GET_RETRY_BACKOFF[attempt - 1])
+                    try:
+                        response = await self.http.request(
+                            method,
+                            self.base_url + path,
+                            json=json_body,
+                            headers=headers,
+                            params=params,
+                            files=files,
+                            # The caller's total RPC budget owns cancellation; HTTPX's
+                            # client default must not impose an earlier read deadline.
+                            timeout=None,
+                        )
+                    except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                        if attempt >= retries:
+                            raise
+                        attempt += 1
+                        continue
+                    if retry_status and response.status_code in _GET_RETRY_STATUSES and attempt < retries:
+                        attempt += 1
+                        continue
+                    return response
         except (httpx.HTTPError, TimeoutError) as exc:
             return Failure("SANDBOX_IO", "http", f"{method} {path}: {type(exc).__name__}")
 
@@ -324,7 +354,7 @@ class OpenSandboxClient:
                         state = info.get("state")
                         if not isinstance(state, str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "create", "state must be str")
-                        if state == "failed":
+                        if state.lower() in _TERMINAL_SANDBOX_STATES:
                             return Failure("SANDBOX_NOT_READY", "create", _failed_sandbox_detail(handle.id, info))
                         if state == "running":
                             ping = await self._req(
@@ -511,13 +541,21 @@ class HBoxClient(OpenSandboxClient):
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, str] | None = None,
         files: Sequence[UploadFileField] | None = None,
+        retry_status: bool = True,
     ) -> httpx.Response | Failure:
         # HBox control APIs select a namespace by project. The SAT proxy derives
         # it from its token; a project query there triggers a different ACL/403.
         if "/proxy/" not in path:
             params = {**(params or {}), "project": self.project}
         return await super()._req(
-            method, path, timeout=timeout, json_body=json_body, headers=headers, params=params, files=files
+            method,
+            path,
+            timeout=timeout,
+            json_body=json_body,
+            headers=headers,
+            params=params,
+            files=files,
+            retry_status=retry_status,
         )
 
     def proxy_headers(self, handle: ResourceHandle) -> dict[str, str]:
@@ -868,8 +906,14 @@ class OpenSandboxCommands:
         return Failure("JOB_LAUNCH", "launch", "missing native command ID")
 
     async def get_command_status(self, command_id: str) -> dict[str, bool | int | None] | Failure:
+        # execd 的 409/503 是「路由未激活或容器已死」的语义回执，由下方状态核对决定终态，
+        # 不能按瞬时故障重试，否则会推迟 OOM 等终态的快速失败。
         response = await self.client._req(
-            "GET", self.path + "/command/status/" + quote(command_id, safe=""), headers=self.headers, timeout=5
+            "GET",
+            self.path + "/command/status/" + quote(command_id, safe=""),
+            headers=self.headers,
+            timeout=5,
+            retry_status=False,
         )
         if isinstance(response, Failure):
             return response
@@ -883,13 +927,13 @@ class OpenSandboxCommands:
                     if isinstance(state, Failure) and state.code == "SANDBOX_RESPONSE_INVALID":
                         return state
                     if not isinstance(state, Failure):
-                        if not isinstance(state.get("state"), str):
+                        state_name = state.get("state")
+                        if not isinstance(state_name, str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "state must be str")
-                        if state.get("state") == "failed":
-                            details = state.get("status") or {}
-                            if not isinstance(details, dict):
-                                return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "status must be object")
-                            reason = details.get("reason") or details.get("message", "")
+                        if state_name.lower() in _TERMINAL_SANDBOX_STATES:
+                            # 与 wait_ready 共用同一白名单；无诊断时 reason 为空串且 detail 保持裸 id。
+                            details = _sandbox_diagnostics(state)
+                            reason = json.dumps(details, ensure_ascii=False, sort_keys=True)[:500] if details else ""
                             observation = current_observation()
                             if observation:
                                 observation.emit(
@@ -897,10 +941,12 @@ class OpenSandboxCommands:
                                     sandbox_id=self.handle.id,
                                     resource_name=self.handle.name,
                                     native_command_id=command_id,
-                                    state="failed",
+                                    state=state_name.lower(),
                                     reason=reason,
                                 )
-                            return Failure("SANDBOX_TERMINATED", "monitor", f"{self.handle.id}: {reason}")
+                            return Failure(
+                                "SANDBOX_TERMINATED", "monitor", _failed_sandbox_detail(self.handle.id, state)
+                            )
                 return Failure("COMMAND_UNKNOWN", "monitor", str(response.status_code))
             status = _response_object(response, "monitor")
             if isinstance(status, Failure):
