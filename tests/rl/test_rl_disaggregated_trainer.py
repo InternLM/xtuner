@@ -37,6 +37,7 @@ from xtuner.v1.rl.agent_loop_manager import (
     ProduceBatchStatus,
 )
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.train.rl_trainer import RLDisaggregatedTrainer, _validate_sync_intervals
 
 
@@ -184,6 +185,7 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             weight_update=MagicMock(return_value="update"),
         )
         trainer.rollout_controller = SimpleNamespace(
+            abort_for_close=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown_inactive_workers=SimpleNamespace(
                 remote=MagicMock(return_value="rollout_inactive_workers_shutdown")
@@ -257,6 +259,31 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
         trainer.fit()
         trainer._fit_debug_train.assert_awaited_once_with()
         trainer.train_controller.save.assert_called_once_with(str(trainer.exp_dir / "debug-train-dcp"), False)
+
+    def test_final_step_stops_background_producer_before_checkpoint(self):
+        """末步跳过 pause_produce 时，必须在存盘前 shutdown 生产者调度。"""
+        manager = _FakeManager([ProduceBatchResult(rollout_states=[[make_train_state()]])])
+        trainer = self._make_trainer(manager)
+        trainer._rollout_config = SimpleNamespace(
+            weight_update_host=None,
+            weight_update_port=30000,
+            cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(
+                wait_timeout=3600, freeze_timeout=5, drain_timeout=3900
+            ),
+            skip_load_weights=False,
+        )
+        trainer._initialize_rollout = AsyncMock(return_value=0)
+        save_seen_shutdown: list[bool] = []
+
+        async def save(step: int) -> None:
+            # 存盘读取 sampler/replay_buffer 时后台 producer 必须已经停止调度。
+            save_seen_shutdown.append("shutdown" in manager.calls)
+
+        trainer._maybe_save_checkpoint = AsyncMock(side_effect=save)
+        trainer.fit()
+        self.assertEqual(save_seen_shutdown, [True])
+        self.assertNotIn("pause_produce", manager.calls)
+        self.assertNotIn(("continue_produce", 1), manager.calls)
 
     def test_fit_persists_checkpoint_for_completed_model_step(self):
         # 验证 checkpoint 以 fit 完成的 model_step 为准，并通过 async manager.save 落盘。

@@ -136,6 +136,14 @@ class TestRequestGate(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "cannot move backwards"):
             await gate.install_version(2, 4)
 
+    async def test_seal_rejects_closed_gate(self):
+        # 关闭是终态：seal 不得再推进已关闭闸门的 epoch。
+        gate = RequestGate(wait_timeout=5)
+        await gate.close()
+        self.assertTrue(gate.is_closed)
+        with self.assertRaisesRegex(RuntimeError, "Cannot seal a closed request gate"):
+            await gate.seal(1)
+
     async def test_request_wait_timeout(self):
         gate = RequestGate(wait_timeout=0.05, initially_open=False)
         with self.assertRaises(TimeoutError):

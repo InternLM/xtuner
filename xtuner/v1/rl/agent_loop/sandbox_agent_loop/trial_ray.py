@@ -15,7 +15,7 @@ from typing import Callable, Literal
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from xtuner.v1.rl.utils.async_utils import is_ray_task_canceled, run_ray_task_coroutine
+from xtuner.v1.rl.utils.async_utils import run_ray_task_coroutine
 
 from .schemas import AgentRolloutItem
 
@@ -32,8 +32,6 @@ async def _run_local(item: AgentRolloutItem) -> AgentRolloutItem:
 def _execute_item(item_data: dict) -> dict:
     # A synchronous Ray task occupies one worker while run_ray_task_coroutine gives this
     # invocation its own event loop with SIG_IGN-safe cooperative cancellation.
-    if is_ray_task_canceled():
-        raise KeyboardInterrupt()
     item = AgentRolloutItem.model_validate(item_data)
     return run_ray_task_coroutine(lambda: _run_local(item)).model_dump(mode="python")
 

@@ -223,29 +223,34 @@ class RolloutController:
         """
         self.health_manager.pause()
         settings = self.config.cross_weight_update_rollout
-        barrier = self._request_state.barrier
-        backend_already_paused = barrier is not None and barrier.phase in ("paused", "offloading", "offloaded")
+        if settings is None:
+            self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
+            return
+
         servers: list[Any] = []
         gate_error: Exception | None = None
-        if settings is not None:
-            entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
-            if entrypoints:
-                try:
-                    servers = ray.get(
-                        [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
-                        timeout=settings.freeze_timeout,
-                    )
-                    close_refs = [server.close_requests.remote() for server in servers if server is not None]
-                    if close_refs:
-                        ray.get(close_refs, timeout=settings.freeze_timeout)
-                except Exception as exc:
-                    gate_error = exc
-                    self.logger.exception("Failed to close SessionServer request gates during shutdown abort.")
-        if not backend_already_paused:
+        entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+        if entrypoints:
+            try:
+                servers = ray.get(
+                    [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
+                    timeout=settings.freeze_timeout,
+                )
+                close_refs = [server.close_requests.remote() for server in servers if server is not None]
+                if close_refs:
+                    ray.get(close_refs, timeout=settings.freeze_timeout)
+            except Exception as exc:
+                gate_error = exc
+                self.logger.exception("Failed to close SessionServer request gates during shutdown abort.")
+
+        barrier = self._request_state.barrier
+        if barrier is None or barrier.phase not in ("paused", "offloading", "offloaded"):
             results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
-            if settings is not None and any(result is False for result in results):
+            if any(result is False for result in results):
                 raise RuntimeError("Backend abort failed during rollout shutdown")
-            if settings is not None:
+            # Only a successfully closed gate cohort may publish the paused barrier; a failed close
+            # must stay unbarriered so the next abort_for_close() retries instead of trusting it.
+            if gate_error is None:
                 if barrier is None:
                     state = self._request_state
                     state.epoch += 1
@@ -257,6 +262,7 @@ class RolloutController:
                     )
                 elif barrier.phase == "sealing":
                     barrier.phase = "paused"
+
         if gate_error is not None:
             raise gate_error
 

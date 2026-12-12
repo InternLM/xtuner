@@ -83,6 +83,11 @@ class RequestGate:
         self._pending_backend: dict[str, str] = {}  # Session ID -> original request ID.
         self._retired_sessions: set[str] = set()
 
+    @property
+    def is_closed(self) -> bool:
+        """Whether admission is permanently retired for this server."""
+        return self._closed
+
     def snapshot(self) -> dict[str, Any]:
         return dict(
             open=self._open,
@@ -132,20 +137,19 @@ class RequestGate:
             yield lease
         finally:
             async with self._condition:
+                receipt = lease.settlement
                 if self._closed:
                     # Training is shutting down: release the aborted lease without poisoning failures.
                     self._active.pop(lease.request_id, None)
+                elif receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
+                    # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
+                    self._open = False
+                    self._failures[lease.request_id] = "backend_or_trace_unsettled"
                 else:
-                    receipt = lease.settlement
-                    if receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
-                        # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
-                        self._open = False
-                        self._failures[lease.request_id] = "backend_or_trace_unsettled"
-                    else:
-                        if not receipt.backend_ended:
-                            # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
-                            self._pending_backend[lease.session_id] = lease.request_id
-                        self._active.pop(lease.request_id)
+                    if not receipt.backend_ended:
+                        # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
+                        self._pending_backend[lease.session_id] = lease.request_id
+                    self._active.pop(lease.request_id)
                 self._condition.notify_all()
 
     async def confirm_offload(self, epoch: int) -> None:
@@ -184,6 +188,8 @@ class RequestGate:
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:
+            if self._closed:
+                raise RuntimeError("Cannot seal a closed request gate")
             if epoch < self._epoch:
                 raise ValueError("Stale barrier epoch")
             if epoch == self._epoch and self._open:

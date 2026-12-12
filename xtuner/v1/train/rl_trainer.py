@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import os
 import re
@@ -656,17 +655,10 @@ class BaseRLTrainer:
         """Close request gates and abort active backend generation before
         closing owned agent tasks so shutdown never drains in-flight LLM
         requests."""
-        if getattr(self, "_debug_train", False):
-            return
-        controller = getattr(self, "rollout_controller", None)
-        abort = getattr(controller, "abort_for_close", None)
-        remote = getattr(abort, "remote", None)
-        if not callable(remote):
+        if self._debug_train:
             return
         try:
-            ref = remote()
-            if inspect.isawaitable(ref) or isinstance(ref, ray.ObjectRef):
-                await await_owned_operation(cast(Any, ref))
+            await await_owned_operation(self.rollout_controller.abort_for_close.remote())
         except Exception:
             self.logger.exception("Failed to abort in-flight rollout requests before closing manager.")
 
@@ -916,6 +908,10 @@ class BaseRLTrainer:
     def _checkpoint_due(self, cur_step: int) -> bool:
         interval = self._checkpoint_interval
         return interval is not None and interval > 0 and cur_step % interval == 0
+
+    def _is_eval_step(self, step: int) -> bool:
+        """Whether the completed ``step`` schedules a rollout evaluation."""
+        return self._enable_evaluate and step > 0 and step % self._evaluate_step == 0
 
     async def _maybe_save_checkpoint(self, cur_step: int) -> None:
         """Save checkpoint if interval condition is met."""
@@ -1784,7 +1780,7 @@ class RLColocateTrainer(BaseRLTrainer):
                         f"[Step {train_step}] start to generate rollout experience for train step {train_step} "
                         f"with model step {model_step}"
                     )
-                    will_evaluate = self._enable_evaluate and train_step % self._evaluate_step == 0
+                    will_evaluate = self._is_eval_step(train_step)
                     is_final_rollout = (
                         not self._debug_rollout
                         and train_step == self._total_train_steps
@@ -1793,19 +1789,12 @@ class RLColocateTrainer(BaseRLTrainer):
                     )
                     try:
                         with timer("produce_batch", step_timer_dict):
-                            if is_final_rollout:
-                                produce_result: ProduceBatchResult = await self.agent_loop_manager.produce_batch(
-                                    self.train_batch_size,
-                                    train_step=train_step,
-                                    model_step=model_step,
-                                    abort_on_pause=True,
-                                )
-                            else:
-                                produce_result = await self.agent_loop_manager.produce_batch(
-                                    self.train_batch_size,
-                                    train_step=train_step,
-                                    model_step=model_step,
-                                )
+                            produce_result: ProduceBatchResult = await self.agent_loop_manager.produce_batch(
+                                self.train_batch_size,
+                                train_step=train_step,
+                                model_step=model_step,
+                                abort_on_pause=is_final_rollout,
+                            )
                     finally:
                         await await_owned_operation(
                             asyncio.to_thread(self.rl_health_manager.set_rollout_resources_available, False)
@@ -1844,7 +1833,7 @@ class RLColocateTrainer(BaseRLTrainer):
                             model_step = train_step
 
                         eval_log_info = {}
-                        if weights_synced and self._enable_evaluate and train_step % self._evaluate_step == 0:
+                        if weights_synced and will_evaluate:
                             with timer("evaluation", step_timer_dict):
                                 eval_log_info.update(await self._run_evaluation(train_step))
                     else:
@@ -1895,7 +1884,7 @@ class RLColocateTrainer(BaseRLTrainer):
     async def _sync_weights_and_save(self, train_step: int, step_timer_dict: dict) -> bool:
         """保存后切回共卡 rollout 资源。"""
         should_sync_weights = train_step % self._sync_weights_interval == 0
-        will_evaluate = self._enable_evaluate and train_step % self._evaluate_step == 0
+        will_evaluate = self._is_eval_step(train_step)
         needs_rollout_ready = train_step < self._total_train_steps or will_evaluate
         with timer("save_ckpt", step_timer_dict):
             await await_owned_operation(asyncio.to_thread(self.train_controller.offload, "optimizer"))
@@ -2204,9 +2193,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
                         or sync_model_step == self._total_train_steps
                     )
 
-                    will_evaluate = (
-                        self._enable_evaluate and sync_model_step > 0 and sync_model_step % self._evaluate_step == 0
-                    )
+                    will_evaluate = self._is_eval_step(sync_model_step)
                     skip_final_rollout_sync = (
                         not empty_expired_batch
                         and sync_model_step == self._total_train_steps
@@ -2218,6 +2205,9 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
                         if skip_final_rollout_sync:
                             # Final train step without scheduled evaluation: skip draining in-flight
                             # requests, weight transfer, and continue_produce; finally will abort and close.
+                            # Stop the background producer first so it cannot mutate sampler/replay_buffer
+                            # while the checkpoint reads them.
+                            manager.shutdown()
                             with timer("save_ckpt", step_timer_dict):
                                 await self._maybe_save_checkpoint(sync_model_step)
                                 await await_owned_operation(asyncio.to_thread(self._maybe_save_hf, sync_model_step))

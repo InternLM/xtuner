@@ -382,7 +382,7 @@ def is_ray_task_canceled() -> bool:
     ignored."""
     try:
         return bool(ray.get_runtime_context().is_canceled())
-    except Exception:
+    except (RuntimeError, AttributeError):
         # Driver context, async actor, or Ray builds without is_canceled().
         return False
 
@@ -407,6 +407,9 @@ def run_ray_task_coroutine(
     """
     if poll_interval_s <= 0:
         raise ValueError("poll_interval_s must be positive")
+    # Cancelled while queued or unpickling: fail before building an event loop.
+    if is_ray_task_canceled():
+        raise KeyboardInterrupt()
 
     cancel_requested = False
     active_loop: AbstractEventLoop | None = None
@@ -463,17 +466,12 @@ def run_ray_task_coroutine(
 
     is_main = threading.current_thread() is threading.main_thread()
     prev_sigint: Any = None
-    installed_sigint = False
     if is_main:
         prev_sigint = signal.getsignal(signal.SIGINT)
-        try:
-            # Always install our single-shot handler (replaces both SIG_IGN and
-            # default_int_handler so asyncio.Runner._on_sigint cannot overwrite it
-            # or kill cleanup on a second SIGINT).
-            signal.signal(signal.SIGINT, on_sigint)
-            installed_sigint = True
-        except ValueError:
-            installed_sigint = False
+        # Always install our single-shot handler (replaces both SIG_IGN and
+        # default_int_handler so asyncio.Runner._on_sigint cannot overwrite it
+        # or kill cleanup on a second SIGINT).
+        signal.signal(signal.SIGINT, on_sigint)
     try:
         return asyncio.run(runner())
     except asyncio.CancelledError:
@@ -483,5 +481,5 @@ def run_ray_task_coroutine(
             raise KeyboardInterrupt() from None
         raise
     finally:
-        if installed_sigint and prev_sigint is not None:
+        if prev_sigint is not None:
             signal.signal(signal.SIGINT, prev_sigint)

@@ -53,7 +53,6 @@ from xtuner.v1.rl.agent_loop_manager import (
     SamplerConfig,
 )
 from xtuner.v1.rl.agent_loop_manager.produce_utils import _TaskRunner
-from xtuner.v1.rl.distillation import DistillationTrainerAdapter
 from xtuner.v1.rl.health_manager import RLHealthManager
 from xtuner.v1.rl.replay_buffer import AsyncReplayBufferConfig
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
@@ -346,6 +345,134 @@ def _make_rollout_state(uid: int) -> RolloutState:
     )
 
 
+def _make_sampler(groups: list[list[RolloutState]], replay_buffer: Any) -> Any:
+    """Build a sampler that yields ``groups`` once, in order."""
+    dataloader_cfg = MagicMock()
+    dataloader = MagicMock()
+    dataloader.__iter__.return_value = iter(groups)
+    dataloader_cfg.build.return_value = dataloader
+    return SamplerConfig.model_construct(dataloader_cfg=dataloader_cfg).build(MagicMock(), replay_buffer)
+
+
+def _build_async_strategy() -> AsyncProduceStrategy:
+    """The retain-live-task oversampling strategy both shutdown tests exercise."""
+
+    def should_continue(completed_count: int, batch_size: int, **kwargs: Any) -> bool:
+        return completed_count < batch_size
+
+    return AsyncProduceStrategy(
+        over_sample_threshold=1.0,
+        enable_partial_rollout=False,
+        tail_batch_trigger_size=-1,
+        max_pending_tasks=2,
+        max_staleness=0,
+        max_token_staleness=None,
+        sync_weights_interval=1,
+        should_continue_fn=should_continue,
+        retain_live_tasks=True,
+    )
+
+
+def _make_colocate_trainer(
+    tmp_path: Path, *, settings: CrossWeightUpdateRolloutConfig, manager: Any, rollout_controller: Any, fit: Any
+) -> Any:
+    """装配 RLColocateTrainer._fit() 直接读写的最小状态，隔离测试关注点。"""
+    trainer: Any = RLColocateTrainer.__new__(RLColocateTrainer)
+    trainer._rollout_config = SimpleNamespace(
+        weight_transport_type="ipc", cross_weight_update_rollout=settings, skip_load_weights=False
+    )
+    trainer._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
+    trainer.logger = MagicMock()
+    trainer._total_train_steps = 1
+    trainer._cur_step = 0
+    trainer.train_batch_size = 1
+    trainer._sync_weights_interval = 1
+    trainer._debug_rollout = False
+    trainer._debug_train = False
+    trainer._enable_evaluate = False
+    trainer._enable_initial_evaluate = False
+    trainer._evaluate_step = 1
+    trainer._train_worker_cfg = SimpleNamespace(pack_max_length=16)
+    trainer._meta = SimpleNamespace(latest_exp=SimpleNamespace(exp_dir=str(tmp_path / "exp")))
+    Path(trainer.exp_dir).mkdir(parents=True, exist_ok=True)
+    trainer.agent_loop_manager = manager
+    trainer._exp_tracker = MagicMock()
+    trainer._benchmark_start_time_s = 0.0
+    trainer._benchmark_training_samples = 0
+    trainer._benchmark_training_tokens = 0
+    trainer._save_trajectories = MagicMock()
+    trainer._release_trace_sessions = MagicMock(return_value=set())
+    trainer._sync_weights_and_save = AsyncMock(return_value=False)
+    trainer._log_step = MagicMock()
+    trainer.rollout_controller = cast(Any, rollout_controller)
+    trainer.train_controller = SimpleNamespace(
+        onload=MagicMock(),
+        offload=MagicMock(),
+        fit=MagicMock(side_effect=fit),
+    )
+    trainer.rl_health_manager = RLHealthManager(
+        train_controller=trainer.train_controller,
+        rollout_controller=trainer.rollout_controller,
+        rollout_config=trainer._rollout_config,
+    )
+    return trainer
+
+
+def _make_disagg_trainer(
+    tmp_path: Path,
+    *,
+    manager: Any,
+    abort_for_close: Any,
+    exp_name: str,
+    total_train_steps: int,
+) -> Any:
+    """装配 RLDisaggregatedTrainer._fit() 直接读写的最小状态，隔离测试关注点。"""
+    trainer: Any = RLDisaggregatedTrainer.__new__(RLDisaggregatedTrainer)
+    trainer._debug_rollout = False
+    trainer._debug_train = False
+    trainer.logger = MagicMock()
+    trainer._cur_step = 0
+    trainer._total_train_steps = total_train_steps
+    trainer.train_batch_size = 1
+    trainer._sync_weights_interval = 1
+    trainer._enable_evaluate = False
+    trainer._enable_initial_evaluate = False
+    trainer._evaluate_step = 1
+    trainer._checkpoint_interval = -1
+    trainer._train_worker_cfg = SimpleNamespace(pack_max_length=16)
+    trainer._rollout_config = SimpleNamespace(
+        weight_update_host=None,
+        weight_update_port=30000,
+        cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(
+            wait_timeout=3600, freeze_timeout=5, drain_timeout=3900
+        ),
+        skip_load_weights=False,
+    )
+    trainer._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
+    trainer._meta = SimpleNamespace(latest_exp=SimpleNamespace(exp_dir=str(tmp_path / exp_name)))
+    Path(trainer.exp_dir).mkdir(parents=True, exist_ok=True)
+    trainer.agent_loop_manager = cast(Any, manager)
+    trainer._exp_tracker = MagicMock()
+    trainer._save_trajectories = MagicMock()
+    trainer._release_trace_sessions = MagicMock(return_value=set())
+    trainer._log_step = MagicMock()
+    trainer._maybe_save_checkpoint = AsyncMock()
+    trainer._maybe_save_hf = MagicMock()
+    trainer._initialize_rollout = AsyncMock(return_value=0)
+    trainer.train_controller = SimpleNamespace(
+        fit=MagicMock(return_value=([{"train_metrics": [], "sft_train_metrics": {}}], {"batch_size": 1})),
+    )
+    trainer.rollout_controller = cast(
+        Any,
+        SimpleNamespace(
+            abort_for_close=SimpleNamespace(remote=abort_for_close),
+            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
+            validate_registered_workers_to_proxy=SimpleNamespace(remote=AsyncMock(return_value=None)),
+        ),
+    )
+    return trainer
+
+
 @pytest.fixture(scope="module")
 def sig_ign_ray_cluster():
     """Start an isolated local Ray instance while SIGINT=SIG_IGN so raylet and
@@ -547,11 +674,7 @@ def test_manager_close_with_sealed_request_gate_and_retained_live_tasks(sig_ign_
             await gate_actor.start_blocked_request.remote(sid)
 
             replay_buffer = AsyncReplayBufferConfig().build()
-            dataloader_cfg = MagicMock()
-            dataloader = MagicMock()
-            dataloader.__iter__.return_value = iter([[_make_rollout_state(0)], [_make_rollout_state(1)]])
-            dataloader_cfg.build.return_value = dataloader
-            sampler = SamplerConfig.model_construct(dataloader_cfg=dataloader_cfg).build(MagicMock(), replay_buffer)
+            sampler = _make_sampler([[_make_rollout_state(0)], [_make_rollout_state(1)]], replay_buffer)
 
             trial_cfg = _FakeTrialConfig(
                 ready_marker=str(ready_marker),
@@ -579,20 +702,7 @@ def test_manager_close_with_sealed_request_gate_and_retained_live_tasks(sig_ign_
 
             agent_loop.generate_group = generate_group
 
-            def should_continue(completed_count: int, batch_size: int, **kwargs: Any) -> bool:
-                return completed_count < batch_size
-
-            strategy = AsyncProduceStrategy(
-                over_sample_threshold=1.0,
-                enable_partial_rollout=False,
-                tail_batch_trigger_size=-1,
-                max_pending_tasks=2,
-                max_staleness=0,
-                max_token_staleness=None,
-                sync_weights_interval=1,
-                should_continue_fn=should_continue,
-                retain_live_tasks=True,
-            )
+            strategy = _build_async_strategy()
             progress = ProduceProgress.build(task_names=["tb"], target_samples={"tb": 1})
             progress.next_consumer_step = 0
             produce_ctx = ProduceContext(
@@ -851,13 +961,7 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
     train_saw_sandbox_deleted: list[bool] = []
 
     replay_buffer = AsyncReplayBufferConfig().build()
-    dataloader_cfg = MagicMock()
-    dataloader = MagicMock()
-    s0 = _make_rollout_state(0)
-    s1 = _make_rollout_state(1)
-    dataloader.__iter__.return_value = iter([[s0], [s1]])
-    dataloader_cfg.build.return_value = dataloader
-    sampler = SamplerConfig.model_construct(dataloader_cfg=dataloader_cfg).build(MagicMock(), replay_buffer)
+    sampler = _make_sampler([[_make_rollout_state(0)], [_make_rollout_state(1)]], replay_buffer)
 
     agent_loop = MagicMock()
     agent_loop.is_valid_sample_fn = None
@@ -881,20 +985,7 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
 
     agent_loop.generate_group = generate_group
 
-    def should_continue(completed_count: int, batch_size: int, **kwargs: Any) -> bool:
-        return completed_count < batch_size
-
-    strategy = AsyncProduceStrategy(
-        over_sample_threshold=1.0,
-        enable_partial_rollout=False,
-        tail_batch_trigger_size=-1,
-        max_pending_tasks=2,
-        max_staleness=0,
-        max_token_staleness=None,
-        sync_weights_interval=1,
-        should_continue_fn=should_continue,
-        retain_live_tasks=True,
-    )
+    strategy = _build_async_strategy()
     manager = AgentLoopManager(
         task_runners=[
             _TaskRunner(
@@ -911,55 +1002,16 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
         cross_weight_update_rollout=settings,
     )
 
-    trainer: Any = RLColocateTrainer.__new__(RLColocateTrainer)
-    trainer._rollout_config = SimpleNamespace(
-        weight_transport_type="ipc", cross_weight_update_rollout=settings, skip_load_weights=False
-    )
-    trainer._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
-    trainer.logger = MagicMock()
-    trainer._total_train_steps = 1
-    trainer._cur_step = 0
-    trainer._global_train_step = 0
-    trainer.train_batch_size = 1
-    trainer._sync_weights_interval = 1
-    trainer._debug_rollout = False
-    trainer._debug_rollout_dir = None
-    trainer._debug_train = False
-    trainer._enable_evaluate = False
-    trainer._enable_initial_evaluate = False
-    trainer._evaluate_step = 1
-    trainer._cpu_resource_manager = None
-    trainer._train_worker_cfg = SimpleNamespace(pack_max_length=16)
-    trainer._meta = SimpleNamespace(latest_exp=SimpleNamespace(exp_dir=str(tmp_path / "exp")))
-    Path(trainer.exp_dir).mkdir(parents=True, exist_ok=True)
-    trainer.agent_loop_manager = manager
-    trainer.tokenizer = MagicMock()
-    trainer._exp_tracker = MagicMock()
-    trainer._display_all_workers_log = False
-    trainer._num_workers = 1.0
-    trainer._rollout_num_workers = 1.0
-    trainer._benchmark_start_time_s = 0.0
-    trainer._benchmark_training_samples = 0
-    trainer._benchmark_training_tokens = 0
-    trainer._save_trajectories = MagicMock()
-    trainer._release_trace_sessions = MagicMock(return_value=set())
-    trainer._sync_weights_and_save = AsyncMock(return_value=False)
-    trainer._log_step = MagicMock()
-    trainer.rollout_controller = cast(Any, controller_proxy)
-
     def _fit_step(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         train_saw_sandbox_deleted.append(sandbox_deleted.is_set())
         return ([{"train_metrics": [], "sft_train_metrics": {}}], {"batch_size": 1})
 
-    trainer.train_controller = SimpleNamespace(
-        onload=MagicMock(),
-        offload=MagicMock(),
-        fit=MagicMock(side_effect=_fit_step),
-    )
-    trainer.rl_health_manager = RLHealthManager(
-        train_controller=trainer.train_controller,
-        rollout_controller=trainer.rollout_controller,
-        rollout_config=trainer._rollout_config,
+    trainer = _make_colocate_trainer(
+        tmp_path,
+        settings=settings,
+        manager=manager,
+        rollout_controller=controller_proxy,
+        fit=_fit_step,
     )
 
     with (
@@ -981,163 +1033,79 @@ def test_disagg_final_step_and_interrupt_abort_without_drain(tmp_path: Path) -> 
     """RLDisaggregatedTrainer with cross_weight_update_rollout skips
     pause_produce/continue_produce on the final step and calls abort_for_close
     before manager.close() on both normal exit and mid-step interruption."""
-    settings = CrossWeightUpdateRolloutConfig(wait_timeout=3600, freeze_timeout=5, drain_timeout=3900)
-
     for abort_raises in (False, True):
         calls: list[str] = []
-        finish_event = asyncio.Event()
-
-        class _FakeDisaggManager:
-            async def produce_loop(self, batch_size: int) -> None:
-                await finish_event.wait()
-
-            async def get_batch(self, batch_size: int, train_step: int) -> ProduceBatchResult:
-                s = _make_rollout_state(train_step)
-                s.input_ids = [1, 2]
-                s.labels = [-100, 2]
-                s.set_training_fields(input_ids=s.input_ids, labels=s.labels, logprobs=None)
-                return ProduceBatchResult(rollout_states=[[s]])
-
-            async def pause_produce(self) -> float:
-                calls.append("pause_produce")
-                raise AssertionError("final step with cross_weight_update_rollout must not drain via pause_produce")
-
-            async def continue_produce(self, model_step: int) -> None:
-                calls.append("continue_produce")
-                raise AssertionError("final step must not call continue_produce")
-
-            def shutdown(self) -> None:
-                calls.append("manager_shutdown")
-                finish_event.set()
-
-            async def close(self) -> None:
-                calls.append("manager_close")
+        manager = _DisaggManager(calls, asyncio.Event())
 
         async def _abort_for_close() -> None:
             calls.append("abort_for_close")
             if abort_raises:
                 raise RuntimeError("worker already exited")
 
-        trainer: Any = RLDisaggregatedTrainer.__new__(RLDisaggregatedTrainer)
-        trainer._debug_rollout = False
-        trainer._debug_train = False
-        trainer.logger = MagicMock()
-        trainer._cur_step = 0
-        trainer._total_train_steps = 1
-        trainer._global_train_step = 0
-        trainer.train_batch_size = 1
-        trainer._sync_weights_interval = 1
-        trainer._enable_evaluate = False
-        trainer._enable_initial_evaluate = False
-        trainer._evaluate_step = 1
-        trainer._checkpoint_interval = -1
-        trainer._display_all_workers_log = False
-        trainer._num_workers = 1.0
-        trainer._rollout_num_workers = 1.0
-        trainer._benchmark_start_time_s = 0.0
-        trainer._benchmark_training_samples = 0
-        trainer._benchmark_training_tokens = 0
-        trainer._cpu_resource_manager = None
-        trainer._distillation = DistillationTrainerAdapter(None)
-        trainer._train_worker_cfg = SimpleNamespace(pack_max_length=16)
-        trainer._rollout_config = SimpleNamespace(
-            weight_update_host=None,
-            weight_update_port=30000,
-            cross_weight_update_rollout=settings,
-            skip_load_weights=False,
+        trainer = _make_disagg_trainer(
+            tmp_path,
+            manager=manager,
+            abort_for_close=_abort_for_close,
+            exp_name=f"disagg_{abort_raises}",
+            total_train_steps=1,
         )
-        trainer._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
-        trainer._meta = SimpleNamespace(latest_exp=SimpleNamespace(exp_dir=str(tmp_path / f"disagg_{abort_raises}")))
-        Path(trainer.exp_dir).mkdir(parents=True, exist_ok=True)
-        trainer.agent_loop_manager = cast(Any, _FakeDisaggManager())
-        trainer._exp_tracker = MagicMock()
-        trainer._save_trajectories = MagicMock()
-        trainer._release_trace_sessions = MagicMock(return_value=set())
-        trainer._log_step = MagicMock()
-        trainer._maybe_save_checkpoint = AsyncMock()
-        trainer._maybe_save_hf = MagicMock()
-        trainer._initialize_rollout = AsyncMock(return_value=0)
-        trainer.train_controller = SimpleNamespace(
-            fit=MagicMock(return_value=([{"train_metrics": [], "sft_train_metrics": {}}], {"batch_size": 1})),
-        )
-        trainer.rollout_controller = cast(
-            Any,
-            SimpleNamespace(
-                abort_for_close=SimpleNamespace(remote=_abort_for_close),
-                shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
-                validate_registered_workers_to_proxy=SimpleNamespace(remote=AsyncMock(return_value=None)),
-            ),
-        )
-
         trainer.fit()
-        assert calls == ["manager_shutdown", "abort_for_close", "manager_close"]
+        # 末步存盘前 shutdown 一次（P1-2），finally 收尾再幂等 shutdown 一次。
+        assert calls == ["manager_shutdown", "manager_shutdown", "abort_for_close", "manager_close"]
         assert trainer._cur_step == 1
         trainer._maybe_save_checkpoint.assert_awaited_once_with(1)
         trainer._maybe_save_hf.assert_called_once_with(1)
 
     # Mid-step interruption (e.g. Ctrl-C during get_batch) also runs abort_for_close before manager.close().
     interrupt_calls: list[str] = []
-    interrupt_finish = asyncio.Event()
-
-    class _InterruptedManager:
-        async def produce_loop(self, batch_size: int) -> None:
-            await interrupt_finish.wait()
-
-        async def get_batch(self, batch_size: int, train_step: int) -> ProduceBatchResult:
-            raise asyncio.CancelledError()
-
-        def shutdown(self) -> None:
-            interrupt_calls.append("manager_shutdown")
-            interrupt_finish.set()
-
-        async def close(self) -> None:
-            interrupt_calls.append("manager_close")
-
-    async def _abort_on_interrupt() -> None:
-        interrupt_calls.append("abort_for_close")
-
-    interrupted: Any = RLDisaggregatedTrainer.__new__(RLDisaggregatedTrainer)
-    interrupted._debug_rollout = False
-    interrupted._debug_train = False
-    interrupted.logger = MagicMock()
-    interrupted._cur_step = 0
-    interrupted._total_train_steps = 3
-    interrupted._global_train_step = 0
-    interrupted.train_batch_size = 1
-    interrupted._sync_weights_interval = 1
-    interrupted._enable_evaluate = False
-    interrupted._enable_initial_evaluate = False
-    interrupted._evaluate_step = 1
-    interrupted._checkpoint_interval = -1
-    interrupted._display_all_workers_log = False
-    interrupted._num_workers = 1.0
-    interrupted._rollout_num_workers = 1.0
-    interrupted._benchmark_start_time_s = 0.0
-    interrupted._benchmark_training_samples = 0
-    interrupted._benchmark_training_tokens = 0
-    interrupted._cpu_resource_manager = None
-    interrupted._distillation = DistillationTrainerAdapter(None)
-    interrupted._train_worker_cfg = SimpleNamespace(pack_max_length=16)
-    interrupted._rollout_config = SimpleNamespace(
-        weight_update_host=None,
-        weight_update_port=30000,
-        cross_weight_update_rollout=settings,
-        skip_load_weights=False,
-    )
-    interrupted._load_checkpoint_cfg = SimpleNamespace(checkpoint_path=None)
-    interrupted._meta = SimpleNamespace(latest_exp=SimpleNamespace(exp_dir=str(tmp_path / "disagg_interrupt")))
-    Path(interrupted.exp_dir).mkdir(parents=True, exist_ok=True)
-    interrupted.agent_loop_manager = cast(Any, _InterruptedManager())
-    interrupted._exp_tracker = MagicMock()
-    interrupted._initialize_rollout = AsyncMock(return_value=0)
-    interrupted.rollout_controller = cast(
-        Any,
-        SimpleNamespace(
-            abort_for_close=SimpleNamespace(remote=_abort_on_interrupt),
-            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
-            validate_registered_workers_to_proxy=SimpleNamespace(remote=AsyncMock(return_value=None)),
-        ),
+    interrupted = _make_disagg_trainer(
+        tmp_path,
+        manager=_DisaggManager(interrupt_calls, asyncio.Event(), interrupt=True),
+        abort_for_close=_record_interrupt_abort(interrupt_calls),
+        exp_name="disagg_interrupt",
+        total_train_steps=3,
     )
     with pytest.raises(asyncio.CancelledError):
         interrupted.fit()
     assert interrupt_calls == ["manager_shutdown", "abort_for_close", "manager_close"]
+
+
+class _DisaggManager:
+    """Deliver one batch, then park the background producer until shutdown()."""
+
+    def __init__(self, calls: list[str], finish_event: asyncio.Event, *, interrupt: bool = False):
+        self._calls = calls
+        self._finish_event = finish_event
+        self._interrupt = interrupt
+
+    async def produce_loop(self, batch_size: int) -> None:
+        await self._finish_event.wait()
+
+    async def get_batch(self, batch_size: int, train_step: int) -> ProduceBatchResult:
+        if self._interrupt:
+            raise asyncio.CancelledError()
+        state = _make_rollout_state(train_step)
+        state.set_training_fields(input_ids=[1, 2], labels=[-100, 2], logprobs=None)
+        return ProduceBatchResult(rollout_states=[[state]])
+
+    async def pause_produce(self) -> float:
+        self._calls.append("pause_produce")
+        raise AssertionError("final step with cross_weight_update_rollout must not drain via pause_produce")
+
+    async def continue_produce(self, model_step: int) -> None:
+        self._calls.append("continue_produce")
+        raise AssertionError("final step must not call continue_produce")
+
+    def shutdown(self) -> None:
+        self._calls.append("manager_shutdown")
+        self._finish_event.set()
+
+    async def close(self) -> None:
+        self._calls.append("manager_close")
+
+
+def _record_interrupt_abort(calls: list[str]) -> Any:
+    async def _abort() -> None:
+        calls.append("abort_for_close")
+
+    return _abort

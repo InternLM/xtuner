@@ -1028,6 +1028,13 @@ class SessionServer:
             else None
         )
 
+        # on_request() may have awaited the prefix cache while training closed the
+        # gate: an already admitted request must not start a new backend generation
+        # after the SessionServer is permanently retired.
+        if lease is not None and self.request_gate is not None and self.request_gate.is_closed:
+            lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started_gate_closed")
+            return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
+
         forward_start = time.perf_counter()
         # Only non-stream generation takes a lease, so this timeout scope owns
         # upstream I/O and excludes downstream streaming and trace hooks.
