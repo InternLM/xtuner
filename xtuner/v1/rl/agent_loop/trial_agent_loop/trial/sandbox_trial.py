@@ -17,10 +17,12 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_produ
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project_quota
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime, validate_file_bindings
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
+    AgentResult,
     AgentStageInput,
     ArtifactTransfer,
     CommandSpec,
     GradeDecoder,
+    GradeEvidence,
     NetworkPolicy,
     OptsT,
     PreparedWorkspace,
@@ -133,56 +135,74 @@ class SandboxTrial(Trial, Generic[OptsT]):
 
     async def _use(self, name, rt, *, include_harness_mounts=False):
         # 同名资源沿用首次创建和准备回执，因此不重发 POST 或 setup。
-        if name not in self._opened:
-            box = self._spec.sandboxes[name]
-            handle = await rt.acquire(
-                name,
-                image=box["image"],
-                ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
-                resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
-                network_policy=box.get("network_policy"),
-                post_start_network_policy=box.get("post_start_network_policy"),
-                runtime_class_name=box.get("runtime_class_name"),
-                volumes=tuple(SandboxVolume(**volume) for volume in box.get("volumes") or ()),
-                compose=box.get("compose"),
-                include_harness_mounts=include_harness_mounts,
-            )
-            if isinstance(handle, Failure):
-                return handle
-            if isinstance(err := await rt.apply_package_mirror(handle), Failure):
+        if name in self._opened:
+            return self._opened[name]
+        box = self._spec.sandboxes[name]
+        handle = await rt.acquire(
+            name,
+            image=box["image"],
+            ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
+            resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
+            network_policy=box.get("network_policy"),
+            post_start_network_policy=box.get("post_start_network_policy"),
+            runtime_class_name=box.get("runtime_class_name"),
+            volumes=tuple(SandboxVolume(**volume) for volume in box.get("volumes") or ()),
+            compose=box.get("compose"),
+            include_harness_mounts=include_harness_mounts,
+        )
+        if isinstance(handle, Failure):
+            return handle
+        if isinstance(err := await rt.apply_package_mirror(handle), Failure):
+            return err
+        if include_harness_mounts:
+            if isinstance(err := await rt.install_harness(handle, stage="before_prepare"), Failure):
                 return err
-            if include_harness_mounts:
-                installed = await rt.install_harness(handle, stage="before_prepare")
-                if isinstance(installed, Failure):
-                    return installed
-            ws = None
-            if name in self._spec.prepare:
-                prep = self._spec.prepare[name]
-                ws = await rt.prepare(
-                    handle,
-                    workspace=prep["workspace"],
-                    setup=prep.get("setup"),
-                    public_bundle=prep.get("public_bundle"),
-                    services=self._services,
-                )
-                if isinstance(ws, Failure):
-                    return ws
-            self._opened[name] = (handle, ws)
+        ws = None
+        if name in self._spec.prepare:
+            prep = self._spec.prepare[name]
+            ws = await rt.prepare(
+                handle,
+                workspace=prep["workspace"],
+                setup=prep.get("setup"),
+                public_bundle=prep.get("public_bundle"),
+                services=self._services,
+            )
+            if isinstance(ws, Failure):
+                return ws
+        self._opened[name] = (handle, ws)
         return self._opened[name]
 
-    async def run_task(self, task: TaskInput, sandbox_runtime: SandboxRuntime) -> TrialResult | Failure:
-        if self._decode_grade is None:
-            raise ValueError("Default SandboxTrial.run_task requires decode_grade")
-        rt = sandbox_runtime
+    def _prepare_spec(self, task: TaskInput) -> TaskSpec:
         spec = self._spec = TaskSpec.model_validate(task.data)
         spec.validate_references(self.cfg.runtime.backend, self.ctx.model.url)
         spec.write_bindings(self.ctx.output_dir, mode="online", required=self.cfg.runtime.require_clean_exit)
         self._opened: dict[str, tuple[ResourceHandle, PreparedWorkspace | None]] = {}
         self._services: dict[str, str] = {}
-        services = self._services
-        agent_stage, verify_stage = spec.run_agent, spec.verify
-        agent_name, verify_name = agent_stage["sandbox"], verify_stage["sandbox"]
+        return spec
 
+    async def run_task(self, task: TaskInput, sandbox_runtime: SandboxRuntime) -> TrialResult | Failure:
+        if self._decode_grade is None:
+            raise ValueError("Default SandboxTrial.run_task requires decode_grade")
+        rt = sandbox_runtime
+        spec = self._prepare_spec(task)
+        if isinstance(err := await self._start_services(spec, rt), Failure):
+            return err
+        agent_stage = await self._run_agent_stage(task, spec, rt)
+        if isinstance(agent_stage, Failure):
+            return agent_stage
+        agent, inputs, captured = agent_stage
+        evidence = await self._run_verify_stage(spec, rt, inputs, captured)
+        if isinstance(evidence, Failure):
+            return evidence
+        score = self._decode_grade(evidence, spec.grade_options)
+        if isinstance(score, Failure):
+            return score
+        return TrialResult(
+            score=score, terminal=agent.report.terminal, observed_request_ids=agent.report.observed_request_ids
+        )
+
+    async def _start_services(self, spec: TaskSpec, rt: SandboxRuntime) -> Failure | None:
+        agent_name = spec.run_agent["sandbox"]
         for svc in spec.services:
             # agent 盒即使先以 service 身份创建，也必须带上 harness 只读卷。
             bound = await self._use(svc["sandbox"], rt, include_harness_mounts=(svc["sandbox"] == agent_name))
@@ -194,22 +214,26 @@ class SandboxTrial(Trial, Generic[OptsT]):
                 command=svc["command"],
                 port=svc["port"],
                 ready=svc["ready"],
-                services=services,
+                services=self._services,
                 **({"workspace": ws.path} if ws is not None else {}),
             )
             if isinstance(url, Failure):
                 return url
-            services[svc["name"]] = url
+            self._services[svc["name"]] = url
+        return None
 
+    async def _run_agent_stage(
+        self, task: TaskInput, spec: TaskSpec, rt: SandboxRuntime
+    ) -> tuple[AgentResult, dict[str, bytes], list[tuple[ArtifactTransfer, bytes]]] | Failure:
+        agent_stage, verify_stage = spec.run_agent, spec.verify
+        agent_name, verify_name = agent_stage["sandbox"], verify_stage["sandbox"]
         bound = await self._use(agent_name, rt, include_harness_mounts=True)
         if isinstance(bound, Failure):
             return bound
         agent_handle, ws = bound
-        installed = await rt.install_harness(agent_handle, stage="before_agent")
-        if isinstance(installed, Failure):
-            return installed
-        outputs = agent_stage.get("outputs", {})
-        paths = tuple(dict.fromkeys(outputs.values()))
+        if isinstance(err := await rt.install_harness(agent_handle, stage="before_agent"), Failure):
+            return err
+        outputs, paths = agent_stage.get("outputs", {}), tuple(dict.fromkeys(agent_stage.get("outputs", {}).values()))
         agent = await rt.run_agent(ws, task.instruction, **({"outputs": paths} if paths else {}))
         if isinstance(agent, Failure):
             return agent
@@ -218,35 +242,40 @@ class SandboxTrial(Trial, Generic[OptsT]):
             return inputs
         captured: list[tuple[ArtifactTransfer, bytes]] = []
         for artifact in agent_stage.get("artifacts", []):
-            snapshot = await rt.capture_artifact(agent_handle, artifact)
-            if isinstance(snapshot, Failure):
+            if isinstance(snapshot := await rt.capture_artifact(agent_handle, artifact), Failure):
                 return snapshot
-            payload, _ = snapshot
-            captured.append((artifact, payload))
+            captured.append((artifact, snapshot[0]))
         # 已核验候选原始 bytes；独立 solver 再取得删除回执后，才允许创建 grader。
         if (
             agent_name != verify_name
             and all(s["sandbox"] != agent_name for s in spec.services)
             and spec.sandboxes[agent_name].get("release") == "after_last_use"
         ):
-            failure = await rt.release(agent_name)
-            if failure is not None:
+            if isinstance(failure := await rt.release(agent_name), Failure):
                 return failure
+        return agent, inputs, captured
 
-        bound = await self._use(verify_name, rt)
+    async def _run_verify_stage(
+        self,
+        spec: TaskSpec,
+        rt: SandboxRuntime,
+        inputs: dict[str, bytes],
+        captured: list[tuple[ArtifactTransfer, bytes]],
+    ) -> GradeEvidence | Failure:
+        verify_stage = spec.verify
+        bound = await self._use(verify_stage["sandbox"], rt)
         if isinstance(bound, Failure):
             return bound
         handle, ws = bound
         for artifact, payload in captured:
-            restored = await rt.restore_artifact(handle, artifact, payload)
-            if isinstance(restored, Failure):
+            if isinstance(restored := await rt.restore_artifact(handle, artifact, payload), Failure):
                 return restored
         evidence = await rt.verify(
             handle,
             command=verify_stage["command"],
             outputs=verify_stage["outputs"],
             workspace=ws.path if ws else None,
-            services=services,
+            services=self._services,
             **({"inputs": inputs} if inputs else {}),
         )
         if isinstance(evidence, Failure):
@@ -254,15 +283,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
         # 已取得验分回执；所需释放全部确认后才允许 decoder 出分。
         for name in reversed(self._opened):
             if spec.sandboxes[name].get("release") == "after_last_use":
-                failure = await rt.release(name)
-                if failure is not None:
+                if isinstance(failure := await rt.release(name), Failure):
                     return failure
-        score = self._decode_grade(evidence, spec.grade_options)
-        if isinstance(score, Failure):
-            return score
-        return TrialResult(
-            score=score, terminal=agent.report.terminal, observed_request_ids=agent.report.observed_request_ids
-        )
+        return evidence
 
 
 class TaskSpec(BaseModel, Generic[OptsT]):

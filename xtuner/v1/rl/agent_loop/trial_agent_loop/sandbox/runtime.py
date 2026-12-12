@@ -87,19 +87,24 @@ class ReleaseReceipt:
     confirmation: Literal["get_404", "gateway_delete_ack"]
 
 
+@dataclass(frozen=True)
+class _AcquireSpec:
+    image: str
+    ports: tuple[int, ...]
+    resources: ResourceSpec
+    network_policy: NetworkPolicy | None
+    runtime_class_name: RuntimeClassName
+    volumes: tuple[SandboxVolume, ...]
+    compose: ComposeSpecInput | None
+    post_start_network_policy: NetworkPolicy | None
+
+
 @dataclass
 class _CreateEntry:
     name: str
     op_id: str
     token: str = field(repr=False)
-    resources: ResourceSpec
-    image: str
-    ports: tuple[int, ...]
-    network_policy: NetworkPolicy | None
-    runtime_class_name: RuntimeClassName
-    volumes: tuple[SandboxVolume, ...] = ()
-    compose: ComposeSpecInput | None = None
-    post_start_network_policy: NetworkPolicy | None = None
+    spec: _AcquireSpec
     compose_target: ComposeTarget | None = None
     receipt: _Known | Literal["UNKNOWN", "REJECTED"] = "UNKNOWN"
     task: asyncio.Task[ResourceHandle | Failure] = field(init=False, repr=False)
@@ -210,112 +215,125 @@ class SandboxRuntime:
     ) -> ResourceHandle | Failure:
         if self._close_task is not None:
             raise asyncio.CancelledError()
-        if network_policy is not None and self.sandbox_cfg.backend != "opensandbox":
-            raise ValueError("create-time network policy requires OpenSandbox")
-        if compose is not None and self.sandbox_cfg.backend != "opensandbox":
-            raise ValueError("compose requires OpenSandbox")
-        resolved = NetworkPolicy.resolve(network_policy, self.ctx.model.url) if network_policy is not None else None
-        post_resolved = (
-            NetworkPolicy.resolve(post_start_network_policy, self.ctx.model.url)
-            if post_start_network_policy is not None
-            else None
+        spec = self._resolve_acquire_spec(
+            image=image,
+            ports=ports,
+            resources=resources,
+            network_policy=network_policy,
+            post_start_network_policy=post_start_network_policy,
+            runtime_class_name=runtime_class_name,
+            volumes=volumes,
+            compose=compose,
+            include_harness_mounts=include_harness_mounts,
         )
+        if name not in self._creates:
+            entry = _CreateEntry(name=name, op_id=uuid4().hex, token=secrets.token_hex(16), spec=spec)
+            # Task's deferred start also bypasses an eager task factory: POST
+            # cannot run before this complete entry is published, with no await.
+            entry.task = asyncio.Task(self._acquire_one(entry), loop=asyncio.get_running_loop())
+            self._creates[name] = entry
+        entry = self._creates[name]
+        if entry.release_task is not None or entry.confirmed_release is not None:
+            raise ValueError(f"sandbox already released: {name}")
+        if entry.spec != spec:
+            raise ValueError(f"conflicting sandbox specification: {name}")
+        try:
+            return await asyncio.shield(entry.task)
+        except Exception:
+            entry.error_observed = True
+            raise
+
+    def _resolve_acquire_spec(
+        self,
+        *,
+        image: str,
+        ports: Sequence[int],
+        resources: ResourceSpec | None,
+        network_policy: NetworkPolicyInput | None,
+        post_start_network_policy: NetworkPolicyInput | None,
+        runtime_class_name: RuntimeClassName | None,
+        volumes: Sequence[SandboxVolume],
+        compose: ComposeSpecInput | None,
+        include_harness_mounts: bool,
+    ) -> _AcquireSpec:
+        opensandbox = self.sandbox_cfg.backend == "opensandbox"
+        if (network_policy is not None or post_start_network_policy is not None) and not opensandbox:
+            raise ValueError("create-time network policy requires OpenSandbox")
+        if compose is not None and not opensandbox:
+            raise ValueError("compose requires OpenSandbox")
         effective_rc = runtime_class_name or self.sandbox_cfg.runtime_class_name
         effective_res = apply_runtime_memory_overhead(
             resolve_resources(resources, self.default_resources),
             runtime_class=effective_rc,
             kata_memory_overhead_mb=self.sandbox_cfg.kata_memory_overhead_mb,
         )
-        merged_volumes: list[SandboxVolume] = list(self.sandbox_cfg.volumes)
-        merged_volumes.extend(collect_create_volumes(self.harness, include_harness_mounts=include_harness_mounts))
-        merged_volumes.extend(volumes)
+        return _AcquireSpec(
+            image=image,
+            ports=tuple(sorted(set(ports))),
+            resources=effective_res,
+            network_policy=self._resolve_policy(network_policy),
+            runtime_class_name=effective_rc,
+            volumes=self._merge_volumes(volumes, include_harness_mounts=include_harness_mounts),
+            compose=compose,
+            post_start_network_policy=self._resolve_policy(post_start_network_policy),
+        )
+
+    def _resolve_policy(self, policy: NetworkPolicyInput | None) -> NetworkPolicy | None:
+        return NetworkPolicy.resolve(policy, self.ctx.model.url) if policy is not None else None
+
+    def _merge_volumes(
+        self, volumes: Sequence[SandboxVolume], *, include_harness_mounts: bool
+    ) -> tuple[SandboxVolume, ...]:
+        merged: list[SandboxVolume] = list(self.sandbox_cfg.volumes)
+        merged.extend(collect_create_volumes(self.harness, include_harness_mounts=include_harness_mounts))
+        merged.extend(volumes)
         seen_mounts: dict[str, bool] = {}
-        for volume in merged_volumes:
+        for volume in merged:
             if volume.mount_path in seen_mounts and seen_mounts[volume.mount_path] != volume.read_only:
                 raise ValueError(f"conflicting read-only mount: {volume.mount_path}")
             seen_mounts[volume.mount_path] = volume.read_only
-        create_volumes = tuple({volume.mount_path: volume for volume in merged_volumes}.values())
-        ports = tuple(sorted(set(ports)))
-        if name not in self._creates:
-            entry = _CreateEntry(
-                name=name,
-                op_id=uuid4().hex,
-                token=secrets.token_hex(16),
-                resources=effective_res,
-                image=image,
-                ports=ports,
-                network_policy=resolved,
-                runtime_class_name=effective_rc,
-                volumes=create_volumes,
-                compose=compose,
-                post_start_network_policy=post_resolved,
-            )
-            # Task's deferred start also bypasses an eager task factory: POST
-            # cannot run before this complete entry is published, with no await.
-            entry.task = asyncio.Task(
-                self._acquire_one(name, entry, image, tuple(ports)), loop=asyncio.get_running_loop()
-            )
-            self._creates[name] = entry
-        entry = self._creates[name]
-        if entry.release_task is not None or entry.confirmed_release is not None:
-            raise ValueError(f"sandbox already released: {name}")
-        if (
-            entry.image,
-            entry.ports,
-            entry.resources,
-            entry.network_policy,
-            entry.runtime_class_name,
-            entry.volumes,
-            entry.compose,
-            entry.post_start_network_policy,
-        ) != (
-            image,
-            ports,
-            effective_res,
-            resolved,
-            effective_rc,
-            create_volumes,
-            compose,
-            post_resolved,
-        ):
-            raise ValueError(f"conflicting sandbox specification: {name}")
-        task = entry.task
-        try:
-            return await asyncio.shield(task)
-        except Exception:
-            entry.error_observed = True
-            raise
+        return tuple({volume.mount_path: volume for volume in merged}.values())
 
-    async def _acquire_one(
-        self,
-        name: str,
-        entry: _CreateEntry,
-        image: str,
-        ports: tuple[int, ...],
-    ) -> ResourceHandle | Failure:
-        observation = current_observation()
+    async def _acquire_one(self, entry: _CreateEntry) -> ResourceHandle | Failure:
+        created = await self._create_and_record_receipt(entry)
+        if isinstance(created, Failure):
+            return created
+        sid, url = created
+        if self._close_task is not None:
+            return Failure("CANCELLED", "create", entry.name)
+        handle = ResourceHandle(name=entry.name, id=sid, url=url, token=entry.token)
+        ready_budget = self.budgets.ready if self.budgets.ready is not None else self.budgets.attempt
+        if isinstance(err := await self.client.wait_ready(handle, timeout=ready_budget), Failure):
+            return err
+        return await self._bootstrap_compose_and_policy(handle, entry)
+
+    async def _create_and_record_receipt(self, entry: _CreateEntry) -> tuple[str, str] | Failure:
+        observation, spec = current_observation(), entry.spec
         if observation:
-            observation.emit("resource_create_started", operation_id=entry.op_id, resource_name=name, image=image)
+            observation.emit(
+                "resource_create_started", operation_id=entry.op_id, resource_name=entry.name, image=spec.image
+            )
         policy_args = {}
-        if entry.network_policy is not None:
+        if spec.network_policy is not None:
             policy_args = {
-                "network_policy": entry.network_policy,
+                "network_policy": spec.network_policy,
                 "on_status": lambda status: setattr(entry, "policy_http_status", status),
             }
         created = await self.client.create(
-            image=image,
-            ports=ports,
-            resources=entry.resources,
+            image=spec.image,
+            ports=spec.ports,
+            resources=spec.resources,
             ttl=self.budgets.sandbox_ttl,
             token=entry.token,
             op_id=entry.op_id,
             timeout=self.budgets.create_rpc,
-            runtime_class_name=entry.runtime_class_name,
-            volumes=entry.volumes,
+            runtime_class_name=spec.runtime_class_name,
+            volumes=spec.volumes,
             **policy_args,
         )
         # 先保存平台互斥回执，再允许释放任务和观察事件读取资源去向。
-        if isinstance(created, Failure):
+        failed = isinstance(created, Failure)
+        if failed:
             entry.receipt = "REJECTED" if created.code in {"CREATE_REJECTED", "RESOURCE_RATE_LIMITED"} else "UNKNOWN"
         else:
             entry.receipt = _Known(created[0], self.client.effective_expiry(self.budgets.sandbox_ttl))
@@ -324,49 +342,38 @@ class SandboxRuntime:
             observation.emit(
                 "resource_create_finished",
                 operation_id=entry.op_id,
-                resource_name=name,
-                image=image,
-                status=("failed" if entry.receipt == "REJECTED" else "unknown")
-                if isinstance(created, Failure)
-                else "known",
-                sandbox_id=None if isinstance(created, Failure) else created[0],
-                error=asdict(created) if isinstance(created, Failure) else None,
+                resource_name=entry.name,
+                image=spec.image,
+                status=("failed" if entry.receipt == "REJECTED" else "unknown") if failed else "known",
+                sandbox_id=None if failed else created[0],
+                error=asdict(created) if failed else None,
             )
-        if entry.network_policy is not None:
+        if spec.network_policy is not None:
             folder = self.ctx.output_dir / "network" / entry.op_id
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / "network_policy.json").write_text(
-                json.dumps(
-                    {
-                        "resource_name": name,
-                        "operation_id": entry.op_id,
-                        "sandbox_id": entry.receipt.id if isinstance(entry.receipt, _Known) else None,
-                        "policy": entry.network_policy.to_payload(),
-                        "http_status": entry.policy_http_status,
-                        "time": time(),
-                    }
-                )
-            )
-        if isinstance(created, Failure):
-            return created
-        sid, url = created
-        if self._close_task is not None:
-            return Failure("CANCELLED", "create", name)
-        handle = ResourceHandle(name=name, id=sid, url=url, token=entry.token)
-        ready_budget = self.budgets.ready if self.budgets.ready is not None else self.budgets.attempt
-        err = await self.client.wait_ready(handle, timeout=ready_budget)
-        if isinstance(err, Failure):
-            return err
-        if entry.compose is not None:
-            if not isinstance(self.outer_client, OpenSandboxClient):
-                return Failure("DIND_RUNTIME_UNSUPPORTED", "compose", "compose requires OpenSandbox")
+            payload = {
+                "resource_name": entry.name,
+                "operation_id": entry.op_id,
+                "sandbox_id": entry.receipt.id if isinstance(entry.receipt, _Known) else None,
+                "policy": spec.network_policy.to_payload(),
+                "http_status": entry.policy_http_status,
+                "time": time(),
+            }
+            (folder / "network_policy.json").write_text(json.dumps(payload))
+        return created
+
+    async def _bootstrap_compose_and_policy(
+        self, handle: ResourceHandle, entry: _CreateEntry
+    ) -> ResourceHandle | Failure:
+        assert isinstance(self.outer_client, OpenSandboxClient)
+        if entry.spec.compose is not None:
             target = await start_compose_stack(
                 self.outer_client,
                 handle,
-                entry.compose,
-                session_id=f"{self.ctx.session_id}-{name}",
-                runtime_class=entry.runtime_class_name,
-                volumes=entry.volumes,
+                entry.spec.compose,
+                session_id=f"{self.ctx.session_id}-{entry.name}",
+                runtime_class=entry.spec.runtime_class_name,
+                volumes=entry.spec.volumes,
                 runtime_config=self.sandbox_cfg,
                 request_timeout=self.budgets.request,
             )
@@ -374,11 +381,9 @@ class SandboxRuntime:
                 return target
             entry.compose_target = target
             handle = replace(handle, compose=target)
-        if entry.post_start_network_policy is not None:
-            if not isinstance(self.outer_client, OpenSandboxClient):
-                return Failure("NETWORK_POLICY_UPDATE_FAILED", "network", "requires OpenSandbox")
+        if entry.spec.post_start_network_policy is not None:
             updated = await self.outer_client.update_network_policy(
-                handle.id, entry.post_start_network_policy, timeout=self.budgets.request
+                handle.id, entry.spec.post_start_network_policy, timeout=self.budgets.request
             )
             if isinstance(updated, Failure):
                 return updated
@@ -403,7 +408,7 @@ class SandboxRuntime:
         entry = self._creates.get(resource.name)
         if entry is None:
             raise ValueError(f"unknown sandbox: {resource.name}")
-        policy = entry.post_start_network_policy or entry.network_policy
+        policy = entry.spec.post_start_network_policy or entry.spec.network_policy
         return policy is not None and policy.default_action == "deny"
 
     async def apply_package_mirror(self, resource: ResourceHandle) -> Failure | None:
@@ -486,17 +491,7 @@ class SandboxRuntime:
         errors = [error for error in (original_error, collect_cancel) if error is not None]
         outcome: Failure | BaseException | None = Failure("DELETE_FAILED", "cleanup", "release deadline expired")
         sandbox_id = entry.receipt.id
-        if (
-            entry.compose_target is not None
-            and deadline - loop.time() > 20
-            and isinstance(self.outer_client, OpenSandboxClient)
-        ):
-            await stop_compose_stack_best_effort(
-                self.outer_client,
-                ResourceHandle(entry.name, sandbox_id, token=entry.token),
-                entry.compose_target,
-                timeout=15.0,
-            )
+        await self._stop_compose_before_delete(entry, sandbox_id, deadline)
         if sandbox_id in self._delete_tasks_by_id or deadline > loop.time():
             if sandbox_id not in self._delete_tasks_by_id:
                 self._delete_tasks_by_id[sandbox_id] = asyncio.Task(
@@ -518,6 +513,19 @@ class SandboxRuntime:
         if isinstance(outcome, Failure):
             return Failure("RESOURCE_RELEASE_UNCONFIRMED", "release", f"{entry.name}: {outcome.detail}")
         return None
+
+    async def _stop_compose_before_delete(self, entry: _CreateEntry, sandbox_id: str, deadline: float) -> None:
+        if (
+            entry.compose_target is not None
+            and deadline - asyncio.get_running_loop().time() > 20
+            and isinstance(self.outer_client, OpenSandboxClient)
+        ):
+            await stop_compose_stack_best_effort(
+                self.outer_client,
+                ResourceHandle(entry.name, sandbox_id, token=entry.token),
+                entry.compose_target,
+                timeout=15.0,
+            )
 
     def _confirm_release(self, name: str, entry: _CreateEntry, source: Literal["explicit", "close"]) -> None:
         if entry.confirmed_release is not None:
@@ -645,17 +653,7 @@ class SandboxRuntime:
         if not isinstance(entry.receipt, _Known) or entry.receipt.id in delete_outcomes_by_id:
             return
         sandbox_id = entry.receipt.id
-        if (
-            entry.compose_target is not None
-            and deadline - loop.time() > 20
-            and isinstance(self.outer_client, OpenSandboxClient)
-        ):
-            await stop_compose_stack_best_effort(
-                self.outer_client,
-                ResourceHandle(entry.name, sandbox_id, token=entry.token),
-                entry.compose_target,
-                timeout=15.0,
-            )
+        await self._stop_compose_before_delete(entry, sandbox_id, deadline)
         delete_outcomes_by_id[sandbox_id] = "NO_ACK"  # Claim once, before the first DELETE await.
         seconds_left = deadline - loop.time()
         if seconds_left <= 0:
@@ -819,7 +817,7 @@ class SandboxRuntime:
         path = self.ctx.output_dir / "cleanup.json"
         payload = json.dumps(
             {
-                "applied_resources": {name: e.resources.to_dict() for name, e in self._creates.items()},
+                "applied_resources": {name: e.spec.resources.to_dict() for name, e in self._creates.items()},
                 "remaining_ids": remaining_ids,
                 "unresolved_creates": unresolved_creates,
                 "errors": errors,

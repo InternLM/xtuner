@@ -80,75 +80,88 @@ async def run_harness_install(
         return None
     for step in harness.install:
         if isinstance(step, ma.MountInstall):
-            if step.check_path is not None:
-                checked = await client.exec(handle, f"test -e {shlex.quote(step.check_path)}", cwd="/", timeout=30.0)
-                if isinstance(checked, Failure):
-                    return checked
-                if checked.return_code != 0:
-                    return Failure("HARNESS_MOUNT_MISSING", "install", step.check_path)
-            continue
-        if isinstance(step, ma.ArchiveInstall):
-            archived = await install_archive(client, handle, step, timeout=request_timeout)
-            if isinstance(archived, Failure):
-                return archived
-            continue
-        if isinstance(step, ma.FileInstall):
-            uploaded = await client.upload(handle, step.dest, Path(step.source).read_bytes(), timeout=request_timeout)
-            if isinstance(uploaded, Failure):
-                return uploaded
-            checked = await _exec_ok(
-                client,
-                handle,
-                f"chmod {step.mode:o} {shlex.quote(step.dest)}",
-                timeout=request_timeout,
-                code="HARNESS_INSTALL_FAILED",
-            )
-            if isinstance(checked, Failure):
-                return checked
-            continue
-        if isinstance(step, ma.CommandInstall):
-            if step.check_argv is not None:
-                checked = await client.exec(
-                    handle, shlex.join(step.check_argv), cwd=step.cwd, timeout=step.timeout_sec
-                )
-                if isinstance(checked, Failure):
-                    return checked
-                if checked.return_code == 0:
-                    continue
-            if step.requires_network and offline:
-                return Failure(
-                    "HARNESS_OFFLINE_INSTALL_UNSUPPORTED",
-                    "install",
-                    f"offline sandbox cannot run: {shlex.join(step.argv) or 'check-only step'}",
-                )
-            if not step.argv:
-                return Failure("HARNESS_PREINSTALLED_MISSING", "install", shlex.join(step.check_argv or ()))
-            for dest, source in step.files.items():
-                uploaded = await client.upload(handle, dest, Path(source).read_bytes(), timeout=request_timeout)
-                if isinstance(uploaded, Failure):
-                    return uploaded
-            installed = await _exec_ok(
-                client,
-                handle,
-                shlex.join(step.argv),
-                env=step.env,
-                cwd=step.cwd,
-                timeout=step.timeout_sec,
-                code="HARNESS_INSTALL_FAILED",
-            )
-            if isinstance(installed, Failure):
-                return installed
-            if step.check_argv is not None:
-                rechecked = await client.exec(
-                    handle, shlex.join(step.check_argv), cwd=step.cwd, timeout=step.timeout_sec
-                )
-                if isinstance(rechecked, Failure):
-                    return rechecked
-                if rechecked.return_code != 0:
-                    return Failure("HARNESS_PREINSTALLED_MISSING", "install", shlex.join(step.check_argv))
-            continue
-        raise TypeError(f"unsupported install step: {type(step).__name__}")
+            err = await _check_mount(client, handle, step)
+        elif isinstance(step, ma.ArchiveInstall):
+            err = await install_archive(client, handle, step, timeout=request_timeout)
+        elif isinstance(step, ma.FileInstall):
+            err = await _install_file(client, handle, step, timeout=request_timeout)
+        elif isinstance(step, ma.CommandInstall):
+            err = await _install_command(client, handle, step, offline=offline, request_timeout=request_timeout)
+        else:
+            raise TypeError(f"unsupported install step: {type(step).__name__}")
+        if isinstance(err, Failure):
+            return err
     return None
+
+
+async def _check_mount(client: Any, handle: Any, step: ma.MountInstall) -> Failure | None:
+    if step.check_path is None:
+        return None
+    checked = await client.exec(handle, f"test -e {shlex.quote(step.check_path)}", cwd="/", timeout=30.0)
+    if isinstance(checked, Failure):
+        return checked
+    return None if checked.return_code == 0 else Failure("HARNESS_MOUNT_MISSING", "install", step.check_path)
+
+
+async def _install_file(client: Any, handle: Any, step: ma.FileInstall, *, timeout: float) -> Failure | None:
+    uploaded = await client.upload(handle, step.dest, Path(step.source).read_bytes(), timeout=timeout)
+    if isinstance(uploaded, Failure):
+        return uploaded
+    return await _exec_ok(
+        client,
+        handle,
+        f"chmod {step.mode:o} {shlex.quote(step.dest)}",
+        timeout=timeout,
+        code="HARNESS_INSTALL_FAILED",
+    )
+
+
+async def _install_command(
+    client: Any, handle: Any, step: ma.CommandInstall, *, offline: bool, request_timeout: float
+) -> Failure | None:
+    check = step.check_argv
+    if check is not None:
+        hit = await _probe_command(client, handle, check, cwd=step.cwd, timeout=step.timeout_sec)
+        if isinstance(hit, Failure):
+            return hit
+        if hit:
+            return None
+    if step.requires_network and offline:
+        return Failure(
+            "HARNESS_OFFLINE_INSTALL_UNSUPPORTED",
+            "install",
+            f"offline sandbox cannot run: {shlex.join(step.argv) or 'check-only step'}",
+        )
+    if not step.argv:
+        return Failure("HARNESS_PREINSTALLED_MISSING", "install", shlex.join(check or ()))
+    for dest, source in step.files.items():
+        up = await client.upload(handle, dest, Path(source).read_bytes(), timeout=request_timeout)
+        if isinstance(up, Failure):
+            return up
+    err = await _exec_ok(
+        client,
+        handle,
+        shlex.join(step.argv),
+        env=step.env,
+        cwd=step.cwd,
+        timeout=step.timeout_sec,
+        code="HARNESS_INSTALL_FAILED",
+    )
+    if isinstance(err, Failure):
+        return err
+    if check is None:
+        return None
+    hit = await _probe_command(client, handle, check, cwd=step.cwd, timeout=step.timeout_sec)
+    if isinstance(hit, Failure):
+        return hit
+    return None if hit else Failure("HARNESS_PREINSTALLED_MISSING", "install", shlex.join(check))
+
+
+async def _probe_command(
+    client: Any, handle: Any, argv: tuple[str, ...], *, cwd: str, timeout: float
+) -> bool | Failure:
+    result = await client.exec(handle, shlex.join(argv), cwd=cwd, timeout=timeout)
+    return result if isinstance(result, Failure) else result.return_code == 0
 
 
 async def _exec_ok(
