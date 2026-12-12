@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import tarfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,9 +34,8 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     ResourceSpec,
     TaskInput,
     TrialContext,
-    resolve_task_budgets,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrial, SandboxTrialConfig, TaskSpec
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrial, SandboxTrialConfig
 
 
 class RecordingClient:
@@ -200,8 +198,14 @@ def test_independent_verifier_box_gets_mirror_but_no_harness_install(tmp_path):
     key.write_text("k")
     cfg = SandboxTrialConfig(
         runtime=SandboxRuntimeConfig(
-            endpoint="http://dbox", project="p", credential_file=str(key),
-            harness=HarnessSpec("mini_swe", install=(MountInstall("/opt/agent-only", check_path="/opt/agent-only"),), install_stage="before_prepare"),
+            endpoint="http://dbox",
+            project="p",
+            credential_file=str(key),
+            harness=HarnessSpec(
+                "mini_swe",
+                install=(MountInstall("/opt/agent-only", check_path="/opt/agent-only"),),
+                install_stage="before_prepare",
+            ),
         ),
         decode_grade=lambda _evidence, _options: 0.0,
     )
@@ -253,7 +257,10 @@ def test_kata_overhead_and_admission_gate_match(tmp_path):
         )
 
     assert apply_runtime_memory_overhead(ResourceSpec(cpus=2, memory_mb=6144), runtime_class="kata").memory_mb == 7680
-    assert apply_runtime_memory_overhead(ResourceSpec(cpus=2, memory_mb=6144), runtime_class="sysbox-runc").memory_mb == 6144
+    assert (
+        apply_runtime_memory_overhead(ResourceSpec(cpus=2, memory_mb=6144), runtime_class="sysbox-runc").memory_mb
+        == 6144
+    )
     kata_gate = config("kata").build_admission_gate(64)
     sysbox_gate = config("sysbox-runc").build_admission_gate(64)
     assert kata_gate is not None and sysbox_gate is not None

@@ -504,8 +504,12 @@ class ComposeAwareClient:
             )
         else:
             exists = await self.exec(handle, check, cwd=None, timeout=timeout)
-        if isinstance(exists, Failure) or exists.return_code != 0:
+        if isinstance(exists, Failure):
+            return exists
+        if exists.return_code == 1:
             return None
+        if exists.return_code != 0:
+            return Failure("DOWNLOAD_FAILED", "download", exists.stderr[-500:])
         stage = f"/tmp/xt-dl-{uuid4().hex}"
         try:
             result = await self.inner.exec(
@@ -564,9 +568,10 @@ class ComposeAwareClient:
                     cwd="/",
                     timeout=timeout,
                 )
-                if isinstance(copied, Failure) or copied.return_code != 0:
-                    detail = copied if isinstance(copied, Failure) else copied.stderr[-500:]
-                    return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", str(detail))
+                if isinstance(copied, Failure):
+                    return copied
+                if copied.return_code != 0:
+                    return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", copied.stderr[-500:])
                 payload = await self.inner.download(handle, outer_stage, timeout=timeout)
         finally:
             if handle.compose is not None:

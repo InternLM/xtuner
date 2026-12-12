@@ -66,9 +66,7 @@ class FakeInner:
 
 def test_inner_job_command_keeps_session_shell_and_propagates_exit_code(tmp_path):
     pgid_file = tmp_path / "worker.pgid"
-    command = wrap_inner_job_command(
-        _target(), "sleep 0.3; exit 42", cwd="/workspace", pgid_file=str(pgid_file)
-    )
+    command = wrap_inner_job_command(_target(), "sleep 0.3; exit 42", cwd="/workspace", pgid_file=str(pgid_file))
     body = shlex.split(command)[-1]
     started = time.monotonic()
     result = subprocess.run(["/bin/sh", "-c", body], start_new_session=True, capture_output=True, timeout=10)
@@ -90,9 +88,7 @@ def test_capture_and_restore_dir_use_service_container_and_clean_temporary_files
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
         assert any(" ps -q controller" in command for command in commands)
         assert any("docker cp cid-controller:" in command for command in commands)
-        assert any(
-            command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands
-        )
+        assert any(command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("rm -f /tmp/xt-art-out-") for command in commands)
         assert any(call[0] == "download" for call in inner.calls)
 
@@ -102,13 +98,9 @@ def test_capture_and_restore_dir_use_service_container_and_clean_temporary_files
         )
         assert restored is None
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
-        assert any(
-            "docker cp /tmp/xt-art-out-" in command and "cid-controller:" in command for command in commands
-        )
+        assert any("docker cp /tmp/xt-art-out-" in command and "cid-controller:" in command for command in commands)
         assert any("tar -xzf /tmp/xt-art-in-" in command for command in commands)
-        assert any(
-            command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands
-        )
+        assert any(command.startswith("docker compose") and "rm -f /tmp/xt-art-in-" in command for command in commands)
         assert any(command.startswith("rm -f /tmp/xt-art-out-") for command in commands)
 
     asyncio.run(scenario())
@@ -127,10 +119,24 @@ def test_capture_file_honours_secondary_service():
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
         assert any(" ps -q controller" in command for command in commands)
         assert any(
-            "test -e /trusted/expected_flag.txt" in command and "exec -T controller" in command
-            for command in commands
+            "test -e /trusted/expected_flag.txt" in command and "exec -T controller" in command for command in commands
         )
         assert any("docker cp cid-controller:/trusted/expected_flag.txt" in command for command in commands)
+
+    asyncio.run(scenario())
+
+
+def test_download_propagates_probe_failure_instead_of_missing_file():
+    class FailingProbeInner(FakeInner):
+        async def exec(self, handle, command, *, cwd=None, timeout=None):
+            if "test -e" in command:
+                return Failure("EXECD_UNAVAILABLE", "exec", "execd timeout")
+            return await super().exec(handle, command, cwd=cwd, timeout=timeout)
+
+    async def scenario():
+        client = ComposeAwareClient(FailingProbeInner())
+        result = await client.download(_handle(), "/workspace/report.txt", timeout=5.0)
+        assert isinstance(result, Failure) and result.code == "EXECD_UNAVAILABLE"
 
     asyncio.run(scenario())
 

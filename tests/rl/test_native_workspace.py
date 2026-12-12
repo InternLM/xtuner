@@ -221,8 +221,12 @@ def test_gateway_reports_unsupported_native_workspace_without_an_exec(tmp_path):
         async with platform_server(platform) as endpoint:
             client = EnvGatewayClient(
                 SandboxRuntimeConfig(
-                    backend="env_gateway", endpoint=endpoint, project="test", credential_file=str(key),
-                    harness=HarnessSpec("mini_swe"),)
+                    backend="env_gateway",
+                    endpoint=endpoint,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
             )
             try:
                 result = await client.native_cwd(ResourceHandle("solver", "known"), timeout=2)

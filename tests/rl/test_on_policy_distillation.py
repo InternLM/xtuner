@@ -64,6 +64,7 @@ from recipe.on_policy_distillation.build_teacher_server_commands import (
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model.compose.base import BaseComposeModel
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,
@@ -76,7 +77,6 @@ from xtuner.v1.rl.distillation import (
     TrainTeacherPack,
     TrainTeacherTimings,
 )
-from xtuner.v1.model.compose.base import BaseComposeModel
 from xtuner.v1.rl.distillation import train_teacher_manager as train_teacher_manager_module
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossKwargs
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig

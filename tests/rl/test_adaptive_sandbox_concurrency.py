@@ -338,7 +338,8 @@ def sandbox_config(tmp_path, **updates):
     key.write_text("ak:secret")
     updates.setdefault("harness", HarnessSpec("mini_swe"))
     return SandboxRuntimeConfig(
-        endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates)
+        endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates
+    )
 
 
 @pytest.mark.parametrize("platform", ["dbox", "hbox"])

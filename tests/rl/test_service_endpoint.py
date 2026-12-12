@@ -31,7 +31,8 @@ def test_service_address_keeps_business_and_control_protocols_separate(tmp_path,
                 endpoint="https://control.example/brainbox",
                 project="test",
                 credential_file=str(key),
-                harness=HarnessSpec("mini_swe"),),
+                harness=HarnessSpec("mini_swe"),
+            ),
             "service-test",
         )
 
