@@ -42,7 +42,6 @@ from xtuner.v1.rl.advantage import (
 )
 from xtuner.v1.rl.advantage.gae import action_gae, terminal_rewards
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker, CriticWorkerConfig
@@ -299,7 +298,7 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
         torch.testing.assert_close(torch.cat(split_ret), unsplit_ret[0])
 
     def test_session_scope_rejects_invalid_scope_and_non_linear_sessions(self):
-        # 行为：GAE/DecoupledGAE 拒绝非法 reward_scope，session_token_targets 拒绝重复/混用 segment_index 及真实分支多叶会话。
+        # 行为：GAE/DecoupledGAE 拒绝非法 reward_scope，session_token_targets 处理空输入并拒绝非法/缺失/重复 segment_index、非法 request_ids 及分支多叶会话。
         for bad_scope in ("turn", "global"):
             with self.assertRaises(ValueError):
                 GAEAdvantageConfig(reward_scope=bad_scope)
@@ -311,6 +310,8 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
                 DecoupledGAEEstimator(reward_scope=bad_scope)
 
         estimator = DecoupledGAEAdvantageConfig(reward_scope="session", normalize_actor_advantage=False).build()
+        self.assertEqual(session_token_targets(estimator, [], []), ([], []))
+
         duplicate_branch_states = [
             _state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": 0}),
             _state(session_id=9, labels=[0, 2], extra_fields={"agent_trace_segment_index": 0}),
@@ -322,77 +323,46 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
             _state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": 0}),
             _state(session_id=9, labels=[0, 2]),
         ]
-        with self.assertRaisesRegex(ValueError, "Mixed explicit and missing segment_index"):
+        with self.assertRaisesRegex(ValueError, "explicit segment_index"):
             session_token_targets(estimator, mixed_index_states, [torch.zeros(1), torch.zeros(1)])
 
-        # 真实 TraceStore + materialize_training_segments 导出兄弟叶（唯一 segment_index=0, 1 但共享 root request_id）。
-        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
+        all_missing_index_states = [
+            _state(session_id=9, labels=[0, 1]),
+            _state(session_id=9, labels=[0, 2]),
+        ]
+        with self.assertRaisesRegex(ValueError, "explicit segment_index"):
+            session_token_targets(estimator, all_missing_index_states, [torch.zeros(1), torch.zeros(1)])
 
-        store = RolloutTraceStore.__ray_metadata__.modified_class()
-        root_messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "a"}]
-        root_prompt = TokenizedSegment(
-            text="P",
-            token_ids=[11],
-            labels=[-100],
-            logprobs=[0.0],
-            request_id="root",
-            model_step=0,
-            routed_experts_shared=True,
-        )
-        root_reply = TokenizedSegment(
-            text="A",
-            token_ids=[21],
-            labels=[21],
-            logprobs=[0.0],
-            request_id="root",
-            model_step=0,
-            messages=root_messages,
-            finish_reason="stop",
-            routed_experts_shared=True,
-        )
-        store.insert("7", "P", root_prompt)
-        store.insert("7", "PA", root_reply)
-        for rid, tail, token in (("left", "L", 22), ("right", "R", 24)):
-            obs = TokenizedSegment(
-                text=tail,
-                token_ids=[13],
-                labels=[-100],
-                logprobs=[0.0],
-                request_id=rid,
-                model_step=1,
-                routed_experts_shared=True,
-            )
-            ans = TokenizedSegment(
-                text="B",
-                token_ids=[token],
-                labels=[token],
-                logprobs=[0.0],
-                request_id=rid,
-                model_step=1,
-                messages=[*root_messages, {"role": "tool", "content": tail}, {"role": "assistant", "content": rid}],
-                finish_reason="stop",
-                routed_experts_shared=True,
-            )
-            store.insert("7", "PA" + tail, obs)
-            store.insert("7", "PA" + tail + "B", ans)
+        for bad_index in (True, -1, "0"):
+            with self.assertRaisesRegex(ValueError, "segment_index"):
+                session_token_targets(
+                    estimator,
+                    [_state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": bad_index})],
+                    [torch.zeros(1)],
+                )
 
-        exported = store.export_session("7", ["root", "left", "right"])
-        self.assertIsInstance(exported, list)
-        segments = materialize_training_segments(
-            _state(session_id=7),
-            exported,
-            score=1.0,
-            terminal="AgentCompleted",
-            pack=64,
-        )
-        self.assertIsInstance(segments, list)
-        self.assertEqual([seg.extra_fields["agent_trace_segment_index"] for seg in segments], [0, 1])
+        for bad_request_ids in ("root", [""], ["root", 1]):
+            with self.assertRaisesRegex(ValueError, "request_ids"):
+                session_token_targets(
+                    estimator,
+                    [_state(session_id=9, labels=[0, 1], extra_fields={"request_ids": bad_request_ids})],
+                    [torch.zeros(1)],
+                )
+
+        branching_states = [
+            _state(
+                session_id=7,
+                labels=[0, 1],
+                extra_fields={"agent_trace_segment_index": 0, "request_ids": ["root", "left"]},
+            ),
+            _state(
+                session_id=7,
+                labels=[0, 2],
+                extra_fields={"agent_trace_segment_index": 1, "request_ids": ["root", "right"]},
+            ),
+        ]
         with self.assertRaisesRegex(ValueError, "Branching multi-leaf sessions"):
-            session_token_targets(
-                estimator,
-                segments,
-                [torch.zeros(len(seg.labels) - 1) for seg in segments],
-            )
+            session_token_targets(estimator, branching_states, [torch.zeros(1), torch.zeros(1)])
 
     def test_normalization_does_not_rewrite_critic_returns(self):
         # 行为：advantage 归一化不改动 critic 的 returns

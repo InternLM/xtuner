@@ -36,7 +36,8 @@ class GAEAdvantageConfig(BaseAdvantageConfig):
             group=advantage_group,
             help=(
                 "Place one reward per sample, or one reward on the last action of a session "
-                "(requires a single linear root-to-leaf trajectory per session_id)."
+                "(requires upstream callers to provide non-branching, chronologically indexed "
+                "linear segments per session_id)."
             ),
         ),
     ] = "segment"
@@ -84,7 +85,8 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
             group=advantage_group,
             help=(
                 "Place one reward per sample, or one reward on the last action of a session "
-                "(requires a single linear root-to-leaf trajectory per session_id)."
+                "(requires upstream callers to provide non-branching, chronologically indexed "
+                "linear segments per session_id)."
             ),
         ),
     ] = "segment"
