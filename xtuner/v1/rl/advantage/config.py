@@ -54,7 +54,6 @@ class GAEAdvantageConfig(BaseAdvantageConfig):
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}.")
-        TokenAdvantageEstimator.validate_reward_scope(self.reward_scope)
         return self
 
     def build(self) -> TokenAdvantageEstimator:
@@ -134,7 +133,6 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}.")
-        TokenAdvantageEstimator.validate_reward_scope(self.reward_scope)
         alpha = self.actor_length_adaptive_alpha
         if alpha is not None and not (math.isfinite(alpha) and alpha > 0):
             raise ValueError(f"actor_length_adaptive_alpha must be finite and positive when set, got {alpha}.")
