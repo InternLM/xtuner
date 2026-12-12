@@ -214,7 +214,10 @@ class MoEGate(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.n_routed_experts))
 
     def forward(
-        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        rollout_routed_experts: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
     ) -> RouterResults:
         _, _, h = hidden_states.shape
         ### compute gating score
@@ -234,7 +237,9 @@ class MoEGate(nn.Module):
         else:
             bias = bias.float() if bias is not None else None
             logits = fp32_linear(hidden_states, weight, bias, block_size=self.router_projection_block_size)
-        return self.router(logits, rollout_routed_experts)
+        if image_mask is None:
+            return self.router(logits, rollout_routed_experts)
+        return self.router(logits, rollout_routed_experts, image_mask=image_mask.reshape(-1))
 
         # Debug for aligning with hf implementation.
         # logits = F.linear(hidden_states, weight, bias)
