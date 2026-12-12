@@ -246,31 +246,22 @@ def _normalize_tool_call_arguments(messages) -> None:
 
 
 def _strip_stop_word(content, stop_word: str):
-    """Remove ``stop_word`` from a message ``content`` field (any OpenAI
-    shape).
-
-    OpenAI ``content`` accepts both a plain string and a list of typed parts
-    (``[{"type": "text", "text": "..."}, ...]``); the latter shows up after we
-    pass anthropic messages through ``to_openai_messages`` — multiple anthropic
-    text blocks inside one assistant turn become multiple ``text`` parts. The
-    stop_word can land in any of those ``text`` fields, so we walk both shapes.
-
-    Returns ``(content, modified)``. List parts are mutated in place; for str
-    a new string is returned (the original is left untouched).
-    """
+    """Remove ``stop_word`` from OpenAI ``content`` (COW); returns ``(content,
+    modified)``."""
     if not stop_word or content is None:
         return content, False
     if isinstance(content, str):
-        if stop_word in content:
-            return content.replace(stop_word, ""), True
-        return content, False
+        return (content.replace(stop_word, ""), True) if stop_word in content else (content, False)
     if isinstance(content, list):
-        modified = False
-        for part in content:
+        new_parts: list | None = None
+        for idx, part in enumerate(content):
             if isinstance(part, dict) and isinstance(part.get("text"), str) and stop_word in part["text"]:
-                part["text"] = part["text"].replace(stop_word, "")
-                modified = True
-        return content, modified
+                if new_parts is None:
+                    new_parts = list(content[:idx])
+                new_parts.append({**part, "text": part["text"].replace(stop_word, "")})
+            elif new_parts is not None:
+                new_parts.append(part)
+        return (new_parts, True) if new_parts is not None else (content, False)
     return content, False
 
 
@@ -280,33 +271,15 @@ def _scrub_messages_stop_word(messages: list[dict], stop_word: str) -> list[dict
         return messages
     result: list[dict] | None = None
     for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict) or "content" not in msg:
-            if result is not None:
-                result.append(msg)
-            continue
-        content = msg["content"]
-        if isinstance(content, str):
-            if stop_word in content:
-                if result is None:
-                    result = list(messages[:idx])
-                result.append({**msg, "content": content.replace(stop_word, "")})
-            elif result is not None:
-                result.append(msg)
-        elif isinstance(content, list):
-            new_parts: list | None = None
-            for p_idx, part in enumerate(content):
-                if isinstance(part, dict) and isinstance(part.get("text"), str) and stop_word in part["text"]:
-                    if new_parts is None:
-                        new_parts = list(content[:p_idx])
-                    new_parts.append({**part, "text": part["text"].replace(stop_word, "")})
-                elif new_parts is not None:
-                    new_parts.append(part)
-            if new_parts is not None:
-                if result is None:
-                    result = list(messages[:idx])
-                result.append({**msg, "content": new_parts})
-            elif result is not None:
-                result.append(msg)
+        cleaned, modified = (
+            _strip_stop_word(msg["content"], stop_word)
+            if isinstance(msg, dict) and "content" in msg
+            else (None, False)
+        )
+        if modified:
+            if result is None:
+                result = list(messages[:idx])
+            result.append({**msg, "content": cleaned})
         elif result is not None:
             result.append(msg)
     return messages if result is None else result
@@ -314,12 +287,7 @@ def _scrub_messages_stop_word(messages: list[dict], stop_word: str) -> list[dict
 
 @dataclass(frozen=True, slots=True)
 class _PreparedPrompt:
-    """Immutable per-request prompt facts shared from ``on_request`` to
-    ``on_response``.
-
-    Holds only values the request already computed, so a gated turn needs no second full-history render and no second
-    prefix-store lookup.
-    """
+    """Immutable prompt facts handed from ``on_request`` to ``on_response``."""
 
     old_prompt: str
     messages: list[dict[str, Any]]
@@ -531,9 +499,7 @@ class SessionServer:
             trace_enabled (bool): Whether the request should populate the
                 trace_store. Disabled when the caller sets
                 ``return_token_ids=False`` (evaluate path).
-            prepared_out (list[_PreparedPrompt] | None): Optional single-slot
-                box; the frozen prompt facts are appended for ``on_response``
-                so a gated turn needs no second render/lookup.
+            prepared_out (list[_PreparedPrompt] | None): Internal ``_forward_request`` hand-off only.
 
         Returns:
             dict: The forward-ready request body. The wire shape still
@@ -703,66 +669,49 @@ class SessionServer:
             raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {reason}")
         session_id = orig_req_body["session_id"]
 
+        # Step 1: 提取本轮响应产物；Anthropic 只转换新增的单条 assistant 消息。
         if fmt == FMT_ANTHROPIC:
             output_token_ids = worker_resp.get("output_ids")
             output_token_logprobs = worker_resp.get("output_token_logprobs")
             raw_routed_expert = worker_resp.get("routed_experts")
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            if prepared is not None:
-                # 快速路径：历史 messages/tools/old_prompt 已在 on_request 渲染好，这里只需把
-                # 新增的一条 assistant 转成 OpenAI 形状（lmdeploy 的转换逐条无状态）。
-                single_req = {
-                    "model": orig_req_body["model"],
-                    "max_tokens": orig_req_body["max_tokens"],
-                    "messages": [assistant_anthropic_msg],
-                }
-                openai_messages, _ = _anthropic_request_to_openai(
-                    single_req, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg = openai_messages[-1]
-                messages, tools = prepared.messages, prepared.tools
-            else:
-                # 直调兼容路径：浅拷贝出带新 assistant 的完整请求，绝不修改调用方入参。
-                full_req = {
-                    **orig_req_body,
-                    "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg],
-                }
-                openai_messages, openai_tools = _anthropic_request_to_openai(
-                    full_req, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg = openai_messages[-1]
-                messages = openai_messages[:-1]
-                tools = openai_tools
+            single_req = {
+                "model": orig_req_body["model"],
+                "max_tokens": orig_req_body["max_tokens"],
+                "messages": [assistant_anthropic_msg],
+            }
+            converted, _ = _anthropic_request_to_openai(single_req, merge_inline_system=self._merge_anthropic_system)
+            # lmdeploy 在 content 为空或仅空文本时返回空列表；回退为空 assistant 消息避免 IndexError。
+            assistant_msg = converted[-1] if converted else {"role": "assistant", "content": ""}
         else:
             choice = worker_resp["choices"][0]
             output_token_ids = choice.get("output_ids")
             output_token_logprobs = choice.get("output_token_logprobs")
             raw_routed_expert = choice.get("routed_experts")
             assistant_msg = choice["message"]
-            if prepared is not None:
-                messages, tools = prepared.messages, prepared.tools
-            else:
-                messages = orig_req_body["messages"]
-                tools = orig_req_body.get("tools", None)
 
         if isinstance(assistant_msg.get("content"), (str, list)):
             assistant_msg["content"], _ = _strip_stop_word(assistant_msg["content"], self.stop_word)
-        if prepared is None:
-            # prepared.messages 已在 on_request 用同一 COW 清洗；直调路径在此补做。
-            messages = _scrub_messages_stop_word(messages, self.stop_word)
 
-        # Render OpenAI prompts for the prefix-cache key boundary.
-        old_prompt = (
-            prepared.old_prompt
-            if prepared is not None
-            else self.tokenizer.apply_chat_template(
+        # Step 2: 历史 (messages, tools, old_prompt) 只在这里分叉一次。
+        if prepared is not None:
+            messages, tools, old_prompt = prepared.messages, prepared.tools, prepared.old_prompt
+        else:
+            if fmt == FMT_ANTHROPIC:
+                messages, tools = _anthropic_request_to_openai(
+                    orig_req_body, merge_inline_system=self._merge_anthropic_system
+                )
+            else:
+                messages = orig_req_body["messages"]
+                tools = orig_req_body.get("tools", None)
+            messages = _scrub_messages_stop_word(messages, self.stop_word)
+            old_prompt = self.tokenizer.apply_chat_template(
                 canonicalize_messages_for_chat_template(messages),
                 tools=tools,
                 add_generation_prompt=True,
                 tokenize=False,
                 **resolve_render_options(orig_req_body, fmt),
             )
-        )
         if output_token_ids is None:
             raise RuntimeError(
                 "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
@@ -1051,8 +1000,12 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        # 只有 URL 已绑定 SID 的请求需要重新编码，其他请求沿用原始字节。
-        request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
+        # 只有非生成接口需要立刻把 bound_body 编码成待透传字节；生成接口会在
+        # on_request 后统一序列化，省掉一次无用的 json.dumps。
+        if bound_body is not None:
+            request_body = b"" if is_generation_endpoint else json.dumps(bound_body).encode("utf-8")
+        else:
+            request_body = await request.read()
         request_data = None
         orig_req_body: Optional[dict] = None
         prepared: _PreparedPrompt | None = None
@@ -1077,7 +1030,7 @@ class SessionServer:
                                 if key not in _SESSION_SERVER_ONLY_KEYS
                             }
                             request_body = json.dumps(request_data).encode("utf-8")
-        elif request_body:
+        elif bound_body is not None or request_body:
             try:
                 # URL-bound bodies are already parsed; reuse them instead of a
                 # redundant json.dumps + json.loads round trip.

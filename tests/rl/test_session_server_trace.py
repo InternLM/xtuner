@@ -7,7 +7,8 @@ TestAnthropicToolTrace —— Anthropic 工具调用流的解析与转换
 - test_canonicalize_messages_copies_only_changed_arguments:
     字符串参数被解析为 dict，未变更消息保持原对象且入参零修改。
 - test_prepared_single_assistant_conversion_matches_full_history:
-    prepared 快路径只转换新增 assistant，产出的 turn 与整段历史转换逐字段一致。
+    prepared 快路径只转换新增 assistant，产出的 turn 与整段历史转换逐字段一致；
+    覆盖空回复、空文本块、多 text block、thinking + 多 tool_use 与 merge_inline_system 切换。
 TestPreparedPromptReuse —— 门控快路径复用 on_request 的渲染与前缀元数据
 - test_prepared_path_skips_second_render_and_lookup:
     快路径不再渲染历史 old_prompt、不再查 Store，commit_turn 携带写前复核守卫。
@@ -612,7 +613,8 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(trie.search(different_key, filter_none=True)[0], different_key)
 
     async def test_prepared_single_assistant_conversion_matches_full_history(self) -> None:
-        # 行为: prepared 快路径只转换新增 assistant，写出的 turn 与整段历史转换逐字段一致
+        # 行为: prepared 快路径只转换新增 assistant,写出的 turn 与整段历史转换逐字段一致;
+        #       覆盖空回复、空文本块、多 text block、thinking + 多 tool_use 与 merge_inline_system 切换
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
             chat_template=(
@@ -625,50 +627,89 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
             "model": "test-model",
             "max_tokens": 8192,
             "session_id": "single-assistant",
+            "system": [{"type": "text", "text": "RULE "}],
             "messages": [
                 {"role": "user", "content": "Run the tool"},
                 {
                     "role": "assistant",
                     "content": [{"type": "tool_use", "id": "call_0", "name": "Bash", "input": {"cmd": "pwd"}}],
                 },
+                {"role": "system", "content": [{"type": "text", "text": "LATE "}]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_0", "content": "ok"}]},
             ],
         }
-        response = {
-            "type": "message",
-            "content": [{"type": "text", "text": "done"}],
-            "stop_reason": "end_turn",
-            "output_ids": [10, 11],
-            "output_token_logprobs": [[-0.1, 10], [-0.2, 11]],
-        }
+        thinking = {"type": "thinking", "thinking": "plan", "signature": "sig"}
+        cases = [
+            ("empty-content", [], "end_turn", []),
+            ("empty-text", [{"type": "text", "text": ""}], "end_turn", []),
+            (
+                "multi-text",
+                [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+                "end_turn",
+                [10, 11],
+            ),
+            (
+                "thinking-tools",
+                [
+                    thinking,
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"command": "pwd"}},
+                    {"type": "tool_use", "id": "call_2", "name": "Read", "input": {"path": "a.py"}},
+                ],
+                "tool_use",
+                [10, 11, 12],
+            ),
+        ]
 
-        async def run(prepared_path: bool):
+        async def run(content, stop_reason, output_ids, prepared_path: bool, merge_inline_system: bool):
             server = SessionServer.__new__(SessionServer)
             server.tokenizer = tokenizer
             server.stop_word = "<eos>"
             server.enable_return_routed_experts = False
+            server._merge_anthropic_system = merge_inline_system
             server.store = _fake_store()
+            response = {
+                "type": "message",
+                "content": content,
+                "stop_reason": stop_reason,
+                "output_ids": output_ids,
+                "output_token_logprobs": [[-0.1, token] for token in output_ids],
+            }
             prepared = None
             if prepared_path:
                 prepared_box = []
                 await server.on_request(request, session_server_module.FMT_ANTHROPIC, prepared_out=prepared_box)
                 prepared = prepared_box[0]
-            await server.on_response(response, session_server_module.FMT_ANTHROPIC, request, prepared=prepared)
+            await server.on_response(
+                response,
+                session_server_module.FMT_ANTHROPIC,
+                request,
+                lease=SimpleNamespace(request_id="r1", model_step=0),
+                prepared=prepared,
+            )
             commit = server.store.commit_turn.remote.await_args
             return commit.args[2], commit.args[4]
 
-        direct_delta, direct_response = await run(False)
-        prepared_delta, prepared_response = await run(True)
-        for direct, prepared in ((direct_delta, prepared_delta), (direct_response, prepared_response)):
-            self.assertEqual(direct.text, prepared.text)
-            self.assertEqual(direct.token_ids, prepared.token_ids)
-            self.assertEqual(direct.labels, prepared.labels)
-            self.assertEqual(direct.logprobs, prepared.logprobs)
-            self.assertEqual(direct.messages, prepared.messages)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        for case_name, content, stop_reason, output_ids in cases:
+            for merge_inline_system in (False, True):
+                with self.subTest(case=case_name, merge_inline_system=merge_inline_system):
+                    direct_delta, direct_response = await run(
+                        content, stop_reason, output_ids, False, merge_inline_system
+                    )
+                    prepared_delta, prepared_response = await run(
+                        content, stop_reason, output_ids, True, merge_inline_system
+                    )
+                    # 终止元数据只挂在 response 段；lease 路径必须真正写入 messages（防 None==None 盲区）。
+                    self.assertIsNotNone(direct_response.messages)
+                    self.assertEqual(direct_response.messages, prepared_response.messages)
+                    for direct, prepared in (
+                        (direct_delta, prepared_delta),
+                        (direct_response, prepared_response),
+                    ):
+                        self.assertEqual(direct.text, prepared.text)
+                        self.assertEqual(direct.token_ids, prepared.token_ids)
+                        self.assertEqual(direct.labels, prepared.labels)
+                        self.assertEqual(direct.logprobs, prepared.logprobs)
 
 
 class TestPreparedPromptReuse(unittest.IsolatedAsyncioTestCase):
@@ -812,3 +853,7 @@ class TestEvaluateOffsetHandling(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("routed_experts_start_len", forwarded)
         self.assertEqual(request["routed_experts_start_len"], 123)
         self.assertFalse(forwarded["return_token_ids"])
+
+
+if __name__ == "__main__":
+    unittest.main()
