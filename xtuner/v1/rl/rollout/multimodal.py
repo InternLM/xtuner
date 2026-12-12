@@ -63,7 +63,7 @@ def image_trace_metadata(messages: list[dict]) -> tuple[list[dict], list[str]]:
             raise ValueError("Training trace messages must be objects")
         content = message.get("content")
         if isinstance(content, list):
-            blocks = []
+            blocks: list[dict | str] = []
             for block in content:
                 if isinstance(block, str):
                     blocks.append(block)
