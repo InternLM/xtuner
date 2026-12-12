@@ -123,20 +123,32 @@ class TestComposedJudgerUnit(unittest.TestCase):
             with self.subTest(cancel_error=cancel_error):
                 asyncio.run(scenario(cancel_error))
 
-    def test_payload_only_remote_judger_rejects_judge_and_preprocess(self):
-        from xtuner.v1.rl.judger import RemoteJudger
+    def test_remote_judger_without_preprocess_judger_uses_default_hooks(self):
+        from xtuner.v1.rl.judger import Judger, RemoteJudger
 
         async def scenario():
-            ref = asyncio.get_running_loop().create_future()
-            ref.set_result({"score": 1.0})
-            judger = RemoteJudger(Mock(judge_payload=Mock(remote=Mock(return_value=ref))), judger_name="payload-only")
-            state = FAKE_JUDGER_INPUT_ITEM.model_copy(deep=True)
-            for fn in (lambda: judger.preprocess(state), lambda: judger.postprocess(state, {"score": 1.0})):
-                with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
-                    fn()
-            with self.assertRaisesRegex(RuntimeError, "payload-only proxy"):
-                await judger.judge(state)
-            self.assertEqual(await judger.judge_payload({"response": "answer"}), {"score": 1.0})
+            responses = [
+                {"score": 1.0, "source": "default"},
+                [{"score": 0.5, "source": "batch"}],
+                {"score": 0.8, "source": "payload"},
+            ]
+
+            async def remote_judge(payload):
+                return responses.pop(0)
+
+            actor = Mock(judge_payload=Mock(remote=AsyncMock(side_effect=remote_judge)))
+            judger = RemoteJudger(actor, judger_name="default-hooks")
+            state = self._make_rollout_state("correctness")
+
+            self.assertEqual(judger.preprocess(state), Judger().preprocess(state))
+            postprocessed = judger.postprocess(state.model_copy(deep=True), {"score": 0.2})
+            self.assertEqual(postprocessed.reward, {"score": 0.2})
+
+            judged_state = await judger.judge(state.model_copy(deep=True))
+            self.assertEqual(judged_state.reward, {"score": 1.0, "source": "default"})
+            batch_states = await judger.batch_judge([state.model_copy(deep=True)])
+            self.assertEqual(batch_states[0].reward, {"score": 0.5, "source": "batch"})
+            self.assertEqual(await judger.judge_payload({"response": "answer"}), {"score": 0.8, "source": "payload"})
 
         asyncio.run(scenario())
 
