@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from typing import Any
@@ -51,11 +51,25 @@ class _SingleImageCache:
         self._current_bytes = 0
         self._inflight: dict[_CacheKey, _InFlight] = {}
         self._finalizers: dict[int, weakref.finalize] = {}
+        self._dead_procs: deque[int] = deque()
+
+    def _drain_dead_locked(self) -> None:
+        while self._dead_procs:
+            proc_id = self._dead_procs.popleft()
+            self._finalizers.pop(proc_id, None)
+            for key in [k for k in self._entries if k[0] == proc_id]:
+                _, evicted_bytes = self._entries.pop(key)
+                self._current_bytes -= evicted_bytes
 
     def get_or_compute(self, image_processor: Any, uri: str, compute: Callable[[], _ImageResult]) -> _ImageResult:
+        try:
+            weakref.ref(image_processor)
+        except TypeError:
+            return compute()
         proc_id = id(image_processor)
         key: _CacheKey = (proc_id, hashlib.blake2b(uri.encode("utf-8"), digest_size=16).digest())
         with self._lock:
+            self._drain_dead_locked()
             cached = self._entries.get(key)
             if cached is not None:
                 self._entries.move_to_end(key)
@@ -80,6 +94,7 @@ class _SingleImageCache:
         except BaseException as exc:
             flight.error = exc
             with self._lock:
+                self._drain_dead_locked()
                 self._inflight.pop(key, None)
             flight.event.set()
             raise
@@ -87,6 +102,7 @@ class _SingleImageCache:
         nbytes = int(result[0].nbytes + result[1].nbytes)
         flight.result = result
         with self._lock:
+            self._drain_dead_locked()
             self._inflight.pop(key, None)
             if nbytes <= self.max_bytes and self.max_entries > 0:
                 self._put_locked(image_processor, proc_id, key, result, nbytes)
@@ -102,21 +118,10 @@ class _SingleImageCache:
         self._entries[key] = (result, nbytes)
         self._current_bytes += nbytes
         if proc_id not in self._finalizers:
-            try:
-                self._finalizers[proc_id] = weakref.finalize(image_processor, self._evict_processor, proc_id)
-            except TypeError:
-                pass
+            self._finalizers[proc_id] = weakref.finalize(image_processor, self._dead_procs.append, proc_id)
         while len(self._entries) > self.max_entries or self._current_bytes > self.max_bytes:
             _, (_, evicted_bytes) = self._entries.popitem(last=False)
             self._current_bytes -= evicted_bytes
-
-    def _evict_processor(self, proc_id: int) -> None:
-        with self._lock:
-            self._finalizers.pop(proc_id, None)
-            stale = [k for k in self._entries if k[0] == proc_id]
-            for k in stale:
-                _, evicted_bytes = self._entries.pop(k)
-                self._current_bytes -= evicted_bytes
 
     def clear(self) -> None:
         with self._lock:
@@ -125,6 +130,7 @@ class _SingleImageCache:
             for finalizer in self._finalizers.values():
                 finalizer.detach()
             self._finalizers.clear()
+            self._dead_procs.clear()
 
 
 _IMAGE_CACHE = _SingleImageCache()

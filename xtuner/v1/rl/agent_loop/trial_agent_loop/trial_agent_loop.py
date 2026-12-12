@@ -606,10 +606,14 @@ def materialize_training_segments(
     try:
         for index, item in enumerate(exported):
             part = source.model_copy(deep=False)
+            part.mm_info = None
+            part.position_ids = None
+            part.routed_experts = None
+            part.routed_experts_shared = False
+            part.extra_fields = dict(source.extra_fields)
             # Register before attaching refs and validating fields: both the
             # current half-built part and previous parts belong to this scope.
             segments.append(part)
-            part.extra_fields = dict(source.extra_fields)
             part.routed_experts_shared = True
             part.routed_experts = item["routed_experts"]
             part.status = Status.COMPLETED

@@ -88,30 +88,38 @@ class RolloutTeacherClient:
             )
             image_data = state.extra_fields.get("image_data")
             expanded_prompt_len = None
+            if image_data:
+                if state.input_ids is not None:
+                    # Assembled trace samples (state.input_ids is set) already hold expanded
+                    # tokens up to scoring_start, even when Turn-0 is masked on later branches.
+                    expanded_prompt_len = len(prompt_ids)
+                elif "train_prompt_ids" in state.extra_fields:
+                    expanded_prompt_len = len(state.extra_fields["train_prompt_ids"])
+                elif self.config.enable_prefix_caching:
+                    raise ValueError(f"Teacher {self.name!r} requires train_prompt_ids when prefix caching is enabled")
             # Recompute the final prompt token so the first response token's
             # logprob remains available while the earlier prompt can be reused.
             logprob_start_len = 0
             if self.config.enable_prefix_caching:
-                if not image_data:
-                    logprob_start_len = len(prompt_ids) - 1
-                else:
-                    # Assembled trace samples (state.input_ids is set) already hold expanded
-                    # tokens up to scoring_start, even when Turn-0 is masked on later branches.
-                    expanded_prompt_len = (
-                        len(prompt_ids) if state.input_ids is not None else len(state.extra_fields["train_prompt_ids"])
-                    )
-                    logprob_start_len = expanded_prompt_len - 1
+                logprob_start_len = (expanded_prompt_len if expanded_prompt_len is not None else len(prompt_ids)) - 1
             wire_input_ids = None
             if state.input_ids is not None and image_data:
                 image_token_id = state.extra_fields.get("image_token_id")
                 if image_token_id is None:
                     image_token_id = self.image_token_id
-                if image_token_id is not None:
+                if image_token_id is None:
+                    raise ValueError(f"Teacher {self.name!r} requires image_token_id to collapse multimodal traces")
+                try:
                     wire_input_ids = collapse_image_token_spans(
                         prompt_ids + response_ids,
                         image_token_id,
                         len(image_data),
                     )
+                except ValueError as exc:
+                    state.status = Status.FAILED
+                    state.error_msg = f"Teacher {self.name!r} multimodal wire alignment failed: {exc}"
+                    logger.warning(state.error_msg)
+                    return state
             payload = self._construct_payload(
                 prompt_ids,
                 response_ids,

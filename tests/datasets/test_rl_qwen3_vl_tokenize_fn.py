@@ -301,6 +301,54 @@ class TestRLQwen3VLTokenizeParity:
         assert state.status == Status.FAILED
         assert "aspect ratio" in state.error_msg
 
+    def test_data_uri_end_to_end_valid_malformed_and_unrelated_value_error(self, qwen_processor_env, monkeypatch):
+        import base64
+        import io
+
+        proc_dir, tokenizer, _, _ = qwen_processor_env
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (20, 40, 60)).save(buf, format="PNG")
+        valid_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        malformed_uri = "data:image/png;base64,not_valid_base64!!!"
+
+        def _make_item(uri: str) -> dict:
+            return {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": uri}},
+                            {"type": "text", "text": "<IMG_CONTEXT> hello"},
+                        ],
+                    }
+                ],
+                "data_source": "vl",
+            }
+
+        fn = RLQwen3VLTokenizeFnConfig(
+            processor_path=proc_dir,
+            chat_template="qwen3-vl",
+            add_generation_prompt=True,
+        ).build(tokenizer)
+        fn.set_state("runtime")
+
+        ok_state = fn(_make_item(valid_uri))
+        assert ok_state.status == Status.INIT
+        assert ok_state.extra_fields["image_data"] == [valid_uri]
+        assert ok_state.mm_info is not None and "pixel_values" in ok_state.mm_info
+
+        bad_state = fn(_make_item(malformed_uri))
+        assert bad_state.status == Status.FAILED
+        assert "Invalid image data URI:" in bad_state.error_msg
+
+        monkeypatch.setattr(
+            fn.image_processor,
+            "preprocess",
+            lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("unrelated processor error")),
+        )
+        with pytest.raises(ValueError, match="unrelated processor error"):
+            fn(_make_item(valid_uri))
+
     def test_config_build_forwards_parent_fields(self, qwen_processor_env) -> None:
         proc_dir, tokenizer, _, _ = qwen_processor_env
         fn = RLQwen3VLTokenizeFnConfig(

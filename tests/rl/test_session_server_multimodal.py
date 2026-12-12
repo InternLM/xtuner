@@ -2647,6 +2647,35 @@ class TestTrialAgentLoopMultimodal:
             )
         assert len(freed_refs) == 1 and isinstance(freed_refs[0], ray.ObjectRef)
 
+    def test_materialize_early_validation_error_preserves_source_shared_mm_ref(self, monkeypatch):
+        # 行为：materialize_training_segments 在构建早期校验失败时，不得修改或误释放 source 上共享的 mm_info ObjectRef。
+        shared_ref = ray.ObjectRef.from_random()
+        freed_refs: list[ray.ObjectRef] = []
+        monkeypatch.setattr("xtuner.v1.rl.utils.ray_utils.free_object_refs", lambda refs: freed_refs.extend(refs))
+
+        source = RolloutState(
+            message=[],
+            mm_info={"pixel_values": shared_ref},
+            extra_fields={"keep": 1},
+        )
+        bad_steps_trace = {
+            "prompt_ids": [10, 99, 11],
+            "response_ids": [20, 21],
+            "input_ids": [10, 99, 11, 20, 21],
+            "labels": [-100, -100, -100, 20, 21],
+            "logprobs": [0.0, 0.0, 0.0, -0.3, -0.3],
+            "routed_experts": None,
+            "response_model_steps": [2],  # mismatch with len(response_ids) == 2
+            "request_ids": ["r0"],
+            "finish_reason": "stop",
+        }
+        with pytest.raises(ValueError, match="response_model_steps"):
+            materialize_training_segments(
+                source, [bad_steps_trace], score=1.0, terminal="Submitted", pack=128, processor=None
+            )
+        assert source.mm_info is not None and source.mm_info["pixel_values"] is shared_ref
+        assert freed_refs == []
+
     def test_rollout_teacher_scores_single_and_multibranch_traces(self, monkeypatch):
         # 行为：RolloutTeacherClient 开启前缀缓存时，同时支持单分支、首轮无监督多分支与响应含图轨迹打分；
         # HTTP 传输层将展开图片 token 折叠为每图 1 个占位符，同时 logprob_start_len 与训练标签保持展开坐标。
@@ -2773,6 +2802,77 @@ class TestTrialAgentLoopMultimodal:
 
         asyncio.run(run_all())
 
+    def test_rollout_teacher_topk_length_check_no_prefix_cache_missing_token_id_and_span_failure(self, monkeypatch):
+        # 行为：关闭前缀缓存时 Top-K 仍校验展开长度；缺 image_token_id 显式报错且不发请求；span 不匹配仅标单样本 FAILED。
+        monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+        monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+        monkeypatch.setenv("XTUNER_USE_VLLM", "0")
+        img1, img2 = image_uri("red"), image_uri("blue")
+
+        async def scenario():
+            http_calls = 0
+
+            def respond_mismatch(request):
+                nonlocal http_calls
+                http_calls += 1
+                # Student expects 8 total tokens (3 prompt + 5 response), teacher reports 9 with 8 consistent rows.
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta_info": {
+                            "prompt_tokens": 9,
+                            "input_top_logprobs": [[[1, -0.1], [2, -0.9]] for _ in range(8)],
+                        }
+                    },
+                )
+
+            cfg = RolloutTeacherConfig(
+                name="test",
+                endpoints=["http://teacher.test"],
+                enable_prefix_caching=False,
+                max_retry_per_sample=0,
+            )
+            client = RolloutTeacherClient(cfg, TeacherTargetConfig(mode="topk", top_k=2))
+            await client.aclose()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond_mismatch)) as client._client:
+                # (a) enable_prefix_caching=False Top-K length mismatch rejected.
+                s_mismatch = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20, 12, 99, 13, 21],
+                    labels=[-100, -100, -100, 20, -100, -100, -100, 21],
+                    extra_fields={"image_data": [img1, img2], "image_token_id": 99},
+                )
+                await client.compute_logprobs(s_mismatch)
+                assert http_calls == 1
+                assert s_mismatch.status == Status.FAILED
+                assert "expanded prompt length mismatch" in s_mismatch.error_msg
+
+                # (b) missing image_token_id raises ValueError with 0 HTTP calls.
+                http_calls = 0
+                s_no_tok = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20],
+                    labels=[-100, -100, -100, 20],
+                    extra_fields={"image_data": [img1]},
+                )
+                with pytest.raises(ValueError, match="requires image_token_id"):
+                    await client.compute_logprobs(s_no_tok)
+                assert http_calls == 0
+
+                # (c) collapse_image_token_spans mismatch marks only that sample FAILED with 0 HTTP calls.
+                s_bad_span = RolloutState(
+                    message=[],
+                    input_ids=[10, 99, 11, 20],
+                    labels=[-100, -100, -100, 20],
+                    extra_fields={"image_data": [img1, img2], "image_token_id": 99},
+                )
+                await client.compute_logprobs(s_bad_span)
+                assert http_calls == 0
+                assert s_bad_span.status == Status.FAILED
+                assert "multimodal wire alignment failed" in s_bad_span.error_msg
+
+        asyncio.run(scenario())
+
     def test_image_training_info_mutually_exclusive_mrope_and_mm_token_type_ids(self):
         # 行为：vision_start_token_id 与 create_mm_token_type_ids 互斥，Qwen 仅输出 3D position_ids，GLM 仅输出 mm_token_type_ids。
         common = {
@@ -2892,6 +2992,59 @@ class TestTrialAgentLoopMultimodal:
         assert sf_proc.calls == 1
         assert all(r[0].shape == (4, 4) for r in results)
 
+    def test_single_image_cache_gc_reentrancy_no_deadlock_and_non_weakref_skip(self, monkeypatch):
+        # 行为：持锁期间 GC 触发 processor 终结器不死锁且在下一次持锁时清理；不可弱引用 processor 跳过缓存避免地址复用串图。
+        import gc
+        from concurrent.futures import ThreadPoolExecutor
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop import multimodal as mm_mod
+
+        cache = mm_mod._SingleImageCache(max_bytes=1024 * 1024, max_entries=16)
+        u1 = image_uri("red")
+        dummy = (np.zeros((2, 2), dtype=np.float32), np.array([[1, 2, 2]], dtype=np.int64))
+
+        class _CyclicProc:
+            def __init__(self):
+                self.self_ref = self
+
+        dead_proc = _CyclicProc()
+        dead_id = id(dead_proc)
+        cache.get_or_compute(dead_proc, u1, lambda: dummy)
+        assert dead_id in cache._finalizers
+        del dead_proc  # only reachable via reference cycle until gc.collect()
+
+        orig_inflight = mm_mod._InFlight
+
+        class _GcTriggerInFlight(orig_inflight):
+            def __init__(self) -> None:
+                gc.collect()
+                super().__init__()
+
+        monkeypatch.setattr(mm_mod, "_InFlight", _GcTriggerInFlight)
+        live_proc = _CyclicProc()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            res = pool.submit(cache.get_or_compute, live_proc, u1, lambda: dummy).result(timeout=5)
+        assert res[0].shape == (2, 2)
+        assert dead_id not in cache._finalizers
+        assert all(k[0] != dead_id for k in cache._entries)
+
+        # Non-weakrefable __slots__=() processor must bypass cache cleanly.
+        class _NoWeakRefProc:
+            __slots__ = ()
+
+        calls = 0
+
+        def _count():
+            nonlocal calls
+            calls += 1
+            return dummy
+
+        p1 = _NoWeakRefProc()
+        cache.get_or_compute(p1, u1, _count)
+        cache.get_or_compute(p1, u1, _count)
+        assert calls == 2
+        assert all(k[0] != id(p1) for k in cache._entries)
+
     def test_image_training_info_caches_per_image_across_turns(self):
         # 行为：多轮轨迹重复携带历史图片时，单图 LRU 缓存仅对新增图片调用 image_processor，且拼接输出与全量计算一致。
         class _ColorImageProcessor:
@@ -2957,6 +3110,7 @@ class TestTrialAgentLoopMultimodal:
         loop.sample_params = SampleParams()
         loop.rollout_ctl = None
         loop.processor = None
+        loop.judger = None
         loop.config = SimpleNamespace(
             trial_cfg=SimpleNamespace(harness="dummy"),
             model_url="http://127.0.0.1:8000",
@@ -3127,6 +3281,7 @@ class _InputValueCritic(CriticWorker):
         self.device = torch.device("cpu")
         self.config = SimpleNamespace(offload_rollout_routed_experts=False)
         self.engine = SimpleNamespace(_maybe_precompute_float8_dynamic_scale_for_fsdp=lambda: None)
+        self._collect_warmed_up = True
         self.seen_contexts: list = []
 
     def forward_only(self, seq_ctx):

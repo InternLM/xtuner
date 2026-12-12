@@ -148,3 +148,35 @@ class TestRLGlm53VLTokenize:
         fn.set_state("runtime")
         with pytest.raises(ValueError, match="exceeds max_length"):
             fn(item)
+
+    def test_data_uri_end_to_end_valid_and_malformed(self, tokenizer) -> None:
+        import base64
+        import io
+
+        buf = io.BytesIO()
+        Image.new("RGB", (112, 112), (20, 50, 80)).save(buf, format="PNG")
+        valid_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        malformed_uri = "data:image/png;base64,not_valid_base64!!!"
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=os.environ["GLM_5_3_FLASH_PATH"]).build(tokenizer)
+        fn.set_state("runtime")
+
+        def _make_item(uri: str) -> dict:
+            return {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": {"url": uri}},
+                            {"type": "text", "text": "Describe this."},
+                        ],
+                    }
+                ],
+                "data_source": "vl",
+            }
+
+        ok_state = fn(_make_item(valid_uri))
+        assert ok_state.status == Status.INIT
+        assert ok_state.extra_fields["image_data"] == [valid_uri]
+        bad_state = fn(_make_item(malformed_uri))
+        assert bad_state.status == Status.FAILED
+        assert "Invalid image data URI:" in bad_state.error_msg
