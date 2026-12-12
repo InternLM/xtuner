@@ -52,6 +52,11 @@ class ClaudeCodeHarness(HarnessAdapter):
         if ctx.command_timeout_ms is not None:
             cli_env["BASH_DEFAULT_TIMEOUT_MS"] = str(ctx.command_timeout_ms)
             cli_env["BASH_MAX_TIMEOUT_MS"] = str(ctx.command_timeout_ms)
+        effort = options.get("effort")
+        if effort is not None and (not isinstance(effort, str) or effort not in {"low", "medium", "high", "max"}):
+            return Failure(
+                "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
+            )
         argv: list[str] = [
             str(options.get("claude_bin") or "claude"),
             "--print",
@@ -76,6 +81,8 @@ class ClaudeCodeHarness(HarnessAdapter):
             }
             argv.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
             instruction = f"{TEXT_ONLY_MESSAGE}\n\n{ctx.instruction}"
+        if effort is not None:
+            argv.extend(["--effort", effort])
         if ctx.limits.max_turns is not None:
             argv.extend(["--max-turns", str(ctx.limits.max_turns)])
         argv.extend(["--", instruction])
@@ -90,6 +97,12 @@ class ClaudeCodeHarness(HarnessAdapter):
         if result_ev is not None and result_ev.get("subtype") == "error_max_turns":
             text: JsonValue = result_ev.get("result")
             return HarnessOutcome("MaxTurns", text if isinstance(text, str) else None)
+        # 撞输出上限时 claude 以 exit=1 退出（subtype 仍是 success），需与真实进程崩溃区分开。
+        if result_ev is not None and result_ev.get("api_error") == "max_output_tokens":
+            detail = result_ev.get("result")
+            return Failure(
+                "HARNESS_MAX_OUTPUT_TOKENS", "agent", detail if isinstance(detail, str) else "max_output_tokens"
+            )
         # 2) 非 max-turns 场景仍要求退出码为 0。
         if (err := proc.require_zero_exit("claude")) is not None:
             return err

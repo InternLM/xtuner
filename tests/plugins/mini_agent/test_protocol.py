@@ -59,9 +59,14 @@ assert ma.WorkerRequest.from_json(json.dumps(asdict(request))) == request
 legacy = asdict(request)
 del legacy["trace_carrier"]
 del legacy["max_request_body_bytes"]
+del legacy["reap_descendants"]
 default_request = ma.WorkerRequest.from_json(json.dumps(legacy))
 assert default_request.trace_carrier == {}
 assert default_request.max_request_body_bytes == 16 * 1024**2
+# 旧请求文件缺少 reap_descendants 时保持既有隔离语义（默认 True）。
+assert default_request.reap_descendants is True
+opt_out = dict(asdict(request), reap_descendants=False)
+assert ma.WorkerRequest.from_json(json.dumps(opt_out)).reap_descendants is False
 # 旧请求文件缺少 idle_seconds 时沿用 900s 默认，保持向后兼容。
 assert ma.HarnessLimits(agent_seconds=30, request_seconds=10).idle_seconds == 900.0
 legacy_limits = {key: value for key, value in legacy["limits"].items() if key != "idle_seconds"}

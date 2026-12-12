@@ -1460,6 +1460,7 @@ class SandboxRuntime:
             tool_env=tool_environment,
             trace_carrier=otel.current_carrier() if current_observation() else {},
             max_request_body_bytes=self.bridge_max_body_bytes,
+            reap_descendants=self.sandbox_cfg.reap_descendants,
         )
         req_path: str = f"{job.directory}/request.json"
         res_path: str = f"{job.directory}/result.json"
