@@ -1,0 +1,154 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Configs of the DeepSeek-V4.1 vision tower and aligner.
+
+The release has no transformers implementation, so the fields are read from the checkpoint's
+``config.json`` directly and keep the names of its ``vision_config``. The sizing fields of the same
+section (``max_image_tokens``, ``min_pixels``, ``max_wh_ratio``) belong to the data pipeline, which
+reads them its own way.
+"""
+
+import json
+from pathlib import Path
+from typing import Literal
+
+from pydantic import ConfigDict, Field, model_validator
+from typing_extensions import Self
+
+from xtuner.v1.model.base import XTunerBaseModelConfig
+
+
+class DeepseekV41VisionConfig(XTunerBaseModelConfig):
+    """The DeepSeek-ViT of a DeepSeek-V4.1 checkpoint.
+
+    Args:
+        num_hidden_layers (int): Blocks of the tower.
+        hidden_size (int): Width of the tower.
+        num_attention_heads (int): Attention heads; ``hidden_size`` is split evenly among them.
+        intermediate_size (int): Width of the SwiGLU MLP of a block.
+        patch_size (int): Edge of one patch, in pixels.
+        rope_theta (float): Base of the 2D rotary embedding.
+        rms_norm_eps (float): Epsilon of the RMSNorms.
+        attn_impl (str): Attention implementation of the blocks.
+        fully_shard (bool): Shard the tower with FSDP in ``fully_shard``.
+    """
+
+    model_config = ConfigDict(title="DeepSeek-V4.1 vision config for xtuner", extra="forbid")
+
+    num_hidden_layers: int = Field(default=32, ge=1)
+    hidden_size: int = Field(default=1024, gt=0)
+    num_attention_heads: int = Field(default=16, gt=0)
+    intermediate_size: int = Field(default=2816, gt=0)
+    patch_size: int = Field(default=14, gt=0)
+    rope_theta: float = 10000.0
+    rms_norm_eps: float = 1e-6
+    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "flash_attention"
+    fully_shard: bool = True
+
+    @model_validator(mode="after")
+    def _check_dimensions(self) -> Self:
+        # The rotary embedding pairs the first half of a head dimension with the second half, two
+        # entries at a time.
+        head_dim, remainder = divmod(self.hidden_size, self.num_attention_heads)
+        if remainder or head_dim % 4:
+            raise ValueError(
+                "DeepSeek-V4.1 vision hidden_size must be a multiple of num_attention_heads that leaves a "
+                f"head dimension divisible by 4, got hidden_size={self.hidden_size} and "
+                f"num_attention_heads={self.num_attention_heads}"
+            )
+        return self
+
+    @property
+    def head_dim(self) -> int:
+        """int: Width of one attention head."""
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def rope_dim(self) -> int:
+        """int: Entries of the rotary embedding per head: half of the head dimension."""
+        return self.head_dim // 2
+
+    def build(self):
+        from .modeling_vision import DeepseekV41VisionModel
+
+        return DeepseekV41VisionModel(self)
+
+    @property
+    def hf_config(self):
+        return None
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the vision config from the ``config.json`` of a DeepSeek-V4.1
+        checkpoint.
+
+        Args:
+            hf_path (str | Path): Directory of the checkpoint.
+
+        Returns:
+            Self: The config of the checkpoint's vision tower.
+        """
+        vision = _checkpoint_config(hf_path)["vision_config"]
+        return cls(
+            num_hidden_layers=vision["num_hidden_layers"],
+            hidden_size=vision["hidden_size"],
+            num_attention_heads=vision["num_attention_heads"],
+            intermediate_size=vision["intermediate_size"],
+            patch_size=vision["patch_size"],
+            rope_theta=vision["rope_theta"],
+        )
+
+
+class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
+    """The aligner of a DeepSeek-V4.1 checkpoint.
+
+    The aligner merges the patches of the vision tower into tokens of the width of the text backbone
+    and carries the learned embeddings of the delimiters of an image span.
+
+    Args:
+        vision_hidden_size (int): Width of the vision tower whose patches the aligner reads.
+        downsample_ratio (int): Edge of the patch square the aligner merges into one token.
+        out_hidden_size (int): Width of the text backbone.
+        fully_shard (bool): Shard the aligner with FSDP in ``fully_shard``.
+    """
+
+    model_config = ConfigDict(title="DeepSeek-V4.1 aligner config for xtuner", extra="forbid")
+
+    vision_hidden_size: int = 1024
+    downsample_ratio: int = Field(default=3, ge=1)
+    out_hidden_size: int = 5120
+    fully_shard: bool = True
+
+    def build(self):
+        from .modeling_aligner import DeepseekV41Aligner
+
+        return DeepseekV41Aligner(self)
+
+    @property
+    def hf_config(self):
+        return None
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the aligner config from the ``config.json`` of a DeepSeek-V4.1
+        checkpoint.
+
+        Args:
+            hf_path (str | Path): Directory of the checkpoint.
+
+        Returns:
+            Self: The config of the checkpoint's aligner.
+        """
+        config = _checkpoint_config(hf_path)
+        return cls(
+            vision_hidden_size=config["vision_config"]["hidden_size"],
+            downsample_ratio=config["vision_config"]["downsample_ratio"],
+            out_hidden_size=config["text_config"]["hidden_size"],
+        )
+
+
+def _checkpoint_config(hf_path: str | Path) -> dict:
+    with open(Path(hf_path) / "config.json", encoding="utf-8") as file:
+        config = json.load(file)
+    if config.get("model_type") != "deepseek_v41":
+        raise ValueError(f"Not a DeepSeek-V4.1 checkpoint: model_type={config.get('model_type')!r}")
+    return config
