@@ -167,7 +167,10 @@ def encode_protocol_error(reply: Failure | ContextLimitReached, protocol: Protoc
     else:
         status = 400 if reply.code.startswith("PROTOCOL_") else 502
         code = reply.code.lower()
-    error = {"message": reply.detail, "type": "invalid_request_error" if status == 400 else "api_error"}
+    message = (
+        "prompt is too long" if protocol == "anthropic" and isinstance(reply, ContextLimitReached) else reply.detail
+    )
+    error = {"message": message, "type": "invalid_request_error" if status == 400 else "api_error"}
     if protocol == "anthropic":
         return web.json_response({"type": "error", "error": error}, status=status)
     return web.json_response({"error": {**error, "code": code}}, status=status)
@@ -340,7 +343,7 @@ class SessionBridge:
 
     async def generate(self, native_req: JsonObject) -> JsonObject | Failure | ContextLimitReached:
         async with self.lock:
-            if self.stop is not None:
+            if self.stop is not None and (self.protocol != "anthropic" or isinstance(self.stop, Failure)):
                 return self.stop
             body = prepare_generation_request(self.req, self.protocol, native_req, self.responses_history)
             if isinstance(body, Failure):
@@ -353,9 +356,11 @@ class SessionBridge:
             )
             reply = response if isinstance(response, Failure) else decode_generation_reply(response, self.protocol)
             if isinstance(reply, (Failure, ContextLimitReached)):
-                # 原请求已收到失败回执，锁存它；后续调用不重放，也不补造请求 ID。
+                # 已拿到失败/超长回执，真实 Failure 与非 Anthropic 协议继续锁存；Anthropic 超长允许客户端发起压缩或后续请求，仅在未恢复时结算。
                 self.stop = reply
                 return reply
+            # 已拿到新的完整成功回执，因此清除未恢复的超长状态。
+            self.stop = None
             self.observed_request_ids.append(reply["id"])
             if self.protocol == "anthropic":
                 self._remember_anthropic_tool_inputs(body, reply)
@@ -458,7 +463,10 @@ class SessionBridge:
                 payload = await request.json()
             except ValueError:
                 async with self.lock:
-                    if self.stop is None:
+                    if self.stop is None or (
+                        self.protocol == "anthropic" and isinstance(self.stop, ContextLimitReached)
+                    ):
+                        # 已拿到坏 JSON 协议错误回执，允许覆写未恢复的 Anthropic 超长状态并锁存。
                         self.stop = Failure("PROTOCOL_INVALID_JSON", "bridge", "invalid JSON body")
                     reply = self.stop
             else:
