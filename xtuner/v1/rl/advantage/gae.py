@@ -145,7 +145,7 @@ class GAEEstimator(TokenAdvantageEstimator):
     ) -> None:
         self.gae_gamma = gae_gamma
         self.gae_lambda = gae_lambda
-        self.reward_scope = reward_scope
+        self.reward_scope = self.validate_reward_scope(reward_scope)
         self.normalize_actor_advantage = normalize_actor_advantage
 
     def compute_segment_gae(
@@ -198,10 +198,8 @@ class DecoupledGAEEstimator(TokenAdvantageEstimator):
     implements the paper's Length-Adaptive GAE, replacing the actor lambda with a
     per-trajectory ``clamp(1 - 1 / (alpha * action_length), 0, 1)``.
     ``actor_positive_scale``/``actor_negative_scale`` rescale positive and non-positive
-    actor advantages before normalization. Only segment-scope GAE is supported.
+    actor advantages before normalization.
     """
-
-    reward_scope: Literal["segment"] = "segment"
 
     def __init__(
         self,
@@ -213,7 +211,9 @@ class DecoupledGAEEstimator(TokenAdvantageEstimator):
         actor_length_adaptive_alpha: float | None = None,
         actor_positive_scale: float = 1.0,
         actor_negative_scale: float = 1.0,
+        reward_scope: Literal["segment", "session"] = "segment",
     ) -> None:
+        self.reward_scope = self.validate_reward_scope(reward_scope)
         self.normalize_actor_advantage = normalize_actor_advantage
         self.actor_gamma = actor_gamma
         self.actor_lambda = actor_lambda
@@ -284,12 +284,18 @@ def session_token_targets(
     """Compute session-grouped PPO targets from full per-sample values.
 
     Segments sharing a session are concatenated in ``segment_index`` order and the
-    session reward is placed on its last controllable action. Results are split
-    back into the original sample order, and actor advantages are normalized once
-    over the whole batch. Critic returns stay unnormalized.
+    session reward is placed on its last controllable action. Upstream callers
+    must provide chronologically indexed, non-branching linear trajectories per
+    ``session_id`` (multi-segment sessions require unique non-negative
+    ``segment_index`` values and disjoint ``request_ids``). Results are split back
+    into the original sample order, and actor advantages are normalized once over
+    the whole batch when ``estimator.normalize_actor_advantage`` is enabled.
+    Critic returns stay unnormalized.
 
     Args:
-        estimator (TokenAdvantageEstimator): Segment GAE estimator (session scope).
+        estimator (TokenAdvantageEstimator): Token-level advantage estimator
+            (e.g. ``GAEEstimator`` or ``DecoupledGAEEstimator``) with session
+            scope.
         states (Sequence[RolloutState]): Flat rollout states in training order.
         full_values (Sequence[torch.Tensor]): One full value row per state.
 
@@ -297,10 +303,10 @@ def session_token_targets(
         tuple[list[torch.Tensor], list[torch.Tensor]]: Per-sample advantage and
         return rows, both 1D CPU tensors.
     """
-    if isinstance(estimator, DecoupledGAEEstimator):
-        raise ValueError("Decoupled GAE remains segment-only")
     if len(states) != len(full_values):
         raise ValueError(f"states and values must have the same length, got {len(states)} and {len(full_values)}")
+    if not states:
+        return [], []
     masks = [torch.tensor(state.labels or [])[1:].ne(-100) for state in states]
     for state, values, mask in zip(states, full_values, masks):
         if values.numel() != mask.numel():
@@ -322,7 +328,7 @@ def session_token_targets(
     advantages: list[torch.Tensor | None] = [None] * len(states)
     returns: list[torch.Tensor | None] = [None] * len(states)
     for members in groups.values():
-        ordered = sorted(members, key=lambda index: (_segment_index(states[index], index), index))
+        ordered = _order_linear_session_members(states, members)
         widths = [full_values[index].numel() for index in ordered]
         values = torch.cat([full_values[index].flatten().float().cpu() for index in ordered])
         mask = torch.cat([masks[index] for index in ordered])
@@ -358,9 +364,60 @@ def session_token_targets(
     )
 
 
-def _segment_index(state: RolloutState, fallback: int) -> int:
+def _segment_request_ids(state: RolloutState) -> set[str]:
+    raw_request_ids = state.extra_fields.get("request_ids")
+    if raw_request_ids is None:
+        return set()
+    if not isinstance(raw_request_ids, (list, tuple)) or any(
+        not isinstance(rid, str) or not rid for rid in raw_request_ids
+    ):
+        raise ValueError(
+            "extra_fields['request_ids'] must be a list or tuple of non-empty strings when provided, "
+            f"got {raw_request_ids!r}"
+        )
+    return set(raw_request_ids)
+
+
+def _order_linear_session_members(states: Sequence[RolloutState], members: list[int]) -> list[int]:
+    if len(members) == 1:
+        state = states[members[0]]
+        _segment_index(state)
+        _segment_request_ids(state)
+        return list(members)
+
+    seen_request_ids: set[str] = set()
+    for index in members:
+        segment_request_ids = _segment_request_ids(states[index])
+        if seen_request_ids & segment_request_ids:
+            raise ValueError(
+                "Branching multi-leaf sessions with shared request_ids are unsupported; "
+                "reward_scope='session' requires a single linear trajectory per session_id."
+            )
+        seen_request_ids.update(segment_request_ids)
+
+    indexed_members = [(index, _segment_index(states[index])) for index in members]
+    if any(seg_idx is None for _, seg_idx in indexed_members):
+        raise ValueError(
+            "Multi-segment sessions require an explicit segment_index on every segment; "
+            "reward_scope='session' requires consistent segment ordering per session_id."
+        )
+    explicit_indices = [cast(int, seg_idx) for _, seg_idx in indexed_members]
+    if len(explicit_indices) != len(set(explicit_indices)):
+        raise ValueError(
+            "Duplicate segment_index within one session is unsupported; "
+            "reward_scope='session' requires a single linear trajectory per session_id."
+        )
+    return [index for _, index in sorted((cast(int, seg_idx), index) for index, seg_idx in indexed_members)]
+
+
+def _segment_index(state: RolloutState) -> int | None:
     meta = state.train_meta
     if meta is not None and meta.segment_index is not None:
-        return meta.segment_index
-    raw = state.extra_fields.get("agent_trace_segment_index")
-    return raw if isinstance(raw, int) else fallback
+        raw: Any = meta.segment_index
+    else:
+        raw = state.extra_fields.get("agent_trace_segment_index")
+        if raw is None:
+            return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"segment_index must be a non-negative int, got {raw!r}")
+    return raw

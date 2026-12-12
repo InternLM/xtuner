@@ -170,7 +170,8 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
         # TD(1) 下每条轨迹的回报收敛到终局 reward：轨迹 1 -> 1.0，轨迹 2 -> 0.0。
         torch.testing.assert_close(critic_returns, torch.tensor([0.0, 1.0, 1.0, 0.0, 0.0]))
 
-        # 行为：session 作用域下 reward 落在会话最后一个分段末尾
+    def test_session_scope_places_terminal_reward_on_last_segment(self):
+        # 行为：session 作用域下仅在会话最后一个分段的终局动作放置 reward，前段不重复计奖。
         estimator = GAEAdvantageConfig(
             gae_lambda=0.0,
             reward_scope="session",
@@ -181,12 +182,14 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
                 rollout_id=1,
                 session_id=7,
                 labels=[0, 1, 2],
+                reward={"score": 99.0},
                 extra_fields={"agent_trace_segment_index": 0},
             ),
             _state(
                 rollout_id=2,
                 session_id=7,
                 labels=[0, 3, 4],
+                reward={"score": 1.0},
                 extra_fields={"agent_trace_segment_index": 1},
             ),
         ]
@@ -197,6 +200,169 @@ class TestGAEAdvantageEstimation(unittest.TestCase):
         )
         self.assertEqual([row.tolist() for row in advantages], [[0.0, 0.0], [0.0, 1.0]])
         self.assertEqual([row.tolist() for row in returns], [[0.0, 0.0], [0.0, 1.0]])
+
+    def test_decoupled_gae_uses_all_session_actions_and_one_terminal_reward(self):
+        # 行为：DecoupledGAE(reward_scope="session") 按 segment_index 线性拼接会话、使用全长 length-adaptive lambda 且仅用末段终局 reward。
+        estimator = DecoupledGAEAdvantageConfig(
+            reward_scope="session",
+            actor_length_adaptive_alpha=2.0,
+            normalize_actor_advantage=False,
+        ).build()
+        self.assertEqual(estimator.reward_scope, "session")
+        states = [
+            _state(
+                session_id=7,
+                labels=[0, 2, -100, 3],
+                reward={"score": 1.0},
+                extra_fields={"agent_trace_segment_index": 1},
+            ),
+            _state(
+                session_id=7,
+                labels=[0, -100, 1],
+                reward={"score": 99.0},
+                extra_fields={"agent_trace_segment_index": 0},
+            ),
+        ]
+        advantages, returns = session_token_targets(estimator, states, [torch.zeros(3), torch.zeros(2)])
+        torch.testing.assert_close(advantages[0], torch.tensor([5 / 6, 0.0, 1.0]))
+        torch.testing.assert_close(advantages[1], torch.tensor([0.0, (5 / 6) ** 2]))
+        torch.testing.assert_close(returns[0], torch.tensor([1.0, 0.0, 1.0]))
+        torch.testing.assert_close(returns[1], torch.tensor([0.0, 1.0]))
+
+    def test_decoupled_gae_session_scales_and_normalizes_without_rewriting_returns(self):
+        # 行为：DecoupledGAE 在 session 作用域下先按正负比例缩放 actor advantage、再按 batch 有效 token 归一化，同时保留原始 critic returns。
+        estimator = DecoupledGAEAdvantageConfig(
+            reward_scope="session",
+            actor_gamma=1.0,
+            actor_lambda=0.0,
+            critic_gamma=1.0,
+            critic_lambda=1.0,
+            actor_positive_scale=2.0,
+            actor_negative_scale=0.5,
+            normalize_actor_advantage=True,
+        ).build()
+        states = [
+            _state(session_id=7, labels=[0, 1], reward={"score": 99.0}, extra_fields={"agent_trace_segment_index": 0}),
+            _state(session_id=7, labels=[0, 2], reward={"score": 1.0}, extra_fields={"agent_trace_segment_index": 1}),
+            _state(
+                session_id=8,
+                labels=[0, -100, 3],
+                reward={"score": -1.0},
+                extra_fields={"agent_trace_segment_index": 0},
+            ),
+        ]
+        advantages, returns = session_token_targets(
+            estimator,
+            states,
+            [torch.tensor([0.2]), torch.tensor([0.0]), torch.tensor([0.5, 0.0])],
+        )
+        raw_kept = torch.tensor([-0.1, 2.0, -0.5], dtype=torch.float32)
+        expected_norm = (raw_kept - raw_kept.mean()) / (raw_kept.std(unbiased=False) + 1e-8)
+        torch.testing.assert_close(advantages[0], expected_norm[:1])
+        torch.testing.assert_close(advantages[1], expected_norm[1:2])
+        torch.testing.assert_close(advantages[2], torch.tensor([0.0, float(expected_norm[2])]))
+        torch.testing.assert_close(returns[0], torch.tensor([1.0]))
+        torch.testing.assert_close(returns[1], torch.tensor([1.0]))
+        torch.testing.assert_close(returns[2], torch.tensor([0.0, -1.0]))
+
+    def test_decoupled_gae_session_matches_unsplit_trajectory_with_nonzero_values(self):
+        # 行为：非零 Value 下拆段 session 与未拆段单轨的跨段 bootstrap 数学结果严格一致，且与独立解析解匹配。
+        estimator = DecoupledGAEAdvantageConfig(
+            reward_scope="session",
+            actor_gamma=0.9,
+            actor_lambda=0.5,
+            critic_gamma=0.8,
+            critic_lambda=0.25,
+            normalize_actor_advantage=False,
+        ).build()
+        split_states = [
+            _state(session_id=7, labels=[0, 1], reward={"score": 99.0}, extra_fields={"agent_trace_segment_index": 0}),
+            _state(session_id=7, labels=[0, 2], reward={"score": 1.0}, extra_fields={"agent_trace_segment_index": 1}),
+        ]
+        split_adv, split_ret = session_token_targets(
+            estimator,
+            split_states,
+            [torch.tensor([0.2]), torch.tensor([0.6])],
+        )
+        unsplit_states = [_state(session_id=7, labels=[0, 1, 2], reward={"score": 1.0})]
+        unsplit_adv, unsplit_ret = session_token_targets(
+            estimator,
+            unsplit_states,
+            [torch.tensor([0.2, 0.6])],
+        )
+        expected_adv = torch.tensor([0.52, 0.40])
+        expected_ret = torch.tensor([0.56, 1.00])
+        torch.testing.assert_close(torch.cat(split_adv), expected_adv)
+        torch.testing.assert_close(torch.cat(split_ret), expected_ret)
+        torch.testing.assert_close(torch.cat(split_adv), unsplit_adv[0])
+        torch.testing.assert_close(torch.cat(split_ret), unsplit_ret[0])
+
+    def test_session_scope_rejects_invalid_scope_and_non_linear_sessions(self):
+        # 行为：GAE/DecoupledGAE 拒绝非法 reward_scope，session_token_targets 处理空输入并拒绝非法/缺失/重复 segment_index、非法 request_ids 及分支多叶会话。
+        for bad_scope in ("turn", "global"):
+            with self.assertRaises(ValueError):
+                GAEAdvantageConfig(reward_scope=bad_scope)
+            with self.assertRaises(ValueError):
+                DecoupledGAEAdvantageConfig(reward_scope=bad_scope)
+            with self.assertRaisesRegex(ValueError, "reward_scope"):
+                GAEEstimator(reward_scope=bad_scope)
+            with self.assertRaisesRegex(ValueError, "reward_scope"):
+                DecoupledGAEEstimator(reward_scope=bad_scope)
+
+        estimator = DecoupledGAEAdvantageConfig(reward_scope="session", normalize_actor_advantage=False).build()
+        self.assertEqual(session_token_targets(estimator, [], []), ([], []))
+
+        duplicate_branch_states = [
+            _state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": 0}),
+            _state(session_id=9, labels=[0, 2], extra_fields={"agent_trace_segment_index": 0}),
+        ]
+        with self.assertRaisesRegex(ValueError, "Duplicate segment_index"):
+            session_token_targets(estimator, duplicate_branch_states, [torch.zeros(1), torch.zeros(1)])
+
+        mixed_index_states = [
+            _state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": 0}),
+            _state(session_id=9, labels=[0, 2]),
+        ]
+        with self.assertRaisesRegex(ValueError, "explicit segment_index"):
+            session_token_targets(estimator, mixed_index_states, [torch.zeros(1), torch.zeros(1)])
+
+        all_missing_index_states = [
+            _state(session_id=9, labels=[0, 1]),
+            _state(session_id=9, labels=[0, 2]),
+        ]
+        with self.assertRaisesRegex(ValueError, "explicit segment_index"):
+            session_token_targets(estimator, all_missing_index_states, [torch.zeros(1), torch.zeros(1)])
+
+        for bad_index in (True, -1, "0"):
+            with self.assertRaisesRegex(ValueError, "segment_index"):
+                session_token_targets(
+                    estimator,
+                    [_state(session_id=9, labels=[0, 1], extra_fields={"agent_trace_segment_index": bad_index})],
+                    [torch.zeros(1)],
+                )
+
+        for bad_request_ids in ("root", [""], ["root", 1]):
+            with self.assertRaisesRegex(ValueError, "request_ids"):
+                session_token_targets(
+                    estimator,
+                    [_state(session_id=9, labels=[0, 1], extra_fields={"request_ids": bad_request_ids})],
+                    [torch.zeros(1)],
+                )
+
+        branching_states = [
+            _state(
+                session_id=7,
+                labels=[0, 1],
+                extra_fields={"agent_trace_segment_index": 0, "request_ids": ["root", "left"]},
+            ),
+            _state(
+                session_id=7,
+                labels=[0, 2],
+                extra_fields={"agent_trace_segment_index": 1, "request_ids": ["root", "right"]},
+            ),
+        ]
+        with self.assertRaisesRegex(ValueError, "Branching multi-leaf sessions"):
+            session_token_targets(estimator, branching_states, [torch.zeros(1), torch.zeros(1)])
 
     def test_normalization_does_not_rewrite_critic_returns(self):
         # 行为：advantage 归一化不改动 critic 的 returns
@@ -518,17 +684,20 @@ class TestCheckpointOrchestration(unittest.TestCase):
 
 
 class TestSessionGAEDispatch(unittest.TestCase):
-    """Session GAE scatters replica-0 values back to global order and installs one
-    target pair per DP rank."""
+    """Session GAE/DecoupledGAE 通过 TrainingController._prepare_ppo_targets 恢复全局序并写入各 DP rank。"""
 
     @staticmethod
-    def _controller() -> TrainingController:
+    def _controller(estimator: TokenAdvantageEstimator | None = None) -> TrainingController:
         controller = TrainingController.__new__(TrainingController)
-        controller.advantage_estimator = GAEEstimator(reward_scope="session", normalize_actor_advantage=False)
+        controller.advantage_estimator = (
+            estimator
+            if estimator is not None
+            else GAEEstimator(reward_scope="session", normalize_actor_advantage=False)
+        )
         controller.logger = MagicMock()
         return controller
 
-    def _run(self, rollout_items, plan, value_batches, data_replicate_size=2):
+    def _run(self, rollout_items, plan, value_batches, data_replicate_size=2, estimator=None):
         workers = [
             SimpleNamespace(
                 critic_collect_values=SimpleNamespace(remote=MagicMock(return_value=value)),
@@ -536,7 +705,7 @@ class TestSessionGAEDispatch(unittest.TestCase):
             )
             for value in value_batches
         ]
-        controller = self._controller()
+        controller = self._controller(estimator)
         controller.workers = workers
         with (
             patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value),
@@ -598,6 +767,74 @@ class TestSessionGAEDispatch(unittest.TestCase):
             for local_index, global_index in enumerate(rank.global_indices):
                 torch.testing.assert_close(advantage_rows[local_index], expected_advantages[global_index])
                 torch.testing.assert_close(return_rows[local_index], expected_returns[global_index])
+
+    def test_session_decoupled_gae_dispatches_via_prepare_ppo_targets(self):
+        # 行为：DecoupledGAE(reward_scope="session") 经 TrainingController._prepare_ppo_targets 跨 DP 重组同会话分段并分发独立解析解。
+        estimator = DecoupledGAEAdvantageConfig(
+            reward_scope="session",
+            actor_gamma=0.9,
+            actor_lambda=0.5,
+            critic_gamma=0.8,
+            critic_lambda=0.25,
+            actor_positive_scale=2.0,
+            actor_negative_scale=0.5,
+            normalize_actor_advantage=True,
+        ).build()
+        rollout_items = [
+            _state(
+                uid=0,
+                session_id=7,
+                rollout_id=10,
+                labels=[-100, 5],
+                reward={"score": 1.0},
+                extra_fields={"agent_trace_segment_index": 1},
+            ),
+            _state(
+                uid=1,
+                session_id=8,
+                rollout_id=11,
+                labels=[7, 8],
+                reward={"score": -1.0},
+                extra_fields={"agent_trace_segment_index": 0},
+            ),
+            _state(
+                uid=2,
+                session_id=7,
+                rollout_id=12,
+                labels=[9, -100, 11],
+                reward={"score": 99.0},
+                extra_fields={"agent_trace_segment_index": 0},
+            ),
+        ]
+        dense_values = [[0.6], [0.4], [0.0, 0.2]]
+        # 将 session 7 的 seg 0 (global 2) 与 seg 1 (global 0) 分布到不同 DP rank。
+        pack_plan = PackPlan(
+            ranks=(
+                RankPlan(global_indices=(2, 1), steps=(((0, 1),),)),
+                RankPlan(global_indices=(0,), steps=(((0,),),)),
+            ),
+            metrics={},
+        )
+        value_batches = [
+            TokenBatchProto.concat([torch.tensor(dense_values[2]), torch.tensor(dense_values[1])]),
+            TokenBatchProto.concat([torch.tensor(dense_values[0])]),
+        ]
+
+        stats, workers = self._run(rollout_items, pack_plan, value_batches, data_replicate_size=1, estimator=estimator)
+
+        # 独立解析解：session 7 (V=[0.2, 0.6], R=1) -> A=[0.52, 0.40], G=[0.56, 1.00];
+        # session 8 (V=[0.4], R=-1) -> A=[-1.40], G=[-1.00]。缩放后 [0.80, -0.70, 1.04] 按 batch 归一化。
+        raw_kept = torch.tensor([0.80, -0.70, 1.04], dtype=torch.float64)
+        norm = ((raw_kept - raw_kept.mean()) / (raw_kept.std(unbiased=False) + 1e-8)).float()
+        expected_advantages = [norm[0:1], norm[1:2], torch.tensor([0.0, float(norm[2])])]
+        expected_returns = [torch.tensor([1.00]), torch.tensor([-1.00]), torch.tensor([0.0, 0.56])]
+
+        self.assertEqual(stats.count, 3)
+        for worker, rank in zip(workers, pack_plan.ranks):
+            adv_proto, ret_proto = worker.set_ppo_targets.remote.call_args.args[0]
+            for local_index, global_index in enumerate(rank.global_indices):
+                torch.testing.assert_close(adv_proto.chunk()[local_index], expected_advantages[global_index])
+                torch.testing.assert_close(ret_proto.chunk()[local_index], expected_returns[global_index])
 
     def test_session_gae_rejects_value_count_mismatch(self):
         rollout_items = [_state(uid=0, rollout_id=10, labels=[-100, 5, 6], reward={"score": 1.0})]
