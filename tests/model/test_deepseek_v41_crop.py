@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """The crop tool of the DeepSeek-V4.1 release, ``make_deepseek_v41_crop.py``, on a release of
-three layers in miniature: a directory of links or one of its own.
+three layers in miniature: a directory of links or one of its own, with and without the vision
+side.
 """
 
 import json
@@ -51,6 +52,9 @@ TEXT_KEYS = {
     for key in tensors
     if not key.startswith(("vision.", "aligner.", "image_", "mtp."))
 }
+VISION_KEYS = {
+    key for tensors in SHARDS.values() for key in tensors if key.startswith(("vision.", "aligner.", "image_"))
+}
 
 
 def write_release(path: Path) -> None:
@@ -91,8 +95,9 @@ def run(source: Path, save: Path, *extra: str) -> subprocess.CompletedProcess:
     )
 
 
-def expected_keys() -> set[str]:
-    return {key for key in TEXT_KEYS if not key.startswith(f"layers.{LAYERS - 1}.")}
+def expected_keys(vision: bool) -> set[str]:
+    keys = {key for key in TEXT_KEYS if not key.startswith(f"layers.{LAYERS - 1}.")}
+    return keys | VISION_KEYS if vision else keys
 
 
 def tensors_of(directory: Path) -> dict[str, torch.Tensor]:
@@ -112,10 +117,10 @@ def release(tmp_path: Path) -> Path:
     return source
 
 
-def check_index_and_config(save: Path):
+def check_index_and_config(save: Path, vision: bool):
     weight_map = json.loads((save / INDEX).read_text())["weight_map"]
-    assert set(weight_map) == expected_keys()
-    # The bias of the image tokens goes with its layer.
+    assert set(weight_map) == expected_keys(vision)
+    # The bias of the image tokens goes with its layer, whether or not the vision side does.
     assert "layers.1.ffn.gate.bias_vl" in weight_map and "layers.2.ffn.gate.bias_vl" not in weight_map
     assert not any(key.startswith("mtp.") for key in weight_map)
     config = json.loads((save / "config.json").read_text())
@@ -128,11 +133,14 @@ def check_index_and_config(save: Path):
 
 
 class TestCrop:
-    def test_a_directory_of_links_keeps_every_file_and_filters_the_index(self, release: Path, tmp_path: Path):
+    @pytest.mark.parametrize("vision", [False, True])
+    def test_a_directory_of_links_keeps_every_file_and_filters_the_index(
+        self, release: Path, tmp_path: Path, vision: bool
+    ):
         save = tmp_path / "links"
-        result = run(release, save, "--mode", "symlink")
+        result = run(release, save, "--mode", "symlink", *(["--vision"] if vision else []))
         assert result.returncode == 0, result.stderr
-        check_index_and_config(save)
+        check_index_and_config(save, vision)
         # Every file of the release is a link to it, but the two that are written anew.
         entries = {path.name: path for path in save.iterdir()}
         assert set(entries) == {path.name for path in release.iterdir()}
@@ -142,29 +150,42 @@ class TestCrop:
             else:
                 assert path.is_symlink() and path.resolve() == (release / name).resolve(), name
 
-    def test_a_directory_of_its_own_holds_the_kept_tensors_bit_for_bit(self, release: Path, tmp_path: Path):
+    @pytest.mark.parametrize("vision", [False, True])
+    def test_a_directory_of_its_own_holds_the_kept_tensors_bit_for_bit(
+        self, release: Path, tmp_path: Path, vision: bool
+    ):
         save = tmp_path / "copy"
-        result = run(release, save, "--mode", "copy")
+        result = run(release, save, "--mode", "copy", *(["--vision"] if vision else []))
         assert result.returncode == 0, result.stderr
-        check_index_and_config(save)
+        check_index_and_config(save, vision)
         assert not any(path.is_symlink() for path in save.iterdir())
         assert not any(path.name.endswith(".pdf") for path in save.iterdir())
         assert (save / "tokenizer.json").read_bytes() == (release / "tokenizer.json").read_bytes()
         written, original = tensors_of(save), tensors_of(release)
-        assert set(written) == expected_keys()
+        assert set(written) == expected_keys(vision)
         for key, tensor in written.items():
             assert torch.equal(tensor, original[key]) and tensor.dtype == original[key].dtype, key
 
-    def test_a_dry_run_writes_nothing(self, release: Path, tmp_path: Path):
+    @pytest.mark.parametrize("vision", [False, True])
+    def test_a_dry_run_writes_nothing(self, release: Path, tmp_path: Path, vision: bool):
         save = tmp_path / "dry"
-        result = run(release, save, "--dry-run")
+        result = run(release, save, *(["--vision"] if vision else []), "--dry-run")
         assert result.returncode == 0, result.stderr
         assert not save.exists()
-        assert f"{len(expected_keys())} keys of the first {KEPT} layers" in result.stdout
+        # How many keys would be kept, and whether the vision side is among them.
+        suffix = ", vision side included" if vision else ""
+        assert f"{len(expected_keys(vision))} keys of the first {KEPT} layers{suffix}," in result.stdout
+        if not vision:
+            assert "vision side" not in result.stdout
 
-    def test_the_links_hold_an_absolute_path_when_the_source_is_named_relative(self, release: Path, tmp_path: Path):
+    @pytest.mark.parametrize("vision", [False, True])
+    def test_the_links_hold_an_absolute_path_when_the_source_is_named_relative(
+        self, release: Path, tmp_path: Path, vision: bool
+    ):
         save = tmp_path / "relative"
-        # The release is named by its name alone, from its parent directory.
+        # The release is named by its name alone, from its parent directory. A link holds the path it
+        # is given, read from the directory of the links: given a relative one, it would point into
+        # the crop.
         result = subprocess.run(
             [
                 sys.executable,
@@ -177,6 +198,7 @@ class TestCrop:
                 str(KEPT),
                 "--mode",
                 "symlink",
+                *(["--vision"] if vision else []),
             ],
             cwd=release.parent,
             stdout=subprocess.PIPE,
