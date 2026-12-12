@@ -15,7 +15,7 @@ from test_sandbox_runtime_v3 import context, platform_server
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import NativeJob
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig, cmd
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig, cmd
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec
 from xtuner.v1.rl.observability import Observation
 
@@ -26,21 +26,21 @@ def runtime(
     key = path / "key"
     key.write_text("external-test-key")
     return SandboxRuntime(
-        ctx=replace(context(path, **budgets), fail_fast=fail_fast),
-        sandbox_cfg=SandboxConfig(
+        SandboxRuntimeConfig(
             endpoint=url,
             project="test",
             credential_file=str(key),
             backend=backend,
             platform=platform,
             command_mode="native" if backend == "opensandbox" else "detached",
+            harness=HarnessSpec("mini_swe"),
+            max_turns=1,
+            tool_user=None,
+            tool_env={},
+            require_clean_exit=require_clean_exit,
         ),
-        default_resources=ResourceSpec(),
-        harness=HarnessSpec("mini_swe"),
-        max_turns=1,
-        tool_user=None,
-        tool_env={},
-        require_clean_exit=require_clean_exit,
+        replace(context(path, **budgets), fail_fast=fail_fast),
+        ResourceSpec(),
     )
 
 

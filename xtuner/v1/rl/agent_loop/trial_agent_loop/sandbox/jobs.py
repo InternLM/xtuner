@@ -22,6 +22,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
     OpenSandboxClient,
     OpenSandboxCommands,
 )
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import kill_inner_pgid, wrap_inner_job_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.process_monitor import observe_process
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets
@@ -37,7 +38,9 @@ def shell_command(env: Mapping[str, str], argv: Sequence[str]) -> str:
     """Preserve the image environment and apply explicit overrides without
     platform credentials."""
     exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
-    return "env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
+    # 任务镜像可能在 PATH 前置自带 env 包装脚本（如 TB 的 terminalbench-seta），
+    # 该脚本若不转发 argv 会静默吞掉真正命令；固定使用系统绝对路径。
+    return "/usr/bin/env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
 
 
 @dataclass
@@ -140,6 +143,7 @@ class NativeJob(Job):
     _launch: asyncio.Task[str | Failure] | None = field(default=None, init=False, repr=False)
     _output: dict[str, str] | None = field(default=None, init=False, repr=False)
     launch_error_seen: bool = field(default=False, init=False)
+    pgid_file: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         assert isinstance(self.client, OpenSandboxClient)
@@ -148,6 +152,10 @@ class NativeJob(Job):
     async def _start(self, command: str, cwd: str, timeout: float) -> Failure | None:
         # Save the original launch before awaiting its ID. An unknown receipt
         # never permits a second POST or a switch to detached execution.
+        if self.resource.compose is not None:
+            self.pgid_file = f"{self.directory}/worker.pgid"
+            command = wrap_inner_job_command(self.resource.compose, command, cwd=cwd, pgid_file=self.pgid_file)
+            cwd = "/"
         self._launch = asyncio.create_task(self._commands.start_command(command, cwd, timeout))
         result = await self.launch_result()
         if isinstance(result, Failure):
@@ -219,6 +227,19 @@ class NativeJob(Job):
         """
         if self.terminal or self._launch is None:
             return None
+        inner_err = None
+        if self.resource.compose is not None:
+            inner_err = await kill_inner_pgid(
+                self.client,
+                self.resource,
+                self.resource.compose,
+                self.pgid_file or f"{self.directory}/worker.pgid",
+                timeout=min(timeout, 10.0),
+            )
+        outer_err = await self._stop_outer(timeout)
+        return outer_err or inner_err
+
+    async def _stop_outer(self, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
                 if self.command_id is None:

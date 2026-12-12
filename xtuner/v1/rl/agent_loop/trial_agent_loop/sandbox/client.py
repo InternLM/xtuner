@@ -21,7 +21,9 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     GatewayCluster,
     NetworkPolicy,
     ResourceHandle,
-    SandboxConfig,
+    RuntimeClassName,
+    SandboxRuntimeConfig,
+    SandboxVolume,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec
 from xtuner.v1.rl.observability import current_observation, observe_phase
@@ -31,7 +33,7 @@ from xtuner.v1.rl.observability.sandbox_http import HTTP_EVENT_HOOKS, record_com
 UploadFileField: TypeAlias = tuple[str, tuple[str, bytes | str, str]]
 
 
-async def read_project_quota(sandbox_cfg: SandboxConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
+async def read_project_quota(sandbox_cfg: SandboxRuntimeConfig, quota_tenant: str | None = None) -> QuotaSnapshot:
     """One bounded read, separate from owned sandbox lifecycle clients."""
     started = time.time()
     try:
@@ -176,8 +178,8 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
 
 
 class OpenSandboxClient:
-    def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
-        self.cfg: SandboxConfig = cfg
+    def __init__(self, cfg: SandboxRuntimeConfig, session_id: str) -> None:
+        self.cfg: SandboxRuntimeConfig = cfg
         self.base_url: str = cfg.endpoint.rstrip("/")
         self.project: str = cfg.project
         self.session_id: str = session_id
@@ -236,35 +238,54 @@ class OpenSandboxClient:
         op_id: str,
         timeout: float,
         network_policy: NetworkPolicy | None = None,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
+        disable_project_data_mount: bool = True,
         on_status: Callable[[int], None] | None = None,
     ) -> tuple[str, str] | Failure:
         exposed: list[int] = sorted({18080, 44772, *ports})
-        resp = await self._req(
-            "POST",
-            "/v1/sandboxes",
-            timeout=timeout,
-            json_body={
-                **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
-                "image": {"uri": image},
-                "entrypoint": ["sleep", "inf"],
-                "timeout": int(ttl),
-                "resourceRequests": _format_k8s_resources(resources),
-                "ports": [{"containerPort": p, "name": f"p{p}", "protocol": "tcp"} for p in exposed],
-                "env": {"EXECD_ACCESS_TOKEN": token},
-                "extensions": {
-                    "project": self.project,
-                    "sandboxGroup": self.session_id,
-                    "runtimeClassName": self.cfg.runtime_class_name,
-                    "disableProjectDataMount": "true",
-                },
-                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
-            },
-        )
+        effective_runtime = runtime_class_name or self.cfg.runtime_class_name
+        extensions: JsonObject = {
+            "project": self.project,
+            "sandboxGroup": self.session_id,
+            "runtimeClassName": effective_runtime,
+        }
+        if not volumes and disable_project_data_mount:
+            extensions["disableProjectDataMount"] = "true"
+        payload: JsonObject = {
+            **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
+            "image": {"uri": image},
+            "entrypoint": ["sleep", "inf"],
+            "timeout": int(ttl),
+            "resourceRequests": _format_k8s_resources(resources),
+            "ports": [{"containerPort": p, "name": f"p{p}", "protocol": "tcp"} for p in exposed],
+            "env": {"EXECD_ACCESS_TOKEN": token},
+            "extensions": extensions,
+            "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+        }
+        if volumes:
+            if self.cfg.platform != "dbox":
+                raise ValueError("Sandbox volumes require platform='dbox'")
+            payload["volumes"] = [volume.to_payload() for volume in volumes]
+        resp = await self._req("POST", "/v1/sandboxes", timeout=timeout, json_body=payload)
         if isinstance(resp, Failure):
             return Failure("CREATE_FAILED", "create", f"{op_id}: {resp.code}/{resp.phase}: {resp.detail}")
         if on_status is not None:
             on_status(resp.status_code)
         return decode_create_response(resp, op_id)
+
+    async def update_network_policy(self, sandbox_id: str, policy: NetworkPolicy, *, timeout: float) -> Failure | None:
+        resp = await self._req(
+            "PUT",
+            f"/v1/sandboxes/{sandbox_id}/network-policy",
+            timeout=timeout,
+            json_body=policy.to_payload(),
+        )
+        if isinstance(resp, Failure):
+            return resp
+        return (
+            None if resp.is_success else Failure("NETWORK_POLICY_UPDATE_FAILED", "network", f"HTTP {resp.status_code}")
+        )
 
     @observe_phase("sandbox/ready", failure=Failure)
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
@@ -423,6 +444,27 @@ class OpenSandboxClient:
         return resp.content if resp.is_success else Failure("DOWNLOAD_FAILED", "download", str(resp.status_code))
 
 
+def _hbox_volume_payload(volume: SandboxVolume) -> JsonObject:
+    """HBox 只支持 `gpfs://gpfs1|gpfs2/...` 只读卷，且会静默忽略 `subPath`。
+
+    HBox 服务端直接按 `host.path` mkdir/挂载：`@project`、裸本地路径或中间经过
+    symlink 的路径都会失败，调用方必须传入真实规范路径。`sub_path` 不能作为独立
+    字段下发，这里拼进 `host.path`，请求体因此不含 `subPath`。
+    """
+    host_path = volume.host_path.strip()
+    if not host_path.startswith("gpfs://"):
+        raise ValueError(
+            f"HBox volumes require a gpfs:// host_path (gpfs://gpfs1/... or gpfs://gpfs2/...), got {host_path!r}; "
+            "@project and bare local paths are unsupported"
+        )
+    sub_path = (volume.sub_path or "").strip()
+    if sub_path:
+        if sub_path.startswith("/") or ".." in sub_path.split("/"):
+            raise ValueError(f"HBox volume sub_path must be relative without '..': {sub_path!r}")
+        host_path = f"{host_path.rstrip('/')}/{sub_path.strip('/')}"
+    return {"host": {"path": host_path}, "mountPath": volume.mount_path, "readOnly": volume.read_only}
+
+
 class HBoxClient(OpenSandboxClient):
     """HBox's OpenSandbox API: explicit project, nested state and server SAT.
 
@@ -430,7 +472,7 @@ class HBoxClient(OpenSandboxClient):
     generated token authenticates execd.
     """
 
-    def __init__(self, cfg: SandboxConfig, session_id: str) -> None:
+    def __init__(self, cfg: SandboxRuntimeConfig, session_id: str) -> None:
         super().__init__(cfg, session_id)
         self._access_tokens: dict[str, str] = {}
 
@@ -468,24 +510,24 @@ class HBoxClient(OpenSandboxClient):
         op_id: str,
         timeout: float,
         network_policy: NetworkPolicy | None = None,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
         on_status: Callable[[int], None] | None = None,
     ) -> tuple[str, str] | Failure:
-        response = await self._req(
-            "POST",
-            "/v1/sandboxes",
-            timeout=timeout,
-            json_body={
-                **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
-                "image": {"uri": image},
-                "entrypoint": ["sleep", "inf"],
-                "resources": _format_k8s_resources(resources),
-                "lifecycleMinutes": ceil(ttl / 60),
-                "ratio": 1,
-                "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
-                "env": {"EXECD_ACCESS_TOKEN": token},
-                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
-            },
-        )
+        payload: JsonObject = {
+            **({"networkPolicy": network_policy.to_payload()} if network_policy is not None else {}),
+            "image": {"uri": image},
+            "entrypoint": ["sleep", "inf"],
+            "resources": _format_k8s_resources(resources),
+            "lifecycleMinutes": ceil(ttl / 60),
+            "ratio": 1,
+            "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
+            "env": {"EXECD_ACCESS_TOKEN": token},
+            "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+        }
+        if volumes:
+            payload["volumes"] = [_hbox_volume_payload(volume) for volume in volumes]
+        response = await self._req("POST", "/v1/sandboxes", timeout=timeout, json_body=payload)
         if isinstance(response, Failure):
             return Failure("CREATE_FAILED", "create", f"{op_id}: {response.code}/{response.phase}: {response.detail}")
         if on_status is not None:
@@ -520,8 +562,8 @@ class EnvGatewayClient:
     """统一沙箱网关 env-gateway (pbox / hbox / dbox) 适配实现（保留 HBox URL query
     token）。"""
 
-    def __init__(self, cfg: SandboxConfig) -> None:
-        self.cfg: SandboxConfig = cfg
+    def __init__(self, cfg: SandboxRuntimeConfig) -> None:
+        self.cfg: SandboxRuntimeConfig = cfg
         self.base_url: str = cfg.endpoint.rstrip("/")
         self.cluster_name: GatewayCluster = cfg.cluster_name
         self.user: str = cfg.user
@@ -563,7 +605,11 @@ class EnvGatewayClient:
         token: str,
         op_id: str,
         timeout: float,
+        runtime_class_name: RuntimeClassName | None = None,
+        volumes: Sequence[SandboxVolume] = (),
     ) -> tuple[str, str] | Failure:
+        if volumes:
+            raise ValueError("env_gateway does not support sandbox volumes")
         resp = await self._req(
             "POST",
             f"{self.base_url}/envs",
@@ -751,7 +797,7 @@ class EnvGatewayClient:
         await self.http.aclose()
 
 
-def make_sandbox_client(cfg: SandboxConfig, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
+def make_sandbox_client(cfg: SandboxRuntimeConfig, session_id: str) -> OpenSandboxClient | EnvGatewayClient:
     if cfg.backend == "env_gateway":
         return EnvGatewayClient(cfg)
     if cfg.platform == "hbox":

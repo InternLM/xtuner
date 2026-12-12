@@ -32,7 +32,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import (
     QuotaUnavailable,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project_quota
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import TrialAgentLoopConfig
@@ -104,7 +104,7 @@ async def occupants(gate, count=260):
 
 @pytest.mark.parametrize(
     "free,expected",
-    [((20, 6000, 1000), 8), ((2000, 60, 1000), 8), ((2000, 6000, 10), 8), ((2, 6, 1), 1), ((1, 6, 1), 0)],
+    [((20, 6000, 1000), 9), ((2000, 60, 1000), 9), ((2000, 6000, 10), 9), ((2, 6, 1), 1), ((1, 6, 1), 0)],
 )
 def test_three_resource_bottlenecks_and_one_shared_get(free, expected):
     async def scenario():
@@ -121,6 +121,39 @@ def test_three_resource_bottlenecks_and_one_shared_get(free, expected):
     asyncio.run(scenario())
 
 
+def test_cold_start_doubles_to_max_in_four_ticks():
+    async def scenario():
+        clock = Clock()
+        provider = Provider(clock, (2000, 6000, 1000))
+        gate = AdaptiveConcurrencyGate(160, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
+        async with occupants(gate, 160) as (entered, _, _):
+            # 0 -> 32 -> 64 -> 128 -> 160：64 组 × 1.75 的配额 4 个 tick（60s）内吃满。
+            assert len(entered) == 32
+            await clock.advance(20)
+            assert len(entered) == 64
+            await clock.advance(20)
+            assert len(entered) == 128
+            await clock.advance(20)
+            assert len(entered) == 160 and provider.calls == 4
+
+    asyncio.run(scenario())
+
+
+def test_ramp_never_exceeds_snapshot_spare():
+    async def scenario():
+        clock = Clock()
+        provider = Provider(clock, (10, 30, 5))
+        gate = AdaptiveConcurrencyGate(160, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
+        async with occupants(gate) as (entered, _, _):
+            assert len(entered) == 4  # usable=5*9//10=4，首步 32 被 spare 截断。
+            await clock.advance(20)
+            assert len(entered) == 4
+            await clock.advance(200)  # 旧票越过 180s 审计界后，每轮最多再发 usable=4 张。
+            assert len(entered) == 8
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("next_free,expected", [((4, 12, 2), 9), ((20, 60, 10), 9)])
 def test_own_usage_or_slow_ray_queue_cannot_spend_a_snapshot_twice(next_free, expected):
     async def scenario():
@@ -128,7 +161,7 @@ def test_own_usage_or_slow_ray_queue_cannot_spend_a_snapshot_twice(next_free, ex
         provider = Provider(clock)
         gate = AdaptiveConcurrencyGate(260, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
         async with occupants(gate) as (entered, _, _):
-            assert len(entered) == 8
+            assert len(entered) == 9
             provider.free = next_free
             await clock.advance(20)
             assert len(entered) == expected
@@ -190,12 +223,12 @@ def test_unseen_ttl_allows_external_release_to_reach_260_without_ending_old_atte
             await clock.advance(160)
             assert len(entered) == 9  # New watermarks alone cannot discard recent reservations.
             await clock.advance(20)
-            assert len(entered) == 17  # Old tickets have now exceeded the audited 180s bound.
+            assert len(entered) == 18  # Old tickets have now exceeded the audited 180s bound.
             last = len(entered)
             for _ in range(700):
                 await clock.advance(20)
                 current = len(entered)
-                assert current - last <= 8
+                assert current - last <= 9  # 单个快照最多发放 spare≤usable=9 张。
                 last = current
                 if current == 260:
                     break
@@ -219,18 +252,18 @@ def test_quota_failures_keep_live_tickets_and_zero_capacity_closed(caplog):
             provider.error = None
             provider.free = (20, 60, 10)
             await clock.advance(20)
-            assert len(entered) == 8
+            assert len(entered) == 9
             provider.error = "timeout"
             await clock.advance(200)
-            assert len(entered) == 8
-            assert gate.n == 8
+            assert len(entered) == 9
+            assert gate.n == 9
 
     asyncio.run(scenario())
     messages = [r.message for r in caplog.records if "adaptive_sandbox_admission" in r.message]
     assert any("cold -> quota" in m for m in messages)
     assert any("quota -> hold" in m for m in messages)
     assert any("hold -> quota" in m for m in messages)
-    assert any('"unseen": 8' in m and '"reason": "timeout"' in m for m in messages)
+    assert any('"unseen": 9' in m and '"reason": "timeout"' in m for m in messages)
 
 
 def test_same_wave_429_halves_once_and_cooldown_expiry_wakes_before_next_poll(caplog):
@@ -241,22 +274,50 @@ def test_same_wave_429_halves_once_and_cooldown_expiry_wakes_before_next_poll(ca
         provider = Provider(clock, (2000, 6000, 1000))
         gate = AdaptiveConcurrencyGate(260, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
         async with occupants(gate) as (entered, releases, _):
-            assert len(entered) == 8
+            assert len(entered) == 32
             await clock.advance(1)
             for _ in range(20):
                 gate.on_rate_limited()
-            for i in entered[:8]:
+            for i in list(entered):
                 releases[i].set()
             await settle()
-            assert gate.limit == 4 and gate.n == 0 and len(entered) == 8
+            assert gate.limit == 16 and gate.n == 0 and len(entered) == 32
             await clock.advance(19)
             await clock.advance(20)
-            assert len(entered) == 8 and provider.calls == 3
+            assert len(entered) == 32 and provider.calls == 3
             await clock.advance(1)
-            assert len(entered) == 12 and provider.calls == 3
+            assert len(entered) == 48 and provider.calls == 3
 
     asyncio.run(scenario())
     assert sum('"reason": "create_429"' in r.message for r in caplog.records) == 1
+
+
+def test_429_recovery_is_linear_to_ssthresh_instead_of_jumping_back():
+    async def scenario():
+        clock = Clock()
+        provider = Provider(clock, (2000, 6000, 1000))
+        gate = AdaptiveConcurrencyGate(160, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
+        async with occupants(gate, 1600) as (entered, releases, _):
+            # 冷启动倍增到 160，随后 429 折半并记录 ssthresh=80；充足等待者持续驱动轮询与准入。
+            assert len(entered) == 32
+            await clock.advance(20)
+            await clock.advance(20)
+            await clock.advance(20)
+            assert gate.limit == 160
+            await clock.advance(1)
+            gate.on_rate_limited()
+            for i in list(entered):
+                releases[i].set()
+            await settle()
+            assert gate.limit == 80 and gate.ssthresh == 80 and gate.n == 0
+            recovered = []
+            for _ in range(12):
+                await clock.advance(20)
+                recovered.append(gate.limit)
+            # 冷却期内保持 80；到期后按 +8 线性恢复，绝不 80 -> 160 一跳。
+            assert recovered == [80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 160]
+
+    asyncio.run(scenario())
 
 
 def test_cancelling_the_probe_owner_preserves_other_waiters_and_poll_throttle():
@@ -273,7 +334,7 @@ def test_cancelling_the_probe_owner_preserves_other_waiters_and_poll_throttle():
             await settle()
             assert provider.calls == 1
             await clock.advance(20)
-            assert provider.calls == 2 and len(entered) == 8
+            assert provider.calls == 2 and len(entered) == 9
             tasks[entered[0]].cancel()
             await settle()
             assert len(entered) == 9 and gate.n == 8
@@ -328,7 +389,7 @@ def test_hbox_requires_two_positive_samples_and_out_of_order_is_not_credit():
             await clock.advance(20)
             assert len(entered) == 1  # Out-of-order read broke the confirmation pair.
             await clock.advance(20)
-            assert len(entered) == 8  # 前一轮已降至0；恢复时单轮最多升8。
+            assert len(entered) == 30  # 前一轮已降至0；恢复时倍增步长被 max=30 截断。
 
     asyncio.run(scenario())
 
@@ -336,7 +397,8 @@ def test_hbox_requires_two_positive_samples_and_out_of_order_is_not_credit():
 def sandbox_config(tmp_path, **updates):
     key = tmp_path / "key"
     key.write_text("ak:secret")
-    return SandboxConfig(
+    updates.setdefault("harness", HarnessSpec("mini_swe"))
+    return SandboxRuntimeConfig(
         endpoint="https://quota.example/brainbox", project="project/a", credential_file=str(key), **updates
     )
 
@@ -443,9 +505,7 @@ def test_quota_cancellation_propagates(tmp_path, monkeypatch):
 )
 def test_unit_cost_shape_and_positive_finite_pydantic_contract(tmp_path, unit_cost):
     with pytest.raises(ValueError):
-        SandboxTrialConfig(
-            sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=unit_cost
-        )
+        SandboxTrialConfig(runtime=sandbox_config(tmp_path), admission_unit_cost=unit_cost)
 
 
 @pytest.mark.parametrize(
@@ -463,8 +523,7 @@ def test_serializable_single_or_multi_box_cost_and_passive_routing(
     tmp_path, backend, platform, tenant, unit_cost, probes
 ):
     cfg = SandboxTrialConfig(
-        sandbox=sandbox_config(tmp_path, backend=backend, platform=platform),
-        harness=HarnessSpec("mini_swe"),
+        runtime=sandbox_config(tmp_path, backend=backend, platform=platform),
         admission_unit_cost=unit_cost,
         quota_tenant=tenant,
     )
@@ -476,9 +535,7 @@ def test_serializable_single_or_multi_box_cost_and_passive_routing(
 
 
 def test_adaptive_config_rejects_multiple_loop_actors_without_changing_default(tmp_path):
-    cfg = SandboxTrialConfig(
-        sandbox=sandbox_config(tmp_path), harness=HarnessSpec("mini_swe"), admission_unit_cost=(2, 6, 1)
-    )
+    cfg = SandboxTrialConfig(runtime=sandbox_config(tmp_path), admission_unit_cost=(2, 6, 1))
     kwargs = dict(
         hf_checkpoint="unused",
         trial_cfg=cfg,
@@ -497,15 +554,16 @@ def test_adaptive_config_rejects_multiple_loop_actors_without_changing_default(t
 def test_credit_cannot_be_spent_after_90_seconds_even_on_same_watermark():
     async def scenario():
         clock = Clock()
-        provider = Provider(clock)
+        provider = Provider(clock, (200, 600, 100))
         provider.stamp = clock.utc()
         gate = AdaptiveConcurrencyGate(260, (2, 6, 1), provider, mono=clock.mono, utc=clock.utc)
         async with occupants(gate) as (entered, releases, _):
-            assert len(entered) == 8
+            # 首步 32 小于 spare=90，留有 58 张未花完的 credit。
+            assert len(entered) == 32
             await clock.advance(91)
             releases[entered[0]].set()
             await settle()
-            assert len(entered) == 8  # The original ninth credit has expired.
+            assert len(entered) == 32  # The leftover credit has expired.
 
     asyncio.run(scenario())
 
@@ -566,9 +624,7 @@ def test_real_loop_waits_for_quota_before_starting_attempt_budget(tmp_path, monk
         BudgetConfig.gates = []
         platform = LifecyclePlatform()
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
-            cfg = BudgetConfig(
-                sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1) if adaptive else None
-            )
+            cfg = BudgetConfig(runtime=base.runtime, admission_unit_cost=(2, 6, 1) if adaptive else None)
             loop, config = rig.build(
                 trial_cfg=cfg,
                 observability=False,
@@ -653,7 +709,7 @@ def test_real_create_429_reaches_gate_and_preserves_original_failed_sample(tmp_p
         BudgetConfig.reader = quota
         BudgetConfig.gates = []
         async with services(tmp_path) as rig, trial_sandbox_config(tmp_path, platform) as base:
-            cfg = BudgetConfig(sandbox=base.sandbox, harness=base.harness, admission_unit_cost=(2, 6, 1))
+            cfg = BudgetConfig(runtime=base.runtime, admission_unit_cost=(2, 6, 1))
             loop, _ = rig.build(trial_cfg=cfg, observability=False, rate_limit_backoff_s=0.01)
             parts = await loop.generate_sample(attempt(sid=888, scenario="normal"))
             assert len(parts) == 1 and parts[0].extra_fields["agent_failure"]["code"] == "RESOURCE_RATE_LIMITED"

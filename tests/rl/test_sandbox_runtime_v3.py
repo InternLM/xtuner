@@ -14,8 +14,9 @@ from mini_agent import HarnessSpec, ModelSettings, SequenceLimits
 from pydantic import ValidationError
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxClient
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import shell_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TaskInput, TrialContext
 
 
@@ -96,13 +97,14 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
         key.write_text("external-key")
         async with platform_server(platform) as url:
             client = make_sandbox_client(
-                SandboxConfig(
+                SandboxRuntimeConfig(
                     backend="opensandbox",
                     platform="hbox",
                     endpoint=url,
                     project="hbox-project",
                     credential_file=str(key),
                     command_mode="native",
+                    harness=HarnessSpec("mini_swe"),
                 ),
                 "attempt-1",
             )
@@ -138,6 +140,201 @@ def test_hbox_opensandbox_lifecycle_files_and_native_commands(tmp_path):
     asyncio.run(scenario())
 
 
+def test_hbox_create_sends_gpfs_read_only_volumes(tmp_path):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxVolume
+
+    async def scenario():
+        creates = []
+
+        async def platform(req):
+            assert req.query["project"] == "hbox-project"
+            assert req.method == "POST" and req.path == "/v1/sandboxes"
+            creates.append(await req.json())
+            return web.json_response({"id": "hbox-vol", "accessToken": "sat"}, status=202)
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            client = HBoxClient(
+                SandboxRuntimeConfig(
+                    platform="hbox",
+                    endpoint=url,
+                    project="hbox-project",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "attempt-1",
+            )
+            try:
+                created = await client.create(
+                    image="swe-image",
+                    ports=(),
+                    resources=ResourceSpec(cpus=2, memory_mb=8192),
+                    ttl=60,
+                    token="execd-token",
+                    op_id="op-vol",
+                    timeout=2,
+                    volumes=(
+                        SandboxVolume(
+                            mount_path="/opt/mini-agent-runtime",
+                            host_path="gpfs://gpfs1/llmrazor-share/runtime",
+                        ),
+                        SandboxVolume(
+                            mount_path="/opt/checkpoints",
+                            host_path="gpfs://gpfs2/models/",
+                            sub_path="checkpoints/2026/",
+                        ),
+                    ),
+                )
+            finally:
+                await client.aclose()
+        assert created == ("hbox-vol", "")
+        assert creates[0]["volumes"] == [
+            {
+                "host": {"path": "gpfs://gpfs1/llmrazor-share/runtime"},
+                "mountPath": "/opt/mini-agent-runtime",
+                "readOnly": True,
+            },
+            {
+                "host": {"path": "gpfs://gpfs2/models/checkpoints/2026"},
+                "mountPath": "/opt/checkpoints",
+                "readOnly": True,
+            },
+        ]
+        assert all("subPath" not in volume for volume in creates[0]["volumes"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("host_path", "sub_path", "match"),
+    [
+        ("@project", None, "gpfs://"),
+        ("/mnt/shared-storage-user/zhaopenghao/runtime", None, "gpfs://"),
+        ("gpfs://gpfs1/runtime", "../escape", "sub_path"),
+        ("gpfs://gpfs1/runtime", "/absolute", "sub_path"),
+    ],
+)
+def test_hbox_create_rejects_unsupported_volumes(tmp_path, host_path, sub_path, match):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxVolume
+
+    async def scenario():
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        client = HBoxClient(
+            SandboxRuntimeConfig(
+                platform="hbox",
+                endpoint="http://127.0.0.1:9",
+                project="hbox-project",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            ),
+            "attempt-1",
+        )
+        try:
+            with pytest.raises(ValueError, match=match):
+                await client.create(
+                    image="swe-image",
+                    ports=(),
+                    resources=ResourceSpec(cpus=2, memory_mb=8192),
+                    ttl=60,
+                    token="execd-token",
+                    op_id="op-bad-volume",
+                    timeout=2,
+                    volumes=(SandboxVolume(mount_path="/opt/runtime", host_path=host_path, sub_path=sub_path),),
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_hbox_runtime_acquires_harness_mount_and_checks_it(tmp_path):
+    from mini_agent import MountInstall
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        creates, commands, deleted = [], [], []
+
+        async def platform(req):
+            if "/proxy/" in req.path:
+                assert req.headers["X-Sandbox-Access-Token"] == "sat"
+            if req.path == "/v1/sandboxes":
+                creates.append(await req.json())
+                return web.json_response(
+                    {"id": "hbox-mount", "status": {"state": "Pending"}, "accessToken": "sat"}, status=202
+                )
+            if req.method == "DELETE":
+                deleted.append("hbox-mount")
+                return web.Response(status=204)
+            if req.path == "/v1/sandboxes/hbox-mount":
+                return web.Response(status=404) if deleted else web.json_response({"status": {"state": "Running"}})
+            if req.path.endswith("/ping"):
+                return web.json_response({"ok": True})
+            if req.path.endswith("/command"):
+                commands.append(await req.json())
+                return web.Response(
+                    text="\n".join(
+                        json.dumps(event)
+                        for event in (
+                            {"type": "stdout", "text": ""},
+                            {"type": "execution_complete"},
+                        )
+                    )
+                )
+            raise AssertionError(req.path)
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        harness = HarnessSpec(
+            "mini_swe",
+            install=(
+                MountInstall(
+                    mount_path="/opt/mini-agent-runtime",
+                    source="gpfs://gpfs1/llmrazor-share/runtime",
+                    read_only=True,
+                    check_path="/opt/mini-agent-runtime/pr.md",
+                ),
+            ),
+        )
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                SandboxRuntimeConfig(
+                    platform="hbox",
+                    endpoint=url,
+                    project="hbox-project",
+                    credential_file=str(key),
+                    harness=harness,
+                    tool_env={},
+                ),
+                context(tmp_path, attempt=3, cleanup=2),
+                ResourceSpec(cpus=2, memory_mb=8192),
+            ) as runtime:
+                handle = await runtime.acquire("main", image="swe-image", include_harness_mounts=True)
+                assert isinstance(handle, ResourceHandle)
+                assert await runtime.install_harness(handle, stage="before_agent") is None
+        assert deleted == ["hbox-mount"]
+        assert creates[0]["volumes"] == [
+            {
+                "host": {"path": "gpfs://gpfs1/llmrazor-share/runtime"},
+                "mountPath": "/opt/mini-agent-runtime",
+                "readOnly": True,
+            }
+        ]
+        assert commands == [
+            {
+                "command": "test -e /opt/mini-agent-runtime/pr.md",
+                "cwd": "/",
+                "timeout": 30000,
+            }
+        ]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("sat_present", [False, True])
 def test_hbox_failed_or_missing_sat_keeps_known_id_for_cleanup(tmp_path, sat_present):
     from mini_agent import Failure
@@ -161,13 +358,18 @@ def test_hbox_failed_or_missing_sat_keeps_known_id_for_cleanup(tmp_path, sat_pre
         key.write_text("external-key")
         async with platform_server(platform) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path, attempt=2, cleanup=2),
-                sandbox_cfg=SandboxConfig(platform="hbox", endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(cpus=2, memory_mb=8192),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+                SandboxRuntimeConfig(
+                    platform="hbox",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ),
+                context(tmp_path, attempt=2, cleanup=2),
+                ResourceSpec(cpus=2, memory_mb=8192),
             ) as runtime:
                 result = await runtime.acquire("main", image="swe-image")
                 assert isinstance(result, Failure)
@@ -200,16 +402,19 @@ def test_create_rejection_is_distinct_from_unknown_creation_in_cleanup(tmp_path,
         key.write_text("external-test-key")
         observation = Observation(tmp_path / "observability", {"run_id": "runtime", "session_id": "attempt-1"})
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            )
             with TrialObservation(observation) as attempt:
                 async with SandboxRuntime(
-                    ctx=context(tmp_path),
-                    sandbox_cfg=cfg,
-                    default_resources=ResourceSpec(cpus=1, memory_mb=64),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    cfg.model_copy(
+                        update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                    ),
+                    context(tmp_path),
+                    ResourceSpec(cpus=1, memory_mb=64),
                 ) as runtime:
                     result = await runtime.acquire("main", image="test")
                     assert isinstance(result, Failure)
@@ -245,7 +450,13 @@ def test_platform_rpc_and_native_logs_use_requested_deadline(tmp_path):
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             client = OpenSandboxClient(
-                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "rpc-budget"
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "rpc-budget",
             )
             try:
                 handle = ResourceHandle("main", "test-id", token="exec-token")
@@ -293,13 +504,18 @@ def test_malformed_readiness_is_failure_and_known_resource_is_deleted(tmp_path, 
         key.write_text("external-key")
         async with platform_server(platform) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path, attempt=2, cleanup=2),
-                sandbox_cfg=SandboxConfig(backend=backend, endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+                SandboxRuntimeConfig(
+                    backend=backend,
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ),
+                context(tmp_path, attempt=2, cleanup=2),
+                ResourceSpec(),
             ) as runtime:
                 result = await runtime.acquire("main", image="test-image")
                 assert isinstance(result, Failure) and result.code == "SANDBOX_RESPONSE_INVALID"
@@ -327,15 +543,18 @@ def test_acquire_is_owned_once_and_deletion_is_confirmed(tmp_path):
         key = tmp_path / "platform-key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
-            async with SandboxRuntime(
-                ctx=context(tmp_path),
-                sandbox_cfg=cfg,
-                default_resources=ResourceSpec(cpus=2, memory_mb=4096),
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
                 harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+            )
+            async with SandboxRuntime(
+                cfg.model_copy(
+                    update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                ),
+                context(tmp_path),
+                ResourceSpec(cpus=2, memory_mb=4096),
             ) as sb:
                 one = await sb.acquire("main", image="native-image", resources=ResourceSpec(memory_mb=8192))
                 two = await sb.acquire("main", image="native-image", resources=ResourceSpec(memory_mb=8192))
@@ -368,7 +587,13 @@ def test_gateway_malformed_operation_response_is_explicit_failure(tmp_path, phas
         key.write_text("external-key")
         async with platform_server(platform) as url:
             client = EnvGatewayClient(
-                SandboxConfig(backend="env_gateway", endpoint=url, project="test", credential_file=str(key))
+                SandboxRuntimeConfig(
+                    backend="env_gateway",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
             )
             handle = ResourceHandle("main", "known", url=url + "/env?token=public-test")
             try:
@@ -417,13 +642,17 @@ def test_verify_retains_partial_artifacts_when_later_download_fails(tmp_path, fa
         async with platform_server(sandbox_api) as url:
             with observation.activate(role="trial"):
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, attempt=5, verifier=5, request=2),
-                    sandbox_cfg=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                        max_turns=1,
+                        tool_user=None,
+                        tool_env={},
+                    ),
+                    context(tmp_path, attempt=5, verifier=5, request=2),
+                    ResourceSpec(),
                 ) as runtime:
                     resource = await runtime.acquire("main", image="test")
                     owner = asyncio.create_task(
@@ -484,17 +713,20 @@ def test_cancel_during_create_retains_late_id_through_repeated_cancel(tmp_path):
         key = tmp_path / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            )
 
             async def attempt():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, cleanup=2, create_rpc=1),
-                    sandbox_cfg=cfg,
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    cfg.model_copy(
+                        update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                    ),
+                    context(tmp_path, cleanup=2, create_rpc=1),
+                    ResourceSpec(),
                 ) as sb:
                     await sb.acquire("main", image="test")
 
@@ -540,7 +772,13 @@ def test_platform_exec_requires_completion_and_preserves_a_real_nonzero_exit(tmp
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             client = OpenSandboxClient(
-                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "attempt-1",
             )
             try:
                 partial = await client.exec(
@@ -570,15 +808,18 @@ def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(t
         key.write_text("external-test-key")
         workspace = str(tmp_path / "workspace")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
-            async with SandboxRuntime(
-                ctx=context(tmp_path, attempt=5, verifier=5, request=1),
-                sandbox_cfg=cfg,
-                default_resources=ResourceSpec(),
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
                 harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+            )
+            async with SandboxRuntime(
+                cfg.model_copy(
+                    update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                ),
+                context(tmp_path, attempt=5, verifier=5, request=1),
+                ResourceSpec(),
             ) as sb:
                 main = await sb.acquire("main", image="test")
                 ws = await sb.prepare(
@@ -629,8 +870,9 @@ def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier
         private.write_text("raise AssertionError('must not run')")
         async with platform_server(platform) as url:
             cfg = SandboxTrialConfig(
-                sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                harness=HarnessSpec("mini_swe"),
+                runtime=SandboxRuntimeConfig(
+                    endpoint=url, project="test", credential_file=str(key), harness=HarnessSpec("mini_swe")
+                ),
                 decode_grade=decode,
             )
             task = TaskInput(
@@ -683,8 +925,9 @@ def test_http_429_remains_visible_after_setup_failure_and_cleanup(tmp_path):
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             cfg = SandboxTrialConfig(
-                sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                harness=HarnessSpec("mini_swe"),
+                runtime=SandboxRuntimeConfig(
+                    endpoint=url, project="test", credential_file=str(key), harness=HarnessSpec("mini_swe")
+                ),
                 decode_grade=lambda *_: 1,
             )
             task = TaskInput(
@@ -742,7 +985,13 @@ def test_gateway_preserves_query_token_and_does_not_treat_service_failure_as_mis
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             client = make_sandbox_client(
-                SandboxConfig(backend="env_gateway", endpoint=url, project="test", credential_file=str(key)),
+                SandboxRuntimeConfig(
+                    backend="env_gateway",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
                 "attempt-1",
             )
             try:
@@ -815,15 +1064,19 @@ def test_native_command_ids_need_no_pid_files_and_missing_exit_is_a_failure(tmp_
         key = folder / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key), command_mode="native")
-            async with SandboxRuntime(
-                ctx=context(folder),
-                sandbox_cfg=cfg,
-                default_resources=ResourceSpec(),
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                command_mode="native",
                 harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+            )
+            async with SandboxRuntime(
+                cfg.model_copy(
+                    update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                ),
+                context(folder),
+                ResourceSpec(),
             ) as sb:
                 main = await sb.acquire("main", image="test")
                 evidence = await sb.verify(main, command=cmd("true"), outputs=[])
@@ -882,7 +1135,13 @@ def test_upload_uses_permission_digits_and_roundtrips_binary_content(tmp_path):
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             client = OpenSandboxClient(
-                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "attempt-1",
             )
             handle = ResourceHandle("main", "owned-main", token="exec-token")
             try:
@@ -940,17 +1199,21 @@ def test_native_cancel_during_launch_waits_for_id_and_terminal_without_relaunch(
         key = tmp_path / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key), command_mode="native")
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                command_mode="native",
+                harness=HarnessSpec("mini_swe"),
+            )
 
             async def attempt():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, verifier=0.1 if stop == "timeout" else 300, request=1),
-                    sandbox_cfg=cfg,
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    cfg.model_copy(
+                        update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                    ),
+                    context(tmp_path, verifier=0.1 if stop == "timeout" else 300, request=1),
+                    ResourceSpec(),
                 ) as sb:
                     main = await sb.acquire("main", image="test")
                     outcome = await sb.verify(main, command=cmd("sleep", "60"), outputs=[])
@@ -1007,15 +1270,18 @@ def test_cleanup_deletes_resources_in_parallel_under_one_budget(tmp_path):
         key = tmp_path / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
-            async with SandboxRuntime(
-                ctx=context(tmp_path, cleanup=0.17),
-                sandbox_cfg=cfg,
-                default_resources=ResourceSpec(),
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
                 harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+            )
+            async with SandboxRuntime(
+                cfg.model_copy(
+                    update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                ),
+                context(tmp_path, cleanup=0.17),
+                ResourceSpec(),
             ) as sb:
                 await sb.acquire("one", image="test")
                 await sb.acquire("two", image="test")
@@ -1044,17 +1310,20 @@ def test_cleanup_budget_includes_pending_create_handoff_and_records_unconfirmed_
         key = tmp_path / "key"
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key))
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            )
 
             async def attempt():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, cleanup=0.2, create_rpc=1),
-                    sandbox_cfg=cfg,
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    cfg.model_copy(
+                        update={"harness": HarnessSpec("mini_swe"), "max_turns": 1, "tool_user": None, "tool_env": {}}
+                    ),
+                    context(tmp_path, cleanup=0.2, create_rpc=1),
+                    ResourceSpec(),
                 ) as sb:
                     await sb.acquire("main", image="test")
 
@@ -1125,15 +1394,18 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
         async with platform_server(platform) as url:
             with observation.activate():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, verifier=1, read_recovery=300, cleanup=0.5),
-                    sandbox_cfg=SandboxConfig(
-                        endpoint=url, project="test", credential_file=str(key), command_mode="native"
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        command_mode="native",
+                        harness=HarnessSpec("mini_swe"),
+                        max_turns=1,
+                        tool_user=None,
+                        tool_env={},
                     ),
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    context(tmp_path, verifier=1, read_recovery=300, cleanup=0.5),
+                    ResourceSpec(),
                 ) as sb:
                     main = await sb.acquire("main", image="test")
                     started = monotonic()
@@ -1216,15 +1488,18 @@ def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_
         async with platform_server(platform) as url:
             with observation.activate():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, verifier=0.8, read_recovery=300, cleanup=1),
-                    sandbox_cfg=SandboxConfig(
-                        endpoint=url, project="test", credential_file=str(key), command_mode="native"
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        command_mode="native",
+                        harness=HarnessSpec("mini_swe"),
+                        max_turns=1,
+                        tool_user=None,
+                        tool_env={},
                     ),
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    context(tmp_path, verifier=0.8, read_recovery=300, cleanup=1),
+                    ResourceSpec(),
                 ) as sb:
                     resource = await sb.acquire("task-server", image="service-image")
                     endpoint = await sb.start_service(resource, command=cmd("service"), port=9111, ready=["ready"])
@@ -1268,7 +1543,13 @@ def test_native_interrupt_uses_execd_delete_command_contract(tmp_path):
         key.write_text("external-test-key")
         async with platform_server(platform) as url:
             client = OpenSandboxClient(
-                SandboxConfig(endpoint=url, project="test", credential_file=str(key)), "attempt-1"
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                "attempt-1",
             )
             try:
                 commands = OpenSandboxCommands(client, ResourceHandle("main", "owned-main", token="exec-token"), 1)
@@ -1330,15 +1611,18 @@ def test_known_job_exit_survives_later_output_read_failure(tmp_path, command_mod
         async with platform_server(platform) as url:
             with observation.activate():
                 async with SandboxRuntime(
-                    ctx=context(tmp_path, verifier=3),
-                    sandbox_cfg=SandboxConfig(
-                        endpoint=url, project="test", credential_file=str(key), command_mode=command_mode
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        command_mode=command_mode,
+                        harness=HarnessSpec("mini_swe"),
+                        max_turns=1,
+                        tool_user=None,
+                        tool_env={},
                     ),
-                    default_resources=ResourceSpec(),
-                    harness=HarnessSpec("mini_swe"),
-                    max_turns=1,
-                    tool_user=None,
-                    tool_env={},
+                    context(tmp_path, verifier=3),
+                    ResourceSpec(),
                 ) as sb:
                     resource = await sb.acquire("main", image="test")
                     result = await sb.verify(resource, command=cmd("bash", "-c", "exit 7"), outputs=["missing.txt"])
@@ -1370,7 +1654,13 @@ def test_dbox_create_sends_runtime_class(tmp_path, override, expected):
         key.write_text("external-key")
         options = {"runtime_class_name": override} if override is not None else {}
         async with platform_server(provider) as url:
-            cfg = SandboxConfig(endpoint=url, project="test", credential_file=str(key), **options)
+            cfg = SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                **options,
+                harness=HarnessSpec("mini_swe"),
+            )
             client = OpenSandboxClient(cfg, "attempt-1")
             try:
                 result = await client.create(
@@ -1394,7 +1684,13 @@ def test_dbox_create_sends_runtime_class(tmp_path, override, expected):
 
 def test_sandbox_config_rejects_unknown_runtime_class():
     with pytest.raises(ValidationError, match="runtime_class_name"):
-        SandboxConfig(endpoint="http://unused", project="test", credential_file="unused", runtime_class_name="unknown")
+        SandboxRuntimeConfig(
+            endpoint="http://unused",
+            project="test",
+            credential_file="unused",
+            runtime_class_name="unknown",
+            harness=HarnessSpec("mini_swe"),
+        )
 
 
 @pytest.mark.parametrize("platform", ["dbox", "hbox"])
@@ -1423,13 +1719,18 @@ def test_create_time_network_policy_and_ready_budget(tmp_path, platform, status)
         key.write_text("external-key")
         async with platform_server(provider) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path, attempt=3, ready=0.03, cleanup=1),
-                sandbox_cfg=SandboxConfig(platform=platform, endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(cpus=2, memory_mb=8192),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+                SandboxRuntimeConfig(
+                    platform=platform,
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                ),
+                context(tmp_path, attempt=3, ready=0.03, cleanup=1),
+                ResourceSpec(cpus=2, memory_mb=8192),
             ) as rt:
                 result = await rt.acquire(
                     "solver",
@@ -1472,6 +1773,50 @@ def test_create_time_network_policy_and_ready_budget(tmp_path, platform, status)
     asyncio.run(scenario())
 
 
+def test_env_gateway_acquire_returns_handle_after_create_and_wait_ready(tmp_path):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        creates, deleted = [], []
+
+        async def platform(req):
+            if req.method == "POST" and req.path == "/envs":
+                creates.append(await req.json())
+                return web.json_response({"env": {"env_id": "gw-main", "url": f"{url}/gw-main?token=gw-token"}})
+            if req.method == "GET" and req.path == "/envs/gw-main":
+                return web.json_response({"status": "ready"})
+            if req.method == "GET" and req.path == "/gw-main/health":
+                assert req.query["token"] == "gw-token"
+                return web.json_response({"ok": True})
+            if req.method == "DELETE" and req.path == "/envs/gw-main":
+                deleted.append("gw-main")
+                return web.json_response({"ok": True})
+            raise AssertionError(f"{req.method} {req.path}")
+
+        key = tmp_path / "key"
+        key.write_text("external-key")
+        async with platform_server(platform) as url:
+            async with SandboxRuntime(
+                SandboxRuntimeConfig(
+                    backend="env_gateway",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                ),
+                context(tmp_path),
+                ResourceSpec(cpus=1),
+            ) as rt:
+                handle = await rt.acquire("main", image="lean")
+                assert isinstance(handle, ResourceHandle)
+                assert handle.id == "gw-main" and handle.url.endswith("/gw-main?token=gw-token")
+        assert len(creates) == 1
+        assert deleted == ["gw-main"]
+        assert json.loads((tmp_path / "cleanup.json").read_text())["remaining_ids"] == []
+
+    asyncio.run(scenario())
+
+
 def test_unsupported_policy_backend_fails_without_a_post(tmp_path):
     async def scenario():
         calls = []
@@ -1484,15 +1829,18 @@ def test_unsupported_policy_backend_fails_without_a_post(tmp_path):
         key.write_text("external-key")
         async with platform_server(provider) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path),
-                sandbox_cfg=SandboxConfig(
-                    backend="env_gateway", endpoint=url, project="test", credential_file=str(key)
+                SandboxRuntimeConfig(
+                    backend="env_gateway",
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
                 ),
-                default_resources=ResourceSpec(cpus=1),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
+                context(tmp_path),
+                ResourceSpec(cpus=1),
             ) as rt:
                 with pytest.raises(ValueError, match="create-time network policy"):
                     await rt.acquire("judge", image="lean", network_policy={"default_action": "deny", "egress": []})
@@ -1556,11 +1904,16 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_opt
     key.write_text("external-key")
     async with platform_server(platform) as url:
         cfg = SandboxTrialConfig(
-            sandbox=SandboxConfig(endpoint=url, project="test", credential_file=str(key), command_mode="native"),
-            harness=HarnessSpec("mini_swe"),
+            runtime=SandboxRuntimeConfig(
+                endpoint=url,
+                project="test",
+                credential_file=str(key),
+                command_mode="native",
+                harness=HarnessSpec("mini_swe"),
+                require_clean_exit=strict,
+                **config_options,
+            ),
             decode_grade=decode,
-            require_clean_exit=strict,
-            **config_options,
         )
         task = TaskInput.from_dict(json.loads(json.dumps(TaskInput(("test", "named"), "solve", data).to_dict())))
         ctx = TrialContext(
@@ -1730,14 +2083,18 @@ def test_explicit_release_receives_late_id_and_stops_only_readiness(tmp_path):
         key.write_text("external-key")
         async with platform_server(provider) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path, cleanup=1, create_rpc=1),
-                sandbox_cfg=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
-                require_clean_exit=True,
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                    require_clean_exit=True,
+                ),
+                context(tmp_path, cleanup=1, create_rpc=1),
+                ResourceSpec(),
             ) as rt:
                 acquisition = asyncio.create_task(rt.acquire("solver", image="lean"))
                 await started.wait()
@@ -1793,14 +2150,18 @@ def test_strict_exit_uses_cleanup_evidence_without_claiming_ttl_as_deletion(tmp_
         key.write_text("external-key")
         async with platform_server(provider) as url:
             rt = SandboxRuntime(
-                ctx=context(tmp_path, cleanup=0.03, sandbox_ttl=60),
-                sandbox_cfg=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(),
-                harness=HarnessSpec("mini_swe"),
-                max_turns=1,
-                tool_user=None,
-                tool_env={},
-                require_clean_exit=strict,
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                    require_clean_exit=strict,
+                ),
+                context(tmp_path, cleanup=0.03, sandbox_ttl=60),
+                ResourceSpec(),
             )
 
             async def execute():
@@ -1867,10 +2228,13 @@ def test_documented_named_task_and_custom_build(tmp_path, split):
         external = NamedSandboxPlatform()
         async with platform_server(external) as url:
             cfg = CheckConfig(
-                sandbox=SandboxConfig(
-                    endpoint=url, project="test", credential_file=str(tmp_path / "key"), command_mode="native"
-                ),
-                harness=HarnessSpec("mini_swe"),
+                runtime=SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(tmp_path / "key"),
+                    command_mode="native",
+                    harness=HarnessSpec("mini_swe"),
+                )
             )
             custom_task = TaskInput.from_dict(
                 {"key": ["example", "check"], "instruction": "", "data": {"image": "same-digest"}}
@@ -2015,13 +2379,17 @@ esac
         key.write_text("test")
         async with platform_server(platform) as url:
             async with SandboxRuntime(
-                ctx=context(tmp_path, request=3),
-                sandbox_cfg=SandboxConfig(endpoint=url, project="test", credential_file=str(key)),
-                default_resources=ResourceSpec(),
-                harness=HarnessSpec("claude_code"),
-                max_turns=1,
-                tool_user="agent-tools",
-                tool_env={},
+                SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("claude_code"),
+                    max_turns=1,
+                    tool_user="agent-tools",
+                    tool_env={},
+                ),
+                context(tmp_path, request=3),
+                ResourceSpec(),
             ) as runtime:
                 owned = await runtime.acquire("main", image="platform-image")
                 outcome = await runtime.run_agent(PreparedWorkspace(owned, str(workspace)), "test")
@@ -2049,9 +2417,13 @@ def test_sandbox_trial_rejects_invalid_worker_body_limit(tmp_path, invalid):
 
     with pytest.raises(ValidationError, match="bridge_max_body_bytes"):
         SandboxTrialConfig(
-            sandbox=SandboxConfig(endpoint="http://127.0.0.1", project="test", credential_file=str(tmp_path / "key")),
-            harness=HarnessSpec("mini_swe"),
-            bridge_max_body_bytes=invalid,
+            runtime=SandboxRuntimeConfig(
+                endpoint="http://127.0.0.1",
+                project="test",
+                credential_file=str(tmp_path / "key"),
+                harness=HarnessSpec("mini_swe"),
+                bridge_max_body_bytes=invalid,
+            )
         )
 
 
@@ -2098,3 +2470,10 @@ def test_task_documentation_entry_links_resolve_to_the_shared_contract():
         for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
             if not re.match(r"https?:|#", link):
                 assert (path.parent / link.split("#")[0]).exists(), (relative, link)
+
+
+def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
+    # TB 的 terminalbench-seta 镜像在 /usr/local/bin/env 放了不转发 argv 的包装脚本，
+    # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
+    command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
+    assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"

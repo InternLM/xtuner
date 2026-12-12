@@ -5,7 +5,7 @@ from mini_agent import HarnessSpec, SequenceLimits
 
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.agent_loop_manager import TaskSpecConfig
 from xtuner.v1.rl.agent_loop_manager.disagg_agent_loop_manager import DisaggTaskSpecConfig
@@ -20,8 +20,12 @@ def test_task_rejects_expired_sandbox_rerollout_before_starting_resources(tmp_pa
     loop = TrialAgentLoopConfig(
         hf_checkpoint="unused",
         trial_cfg=SandboxTrialConfig(
-            sandbox=SandboxConfig(endpoint="http://unused", project="test", credential_file="unused"),
-            harness=HarnessSpec("mini_swe"),
+            runtime=SandboxRuntimeConfig(
+                endpoint="http://unused",
+                project="test",
+                credential_file="unused",
+                harness=HarnessSpec("mini_swe"),
+            )
         ),
         model_name="test",
         model_url="http://unused",

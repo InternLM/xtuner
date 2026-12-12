@@ -25,7 +25,7 @@ from test_session_finish_integration import (  # noqa: F401
 )
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TaskInput, TrialContext
 
 
@@ -129,18 +129,22 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
                         controller,
                     )
                     async with SandboxRuntime(
-                        ctx=ctx,
-                        sandbox_cfg=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-                        default_resources=ResourceSpec(),
-                        harness=HarnessSpec(
-                            "mini_swe",
-                            python=isolated_worker_python,
-                            options={"prompt_profile": "mini"},
-                            env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
+                        SandboxRuntimeConfig(
+                            endpoint=endpoint,
+                            project="test",
+                            credential_file=str(key),
+                            harness=HarnessSpec(
+                                "mini_swe",
+                                python=isolated_worker_python,
+                                options={"prompt_profile": "mini"},
+                                env={"PYTHONPATH": str(Path(__file__).resolve().parents[2] / "plugins")},
+                            ),
+                            max_turns=1,
+                            tool_user=None,
+                            tool_env={},
                         ),
-                        max_turns=1,
-                        tool_user=None,
-                        tool_env={},
+                        ctx,
+                        ResourceSpec(),
                     ) as runtime:
                         resource = await runtime.acquire("main", image="external-test-image")
                         prepared = await runtime.prepare(resource, workspace=str(workspace), setup=None)

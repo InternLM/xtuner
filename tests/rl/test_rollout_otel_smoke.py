@@ -20,7 +20,13 @@ from test_session_finish_integration import controller_for, cpu_ray_and_tokenize
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RESULT_DIR, TASK_DIR, WORKSPACE, SandboxConfig, cmd
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
+    RESULT_DIR,
+    TASK_DIR,
+    WORKSPACE,
+    SandboxRuntimeConfig,
+    cmd,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInput
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.observability import Observation, read_report
@@ -282,12 +288,16 @@ def test_real_ray_rollout_otlp(cpu_ray_and_tokenizer, isolated_worker_python, tm
                     hf_checkpoint=cpu_ray_and_tokenizer,
                     cpu_resources=CPUResourcesConfig(num_cpus_per_worker=0.5),
                     trial_cfg=SandboxTrialConfig(
-                        sandbox=SandboxConfig(endpoint=endpoint, project="test", credential_file=str(key)),
-                        harness=HarnessSpec(
-                            "mini_swe", python=isolated_worker_python, options={"prompt_profile": "mini"}
+                        runtime=SandboxRuntimeConfig(
+                            endpoint=endpoint,
+                            project="test",
+                            credential_file=str(key),
+                            harness=HarnessSpec(
+                                "mini_swe", python=isolated_worker_python, options={"prompt_profile": "mini"}
+                            ),
+                            require_clean_exit=True,
                         ),
                         decode_grade=grade,
-                        require_clean_exit=True,
                     ),
                     model_name="smoke",
                     model_url=router.url,

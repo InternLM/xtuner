@@ -25,6 +25,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`，已有生成后的上下文触顶映射为 `ContextLimit`。
 - 模型错误锁存为 `Failure`，不重放请求。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
+- **空闲看门狗**：`HarnessLimits.idle_seconds`（默认 900s，`None`/`<=0` 关闭）只在**没有**在途模型请求时计时；请求在途（RequestGate 排队、跨权重更新暂停、长 GPU 推理）期间计时完全冻结。静默超时取消 Harness 并等进程树完整收割，确认干净时返回 `AGENT_IDLE_TIMEOUT`，收割失败仍返回 `AGENT_STOP_UNCONFIRMED`；空闲取消会 `uncancel()` 自身计数，收割期间到达的外部取消/外层超时继续传播，不会被吞成空闲超时。
 - 内置Harness继续使用mini_swe、claude_code、codex、opencode四个短名称。外部Harness配置使用 `HarnessSpec(module="my_package.harness:MyHarnessConfig", options={...})`；worker从所选runtime导入配置类，用options构造配置，再调用 `build()` 得到 `HarnessAdapter`。只写模块名时默认查找该模块的 `HarnessConfig` 类。外部模块和依赖应随runtime安装；worker通过`-I`运行，不能靠任务目录或PYTHONPATH注入。导入、配置和build错误保留fatal诊断，不回退到其他Harness。
 - 外部配置类可使用标准库dataclass或自行携带Pydantic；`build()`返回实现`prepare(options, ctx)`与`interpret(proc, ctx)`的`HarnessAdapter`。构造参数由配置类校验，prepare仍收到原options以保持现有适配接口。标准 `HarnessContext` 提供桥接地址、隔离 HOME 和可选工具用户降权。
 
@@ -32,12 +33,26 @@ worker主流程为读取请求、检查工具环境、打开Bridge、执行Harne
 
 部署的worker、mini-swe控制子进程和工具降权包装器均通过独立解释器加`-I`启动。`WorkerRequest.tool_env`是宿主在注入控制变量前取得的完整题目环境；普通与降权工具都只使用该基线加工具配置，不继承SDK的私有HOME、PYTHONPATH或凭据。直接调用worker的CLI也须显式提供其题目环境。工具输出持续排空，只保留有界UTF-8头尾；截断不修改命令退出码。
 
+- Claude Code 固定注入 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`：2.1.119/2.1.337 在后台任务存活时会拒绝退出（即使已吐最终答复或撞 `--max-turns`），禁用后 `BASH_*_TIMEOUT_MS` 恢复为真正的杀进程超时。
 - Claude Code 使用 Anthropic Messages；OpenCode 使用 Chat Completions；Codex 使用 Responses。桥接只在完整上游响应提交后发送生成内容。Anthropic 流式等待期间发送 ping，已开始的流用 error event 交付上游失败。连接中断不会重放生成。Responses 的普通文本、函数调用和连续轮次映射至 Chat，未支持的服务端工具明确失败。
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
 - mini-swe 控制进程在私有工作目录启动，避免题目目录中的同名包（如 `requests`）遮蔽其 SDK 依赖；工具命令仍由原生环境在题目 workspace 执行。
 - 配置 `tool_user` 后使用 worker 自带 Python 设置 `no_new_privs`、切换用户并启动工具，首轮模型调用前检查身份和工作区可写。CLI 的公开配置置于该用户可读的独立 HOME；模型密钥与 worker 控制文件保留在 `/private`。
 
 worker 成功输出只证明沙箱内执行已收口；模型会话结算、私有验证器投放、真实任务评分和资源删除由宿主 Runtime 负责。
+
+## 运行时投递与安装
+
+`HarnessSpec.install` 取代旧的 `runtime_archive`/`runtime_dir` 字段，统一描述"沙箱里放什么、怎么放、什么时候放"。`install_stage` 只允许 `before_agent`（默认，进入 Agent 前）和 `before_prepare`（题目 prepare 前，SWE-bench 类任务需要先拿到 guest 运行时）：
+
+| 安装步骤         | 行为                                                                                          | 典型用途                                        |
+| ---------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `MountInstall`   | 声明一个只读卷（默认 `@project` AFS），仅 Agent box 挂载                                      | 已发布的 Python 依赖底座；`check_path` 探测缺卷 |
+| `ArchiveInstall` | 把宿主 tar/tar.gz 上传到主容器并解包，默认世界可读                                            | 未发布的自包含 runtime、guest 逻辑包            |
+| `FileInstall`    | 上传单个宿主文件并设置 `mode`                                                                 | hook 脚本、单个 `.pth`                          |
+| `CommandInstall` | 在容器内执行 argv（`files` 可预置输入），`check_argv` 先探测，`requires_network` 标记联网步骤 | 离线安装探测（如 `claude` preinstalled 回退）   |
+
+投递约定：只读底座卷（`base_py_deps`）只含 CPython 3.12、第三方依赖和指向插件目录的 `mini_agent_plugin.pth`；约 60 KB 的 `plugins/mini_agent` 每次 attempt 通过 `ArchiveInstall` 上传到 `/opt/mini-agent-plugin`，保持 `root:root` 并 `chmod -R a+rX`，不使用 777 或运行时改属主。Compose 任务只有 agent 服务挂载宿主卷（`include_harness_mounts=(service == agent_name)`），文件/归档安装经 `ComposeAwareClient` 两跳落到 `main` 服务；预装缺失、离线安装不支持分别以 `HARNESS_PREINSTALLED_MISSING`、`HARNESS_OFFLINE_INSTALL_UNSUPPORTED` fail-fast。
 
 ## 协议契约与回归
 
@@ -48,6 +63,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 | 公开入口                      | 行为测试                                                                                                                       |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布     |
+| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭               |
 | Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、完整回复和计数隔离                                              |
 | 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障 |
 

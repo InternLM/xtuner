@@ -40,7 +40,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     RESULT_DIR,
     PreparedWorkspace,
     ResourceHandle,
-    SandboxConfig,
+    SandboxRuntimeConfig,
     WorkerCrashError,
     cmd,
 )
@@ -169,13 +169,13 @@ async def sandbox_config(tmp_path, platform, *, native=False, harness=None):
     key.write_text("credential-not-for-logs")
     async with platform_server(platform) as endpoint:
         yield ScenarioConfig(
-            sandbox=SandboxConfig(
+            runtime=SandboxRuntimeConfig(
                 endpoint=endpoint,
                 project="test",
                 credential_file=str(key),
                 command_mode="native" if native else "detached",
+                harness=harness or HarnessSpec("mini_swe"),
             ),
-            harness=harness or HarnessSpec("mini_swe"),
         )
 
 
@@ -493,9 +493,7 @@ def test_private_verifier_waits_for_tools_and_model_receipts(
                 tmp_path, provider, native=True, harness=HarnessSpec("mini_swe", python=isolated_worker_python)
             ) as scenario_cfg,
         ):
-            cfg = SandboxTrialConfig(
-                sandbox=scenario_cfg.sandbox, harness=scenario_cfg.harness, decode_grade=lambda *_: 1
-            )
+            cfg = SandboxTrialConfig(runtime=scenario_cfg.runtime, decode_grade=lambda *_: 1)
             pending = asyncio.create_task(probe("original pending model request"))
             try:
                 await asyncio.wait_for(arrived.wait(), 5)
@@ -1156,7 +1154,9 @@ def test_legacy_worker_crash_switch_does_not_expand_to_other_failures(
         platform = SandboxPlatform(tmp_path / "platform")
         harness = HarnessSpec("fixture_missing_harness", python=isolated_worker_python) if fault == "worker" else None
         async with services(tmp_path) as rig, sandbox_config(tmp_path, platform, harness=harness) as cfg:
-            cfg.fail_fast_on_worker_crash = True
+            cfg = cfg.model_copy(
+                update={"runtime": cfg.runtime.model_copy(update={"fail_fast_on_worker_crash": True})}
+            )
             loop, _ = rig.build(trial_cfg=cfg, fail_fast=False, observability=False)
             if fault == "cleanup":
                 disk_fault(

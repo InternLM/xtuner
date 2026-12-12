@@ -276,6 +276,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     ctx.session_id,
                     request_ids,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
+                    require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
                 )
                 if isinstance(result, tuple):

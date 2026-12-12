@@ -4,9 +4,10 @@ import asyncio
 
 import httpx
 import pytest
+from mini_agent import HarnessSpec
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import make_sandbox_client
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle, SandboxConfig
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle, SandboxRuntimeConfig
 
 
 @pytest.mark.parametrize(
@@ -25,11 +26,12 @@ def test_service_address_keeps_business_and_control_protocols_separate(tmp_path,
         key = tmp_path / "key"
         key.write_text("external-key")
         client = make_sandbox_client(
-            SandboxConfig(
+            SandboxRuntimeConfig(
                 platform=platform,
                 endpoint="https://control.example/brainbox",
                 project="test",
                 credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
             ),
             "service-test",
         )
