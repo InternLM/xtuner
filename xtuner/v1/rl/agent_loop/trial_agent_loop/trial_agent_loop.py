@@ -35,7 +35,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     TrialTerminal,
     resolve_task_budgets,
 )
-from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.judger import Judger, RemoteJudger
 from xtuner.v1.rl.observability import (
     Observation,
     current_observation,
@@ -182,6 +182,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 ),
                 rollout_ctl=self.rollout_ctl,
                 fail_fast=self.config.fail_fast,
+                judger=RemoteJudger(self.judger.actor, self.judger.get_judger_name())
+                if isinstance(self.judger, RemoteJudger) and not self.enable_batch_judge
+                else None,
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
