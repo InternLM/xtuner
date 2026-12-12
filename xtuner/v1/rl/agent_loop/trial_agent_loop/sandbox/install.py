@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -111,19 +113,75 @@ async def _check_mount(client: Any, handle: Any, step: ma.MountInstall) -> Failu
     return None if checked.return_code == 0 else Failure("HARNESS_MOUNT_MISSING", "install", step.check_path)
 
 
+_NODE_CACHE_MIN_BYTES = 10 * 1024 * 1024
+
+
+def _read_bundle_bytes(host_tar: str) -> bytes:
+    """Read a bundle archive, transparently caching large archives in node-
+    local storage.
+
+    Avoids simultaneous shared-filesystem read storms when many concurrent workers unpack the same large runtime
+    archive on a node. Falls back cleanly to direct reads on any local FS error.
+    """
+    src_path = Path(host_tar)
+    try:
+        st = src_path.stat()
+    except OSError:
+        return src_path.read_bytes()
+    if st.st_size < _NODE_CACHE_MIN_BYTES:
+        return src_path.read_bytes()
+
+    cache_dir = Path(os.environ.get("XTUNER_RUNTIME_CACHE_DIR", "/tmp/xtuner_runtime_cache"))
+    cache_file = cache_dir / f"{st.st_size}_{st.st_mtime_ns}_{src_path.name}"
+    try:
+        if cache_file.is_file() and cache_file.stat().st_size == st.st_size:
+            return cache_file.read_bytes()
+    except OSError:
+        pass
+
+    data = src_path.read_bytes()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = cache_dir / f".{cache_file.name}.{os.getpid()}.{uuid4().hex}.tmp"
+        tmp_file.write_bytes(data)
+        os.replace(tmp_file, cache_file)
+    except OSError:
+        pass
+    return data
+
+
+def _build_tar_extract_cmd(
+    host_tar: str,
+    remote_tar: str,
+    dest_dir: str,
+    *,
+    no_same_owner: bool = False,
+) -> str:
+    """Build a tar extraction command using pigz when available for gzipped
+    archives."""
+    owner_flag = "--no-same-owner " if no_same_owner else ""
+    q_tar = shlex.quote(remote_tar)
+    q_dest = shlex.quote(dest_dir)
+    if host_tar.endswith((".tar.gz", ".tgz")):
+        return (
+            f"if command -v pigz >/dev/null 2>&1; then "
+            f"tar {owner_flag}--use-compress-program=pigz -xf {q_tar} -C {q_dest}; "
+            f"else tar {owner_flag}-xf {q_tar} -C {q_dest}; fi"
+        )
+    return f"tar {owner_flag}-xf {q_tar} -C {q_dest}"
+
+
 # ArchiveInstall needs the remote path for unpacking; implement it in a dedicated helper so the
 # upload return contract (Failure | None) stays untouched.
 async def install_archive(client: Any, handle: Any, step: ma.ArchiveInstall, *, timeout: float) -> Failure | None:
     remote = f"/tmp/xt-install-{uuid4().hex}.tar"
-    uploaded = await client.upload(handle, remote, Path(step.source).read_bytes(), timeout=timeout)
+    payload = await asyncio.to_thread(_read_bundle_bytes, step.source)
+    uploaded = await client.upload(handle, remote, payload, timeout=timeout)
     if isinstance(uploaded, Failure):
         return uploaded
     chmod = " && chmod -R a+rX " + shlex.quote(step.dest) if step.world_readable else ""
-    command = (
-        f"mkdir -p {shlex.quote(step.dest)} && "
-        f"tar --no-same-owner -xf {shlex.quote(remote)} -C {shlex.quote(step.dest)}"
-        f"{chmod} && rm -f {shlex.quote(remote)}"
-    )
+    tar_extract = _build_tar_extract_cmd(step.source, remote, step.dest, no_same_owner=True)
+    command = f"mkdir -p {shlex.quote(step.dest)} && {tar_extract}{chmod} && rm -f {shlex.quote(remote)}"
     return await _exec_ok(client, handle, command, timeout=timeout, code="HARNESS_INSTALL_FAILED")
 
 
