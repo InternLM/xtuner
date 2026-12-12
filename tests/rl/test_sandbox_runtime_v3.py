@@ -2477,3 +2477,84 @@ def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
     # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
     command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
     assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"
+
+
+class TestWaitReadyDiagnostics:
+    """Sandbox/ready 失败终态保留平台诊断，排障时不再只剩 sandbox id。"""
+
+    @pytest.mark.parametrize(
+        ("info", "expected_detail"),
+        [
+            (
+                {
+                    "state": "failed",
+                    "status": {"state": "failed", "reason": "ImagePullBackOff", "message": "pull failed"},
+                },
+                'failed-id: {"message": "pull failed", "reason": "ImagePullBackOff"}',
+            ),
+            ({"state": "failed", "message": "ImagePullBackOff"}, 'failed-id: {"message": "ImagePullBackOff"}'),
+            ({"state": "failed"}, "failed-id"),
+        ],
+    )
+    def test_failed_state_reports_platform_diagnostics(self, tmp_path, info, expected_detail):
+        # 失败终态应把平台 reason/message 拼进 Failure.detail，无诊断字段时仍返回裸 id。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                return web.json_response(info)
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = OpenSandboxClient(
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    return await client.wait_ready(ResourceHandle("main", "failed-id", token="execd"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        assert result.detail == expected_detail
+
+    def test_long_platform_diagnostics_are_truncated(self, tmp_path):
+        # 平台报文可能很长，Failure.detail 只保留前 500 个诊断字符。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                return web.json_response({"state": "failed", "message": "x" * 600})
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = OpenSandboxClient(
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    return await client.wait_ready(ResourceHandle("main", "failed-id", token="execd"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        assert len(result.detail) == len("failed-id: ") + 500
+        assert result.detail.startswith('failed-id: {"message": "xxxx')

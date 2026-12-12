@@ -300,7 +300,19 @@ class OpenSandboxClient:
                         if not isinstance(state, str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "create", "state must be str")
                         if state == "failed":
-                            return Failure("SANDBOX_NOT_READY", "create", handle.id)
+                            # 平台失败终态必须保留原因；先取嵌套 status，再退回顶层字段，全空时仍返回裸 id。
+                            status = info.get("status")
+                            details = (
+                                {key: value for key, value in status.items() if key != "state"}
+                                if isinstance(status, dict)
+                                else {}
+                            )
+                            details = details or {
+                                key: value for key, value in info.items() if key not in ("state", "status")
+                            }
+                            diag = json.dumps(details, ensure_ascii=False, sort_keys=True) if details else ""
+                            detail = f"{handle.id}: {diag[:500]}" if diag else handle.id
+                            return Failure("SANDBOX_NOT_READY", "create", detail)
                         if state == "running":
                             ping = await self._req(
                                 "GET",

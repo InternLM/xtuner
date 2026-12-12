@@ -1,7 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
+import pickle
 import sys
 import threading
+import traceback
 
 import loguru
 from loguru import logger
@@ -10,6 +12,24 @@ from mmengine.dist import get_rank
 
 _LOGGER = None
 _LOGGER_LOCK = threading.Lock()
+
+
+def _render_unpicklable_exception(record: "loguru.Record") -> None:
+    """把 enqueue 队列无法 pickle 的异常堆栈渲染进消息文本。
+
+    Ray 按任务动态生成 `RayTaskError(...)` 子类，其类对象无法 pickle；`enqueue=True` 时 loguru 会把整条
+    record 放进多进程队列，整条日志因此被丢弃。入队前先把原堆栈渲染到 message，并清空 exception。
+    """
+    exception = record["exception"]
+    if exception is None:
+        return
+    try:
+        pickle.dumps(exception.type)
+    except Exception:
+        record["message"] += "\n" + "".join(
+            traceback.format_exception(exception.type, exception.value, exception.traceback)
+        )
+        record["exception"] = None
 
 
 def log_format(debug: bool = False, module: str | None = None, rank: int | None = None):
@@ -79,6 +99,8 @@ def get_logger(level="INFO", log_dir=None, tag=None):
                 log_level = os.environ.get("XTUNER_LOG_LEVEL", level).upper()
                 logger.remove()
                 logger.add(sys.stderr, level=log_level, format=log_format(debug=log_level == "DEBUG"), enqueue=True)
+                # enqueue=True 依赖 pickle 传递 record，动态异常类会整条丢日志；统一在入队前转成文本。
+                logger.configure(patcher=_render_unpicklable_exception)
                 _LOGGER = logger
 
     # note: 部分推理后端会清除logger的handler，导致日志输出至文件有异常，所以这里重新add file handler
