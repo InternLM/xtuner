@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 def validate_opd_sample_params(sample_params: SampleParams) -> None:
     """Validate Student sampling required by sampled-token PG-OPD."""
-
     identity_sampling_params: dict[str, Any] = {
         "temperature": 1.0,
         "top_p": 1.0,
@@ -158,10 +157,10 @@ class RolloutTeacherScorerConfig(BaseModel):
             raise ValueError(f"data_source_teacher_map references unknown teachers: {sorted(unknown_teachers)}")
         return self
 
-    def build(self, *, defers_to_filter: bool) -> RolloutTeacherScorer:
+    def build(self, *, defers_to_filter: bool, image_token_id: int | None = None) -> RolloutTeacherScorer:
         from .rollout_teacher_manager import RolloutTeacherScorer
 
-        return RolloutTeacherScorer.from_config(self, defers_to_filter=defers_to_filter)
+        return RolloutTeacherScorer.from_config(self, defers_to_filter=defers_to_filter, image_token_id=image_token_id)
 
 
 class TrainTeacherManagerConfig(BaseModel):
@@ -297,7 +296,6 @@ class DistillationConfig(BaseModel):
     def validate_trainer(self, trainer_cfg: BaseRLTrainerConfig) -> None:
         """Validate contracts that span the distillation and trainer
         configs."""
-
         if trainer_cfg.train_worker_cfg.loss_cfg != self.loss_config:
             raise ValueError("train_worker_cfg.loss_cfg must be distillation_config.loss_config")
 

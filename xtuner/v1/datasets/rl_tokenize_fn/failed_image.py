@@ -23,6 +23,13 @@ def failed_image_rollout(
     filename = getattr(error, "filename", None)
     if filename is not None:
         matches_image = any(os.path.abspath(filename) == os.path.abspath(path) for path in paths)
+    elif isinstance(error, ValueError):
+        msg = str(error)
+        matches_image = bool(image_paths) and (
+            "absolute aspect ratio" in msg
+            or "must be larger than factor" in msg
+            or (any(path.startswith("data:") for path in image_paths) and msg.startswith("Invalid image data URI:"))
+        )
     else:
         # Pillow 的 UnidentifiedImageError 不带 filename，但诊断包含 repr(image_path)。
         matches_image = any(repr(path) in str(error) for path in paths)

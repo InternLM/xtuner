@@ -1,5 +1,4 @@
 import copy
-import os
 from typing import Any, cast
 
 import torch
@@ -9,6 +8,8 @@ from xtuner.v1.data_proto.rl_data import RolloutState
 
 from ...data_proto.rl_data import MultimodalInfo
 from ..data_item import CacheItem
+from ..mllm_tokenize_fn.base_mllm_tokenize_fn import get_image_path
+from ..mllm_tokenize_fn.image_data_uri import is_data_uri
 from ..mllm_tokenize_fn.qwen3_vl_tokenize_fn import Qwen3VLTokenizeFnConfig, Qwen3VLTokenizeFunction, QwenVL3DataItem
 from .failed_image import failed_image_rollout
 
@@ -57,10 +58,12 @@ def replace_image_context_and_collect_media_data(
                 for c in content:
                     if c["type"] in ("image_url", "image"):
                         key = "image_url" if "image_url" in c else "image"
-                        image_paths.append(os.path.join(media_root, c[key]["url"]))
+                        url = c[key]["url"]
+                        image_paths.append(url if is_data_uri(url) else get_image_path(url, media_root))
                     elif c["type"] in ("video_url", "video"):
                         key = "video_url" if "video_url" in c else "video"
-                        video_paths.append(os.path.join(media_root, c[key]["url"]))
+                        url = c[key]["url"]
+                        video_paths.append(url if is_data_uri(url) else get_image_path(url, media_root))
 
     return image_paths, video_paths
 
@@ -71,27 +74,28 @@ class RLQwen3VLTokenizeFunction(Qwen3VLTokenizeFunction):
     def __init__(self, *args, ignore_multimodal_info: bool = False, data_judger_mapping: dict | None = None, **kwargs):
         self.ignore_multimodal_info = ignore_multimodal_info
         self.data_judger_mapping = data_judger_mapping
+        self.system_message: str | None = kwargs.get("system_message")
         super().__init__(*args, **kwargs)
 
     def __call__(self, item: dict, media_root: str = "", **kwargs) -> RolloutState | CacheItem:
         extra_info = copy.deepcopy(item.get("extra_info", {}))
-        if isinstance(item["prompt"], dict):
-            assert "messages" in item["prompt"], "When prompt is a dict, it must contain 'messages' key"
-            assert "tools" in item["prompt"], "When prompt is a dict, it must contain 'tools' key"
-            messages = item["prompt"]["messages"]
-            tools = item["prompt"]["tools"]
+        prompt = copy.deepcopy(item["prompt"])
+        if isinstance(prompt, dict):
+            assert "messages" in prompt, "When prompt is a dict, it must contain 'messages' key"
+            assert "tools" in prompt, "When prompt is a dict, it must contain 'tools' key"
+            messages = prompt["messages"]
+            tools = prompt["tools"]
         else:
-            messages = item["prompt"]
-            tools = None
-        system_prompt = getattr(self, "system_prompt", None)
-        if system_prompt:
-            if messages[0]["role"] == "system":
+            messages = prompt
+            tools = item.get("tools")
+        if self.system_message:
+            if messages and messages[0]["role"] == "system":
                 messages = messages[1:]
-            messages = [{"role": "system", "content": system_prompt}] + messages
+            messages = [{"role": "system", "content": self.system_message}] + messages
 
         try:
             data = super().__call__({"messages": messages, "tools": tools}, media_root=media_root)
-        except (FileNotFoundError, UnidentifiedImageError) as error:
+        except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
             if self.state != "runtime":
                 raise
             return failed_image_rollout(
@@ -158,6 +162,7 @@ class RLQwen3VLTokenizeFunction(Qwen3VLTokenizeFunction):
 
             return RolloutState(
                 message=messages,
+                tools=tools,
                 num_tokens=data["num_tokens"],
                 proxy_attn_flops=data.get("proxy_attn_flops", float(data["num_tokens"])),
                 prompt_ids=prompt_token_ids,
@@ -219,7 +224,13 @@ class RLQwen3VLTokenizeFnConfig(Qwen3VLTokenizeFnConfig):
             add_vision_id=self.add_vision_id,
             max_length=self.max_length,
             system_message=self.system_message,
+            llm_pack_weight=self.llm_pack_weight,
+            visual_pack_weight=self.visual_pack_weight,
             tokenizer_hash=tokenizer_hash,
+            hash=self.hash,
+            debug=self.debug,
+            oss_time_log_thr=self.oss_time_log_thr,
+            trim_memory_interval=self.trim_memory_interval,
             ignore_multimodal_info=self.ignore_multimodal_info,
             add_generation_prompt=self.add_generation_prompt,
             enable_thinking=self.enable_thinking,

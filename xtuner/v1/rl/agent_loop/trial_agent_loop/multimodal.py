@@ -3,13 +3,15 @@ tensors and Ray refs."""
 
 from __future__ import annotations
 
-import functools
-from collections.abc import Mapping
+import hashlib
+import threading
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from typing import Any
 
 import numpy as np
-import ray
 import torch
 from PIL.ImageOps import exif_transpose
 
@@ -20,14 +22,127 @@ from xtuner.v1.rl.rollout.multimodal import image_token_spans
 from xtuner.v1.rl.utils.ray_utils import put_to_ray
 
 
-@functools.lru_cache(maxsize=128)
-def _process_single_image_cached(image_processor: Any, uri: str) -> tuple[np.ndarray, np.ndarray]:
-    with closing(load_image_data_uri(uri)) as source, closing(exif_transpose(source)) as image:
-        media = image_processor(images=[image], return_tensors="pt")
-    return media["pixel_values"].detach().cpu().numpy(), media["image_grid_thw"].detach().cpu().numpy()
+_IMAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024
+_IMAGE_CACHE_MAX_ENTRIES = 128
+
+_ImageResult = tuple[np.ndarray, np.ndarray]
+_CacheKey = tuple[int, bytes]
 
 
-def _process_images_cached(image_processor: Any, images: list[str]) -> tuple[np.ndarray, np.ndarray]:
+class _InFlight:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: _ImageResult | None = None
+        self.error: BaseException | None = None
+
+
+class _SingleImageCache:
+    """Thread-safe, byte-budgeted LRU cache with per-key single-flight."""
+
+    def __init__(
+        self, *, max_bytes: int = _IMAGE_CACHE_MAX_BYTES, max_entries: int = _IMAGE_CACHE_MAX_ENTRIES
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[_CacheKey, tuple[_ImageResult, int]] = OrderedDict()
+        self._current_bytes = 0
+        self._inflight: dict[_CacheKey, _InFlight] = {}
+        self._finalizers: dict[int, weakref.finalize] = {}
+
+    def get_or_compute(self, image_processor: Any, uri: str, compute: Callable[[], _ImageResult]) -> _ImageResult:
+        proc_id = id(image_processor)
+        key: _CacheKey = (proc_id, hashlib.blake2b(uri.encode("utf-8"), digest_size=16).digest())
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached[0]
+            flight = self._inflight.get(key)
+            if flight is None:
+                flight = _InFlight()
+                self._inflight[key] = flight
+                leader = True
+            else:
+                leader = False
+
+        if not leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            assert flight.result is not None
+            return flight.result
+
+        try:
+            result = compute()
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                self._inflight.pop(key, None)
+            flight.event.set()
+            raise
+
+        nbytes = int(result[0].nbytes + result[1].nbytes)
+        flight.result = result
+        with self._lock:
+            self._inflight.pop(key, None)
+            if nbytes <= self.max_bytes and self.max_entries > 0:
+                self._put_locked(image_processor, proc_id, key, result, nbytes)
+        flight.event.set()
+        return result
+
+    def _put_locked(
+        self, image_processor: Any, proc_id: int, key: _CacheKey, result: _ImageResult, nbytes: int
+    ) -> None:
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._current_bytes -= old[1]
+        self._entries[key] = (result, nbytes)
+        self._current_bytes += nbytes
+        if proc_id not in self._finalizers:
+            try:
+                self._finalizers[proc_id] = weakref.finalize(image_processor, self._evict_processor, proc_id)
+            except TypeError:
+                pass
+        while len(self._entries) > self.max_entries or self._current_bytes > self.max_bytes:
+            _, (_, evicted_bytes) = self._entries.popitem(last=False)
+            self._current_bytes -= evicted_bytes
+
+    def _evict_processor(self, proc_id: int) -> None:
+        with self._lock:
+            self._finalizers.pop(proc_id, None)
+            stale = [k for k in self._entries if k[0] == proc_id]
+            for k in stale:
+                _, evicted_bytes = self._entries.pop(k)
+                self._current_bytes -= evicted_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._current_bytes = 0
+            for finalizer in self._finalizers.values():
+                finalizer.detach()
+            self._finalizers.clear()
+
+
+_IMAGE_CACHE = _SingleImageCache()
+
+
+def _process_single_image_cached(image_processor: Any, uri: str) -> _ImageResult:
+    def _compute() -> _ImageResult:
+        with closing(load_image_data_uri(uri)) as source, closing(exif_transpose(source)) as image:
+            media = image_processor(images=[image], return_tensors="pt")
+        return media["pixel_values"].detach().cpu().numpy(), media["image_grid_thw"].detach().cpu().numpy()
+
+    return _IMAGE_CACHE.get_or_compute(image_processor, uri, _compute)
+
+
+_process_single_image_cached.cache_clear = _IMAGE_CACHE.clear  # type: ignore[attr-defined]
+
+
+def _process_images_cached(image_processor: Any, images: list[str]) -> _ImageResult:
     if len(images) == 1:
         return _process_single_image_cached(image_processor, images[0])
     entries = [_process_single_image_cached(image_processor, uri) for uri in images]
@@ -81,41 +196,31 @@ def image_training_info(
             vision_start_token_id=vision_start_id,
         ).numpy()
     elif hasattr(processor, "create_mm_token_type_ids"):
-        info["mm_token_type_ids"] = np.asarray(processor.create_mm_token_type_ids([input_ids]))
+        # Pure-image traces build mm_token_type_ids strictly as 0/1 so an unclosed
+        # <|begin_of_video|> hallucinated in model output cannot flip tool images to video (2).
+        info["mm_token_type_ids"] = np.asarray(
+            [[int(tok == processor.image_token_id) for tok in input_ids]],
+            dtype=np.int64,
+        )
     return info, position_ids
 
 
 def attach_trace_multimodal_inputs(part: RolloutState, item: Mapping[str, Any], processor: Any = None) -> None:
     """Clear source prompt media metadata and rebuild training media inputs
     from a settled trace."""
-    prev_mm_info = part.mm_info
-    prev_position_ids = part.position_ids
-    prev_train_prompt_ids = part.extra_fields.get("train_prompt_ids")
-    prev_image_data = part.extra_fields.get("image_data")
     part.mm_info = None
     part.position_ids = None
     part.extra_fields.pop("image_data", None)
     part.extra_fields.pop("image_processor_kwargs", None)
+    part.extra_fields.pop("image_token_id", None)
     part.extra_fields.pop("train_prompt_ids", None)
     images = item.get("image_data")
     if not images:
         return
     part.extra_fields["image_data"] = list(images)
     part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
-    if (
-        not item.get("image_data_in_response")
-        and prev_mm_info
-        and prev_mm_info.get("pixel_values") is not None
-        and not any(isinstance(v, ray.ObjectRef) for v in prev_mm_info.values())
-        and prev_train_prompt_ids == item["prompt_ids"]
-        and isinstance(prev_image_data, list)
-        and prev_image_data == list(images)
-    ):
-        part.mm_info = prev_mm_info.copy()
-        part.position_ids = prev_position_ids
-        put_to_ray(part)
-        return
     # 轨迹标记了后缀图片区间，按 TrainBatch 移位后的输入重建图片与位置。
     image_input_ids = item["input_ids"][:-1] if item.get("image_data_in_response") else item["prompt_ids"]
     part.mm_info, part.position_ids = image_training_info(processor, images, image_input_ids)
+    part.extra_fields["image_token_id"] = processor.image_token_id
     put_to_ray(part)

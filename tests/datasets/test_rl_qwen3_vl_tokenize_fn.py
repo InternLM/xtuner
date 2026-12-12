@@ -18,8 +18,12 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VLProcessor
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+from xtuner.v1.data_proto.rl_data import Status
 from xtuner.v1.datasets.mllm_tokenize_fn.qwen3_vl_tokenize_fn import Qwen3VLTokenizeFnConfig
-from xtuner.v1.datasets.rl_tokenize_fn.qwen3_vl_tokenize_fn import RLQwen3VLTokenizeFnConfig
+from xtuner.v1.datasets.rl_tokenize_fn.qwen3_vl_tokenize_fn import (
+    RLQwen3VLTokenizeFnConfig,
+    replace_image_context_and_collect_media_data,
+)
 
 
 @pytest.fixture(scope="module")
@@ -226,3 +230,91 @@ class TestRLQwen3VLTokenizeHash:
             variant_hash = base_cfg.model_copy(update=overrides).build(tokenizer).hash()
             assert variant_hash not in seen, f"hash collision for {overrides}"
             seen.add(variant_hash)
+
+
+class TestRLQwen3VLTokenizeParity:
+    """Tools 透传、system_message 注入、URI 解析、坏图隔离及 Config 字段转发。"""
+
+    def test_tools_and_system_message_forwarded_to_rollout_state(self, qwen_processor_env) -> None:
+        proc_dir, tokenizer, _, _ = qwen_processor_env
+        tools = [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+        item = {
+            "prompt": {
+                "messages": [{"role": "user", "content": "hello world"}],
+                "tools": tools,
+            },
+            "data_source": "text",
+        }
+        fn = RLQwen3VLTokenizeFnConfig(
+            processor_path=proc_dir,
+            chat_template="qwen3-vl",
+            add_generation_prompt=True,
+            system_message="hello",
+        ).build(tokenizer)
+        fn.set_state("runtime")
+        state = fn(item)
+        assert state.tools == tools
+        assert state.message[0] == {"role": "system", "content": "hello"}
+
+    def test_collect_media_data_preserves_data_https_and_s3_uris(self) -> None:
+        data_uri = "data:image/png;base64,iVBORw0KGgo="
+        https_uri = "https://example.com/a.png"
+        s3_uri = "s3://bucket/a.png"
+        rel_path = "sub/a.png"
+        prompt = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "image_url", "image_url": {"url": https_uri}},
+                    {"type": "image_url", "image_url": {"url": s3_uri}},
+                    {"type": "image_url", "image_url": {"url": rel_path}},
+                ],
+            }
+        ]
+        images, _ = replace_image_context_and_collect_media_data(prompt, "/media/root/", True)
+        assert images == [data_uri, https_uri, "/media/root/s3://bucket/a.png", "/media/root/sub/a.png"]
+
+    def test_extreme_aspect_ratio_image_routes_to_failed_rollout(self, qwen_processor_env, tmp_path) -> None:
+        proc_dir, tokenizer, _, _ = qwen_processor_env
+        extreme = tmp_path / "extreme.png"
+        Image.new("RGB", (500, 2), (10, 20, 30)).save(extreme)
+        item = {
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": str(extreme), "image_wh": [500, 2]}},
+                        {"type": "text", "text": "<IMG_CONTEXT> hello"},
+                    ],
+                }
+            ],
+            "data_source": "vl",
+        }
+        fn = RLQwen3VLTokenizeFnConfig(
+            processor_path=proc_dir,
+            chat_template="qwen3-vl",
+            add_generation_prompt=True,
+        ).build(tokenizer)
+        fn.set_state("runtime")
+        state = fn(item)
+        assert state.status == Status.FAILED
+        assert "aspect ratio" in state.error_msg
+
+    def test_config_build_forwards_parent_fields(self, qwen_processor_env) -> None:
+        proc_dir, tokenizer, _, _ = qwen_processor_env
+        fn = RLQwen3VLTokenizeFnConfig(
+            processor_path=proc_dir,
+            llm_pack_weight=2.5,
+            visual_pack_weight=0.5,
+            oss_time_log_thr=42,
+            debug=True,
+            trim_memory_interval=7,
+            hash="custom_hash_override",
+        ).build(tokenizer)
+        assert fn.llm_pack_weight == 2.5
+        assert fn.visual_pack_weight == 0.5
+        assert fn.oss_time_log_thr == 42
+        assert fn.debug is True
+        assert fn._trim_memory_interval == 7
+        assert fn._hash == "custom_hash_override"

@@ -2249,57 +2249,92 @@ class TestTrialAgentLoopMultimodal:
         assert len(freed_refs) == 1 and isinstance(freed_refs[0], ray.ObjectRef)
 
     def test_rollout_teacher_scores_single_and_multibranch_traces(self, monkeypatch):
-        # 行为：RolloutTeacherClient 开启前缀缓存时，同时支持单分支与首轮无监督的多分支已组装多模态轨迹打分。
+        # 行为：RolloutTeacherClient 开启前缀缓存时，同时支持单分支、首轮无监督多分支与响应含图轨迹打分；
+        # HTTP 传输层将展开图片 token 折叠为每图 1 个占位符，同时 logprob_start_len 与训练标签保持展开坐标。
         monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
         monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
         monkeypatch.setenv("XTUNER_USE_VLLM", "0")
         _fake_ray_object_store(monkeypatch)
-        proc = SimpleNamespace(image_token_id=99, image_processor=_FakeImageProcessor())
 
-        # Case 1: 首轮有监督（scoring_start == len(prompt_ids)）；Case 2: 首轮被祖先遮罩，第二轮才开始有监督。
+        class _FourTokenImageProcessor:
+            merge_size = 2
+
+            def __call__(self, *, images, return_tensors):
+                return {
+                    "pixel_values": torch.zeros((16 * len(images), 3), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 4, 4]] * len(images), dtype=torch.int64),
+                }
+
+        proc = SimpleNamespace(image_token_id=99, image_processor=_FourTokenImageProcessor())
+        img1, img2 = image_uri("red"), image_uri("blue")
+
+        # Case 1: 首轮有监督（4 个展开图片 token -> wire 折叠为 1 个）；
+        # Case 2: 首轮被祖先遮罩，第二轮才开始有监督；
+        # Case 3: 多图且响应区含工具图片（image_data_in_response=True）。
         cases = [
             (
                 {
-                    "prompt_ids": [10, 99, 11],
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
                     "response_ids": [20, 21],
-                    "input_ids": [10, 99, 11, 20, 21],
-                    "labels": [-100, -100, -100, 20, 21],
-                    "logprobs": [0.0, 0.0, 0.0, -0.3, -0.3],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 21],
+                    "labels": [-100, -100, -100, -100, -100, -100, 20, 21],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.3],
                     "routed_experts": None,
                     "response_model_steps": [2, 2],
                     "request_ids": ["r0"],
                     "finish_reason": "stop",
-                    "image_data": [image_uri()],
+                    "image_data": [img1],
                 },
-                3,
+                [10, 99, 11, 20, 21],
+                6,
                 [20, 21],
             ),
             (
                 {
-                    "prompt_ids": [10, 99, 11],
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
                     "response_ids": [20, 12, 21, 22],
-                    "input_ids": [10, 99, 11, 20, 12, 21, 22],
-                    "labels": [-100, -100, -100, -100, -100, 21, 22],
-                    "logprobs": [0.0, 0.0, 0.0, -0.2, 0.0, -0.3, -0.4],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 12, 21, 22],
+                    "labels": [-100, -100, -100, -100, -100, -100, -100, -100, 21, 22],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, -0.3, -0.4],
                     "routed_experts": None,
                     "response_model_steps": [1, 2, 2, 2],
                     "request_ids": ["r0", "r1"],
                     "finish_reason": "stop",
-                    "image_data": [image_uri()],
+                    "image_data": [img1],
                 },
-                5,
+                [10, 99, 11, 20, 12, 21, 22],
+                8,
                 [21, 22],
+            ),
+            (
+                {
+                    "prompt_ids": [10, 99, 99, 99, 99, 11],
+                    "response_ids": [20, 12, 99, 99, 99, 99, 13, 21, 22],
+                    "input_ids": [10, 99, 99, 99, 99, 11, 20, 12, 99, 99, 99, 99, 13, 21, 22],
+                    "labels": [-100, -100, -100, -100, -100, -100, 20, -100, -100, -100, -100, -100, -100, 21, 22],
+                    "logprobs": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, -0.4],
+                    "routed_experts": None,
+                    "response_model_steps": [1, 2, 2, 2, 2, 2, 2, 2, 2],
+                    "request_ids": ["r0", "r1"],
+                    "finish_reason": "stop",
+                    "image_data": [img1, img2],
+                    "image_data_in_response": True,
+                },
+                [10, 99, 11, 20, 12, 99, 13, 21, 22],
+                6,
+                [20, 12, 99, 99, 99, 99, 13, 21, 22],
             ),
         ]
 
-        async def score_case(trace_item, expected_scoring_start, expected_targets):
+        async def score_case(trace_item, expected_wire_ids, expected_scoring_start, expected_targets):
             [state] = materialize_training_segments(
                 RolloutState(message=[]), [trace_item], score=1.0, terminal="Submitted", pack=128, processor=proc
             )
 
             def respond(request):
                 payload = json.loads(request.content)
-                assert payload["input_ids"] == trace_item["input_ids"]
+                assert payload["input_ids"] == expected_wire_ids
+                assert payload["input_ids"].count(proc.image_token_id) == len(trace_item["image_data"])
                 assert payload["logprob_start_len"] == expected_scoring_start - 1
                 assert payload["image_data"] == trace_item["image_data"]
                 assert "mm_processor_kwargs" not in payload
@@ -2327,13 +2362,15 @@ class TestTrialAgentLoopMultimodal:
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client._client:
                 await client.compute_logprobs(state)
             assert state.status == Status.COMPLETED, state.error_msg
+            assert state.input_ids == trace_item["input_ids"]
+            assert state.labels == trace_item["labels"]
             assert state.teacher_targets is not None
             assert state.teacher_targets.tokens == expected_targets
             assert len(state.teacher_targets.logprobs) == len(trace_item["input_ids"]) - expected_scoring_start
 
         async def run_all():
-            for trace_item, start_idx, expected_targets in cases:
-                await score_case(trace_item, start_idx, expected_targets)
+            for trace_item, expected_wire_ids, start_idx, expected_targets in cases:
+                await score_case(trace_item, expected_wire_ids, start_idx, expected_targets)
 
         asyncio.run(run_all())
 
@@ -2355,109 +2392,106 @@ class TestTrialAgentLoopMultimodal:
         assert glm_pos is None
         assert glm_info["mm_token_type_ids"].tolist() == [[0, 1, 0, 0]]
 
-    def test_attach_trace_reuses_turn0_mm_info_and_position_ids(self, monkeypatch):
-        # 行为：无后缀图片且 train_prompt_ids 与 image_data 完全一致、且无已有 ObjectRef 时复用首轮 mm_info 与 position_ids；
-        # 同 token 换图或已有 ObjectRef 均必须重建，且兄弟分段各自持有独立 pixel ref。
-        store = _fake_ray_object_store(monkeypatch)
-        img_red, img_blue = image_uri("red"), image_uri("blue")
-        pre_pv = np.full((4, 3), 7.0, dtype=np.float32)
-        pre_grid = np.array([[1, 2, 2]], dtype=np.int64)
-        pre_pos = np.arange(9, dtype=np.int64).reshape(3, 1, 3)
-        source = RolloutState(
-            message=[],
-            mm_info={"pixel_values": pre_pv, "image_grid_thw": pre_grid, "num_img_tokens": [4]},
-            position_ids=pre_pos,
-            extra_fields={"train_prompt_ids": [10, 99, 11], "image_data": [img_red]},
-        )
-        trace = {
-            "prompt_ids": [10, 99, 11],
-            "response_ids": [20],
-            "input_ids": [10, 99, 11, 20],
-            "labels": [-100, -100, -100, 20],
-            "logprobs": [0.0, 0.0, 0.0, -0.3],
-            "routed_experts": None,
-            "response_model_steps": [1],
-            "request_ids": ["r0"],
-            "finish_reason": "stop",
-            "image_data": [img_red],
-        }
-        boom_proc = SimpleNamespace(
+    def test_image_training_info_handles_trailing_vision_start_hallucinated_video_and_glm_video_tag(self):
+        # 行为：模型输出尾部 <|vision_start|>、幻觉 <|vision_start|><|video_pad|> 以及 GLM 未闭合
+        # <|begin_of_video|> 均不得破坏纯图轨迹的位置编码或 mm_token_type_ids。
+        img = image_uri()
+        qwen_proc = SimpleNamespace(
+            vision_start_token_id=10,
             image_token_id=99,
-            image_processor=Mock(side_effect=AssertionError("image_processor should not be called")),
+            video_token_id=98,
+            image_processor=_FakeImageProcessor(),
         )
-        [part_a, part_b] = materialize_training_segments(
-            source, [trace, trace], score=1.0, terminal="Submitted", pack=128, processor=boom_proc
+        # 1) 尾部孤立 <|vision_start|> 不越界；2) 幻觉 <|vision_start|><|video_pad|> 不触发 video_grid_thw 断言。
+        _, pos_trailing = image_training_info(qwen_proc, [img], [10, 99, 11, 20, 10])
+        assert pos_trailing is not None and pos_trailing.shape == (3, 1, 5)
+        _, pos_video_hallucination = image_training_info(qwen_proc, [img], [10, 99, 11, 10, 98, 20])
+        assert pos_video_hallucination is not None and pos_video_hallucination.shape == (3, 1, 6)
+
+        # 3) GLM 纯图轨迹即使上游 create_mm_token_type_ids 会把未闭合视频后的图片标成 2，仍严格输出 0/1。
+        def _leaky_glm_types(batch_ids):
+            out = []
+            in_video = False
+            for tok in batch_ids[0]:
+                if tok == 77:  # <|begin_of_video|>
+                    in_video = True
+                out.append(2 if (tok == 99 and in_video) else int(tok == 99))
+            return [out]
+
+        glm_proc = SimpleNamespace(
+            vision_start_token_id=None,
+            image_token_id=99,
+            image_processor=_FakeImageProcessor(),
+            create_mm_token_type_ids=_leaky_glm_types,
         )
-        boom_proc.image_processor.assert_not_called()
-        assert part_a.mm_info["pixel_values"] is not part_b.mm_info["pixel_values"]
-        np.testing.assert_array_equal(store[part_a.mm_info["pixel_values"]], pre_pv)
-        np.testing.assert_array_equal(part_a.mm_info["image_grid_thw"], pre_grid)
-        np.testing.assert_array_equal(part_a.position_ids, pre_pos)
+        glm_info, glm_pos = image_training_info(glm_proc, [img, img], [10, 99, 77, 20, 99, 11])
+        assert glm_pos is None
+        assert glm_info["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 1, 0]]
 
-        # 丢弃兄弟分段 part_a 时不能释放仍在使用的 part_b 像素 ref。
-        freed: list[object] = []
-        monkeypatch.setattr("xtuner.v1.rl.utils.ray_utils.free_object_refs", lambda refs: freed.extend(refs))
-        from xtuner.v1.data_proto.rl_data import discard_rollout_state
+    def test_single_image_cache_byte_budget_oversized_skip_and_single_flight(self, monkeypatch):
+        # 行为：单图缓存按字节预算淘汰、跳过超限单图，并在并发冷缓存下对同一 key 单飞去重。
+        from concurrent.futures import ThreadPoolExecutor
 
-        discard_rollout_state(part_a)
-        assert part_b.mm_info["pixel_values"] not in freed
+        from xtuner.v1.rl.agent_loop.trial_agent_loop import multimodal as mm_mod
 
-        # 同 token 换图（红图 -> 蓝图）不能复用旧红图像素，必须走处理器重建。
-        class _ColorProc:
+        class _SizedProc:
             merge_size = 2
 
+            def __init__(self, rows: int, gate: threading.Event | None = None):
+                self.rows = rows
+                self.gate = gate
+                self.calls = 0
+                self._lock = threading.Lock()
+
             def __call__(self, *, images, return_tensors):
-                pvs = [torch.full((4, 3), float(img.getpixel((0, 0))[2])) for img in images]
+                with self._lock:
+                    self.calls += 1
+                if self.gate is not None:
+                    self.gate.wait(timeout=5)
                 return {
-                    "pixel_values": torch.cat(pvs, dim=0),
-                    "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+                    "pixel_values": torch.zeros((self.rows, 4), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.int64),
                 }
 
-        color_proc = SimpleNamespace(image_token_id=99, image_processor=_ColorProc())
-        [swapped] = materialize_training_segments(
-            source,
-            [{**trace, "image_data": [img_blue]}],
-            score=1.0,
-            terminal="Submitted",
-            pack=128,
-            processor=color_proc,
-        )
-        assert np.all(store[swapped.mm_info["pixel_values"]] == 255.0)
+        # 每图 pv=(4,4)*4B=64B + grid=(1,3)*8B=24B -> 88B；预算 180B 最多留 2 图。
+        small_cache = mm_mod._SingleImageCache(max_bytes=180, max_entries=16)
+        monkeypatch.setattr(mm_mod, "_IMAGE_CACHE", small_cache)
+        proc = _SizedProc(rows=4)
+        u1, u2, u3 = image_uri("red"), image_uri("green"), image_uri("blue")
+        mm_mod._process_single_image_cached(proc, u1)
+        mm_mod._process_single_image_cached(proc, u2)
+        mm_mod._process_single_image_cached(proc, u3)  # 应淘汰 u1
+        assert proc.calls == 3
+        mm_mod._process_single_image_cached(proc, u2)  # 命中
+        assert proc.calls == 3
+        mm_mod._process_single_image_cached(proc, u1)  # 已淘汰，重新计算
+        assert proc.calls == 4
 
-        # source.mm_info 已含 ray.ObjectRef 时不直接别名共享，兄弟分段各自建立独立 ref。
-        existing_ref = ray.put(pre_pv)
-        ref_source = RolloutState(
-            message=[],
-            mm_info={"pixel_values": existing_ref, "image_grid_thw": pre_grid, "num_img_tokens": [4]},
-            position_ids=pre_pos,
-            extra_fields={"train_prompt_ids": [10, 99, 11], "image_data": [img_red]},
-        )
-        [sib1, sib2] = materialize_training_segments(
-            ref_source, [trace, trace], score=1.0, terminal="Submitted", pack=128, processor=color_proc
-        )
-        assert sib1.mm_info["pixel_values"] is not existing_ref
-        assert sib2.mm_info["pixel_values"] is not existing_ref
-        assert sib1.mm_info["pixel_values"] is not sib2.mm_info["pixel_values"]
+        # 超限单图（pv=(64,4)*4B=1024B > 180B）不写入缓存。
+        big_proc = _SizedProc(rows=64)
+        mm_mod._process_single_image_cached(big_proc, u1)
+        mm_mod._process_single_image_cached(big_proc, u1)
+        assert big_proc.calls == 2
 
-        # 后缀出现新图时必须重新计算而非复用首轮缓存。
-        recompute_proc = SimpleNamespace(
-            image_token_id=99, image_processor=Mock(wraps=_FakeImageProcessor(), merge_size=2)
-        )
-        resp_img_trace = {
-            **trace,
-            "response_ids": [20, 99, 21],
-            "input_ids": [10, 99, 11, 20, 99, 21],
-            "labels": [-100, -100, -100, 20, -100, 21],
-            "logprobs": [0.0, 0.0, 0.0, -0.2, 0.0, -0.3],
-            "response_model_steps": [1, 2, 2],
-            "image_data": [img_red, img_blue],
-            "image_data_in_response": True,
-        }
-        [part2] = materialize_training_segments(
-            source, [resp_img_trace], score=1.0, terminal="Submitted", pack=128, processor=recompute_proc
-        )
-        assert recompute_proc.image_processor.call_count == 2
-        assert store[part2.mm_info["pixel_values"]].shape == (8, 3)
+        # 并发冷缓存单飞：8 线程同时请求同一未缓存图片，仅调用一次 processor。
+        started = threading.Event()
+        release = threading.Event()
+
+        class _BarrierProc(_SizedProc):
+            def __call__(self, *, images, return_tensors):
+                started.set()
+                return super().__call__(images=images, return_tensors=return_tensors)
+
+        sf_cache = mm_mod._SingleImageCache(max_bytes=1024 * 1024, max_entries=16)
+        monkeypatch.setattr(mm_mod, "_IMAGE_CACHE", sf_cache)
+        sf_proc = _BarrierProc(rows=4, gate=release)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(mm_mod._process_single_image_cached, sf_proc, u1) for _ in range(8)]
+            assert started.wait(timeout=5)
+            release.set()
+            results = [f.result(timeout=5) for f in futs]
+        assert sf_proc.calls == 1
+        assert all(r[0].shape == (4, 4) for r in results)
 
     def test_image_training_info_caches_per_image_across_turns(self):
         # 行为：多轮轨迹重复携带历史图片时，单图 LRU 缓存仅对新增图片调用 image_processor，且拼接输出与全量计算一致。
@@ -2662,7 +2696,7 @@ class TestTrialAgentLoopMultimodal:
         else:
             assert "mm_token_type_ids" in cold_info
             np.testing.assert_array_equal(cold_info["mm_token_type_ids"], warm_info["mm_token_type_ids"])
-            # Turn-0 reuse preserves GLM mm_token_type_ids.
+            # materialize_training_segments produces matching GLM mm_token_type_ids.
             _fake_ray_object_store(monkeypatch)
             src = RolloutState(
                 message=[],
