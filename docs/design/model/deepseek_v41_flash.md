@@ -9,12 +9,14 @@ load strictly and run a forward that is checked layer by layer. The first
 layers agree with AutoModel in FP32 on the released weights, and in BF16 on
 eight GPUs at the first update and over twenty (the loss within 1.1e-4
 relative, the gradient norm within 1.2e-3; §4). Not done: the whole release,
-which does not fit one node; see §4.
+which does not fit one node; see §4. Sections 1 to 8 are the text backbone
+alone; the vision side, images in the backbone, is §9.
 
 ## 1. What the model is
 
-Only the text backbone is integrated. The vision tower, the aligner, the DSpark
-draft layers and the MTP module of the released checkpoint are out of scope.
+Sections 1 to 8 are about the text backbone. The vision tower and the aligner
+are §9; the DSpark draft layers and the MTP module of the released checkpoint
+are out of scope.
 
 - 40 layers: 20 causal-encoder layers followed by 20 decoder layers, hidden 5120.
 - Attention (CSA²): 64 heads of width 512, one shared 512-wide K/V per token,
@@ -104,7 +106,8 @@ of two, so the result is exact.
   numbers.
 - `_prepare_head_load` lets strict loading accept the scale tensors and the
   tensors of the parts that are not built (vision tower, aligner, image
-  tokens, draft module, image-token router bias).
+  tokens, draft module; the image-token router bias unless `vision_enabled` is
+  on).
 
 Every rank reads the tensors of its own load plan, so a rank loads only its
 own experts under EP.
@@ -187,8 +190,9 @@ special tokens is rejected before any token is produced.
 
 Thinking mode and tool calls have their own markup, which this template does
 not render: they are rejected, also as fields of a message (`thinking`,
-`reasoning_content`, `tool_calls`), rather than dropped silently. So are images
-and every role but system, user and assistant.
+`reasoning_content`, `tool_calls`), rather than dropped silently. So is every
+role but system, user and assistant. The text-only entry takes no images; the
+vision-language one renders them (§9.1).
 
 Registered as `deepseek-v4.1` in four places: the messages module, its package
 `__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
@@ -865,6 +869,13 @@ allocator's account was not located.
   of the whole row. Two and four CPU interpreters over gloo in FP32, and eight
   GPUs (`gpu` mark) in BF16 with FSDP, expert parallelism and activation
   recomputation.
+- `tests/datasets/test_deepseek_v41_chat.py`, `test_deepseek_v41_image.py`,
+  `test_deepseek_v41_vl_tokenize_fn.py`, `test_deepseek_v41_vl_collator.py`:
+  the vision-language data (§9.1, §9.6).
+- `tests/model/test_deepseek_v41_vision.py`: the vision tower and the aligner
+  (§9.2, §9.6).
+- `tests/model/test_deepseek_v41_vision_language.py`: images in the backbone
+  (§9.3, §9.4, §9.6).
 - `tests/optim/test_muon_param_routing.py`: which parameter `MuonConfig`
   sends to Muon and which to AdamW; a module's `get_muon_excluded_params`
   sends the parameters it declares to AdamW; `split_fused_projections=False`
@@ -1002,3 +1013,297 @@ The integration is four stacked PRs on `main`; each one is checked on its own
    CPU stand-in on the production expert path, the docstrings.
 4. **Sequence parallelism** (`pr_dsv41_04_sequence_parallel`): local queries
    with gathered K/V under `SP_SIZE`, the 8-GPU parity test.
+
+The vision side continues the stack on top of the fourth, in four more layers
+(§9): 5. the data, 6. the vision tower and the aligner, 7. images in the
+backbone, 8. the documentation and the examples.
+
+## 9. Vision: images in the backbone
+
+Sections 1 to 8 are the text backbone alone. This section is what came after,
+in four more layers of the stack: the data (5), the vision tower and the
+aligner (6), the model that reads images (7), and the documentation and the
+examples (8). Status (2026-12-13): checked on the CPU, in FP32, on small
+configurations, against the released `inference` code and against AutoModel,
+and on one node of eight H200: on the small configurations, and on the
+released weights of the first four layers with their vision side, over twenty
+updates (§9.5). What is left is in §9.7.
+
+### 9.1 What an image is, in the data
+
+The chat layout of §3.8 renders an image block of a user message as one image
+span, every position of which carries the image token (`image_token_id`, 129264
+in the release):
+
+```
+[IMAGE_START] ([IMAGE] * w + [IMAGE_NEW_LINE]) * h [IMAGE_END]
+```
+
+`h` and `w` are the token rows and columns of the image: its patch grid, each
+edge rounded up to the merge ratio of the aligner (3). The image takes
+`h * (w + 1) + 2` positions.
+
+The image settings are read from the checkpoint's `config.json`
+(`vision_config`): the release has no processor file, and the pinned
+transformers has no `deepseek_v41`. An image is enlarged to `min_pixels`
+pixels, padded with gray to a multiple of the patch size (14), shrunk when its
+span would exceed `max_image_tokens` (1024), scaled to [-1, 1], rounded to
+bfloat16 and cut into patches, as the released `inference/image_processor.py`
+does. The number of tokens of a sample is a function of the pixel sizes of its
+images alone, so the length cache counts it from the `image_wh` of the image
+blocks without reading the images; a sample whose image turns out to have
+another size is refused at the runtime, and `VLMJsonlDataset` replaces it with
+a fake sample and logs a warning. A cut by `max_length` may not fall inside an
+image span.
+
+`mm_token_type_ids` numbers the positions of a span 1 to 4 and text 0. These
+are the reference's numbers (text -1, span 0 to 3) shifted by one: 0 has to
+stay "text", because the field is padded with 0 when packs are concatenated.
+Under sequence parallelism the padding at the end of the last stretch is -1,
+which is no image either: the backbone tests `> 0`.
+
+The collator `deepseek_v41_vl_sft_collator` concatenates the patches of a pack
+(`pixel_values`, `[patches, 3, 14, 14]`) and their grids (`image_grid_thw`, rows
+`1, h, w`), cuts the token types with the tokens, and checks every image span
+against its patch grids after the truncation of the pack.
+
+### 9.2 The vision tower and the aligner
+
+`DeepseekV41VisionModel` is DeepSeek-ViT as the released `inference/vision.py`
+computes it. Every patch of an image attends to every other patch of that
+image; `cu_seqlens` keeps the attention inside the image, so the images of a
+pack are encoded in one call. The position is a 2D rotary embedding (base
+10000): along the table the angles come in pairs, the first of a pair growing
+with the row of the patch and the second with its column; the table is laid on
+both halves of a head dimension, and it restarts at the corner of every image.
+The
+RMSNorms keep float32 statistics. The MLP is a SwiGLU without biases, `w1`
+holding the gate and the up projection.
+
+`DeepseekV41Aligner` merges `downsample_ratio` patches to an edge into one
+token of the width of the text backbone: an image whose grid is not a multiple
+of the ratio is padded inside that image, `F.unfold` makes a token of each
+square of patches, and a two-layer MLP with GELU projects them. The aligner
+also carries the three learned delimiters of a span: `image_start`,
+`image_end` and `image_newline`. Its forward gives out the delimiters with the
+features (`AlignedImages`), as copies: they are parameters, the backbone writes
+them into its row after the forward, and outside of a forward FSDP holds the
+shard of the rank and has taken back what it gathered for it.
+
+The modules keep the names of the checkpoint (`vision.*`, `aligner.*`,
+`image_*`), so `from_hf` needs no per-model copy loop. For Muon, `wqkv`
+declares one block per projection and `w1` one per gate and up
+(`get_muon_split_sizes`, read when `MuonConfig.split_fused_projections` is on).
+
+The blocks compile by default
+(`DEEPSEEK_V41_VISION_COMPILE_CFG`, `fullgraph=False`), as the blocks of the
+GLM-5.3 tower do, when a model is built outside the trainer or with
+`FSDPConfig.torch_compile` true: with it false the trainer sets the compile
+configuration of the whole model to false, the tower included. A compiled block
+rounds differently from the eager one, on the CPU, which matters to the tests
+(§9.5), and on the GPUs (§9.5). The example configuration leaves them eager.
+`init_weights` reads the names of the blocks that `fully_shard` wrapped for
+their recomputation through the name of the wrapper.
+
+The weights of the RMSNorms are fp32 parameters (`fp32_param_names`): under
+bfloat16 mixed precision the forward reads the float32 master instead of its
+rounding to bfloat16. Nine in ten entries of the released weights lie between
+0.1 and 0.42, where two neighbouring bfloat16 numbers are 4.9e-4 to 2e-3
+apart, so a rounded weight would not reach the forward until many updates had
+added up to half a gap. The recipes of AutoModel keep these norms in float32
+too. A checkpoint that XTuner writes holds these `2L + 1` tensors in float32
+and everything else of the tower in bfloat16.
+
+### 9.3 The merge: the backbone embeds, then writes
+
+The other vision-language models of XTuner hand the backbone `inputs_embeds`
+and no `input_ids`. DeepSeek-V4.1 cannot take that: Engram hashes the token
+IDs, and the layout of the attention is built from them. So the vision side
+hands the backbone what it made of the images, `ImageEmbeddings`: the features
+of the image tokens of the row, in the order of the tokens, and the three
+delimiters. The backbone embeds the row, writes the features over the
+embeddings of the image tokens and the delimiters over the markers
+(`DeepseekV41._merge_images`), and only then re-lays the row out as §3.6 has
+it. `DeepseekV41Config.vision_enabled` turns it on; `DeepseekV41BaseConfig`
+turns it on for its text backbone whatever the text configuration says.
+
+Three things in the backbone read the image spans:
+
+- **The router.** The tokens of an image pick their experts with a correction
+  bias of their own, `layers.*.ffn.gate.bias_vl` in the checkpoint: float32,
+  one entry per expert, in every routed layer. The routers carry it as a
+  float32 buffer when `vision_enabled` is on, which sets
+  `NoAuxRouterConfig.vision_bias`. It starts at zero and is not updated: the
+  release has `router_bias_update_speed` 0. The bias picks the experts and
+  does not scale them.
+- **Engram.** A token of an image is no token of an n-gram and gets no Engram.
+  The token mask of the hash excludes the image spans (`CSA2State.image_mask`),
+  so an image span ends every n-gram, as a document boundary does.
+- **The checkpoint names.** `layers.N.gate.router.e_score_correction_bias_vl`
+  maps to `layers.N.ffn.gate.bias_vl`. With images off, the text-only backbone
+  tolerates that key, as it tolerates the vision side.
+
+A pack without images runs the vision side on one empty patch, and every
+tensor of the vision side is added to the embeddings as a zero. A row, or the
+stretch of one that a rank holds, may read none of them; the zero keeps them
+in the graph all the same, so that the backward pass of the vision side runs
+wherever its parameters are, on every rank alike.
+
+### 9.4 Sequence parallelism
+
+Under `SP_SIZE` every rank holds the images of the whole row and encodes all
+of them, so that the ranks run the same collectives in the same order, and
+reads what the tokens of its own stretch take: the image tokens of a stretch
+are the same tokens as in the whole row, at the same positions, so a token
+takes its feature by its index in the whole row. This is the behaviour of
+AutoModel with its frame sharding off; the gradients averaged over the ranks
+are those of the whole row. `SequenceContext.raw_mm_token_type_ids` carries the
+types of the whole padded row to every rank. Sharding the patches over the
+ranks is not done: a rank encodes every image of the pack.
+
+### 9.5 Against the references
+
+All on the CPU, in FP32, on 2026-12-12, with the blocks of the tower eager.
+
+The vision side (a tower of three blocks, a head of width 16) is the same as
+AutoModel's, bit for bit. With the released weights (32 blocks) it is within
+4.2e-7 relative of the released `inference/vision.py`, and the aligner within
+2.7e-7; the 266 tensors of the vision side load bit for bit.
+
+The whole model with images against AutoModel, on six rows, end to end: each
+implementation runs its own vision side. The limits are those of §5: the logits
+within 1e-4 relative L2 and with a cosine above 1 - 1e-6, a gradient tensor
+within 1e-4 of the larger of its norm and 1e-5.
+
+| Row | Logits, relative L2 | Text gradients, worst as a part of what is allowed | Vision gradients, worst |
+|---|---|---|---|
+| One document, two images | 1.6e-7 | 0.23 | 9.4e-8 |
+| The same, with Engram | 1.3e-7 | 0.16 | 6.2e-8 |
+| Three documents on compression boundaries | 1.5e-7 | 0.14 | 9.0e-8 |
+| The same, with Engram and a right padding of 2 | 1.5e-7 | 0.10 | 5.8e-8 |
+| Three documents, the third off a boundary | 1.5e-7 | 0.15 | 6.8e-8 |
+| The same, with a right padding of 3 | 1.6e-7 | 0.19 | 5.8e-8 |
+
+The last column is the relative L2 of a tensor whose norm is above the floor
+and the difference over the floor below it. The two vision sides give the same
+features bit for bit on these rows.
+
+A row without images gives the logits of the text-only backbone bit for bit,
+with the same weights. Two and four interpreters over gloo give the loss, the
+logits and the gradients of the whole row with its images, within the limits of
+§3.13.
+
+**A pitfall.** `e_score_correction_bias_vl` is a buffer that comes from the
+checkpoint, and `MoE.init_weights` zeroed the bias of the text only. From
+scratch it held whatever `torch.empty` had given, and the loss of the stretches
+of a row under sequence parallelism then differed from the whole row's by 1e-4
+to 3e-5 relative, differently on every run. `DeepseekV41.init_weights` zeroes
+it, and a test holds both biases to zero after the initialization.
+
+**The blocks are compiled, and for the whole process.** `BaseModel._compile_overwrite`
+does not wrap the blocks of the model being built: it replaces `forward` on
+the class, so that every block built afterwards in the process is compiled,
+whatever its own configuration says. A compiled block rounds differently from
+the eager one. With the same weights, on the six rows above: the features
+differ by 1.1e-7 to 1.7e-7 relative from the eager ones, the logits of the
+first row by 1.5e-6 relative L2, and the gradient of `layers.3.hc_attn_scale`
+of that row, which cancels to a norm of 2e-6, by 1.9e-9 where the rule allows
+1e-9. Two implementations that agree bit for bit when eager then seem to
+disagree, and the first regression run said so: the test of the patches'
+gradient of the vision tower failed at 1.2e-2 relative after the
+vision-language tests had built a model in the same process, and passed alone.
+Three things follow. The vision-language tests keep the blocks eager, whatever
+ran before them (`eager_vision_blocks`). The test of the patches' gradient
+takes a random upstream gradient, which does not cancel: 1.4e-7 relative with
+the blocks compiled, bit for bit with them eager. And a comparison of this
+model on the CPU is to be read with the compile state in mind.
+
+**Two things FSDP showed, on the GPUs.** The delimiters were first handed to
+the backbone as the parameters themselves. Outside of a forward a parameter
+sharded by FSDP is the shard of the rank, and the write into the row failed on
+a tensor that mixed a `DTensor` with plain tensors. Taken inside the forward of
+the aligner, they were a view of what FSDP gathers for the forward and takes
+back once it is over, and the write then read an empty storage. The aligner
+gives out copies now, taken inside its forward. And `init_weights` reported
+every parameter of the blocks as not initialized once `fully_shard` had wrapped
+them for their recomputation: the names are read through the name of the
+wrapper now.
+
+**On the GPUs** (2026-12-15, one node of eight H200, with the norm weights of
+the tower in float32 as above). The released weights are those of the first
+four layers with their vision side, the data 64 samples over the three images
+of the CI vision-language data with placeholder texts, eight packs of 8192
+tokens an update, Muon at 3e-5, `EP_SIZE` 8, `SP_SIZE` 1, nothing saved
+(`examples/v1/config/sft_deepseek_v41_vl.py`). The memory is the trainer's
+record of PyTorch's peak allocated memory; no probe ran in these runs.
+
+| What | Result |
+|---|---|
+| The flash attention against the eager one: one GPU, bfloat16, the small tower (2026-12-13) | the features of a pack of two images 1.35e-3 relative apart |
+| The small model on eight GPUs (2026-12-13): bfloat16, FSDP, expert parallelism 8, the flash attention, every block and layer recomputed, images on half the ranks | every parameter of the tower and of the aligner has a finite gradient on every rank, and one that is not zero once summed over the ranks, on those whose row has no image too |
+| The released weights, 20 updates, twice | loss 14.0025 to 10.5578 and 14.0025 to 10.5318; the mean of updates 11 to 20 is 10.935 and 10.882 against 13.023 and 13.010 of updates 1 to 10; gradient norm 32.50 at the first update and 42.0 at the last; 116.9 and 116.8 GiB on the first rank, 118.4 on the largest of the eight; 15.9 and 15.8 s an update at the median (the first 115 s and 87 s) |
+| The same with the blocks of the tower compiled (`FSDPConfig.torch_compile` true) | loss 14.0057 to 10.5475: the first loss 2.3e-4 relative from the eager runs', the first gradient norm 7.6e-3 (32.25 against 32.49); 116.8 GiB on the first rank; 14.7 s an update at the median; the first 96 s |
+
+The first eager run took a spike of the gradient norm in its second update
+(§9.7), and it is 2.0e-3 relative apart from the second in the loss at the
+median and 1.2e-2 at the most. The compiled run, which took a spike later, is
+7.7e-4 and 1.6e-3 apart from the eager run that took none. On 2026-12-13,
+before the norm weights were float32, two eager runs without a spike were
+5.8e-4 and 1.6e-3 apart, with the same first loss and first gradient norms
+2.9e-5 apart. A difference between two runs of this model over twenty updates
+is to be read against 1e-3 relative in the loss, and a spike makes runs part
+by ten times that. Compiling the blocks made an update faster by 0.1 s to
+1.1 s at the median over the four comparisons of the two days (15.0 and 14.7 s
+against 15.1 to 15.9 s with the blocks eager).
+
+### 9.6 Tests
+
+- `tests/datasets/test_deepseek_v41_chat.py`: image blocks in the chat layout,
+  against the released `encoding.py`.
+- `tests/datasets/test_deepseek_v41_image.py`: the sizing, the padding and the
+  patches, against the released `inference/image_processor.py` and AutoModel.
+- `tests/datasets/test_deepseek_v41_vl_tokenize_fn.py` and
+  `tests/datasets/test_deepseek_v41_vl_collator.py`: the token counts of the
+  cache and of the runtime, the truncation, the packs.
+- `tests/model/test_deepseek_v41_vision.py`: the rotary embedding, the images
+  of a pack, the merge of the aligner and the delimiters it gives out, the
+  initialization under the wrapper of the recomputation, the fp32 declaration
+  of the norm weights, the names, the loading, and the released weights
+  (opt-in, `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`). On a GPU (`gpu` mark), the flash
+  attention against the eager one in bfloat16. On GPUs (`gpu` mark), that a
+  norm reads its float32 master under FSDP in bfloat16 and that the loss
+  reaches the norm weights through the recomputed blocks.
+- `tests/model/test_deepseek_v41_vision_language.py`: what an image span
+  becomes, the router bias, the checkpoint, the whole model against AutoModel
+  (`XTUNER_TEST_AUTOMODEL_DIR`), and the row under sequence parallelism. The
+  blocks of the tower stay eager for the whole module (§9.5). On eight GPUs
+  (`gpu` mark), a backward pass with images on half the ranks.
+
+### 9.7 Not done
+- Sequence parallelism with images on the GPUs. The CPU comparison passes; on
+  eight GPUs in BF16 under FSDP and expert parallelism, with the limits of
+  §3.13 and the trainer's reduction of the gradients after the backward pass, a
+  row of one document with two images gives the loss, the logits and every
+  gradient of the whole row, and so do rows of text; a row of three documents
+  with two images misses the cosine limit on one mHC coefficient tensor
+  (`layers.2.hc_ffn_fn`, 0.99987 where 0.9999 is asked, a difference of 1.6 %
+  of its norm, whose size 1.1e-3 is just over the floor), and on one rank of
+  the eight on the first matrix of the aligner (`multi_modal_projector.w1.weight`,
+  0.99985). The loss and the logits of that row pass. A float32 gradient
+  reduction changes neither. The mechanism is not located, and the comparison
+  is not a test of the repository until it is.
+- Saving the vision-language model in HuggingFace format on the node: the save
+  of the text backbone ran out of memory there, asking for one buffer of 183
+  GiB. Which tensors it gathers that way was not looked into; the example saves
+  nothing unless an interval is asked for, and refuses one for the training
+  state alone.
+- The vision side against AutoModel on GPUs.
+- The gradient norm spikes in one update of some runs (§9.5), and it is not
+  located: the trainer logs the norm of the whole gradient only. On
+  2026-12-15, 110.5 in the second update of the first eager run, where its
+  neighbours are 32.5 and 31.5, and 55.3 in the twelfth update of the run with
+  the blocks compiled; on 2026-12-13, 37.6 in the fourth update of the compiled
+  run and none in three eager runs. The update is clipped, and the loss of the
+  run goes on apart from that of a run without a spike.
+- An update rule for the bias of the image tokens: the release has
+  `router_bias_update_speed` 0, so there is none.
