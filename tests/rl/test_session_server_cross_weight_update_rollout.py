@@ -10,6 +10,8 @@ Bad Tests:
 """
 
 import asyncio
+import base64
+import io
 import json
 import unittest
 from types import SimpleNamespace
@@ -17,9 +19,33 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 from xtuner.v1.rl.rollout.request_gate import RequestGate
 from xtuner.v1.rl.rollout.session_server import SessionServer
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+
+def _image_uri(color: str = "red") -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+class _AsyncStoreProxy:
+    """In-process async `.remote` adapter over RolloutTraceStore without
+    Ray."""
+
+    def __init__(self, impl):
+        self._impl = impl
+
+    def __getattr__(self, name: str):
+        fn = getattr(self._impl, name)
+
+        async def _remote(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        return SimpleNamespace(remote=_remote)
 
 
 def _chat_response(*, finish_reason: str = "stop", status: int = 200) -> web.Response:
@@ -46,6 +72,8 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
             self.upstream_calls.append({"path": request.path, "body": body})
             if self.upstream_gate is not None:
                 await self.upstream_gate.wait()
+            if callable(self.upstream_response):
+                return self.upstream_response()
             return self.upstream_response
 
         upstream_app = web.Application()
@@ -92,6 +120,27 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         }
         payload.update(overrides)
         return payload
+
+    def _multimodal_payload(
+        self,
+        images: list[str] | None = None,
+        *,
+        session_id: str = "session-mm",
+        anthropic: bool = False,
+        **overrides,
+    ) -> dict:
+        imgs = images if images is not None else [_image_uri("red")]
+        if anthropic:
+            content = [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": u.split(",", 1)[1]}}
+                for u in imgs
+            ]
+        else:
+            content = [
+                {"type": "text", "text": "read"},
+                *({"type": "image_url", "image_url": {"url": u}} for u in imgs),
+            ]
+        return self._payload(session_id=session_id, messages=[{"role": "user", "content": content}], **overrides)
 
     async def test_request_waits_closed_and_returns_the_lease_id_after_publish(self):
         request = asyncio.create_task(self.proxy_client.post("/v1/chat/completions", json=self._payload()))
@@ -180,6 +229,301 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         await gate.seal(2)
         with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
             await gate.drain(timeout=1)
+
+    @staticmethod
+    def _build_upstream_response(status: int, payload_or_text: dict | str) -> web.Response:
+        if isinstance(payload_or_text, dict):
+            return web.json_response(payload_or_text, status=status)
+        return web.Response(text=payload_or_text, status=status)
+
+    async def test_bad_image_preprocess_rejection_settles_safely_on_400_and_500(self):
+        # 多模态请求的生成前图像/多模预处理校验拒绝（400 与未补丁 500）应安全结算，不投毒 gate 且后续健康请求可正常完成。
+        await self._publish()
+        cases: list[tuple[str, bool, int, dict | str]] = [
+            (
+                "/v1/chat/completions",
+                False,
+                400,
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "absolute aspect ratio must be smaller than 200, got 2000.0",
+                },
+            ),
+            (
+                "/v1/chat/completions",
+                False,
+                500,
+                {
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                },
+            ),
+            (
+                "/v1/chat/completions",
+                False,
+                500,
+                "ValueError: height:1 and width:2000 must be larger than factor:28",
+            ),
+            (
+                "/v1/chat/completions",
+                False,
+                400,
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Request preprocessing failed.",
+                },
+            ),
+            (
+                "/v1/messages",
+                True,
+                500,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                    },
+                },
+            ),
+        ]
+
+        gate = self.session_server.request_gate
+        for idx, (path, is_anthropic, expected_status, body) in enumerate(cases):
+            self.upstream_response = lambda s=expected_status, b=body: self._build_upstream_response(s, b)
+            response = await self.proxy_client.post(
+                path, json=self._multimodal_payload(session_id=f"bad-img-{idx}", anthropic=is_anthropic)
+            )
+            self.assertEqual(response.status, expected_status)
+            self.assertEqual(gate.snapshot()["failures"], {})
+            self.assertEqual(gate.snapshot()["active"], [])
+
+        # A subsequent healthy request on the same SessionServer must still succeed.
+        self.upstream_response = _chat_response
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="healthy-after"))
+        self.assertEqual(healthy.status, 200)
+        self.assertEqual(gate.snapshot()["failures"], {})
+        await gate.seal(2)
+        await gate.drain(timeout=1)
+
+    async def test_unknown_or_ambiguous_errors_still_poison_the_gate(self):
+        # 未知 500/400、多行追加异常、非标准异常前缀、携带生成字段或纯文本请求的媒体 500 仍保持 fail-closed 并投毒 gate。
+        unsafe_cases: list[tuple[str, str, dict, int, dict | str]] = [
+            (
+                "oom_500",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-oom"),
+                500,
+                {"object": "error", "type": "server_error", "code": 500, "message": "CUDA out of memory"},
+            ),
+            (
+                "generic_plain_500",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-plain"),
+                500,
+                "Internal Server Error",
+            ),
+            (
+                "unknown_400",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-400"),
+                400,
+                {"object": "error", "type": "invalid_request_error", "code": 400, "message": "other"},
+            ),
+            (
+                "mid_sentence_invalid_image_400",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-mid"),
+                400,
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Failed to parse output: invalid image",
+                },
+            ),
+            (
+                "preprocess_failed_on_500",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-pre500"),
+                500,
+                {"object": "error", "type": "server_error", "code": 500, "message": "Request preprocessing failed."},
+            ),
+            (
+                "multiline_500_with_oom",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-multiline"),
+                500,
+                {
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0\n"
+                    "RuntimeError: CUDA out of memory",
+                },
+            ),
+            (
+                "custom_exception_prefix_500",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-custom-exc"),
+                500,
+                {
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "EngineValueError: image file is truncated during decode",
+                },
+            ),
+            (
+                "500_with_choices_field",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-choices"),
+                500,
+                {
+                    "choices": [],
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                },
+            ),
+            (
+                "500_with_output_ids_and_finish_reason",
+                "/v1/chat/completions",
+                self._multimodal_payload(session_id="unsafe-output-ids"),
+                500,
+                {
+                    "output_ids": [42],
+                    "finish_reason": "error",
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                },
+            ),
+            (
+                "anthropic_500_wrong_error_type",
+                "/v1/messages",
+                self._multimodal_payload(session_id="unsafe-anthropic-type", anthropic=True),
+                500,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "server_error",
+                        "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                    },
+                },
+            ),
+            (
+                "pure_text_media_like_500",
+                "/v1/chat/completions",
+                self._payload(session_id="unsafe-text-500"),
+                500,
+                {
+                    "object": "error",
+                    "type": "server_error",
+                    "code": 500,
+                    "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+                },
+            ),
+        ]
+
+        for name, path, req_payload, expected_status, body in unsafe_cases:
+            with self.subTest(case=name):
+                self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
+                await self._publish()
+                self.upstream_response = lambda s=expected_status, b=body: self._build_upstream_response(s, b)
+                response = await self.proxy_client.post(path, json=req_payload)
+                self.assertEqual(response.status, expected_status)
+
+                gate = self.session_server.request_gate
+                self.assertTrue(gate.snapshot()["failures"])
+                await gate.seal(2)
+                with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
+                    await gate.drain(timeout=1)
+
+    async def test_multimodal_healthy_bad_image_healthy_preserves_prefix_and_exports_cleanly(self):
+        # 真实多模态 TraceStore 下「健康 → 坏图拒绝 → 健康」保留原前缀、不写入失败轨迹，且后续轮次可正常导出。
+        store_impl = RolloutTraceStore.__ray_metadata__.modified_class()
+        self.session_server.store = _AsyncStoreProxy(store_impl)
+        self.session_server.multimodal_trace_image_token_id = 99
+        self.session_server.enable_return_routed_experts = False
+        del self.session_server.on_response
+        await self._publish()
+
+        red, bad, blue = _image_uri("red"), _image_uri("green"), _image_uri("blue")
+        sid = "mm-isolation"
+
+        def _mm_ok(prompt_ids: list[int], out_id: int, text: str) -> web.Response:
+            return web.json_response(
+                {
+                    "id": f"upstream-{out_id}",
+                    "model": "test-model",
+                    "prompt_token_ids": prompt_ids,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "output_ids": [out_id],
+                            "output_token_logprobs": [[-0.25, out_id]],
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": text},
+                        }
+                    ],
+                },
+                status=200,
+            )
+
+        # Turn 1: healthy multimodal turn.
+        self.upstream_response = lambda: _mm_ok([10, 99, 11], 20, "reply 1")
+        r1 = await self.proxy_client.post("/v1/chat/completions", json=self._multimodal_payload([red], session_id=sid))
+        self.assertEqual(r1.status, 200)
+        req_id_1 = (await r1.json())["id"]
+        parts_after_turn1 = store_impl.export_session(sid, require_routed_experts=False)
+        self.assertEqual(len(parts_after_turn1), 1)
+        self.assertEqual(parts_after_turn1[0]["request_ids"], [req_id_1])
+        self.assertEqual(parts_after_turn1[0]["image_data"], [red])
+
+        # Turn 2: bad image rejection (HTTP 500) must not poison gate or mutate TraceStore.
+        self.upstream_response = lambda: web.json_response(
+            {
+                "object": "error",
+                "type": "server_error",
+                "code": 500,
+                "message": "ValueError: absolute aspect ratio must be smaller than 200, got 2000.0",
+            },
+            status=500,
+        )
+        r_bad = await self.proxy_client.post(
+            "/v1/chat/completions", json=self._multimodal_payload([red, bad], session_id=sid)
+        )
+        self.assertEqual(r_bad.status, 500)
+        gate = self.session_server.request_gate
+        self.assertEqual(gate.snapshot()["failures"], {})
+        self.assertEqual(gate.snapshot()["active"], [])
+        self.assertEqual(store_impl.export_session(sid, require_routed_experts=False), parts_after_turn1)
+
+        # Turn 3: subsequent healthy multimodal turn reuses the prior prefix and exports cleanly.
+        self.upstream_response = lambda: _mm_ok([10, 99, 11, 20, 12, 99, 13], 21, "reply 2")
+        r2 = await self.proxy_client.post(
+            "/v1/chat/completions", json=self._multimodal_payload([red, blue], session_id=sid)
+        )
+        self.assertEqual(r2.status, 200)
+        req_id_2 = (await r2.json())["id"]
+
+        parts, stats = store_impl.export_session(
+            sid, [req_id_1, req_id_2], require_routed_experts=False, return_stats=True
+        )
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0]["request_ids"], [req_id_1, req_id_2])
+        self.assertEqual(stats["supervised_tokens"], 2)
+        self.assertEqual(parts[0]["image_data"], [red, blue])
+        await gate.seal(2)
+        await gate.drain(timeout=1)
 
     async def test_cross_weight_update_rollout_rejects_untraced_or_streaming_generation(self):
         await self._publish()
