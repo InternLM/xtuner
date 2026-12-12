@@ -2,14 +2,14 @@
 
 修改前确认所属模块、保留的不变量和要验证的公开行为。逻辑保持简洁、内聚，按主题提交；异常先复现，再修复。
 
-| 修改主题 | 契约与测试入口 |
-| --- | --- |
-| 新增或扩展沙盒任务 | [任务接入契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)：声明优先；通用能力小幅扩展；动态流程覆写 run_task。TaskInput.data → 默认 Trial 调度 → Runtime 五原语；verify 与所需释放成功后再 decoder，Failure 结束业务并收尾。[公开行为测试](tests/rl/test_sandbox_runtime_v3.py)；`.dev_scripts/check_agent_boundaries.py` |
-| 平台报文、错误与资源状态 | [Trial README](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md)；`sandbox/client.py`、`test_sandbox_runtime_v3.py` |
-| 命令生命周期 | 同一 README；`jobs.py`、Runtime 公开行为测试 |
-| 服务失败联动与评分屏障 | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试 |
-| CLI、模板、worker wire | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试 |
-| 诊断、统计与增量产物 | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py` |
+| 修改主题                 | 契约与测试入口                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 新增或扩展沙盒任务       | [任务接入契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)：声明优先；通用能力小幅扩展；动态流程覆写 run_task。TaskInput.data → 默认 Trial 调度 → Runtime 五原语；verify 与所需释放成功后再 decoder，Failure 结束业务并收尾。[公开行为测试](tests/rl/test_sandbox_runtime_v3.py)；`.dev_scripts/check_agent_boundaries.py` |
+| 平台报文、错误与资源状态 | [Trial README](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md)；`sandbox/client.py`、`test_sandbox_runtime_v3.py`                                                                                                                                                                                                                               |
+| 命令生命周期             | 同一 README；`jobs.py`、Runtime 公开行为测试                                                                                                                                                                                                                                                                                                        |
+| 服务失败联动与评分屏障   | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试                                                                                                                                                                                                                                                                                  |
+| CLI、模板、worker wire   | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试                                                                                                                                                                                                                                                                              |
+| 诊断、统计与增量产物     | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py`                                                                                                                                                                                                                                                                |
 
 只读挂载按平台区分：DBox 用 `SandboxVolume(host_path="@project|@shared|@user", sub_path=...)`；HBox 只接受 `SandboxVolume(host_path="gpfs://gpfs1|gpfs2/<真实路径>")`，客户端把 `sub_path` 拼进 `host.path` 且请求体不发 `subPath`（HBox 会静默忽略该字段），路径须先 `resolve()` 掉 symlink。
 
