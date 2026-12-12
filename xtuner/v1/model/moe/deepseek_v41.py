@@ -10,8 +10,11 @@ The main KV, the indexer keys, the selection and the Engram hash rows travel the
 hands the state on, the loading and the export of the released weights (the Engram tables split by
 rows among them), and the FSDP groups those tables need.
 
-Out of scope for the text model: the vision tower and image delimiters (``vision.*``,
-``aligner.*``, ``image_*``) and the DSpark draft (``mtp.*``).
+The vision tower and the aligner live in ``xtuner.v1.model.compose.deepseek_v41``. With
+``vision_enabled`` the text backbone takes what they make of the images of a row
+(:class:`ImageEmbeddings`, passed to :meth:`DeepseekV41.forward`), writes it over the embeddings of
+the image spans, routes their tokens with the router bias of their own and keeps Engram off them.
+The DSpark draft (``mtp.*``) is out of scope.
 """
 
 import json
@@ -21,7 +24,7 @@ import re
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import torch
 import torch.distributed as dist
@@ -30,12 +33,13 @@ from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy
 from torch.distributed.tensor import DTensor
-from typing_extensions import Self, override
+from typing_extensions import Self, overload, override
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, TEXT
 from xtuner.v1.loss import BalancingLossContext, ZLossContext
 from xtuner.v1.model.base import HeadLoadPlan, TorchCompileOption
-from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig
+from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig, MoELossContextDict, MoEModelOutputs
 from xtuner.v1.model.utils import module_dict_repr
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.attention.csa2.sequence import (
@@ -62,7 +66,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_collapse
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.module.mtp import MTPConfig
-from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+from xtuner.v1.module.router.noaux_router import NoAuxRouter, NoAuxRouterConfig
 from xtuner.v1.ops.weight_dequant import dequantize_released_weight
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.load_spec import LoadSpec
@@ -110,10 +114,44 @@ FLASH_ENGRAM: dict = {
 }
 
 # Checkpoint tensors without a counterpart in the text backbone: the vision tower, the aligner, the
-# image tokens, the DSpark draft and the router bias that only image tokens use.
-_UNBUILT_CHECKPOINT_KEY = re.compile(
-    r"^(?:vision\.|aligner\.|mtp\.|image_(?:start|end|newline)$|layers\.\d+\.ffn\.gate\.bias_vl$)"
-)
+# image tokens and the DSpark draft. The router bias that only image tokens use is built when
+# `vision_enabled` is on, and tolerated when it is off.
+_UNBUILT_CHECKPOINT_KEY = re.compile(r"^(?:vision\.|aligner\.|mtp\.|image_(?:start|end|newline)$)")
+_UNBUILT_IMAGE_BIAS_KEY = re.compile(r"^layers\.\d+\.ffn\.gate\.bias_vl$")
+
+
+class ImageEmbeddings(NamedTuple):
+    """What the vision side makes of the images of a row, ready for the text
+    backbone.
+
+    Args:
+        features (torch.Tensor): Features of the image tokens, ``[image tokens, hidden_size]``, in
+            the order of the image tokens of the row.
+        image_start (torch.Tensor): Learned embedding written at the start of every image span.
+        image_end (torch.Tensor): Learned embedding written at its end.
+        image_newline (torch.Tensor): Learned embedding written at the end of every image row.
+    """
+
+    features: torch.Tensor
+    image_start: torch.Tensor
+    image_end: torch.Tensor
+    image_newline: torch.Tensor
+
+
+def _linked(embedded: torch.Tensor, images: ImageEmbeddings) -> torch.Tensor:
+    """``embedded`` with every tensor of the vision side added as a zero.
+
+    A row, or the stretch of one a rank holds under sequence parallelism, may read none of them. The zero keeps them in
+    the graph all the same, so that the backward pass of the vision side runs wherever its parameters are, on every
+    rank alike.
+    """
+    added = (
+        images.features[:1].sum()
+        + images.image_start[:1].sum()
+        + images.image_end[:1].sum()
+        + images.image_newline[:1].sum()
+    )
+    return embedded + added * 0.0
 
 
 class DeepseekV41(MoE):
@@ -131,6 +169,71 @@ class DeepseekV41(MoE):
     # The mesh the Engram tables are split over, set once by `_shard_engram_tables`.
     engram_mesh: DeviceMesh | None
     engram_tables_split: bool
+    # What the vision side made of the images of the row `forward` runs on; `_decoder_stack` reads
+    # it and clears it. Same reason as `engram_hash` for having no class-level default.
+    images: ImageEmbeddings | None
+
+    def __init__(self, config: "DeepseekV41Config") -> None:
+        super().__init__(config)
+        self.images: ImageEmbeddings | None = None
+
+    # The overloads of the base class, with the images of the row.
+    @overload  # type: ignore
+    def __call__(  # type: ignore
+        self,
+        seq_ctx: SequenceContext,
+        loss_ctx: MoELossContextDict | None,
+        return_router_logits: bool = False,
+        *,
+        images: ImageEmbeddings | None = None,
+    ) -> MoEModelOutputs: ...
+
+    @overload  # type: ignore
+    def __call__(  # type: ignore
+        self,
+        seq_ctx: list[SequenceContext],
+        loss_ctx: list[MoELossContextDict],
+        return_router_logits: bool = False,
+    ) -> MoEModelOutputs: ...
+
+    __call__ = nn.Module.__call__
+
+    def forward(
+        self,
+        seq_ctx: list[SequenceContext] | SequenceContext,
+        loss_ctx: list[MoELossContextDict] | MoELossContextDict | None,
+        return_router_logits: bool = False,
+        *,
+        images: ImageEmbeddings | None = None,
+    ) -> MoEModelOutputs:
+        """Run the text backbone on one packed row, with the images of the row.
+
+        Args:
+            seq_ctx (list[SequenceContext] | SequenceContext): The packed row. With ``images``,
+                ``mm_token_type_ids`` tells the image spans apart: every token inside one carries
+                the image token ID.
+            loss_ctx (list[MoELossContextDict] | MoELossContextDict | None): What the losses of the
+                row read.
+            return_router_logits (bool): Also return the router logits of every layer.
+            images (ImageEmbeddings | None): What the vision side made of the images of the row. A
+                row with images needs it when ``vision_enabled`` is on. A row without images may
+                pass the embeddings of a dummy image, to keep the vision side in the backward pass.
+
+        Returns:
+            MoEModelOutputs: The outputs of :class:`~xtuner.v1.model.moe.moe.MoE`.
+        """
+        self.images = images
+        return super().forward(seq_ctx, loss_ctx, return_router_logits)
+
+    @override
+    @torch.no_grad()
+    def init_weights(self) -> None:
+        super().init_weights()
+        # The bias of the image tokens comes from the checkpoint; from scratch it starts at zero,
+        # like the bias of the text.
+        for module in self.modules():
+            if isinstance(module, NoAuxRouter) and hasattr(module, "e_score_correction_bias_vl"):
+                module.e_score_correction_bias_vl.zero_()
 
     @property
     @override
@@ -151,6 +254,8 @@ class DeepseekV41(MoE):
     @override
     def build_layers(self, config: "DeepseekV41Config") -> nn.ModuleDict:  # type: ignore[override]
         layers = nn.ModuleDict()
+        # A backbone that reads images routes their tokens with a bias of their own.
+        router_config = config.router.model_copy(update={"vision_bias": config.vision_enabled})
         for layer_idx in range(config.num_hidden_layers):
             layer = self.moe_decoder_layer_cls(
                 hidden_size=config.hidden_size,
@@ -174,7 +279,7 @@ class DeepseekV41(MoE):
                 attention_config=config.attention,
                 rope_scaling_cfg=config.rope_scaling_cfg,
                 generate_config=config.generate_config,
-                router_config=config.router,
+                router_config=router_config,
                 router_compute_dtype=config.router_compute_dtype,
                 router_projection_block_size=config.router_projection_block_size,
                 moe_act_fn_cfg=config.moe_act_fn_cfg,
@@ -229,17 +334,23 @@ class DeepseekV41(MoE):
             row (AlignedRow | None): The aligned row the stack runs on, if it was re-laid out.
 
         Returns:
-            CSA2State: Token validity, document IDs, document offsets and Engram hash rows.
+            CSA2State: Token validity, document IDs, document offsets, the mask of the image spans
+            and the Engram hash rows.
         """
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
             state, input_ids = row.state, row.context.input_ids
+        image_mask = self._image_mask(seq_ctx.mm_token_type_ids)
+        if image_mask is not None and row is not None:
+            image_mask = row.gather(image_mask)
         if self.engram_hash is None:
-            return state
+            return replace(state, image_mask=image_mask)
         assert state.token_valid is not None and input_ids is not None
-        hash_ids = self.engram_hash(input_ids, token_mask=state.token_valid, sequence_ids=state.seq_ids)
-        return replace(state, engram_hash_ids=hash_ids)
+        # A token of an image is no token of an n-gram: it breaks the n-grams and gets no Engram.
+        token_mask = state.token_valid if image_mask is None else state.token_valid & ~image_mask
+        hash_ids = self.engram_hash(input_ids, token_mask=token_mask, sequence_ids=state.seq_ids)
+        return replace(state, engram_hash_ids=hash_ids, image_mask=image_mask)
 
     def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2State:
         """Build the state of the aligned row for a rank that holds a stretch
@@ -254,25 +365,32 @@ class DeepseekV41(MoE):
             shard (ShardAlignedRow): The rank's stretch of the aligned row.
 
         Returns:
-            CSA2State: Validity and document IDs of the stretch; the document offsets, the validity
-            and the document IDs of the whole row; the Engram hash rows of the stretch; and the
-            maps of the stretches.
+            CSA2State: Validity and document IDs of the stretch; the document offsets, the validity,
+            the document IDs and the mask of the image spans of the whole row; the Engram hash rows
+            of the stretch; and the maps of the stretches.
         """
         maps, raw_input_ids = shard.maps, seq_ctx.raw_input_ids
         assert raw_input_ids is not None
         mask = torch.ones(raw_input_ids.shape[-1], dtype=torch.bool, device=raw_input_ids.device)
         mask[raw_input_ids.shape[-1] - shard.num_padding :] = False
         kept = maps.source >= 0
-        token_valid = torch.where(kept, mask[maps.source.clamp_min(0)], False)
+        source = maps.source.clamp_min(0)
+        token_valid = torch.where(kept, mask[source], False)
         seq_ids = document_ids(maps.offsets, maps.length, token_valid)
         stretch = slice(shard.start, shard.start + shard.length)
+        raw_mm_token_type_ids = seq_ctx.raw_mm_token_type_ids
+        image_mask = self._image_mask(raw_mm_token_type_ids)
+        if image_mask is not None:
+            image_mask = torch.where(kept, image_mask[0, source], False)
         hash_ids = None
         if self.engram_hash is not None:
-            ids = torch.where(kept, raw_input_ids[0, maps.source.clamp_min(0)], 0)
-            hash_ids = self.engram_hash(ids, token_mask=token_valid, sequence_ids=seq_ids)[:, stretch]
+            ids = torch.where(kept, raw_input_ids[0, source], 0)
+            token_mask = token_valid if image_mask is None else token_valid & ~image_mask
+            hash_ids = self.engram_hash(ids, token_mask=token_mask, sequence_ids=seq_ids)[:, stretch]
         return CSA2State(
             token_valid=token_valid[:, stretch],
             seq_ids=seq_ids[:, stretch],
+            image_mask=None if image_mask is None else image_mask[:, stretch],
             doc_offsets=maps.offsets,
             engram_hash_ids=hash_ids,
             row_token_valid=token_valid,
@@ -280,6 +398,62 @@ class DeepseekV41(MoE):
             query_start=shard.start,
             shard=shard,
         )
+
+    def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
+        """Tell the tokens inside image spans apart, for a backbone that reads
+        images.
+
+        Args:
+            mm_token_type_ids (torch.Tensor | None): Token types of a row, ``[1, sequence]``: zero
+                at text and at the tokens of the row that are padding.
+
+        Returns:
+            torch.Tensor | None: ``None`` when images are off or the row carries no token types;
+            otherwise a bool tensor of the same shape, ``True`` at the tokens inside image spans.
+        """
+        if mm_token_type_ids is None or not self.config.vision_enabled:
+            return None
+        return mm_token_type_ids > TEXT
+
+    def _merge_images(
+        self, hidden_states: torch.Tensor, seq_ctx: SequenceContext, images: ImageEmbeddings
+    ) -> torch.Tensor:
+        """Write what the vision side made of the images over the embeddings of
+        the image spans.
+
+        Args:
+            hidden_states (torch.Tensor): Embeddings of the tokens of the caller's row, ``[1,
+                sequence, hidden_size]``.
+            seq_ctx (SequenceContext): Context of the caller's row. Under sequence parallelism it
+                is the rank's shard: the tokens of its image spans are the same tokens as in the
+                whole row, at the same positions.
+            images (ImageEmbeddings): Features of the image tokens of the whole row, and the
+                embeddings of the span markers.
+
+        Returns:
+            torch.Tensor: The embeddings of the row with every image span filled in, the vision side
+            added as a zero (see :func:`_linked`). A row without token types has no image span: its
+            embeddings come back as they are, linked all the same.
+        """
+        types, raw_types = seq_ctx.mm_token_type_ids, seq_ctx.raw_mm_token_type_ids
+        if types is None or raw_types is None:
+            return _linked(hidden_states, images)
+        types, raw_types = types[0], raw_types[0]
+        embedded = hidden_states[0]
+        # Where the tokens of this row (this shard) sit among the image tokens of the whole row.
+        whole_image = torch.nonzero(raw_types == IMAGE).flatten()
+        image_index = torch.zeros(raw_types.shape, dtype=torch.long, device=raw_types.device)
+        image_index[whole_image] = torch.arange(whole_image.numel(), device=raw_types.device)
+        local_image = torch.nonzero(types == IMAGE).flatten()
+        embedded = embedded.index_copy(0, local_image, images.features[image_index[local_image + seq_ctx.shard_start]])
+        delimiters = (
+            (IMAGE_START, images.image_start),
+            (IMAGE_NEW_LINE, images.image_newline),
+            (IMAGE_END, images.image_end),
+        )
+        for marker, embedding in delimiters:
+            embedded[types == marker] = embedding.to(embedded.dtype)
+        return _linked(embedded, images).unsqueeze(0)
 
     @override
     def _decoder_stack(
@@ -297,6 +471,15 @@ class DeepseekV41(MoE):
         num_tokens_global: torch.Tensor | None,
         z_world_size: int,
     ) -> torch.Tensor:
+        images, self.images = self.images, None
+        if images is not None:
+            if not self.config.vision_enabled:
+                raise ValueError("vision_enabled is off: the text backbone takes no images")
+            # The images go in where the embedding of the row is, before the row is re-laid out.
+            hidden_states = self._merge_images(hidden_states, seq_ctx, images)
+        elif self.config.vision_enabled and seq_ctx.mm_token_type_ids is not None:
+            if bool((seq_ctx.mm_token_type_ids > TEXT).any()):
+                raise ValueError("A row with image spans needs what the vision side made of the images (`images`)")
         hc_mult = self.config.hc.hc_mult
         streams = (
             hidden_states.unsqueeze(-2)
@@ -525,6 +708,8 @@ class DeepseekV41(MoE):
             tail = "ffn.gate.weight"
         elif tail == "gate.router.e_score_correction_bias":
             tail = "ffn.gate.bias"
+        elif tail == "gate.router.e_score_correction_bias_vl":
+            tail = "ffn.gate.bias_vl"
         elif tail.startswith("shared_experts."):
             # XTuner names the shared expert like a gated MLP; the release names the projections
             # w1 (gate), w3 (up) and w2 (down).
@@ -583,8 +768,8 @@ class DeepseekV41(MoE):
         indirectly or not built.
 
         The scale of a quantized weight is read together with that weight, so it is not a key of any load
-        spec. The vision tower, the aligner, the image tokens, the draft module and the image-token
-        router bias have no counterpart in the text backbone.
+        spec. The vision tower, the aligner, the image tokens and the draft module have no counterpart
+        in the text backbone, nor has the image-token router bias when ``vision_enabled`` is off.
 
         Args:
             checkpoint_loader (HFCheckpointLoader): Loader of the checkpoint.
@@ -599,6 +784,7 @@ class DeepseekV41(MoE):
             key
             for key in checkpoint_loader.weight_map
             if _UNBUILT_CHECKPOINT_KEY.match(key)
+            or _UNBUILT_IMAGE_BIAS_KEY.match(key)
             or (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in expected)
         }
         return HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | tolerated)
@@ -692,6 +878,11 @@ class DeepseekV41Config(MoEConfig):
             ``hc.projection_block_size`` is the same for the mHC coefficients. Zero keeps the native
             row count. A positive size runs the projection in GEMMs of that many rows, so its forward
             does not depend on the stretch of the row a GPU holds under sequence parallelism.
+        vision_enabled (bool): The backbone reads images. ``forward`` then takes what the vision side
+            made of them (:class:`ImageEmbeddings`), every router also carries the bias of the image
+            tokens (``layers.*.ffn.gate.bias_vl`` of the checkpoint), and the tokens inside image
+            spans take no part in Engram. ``DeepseekV41BaseConfig``, the configuration of the
+            vision-language model, turns it on for its text backbone; the text-only model leaves it off.
     """
 
     model_type: str = "deepseek_v41"
@@ -729,6 +920,7 @@ class DeepseekV41Config(MoEConfig):
     freeze_engram_tables: bool = False
     router_projection_block_size: int = Field(default=0, ge=0)
     initializer_range: float = 0.02
+    vision_enabled: bool = False
 
     @property
     def layers_type(self) -> list[str]:  # type: ignore[override]
@@ -771,6 +963,9 @@ class DeepseekV41Config(MoEConfig):
                 "DeepSeek-V4.1 routes without groups; got router.n_group="
                 f"{self.router.n_group}, router.topk_group={self.router.topk_group}."
             )
+        if self.router.vision_bias and not self.vision_enabled:
+            # `build_layers` makes the routers follow `vision_enabled`.
+            raise ValueError("router.vision_bias follows vision_enabled; leave it at False")
         # Source and Engram layers beyond the last backbone layer are not built: that is what a crop
         # of the first layers of the release looks like (see ci/config/deepseek_v41_flash_4layers.py).
         engram = self.engram

@@ -100,6 +100,7 @@ class SequenceContext:
         # SP shard metadata: private, accessed via properties below
         raw_input_ids: torch.LongTensor | None = None,
         raw_inputs_embeds: torch.FloatTensor | None = None,
+        raw_mm_token_type_ids: torch.Tensor | None = None,
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
@@ -142,6 +143,7 @@ class SequenceContext:
         self._rollout_routed_experts_sp_meta = rollout_routed_experts_sp_meta
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
+        self._raw_mm_token_type_ids = raw_mm_token_type_ids
         self._shard_start = shard_start
         self._shard_size = shard_size
         self.seq_idx = None
@@ -278,6 +280,7 @@ class SequenceContext:
             shard_size = sp_input_ids.shape[1]
             position_ids = self.position_ids
             mm_token_type_ids = self.mm_token_type_ids
+            raw_mm_token_type_ids = None
 
             if self.position_ids is not None:
                 pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
@@ -290,6 +293,7 @@ class SequenceContext:
                 # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
                 # from a local shard's begin/end tokens alone.
                 pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
+                raw_mm_token_type_ids = pad_mm_token_type_ids
                 mm_token_type_ids = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
@@ -347,6 +351,7 @@ class SequenceContext:
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
+                raw_mm_token_type_ids=raw_mm_token_type_ids,
                 shard_start=start,
                 shard_size=shard_size,
             )
@@ -514,6 +519,20 @@ class SequenceContext:
         return self._raw_input_ids
 
     @property
+    def raw_mm_token_type_ids(self) -> torch.Tensor | None:
+        """The token types of the whole row, split and padding included.
+
+        In non-SP mode, returns ``mm_token_type_ids`` directly. In SP mode, returns the types
+        the split kept before cutting the row; ``None`` when the row has none.
+
+        Returns:
+            torch.Tensor | None: The token types of the whole row, or ``None`` when there are none.
+        """
+        if self._raw_mm_token_type_ids is not None:
+            return self._raw_mm_token_type_ids
+        return self.mm_token_type_ids
+
+    @property
     def raw_inputs_embeds(self) -> torch.FloatTensor | None:
         """Full (un-split) inputs_embeds across all SP ranks.
 
@@ -651,6 +670,7 @@ class SequenceContext:
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
+            raw_mm_token_type_ids=overrides.get("raw_mm_token_type_ids", self._raw_mm_token_type_ids),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
         )
