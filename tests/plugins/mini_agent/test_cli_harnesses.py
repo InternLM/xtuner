@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ from mini_agent import (
     WorkerRequest,
     decode_worker_result,
 )
-from mini_agent.harness_api import HarnessContext
+from mini_agent.harness_api import HarnessContext, HarnessOutcome, ProcessOutput
 from mini_agent.harnesses import claude_code_text_only_hook
 from mini_agent.harnesses.claude_code import ClaudeCodeHarness
 from mini_agent.protocol import Failure
@@ -171,6 +171,23 @@ def test_claude_code_stream_idle_timeout_tracks_the_request_budget(tmp_path):
     assert invocation.env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == invocation.env["API_TIMEOUT_MS"]
     # 未禁用后台任务时, claude 2.1.119/2.1.337 会在后台任务存活时拒绝退出并静默挂起。
     assert invocation.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+
+
+def test_claude_code_pins_model_aliases_and_thinking_budget(tmp_path):
+    # 别名、子代理与思考预算显式指向实验模型；思考预算随输出上限缩放并夹在 [1024, 31999]。
+    env = ClaudeCodeHarness().prepare({"claude_bin": "claude"}, _claude_context(tmp_path)).env
+    aliases = (
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    )
+    assert {key: env[key] for key in aliases} == dict.fromkeys(aliases, "model")
+    assert env["CLAUDE_CODE_DISABLE_THINKING"] == "0"
+    assert env["MAX_THINKING_TOKENS"] == "99"  # max_tokens=100 时思考预算不超过输出上限
+    large = _claude_context(tmp_path)
+    large = replace(large, model=replace(large.model, sequence_limits=SequenceLimits(65536, 65536, 32768)))
+    assert ClaudeCodeHarness().prepare({"claude_bin": "claude"}, large).env["MAX_THINKING_TOKENS"] == "31999"
 
 
 def _claude_context(tmp_path, tool_user=None):
@@ -360,6 +377,49 @@ def test_claude_code_text_only_stays_opt_in(tmp_path):
 def test_claude_code_rejects_non_boolean_text_only(tmp_path):
     failure = ClaudeCodeHarness().prepare({"claude_bin": "claude", "text_only": "yes"}, _claude_context(tmp_path))
     assert failure == Failure("CONFIG_INVALID", "prepare", "claude_code option text_only must be a boolean")
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "max"])
+def test_claude_code_effort_is_forwarded_only_when_configured(tmp_path, effort):
+    # 合法 effort 追加 --effort <level>；未配置时 argv 与旧行为完全一致。
+    configured = ClaudeCodeHarness().prepare({"claude_bin": "claude", "effort": effort}, _claude_context(tmp_path))
+    assert configured.argv[configured.argv.index("--effort") + 1] == effort
+    assert "--effort" not in ClaudeCodeHarness().prepare({"claude_bin": "claude"}, _claude_context(tmp_path)).argv
+
+
+@pytest.mark.parametrize("effort", ["ultra", "", 3, True])
+def test_claude_code_rejects_invalid_effort(tmp_path, effort):
+    # 非枚举值在 prepare 阶段快速失败，不会带着错误参数启动 CLI，也不白建隔离 HOME。
+    failure = ClaudeCodeHarness().prepare({"claude_bin": "claude", "effort": effort}, _claude_context(tmp_path))
+    assert failure == Failure(
+        "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
+    )
+    assert not (tmp_path / "work" / "claude_home").exists()
+
+
+def test_claude_code_reports_max_output_tokens_as_a_verifiable_terminal(tmp_path):
+    # 真实 2.1.x JSONL：subtype 仍是 success，is_error 且 api_error=max_output_tokens，退出码 1；
+    # 输出触顶是可验分终态，不再按进程失败提前结束业务。
+    event = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "terminal_reason": "api_error",
+        "api_error": "max_output_tokens",
+        "result": "API Error: Claude's response exceeded the 16384 output token maximum.",
+    }
+    proc = ProcessOutput(1, (json.dumps(event) + "\n").encode(), b"[claude-code:unrecognized_model]\n")
+    assert ClaudeCodeHarness().interpret(proc, _claude_context(tmp_path)) == HarnessOutcome(
+        "MaxOutputTokens", event["result"]
+    )
+
+
+def test_claude_code_keeps_unrelated_nonzero_exits_as_harness_exit(tmp_path):
+    # 没有 max_output_tokens 标记的非零退出仍是普通 HARNESS_EXIT。
+    proc = ProcessOutput(1, b"", b"segfault")
+    assert ClaudeCodeHarness().interpret(proc, _claude_context(tmp_path)) == Failure(
+        "HARNESS_EXIT", "agent", "claude exit=1"
+    )
 
 
 def test_claude_code_keeps_restricted_tool_users_out_of_sandbox_mode(tmp_path, monkeypatch):

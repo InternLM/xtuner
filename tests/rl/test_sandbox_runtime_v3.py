@@ -1,5 +1,26 @@
 """Runtime lifecycle through a real HTTP connection to an external platform
-double."""
+double.
+
+XT-T3 review-fix behaviors:
+
+TestNetworkPolicyEgress
+  test_deny_rules_precede_allow_and_box_stays_online
+TestTerminalStatesAndControlRetry
+  test_wait_ready_treats_terminated_and_deleted_as_terminal
+  test_command_status_maps_terminal_sandbox_state_without_status_retry
+  test_idempotent_get_retries_transient_status_but_post_never_replays
+  test_get_retries_transport_errors_but_put_and_delete_never_replay
+TestArtifactTransfer
+  test_single_box_directory_artifact_round_trips_between_boxes
+  test_single_box_empty_and_missing_directories_are_explicit
+  test_invalid_artifact_kind_is_rejected_for_single_box_and_compose
+TestMirrorEnvironment
+  test_named_trial_injects_mirror_env_and_default_idle_limit
+TestWorkerLimits
+  test_budgets_idle_passes_through_to_worker_limits
+TestNativeJobPollingBackoff
+  test_poll_backoff_steps_from_200ms_to_1s_after_five_seconds
+"""
 
 import asyncio
 import json
@@ -849,6 +870,137 @@ def test_prepare_and_verify_run_real_shell_and_preserve_nonzero_grade_evidence(t
     grader = next(job for job in jobs.values() if job["kind"] == "grader")
     assert Path(grader["artifact_paths"]["grade"]).read_bytes() == b"prepared"
     assert grader["artifact_errors"] == {}
+
+
+class TestArtifactTransfer:
+    """单盒目录产物快照、还原与非法 kind 拒绝。"""
+
+    def test_single_box_directory_artifact_round_trips_between_boxes(self, tmp_path):
+        # 单盒 kind=dir 走 Runtime 的临时 tar 路径，并能还原到另一只箱的目录。
+        from mini_agent import Failure
+        from sandbox_http_fixture import SandboxPlatform
+
+        source = tmp_path / "source"
+        (source / "nested").mkdir(parents=True)
+        (source / "nested" / "answer.txt").write_text("payload")
+        dest = tmp_path / "restored"
+        platform = SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        result = {}
+
+        async def scenario():
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                async with SandboxRuntime(cfg, context(tmp_path, attempt=3, request=2), ResourceSpec()) as rt:
+                    solver = await rt.acquire("solver", image="test")
+                    assert not isinstance(solver, Failure), solver
+                    captured = await rt.capture_artifact(solver, {"source": str(source), "kind": "dir"})
+                    assert not isinstance(captured, Failure), captured
+                    verifier = await rt.acquire("verifier", image="test")
+                    assert not isinstance(verifier, Failure), verifier
+                    result["restore"] = await rt.restore_artifact(
+                        verifier, {"source": str(source), "dest": str(dest), "kind": "dir"}, captured[0]
+                    )
+                    result["kind"] = captured[1]
+
+        asyncio.run(scenario())
+        assert result["kind"] == "dir" and result["restore"] is None
+        assert (dest / "nested" / "answer.txt").read_text() == "payload"
+
+    def test_single_box_empty_and_missing_directories_are_explicit(self, tmp_path):
+        # 空目录得到合法 tar 并可还原；缺失目录/文件显式失败且 finally 清掉临时归档。
+        from mini_agent import Failure
+        from sandbox_http_fixture import SandboxPlatform
+
+        platform = SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        restored_dir = tmp_path / "empty-dst"
+        missing = tmp_path / "missing"
+        result = {}
+
+        async def scenario():
+            async def sh(handle, command):
+                out = await rt.client.exec(handle, command, cwd="/", timeout=30)
+                assert not isinstance(out, Failure), out
+                return out
+
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                async with SandboxRuntime(cfg, context(tmp_path, attempt=3, request=2), ResourceSpec()) as rt:
+                    handle = await rt.acquire("main", image="test")
+                    assert not isinstance(handle, Failure), handle
+                    captured = await rt.capture_artifact(handle, {"kind": "dir", "source": str(empty)})
+                    assert not isinstance(captured, Failure), captured
+                    result["empty"] = (len(captured[0]), captured[1])
+                    result["restore"] = await rt.restore_artifact(
+                        handle,
+                        {"kind": "dir", "source": str(empty), "dest": str(restored_dir)},
+                        captured[0],
+                    )
+                    result["dir_exists"] = (await sh(handle, f"test -d {restored_dir} && echo yes")).stdout.strip()
+                    result["missing_dir"] = await rt.capture_artifact(handle, {"kind": "dir", "source": str(missing)})
+                    result["missing_file"] = await rt.capture_artifact(
+                        handle, {"kind": "file", "source": str(missing)}
+                    )
+                    result["leftovers"] = (
+                        await sh(handle, "ls -d /tmp/xt-art-in-* 2>/dev/null || echo clean")
+                    ).stdout.strip()
+
+        asyncio.run(scenario())
+        assert result["empty"][0] > 0 and result["empty"][1] == "dir"
+        assert result["restore"] is None and result["dir_exists"] == "yes"
+        assert isinstance(result["missing_dir"], Failure) and result["missing_dir"].code == "ARTIFACT_SNAPSHOT_FAILED"
+        assert isinstance(result["missing_file"], Failure) and result["missing_file"].code == "ARTIFACT_MISSING"
+        assert result["leftovers"] == "clean"
+
+    def test_invalid_artifact_kind_is_rejected_for_single_box_and_compose(self, tmp_path):
+        # 非法 kind 在分发前统一拒绝，单盒与 Compose handle 返回同一 Failure。
+        from mini_agent import Failure
+        from sandbox_http_fixture import SandboxPlatform
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ComposeTarget, ResourceHandle
+
+        platform = SandboxPlatform(tmp_path / "platform")
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        results = []
+
+        async def scenario():
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                async with SandboxRuntime(cfg, context(tmp_path), ResourceSpec()) as rt:
+                    composed = ComposeTarget("proj", "/proj", ("compose.yaml",), "main", "cid")
+                    for handle in (
+                        ResourceHandle("single", "sid"),
+                        ResourceHandle("compose", "sid", compose=composed),
+                    ):
+                        captured = await rt.capture_artifact(handle, {"kind": "socket", "source": "/w"})
+                        restored = await rt.restore_artifact(handle, {"kind": "socket", "source": "/w"}, b"x")
+                        results.append((captured, restored))
+
+        asyncio.run(scenario())
+        for captured, restored in results:
+            assert isinstance(captured, Failure) and captured.code == "ARTIFACT_UNSUPPORTED"
+            assert isinstance(restored, Failure) and restored.code == "ARTIFACT_UNSUPPORTED"
 
 
 def test_runner_setup_failure_deletes_sandbox_and_never_uploads_private_verifier(tmp_path):
@@ -1773,6 +1925,280 @@ def test_create_time_network_policy_and_ready_budget(tmp_path, platform, status)
     asyncio.run(scenario())
 
 
+class TestNetworkPolicyEgress:
+    """结构化 egress 规则的序列化顺序与在线判定。"""
+
+    def test_deny_rules_precede_allow_and_box_stays_online(self, tmp_path):
+        # default_action=allow 的 deny 规则先于 allow 下发；该箱仍按在线箱执行需要网络的安装。
+        import shlex
+
+        from mini_agent import CommandInstall, Failure
+        from sandbox_http_fixture import SandboxPlatform
+
+        platform = SandboxPlatform(tmp_path / "platform")
+        marker = tmp_path / "installed"
+        posts = []
+
+        async def record(req):
+            if req.method == "POST" and req.path == "/v1/sandboxes":
+                posts.append(await req.json())
+                return web.json_response({"id": "owned-main"})
+            return await platform(req)
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        harness = HarnessSpec(
+            "mini_swe",
+            install=(CommandInstall(argv=("sh", "-c", f"touch {shlex.quote(str(marker))}"), requires_network=True),),
+            install_stage="before_agent",
+        )
+
+        async def scenario():
+            async with platform_server(record) as url:
+                cfg = SandboxRuntimeConfig(endpoint=url, project="test", credential_file=str(key), harness=harness)
+                async with SandboxRuntime(cfg, context(tmp_path, attempt=3, request=2), ResourceSpec()) as rt:
+                    handle = await rt.acquire(
+                        "main",
+                        image="test",
+                        network_policy={
+                            "default_action": "allow",
+                            "egress": [
+                                {"ref": "model_host"},
+                                "mirror.test",
+                                {"action": "deny", "target": "blocked.test"},
+                            ],
+                        },
+                    )
+                    assert not isinstance(handle, Failure), handle
+                    assert await rt.install_harness(handle, stage="before_agent") is None
+
+        asyncio.run(scenario())
+        assert posts[0]["networkPolicy"] == {
+            "defaultAction": "allow",
+            "egress": [
+                {"action": "deny", "target": "blocked.test"},
+                {"action": "allow", "target": "model"},
+                {"action": "allow", "target": "mirror.test"},
+            ],
+        }
+        assert marker.exists()
+
+
+class TestTerminalStatesAndControlRetry:
+    """平台终态快速失败与控制面重试边界。"""
+
+    @pytest.mark.parametrize("platform,state", [("dbox", "terminated"), ("dbox", "deleted"), ("hbox", "Deleted")])
+    def test_wait_ready_treats_terminated_and_deleted_as_terminal(self, tmp_path, platform, state):
+        # ready 等待遇到 terminated/deleted（大小写不敏感）立即失败并进入清理，不等满预算。
+        from mini_agent import Failure
+
+        async def scenario():
+            deleted = []
+
+            async def provider(req):
+                if req.method == "POST":
+                    body = {"id": "gone"}
+                    if platform == "hbox":
+                        body |= {"status": {"state": "Pending"}, "accessToken": "sat"}
+                    return web.json_response(body, status=202)
+                if req.method == "DELETE":
+                    deleted.append("gone")
+                    return web.Response(status=204)
+                if deleted:
+                    return web.Response(status=404)
+                return web.json_response({"state": state} if platform == "dbox" else {"status": {"state": state}})
+
+            key = tmp_path / "key"
+            key.write_text("external-test-key")
+            async with platform_server(provider) as url:
+                async with SandboxRuntime(
+                    SandboxRuntimeConfig(
+                        platform=platform,
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                        max_turns=1,
+                        tool_user=None,
+                        tool_env={},
+                    ),
+                    context(tmp_path, attempt=3, ready=0.2, cleanup=1, request=1),
+                    ResourceSpec(cpus=1, memory_mb=64),
+                ) as rt:
+                    result = await rt.acquire("main", image="img")
+                    assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+            assert deleted == ["gone"]
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("state", ["terminated", "deleted", "failed"])
+    def test_command_status_maps_terminal_sandbox_state_without_status_retry(self, tmp_path, state):
+        # execd 503 是语义回执只请求一次；终态诊断按白名单取顶层 message 且不出现 ": None"。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxCommands
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            status_calls = 0
+
+            async def provider(req):
+                nonlocal status_calls
+                if "/command/status/" in req.path:
+                    status_calls += 1
+                    return web.Response(status=503)
+                if req.path == "/v1/sandboxes/owned":
+                    return web.json_response({"state": state, "message": "OOMKilled"})
+                raise AssertionError(req.path)
+
+            key = tmp_path / "key"
+            key.write_text("external-test-key")
+            async with platform_server(provider) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                client = OpenSandboxClient(cfg, "attempt-1")
+                try:
+                    commands = OpenSandboxCommands(client, ResourceHandle("main", "owned", token="execd-secret"), 2)
+                    status = await commands.get_command_status("cid")
+                finally:
+                    await client.aclose()
+            assert status_calls == 1
+            assert isinstance(status, Failure) and status.code == "SANDBOX_TERMINATED"
+            assert "OOMKilled" in status.detail and ": None" not in status.detail
+            assert "execd-secret" not in status.detail
+
+        asyncio.run(scenario())
+
+    def test_idempotent_get_retries_transient_status_but_post_never_replays(self, tmp_path):
+        # 幂等 GET 对 503 退避重试一次；POST /v1/sandboxes 严格只发一次。
+        from mini_agent import Failure
+
+        async def scenario():
+            posts, reads = [], 0
+
+            async def provider(req):
+                nonlocal reads
+                if req.method == "POST" and req.path == "/v1/sandboxes":
+                    posts.append(await req.json())
+                    return web.Response(status=503)
+                if req.path == "/v1/sandboxes/owned":
+                    reads += 1
+                    return web.Response(status=503) if reads == 1 else web.json_response({"state": "running"})
+                raise AssertionError(req.path)
+
+            key = tmp_path / "key"
+            key.write_text("external-test-key")
+            async with platform_server(provider) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                client = OpenSandboxClient(cfg, "attempt-1")
+                try:
+                    created = await client.create(
+                        image="img",
+                        ports=(),
+                        resources=ResourceSpec(),
+                        ttl=60,
+                        token="t",
+                        op_id="op",
+                        timeout=5,
+                    )
+                    info = await client.get_info("owned", timeout=5)
+                finally:
+                    await client.aclose()
+            assert isinstance(created, Failure) and created.code == "CREATE_FAILED"
+            assert len(posts) == 1
+            assert reads == 2 and info == {"state": "running"}
+
+        asyncio.run(scenario())
+
+    def test_get_retries_transport_errors_but_put_and_delete_never_replay(self, tmp_path):
+        # 幂等 GET 对连接被对端掐断重试一次；PUT/DELETE 即使收到 503 也只发一次。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import NetworkPolicy
+
+        async def scenario():
+            attempts = 0
+
+            async def drop_first(reader, writer):
+                nonlocal attempts
+                attempts += 1
+                await reader.readuntil(b"\r\n\r\n")
+                if attempts == 1:
+                    writer.close()
+                    return
+                body = b'{"state": "running"}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\n\r\n"
+                    + body
+                )
+                await writer.drain()
+                writer.close()
+
+            server = await asyncio.start_server(drop_first, "127.0.0.1", 0)
+            sockets = server.sockets
+            assert sockets is not None
+            port = sockets[0].getsockname()[1]
+            key = tmp_path / "key"
+            key.write_text("external-test-key")
+            cfg = SandboxRuntimeConfig(
+                endpoint=f"http://127.0.0.1:{port}",
+                project="test",
+                credential_file=str(key),
+                harness=HarnessSpec("mini_swe"),
+            )
+            client = OpenSandboxClient(cfg, "attempt-1")
+            try:
+                info = await client.get_info("owned", timeout=5)
+            finally:
+                await client.aclose()
+                server.close()
+                await server.wait_closed()
+            assert info == {"state": "running"} and attempts == 2
+
+            puts, deletes = [], []
+
+            async def provider(req):
+                if req.method == "PUT":
+                    puts.append(req.path)
+                    return web.Response(status=503)
+                if req.method == "DELETE":
+                    deletes.append(req.path)
+                    return web.Response(status=503)
+                if req.path == "/v1/sandboxes/gone":
+                    return web.Response(status=404)
+                raise AssertionError((req.method, req.path))
+
+            async with platform_server(provider) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                client = OpenSandboxClient(cfg, "attempt-1")
+                try:
+                    updated = await client.update_network_policy("gone", NetworkPolicy("allow"), timeout=2)
+                    deleted = await client.delete("gone", timeout=2)
+                finally:
+                    await client.aclose()
+            assert isinstance(updated, Failure) and updated.code == "NETWORK_POLICY_UPDATE_FAILED"
+            assert deleted is None
+            assert len(puts) == 1 and len(deletes) == 1
+
+        asyncio.run(scenario())
+
+
 def test_env_gateway_acquire_returns_handle_after_create_and_wait_ready(tmp_path):
     from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
 
@@ -1882,7 +2308,7 @@ def named_task(*, shared=False, service_box=None):
     }
 
 
-async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_options):
+async def run_named_trial(tmp_path, data, platform, *, strict=True, budgets=None, **config_options):
     from types import SimpleNamespace
 
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
@@ -1920,7 +2346,7 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_opt
             task,
             "named-sid",
             tmp_path / "attempt",
-            Budgets(attempt=2, agent=1, cleanup=0.06, request=1),
+            budgets or Budgets(attempt=2, agent=1, cleanup=0.06, request=1),
             ModelSettings("http://model", "named-sid", "test", {}, SequenceLimits(100, 100, 10)),
             SimpleNamespace(finish_agent_session=SimpleNamespace(remote=finish)),
         )
@@ -2445,7 +2871,146 @@ def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
         if path.endswith("/request.json")
     )
     request = WorkerRequest.from_json(wire.decode())
-    assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)
+    assert request.max_request_body_bytes == (64 * 1024**2 if limit is None else limit)
+
+
+@pytest.mark.parametrize("reap_descendants", [None, False])
+def test_sandbox_trial_sends_reap_descendants_in_worker_request(tmp_path, reap_descendants):
+    # 宿主配置必须原样落进 request.json：默认 True，显式 False 不得被默认值覆盖。
+    from mini_agent import WorkerRequest
+    from named_sandbox_http_fixture import NamedSandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+    platform = NamedSandboxPlatform()
+    options = {} if reap_descendants is None else {"reap_descendants": reap_descendants}
+    result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, **options))
+    assert isinstance(result, TrialResult), result
+    (wire,) = (
+        content
+        for files in platform.files.values()
+        for path, content in files.items()
+        if path.endswith("/request.json")
+    )
+    request = WorkerRequest.from_json(wire.decode())
+    assert request.reap_descendants is (True if reap_descendants is None else reap_descendants)
+
+
+class TestMirrorEnvironment:
+    """在线镜像 env 缺省注入与 HarnessLimits 限制透传。"""
+
+    def test_named_trial_injects_mirror_env_and_default_idle_limit(self, tmp_path):
+        # 在线 Agent 工具环境以镜像 extra_env 兜底且不覆盖容器同名值；缺省 idle 限制为 900s。
+        from mini_agent import WorkerRequest
+        from named_sandbox_http_fixture import NamedSandboxPlatform
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import PackageMirrorSpec
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+        platform = NamedSandboxPlatform()
+        mirror = PackageMirrorSpec(extra_env={"UV_DEFAULT_INDEX": "http://mirror/simple", "LANG": "mirror"})
+        result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, pkg_mirror=mirror))
+        assert isinstance(result, TrialResult), result
+        (wire,) = (
+            content
+            for files in platform.files.values()
+            for path, content in files.items()
+            if path.endswith("/request.json")
+        )
+        request = WorkerRequest.from_json(wire.decode())
+        assert request.tool_env["UV_DEFAULT_INDEX"] == "http://mirror/simple"
+        assert request.tool_env["LANG"] == "C.UTF-8"
+        assert request.tool_env["PWD"] == "/workspace"
+        assert request.limits.idle_seconds == 900.0
+
+
+class TestWorkerLimits:
+    """Budgets.idle 端到端透传到 WorkerRequest.limits.idle_seconds。"""
+
+    @pytest.mark.parametrize("idle", [1200.0, None])
+    def test_budgets_idle_passes_through_to_worker_limits(self, tmp_path, idle):
+        # 显式 idle 与关闭看门狗的 None 都必须原样进入 HarnessLimits。
+        from mini_agent import WorkerRequest
+        from named_sandbox_http_fixture import NamedSandboxPlatform
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+        platform = NamedSandboxPlatform()
+        budgets = Budgets(attempt=2, agent=1, cleanup=0.06, request=1, idle=idle)
+        result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, budgets=budgets))
+        assert isinstance(result, TrialResult), result
+        (wire,) = (
+            content
+            for files in platform.files.values()
+            for path, content in files.items()
+            if path.endswith("/request.json")
+        )
+        assert WorkerRequest.from_json(wire.decode()).limits.idle_seconds == idle
+
+
+class TestNativeJobPollingBackoff:
+    """NativeJob.wait 前 5 秒 0.2s、之后 1s 的分段轮询。"""
+
+    def test_poll_backoff_steps_from_200ms_to_1s_after_five_seconds(self, tmp_path, monkeypatch):
+        # 虚拟时钟下前 25 次 0.2s、跨过 5s 后转为 1.0s，命令仍正常返回 rc。
+        from types import SimpleNamespace
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox import jobs
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import NativeJob
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets
+
+        polls = 0
+
+        async def provider(req):
+            nonlocal polls
+            if "/command/status/" in req.path:
+                polls += 1
+                return web.json_response({"running": polls <= 30, "exit_code": None if polls <= 30 else 0})
+            if req.path.endswith("/logs"):
+                return web.Response(text="output")
+            raise AssertionError(req.path)
+
+        clock = {"now": 0.0}
+        delays: list[float] = []
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            clock["now"] += delay
+
+        monkeypatch.setattr(jobs, "asyncio", SimpleNamespace(sleep=fake_sleep))
+        monkeypatch.setattr(jobs, "monotonic", lambda: clock["now"])
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+
+        async def scenario():
+            async with platform_server(provider) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                )
+                client = OpenSandboxClient(cfg, "attempt-1")
+                job = NativeJob(
+                    id="job",
+                    resource=ResourceHandle("main", "owned", token="t"),
+                    kind="grader",
+                    directory="/private/jobs/job",
+                    client=client,
+                    budgets=Budgets(request=2, read_recovery=5),
+                    output_dir=tmp_path,
+                )
+                job.command_id = "cid"
+                try:
+                    return await job.wait(30)
+                finally:
+                    await client.aclose()
+
+        assert asyncio.run(scenario()) == 0
+        assert delays[:25] == [0.2] * 25
+        assert delays[25:] and set(delays[25:]) == {1.0}
 
 
 def test_task_documentation_entry_links_resolve_to_the_shared_contract():
@@ -2477,3 +3042,160 @@ def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
     # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
     command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
     assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"
+
+
+class TestWaitReadyDiagnostics:
+    """Sandbox/ready 失败终态保留平台诊断，且绝不泄露凭据或非诊断字段。"""
+
+    @staticmethod
+    def _dbox_info(**overrides):
+        # DBox 真实失败报文的最小完整形状：env.token、image 等非诊断字段不得进入 detail。
+        info = {
+            "id": "failed-id",
+            "sandboxID": "failed-id",
+            "state": "failed",
+            "status": {"state": "failed"},
+            "runtimeType": "container",
+            "capabilities": {"snapshot": False, "pause": False},
+            "projectID": "test",
+            "createdBy": "user",
+            "image": {"uri": "registry.example/secret-image:1"},
+            "metadata": {"operation_id": "op", "purpose": "agent-rl-attempt"},
+            "timeout": 600,
+            "maxLifeTime": 600,
+            "entrypoint": ["sleep", "inf"],
+            "resourceLimits": {"cpu": "1", "memory": "1024Mi"},
+            "env": {"EXECD_ACCESS_TOKEN": "sha256:secret-token"},
+            "ports": [{"containerPort": 18080, "name": "p18080", "protocol": "tcp"}],
+            "extensions": {"project": "test", "runtimeClassName": "sysbox-runc"},
+            "backendName": "opensandbox",
+        }
+        info.update(overrides)
+        return info
+
+    @staticmethod
+    def _wait_ready(tmp_path, info):
+        # 走真实 OpenSandboxClient 与本地 HTTP 平台替身，只替换外部平台报文。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                return web.json_response(info)
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = OpenSandboxClient(
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    return await client.wait_ready(ResourceHandle("main", "failed-id", token="execd"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        return result
+
+    @pytest.mark.parametrize(
+        ("info", "expected_detail"),
+        [
+            (
+                {
+                    "state": "failed",
+                    "status": {"state": "failed", "reason": "ImagePullBackOff", "message": "pull failed"},
+                },
+                'failed-id: {"message": "pull failed", "reason": "ImagePullBackOff"}',
+            ),
+            ({"state": "failed", "message": "ImagePullBackOff"}, 'failed-id: {"message": "ImagePullBackOff"}'),
+            ({"state": "failed"}, "failed-id"),
+        ],
+    )
+    def test_failed_state_reports_platform_diagnostics(self, tmp_path, info, expected_detail):
+        # 失败终态应把平台 status 或顶层 reason/message 拼进 detail，无诊断字段时返回裸 id。
+        assert self._wait_ready(tmp_path, info).detail == expected_detail
+
+    def test_full_dbox_payload_never_leaks_env_token(self, tmp_path):
+        # 完整 DBox 报文必须使用平铺 message，且 detail 不包含 env 凭据或 image 等非诊断字段。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="ImagePullBackOff: image not found")).detail
+        assert detail == 'failed-id: {"message": "ImagePullBackOff: image not found"}'
+        assert "secret-token" not in detail
+        assert "secret-image" not in detail
+
+    def test_empty_status_fields_fall_back_to_metadata_failure_reason(self, tmp_path):
+        # status 的 reason/message 为空串时不得阻止回退，应保留 metadata.failureReason。
+        info = self._dbox_info(
+            status={"state": "failed", "reason": "", "message": ""},
+            metadata={"failureReason": "exitCode=137", "operation_id": "op"},
+        )
+        detail = self._wait_ready(tmp_path, info).detail
+        assert detail == 'failed-id: {"failureReason": "exitCode=137"}'
+        assert "secret-token" not in detail
+
+    def test_full_payload_without_diagnostics_returns_bare_id(self, tmp_path):
+        # 完整报文没有任何诊断字段时必须严格返回裸 sandbox_id，不 dump 其他配置。
+        assert self._wait_ready(tmp_path, self._dbox_info()).detail == "failed-id"
+
+    def test_long_platform_diagnostics_are_truncated(self, tmp_path):
+        # 平台报文可能很长，Failure.detail 只保留前 500 个诊断字符。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="x" * 600)).detail
+        assert len(detail) == len("failed-id: ") + 500
+        assert detail.startswith('failed-id: {"message": "xxxx')
+
+    def test_hbox_failed_state_reports_diagnostics_without_access_token(self, tmp_path):
+        # HBox 嵌套 status 失败终态同样保留 reason/message，且不泄露 create 返回的 accessToken。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                assert req.query["project"] == "test"
+                if req.method == "POST":
+                    return web.json_response(
+                        {"id": "hbox-failed", "status": {"state": "Pending"}, "accessToken": "server-secret-sat"},
+                        status=202,
+                    )
+                return web.json_response({"status": {"state": "Failed", "reason": "OOMKilled", "message": "killed"}})
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = HBoxClient(
+                    SandboxRuntimeConfig(
+                        platform="hbox",
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    created = await client.create(
+                        image="swe-image",
+                        ports=(),
+                        resources=ResourceSpec(cpus=1, memory_mb=1024),
+                        ttl=60,
+                        token="execd-token",
+                        op_id="op",
+                        timeout=2,
+                    )
+                    assert created == ("hbox-failed", "")
+                    return await client.wait_ready(ResourceHandle("main", created[0], token="execd-token"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        assert result.detail == 'hbox-failed: {"message": "killed", "reason": "OOMKilled"}'
+        assert "server-secret-sat" not in result.detail

@@ -21,6 +21,12 @@ class ClaudeCodeHarness(HarnessAdapter):
         text_only = options.get("text_only", False)
         if type(text_only) is not bool:
             return Failure("CONFIG_INVALID", "prepare", "claude_code option text_only must be a boolean")
+        # 2.1.337 另有 xhigh 档；实验与评测口径为 low/medium/high/max，暂不放宽。
+        effort = options.get("effort")
+        if effort is not None and (not isinstance(effort, str) or effort not in {"low", "medium", "high", "max"}):
+            return Failure(
+                "CONFIG_INVALID", "prepare", "claude_code option effort must be one of low, medium, high, max"
+            )
         home: Path = ctx.make_cli_home("claude_home")
         # 注意：ANTHROPIC_BASE_URL 不能带 /v1，SDK 会自动拼接 /v1/messages；
         # 必须禁用非必要遥测流量（防止发 POST /api/event_logging/batch）并关闭 SDK 重试与联网工具。
@@ -32,6 +38,13 @@ class ClaudeCodeHarness(HarnessAdapter):
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
             "ANTHROPIC_MODEL": ctx.model.name,
+            # 别名、子代理与思考预算都显式钉在实验模型上，避免 CLI 默认别名路由到官方模型。
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": ctx.model.name,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": ctx.model.name,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": ctx.model.name,
+            "CLAUDE_CODE_SUBAGENT_MODEL": ctx.model.name,
+            "CLAUDE_CODE_DISABLE_THINKING": "0",
+            "MAX_THINKING_TOKENS": str(min(31999, max(1, ctx.max_tokens - 1))),
             "ENABLE_TOOL_SEARCH": "false",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
@@ -76,6 +89,8 @@ class ClaudeCodeHarness(HarnessAdapter):
             }
             argv.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
             instruction = f"{TEXT_ONLY_MESSAGE}\n\n{ctx.instruction}"
+        if effort is not None:
+            argv.extend(["--effort", effort])
         if ctx.limits.max_turns is not None:
             argv.extend(["--max-turns", str(ctx.limits.max_turns)])
         argv.extend(["--", instruction])
@@ -90,6 +105,10 @@ class ClaudeCodeHarness(HarnessAdapter):
         if result_ev is not None and result_ev.get("subtype") == "error_max_turns":
             text: JsonValue = result_ev.get("result")
             return HarnessOutcome("MaxTurns", text if isinstance(text, str) else None)
+        # 撞输出上限时 claude 以 exit=1 退出（subtype 仍是 success）：这是可验分的超长终态，不是进程崩溃。
+        if result_ev is not None and result_ev.get("api_error") == "max_output_tokens":
+            detail = result_ev.get("result")
+            return HarnessOutcome("MaxOutputTokens", detail if isinstance(detail, str) else None)
         # 2) 非 max-turns 场景仍要求退出码为 0。
         if (err := proc.require_zero_exit("claude")) is not None:
             return err

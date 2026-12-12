@@ -79,21 +79,21 @@ def successful_reply():
 
 
 class _BlockingSearch:
-    """Trace-store search double that holds on_request() open until released."""
+    """Trace-store prefix lookup double that holds on_request() open until released."""
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def remote(self, session_id, prompt_text, *, filter_none):
+    async def remote(self, session_id, prompt_text):
         self.entered.set()
         await self.release.wait()
-        return "", []
+        return 0, b"", False
 
 
 class _BlockingTraceStore:
     def __init__(self) -> None:
-        self.search = _BlockingSearch()
+        self.search_prefix_ids = _BlockingSearch()
 
 
 class TestClosedGateShortCircuit:
@@ -125,9 +125,9 @@ class TestClosedGateShortCircuit:
                         return response.status, await response.json()
 
                 request_task = asyncio.create_task(post())
-                await asyncio.wait_for(store.search.entered.wait(), 5)
+                await asyncio.wait_for(store.search_prefix_ids.entered.wait(), 5)
                 await server.close_requests()
-                store.search.release.set()
+                store.search_prefix_ids.release.set()
 
                 status, payload = await asyncio.wait_for(request_task, 5)
                 assert status == 410

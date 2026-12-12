@@ -413,6 +413,13 @@ class SandboxRuntime:
         policy = entry.spec.post_start_network_policy or entry.spec.network_policy
         return policy is not None and policy.default_action == "deny"
 
+    def _mirror_env(self, resource: ResourceHandle) -> dict[str, str]:
+        """在线沙箱把镜像 env 作为低优先级缺省值；离线且跳过镜像的沙箱不收任何值。"""
+        spec = self.sandbox_cfg.pkg_mirror
+        if spec is None or not spec.extra_env or (spec.skip_when_offline and self._offline(resource)):
+            return {}
+        return spec.extra_env
+
     async def apply_package_mirror(self, resource: ResourceHandle) -> Failure | None:
         """Apply the optional package mirror once per sandbox, before prepare.
 
@@ -421,14 +428,28 @@ class SandboxRuntime:
         """
         if resource.id in self._mirrored:
             return None
-        mirrored = await run_package_mirror(
-            self.client,
-            resource,
-            self.sandbox_cfg.pkg_mirror,
-            offline=self._offline(resource),
-        )
+        spec = self.sandbox_cfg.pkg_mirror
+        if spec is None:
+            return None
+        mirrored = await run_package_mirror(self.client, resource, spec, offline=self._offline(resource))
         if isinstance(mirrored, Failure):
-            return mirrored
+            if not spec.best_effort:
+                return mirrored
+            # 尽力而为：保留诊断但不终止样本，后续阶段继续使用未镜像的容器环境。
+            logger.warning(
+                "Package mirror best-effort failed sid=%s box=%s: %s",
+                self.ctx.session_id,
+                resource.name,
+                mirrored.detail,
+            )
+            if observation := current_observation():
+                observation.emit(
+                    "package_mirror_failed",
+                    sandbox_id=resource.id,
+                    resource_name=resource.name,
+                    code=mirrored.code,
+                    detail=mirrored.detail,
+                )
         self._mirrored.add(resource.id)
         return None
 
@@ -447,24 +468,65 @@ class SandboxRuntime:
     async def capture_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer
     ) -> tuple[bytes, str] | Failure:
-        if isinstance(self.client, ComposeAwareClient):
+        source, kind = artifact["source"], artifact.get("kind", "file")
+        # 非法 kind 在分发前统一拒绝，单盒与 Compose 的返回行为保持一致。
+        if kind not in {"file", "dir"}:
+            return Failure("ARTIFACT_UNSUPPORTED", "artifact", f"unsupported artifact kind: {kind}")
+        if resource.compose is not None and isinstance(self.client, ComposeAwareClient):
             return await self.client.capture_artifact(resource, artifact, timeout=self.budgets.request)
-        if artifact.get("kind", "file") != "file":
-            return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
-        payload = await self.client.download(resource, artifact["source"], timeout=self.budgets.request)
+        if kind == "file":
+            payload = await self.client.download(resource, source, timeout=self.budgets.request)
+            if isinstance(payload, Failure):
+                return payload
+            return Failure("ARTIFACT_MISSING", "artifact", source) if payload is None else (payload, "file")
+        # 单盒与 Compose 共用同一套临时归档协议；finally 保证无论成败都不留 tar 文件。
+        inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
+        try:
+            snap = await self.client.exec(
+                resource,
+                f"tar -czf {shlex.quote(inner_tar)} -C {shlex.quote(source)} .",
+                cwd="/",
+                timeout=self.budgets.request,
+            )
+            if isinstance(snap, Failure):
+                return snap
+            if snap.return_code != 0:
+                return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", snap.stderr[-500:])
+            payload = await self.client.download(resource, inner_tar, timeout=self.budgets.request)
+        finally:
+            await self.client.exec(resource, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0)
         if isinstance(payload, Failure):
             return payload
-        return Failure("ARTIFACT_MISSING", "artifact", artifact["source"]) if payload is None else (payload, "file")
+        return Failure("ARTIFACT_MISSING", "artifact", source) if payload is None else (payload, "dir")
 
     async def restore_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer, payload: bytes
     ) -> Failure | None:
-        if isinstance(self.client, ComposeAwareClient):
+        dest, kind = artifact.get("dest") or artifact["source"], artifact.get("kind", "file")
+        # 与 capture 相同：非法 kind 在分发前统一拒绝，DinD 不再落入 ComposeAwareClient 的 dir 分支。
+        if kind not in {"file", "dir"}:
+            return Failure("ARTIFACT_UNSUPPORTED", "artifact", f"unsupported artifact kind: {kind}")
+        if resource.compose is not None and isinstance(self.client, ComposeAwareClient):
             return await self.client.restore_artifact(resource, artifact, payload, timeout=self.budgets.request)
-        if artifact.get("kind", "file") != "file":
-            return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
-        return await self.client.upload(
-            resource, artifact.get("dest") or artifact["source"], payload, timeout=self.budgets.request
+        if kind == "file":
+            return await self.client.upload(resource, dest, payload, timeout=self.budgets.request)
+        inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
+        uploaded = await self.client.upload(resource, inner_tar, payload, timeout=self.budgets.request)
+        if isinstance(uploaded, Failure):
+            return uploaded
+        try:
+            result = await self.client.exec(
+                resource,
+                f"mkdir -p {shlex.quote(dest)} && tar -xzf {shlex.quote(inner_tar)} -C {shlex.quote(dest)}",
+                cwd="/",
+                timeout=self.budgets.request,
+            )
+        finally:
+            await self.client.exec(resource, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0)
+        if isinstance(result, Failure):
+            return result
+        return (
+            None if result.return_code == 0 else Failure("ARTIFACT_RESTORE_FAILED", "artifact", result.stderr[-500:])
         )
 
     async def _release_one(self, entry: _CreateEntry) -> Failure | None:
@@ -930,7 +992,15 @@ class SandboxRuntime:
             if isinstance(unpacked, Failure):
                 return unpacked
 
-        rc_files = await self._run_job(job, argv, cwd=cwd, env=env, timeout=self.budgets.attempt, outputs=())
+        rc_files = await self._run_job(
+            job,
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout=self.budgets.attempt,
+            outputs=(),
+            default_env=self._mirror_env(resource),
+        )
         if isinstance(rc_files, Failure):
             return rc_files
         rc, _ = rc_files
@@ -975,7 +1045,15 @@ class SandboxRuntime:
         if isinstance(staged, Failure):
             return staged
         argv, cwd, env = staged
-        job_out = await self._run_job(job, argv, cwd=cwd, env=env, timeout=self.budgets.verifier, outputs=outputs)
+        job_out = await self._run_job(
+            job,
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout=self.budgets.verifier,
+            outputs=outputs,
+            default_env=self._mirror_env(resource),
+        )
         if isinstance(job_out, Failure):
             return job_out
         rc, files = job_out
@@ -1237,11 +1315,12 @@ class SandboxRuntime:
         env: Mapping[str, str],
         timeout: float,
         outputs: Sequence[str],
+        default_env: Mapping[str, str] | None = None,
     ) -> tuple[int, dict[str, bytes]] | Failure:
         try:
             # This range owns launch, PID handoff, every poll and collection.
             async with asyncio.timeout(timeout) as scope:
-                started = await job.start(argv, cwd=cwd, env=env, timeout=timeout)
+                started = await job.start(argv, cwd=cwd, env=env, timeout=timeout, default_env=default_env)
                 if isinstance(started, Failure):
                     return started
                 rc = await self._wait_job(job, timeout)
@@ -1402,7 +1481,7 @@ class SandboxRuntime:
             environment = dict(entry.split("=", 1) for entry in result.stdout.split("\0") if entry)
         except ValueError as exc:
             return Failure("TOOL_ENVIRONMENT_INVALID", "prepare", str(exc))
-        return {**environment, **self.tool_env, "PWD": workspace.path}
+        return {**self._mirror_env(workspace.resource), **environment, **self.tool_env, "PWD": workspace.path}
 
     async def _prepare_worker_files(
         self,
@@ -1455,11 +1534,14 @@ class SandboxRuntime:
                 ),
                 command_seconds=self.budgets.command,
                 max_turns=self.max_turns,
+                # Budgets.idle 由配方显式配置；None 或 <=0 关闭 worker 侧空闲看门狗。
+                idle_seconds=self.budgets.idle,
             ),
             tool_user=self.tool_user,
             tool_env=tool_environment,
             trace_carrier=otel.current_carrier() if current_observation() else {},
             max_request_body_bytes=self.bridge_max_body_bytes,
+            reap_descendants=self.sandbox_cfg.reap_descendants,
         )
         req_path: str = f"{job.directory}/request.json"
         res_path: str = f"{job.directory}/result.json"
@@ -1623,10 +1705,13 @@ class SandboxRuntime:
         env: Mapping[str, str],
         timeout: float,
         outputs: Sequence[str],
+        default_env: Mapping[str, str] | None = None,
     ) -> tuple[int, dict[str, bytes]] | Failure:
         execution_error = None
         try:
-            outcome = await self._execute_job(job, argv, cwd=cwd, env=env, timeout=timeout, outputs=outputs)
+            outcome = await self._execute_job(
+                job, argv, cwd=cwd, env=env, timeout=timeout, outputs=outputs, default_env=default_env
+            )
         except BaseException as exc:
             execution_error = exc
         finally:

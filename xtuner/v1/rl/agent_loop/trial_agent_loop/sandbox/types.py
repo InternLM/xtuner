@@ -3,14 +3,15 @@ attempt."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
+from typing import Annotated, Any, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar, cast
 from urllib.parse import urlsplit
 
 import mini_agent as ma
 from mini_agent import Failure
 from mini_agent.protocol import DEFAULT_MAX_REQUEST_BODY_BYTES
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator
 from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec, SerializedResourceSpec
@@ -81,13 +82,29 @@ class SandboxVolume(BaseModel):
         return item
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 class PackageMirrorSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     script_path: str | None = Field(default=None, min_length=1)
     argv: tuple[str, ...] = ()
     env: dict[str, str] = Field(default_factory=dict)
+    # 镜像源环境变量只作在线沙箱的低优先级缺省值：镜像内置环境与任务显式 env 始终优先。
+    extra_env: dict[str, str] = Field(default_factory=dict)
+    # False 保持严格语义（PKG_MIRROR_FAILED 终止本样本）；配方可显式选择尽力而为。
+    best_effort: bool = False
     timeout_sec: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     skip_when_offline: bool = True
+
+    @field_validator("extra_env")
+    @classmethod
+    def _validate_env_names(cls, value: dict[str, str]) -> dict[str, str]:
+        # 缺省值会拼进 POSIX shell 条件，非法变量名必须在下发前拒绝。
+        invalid = next((key for key in value if not _ENV_NAME.fullmatch(key)), None)
+        if invalid is not None:
+            raise ValueError(f"invalid environment variable name: {invalid!r}")
+        return value
 
 
 class SandboxRuntimeConfig(BaseModel):
@@ -120,6 +137,8 @@ class SandboxRuntimeConfig(BaseModel):
     bridge_max_body_bytes: int = Field(default=DEFAULT_MAX_REQUEST_BODY_BYTES, gt=0, strict=True)
     fail_fast_on_worker_crash: bool = False
     require_clean_exit: bool = False
+    # True 保持既有隔离语义（Verifier 前收干净子树）；常驻服务题显式设 False 保留守护进程。
+    reap_descendants: bool = True
 
     def resolved_tool_env(self) -> dict[str, str]:
         if self.tool_env is not None:
@@ -185,37 +204,65 @@ class ModelHostRef(TypedDict):
     ref: Literal["model_host"]
 
 
+NetworkAction: TypeAlias = Literal["allow", "deny"]
+
+
+class NetworkRuleInput(TypedDict):
+    action: NetworkAction
+    target: str | ModelHostRef
+
+
 class NetworkPolicyInput(TypedDict):
     default_action: Literal["allow", "deny"]
-    egress: list[str | ModelHostRef]
+    # 兼容三种写法：裸 host、`{ref: model_host}` 与结构化 `{action, target}`。
+    egress: list[str | ModelHostRef | NetworkRuleInput]
+
+
+@dataclass(frozen=True)
+class NetworkRule:
+    action: NetworkAction
+    target: str
+
+
+def _resolve_egress_rule(item: object, model_url: str) -> NetworkRule:
+    """归一化裸 host、model_host 引用与结构化 action/target 规则。"""
+    action: object = "allow"
+    target: object = item
+    if isinstance(item, dict) and "action" in item:
+        # 结构化规则只允许 action/target 两键；多余字段说明调用方拼错，直接拒绝。
+        if set(item) != {"action", "target"}:
+            raise ValueError("invalid egress rule")
+        action, target = item.get("action"), item.get("target")
+    if target == {"ref": "model_host"}:
+        url = urlsplit(model_url)
+        if url.scheme not in {"http", "https"} or not url.hostname:
+            raise ValueError("expected model HTTP(S) hostname")
+        target = url.hostname
+    if action not in {"allow", "deny"}:
+        raise ValueError("invalid egress action")
+    if not isinstance(target, str) or not target:
+        raise ValueError("unknown egress target")
+    return NetworkRule(cast(NetworkAction, action), target)
 
 
 @dataclass(frozen=True)
 class NetworkPolicy:
     default_action: Literal["allow", "deny"]
-    egress: tuple[str, ...] = ()
+    egress: tuple[NetworkRule, ...] = ()
 
     @classmethod
     def resolve(cls, raw: NetworkPolicyInput, model_url: str) -> NetworkPolicy:
-        targets = []
-        for item in raw["egress"]:
-            if item == {"ref": "model_host"}:
-                url = urlsplit(model_url)
-                if url.scheme not in {"http", "https"} or not url.hostname:
-                    raise ValueError("expected model HTTP(S) hostname")
-                targets.append(url.hostname)
-            elif isinstance(item, str) and item:
-                targets.append(item)
-            else:
-                raise ValueError("unknown egress target")
         if raw["default_action"] not in {"allow", "deny"}:
             raise ValueError("invalid default_action")
-        return cls(raw["default_action"], tuple(targets))
+        return cls(raw["default_action"], tuple(_resolve_egress_rule(item, model_url) for item in raw["egress"]))
 
     def to_payload(self):
+        # deny 规则先于 allow 下发：平台按顺序匹配，先放行会让被封锁域名重新可达。
+        deny = [rule for rule in self.egress if rule.action == "deny"]
+        allow = [rule for rule in self.egress if rule.action == "allow"]
         return {
             "defaultAction": self.default_action,
-            "egress": [{"action": "allow", "target": t} for t in self.egress],
+            "egress": [{"action": rule.action, "target": rule.target} for rule in (*deny, *allow)],
         }
 
 

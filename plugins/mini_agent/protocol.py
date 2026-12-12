@@ -12,8 +12,8 @@ JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject: TypeAlias = dict[str, JsonValue]
 ProtocolName: TypeAlias = Literal["chat", "anthropic", "responses"]
-TerminalStatus: TypeAlias = Literal["Complete", "MaxTurns", "ContextLimit", "FormatError"]
-DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024**2
+TerminalStatus: TypeAlias = Literal["Complete", "MaxTurns", "MaxOutputTokens", "ContextLimit", "FormatError"]
+DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024**2
 
 
 def allowed_w3c_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -163,10 +163,15 @@ class WorkerRequest:
     tool_env: dict[str, str] = field(default_factory=dict)
     trace_carrier: dict[str, str] = field(default_factory=dict)
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    # True 保持既有隔离语义（Verifier 前收干净子树）；常驻服务题显式关闭以保留守护进程。
+    reap_descendants: bool = True
 
     def __post_init__(self) -> None:
         if type(self.max_request_body_bytes) is not int or self.max_request_body_bytes <= 0:
             raise ValueError("max_request_body_bytes must be a positive integer")
+        # 非 bool 的真值/字符串会静默反转保留语义，必须在 wire 入口快速失败。
+        if type(self.reap_descendants) is not bool:
+            raise ValueError("reap_descendants must be a boolean")
 
     @classmethod
     def from_json(cls, raw_text: str) -> WorkerRequest:
@@ -186,6 +191,7 @@ class WorkerRequest:
             tool_env=raw.get("tool_env", {}),
             trace_carrier=allowed_w3c_headers(carrier) if isinstance(carrier, dict) else {},
             max_request_body_bytes=raw.get("max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES),
+            reap_descendants=raw.get("reap_descendants", True),
         )
 
 
@@ -225,7 +231,7 @@ def decode_worker_envelope(payload: bytes) -> WorkerEnvelope:
         if not isinstance(data, dict):
             raise ValueError("worker report/failure must be an object")
         if raw["ok"]:
-            if data.get("terminal") not in ("Complete", "MaxTurns", "ContextLimit", "FormatError"):
+            if data.get("terminal") not in ("Complete", "MaxTurns", "MaxOutputTokens", "ContextLimit", "FormatError"):
                 raise ValueError("invalid worker terminal")
             if data.get("submission") is not None and not isinstance(data["submission"], str):
                 raise ValueError("submission must be a string or null")

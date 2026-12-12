@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
+import logging
 import shlex
 import subprocess
 import tarfile
@@ -22,9 +24,14 @@ from mini_agent import (
     MountInstall,
     SequenceLimits,
 )
+from sandbox_http_fixture import SandboxPlatform
+from test_sandbox_runtime_v3 import context, platform_server
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import run_harness_install, run_package_mirror
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
+    RESULT_DIR,
+    WORKSPACE,
     AgentResult,
     GradeEvidence,
     PackageMirrorSpec,
@@ -188,6 +195,185 @@ def test_package_mirror_offline_skip_and_argv_fallback(tmp_path):
     argv_spec = PackageMirrorSpec(argv=("sh", "-c", "exit 0"), env={"FLAG": "on"}, skip_when_offline=True)
     assert asyncio.run(run_package_mirror(client, _handle(), argv_spec, offline=True)) is None
     assert client.calls == []
+
+
+class TestPackageMirrorBestEffortAndEnv:
+    """镜像失败策略与在线/离线 env 注入，走真实 Runtime 与 HTTP 平台桩。"""
+
+    def test_best_effort_mirror_failure_continues_but_strict_aborts(self, tmp_path, caplog):
+        # best_effort=True 时镜像非零退出只告警并继续；严格模式仍返回 PKG_MIRROR_FAILED。
+        from xtuner.v1.rl.observability import Observation
+
+        async def mirror_result(root, best_effort):
+            root.mkdir()
+            key = root / "key"
+            key.write_text("external-test-key")
+            platform = SandboxPlatform(root / "platform")
+            spec = PackageMirrorSpec(argv=("sh", "-c", "exit 7"), best_effort=best_effort, timeout_sec=5.0)
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    pkg_mirror=spec,
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                )
+                async with SandboxRuntime(cfg, context(root, attempt=3, request=2), ResourceSpec()) as runtime:
+                    handle = await runtime.acquire("main", image="test")
+                    assert not isinstance(handle, Failure), handle
+                    return await runtime.apply_package_mirror(handle)
+
+        observation = Observation(tmp_path / "observability", {"run_id": "mirror", "session_id": "attempt-1"})
+        with observation.activate(), caplog.at_level(logging.WARNING):
+            strict = asyncio.run(mirror_result(tmp_path / "strict", best_effort=False))
+            tolerant = asyncio.run(mirror_result(tmp_path / "tolerant", best_effort=True))
+        assert isinstance(strict, Failure) and strict.code == "PKG_MIRROR_FAILED"
+        assert tolerant is None
+        assert "Package mirror best-effort failed" in caplog.text
+        events = [
+            json.loads(line)
+            for path in sorted((tmp_path / "observability").glob("events.*.jsonl"))
+            for line in path.read_text().splitlines()
+            if json.loads(line)["event"] == "package_mirror_failed"
+        ]
+        assert len(events) == 1
+        data = events[0]["data"]
+        assert set(data) == {"sandbox_id", "resource_name", "code", "detail"}
+        assert data["sandbox_id"] == "owned-main" and data["resource_name"] == "main"
+        assert data["code"] == "PKG_MIRROR_FAILED" and "rc=7" in data["detail"]
+
+    def test_extra_env_is_online_default_and_offline_sandboxes_get_none(self, tmp_path):
+        # 在线箱把 extra_env 作为 prepare/verify 的低优先级缺省；任务显式 env 覆盖它；离线箱不注入。
+        async def run(root, *, offline):
+            root.mkdir()
+            key = root / "key"
+            key.write_text("external-test-key")
+            platform = SandboxPlatform(root / "platform")
+            marker = root / "mirrored"
+            spec = PackageMirrorSpec(
+                argv=("sh", "-c", f"touch {shlex.quote(str(marker))}"),
+                extra_env={"UV_DEFAULT_INDEX": "http://mirror/simple", "PIP_INDEX_URL": "http://mirror/pypi"},
+                timeout_sec=5.0,
+            )
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    pkg_mirror=spec,
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                )
+                async with SandboxRuntime(cfg, context(root, attempt=3, request=2, verifier=2), ResourceSpec()) as rt:
+                    policy = {"default_action": "deny", "egress": []} if offline else None
+                    handle = await rt.acquire("main", image="test", network_policy=policy)
+                    assert not isinstance(handle, Failure), handle
+                    assert await rt.apply_package_mirror(handle) is None
+                    prepared = await rt.prepare(
+                        handle,
+                        workspace=str(root / "ws"),
+                        setup=cmd(
+                            "sh",
+                            "-c",
+                            'mkdir -p "$1"; printf "%s|%s" "$UV_DEFAULT_INDEX" "$PIP_INDEX_URL" > "$1/env"',
+                            "_",
+                            WORKSPACE,
+                        ),
+                    )
+                    assert not isinstance(prepared, Failure), prepared
+                    evidence = await rt.verify(
+                        handle,
+                        workspace=prepared.path,
+                        command=cmd(
+                            "sh",
+                            "-c",
+                            'printf "%s" "$UV_DEFAULT_INDEX" > "$1/grade"',
+                            "_",
+                            RESULT_DIR,
+                            env={"UV_DEFAULT_INDEX": "task-value"},
+                        ),
+                        outputs=["grade"],
+                    )
+                    assert not isinstance(evidence, Failure), evidence
+            return (root / "ws" / "env").read_text(), evidence.files["grade"], marker.exists()
+
+        assert asyncio.run(run(tmp_path / "online", offline=False)) == (
+            "http://mirror/simple|http://mirror/pypi",
+            b"task-value",
+            True,
+        )
+        assert asyncio.run(run(tmp_path / "offline", offline=True)) == ("|", b"task-value", False)
+
+    def test_container_env_beats_mirror_default_but_explicit_env_wins(self, tmp_path, monkeypatch):
+        # 容器镜像内置 ENV 优先于镜像缺省值；任务显式 env 仍优先于容器与缺省值。
+        monkeypatch.setenv("XT_MIRROR_TEST", "container")
+
+        async def scenario():
+            root = tmp_path / "run"
+            root.mkdir()
+            key = root / "key"
+            key.write_text("external-test-key")
+            platform = SandboxPlatform(root / "platform")
+            spec = PackageMirrorSpec(extra_env={"XT_MIRROR_TEST": "from_mirror"}, timeout_sec=5.0)
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    pkg_mirror=spec,
+                    max_turns=1,
+                    tool_user=None,
+                    tool_env={},
+                )
+                async with SandboxRuntime(cfg, context(root, attempt=3, request=2, verifier=2), ResourceSpec()) as rt:
+                    handle = await rt.acquire("main", image="test")
+                    assert not isinstance(handle, Failure), handle
+                    prepared = await rt.prepare(
+                        handle,
+                        workspace=str(root / "ws"),
+                        setup=cmd(
+                            "sh",
+                            "-c",
+                            'mkdir -p "$1"; printf "%s" "$XT_MIRROR_TEST" > "$1/env"',
+                            "_",
+                            WORKSPACE,
+                        ),
+                    )
+                    assert not isinstance(prepared, Failure), prepared
+                    evidence = await rt.verify(
+                        handle,
+                        workspace=prepared.path,
+                        command=cmd(
+                            "sh",
+                            "-c",
+                            'printf "%s" "$XT_MIRROR_TEST" > "$1/grade"',
+                            "_",
+                            RESULT_DIR,
+                            env={"XT_MIRROR_TEST": "explicit"},
+                        ),
+                        outputs=["grade"],
+                    )
+                    assert not isinstance(evidence, Failure), evidence
+                    agent_env = await rt._capture_tool_environment(prepared)
+                    assert not isinstance(agent_env, Failure), agent_env
+                    return (root / "ws" / "env").read_text(), evidence.files["grade"], agent_env["XT_MIRROR_TEST"]
+
+        assert asyncio.run(scenario()) == ("container", b"explicit", "container")
+
+
+def test_package_mirror_rejects_invalid_extra_env_names():
+    # extra_env 会拼进 POSIX 条件语句，非法变量名必须在配置期拒绝。
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        PackageMirrorSpec(extra_env={"BAD-NAME": "x"})
+    assert PackageMirrorSpec(extra_env={"_OK9": "x"}).extra_env == {"_OK9": "x"}
 
 
 def test_command_install_skips_when_check_hits_and_fails_fast_offline(tmp_path):

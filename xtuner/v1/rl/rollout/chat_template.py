@@ -64,6 +64,18 @@ def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str |
     return target
 
 
+def _is_whitespace_only_text_block(block: Any) -> bool:
+    """Whether a content block is blank text and renders nothing."""
+    if isinstance(block, str):
+        return not block.strip()
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+        and not block["text"].strip()
+    )
+
+
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     """Render a copied, trace-store-only view of agent messages.
 
@@ -73,28 +85,53 @@ def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     nor the generated token ids, labels, or raw rollout artifacts used for training.
 
     ``tool_calls[].function.arguments`` strings are parsed to dicts so the template's ``tojson`` filter sees a real
-    object.
+    object. Whitespace-only assistant text is normalized to ``""`` because templates disagree on trimming it, and a
+    Claude Code replay may omit such a block entirely; both must render the same token prefix.
     """
-    # Copy-on-write equivalent of ``copy.deepcopy(messages)``:
-    # 1. Messages without ``tool_calls`` (e.g. user/tool turns carrying images) are untouched and shared by reference.
-    # 2. For messages with ``tool_calls``, only the mutated 4-level path
-    #    ``messages -> message -> tool_calls -> tc -> function`` is shallow-cloned so the caller's input is never mutated.
-    result = list(messages)
-    for idx, message in enumerate(result):
-        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
-        if not isinstance(tool_calls, list):
+    # Copy-on-write equivalent of ``copy.deepcopy(messages)``: messages that already render as-is stay reference-shared
+    # and only a rewritten message is shallow-cloned, so long histories cost no per-turn allocation.
+    result: list[dict] | None = None
+    for idx, message in enumerate(messages):
+        if not isinstance(message, dict):
+            if result is not None:
+                result.append(message)
             continue
-        new_tool_calls = [
-            {
-                **tc,
-                "function": {**tc["function"], "arguments": canonicalize_tool_arguments(tc["function"]["arguments"])},
-            }
-            if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
-            else tc
-            for tc in tool_calls
-        ]
-        result[idx] = {**message, "tool_calls": new_tool_calls}
-    return result
+        updates: dict[str, Any] = {}
+        content = message.get("content")
+        if message.get("role") == "assistant":
+            if isinstance(content, str):
+                if content and not content.strip():
+                    updates["content"] = ""
+            elif isinstance(content, list) and all(_is_whitespace_only_text_block(block) for block in content):
+                # Only pure-text whitespace lists collapse; image/audio blocks keep their native shape.
+                updates["content"] = ""
+        tool_calls = message.get("tool_calls")
+        new_tool_calls: list | None = None
+        if isinstance(tool_calls, list):
+            for tc_idx, tc in enumerate(tool_calls):
+                function = tc.get("function") if isinstance(tc, dict) else None
+                if (
+                    not isinstance(function, dict)
+                    or "arguments" not in function
+                    or isinstance(function["arguments"], dict)
+                ):
+                    if new_tool_calls is not None:
+                        new_tool_calls.append(tc)
+                    continue
+                if new_tool_calls is None:
+                    new_tool_calls = list(tool_calls[:tc_idx])
+                new_tool_calls.append(
+                    {**tc, "function": {**function, "arguments": canonicalize_tool_arguments(function["arguments"])}}
+                )
+        if new_tool_calls is not None:
+            updates["tool_calls"] = new_tool_calls
+        if updates:
+            if result is None:
+                result = list(messages[:idx])
+            result.append({**message, **updates})
+        elif result is not None:
+            result.append(message)
+    return messages if result is None else result
 
 
 def canonicalize_tool_arguments(arguments: Any) -> dict[str, Any]:

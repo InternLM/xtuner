@@ -34,13 +34,21 @@ JobKind: TypeAlias = Literal["setup", "service", "agent", "grader"]
 logger = logging.getLogger(__name__)
 
 
-def shell_command(env: Mapping[str, str], argv: Sequence[str]) -> str:
+def shell_command(env: Mapping[str, str], argv: Sequence[str], default_env: Mapping[str, str] | None = None) -> str:
     """Preserve the image environment and apply explicit overrides without
-    platform credentials."""
+    platform credentials.
+
+    default_env 只补容器未定义且任务未显式声明的键，镜像 ENV 与显式 env 始终优先。
+    """
     exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
+    defaults = "".join(
+        f'if [ -z "${{{key}+x}}" ]; then export {key}={shlex.quote(value)}; fi; '
+        for key, value in sorted((default_env or {}).items())
+        if key not in env
+    )
     # 任务镜像可能在 PATH 前置自带 env 包装脚本（如 TB 的 terminalbench-seta），
     # 该脚本若不转发 argv 会静默吞掉真正命令；固定使用系统绝对路径。
-    return "/usr/bin/env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
+    return defaults + "/usr/bin/env -u EXECD_ACCESS_TOKEN " + (exports + " " if exports else "") + shlex.join(argv)
 
 
 @dataclass
@@ -59,7 +67,15 @@ class Job:
     artifact_errors: dict[str, str] = field(default_factory=dict)
     session_id: str | None = None
 
-    async def start(self, argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout: float) -> Failure | None:
+    async def start(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        env: Mapping[str, str],
+        timeout: float,
+        default_env: Mapping[str, str] | None = None,
+    ) -> Failure | None:
         prepared = await self.client.exec(
             self.resource,
             "install -d -m 700 " + shlex.join(("/private", "/private/jobs", self.directory)),
@@ -70,7 +86,7 @@ class Job:
             return prepared
         if prepared.return_code:
             return Failure("JOB_LAUNCH", "launch", prepared.stderr)
-        return await self._start(shell_command(env, argv), cwd, timeout)
+        return await self._start(shell_command(env, argv, default_env), cwd, timeout)
 
     async def _start(self, command: str, cwd: str, timeout: float) -> Failure | None:
         raise NotImplementedError
@@ -181,6 +197,7 @@ class NativeJob(Job):
         # Recover reads of this original ID only. A terminal status needs an
         # actual rc for execution evidence; capture it before any log download.
         unknown_since: float | None = None
+        poll_started = monotonic()
         while True:
             status = await self._commands.get_command_status(self.command_id)
             if isinstance(status, Failure):
@@ -206,7 +223,8 @@ class NativeJob(Job):
                     for stream, content in output.items():
                         self._write_diagnostic(stream, content)
                     return rc
-            await asyncio.sleep(0.2)
+            # 前 5 秒保持 0.2s 快速轮询让短命令立即返回；之后降到 1s，稳态状态 QPS 降为 1/5。
+            await asyncio.sleep(0.2 if monotonic() - poll_started < 5.0 else 1.0)
 
     async def check_health(self) -> Failure | None:
         if self.terminal or self.command_id is None:
