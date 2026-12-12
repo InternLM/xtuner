@@ -38,6 +38,8 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import (
     stop_compose_stack_best_effort,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
+    _build_tar_extract_cmd,
+    _read_bundle_bytes,
     collect_create_volumes,
     run_harness_install,
     run_package_mirror,
@@ -1195,14 +1197,12 @@ class SandboxRuntime:
     @observe_phase("runtime/upload_unpack", failure=Failure)
     async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
         remote_tar: str = f"/tmp/{uuid4().hex}.tar"
-        up = await self.client.upload(resource, remote_tar, Path(host_tar).read_bytes(), timeout=self.budgets.request)
+        payload: bytes = await asyncio.to_thread(_read_bundle_bytes, host_tar)
+        up = await self.client.upload(resource, remote_tar, payload, timeout=self.budgets.request)
         if isinstance(up, Failure):
             return up
-        unpack_cmd: str = (
-            f"mkdir -p {shlex.quote(dest_dir)} && "
-            f"tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)} && "
-            f"rm -f {shlex.quote(remote_tar)}"
-        )
+        tar_extract = _build_tar_extract_cmd(host_tar, remote_tar, dest_dir)
+        unpack_cmd: str = f"mkdir -p {shlex.quote(dest_dir)} && {tar_extract} && rm -f {shlex.quote(remote_tar)}"
         out = await self.client.exec(
             resource,
             unpack_cmd,
