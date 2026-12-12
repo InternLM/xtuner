@@ -30,7 +30,14 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
 
 
 def _target(service: str = "main", cid: str = "cid-main") -> ComposeTarget:
-    return ComposeTarget("proj", "/ctx", ("environment/docker-compose.yaml",), service, cid)
+    return ComposeTarget(
+        "proj",
+        "/ctx",
+        ("environment/docker-compose.yaml",),
+        service,
+        cid,
+        env_file="/var/lib/xtuner-compose/.xtuner.env",
+    )
 
 
 def _result(rc: int = 0, stdout: str = "", stderr: str = "") -> SimpleNamespace:
@@ -122,6 +129,45 @@ def test_capture_file_honours_secondary_service():
             "test -e /trusted/expected_flag.txt" in command and "exec -T controller" in command for command in commands
         )
         assert any("docker cp cid-controller:/trusted/expected_flag.txt" in command for command in commands)
+
+    asyncio.run(scenario())
+
+
+def test_compose_env_file_reaches_up_ps_exec_and_down():
+    spec = {
+        "bundle": "/tmp/environment.tar.gz",
+        "files": ["environment/docker-compose.yaml"],
+        "main_service": "main",
+        "env": {"MEMORY": "4096M", "CPUS": "2"},
+    }
+
+    async def scenario():
+        inner = FakeInner()
+        target = compose_mod._new_compose_target("sid-env", spec, ("environment/docker-compose.yaml",))
+        assert target.env_file == f"{compose_mod.COMPOSE_ROOT}/.xtuner.env"
+        assert await compose_mod._upload_compose_env(inner, _handle(), spec, target, 5.0) is None
+        uploaded = [call for call in inner.calls if call[0] == "upload" and call[1] == target.env_file]
+        assert len(uploaded) == 1
+        payload = uploaded[0][2].decode()
+        assert "MEMORY=4096M" in payload and "CPUS=2" in payload
+        assert "TEST_DIR=/tests" in payload and f"CONTEXT_DIR={target.project_dir}" in payload
+
+        inner.calls.clear()
+        assert await compose_mod._run_compose_up_with_retry(inner, _handle(), target, spec) is None
+        up = next(call[1] for call in inner.calls if call[0] == "exec" and " up -d --wait" in call[1])
+        assert up.count("--env-file") == 1 and target.env_file in up
+
+        inner.calls.clear()
+        resolved = await compose_mod._resolve_and_probe_main(inner, _handle(), target, spec)
+        assert isinstance(resolved, ComposeTarget)
+        commands = [call[1] for call in inner.calls if call[0] == "exec"]
+        assert any(" ps -q main" in command and target.env_file in command for command in commands)
+        assert any(" exec -T main true" in command and target.env_file in command for command in commands)
+
+        inner.calls.clear()
+        await compose_mod.stop_compose_stack_best_effort(inner, _handle(), target, timeout=5.0)
+        down = next(call[1] for call in inner.calls if call[0] == "exec" and " down -v --remove-orphans" in call[1])
+        assert target.env_file in down
 
     asyncio.run(scenario())
 

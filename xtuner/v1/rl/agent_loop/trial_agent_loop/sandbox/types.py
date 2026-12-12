@@ -50,6 +50,7 @@ class ComposeTarget:
     compose_files: tuple[str, ...]
     service: str
     container_id: str = ""
+    env_file: str = ""
 
 
 @dataclass(frozen=True)

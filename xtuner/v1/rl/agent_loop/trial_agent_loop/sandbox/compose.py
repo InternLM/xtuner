@@ -73,6 +73,8 @@ async def start_compose_stack(
     if isinstance(files, Failure):
         return files
     target = _new_compose_target(session_id, spec, files)
+    if isinstance(err := await _upload_compose_env(client, outer, spec, target, request_timeout), Failure):
+        return err
     if isinstance(err := await _bring_up_with_private_auth(client, outer, target, spec, runtime_config), Failure):
         return err
     return await _resolve_and_probe_main(client, outer, target, spec)
@@ -276,6 +278,33 @@ def _harbor_compose_env(spec: ComposeSpecInput, target: ComposeTarget) -> dict[s
     }
 
 
+def _compose_env_payload(spec: ComposeSpecInput, target: ComposeTarget) -> bytes:
+    """把所有 Harbor/任务变量写成 compose `--env-file` 的单行 KEY=VALUE。
+
+    compose 的 `--env-file` 对所有子命令（up/ps/exec/down）统一生效；仅给 up 拼 shell 前缀会让 ps -q/exec 看不到 MEMORY/CPUS，触发 deploy limits
+    解析失败。
+    """
+    lines: list[str] = []
+    for key, value in sorted(_harbor_compose_env(spec, target).items()):
+        if not key or any(char in key for char in "=\n\r") or not key.replace("_", "").isalnum():
+            raise ValueError(f"invalid compose env key: {key!r}")
+        text = str(value)
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"compose env value for {key} must be single-line")
+        lines.append(f"{key}={text}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+async def _upload_compose_env(
+    client: OpenSandboxClient,
+    outer: ResourceHandle,
+    spec: ComposeSpecInput,
+    target: ComposeTarget,
+    timeout: float,
+) -> Failure | None:
+    return await client.upload(outer, target.env_file, _compose_env_payload(spec, target), timeout=timeout)
+
+
 async def _bring_up_with_private_auth(
     client: OpenSandboxClient,
     outer: ResourceHandle,
@@ -294,20 +323,19 @@ async def _bring_up_with_private_auth(
 async def _run_compose_up_with_retry(
     client: OpenSandboxClient, outer: ResourceHandle, target: ComposeTarget, spec: ComposeSpecInput
 ) -> Failure | None:
-    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(_harbor_compose_env(spec, target).items())) + " "
     up_timeout = spec.get("up_timeout_sec", 600.0)
     if spec.get("allow_build"):
         build = await _exec_ok(
             client,
             outer,
-            env_prefix + shlex.join([*compose_prefix(target), "build"]),
+            shlex.join([*compose_prefix(target), "build"]),
             cwd=COMPOSE_ROOT,
             code="COMPOSE_BUILD_FAILED",
             timeout=up_timeout,
         )
         if isinstance(build, Failure):
             return build
-    up_cmd = _with_sse_heartbeat(env_prefix + shlex.join([*compose_prefix(target), "up", "-d", "--wait"]))
+    up_cmd = _with_sse_heartbeat(shlex.join([*compose_prefix(target), "up", "-d", "--wait"]))
     error: Failure | None = None
     for attempt in range(2):
         error = await _exec_ok(client, outer, up_cmd, code="COMPOSE_UP_FAILED", cwd=COMPOSE_ROOT, timeout=up_timeout)
@@ -648,11 +676,21 @@ def _new_compose_target(session_id: str, spec: ComposeSpecInput, files: tuple[st
     # Compose 的 ./relative 绑定路径相对 --project-directory 解析；必须指向原 YAML 所在上下文目录。
     context = PurePosixPath(spec["files"][0]).parent
     project_dir = COMPOSE_ROOT if str(context) in {"", "."} else f"{COMPOSE_ROOT}/{context}"
-    return ComposeTarget(project, project_dir, files, spec.get("main_service", "main"), "")
+    return ComposeTarget(
+        project,
+        project_dir,
+        files,
+        spec.get("main_service", "main"),
+        "",
+        env_file=f"{COMPOSE_ROOT}/.xtuner.env",
+    )
 
 
 def compose_prefix(target: ComposeTarget) -> list[str]:
-    command = ["docker", "compose", "-p", target.project_name, "--project-directory", target.project_dir]
+    command = ["docker", "compose"]
+    if target.env_file:
+        command.extend(["--env-file", target.env_file])
+    command.extend(["-p", target.project_name, "--project-directory", target.project_dir])
     for path in target.compose_files:
         command.extend(["-f", path])
     return command
