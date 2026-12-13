@@ -89,7 +89,14 @@ class BaseRLLossConfig(CELossConfig):
     @property
     def requires_old_logprobs(self) -> bool:
         """Whether this loss requires an old-policy forward pass before
-        updates."""
+        updates.
+
+        Note:
+            When reference-KL staging is active (``use_kl_loss=True`` /
+            ``ActorWorker._has_ref``), ``ActorWorker`` still runs the
+            old-policy snapshot pass so ref-KL logging has ``old_logprobs``
+            and ``_global_grad_tokens``.
+        """
         return True
 
     @property
@@ -162,7 +169,7 @@ class BaseRLLossKwargs(CELossKwargs):
 
     Args:
         shifted_labels (torch.Tensor): The shifted labels for the input sequences.
-        old_logprobs (torch.Tensor): Log probabilities from the old policy.
+        old_logprobs (torch.Tensor | None): Log probabilities from the old policy, or None when omitted.
         advantages (torch.Tensor): Advantage estimates for the actions taken.
         policy_loss_weight (torch.Tensor): Weights for each token in the policy loss computation.
         ref_logprobs (torch.Tensor | None): Reference log probabilities for KL penalty, if used.

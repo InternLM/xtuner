@@ -215,7 +215,7 @@ class WorkerTrainLogItem(TypedDict, total=False):
 
 
 class WorkerLogItem(TypedDict):
-    train_entropy: float
+    train_entropy: NotRequired[float]
     teacher_timings: NotRequired[dict[str, dict[str, float]]]
     rollout_entropy: NotRequired[float]
     mismatch_metrics: NotRequired[dict[str, float]]

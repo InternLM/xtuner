@@ -146,7 +146,7 @@ class ActorWorker(RoleWorker):
         )
 
         self._init_sft(worker_cfg)
-        self.loss_cfg: BaseRLLossConfig | None = worker_cfg.loss_cfg
+        self.loss_cfg = worker_cfg.loss_cfg
 
     def teacher_loss_keys(self) -> list[str]:
         """Return loss fields required from configured teachers.
@@ -169,20 +169,22 @@ class ActorWorker(RoleWorker):
     def _needs_old_policy_snapshots(self) -> bool:
         """Whether this actor needs an old-policy forward pass before
         updates."""
-        return self.loss_cfg is None or self.loss_cfg.requires_old_logprobs
+        return self._has_ref or self.loss_cfg.requires_old_logprobs
 
     def fit(self, batch: TrainBatch) -> WorkerLogItem:
-        """Run old/ref/teacher stages and policy updates on ``batch``.
+        """Run optional old-policy, ref/teacher stages and policy updates on
+        ``batch``.
 
         Args:
             batch (TrainBatch): The installed local batch with actor targets.
 
         Returns:
-            WorkerLogItem: Actor training metrics.
+            WorkerLogItem: Actor training metrics. ``train_entropy`` and
+            ``rollout_entropy`` are populated only when the old-policy stage
+            runs.
         """
         batch.require_targets("actor")
         worker_log_item: WorkerLogItem = {
-            "train_entropy": 0.0,
             "train_metrics": [],
             "sft_train_metrics": {},
         }

@@ -1382,11 +1382,12 @@ class BaseRLTrainer:
             rank0_log_item = worker_log_items[0]
             rank0_rollout_is_metrics = rank0_log_item.get("rollout_is_metrics", {})
             rank0_mismatch_metrics = rank0_log_item.get("mismatch_metrics", {})
-            rank0_rollout_entropy = rank0_log_item.get("rollout_entropy", 0.0)
             all_scalars.update({f"rollout_is/{k}": v for k, v in rank0_rollout_is_metrics.items()})
             all_scalars.update({f"{k}": v for k, v in rank0_mismatch_metrics.items()})
-            all_scalars.update({"entropy/rollout": rank0_rollout_entropy})
-            all_scalars.update({"entropy/train": rank0_log_item["train_entropy"]})
+            if "rollout_entropy" in rank0_log_item:
+                all_scalars["entropy/rollout"] = rank0_log_item["rollout_entropy"]
+            if "train_entropy" in rank0_log_item:
+                all_scalars["entropy/train"] = rank0_log_item["train_entropy"]
 
             all_scalars.update(self._distillation.timing_scalars(worker_log_items))
             for worker_idx, log_item in enumerate(worker_log_items):

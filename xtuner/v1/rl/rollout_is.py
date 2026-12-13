@@ -82,6 +82,16 @@ class RolloutImportanceSampling(BaseModel):
     rollout_is_mask_threshold: Optional[Tuple[float, float]] = None
     rollout_is_veto_threshold: Optional[Tuple[float, float]] = None
 
+    @property
+    def is_enabled(self) -> bool:
+        """Whether any rollout importance-sampling or veto threshold is
+        configured."""
+        return (
+            self.rollout_is_threshold is not None
+            or self.rollout_is_mask_threshold is not None
+            or self.rollout_is_veto_threshold is not None
+        )
+
     def compute_rollout_importance_weights_and_metrics(
         self,
         old_log_prob: torch.Tensor,

@@ -103,12 +103,7 @@ class DistillationLossConfig(BaseRLLossConfig):
     @property
     def requires_old_logprobs(self) -> bool:
         """Whether this distillation loss requires precomputed old_logprobs."""
-        rollout_is_enabled = (
-            self.rollout_is.rollout_is_threshold is not None
-            or self.rollout_is.rollout_is_mask_threshold is not None
-            or self.rollout_is.rollout_is_veto_threshold is not None
-        )
-        return self.use_policy_gradient or self.task_adv_weight != 0.0 or self.use_kl_loss or rollout_is_enabled
+        return self.use_policy_gradient or self.task_adv_weight > 0.0 or self.use_kl_loss or self.rollout_is.is_enabled
 
     @property
     def loss_ctx_cls(self) -> type["DistillationLossContext"]:

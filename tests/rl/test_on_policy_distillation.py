@@ -46,9 +46,10 @@ Coverage map (one level per TestClass, one level per test):
   - test_malformed_topk_responses_become_failed_states
   - test_invalid_topk_response_is_retried_before_success
 - TestDirectGKDSkipOldLogprobs: old_logprobs skip gate, ActorWorker.fit skip,
-  and numerical equivalence for pure Direct GKD.
+  entropy scalar omission, and numerical equivalence for pure Direct GKD.
   - test_requires_old_logprobs_gate_conditions
-  - test_actor_worker_fit_skips_old_policy_forward_for_pure_direct_gkd
+  - test_actor_worker_fit_skips_old_policy_forward_for_rollout_and_train_teacher
+  - test_rl_trainer_log_step_omits_unmeasured_entropy_scalars
   - test_direct_gkd_loss_and_grad_identical_without_old_logprobs
 """
 
@@ -57,7 +58,7 @@ import unittest
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -67,9 +68,10 @@ from recipe.on_policy_distillation.build_teacher_server_commands import (
     build_teacher_launch_server_commands,
 )
 from xtuner.v1.config import FSDPConfig
-from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
+from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, TeacherTargets
 from xtuner.v1.model import Qwen3Dense4BConfig
 from xtuner.v1.model.compose.base import BaseComposeModel
+from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,
@@ -86,6 +88,8 @@ from xtuner.v1.rl.distillation import train_teacher_manager as train_teacher_man
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext, DistillationLossKwargs, GRPOLossConfig
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling
 from xtuner.v1.rl.trainer.actor_worker import ActorSnapshot, ActorWorker
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import TrainBatch, iter_cpu_packs
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
 
 
@@ -1440,22 +1444,110 @@ class TestDirectGKDSkipOldLogprobs(unittest.TestCase):
         return DistillationLossConfig(**params)
 
     @staticmethod
-    def _make_stub_actor(loss_cfg: Any) -> ActorWorker:
+    def _make_stub_actor(
+        loss_cfg: Any,
+        *,
+        has_ref: bool | None = None,
+        train_teacher_manager: Any = None,
+        pack_max_length: int = 16,
+    ) -> ActorWorker:
         actor = ActorWorker.__new__(ActorWorker)
         actor.loss_cfg = loss_cfg
-        actor._has_ref = bool(getattr(loss_cfg, "use_kl_loss", False))
-        actor._train_teacher_manager = None
+        actor._has_ref = bool(getattr(loss_cfg, "use_kl_loss", False)) if has_ref is None else has_ref
+        actor._train_teacher_manager = train_teacher_manager
+        actor.sp_mesh = SimpleNamespace(size=lambda: 1)  # type: ignore[assignment]
+        actor.device = torch.device("cpu")
+        actor.mtp_cfgs = []
+        actor._sft_dataloader = None
+        actor._rollout_step = 0
+        actor._rollout_steps_per_sft = 1
+        actor.config = SimpleNamespace(
+            model_cfg=Qwen3Dense4BConfig(),
+            pack_max_length=pack_max_length,
+            loss_cfg=loss_cfg,
+        )  # type: ignore[assignment]
         actor.engine = MagicMock()
         actor.engine.forward_only.side_effect = AssertionError("engine.forward_only should not be called")
         return actor
 
+    @staticmethod
+    def _make_direct_gkd_batch(
+        loss_cfg: DistillationLossConfig,
+        *,
+        use_train_teacher: bool,
+        pack_max_length: int = 8,
+    ) -> TrainBatch:
+        top_k = loss_cfg.top_k or 4
+        if use_train_teacher:
+            distillation_cfg = DistillationConfig(
+                loss_config=loss_cfg,
+                teachers=[
+                    TrainTeacherConfig(
+                        name="teacher",
+                        model_cfg=Qwen3Dense4BConfig(),
+                        model_path="/tmp/teacher",
+                    )
+                ],
+                data_source_teacher_map={"math": "teacher"},
+            )
+            teacher_targets = None
+            teacher_loss_keys = ["teacher_indices"]
+        else:
+            distillation_cfg = _make_distillation_config(loss_cfg)
+            teacher_targets = TeacherTargets(
+                kind="topk",
+                tokens=[[1, 2, 3, 4][:top_k] for _ in range(3)],
+                logprobs=[[-0.2, -0.5, -1.0, -2.0][:top_k] for _ in range(3)],
+            )
+            teacher_loss_keys = ["teacher_logprobs", "target_token_ids"]
+
+        state = RolloutState(
+            rollout_id=1,
+            group_id=1,
+            extra_fields={"origin_data_source": "math"},
+            message=[{"role": "user", "content": "prompt"}],
+            prompt_ids=[10, 11],
+            response="response",
+            response_ids=[20, 21, 22],
+            input_ids=[10, 11, 20, 21, 22],
+            labels=[-100, -100, 20, 21, 22],
+            logprobs=[0.0, 0.0, -0.1, -0.2, -0.3],
+            reward={"score": 1.0},
+            status=Status.COMPLETED,
+            finish_reason="stop",
+            teacher_targets=teacher_targets,
+        )
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {
+                "rollout_idx": 1,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": ["rollout_logprobs"],
+                "has_routed_experts": False,
+            },
+            DistillationTrainerAdapter(distillation_cfg),
+            pack_max_length=pack_max_length,
+            model_cfg=Qwen3Dense4BConfig(),
+            teacher_loss_keys=teacher_loss_keys,
+            distillation_config=distillation_cfg,
+        )
+        batch.set_advantages([0.5])
+        return batch
+
     def test_requires_old_logprobs_gate_conditions(self) -> None:
         # 纯 Direct GKD（forward / reverse / forward_kl_topk）均不需要 old_logprobs。
+        self.assertFalse(RolloutImportanceSampling().is_enabled)
         for loss_mode in ("forward", "reverse", "forward_kl_topk"):
             with self.subTest(pure_direct_gkd=loss_mode):
                 cfg = self._make_direct_gkd_cfg(loss_mode=loss_mode)
                 self.assertFalse(cfg.requires_old_logprobs)
                 self.assertFalse(self._make_stub_actor(cfg)._needs_old_policy_snapshots())
+
+        # 防御边界：即使 loss_cfg.requires_old_logprobs=False，_has_ref=True 仍要求旧策略快照。
+        pure_cfg = self._make_direct_gkd_cfg()
+        self.assertFalse(pure_cfg.requires_old_logprobs)
+        self.assertTrue(self._make_stub_actor(pure_cfg, has_ref=True)._needs_old_policy_snapshots())
 
         # 防御边界：任一依赖 old_logprobs 的开关打开或非 DistillationLossConfig 时必须返回 True。
         required_cases: list[tuple[str, Any]] = [
@@ -1496,76 +1588,180 @@ class TestDirectGKDSkipOldLogprobs(unittest.TestCase):
                 self.assertTrue(cfg.requires_old_logprobs)
                 self.assertTrue(self._make_stub_actor(cfg)._needs_old_policy_snapshots())
 
-    def test_actor_worker_fit_skips_old_policy_forward_for_pure_direct_gkd(self) -> None:
-        # 纯 Direct GKD 下 ActorWorker.fit() 跳过 _collect_old_policy_snapshots() 与 engine.forward_only()。
-        pure_cfg = self._make_direct_gkd_cfg()
-        actor = self._make_stub_actor(pure_cfg)
-        batch = MagicMock()
-        seen_snapshots: list[dict[tuple[int, ...], ActorSnapshot]] = []
+    def test_actor_worker_fit_skips_old_policy_forward_for_rollout_and_train_teacher(self) -> None:
+        # 1) rollout_teacher：真实 TrainBatch -> fit -> _fit_policy_then_sft -> _build_step_input -> build_batches。
+        pure_cfg = self._make_direct_gkd_cfg(top_k=4)
+        rollout_batch = self._make_direct_gkd_batch(pure_cfg, use_train_teacher=False, pack_max_length=8)
+        rollout_actor = self._make_stub_actor(pure_cfg, pack_max_length=8)
+        captured_rollout_items: list[Any] = []
 
-        def fake_fit_policy_then_sft(_batch, snapshots_by_pack, worker_log_item):
-            seen_snapshots.append(dict(snapshots_by_pack))
-            return worker_log_item
+        def fake_rollout_update(items: list[Any]) -> dict[str, float]:
+            captured_rollout_items.extend(items)
+            return {"loss": 0.1}
 
         with (
             patch.object(
-                actor,
+                rollout_actor,
                 "_collect_old_policy_snapshots",
                 side_effect=AssertionError("_collect_old_policy_snapshots should be skipped"),
             ),
-            patch.object(actor, "_stage_ref_logprobs") as stage_ref,
-            patch.object(actor, "_stage_teacher_outputs", return_value=None) as stage_teacher,
-            patch.object(actor, "_fit_policy_then_sft", side_effect=fake_fit_policy_then_sft),
+            patch.object(rollout_actor, "_train_update", side_effect=fake_rollout_update),
         ):
-            log_item = actor.fit(batch)
+            rollout_log = rollout_actor.fit(rollout_batch)
 
-        batch.require_targets.assert_called_once_with("actor")
-        stage_ref.assert_called_once()
-        stage_teacher.assert_called_once()
-        actor.engine.forward_only.assert_not_called()
-        self.assertEqual(seen_snapshots, [{}])
-        self.assertEqual(log_item["train_entropy"], 0.0)
+        cast(MagicMock, rollout_actor.engine.forward_only).assert_not_called()
+        self.assertNotIn("train_entropy", rollout_log)
+        self.assertNotIn("rollout_entropy", rollout_log)
+        self.assertEqual(len(captured_rollout_items), 1)
+        rollout_ctx = captured_rollout_items[0]["loss_ctx"]["lm"]
+        self.assertIsNone(rollout_ctx.loss_kwargs.old_logprobs)
+        self.assertIsNotNone(rollout_ctx.loss_kwargs.distillation_loss_weight)
+        self.assertIsNotNone(rollout_ctx.loss_kwargs.teacher_logprobs)
+        self.assertIsNotNone(rollout_ctx.loss_kwargs.target_token_ids)
 
-        # 验证 train-teacher 写回 old_logprobs=None 的 ActorSnapshot 可以正常 bind 到 loss_ctx。
-        shifted_labels = torch.tensor([[-100, 1, 2]], dtype=torch.long)
-        teacher_logprobs = torch.full((1, 3, 4), -1.0)
-        target_token_ids = torch.arange(4, dtype=torch.long).view(1, 1, 4).expand(1, 3, 4).clone()
-        ctx = pure_cfg.build(
-            data={"shifted_labels": shifted_labels, "advantages": torch.zeros(1, 3)},
-            device="cpu",
+        # 2) train_teacher：真实 TrainBatch -> fit -> _stage_teacher_outputs -> _capture_snapshot(old_logprobs=None)
+        #    -> _build_step_input -> bind_actor_snapshot -> build_batches。
+        train_batch = self._make_direct_gkd_batch(pure_cfg, use_train_teacher=True, pack_max_length=8)
+        staged_teacher_logprobs = torch.full((1, 8, 4), -0.75)
+        staged_target_ids = torch.arange(4, dtype=torch.long).view(1, 1, 4).expand(1, 8, 4).clone()
+
+        class _StubTrainTeacherManager:
+            def compute_teacher_outputs_for_batch(
+                self,
+                *,
+                batch: TrainBatch,
+                pack_indices: list[tuple[int, ...]],
+                loss_ctx_by_pack: dict[tuple[int, ...], Any],
+                build_loss_ctx: Any,
+                resolve_refs: Any,
+                sp_mesh: Any,
+                pack_max_length: int,
+            ) -> TrainTeacherTimings:
+                for full_pack in iter_cpu_packs(batch, pack_indices, resolve_refs):
+                    ctx = build_loss_ctx(full_pack)
+                    ctx.loss_kwargs.teacher_logprobs = staged_teacher_logprobs.clone()
+                    ctx.loss_kwargs.target_token_ids = staged_target_ids.clone()
+                    loss_ctx_by_pack[full_pack.indices] = ctx
+                return TrainTeacherTimings()
+
+        train_actor = self._make_stub_actor(
+            pure_cfg,
+            train_teacher_manager=_StubTrainTeacherManager(),
+            pack_max_length=8,
         )
-        assert ctx is not None
-        snapshot = ActorSnapshot(
-            shifted_labels=shifted_labels,
-            old_logprobs=None,
-            is_weights=None,
-            ref_logprobs=None,
-            teacher_logprobs=teacher_logprobs,
-            target_token_ids=target_token_ids,
-        )
-        ctx.bind_actor_snapshot(snapshot)
-        self.assertIsNone(ctx.loss_kwargs.old_logprobs)
-        torch.testing.assert_close(ctx.loss_kwargs.teacher_logprobs, teacher_logprobs)
-        torch.testing.assert_close(ctx.loss_kwargs.target_token_ids, target_token_ids)
+        captured_train_items: list[Any] = []
+        captured_snapshots: list[ActorSnapshot] = []
+        orig_capture_snapshot = train_actor._capture_snapshot
 
-        # 打开 task_adv_weight 后，ActorWorker.fit() 必须照常调用 _collect_old_policy_snapshots()。
-        hybrid_actor = self._make_stub_actor(self._make_direct_gkd_cfg(task_adv_weight=0.1))
+        def spy_capture_snapshot(ctx: Any, **kwargs: Any) -> ActorSnapshot:
+            snap = orig_capture_snapshot(ctx, **kwargs)
+            captured_snapshots.append(snap)
+            return snap
+
+        def fake_train_update(items: list[Any]) -> dict[str, float]:
+            captured_train_items.extend(items)
+            return {"loss": 0.2}
+
+        with (
+            patch.object(
+                train_actor,
+                "_collect_old_policy_snapshots",
+                side_effect=AssertionError("_collect_old_policy_snapshots should be skipped"),
+            ),
+            patch.object(train_actor, "_capture_snapshot", side_effect=spy_capture_snapshot),
+            patch.object(train_actor, "offload_optimizer"),
+            patch.object(train_actor, "offload_model"),
+            patch.object(train_actor, "onload_model"),
+            patch.object(train_actor, "onload_optimizer"),
+            patch("xtuner.v1.rl.trainer.actor_worker.DEVICE_MODULE.empty_cache"),
+            patch.object(train_actor, "_train_update", side_effect=fake_train_update),
+        ):
+            train_log = train_actor.fit(train_batch)
+
+        cast(MagicMock, train_actor.engine.forward_only).assert_not_called()
+        self.assertNotIn("train_entropy", train_log)
+        self.assertNotIn("rollout_entropy", train_log)
+        self.assertIn("teacher_timings", train_log)
+        self.assertEqual(len(captured_snapshots), 1)
+        self.assertIsNone(captured_snapshots[0].old_logprobs)
+        self.assertEqual(len(captured_train_items), 1)
+        train_ctx = captured_train_items[0]["loss_ctx"]["lm"]
+        self.assertIsNone(train_ctx.loss_kwargs.old_logprobs)
+        self.assertIsNotNone(train_ctx.loss_kwargs.distillation_loss_weight)
+        torch.testing.assert_close(train_ctx.loss_kwargs.teacher_logprobs, staged_teacher_logprobs)
+        torch.testing.assert_close(train_ctx.loss_kwargs.target_token_ids, staged_target_ids)
+
+        # 3) 打开 task_adv_weight 后，ActorWorker.fit() 必须照常调用 _collect_old_policy_snapshots()。
+        hybrid_actor = self._make_stub_actor(self._make_direct_gkd_cfg(task_adv_weight=0.1), pack_max_length=8)
         with (
             patch.object(hybrid_actor, "_collect_old_policy_snapshots", return_value={}) as collect_mock,
             patch.object(hybrid_actor, "_stage_ref_logprobs"),
             patch.object(hybrid_actor, "_stage_teacher_outputs", return_value=None),
             patch.object(hybrid_actor, "_fit_policy_then_sft", side_effect=lambda _b, _s, log: log),
         ):
-            hybrid_actor.fit(batch)
+            hybrid_actor.fit(rollout_batch)
         collect_mock.assert_called_once()
 
+    def test_rl_trainer_log_step_omits_unmeasured_entropy_scalars(self) -> None:
+        def make_trainer() -> BaseRLTrainer:
+            trainer = BaseRLTrainer.__new__(BaseRLTrainer)
+            trainer._benchmark_training_samples = 0
+            trainer._benchmark_training_tokens = 0
+            trainer._total_train_steps = 10
+            trainer._display_all_workers_log = False
+            trainer._distillation = DistillationTrainerAdapter(None)
+            trainer._exp_tracker = MagicMock()
+            trainer.logger = MagicMock()
+            trainer._compute_benchmark_metrics = MagicMock(return_value=None)  # type: ignore[method-assign]
+            trainer._log_mini_batch_metrics = MagicMock()  # type: ignore[method-assign]
+            return trainer
+
+        # 当 worker_log_item 省略 train_entropy / rollout_entropy 时，不发布伪造的 0.0 标量。
+        trainer_omitted = make_trainer()
+        trainer_omitted._log_step(
+            train_step=1,
+            step_timer_dict={},
+            produce_result=ProduceBatchResult(rollout_states=[]),
+            train_info={
+                "data_info": {"training_samples": 1, "training_tokens": 8},
+                "workers_log_item": [{"train_metrics": [], "sft_train_metrics": {}}],
+            },
+            eval_info={},
+        )
+        omitted_scalars = cast(MagicMock, trainer_omitted._exp_tracker).add_scalars.call_args.kwargs["tag_scalar_dict"]
+        self.assertNotIn("entropy/train", omitted_scalars)
+        self.assertNotIn("entropy/rollout", omitted_scalars)
+
+        # 当 worker_log_item 提供 train_entropy / rollout_entropy 时，原样发布。
+        trainer_present = make_trainer()
+        trainer_present._log_step(
+            train_step=2,
+            step_timer_dict={},
+            produce_result=ProduceBatchResult(rollout_states=[]),
+            train_info={
+                "data_info": {"training_samples": 1, "training_tokens": 8},
+                "workers_log_item": [
+                    {
+                        "train_entropy": 1.25,
+                        "rollout_entropy": 0.75,
+                        "train_metrics": [],
+                        "sft_train_metrics": {},
+                    }
+                ],
+            },
+            eval_info={},
+        )
+        present_scalars = cast(MagicMock, trainer_present._exp_tracker).add_scalars.call_args.kwargs["tag_scalar_dict"]
+        self.assertEqual(present_scalars["entropy/train"], 1.25)
+        self.assertEqual(present_scalars["entropy/rollout"], 0.75)
+
     def test_direct_gkd_loss_and_grad_identical_without_old_logprobs(self) -> None:
-        # 同一份输入在 old_logprobs=None 与传入真实 old_logprobs 下，loss、logits/参数梯度及蒸馏指标完全一致。
+        # 同一份输入在 old_logprobs=None 与传入真实 old_logprobs 下，eager 与 chunk 模式
+        # 的 loss、参数梯度及蒸馏指标完全一致，且不发布伪造的 policy ratio 指标。
         torch.manual_seed(42)
         seq_len, hidden_dim, vocab_size, top_k = 6, 8, 16, 4
         base_hidden = torch.randn(1, seq_len, hidden_dim)
         base_weight = torch.randn(vocab_size, hidden_dim)
-        base_bias = torch.randn(vocab_size)
         shifted_labels = torch.tensor([[-100, 2, 5, -100, 7, 11]], dtype=torch.long)
         advantages = torch.randn(1, seq_len)
         teacher_logits = torch.randn(1, seq_len, vocab_size)
@@ -1573,54 +1769,70 @@ class TestDirectGKDSkipOldLogprobs(unittest.TestCase):
         teacher_logprobs, target_token_ids = torch.topk(teacher_log_probs_full, k=top_k, dim=-1)
         real_old_logprobs = torch.randn(1, seq_len) - 2.0
 
-        for loss_mode in ("reverse", "forward", "forward_kl_topk"):
-            with self.subTest(loss_mode=loss_mode):
-                loss_cfg = self._make_direct_gkd_cfg(loss_mode=loss_mode, top_k=top_k)
-
-                def run_once(old_lp: torch.Tensor | None):
-                    hidden = base_hidden.clone().requires_grad_(True)
-                    weight = base_weight.clone().requires_grad_(True)
-                    bias = base_bias.clone().requires_grad_(True)
-                    ctx = loss_cfg.build(
-                        data={
-                            "shifted_labels": shifted_labels.clone(),
-                            "advantages": advantages.clone(),
-                            "old_logprobs": None if old_lp is None else old_lp.clone(),
-                            "teacher_logprobs": teacher_logprobs.clone(),
-                            "target_token_ids": target_token_ids.clone(),
-                        },
-                        device="cpu",
+        for mode, chunk_size in (("eager", None), ("chunk", 2)):
+            for loss_mode in ("reverse", "forward", "forward_kl_topk"):
+                with self.subTest(mode=mode, loss_mode=loss_mode):
+                    loss_cfg = self._make_direct_gkd_cfg(
+                        loss_mode=loss_mode,
+                        top_k=top_k,
+                        mode=mode,
+                        chunk_size=chunk_size,
                     )
-                    assert ctx is not None
-                    DistillationLossContext.build_batches([ctx])
-                    loss, (logits, extra_info) = ctx.loss_fn(hidden, weight, bias, ctx.loss_kwargs)
-                    logits.retain_grad()
-                    loss.backward()
-                    scalar_extra = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in extra_info.items()}
-                    finalized = loss_cfg.finalize_metrics(scalar_extra, "cpu")
-                    return loss.detach(), logits.grad.detach(), hidden.grad.detach(), weight.grad.detach(), finalized
 
-                loss_none, logits_grad_none, hidden_grad_none, weight_grad_none, metrics_none = run_once(None)
-                loss_real, logits_grad_real, hidden_grad_real, weight_grad_real, metrics_real = run_once(
-                    real_old_logprobs
-                )
+                    def run_once(old_lp: torch.Tensor | None):
+                        hidden = base_hidden.clone().requires_grad_(True)
+                        weight = base_weight.clone().requires_grad_(True)
+                        ctx = loss_cfg.build(
+                            data={
+                                "shifted_labels": shifted_labels.clone(),
+                                "advantages": advantages.clone(),
+                                "old_logprobs": None if old_lp is None else old_lp.clone(),
+                                "teacher_logprobs": teacher_logprobs.clone(),
+                                "target_token_ids": target_token_ids.clone(),
+                            },
+                            device="cpu",
+                        )
+                        assert ctx is not None
+                        DistillationLossContext.build_batches([ctx])
+                        loss, (logits, extra_info) = ctx.forward(hidden, weight, None)
+                        if logits is not None:
+                            logits.retain_grad()
+                        loss.backward()
+                        finalized = loss_cfg.finalize_metrics(cast(Any, extra_info).get(), "cpu")
+                        logits_grad = None
+                        if logits is not None:
+                            assert logits.grad is not None
+                            logits_grad = logits.grad.detach()
+                        assert hidden.grad is not None and weight.grad is not None
+                        return loss.detach(), logits_grad, hidden.grad.detach(), weight.grad.detach(), finalized
 
-                self.assertTrue(torch.equal(loss_none, loss_real))
-                self.assertTrue(torch.equal(logits_grad_none, logits_grad_real))
-                self.assertTrue(torch.equal(hidden_grad_none, hidden_grad_real))
-                self.assertTrue(torch.equal(weight_grad_none, weight_grad_real))
+                    loss_none, logits_grad_none, hidden_grad_none, weight_grad_none, metrics_none = run_once(None)
+                    loss_real, logits_grad_real, hidden_grad_real, weight_grad_real, metrics_real = run_once(
+                        real_old_logprobs
+                    )
 
-                for key in (
-                    "reduced_distillation_kl",
-                    "reduced_distillation_abs_loss",
-                    "reduced_topk_opd_kl",
-                    "reduced_topk_opd_loss",
-                    "reduced_topk_opd_student_selected_mass",
-                    "reduced_topk_opd_teacher_selected_mass",
-                    "reduced_topk_opd_overlap_fraction",
-                ):
-                    self.assertIn(key, metrics_none)
-                    self.assertAlmostEqual(metrics_none[key], metrics_real[key], places=6)
+                    self.assertTrue(torch.equal(loss_none, loss_real))
+                    if mode == "eager":
+                        assert logits_grad_none is not None and logits_grad_real is not None
+                        self.assertTrue(torch.equal(logits_grad_none, logits_grad_real))
+                    self.assertTrue(torch.equal(hidden_grad_none, hidden_grad_real))
+                    self.assertTrue(torch.equal(weight_grad_none, weight_grad_real))
+
+                    self.assertNotIn("reduced_train_policy_valid_count", metrics_none)
+                    self.assertNotIn("max_ratio", metrics_none)
+                    self.assertIn("max_ratio", metrics_real)
+
+                    for key in (
+                        "reduced_distillation_kl",
+                        "reduced_distillation_abs_loss",
+                        "reduced_topk_opd_kl",
+                        "reduced_topk_opd_loss",
+                        "reduced_topk_opd_student_selected_mass",
+                        "reduced_topk_opd_teacher_selected_mass",
+                        "reduced_topk_opd_overlap_fraction",
+                    ):
+                        self.assertIn(key, metrics_none)
+                        self.assertAlmostEqual(metrics_none[key], metrics_real[key], places=6)
 
         # 防御检查：需要 old_logprobs 时，build_batches 仍对 old_logprobs=None 报错。
         hybrid_cfg = self._make_direct_gkd_cfg(task_adv_weight=0.1, top_k=top_k)
