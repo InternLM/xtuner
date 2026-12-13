@@ -172,6 +172,7 @@ class RoleWorker(ABC):
         """Move the optimizer to the CPU; return whether it moved."""
         moved = self.engine.put_optimizer_to_device("cpu")
         self._optimizer_on_device = False
+        DEVICE_MODULE.empty_cache()
         if not moved:
             self.logger.info("Skip optimizer offload because no optimizer state needs to be moved.")
             return False
