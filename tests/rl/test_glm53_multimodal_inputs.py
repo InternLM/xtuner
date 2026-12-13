@@ -195,11 +195,34 @@ class TestMultimodalTrainingInputs:
         assert len(free.call_args.args[0]) == 2
         assert packed.pixel_values == [refs[0], refs[0]]
 
-    @pytest.mark.parametrize("field", ["pixel_values", "pixel_values_videos"])
-    def test_resolve_rejects_payloads_outside_ref_list_contract(self, field: str) -> None:
-        # 生产契约与旧实现一致：packing 后媒体字段是 list[ObjectRef]；直收 ndarray/单 ref 一律拒绝。
+    def test_resolve_skips_resolved_tensors_and_resolves_remaining_refs(self, monkeypatch) -> None:
+        # 已解析为 torch.Tensor 的字段直接跳过，仅解析仍为 list[ObjectRef] 的字段。
+        video = np.full((4, 3), 22.0, dtype=np.float32)
+        video_ref = ray.ObjectRef.from_random()
+        ray_get_calls: list[list[object]] = []
+
+        def fake_get(refs):
+            ray_get_calls.append(list(refs))
+            return [video]
+
+        monkeypatch.setattr(ray, "get", fake_get)
         ctx = SequenceContext.from_input_ids((torch.ones(1, 2, dtype=torch.long),), device="cpu")
-        setattr(ctx, field, np.ones((4, 3)))
+        resolved_image = torch.full((2, 3), 11.0, dtype=torch.float32)
+        ctx.pixel_values = resolved_image
+        ctx.pixel_values_videos = [video_ref]  # type: ignore[assignment]
+
+        resolve_mm_inputs(ctx)
+
+        assert ctx.pixel_values is resolved_image
+        assert ray_get_calls == [[video_ref]]
+        torch.testing.assert_close(ctx.pixel_values_videos, torch.from_numpy(video))
+
+    @pytest.mark.parametrize("field", ["pixel_values", "pixel_values_videos"])
+    @pytest.mark.parametrize("bad_value", [np.ones((4, 3)), ray.ObjectRef.from_random()])
+    def test_resolve_rejects_payloads_outside_ref_list_contract(self, field: str, bad_value: object) -> None:
+        # 生产契约：未解析媒体字段须为 list[ObjectRef]（已解析则跳过 torch.Tensor）；直收 ndarray/裸 ref 一律拒绝。
+        ctx = SequenceContext.from_input_ids((torch.ones(1, 2, dtype=torch.long),), device="cpu")
+        setattr(ctx, field, bad_value)
         with pytest.raises(AssertionError, match="list of Ray ObjectRef"):
             resolve_mm_inputs(ctx)
 
