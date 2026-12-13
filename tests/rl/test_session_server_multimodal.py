@@ -2200,85 +2200,32 @@ class TestRealModelMultimodalTito:
 
         asyncio.run(scenario())
 
-    def test_glm_anthropic_output_config_effort_invalidates_prefix(self, trace_store):
-        # 行为：Anthropic output_config.effort 变化（low -> high）必须使前缀缓存失效，且 thinking=disabled 优先于 effort。
-        from xtuner.v1.rl.rollout.session_server import resolve_render_options
-
-        assert resolve_render_options({"output_config": {"effort": "low"}}, FMT_ANTHROPIC) == {
-            "reasoning_effort": "low"
-        }
+    def test_resolve_render_options_preserves_native_semantics(self):
+        # 行为：Anthropic 仅映射 thinking -> enable_thinking，忽略 output_config.effort；
+        # OpenAI 仅透传 chat_template_kwargs，顶层 enable_thinking / reasoning_effort 不隐式改写渲染参数。
+        assert resolve_render_options({}, FMT_ANTHROPIC) == {}
+        assert resolve_render_options({"thinking": {"type": "disabled"}}, FMT_ANTHROPIC) == {"enable_thinking": False}
+        assert resolve_render_options({"thinking": {"type": "enabled"}}, FMT_ANTHROPIC) == {"enable_thinking": True}
+        assert resolve_render_options({"thinking": {}}, FMT_ANTHROPIC) == {"enable_thinking": True}
+        assert resolve_render_options({"output_config": {"effort": "low"}}, FMT_ANTHROPIC) == {}
         assert resolve_render_options(
             {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}}, FMT_ANTHROPIC
         ) == {"enable_thinking": False}
         assert resolve_render_options(
             {"thinking": {"type": "enabled"}, "output_config": {"effort": "high"}}, FMT_ANTHROPIC
-        ) == {"enable_thinking": True, "reasoning_effort": "high"}
-        assert resolve_render_options({"enable_thinking": False}, FMT_OPENAI) == {"enable_thinking": False}
-        assert resolve_render_options(
-            {"enable_thinking": False, "chat_template_kwargs": {"enable_thinking": True}}, FMT_OPENAI
         ) == {"enable_thinking": True}
+
+        assert resolve_render_options({}, FMT_OPENAI) == {}
+        assert resolve_render_options({"enable_thinking": False}, FMT_OPENAI) == {}
+        assert resolve_render_options({"reasoning_effort": "high"}, FMT_OPENAI) == {}
         assert resolve_render_options(
-            {"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "low"}}, FMT_OPENAI
-        ) == {"reasoning_effort": "high"}
-
-        model_dir = _find_model_dir(_REAL_GLM53_PATHS)
-        if model_dir is None:
-            pytest.skip("GLM-5.3-Flash tokenizer not available locally")
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-        image_token_id = tok.convert_tokens_to_ids("<|image|>")
-
-        async def scenario():
-            server = SessionServer.__new__(SessionServer)
-            server.tokenizer = tok
-            server.stop_word = tok.eos_token or ""
-            server.store = trace_store
-            server.enable_return_routed_experts = True
-            server.supports_routed_experts_start_len = True
-            server.multimodal_trace_image_token_id = image_token_id
-            server._lmdeploy_actor = None
-
-            img0 = image_uri("red")
-            sid = "glm-effort-change"
-            req1 = {
-                **_make_tito_turn1_request(FMT_ANTHROPIC, sid, "read", img0),
-                "output_config": {"effort": "low"},
-            }
-            await server.on_request(req1, FMT_ANTHROPIC)
-            openai_msgs1, openai_tools = _anthropic_request_to_openai(
-                req1, merge_inline_system=server._merge_anthropic_system
-            )
-            prompt1_text = tok.apply_chat_template(
-                openai_msgs1, tools=openai_tools, add_generation_prompt=True, tokenize=False, reasoning_effort="low"
-            )
-            assert "Reasoning Effort: Low" in prompt1_text
-            raw_ids = tok.encode(prompt1_text, add_special_tokens=False)
-            prompt1_ids = [t for tid in raw_ids for t in ([image_token_id] * 3 if tid == image_token_id else [tid])]
-            out1_ids = tok.encode("done", add_special_tokens=False)
-            resp1 = _make_tito_backend_response(
-                FMT_ANTHROPIC, prompt1_ids, out1_ids, is_tool_turn=False, logprob=-0.2, route_offset=10
-            )
-            await server.on_response(resp1, FMT_ANTHROPIC, req1, lease=RequestLease("eff-1", sid, 1, 5))
-
-            base_req2 = {
-                **req1,
-                "messages": [
-                    *req1["messages"],
-                    {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
-                    {"role": "user", "content": [{"type": "text", "text": "again"}]},
-                ],
-            }
-            # Changing effort low -> high must NOT reuse the low-effort prefix.
-            w_high = await server.on_request({**base_req2, "output_config": {"effort": "high"}}, FMT_ANTHROPIC)
-            assert "input_ids" not in w_high
-            assert w_high["output_config"] == {"effort": "high"}
-
-            # Keeping effort == low hits TITO and strips output_config alongside raw input_ids.
-            w_low = await server.on_request({**base_req2, "output_config": {"effort": "low"}}, FMT_ANTHROPIC)
-            assert w_low["messages"] == [] and "input_ids" in w_low and "output_config" not in w_low
-
-        asyncio.run(scenario())
+            {
+                "enable_thinking": False,
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            },
+            FMT_OPENAI,
+        ) == {"enable_thinking": True, "reasoning_effort": "low"}
 
     def test_anthropic_empty_reply_preserves_last_image_message(self, trace_store):
         # 行为：Anthropic 空回复（text=""）不得误把最后一条带图 user 消息当作 assistant 切掉。

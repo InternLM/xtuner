@@ -440,24 +440,11 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
     """Use the same native template semantics at all three TITO boundaries."""
     if fmt == FMT_ANTHROPIC:
         thinking = body.get("thinking")
-        if isinstance(thinking, dict) and thinking.get("type") == "disabled":
-            return {"enable_thinking": False}
-        opts: dict[str, Any] = {"enable_thinking": True} if isinstance(thinking, dict) else {}
-        output_config = body.get("output_config")
-        effort = output_config.get("effort") if isinstance(output_config, dict) else None
-        if isinstance(effort, str) and effort:
-            opts["reasoning_effort"] = effort
-        return opts
+        return {"enable_thinking": thinking.get("type") != "disabled"} if isinstance(thinking, dict) else {}
     raw_kwargs = body.get("chat_template_kwargs")
     if raw_kwargs is not None and not isinstance(raw_kwargs, dict):
         raise _BadRequestError("chat_template_kwargs must be a JSON object")
-    opts = dict(raw_kwargs or {})
-    if body.get("enable_thinking") is not None and opts.get("enable_thinking") is None:
-        opts["enable_thinking"] = body["enable_thinking"]
-    effort = body.get("reasoning_effort")
-    if isinstance(effort, str) and effort:
-        opts["reasoning_effort"] = effort
-    return opts
+    return dict(raw_kwargs or {})
 
 
 class SessionServer:
