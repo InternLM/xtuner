@@ -10,6 +10,7 @@
 | 服务失败联动与评分屏障           | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试                                                                                                                                                                                                                                                                                  |
 | CLI、模板、worker wire           | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试                                                                                                                                                                                                                                                                              |
 | 诊断、统计与增量产物             | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py`                                                                                                                                                                                                                                                                |
+| 训练打包、Actor/Critic 阶段与 SP | [Trainer README](xtuner/v1/rl/trainer/README.md)；[DataProto README](xtuner/v1/data_proto/README.md)；`test_train_batch_contract.py`、`test_ppo_role_wiring.py`                                                                                                                                                                                     |
 | 在线/训练 Teacher 蒸馏与模型驻留 | [Distillation README](xtuner/v1/rl/distillation/README.md)；`test_on_policy_distillation.py`、`test_train_teacher_context.py`                                                                                                                                                                                                                       |
 
 只读挂载按平台区分：DBox 用 `SandboxVolume(host_path="@project|@shared|@user", sub_path=...)`；HBox 只接受 `SandboxVolume(host_path="gpfs://gpfs1|gpfs2/<真实路径>")`，客户端把 `sub_path` 拼进 `host.path` 且请求体不发 `subPath`（HBox 会静默忽略该字段），路径须先 `resolve()` 掉 symlink。
@@ -20,6 +21,8 @@
 
 RL 训练与 OPD 硬不变量：
 
+- `TrainBatch` 对外禁止夹带未解析的 `ray.ObjectRef`，消费方只通过 `PackSpec` 获取成品张量。
+- 业务层禁止手写 `sp_split`/`sp_gather` 裁 pad，SP 往返只走 `SequenceContext.split()`/`gather_sequence()` 与 `LossConfig.build(..., like=seq_ctx)`（先 CPU 切分再上卡）。
 - 模型驻留与蒸馏：Teacher 生命周期只走 `ModelResidencyPool.with_model()` 回调，`disk` 模型必须在模型引用出栈后再 `gc.collect()`；禁止新增 `TrainTeacherManager.__new__` / `ModelResidencyPool.__new__` 单测。
 
 ## 错误处理与中文注释

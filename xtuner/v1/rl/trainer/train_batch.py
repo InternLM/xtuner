@@ -7,7 +7,7 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Final, Iterator, Literal, Sequence, cast
 
 import numpy as np
 import ray
@@ -15,19 +15,46 @@ import torch
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
+from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 
 from .pack import RankPlan, TokenBatchProto
 
 
 if TYPE_CHECKING:
-    from xtuner.v1.model.base import TransformerConfig
+    from torch.distributed.device_mesh import DeviceMesh
+
     from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 
     from .worker import TrainBatchAttr
 
 
 _UINT16_CAPACITY = 1 << 16
+# One padded attention sequence per chunk: long all-padding packs must not become one
+# 256K-512K FlashAttention call whose O(L^2) cost is pure waste.
+PADDING_CHUNK_SIZE: Final = 1024
+PositionLayout = Literal["2d", "mrope_3d"]
+# Fields emitted by every non-empty pack; empty scheduling packs mirror the same key set.
+_STANDARD_PACK_LOSS_KEYS: Final = ("shifted_labels", "advantages", "rollout_logprobs", "returns", "old_values")
+# Optional fields that exist only when the batch enables them (controller-derived
+# ``pack_loss_keys`` or the actor's teacher keys). Empty scheduling packs must mirror
+# the batch's choice (None when disabled) so every DP rank takes identical collective
+# branches; never synthesize zero tensors for disabled optional fields.
+_BATCH_ONLY_LOSS_KEYS: Final = frozenset(
+    {"rollout_logprobs", "teacher_logprobs", "target_token_ids", "teacher_indices"}
+)
+
+
+def _is_composed_model_cfg(model_cfg: object | None) -> bool:
+    """Return whether ``model_cfg`` is a composed vision-language config.
+
+    Args:
+        model_cfg: Model config of any consumer, possibly ``None`` or a test stub.
+
+    Returns:
+        bool: True when the config exposes both ``vision_config`` and ``text_config``.
+    """
+    return model_cfg is not None and hasattr(model_cfg, "vision_config") and hasattr(model_cfg, "text_config")
 
 
 @dataclass
@@ -59,6 +86,121 @@ class FullPack:
     indices: tuple[int, ...]
     lengths: tuple[int, ...]
     full_data: dict
+
+
+@dataclass(frozen=True)
+class PackSpec:
+    """Immutable description of what one consumer needs from a training pack.
+
+    Every role declares its exact requirements instead of resolving refs and moving
+    tensors itself, so ``TrainBatch`` stays the single pack-materialization exit.
+
+    Args:
+        need_visual (bool): Resolve multimodal pixels and grids. False strips every
+            visual field, which is required when the model runs ``only_llm_forward``.
+        need_routed_experts (bool): Resolve MoE rollout routed experts. False drops them
+            (critic and Teacher forwards route on their own).
+        offload_rollout_routed_experts (bool): Keep routed experts on CPU during
+            :meth:`SequenceContext.to`; must be set before the device move.
+        strip_mm_token_type_ids (bool): Drop ``mm_token_type_ids`` after resolving
+            visuals, for models that do not accept modality IDs.
+        position_layout (Literal["2d", "mrope_3d"]): Position-id layout of dummy packs.
+        loss_keys (tuple[str, ...]): Extra loss fields the consumer reads from every pack;
+            used to synthesize all-padding packs for empty scheduling slots.
+        require_teacher_targets (bool): Fail fast when a sample has no Teacher targets.
+        sp_mesh (DeviceMesh | None): Sequence-parallel mesh, or None without SP.
+        device (torch.device | str): Device the ready pack is moved to.
+    """
+
+    need_visual: bool
+    need_routed_experts: bool
+    offload_rollout_routed_experts: bool = False
+    strip_mm_token_type_ids: bool = False
+    position_layout: PositionLayout = "2d"
+    loss_keys: tuple[str, ...] = ()
+    require_teacher_targets: bool = False
+    sp_mesh: DeviceMesh | None = None
+    device: torch.device | str = "cuda"
+
+    @classmethod
+    def from_model_cfg(
+        cls,
+        model_cfg: TransformerConfig | BaseComposeConfig,
+        *,
+        need_routed_experts: bool = False,
+        offload_rollout_routed_experts: bool = False,
+        strip_mm_token_type_ids: bool = False,
+        position_layout: PositionLayout = "2d",
+        loss_keys: tuple[str, ...] = (),
+        require_teacher_targets: bool = False,
+        sp_mesh: DeviceMesh | None = None,
+        device: torch.device | str = "cuda",
+    ) -> PackSpec:
+        """Derive a pack spec from a role's model config.
+
+        ``need_visual`` is true only for a composed vision-language model that actually
+        runs its vision tower. ``position_layout`` is forced to ``"2d"`` when the
+        consumer is known to be text-only (``only_llm_forward=True`` or a plain-text
+        ``TransformerConfig`` without MRoPE); otherwise the caller's layout is kept so
+        that real packs and dummy packs share one ``torch.compile`` shape.
+
+        Args:
+            model_cfg (TransformerConfig | BaseComposeConfig): Model config of the consumer.
+            need_routed_experts (bool): Whether the consumer reads MoE routed experts.
+            offload_rollout_routed_experts (bool): Keep routed experts on CPU.
+            strip_mm_token_type_ids (bool): Drop modality IDs after resolving visuals.
+            position_layout (Literal["2d", "mrope_3d"]): Position-id layout of real and
+                dummy packs.
+            loss_keys (tuple[str, ...]): Extra loss fields every pack must carry.
+            require_teacher_targets (bool): Fail fast on samples without Teacher targets.
+            sp_mesh (DeviceMesh | None): Sequence-parallel mesh.
+            device (torch.device | str): Device the ready pack is moved to.
+
+        Returns:
+            PackSpec: The consumer's exact pack requirements.
+        """
+        if _is_composed_model_cfg(model_cfg):
+            need_visual = not getattr(model_cfg, "only_llm_forward", False)
+            if not need_visual:
+                position_layout = "2d"
+        elif isinstance(model_cfg, TransformerConfig):
+            # Real plain-text LLM config: only keep MRoPE when its rope config carries
+            # an mrope_section (e.g. a Qwen3.5-VL text backbone).
+            need_visual = False
+            rope_cfg = getattr(model_cfg, "rope_parameters_cfg", None)
+            if getattr(rope_cfg, "mrope_section", None) is None:
+                position_layout = "2d"
+        else:
+            # ``None`` or a lightweight test stub: no evidence of a text-only model,
+            # so preserve the caller's layout instead of silently crushing MRoPE.
+            need_visual = False
+        return cls(
+            need_visual=need_visual,
+            need_routed_experts=need_routed_experts,
+            offload_rollout_routed_experts=offload_rollout_routed_experts,
+            strip_mm_token_type_ids=strip_mm_token_type_ids,
+            position_layout=position_layout,
+            loss_keys=loss_keys,
+            require_teacher_targets=require_teacher_targets,
+            sp_mesh=sp_mesh,
+            device=device,
+        )
+
+
+@dataclass(frozen=True)
+class ReadyPack:
+    """One pack that is ready to be fed to a model forward.
+
+    ``seq_ctx`` has every requested ref resolved, sits on ``PackSpec.device`` and is
+    already split for sequence parallelism. ``loss_fields`` stay full-length on CPU so
+    ``BaseLossConfig.build(..., like=seq_ctx)`` can shard them on CPU before moving the
+    local slice to device.
+    """
+
+    indices: tuple[int, ...]
+    seq_ctx: SequenceContext
+    loss_fields: dict[str, torch.Tensor | None]
+    sample_lengths: tuple[int, ...]
 
 
 class TrainBatch:
@@ -183,23 +325,99 @@ class TrainBatch:
             assert value.shape[1] == seq_len, f"{key}: {value.shape[1]} vs {seq_len}"
         return FullPack(indices, lengths, {"seq_ctx": seq_ctx, **fields})
 
-    def unpack_rows(self, pack: FullPack, full_rows: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
+    def iter_packs(
+        self,
+        pack_indices: Sequence[Sequence[int]],
+        spec: PackSpec,
+    ) -> Iterator[ReadyPack]:
+        """Materialize scheduled packs one at a time as ready forwards.
+
+        Empty scheduling packs ``()`` materialize as full-length all-padding packs;
+        they are never passed to ``SequenceContext.cat([])``.
+
+        Args:
+            pack_indices (Sequence[Sequence[int]]): Local sample indices of each pack.
+            spec (PackSpec): The consumer's pack requirements.
+
+        Yields:
+            ReadyPack: Resolved, device-placed and SP-split packs.
+        """
+        for indices in pack_indices:
+            yield self._materialize_pack(tuple(indices), spec)
+
+    def iter_chunks(
+        self,
+        chunks: Sequence[Sequence[int]],
+        spec: PackSpec,
+    ) -> Iterator[ReadyPack]:
+        """Materialize Teacher-style chunks one at a time as ready forwards.
+
+        Args:
+            chunks (Sequence[Sequence[int]]): Local sample indices of each chunk.
+            spec (PackSpec): The consumer's pack requirements.
+
+        Yields:
+            ReadyPack: Resolved, device-placed and SP-split chunks.
+        """
+        yield from self.iter_packs(chunks, spec)
+
+    def make_dummy_pack(self, spec: PackSpec, *, length: int | None = None) -> ReadyPack:
+        """Build an architecture-matched all-padding pack.
+
+        Used by stages that must run a cross-rank forward even when this rank holds no
+        matching sample (FSDP all-gather / MoE all-to-all / SP collectives still have to
+        fire). The sequence is split into ``PADDING_CHUNK_SIZE`` attention segments so
+        a 256K-512K dummy does not trigger one huge FlashAttention pass.
+
+        Args:
+            spec (PackSpec): The consumer's pack requirements.
+            length (int | None): Pack length; defaults to ``pack_max_length``.
+
+        Returns:
+            ReadyPack: A full-padding pack with all-ignored labels.
+        """
+        dummy_len = self.pack_max_length if length is None else length
+        if dummy_len <= 0:
+            raise ValueError(f"Dummy pack length must be positive, got {dummy_len}")
+        # No ``mm_token_type_ids``: a dummy pack has no pixels, GLM-5.3 returns before
+        # reading the field, Qwen3-VL never uses it, and mixed real packs get text
+        # zeros from ``SequenceContext.cat``.
+        seq_ctx = _chunked_padding_seq_ctx(dummy_len, position_layout=spec.position_layout)
+        if spec.need_routed_experts:
+            language_cfg = _language_cfg(self.model_cfg)
+            n_routed_experts = getattr(language_cfg, "n_routed_experts", 0)
+            if n_routed_experts:
+                seq_ctx.rollout_routed_experts = torch.randint(
+                    low=0,
+                    high=n_routed_experts,
+                    size=(dummy_len, language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok),
+                    dtype=_rollout_routed_experts_storage_dtype(n_routed_experts),
+                )
+        seq_ctx.offload_rollout_routed_experts = spec.offload_rollout_routed_experts
+        ready_seq = seq_ctx.to(spec.device).split(spec.sp_mesh)
+        loss_fields: dict[str, torch.Tensor | None] = {
+            "shifted_labels": torch.full((1, dummy_len), -100, dtype=torch.long)
+        }
+        return ReadyPack(indices=(), seq_ctx=ready_seq, loss_fields=loss_fields, sample_lengths=())
+
+    def unpack_rows(self, pack: FullPack | ReadyPack, full_rows: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
         """Split full pack rows back into per-sample rows.
 
         Callers must already have removed any sequence-parallel padding; only pack
         padding is trimmed here.
 
         Args:
-            pack (FullPack): The pack the rows belong to.
+            pack (FullPack | ReadyPack): The pack the rows belong to.
             full_rows (torch.Tensor): Rows covering the full pack.
 
         Returns:
             list[tuple[int, torch.Tensor]]: ``(sample_index, row)`` pairs.
         """
-        rows = full_rows[:, : sum(pack.lengths)].detach().cpu()
+        lengths = pack.lengths if isinstance(pack, FullPack) else pack.sample_lengths
+        rows = full_rows[:, : sum(lengths)].detach().cpu()
         output: list[tuple[int, torch.Tensor]] = []
         offset = 0
-        for sample_index, length in zip(pack.indices, pack.lengths):
+        for sample_index, length in zip(pack.indices, lengths):
             output.append((sample_index, rows[:, offset : offset + length]))
             offset += length
         return output
@@ -369,6 +587,82 @@ class TrainBatch:
             for sample, scalar in zip(self._samples, payload)
         ]
 
+    def _materialize_pack(self, indices: tuple[int, ...], spec: PackSpec) -> ReadyPack:
+        if not indices:
+            return self._make_all_padding_pack(spec)
+        if spec.require_teacher_targets:
+            required: tuple[str, ...] = ("teacher_logprobs",)
+            if self.distillation_config is not None and self.distillation_config.loss_config.uses_topk_targets:
+                required = ("teacher_logprobs", "target_token_ids")
+            for index in indices:
+                targets = self._samples[index].teacher_targets
+                missing = [key for key in required if targets.get(key) is None]
+                if missing:
+                    raise ValueError(f"Sample {index} is missing Teacher targets {missing} before this stage")
+        full_pack = self.materialize(indices)
+        seq_ctx = full_pack.full_data["seq_ctx"]
+        self._apply_pack_spec(seq_ctx, spec)
+        # A 2D consumer (plain-text model or only_llm_forward) must see the same layout
+        # on real packs as on dummy packs; position_ids=None rebuilds standard packed
+        # 2D positions from cu_seq_lens inside SequenceContext.__init__.
+        drop_3d_position_ids = (
+            spec.position_layout == "2d" and seq_ctx.position_ids is not None and seq_ctx.position_ids.ndim == 3
+        )
+        ready_seq_ctx = seq_ctx.copy(position_ids=None) if drop_3d_position_ids else seq_ctx.copy()
+        loss_fields = {key: value for key, value in full_pack.full_data.items() if key != "seq_ctx"}
+        return ReadyPack(
+            indices=full_pack.indices,
+            seq_ctx=ready_seq_ctx.to(spec.device).split(spec.sp_mesh),
+            loss_fields=loss_fields,
+            sample_lengths=full_pack.lengths,
+        )
+
+    def _make_all_padding_pack(self, spec: PackSpec) -> ReadyPack:
+        # RLDataPacker emits () for DP ranks with fewer packs; those slots still have to
+        # run a forward on every rank, so materialize them as a real padding pack.
+        # Fields follow the same key set as non-empty packs: batch-level optional keys
+        # stay None when the batch did not enable them (a synthesized tensor on only
+        # some DP ranks would unbalance cross-rank collectives and flip MTP mode).
+        pack = self.make_dummy_pack(spec)
+        batch_keys = set(self._loss_keys())
+        loss_fields: dict[str, torch.Tensor | None] = dict(pack.loss_fields)
+        for key in (*_STANDARD_PACK_LOSS_KEYS, *self._loss_keys(), *spec.loss_keys):
+            if key in loss_fields:
+                continue
+            if key in _BATCH_ONLY_LOSS_KEYS and key not in batch_keys:
+                loss_fields[key] = None
+            elif key in ("returns", "old_values") and key not in batch_keys and key not in spec.loss_keys:
+                loss_fields[key] = None
+            else:
+                loss_fields[key] = self._padding_loss_input(key, self.pack_max_length)
+        return ReadyPack(
+            indices=(),
+            seq_ctx=pack.seq_ctx,
+            loss_fields=loss_fields,
+            sample_lengths=(),
+        )
+
+    def _apply_pack_spec(self, seq_ctx: SequenceContext, spec: PackSpec) -> None:
+        """Resolve only the refs this consumer declares, then set device-
+        transfer flags before ``to()``."""
+        if spec.need_visual:
+            resolve_mm_inputs(seq_ctx)
+            if spec.strip_mm_token_type_ids:
+                seq_ctx.mm_token_type_ids = None
+        else:
+            # only_llm_forward models assert that no visual payload reaches them.
+            seq_ctx.pixel_values = None
+            seq_ctx.pixel_values_videos = None
+            seq_ctx.image_grid_thw = None
+            seq_ctx.video_grid_thw = None
+            seq_ctx.mm_token_type_ids = None
+            seq_ctx.num_img_tokens = None
+        if spec.need_routed_experts:
+            _resolve_routed_experts(seq_ctx, model_cfg=self.model_cfg, pack_max_length=self.pack_max_length)
+        else:
+            seq_ctx.rollout_routed_experts = None
+        seq_ctx.offload_rollout_routed_experts = spec.offload_rollout_routed_experts
+
     def _build_sample(
         self,
         state: RolloutState,
@@ -430,18 +724,10 @@ class TrainBatch:
         raise ValueError(f"Unknown pack loss input key: {key}")
 
     def _padding_seq_ctx(self, padding_len: int) -> SequenceContext:
-        # Reduce the attention calculation time by using multiple short sequence packs.
-        pad_tokens = tuple(torch.zeros(1, 1024, dtype=torch.long) for _ in range(padding_len // 1024))
-        if padding_len % 1024 > 0:
-            pad_tokens = pad_tokens + (torch.zeros(1, padding_len % 1024, dtype=torch.long),)
-        pad_seq_ctx = SequenceContext.from_input_ids(pad_tokens, device="cpu")  # type: ignore[arg-type]
-        pad_seq_ctx.num_padding = padding_len
-        if self.attrs["use_3d_position_ids"]:
-            position_ids_list = []
-            for pad_token in pad_tokens:
-                position_ids = torch.arange(pad_token.size(-1)).view(1, 1, -1).expand(3, 1, -1)
-                position_ids_list.append(position_ids)
-            pad_seq_ctx.position_ids = torch.cat(position_ids_list, dim=-1)  # type: ignore[assignment]
+        pad_seq_ctx = _chunked_padding_seq_ctx(
+            padding_len,
+            position_layout="mrope_3d" if self.attrs["use_3d_position_ids"] else "2d",
+        )
         if self.attrs["has_routed_experts"]:
             language_cfg = _language_cfg(self.model_cfg)
             pad_seq_ctx.rollout_routed_experts = torch.randint(
@@ -563,6 +849,28 @@ def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
         setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
 
 
+def _chunked_padding_seq_ctx(length: int, *, position_layout: PositionLayout) -> SequenceContext:
+    """Build an all-padding CPU context split into short attention segments.
+
+    Args:
+        length (int): Total padding tokens.
+        position_layout (PositionLayout): 2D text or 3D MRoPE position IDs.
+
+    Returns:
+        SequenceContext: The CPU padding context.
+    """
+    chunk_lengths = [min(PADDING_CHUNK_SIZE, length - offset) for offset in range(0, length, PADDING_CHUNK_SIZE)]
+    pad_tokens = tuple(torch.zeros(1, chunk_len, dtype=torch.long) for chunk_len in chunk_lengths)
+    seq_ctx = SequenceContext.from_input_ids(pad_tokens, device="cpu")  # type: ignore[arg-type]
+    seq_ctx.num_padding = length
+    if position_layout == "mrope_3d":
+        seq_ctx.position_ids = torch.cat(
+            [torch.arange(chunk_len, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1) for chunk_len in chunk_lengths],
+            dim=-1,
+        )  # type: ignore[assignment]
+    return seq_ctx
+
+
 def resolve_pack_refs(
     seq_ctx: SequenceContext,
     *,
@@ -583,7 +891,15 @@ def resolve_pack_refs(
         None
     """
     resolve_mm_inputs(seq_ctx)
+    _resolve_routed_experts(seq_ctx, model_cfg=model_cfg, pack_max_length=pack_max_length)
 
+
+def _resolve_routed_experts(
+    seq_ctx: SequenceContext,
+    *,
+    model_cfg: TransformerConfig | BaseComposeConfig,
+    pack_max_length: int,
+) -> None:
     rollout_routed_experts = seq_ctx.rollout_routed_experts
     if rollout_routed_experts is None:
         return
@@ -647,7 +963,7 @@ def resolve_pack_refs(
 
 
 def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig):
-    return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
+    return cast(BaseComposeConfig, model_cfg).text_config if _is_composed_model_cfg(model_cfg) else model_cfg
 
 
 def _to_cpu_tensor(value: np.ndarray | None, *, dtype: torch.dtype | None = None) -> torch.Tensor | None:

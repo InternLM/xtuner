@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -20,6 +20,10 @@ from .base_loss import (
     compute_kl_loss_weight,
 )
 from .loss_fn import get_policy_loss_fn, kl_penalty
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -118,11 +122,12 @@ class DistillationLossConfig(BaseRLLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "DistillationLossContext | None":
         if "shifted_labels" not in data or "advantages" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         loss_kwargs = DistillationLossKwargs(
             shifted_labels=data["shifted_labels"],
             advantages=data["advantages"],

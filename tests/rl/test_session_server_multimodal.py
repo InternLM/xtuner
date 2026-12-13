@@ -3226,7 +3226,11 @@ class _InputValueCritic(CriticWorker):
     def __init__(self) -> None:
         self.sp_mesh = SimpleNamespace(size=lambda: 1)
         self.device = torch.device("cpu")
-        self.config = SimpleNamespace(offload_rollout_routed_experts=False)
+        # Composed model config => the critic resolves multimodal inputs.
+        self.config = SimpleNamespace(
+            offload_rollout_routed_experts=False,
+            model_cfg=SimpleNamespace(vision_config=object(), text_config=object()),
+        )
         self.engine = SimpleNamespace(_maybe_precompute_float8_dynamic_scale_for_fsdp=lambda: None)
         self._collect_warmed_up = True
         self.seen_contexts: list = []
@@ -3325,7 +3329,7 @@ class TestMultimodalTrainingEndToEnd:
 
     @pytest.mark.parametrize("use_3d", [False, True])
     def test_critic_worker_collect_values_handles_multimodal_batch_with_object_refs(self, use_3d: bool, monkeypatch):
-        # 行为：CriticWorker._resolve_refs 与 collect_values 解析多模态像素 ref、保留模态/位置标记并丢弃 rollout_routed_experts 后采集完整 value 行。
+        # 行为：CriticWorker.collect_values 经 PackSpec 解析多模态像素 ref、保留模态/位置标记并丢弃 rollout_routed_experts 后采集完整 value 行。
         store = _fake_ray_object_store(monkeypatch)
         proc = _make_mm_processor(use_3d=use_3d)
         routes = np.arange(5, dtype=np.uint16).reshape(-1, 1, 1)

@@ -2,6 +2,7 @@
 from typing import cast
 
 import torch
+import torch.distributed as dist
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
@@ -67,6 +68,10 @@ class SequenceContext:
     _raw_inputs_embeds: torch.FloatTensor | None
     _shard_start: int
     _shard_size: int
+    # Length of the sequence before ``split`` added SP padding. Required to trim
+    # gathered tensors back to the original layout, because ``cu_seq_lens`` is
+    # rewritten to global *padded* coordinates during the split.
+    _global_seq_len: int | None
 
     def __init__(
         self,
@@ -100,6 +105,7 @@ class SequenceContext:
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
+        global_seq_len: int | None = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -139,6 +145,7 @@ class SequenceContext:
         self._raw_inputs_embeds = raw_inputs_embeds
         self._shard_start = shard_start
         self._shard_size = shard_size
+        self._global_seq_len = global_seq_len
         self.seq_idx = None
 
         # `DeviceMesh.get_local_rank` is not compatible with `torch.compile`, we calculate `_sp_rank` in
@@ -163,6 +170,62 @@ class SequenceContext:
     @property
     def sp_rank(self):
         return self._sp_rank
+
+    @property
+    def sp_mesh(self) -> DeviceMesh | None:
+        """Sequence-parallel mesh this context was split on, if any.
+
+        Returns:
+            DeviceMesh | None: The SP mesh, or ``None`` without sequence parallelism.
+        """
+        return self.sequence_parallel_mesh
+
+    @property
+    def global_seq_len(self) -> int:
+        """Sequence length before :meth:`split` added SP padding.
+
+        Returns:
+            int: The un-padded global sequence length.
+        """
+        if self._global_seq_len is not None:
+            return self._global_seq_len
+        if self.input_ids is not None:
+            return int(self.input_ids.shape[-1])
+        assert self.inputs_embeds is not None, "input_ids or inputs_embeds must be provided"
+        return int(self.inputs_embeds.shape[-2])
+
+    def gather_sequence(self, local: torch.Tensor, *, dim: int = 1) -> torch.Tensor:
+        """Gather one SP-local tensor back to the pre-split global layout.
+
+        This is the inverse of :meth:`split` for tensors produced by a model run on
+        the split context: without sequence parallelism it only trims the tensor to
+        :attr:`global_seq_len`; with SP it runs one all-gather and then trims the
+        trailing SP padding, so callers never track lengths or padding themselves.
+
+        Args:
+            local (torch.Tensor): This rank's SP-local tensor.
+            dim (int): Sequence dimension of ``local``. Defaults to 1.
+
+        Returns:
+            torch.Tensor: The full-length tensor covering the original sequence.
+        """
+        mesh = self.sequence_parallel_mesh
+        if mesh is None or mesh.size() <= 1:
+            gathered = local
+        else:
+            # Same all-gather as ``loss.utils.sp_gather``; kept generic so CPU
+            # process groups work in distributed tests.
+            shards = [torch.empty_like(local) for _ in range(mesh.size())]
+            dist.all_gather(shards, local.contiguous(), group=mesh.get_group())
+            gathered = torch.cat(shards, dim=dim)
+        if gathered.shape[dim] < self.global_seq_len:
+            raise ValueError(
+                f"Gathered tensor length {gathered.shape[dim]} along dim={dim} is shorter than "
+                f"global_seq_len={self.global_seq_len}; the tensor does not belong to this context"
+            )
+        if gathered.shape[dim] > self.global_seq_len:
+            return gathered.narrow(dim, 0, self.global_seq_len)
+        return gathered
 
     @property
     def shard_start(self) -> int:
@@ -221,11 +284,24 @@ class SequenceContext:
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
-        self.sequence_parallel_mesh = sequence_parallel_mesh
+        # ``cu_seq_lens`` is rewritten to padded coordinates below, so the original
+        # length must be remembered to gather SP outputs back to the real layout.
+        global_seq_len = self._global_seq_len
+        if global_seq_len is None:
+            if self.input_ids is not None:
+                global_seq_len = int(self.input_ids.shape[-1])
+            elif self.inputs_embeds is not None:
+                global_seq_len = int(self.inputs_embeds.shape[-2])
 
-        if sequence_parallel_mesh is None:
+        # No SP (or a size-1 mesh) is a true no-op: zero cloning, zero device sync,
+        # and ``gather_sequence`` shares the same predicate.
+        if sequence_parallel_mesh is None or sequence_parallel_mesh.size() <= 1:
+            self.sequence_parallel_mesh = sequence_parallel_mesh
+            self._sp_rank = 0
+            self._global_seq_len = global_seq_len
             return self
 
+        self.sequence_parallel_mesh = sequence_parallel_mesh
         multiple_of = sequence_parallel_mesh.size()
         if self.input_ids is not None:
             pad_input_ids = pad_to_multiple_of(self.input_ids, 0, multiple_of, 1)
@@ -317,9 +393,11 @@ class SequenceContext:
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,
                 shard_size=shard_size,
+                global_seq_len=global_seq_len,
             )
             return sp_seq_ctx
         else:
+            self._global_seq_len = global_seq_len
             return self
 
     @classmethod
@@ -600,6 +678,7 @@ class SequenceContext:
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
+            global_seq_len=overrides.get("global_seq_len", self._global_seq_len),
         )
 
     def to(self, device: torch.device | str):

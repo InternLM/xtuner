@@ -1,4 +1,4 @@
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 import torch.distributed as dist
@@ -11,6 +11,10 @@ from xtuner.v1.loss.utils import sp_gather, sp_split
 # from ..utils import sp_split
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling
 from xtuner.v1.utils.device import get_device
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -103,6 +107,8 @@ class BaseRLLossConfig(CELossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "BaseRLLossContext | None":
         """Build RL loss context from data dict.
 
@@ -117,6 +123,8 @@ class BaseRLLossConfig(CELossConfig):
             sp_mesh (DeviceMesh | None): Sequence parallel device mesh
             device (str | torch.device): Target device of the built loss kwargs. Defaults to the
                 accelerator device; pass ``"cpu"`` to build the context before any device transfer.
+            like (SequenceContext | None): Already split pack context; supplies the mesh and
+                device of the local shard.
 
         Returns:
             BaseRLLossContext | None: The built loss context, or None if required fields are missing
@@ -124,8 +132,7 @@ class BaseRLLossConfig(CELossConfig):
         # Check for required fields
         if "shifted_labels" not in data or "advantages" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
 
         # Extract RL-specific fields from data
         shifted_labels = data["shifted_labels"]
@@ -143,9 +150,11 @@ class BaseRLLossConfig(CELossConfig):
             rollout_logprobs=rollout_logprobs,
             is_weights=rollout_is_weights,
             ref_logprobs=ref_logprobs,
-        ).to(device)
+        )
+        # Shard on CPU first: only 1/sp_size of the full-length targets crosses to device.
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)
+        loss_kwargs = loss_kwargs.to(device)
 
         LossContext = self.loss_ctx_cls
         return LossContext(self, loss_kwargs)
@@ -263,7 +272,7 @@ class BaseRLLossContext(CELossContext):
                 setattr(kwargs, field, value.to(device))
 
     def compute_rollout_is(
-        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor
+        self, sp_mesh: DeviceMesh | None, num_tokens: torch.Tensor
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         shifted_labels = self.loss_kwargs.shifted_labels
         rollout_logprobs = self.loss_kwargs.rollout_logprobs

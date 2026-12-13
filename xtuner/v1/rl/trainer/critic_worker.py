@@ -12,7 +12,6 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from xtuner.v1.config.optim import LRConfig, OptimConfig
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.engine.train_engine import TrainEngine
-from xtuner.v1.loss.utils import sp_gather
 from xtuner.v1.model.base import ModelItem, TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.rl.advantage.gae import normalize_with_moments
@@ -23,7 +22,7 @@ from xtuner.v1.utils import get_device
 from .pack import TokenBatchProto
 from .role_worker import RoleContext, RoleWorker
 from .schedule import build_lr_scheduler, partition_indices, pass_order
-from .train_batch import TrainBatch, iter_cpu_packs, resolve_mm_inputs
+from .train_batch import TrainBatch
 
 
 if TYPE_CHECKING:
@@ -103,11 +102,6 @@ class CriticWorker(RoleWorker):
         self.lr_scheduler = build_lr_scheduler(self.engine.optimizer, worker_cfg.lr_cfg, worker_cfg.scheduler_steps)
         self.loss_cfg = None  # CriticLossConfig has no finalize_metrics
 
-    def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
-        """Multimodal refs only: the critic routes experts on its own."""
-        resolve_mm_inputs(seq_ctx)
-        seq_ctx.rollout_routed_experts = None
-
     def forward_only(self, seq_ctx: SequenceContext) -> torch.Tensor:
         """Return raw value-head predictions of one sequence context.
 
@@ -137,29 +131,23 @@ class CriticWorker(RoleWorker):
         """
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         rows: list[torch.Tensor | None] = [None] * len(batch.plan.global_indices)
+        spec = self._pack_spec(batch)
         self.engine._maybe_precompute_float8_dynamic_scale_for_fsdp()
         if not self._collect_warmed_up:
-            length = batch.pack_max_length
-            tokens = cast(torch.LongTensor, torch.zeros(1, length, dtype=torch.long))
-            warmup_seq = SequenceContext.from_input_ids((tokens,), device="cpu")
-            if batch.attrs["use_3d_position_ids"]:
-                positions = torch.arange(length).view(1, 1, -1).expand(3, 1, -1).contiguous()
-                warmup_seq.position_ids = cast(torch.LongTensor, positions)
-            self.forward_only(self._to_device_seq(warmup_seq))
+            # Architecture-matched dummy pack: 1024-token chunks, SP-split and with
+            # the batch position layout, so every rank warms the same collectives.
+            self.forward_only(batch.make_dummy_pack(spec).seq_ctx)
             if torch.device(self.device).type == "cuda":
                 torch.cuda.synchronize(self.device)
             if dist.is_available() and dist.is_initialized():
                 dist.barrier()
             # 本地预热和已初始化的全组屏障均已完成，可以开始首批实际取值。
             self._collect_warmed_up = True
-        for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
-            full_seq = full_pack.full_data["seq_ctx"]
-            pack_length = full_seq.input_ids.shape[1]
-            seq_ctx = self._to_device_seq(full_seq)
-            local = self.forward_only(seq_ctx).squeeze(-1)
-            full = sp_gather(local, self.sp_mesh, dim=1) if self.sp_mesh.size() > 1 else local
-            full = full[:, :pack_length]  # remove SP padding; unpack removes pack padding
-            for sample_index, value in batch.unpack_rows(full_pack, full):
+        for pack in batch.iter_packs(pack_indices, spec):
+            local = self.forward_only(pack.seq_ctx).squeeze(-1)
+            # ``gather_sequence`` restores the pre-split layout and trims SP padding;
+            # ``unpack_rows`` then removes pack padding.
+            for sample_index, value in batch.unpack_rows(pack, pack.seq_ctx.gather_sequence(local)):
                 rows[sample_index] = value
             # Empty packs still run the same forward/gather and unpack to [].
         if any(row is None for row in rows):
@@ -223,6 +211,8 @@ class CriticWorker(RoleWorker):
             WorkerLogItem: Critic training metrics.
         """
         batch.require_targets("critic")
+        # Empty scheduling packs must carry the same critic targets as real packs.
+        spec = self._pack_spec(batch, loss_keys=("returns", "old_values"))
         worker_log_item: WorkerLogItem = {"train_entropy": 0.0, "train_metrics": []}
         for update_packs in self._updates(batch):
             packs = [list(pack) for pack in update_packs]
@@ -230,11 +220,10 @@ class CriticWorker(RoleWorker):
                 # All ranks observe the same global count and skip together.
                 continue
             items: list[ModelItem] = []
-            for full_pack in iter_cpu_packs(batch, update_packs, self._resolve_refs):
-                seq_ctx = self._to_device_seq(full_pack.full_data["seq_ctx"])
-                ctx = self.config.loss_cfg.build(full_pack.full_data, sp_mesh=self.sp_mesh, device=self.device)
+            for pack in batch.iter_packs(update_packs, spec):
+                ctx = self.config.loss_cfg.build(pack.loss_fields, like=pack.seq_ctx)
                 assert ctx is not None
-                items.append(ModelItem(seq_ctx=seq_ctx, loss_ctx={"lm": ctx}))
+                items.append(ModelItem(seq_ctx=pack.seq_ctx, loss_ctx={"lm": ctx}))
             self.config.loss_cfg.loss_ctx_cls.build_batches([item["loss_ctx"]["lm"] for item in items])  # type: ignore[index]
             worker_log_item["train_metrics"].append(self._train_update(items))
         return worker_log_item
