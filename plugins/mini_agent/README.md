@@ -22,6 +22,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 `request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 的 `prompt_profile` 可选，缺省使用 `mini`（`plugins/mini_agent/prompts/mini.yaml`，源于 mini-swe-agent 2.4.6）；SWE 任务显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "swebench"})`。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
 
 - `WorkerRequest.trace_carrier` 可选，旧请求文件缺少该字段时使用空字典。Bridge 在生成请求上保留认证头，并透传 `traceparent`、`tracestate` 和调用路径 baggage。worker 使用标准库处理这些字段。
+- `WorkerRequest.reap_descendants` 可选且必须为布尔，默认 `True`，旧请求文件缺失时沿用。`True` 保持既有隔离语义：Harness 退出后收干净整棵工具树再交给 Verifier。`False` 且 Harness 正常退出时不发信号，worker 作为 subreaper 退出后由内核把存活后代（含 `setsid`/detached 会话）托付给容器 PID 1，常驻服务继续供 Verifier 访问；一旦超时/空闲超时/取消/Bridge 崩溃，则仍按 subreaper 完整收割全部后代（含 Claude Bash 工具的 detached 会话）。stdin 始终为 `DEVNULL`，不占用 `execd` 管道。常驻服务题应显式设为 `False`。
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`；未恢复的上下文触顶在已有观测请求时映射为 `ContextLimit`，无观测请求时映射为 `CONTEXT_LIMIT`。Anthropic 协议遇到上下文超长时返回 `"prompt is too long"` 并允许客户端按自身策略发起压缩或后续请求，收到新的完整回复后清除未恢复的超长状态。
 - 真实模型与协议 `Failure` 锁存后不重放请求（包括 Anthropic 超长之后新出现的上游失败或客户端坏 JSON）。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
@@ -34,6 +35,7 @@ worker主流程为读取请求、检查工具环境、打开Bridge、执行Harne
 部署的worker、mini-swe控制子进程和工具降权包装器均通过独立解释器加`-I`启动。`WorkerRequest.tool_env`是宿主在注入控制变量前取得的完整题目环境；普通与降权工具都只使用该基线加工具配置，不继承SDK的私有HOME、PYTHONPATH或凭据。直接调用worker的CLI也须显式提供其题目环境。工具输出持续排空，只保留有界UTF-8头尾；截断不修改命令退出码。
 
 - Claude Code 固定注入 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`：2.1.119/2.1.337 在后台任务存活时会拒绝退出（即使已吐最终答复或撞 `--max-turns`），禁用后 `BASH_*_TIMEOUT_MS` 恢复为真正的杀进程超时。
+- Claude Code 的 `HarnessSpec.options["effort"]` 可选，取值为 `low`/`medium`/`high`/`max`，合法时追加 `--effort <level>`；缺省不传，行为保持不变。撞输出上限时 claude 输出的 result 事件带 `api_error=max_output_tokens`（退出码 1），`interpret()` 将其归类为 `HARNESS_MAX_OUTPUT_TOKENS`，与真实进程崩溃的 `HARNESS_EXIT` 区分。
 - Claude Code 使用 Anthropic Messages；OpenCode 使用 Chat Completions；Codex 使用 Responses。桥接只在完整上游响应提交后发送生成内容。Anthropic 流式等待期间发送 ping，已开始的流用 error event 交付上游失败。连接中断不会重放生成。Responses 的普通文本、函数调用和连续轮次映射至 Chat，未支持的服务端工具明确失败。
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
 - mini-swe 控制进程在私有工作目录启动，避免题目目录中的同名包（如 `requests`）遮蔽其 SDK 依赖；工具命令仍由原生环境在题目 workspace 执行。
@@ -56,7 +58,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 ## 协议契约与回归
 
-主进程退出码、子工具停止、模型回复是三份独立证据。`run_process_tree` 依次 `find_error_harness_exit`、`cleanup_process_tree`、`resolve_result_process_tree`：只启动一次 Harness，收回整棵工具树和原等待任务，再交付输出。独立 10 秒清理预算不被 Agent 预算消耗，重复取消仍等同一收尾任务。只有停止未确认时返回 AGENT_STOP_UNCONFIRMED；同时有取消或 Bridge 故障时合并上抛。
+主进程退出码、子工具停止、模型回复是三份独立证据。`run_process_tree` 依次 `find_error_harness_exit`、`cleanup_process_tree`、`resolve_result_process_tree`：只启动一次 Harness，收回整棵工具树和原等待任务，再交付输出。worker 始终是 subreaper；`reap_descendants=False` 且 Harness 正常退出时跳过回收、不发任何信号，存活后代随 worker 退出由内核托付给 PID 1；异常退出（超时/空闲超时/取消/崩溃）仍走 `reap_all_descendants(10s)` 完整收割。独立 10 秒清理预算不被 Agent 预算消耗，重复取消仍等同一收尾任务。只有停止未确认时返回 AGENT_STOP_UNCONFIRMED；同时有取消或 Bridge 故障时合并上抛。
 
 `SessionBridge.generate` 每次只提交一个原模型请求，真实 `Failure` 与非 Anthropic 协议的超长回执锁存后不重放；Anthropic 上下文超长返回 `"prompt is too long"` 并允许客户端按自身策略发起压缩或后续请求，仅在未恢复时结算为 `ContextLimit`（无观测请求时为 `CONTEXT_LIMIT`），后续出现真实 `Failure`（含坏 JSON）则覆写并锁存。只有完整回复中的真实 ID 进入观测历史。worker 只在自己的计时器 `expired()` 时报告 AGENT_TIMEOUT，内层同名异常保留来源。`finalize_report → Bridge 关闭 → raise_if_crashed → publish_worker_result` 确认报告与收尾后，才原子发布 result.json；这些回执不代替宿主的模型会话结算。
 
@@ -71,7 +73,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 - `protocol.py` 是标准库边界。worker wire 只接受 Complete/MaxTurns/ContextLimit/FormatError、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
 - 采样映射按实际上游协议选择，Responses 先转换为 Chat。Anthropic 将显式布尔 enable_thinking 映射为原生 thinking，覆盖 CLI 默认；无法表达的显式模板设置明确拒绝。未指定时保留协议语义。
-- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。
+- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。Anthropic `output_config.effort` 在三处模板渲染时映射为 `reasoning_effort`，但不进入上游 wire body（原始 `input_ids` 与 `output_config` 互斥）。
 - `/v1/messages/count_tokens` 使用同一鉴权、模型/会话身份、版本头和模板；绕过生成锁、失败锁存、采样覆写和 ID/trace 记录。上游失败原样返回，未知路径404。
 - `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 

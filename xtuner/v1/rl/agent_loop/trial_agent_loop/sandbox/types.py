@@ -120,6 +120,8 @@ class SandboxRuntimeConfig(BaseModel):
     bridge_max_body_bytes: int = Field(default=DEFAULT_MAX_REQUEST_BODY_BYTES, gt=0, strict=True)
     fail_fast_on_worker_crash: bool = False
     require_clean_exit: bool = False
+    # True 保持既有隔离语义（Verifier 前收干净子树）；常驻服务题显式设 False 保留守护进程。
+    reap_descendants: bool = True
 
     def resolved_tool_env(self) -> dict[str, str]:
         if self.tool_env is not None:

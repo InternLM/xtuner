@@ -2448,6 +2448,28 @@ def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
     assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)
 
 
+@pytest.mark.parametrize("reap_descendants", [None, False])
+def test_sandbox_trial_sends_reap_descendants_in_worker_request(tmp_path, reap_descendants):
+    # 宿主配置必须原样落进 request.json：默认 True，显式 False 不得被默认值覆盖。
+    from mini_agent import WorkerRequest
+    from named_sandbox_http_fixture import NamedSandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+    platform = NamedSandboxPlatform()
+    options = {} if reap_descendants is None else {"reap_descendants": reap_descendants}
+    result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, **options))
+    assert isinstance(result, TrialResult), result
+    (wire,) = (
+        content
+        for files in platform.files.values()
+        for path, content in files.items()
+        if path.endswith("/request.json")
+    )
+    request = WorkerRequest.from_json(wire.decode())
+    assert request.reap_descendants is (True if reap_descendants is None else reap_descendants)
+
+
 def test_task_documentation_entry_links_resolve_to_the_shared_contract():
     import re
 

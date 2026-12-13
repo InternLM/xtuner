@@ -1,4 +1,5 @@
-"""Own and reap the entire worker subtree, including setsid grandchildren."""
+"""Own the worker subtree; reap it fully by default, or preserve detached
+daemons on request."""
 
 from __future__ import annotations
 
@@ -25,7 +26,10 @@ async def run_process_tree(
     invocation: Invocation,
     crash_signal: asyncio.Future[int],
     stderr_log: Path,
+    reap_descendants: bool = True,
 ) -> ProcessOutput | Failure:
+    # 始终做 subreaper：正常退出时内核把存活后代托付给 PID 1（常驻服务得以保留），
+    # 异常收尾时全部后代（含 detached 新 session）都已在本 worker 名下，可一次收干净。
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
@@ -40,6 +44,8 @@ async def run_process_tree(
                 cwd=invocation.cwd,
                 env=invocation.env,
                 start_new_session=True,
+                # 不继承 execd 的 stdin 管道；stdout/stderr 已落普通文件。
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
             )
@@ -50,8 +56,9 @@ async def run_process_tree(
             # 已拿到启动或等待的原错误，仍须收回本 worker 名下的子工具。
             return_code, run_error = None, exc
         finally:
-            # 主进程退出码不能证明工具已停，先等同一个进程树收尾任务的回执。
-            stop_error, wait_cancel = await cleanup_process_tree(exit_wait)
+            # 仅正常退出且显式保留时跳过收割；异常收尾必须走完整进程树回收。
+            should_reap = reap_descendants or run_error is not None or return_code is None
+            stop_error, wait_cancel = await cleanup_process_tree(exit_wait, should_reap)
     return resolve_result_process_tree(return_code, run_error, stop_error, wait_cancel, stdout_log, stderr_log)
 
 
@@ -79,13 +86,15 @@ def find_error_harness_exit(
 
 async def cleanup_process_tree(
     exit_wait: asyncio.Task[int] | None,
+    reap: bool = True,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     async def cleanup() -> None:
         try:
-            with phase("worker/tools/stop"):
-                reaped = await reap_all_descendants(timeout=10.0)
-            if not reaped:
-                raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
+            if reap:
+                with phase("worker/tools/stop"):
+                    reaped = await reap_all_descendants(timeout=10.0)
+                if not reaped:
+                    raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
         finally:
             if exit_wait is not None:
                 if not exit_wait.done():
