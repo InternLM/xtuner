@@ -78,7 +78,7 @@ result = await cfg.build(ctx).run()  # ctx.task=task；示例配置见测试。
 | `acquire(name, *, image, ports=(), resources=None, network_policy=None)`          | `ResourceHandle`；同名规格必须一致，已释放名称不可重开；未用定义零创建                                    |
 | `prepare(resource, *, workspace, public_bundle=None, setup=None, services={})`    | `PreparedWorkspace`；本箱工作区，public_bundle 需要 setup                                                 |
 | `start_service(resource, *, command, port, ready, services={}, workspace=None)`   | ready 后的 URL；服务可与 Agent/评分共享或独占沙盒，并保持到评分结束                                       |
-| `run_agent(workspace, instruction, *, outputs=())`                                | `AgentResult(report, artifacts)`；先停工具、结算模型，再快照相对路径；空文件合法，缺文件失败              |
+| `run_agent(workspace, instruction, *, outputs=(), settle_on_timeout=False)`       | `AgentResult(report, artifacts)`；先停工具、结算模型，再快照相对路径；空文件合法，缺文件失败              |
 | `verify(resource, *, command, outputs, workspace=None, services={}, inputs=None)` | `GradeEvidence(return_code, files, input_sha256)`；对选定 handle 运行一个 grader job，inputs 是宿主 bytes |
 
 在 `prepare[name]` 中，`workspace` 是必填键。显式路径在无 setup 时须已存在，`null` 则通过 OpenSandbox 探测镜像原生 cwd，并按本箱 ID 缓存。解析后的绝对路径同时用于 Agent 工具和 `WORKSPACE` 引用。EnvGateway 需要显式路径，原生 cwd 与 `tool_user` 组合会在任何递归授权前被拒绝。`verify` 和 `start_service` 的 `workspace=None` 仍表示该命令没有绑定工作区。
@@ -240,6 +240,10 @@ flowchart LR
 `TrialAgentLoopConfig.mode`在构建时选择`train`（默认）或`eval`。两者共用执行、路由退休、请求排空及Store释放；评测在转换入口直接保留Trial的score和terminal，不调用训练导出，不持有训练字段或R3，不受训练pack、监督token及组准入影响。评测组在Teacher之前跳过训练处理，展平后直接交接；合法0分保持完成，Failure仍无分数。mini_crg评测入口复制配置并设置`mode="eval"`、`train_on_timeout=False`，保留原训练配置和采样参数。
 
 `MaxTurns` 与 `ContextLimit` 记录为 `finish_reason="length"`；`FormatError` 记录为 `finish_reason="parse_error"`（OverlongRLOO 的 `trainable_finish_reasons` 已包含 `parse_error`）；`Complete` 记录为 `"stop"`。训练端所有分段沿用该终态映射，评测仍返回真实成绩。
+
+默认 Trial 在 Agent 超时时跳过验分。设置 `SandboxTrialConfig.verify_on_agent_timeout=True` 后，`run_agent` 启用 `settle_on_timeout`。准备与上传仍受原 Agent 期限约束，宿主额外等待最多 `min(30 秒, budgets.request)` 收取 worker 回执。只有 worker 发布的 `AGENT_TIMEOUT/harness` 且工具停止、模型结算均确认时才返回 `AgentTimeoutResult` 并继续验分。宿主单方面超时不能放行。
+
+补验拿到真实分数（含 0）时返回 `TrialResult`，终态为 `AgentTimeout`，按服务端提交顺序导出轨迹。快照或采集缺产物（`ARTIFACT_MISSING`）、验分命令超时或缺结果（`JOB_TIMEOUT`、`RESULT_MISSING`）、解码不完整（`VERIFIER_INCOMPLETE`）才回落原始超时。基础设施故障和释放失败仍保留各自错误。
 
 训练默认`train_on_timeout=False`；显式开启后，仅已完成执行和模型结算的`AGENT_TIMEOUT`可恢复。转换边界按SID导出服务端已提交的完整TITO分支（`observed_request_ids=None`），沿用真实token、logprob、模型版本、共享祖先去重、R3、回滚与pack校验。至少一个有效监督token才恢复为完成样本，奖励使用有限的`timeout_reward`（默认0.0），`finish_reason="timeout"`、`agent_terminal="AgentTimeout"`，并在`agent_timeout`保留原Failure。
 

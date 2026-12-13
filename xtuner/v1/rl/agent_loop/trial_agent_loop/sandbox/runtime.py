@@ -90,6 +90,14 @@ class ReleaseReceipt:
 
 
 @dataclass(frozen=True)
+class AgentTimeoutResult:
+    """已拿到 worker 超时回执，且工具停止和模型结算均已确认。"""
+
+    failure: Failure
+    artifacts: dict[str, str]
+
+
+@dataclass(frozen=True)
 class _AcquireSpec:
     image: str
     ports: tuple[int, ...]
@@ -1252,8 +1260,7 @@ class SandboxRuntime:
             if not scope.expired():
                 # Job 计时器未到期，内层超时不是本层的 JOB_TIMEOUT 回执。
                 raise
-            # 本 Job 计时器确已到期，只能记录超时；原 Job 的停止仍由上层收回。
-            return Failure("JOB_TIMEOUT", "job", job.id)
+            return job.outcome_failure or Failure("JOB_TIMEOUT", "job", job.id)
 
     async def start_service(
         self,
@@ -1284,21 +1291,45 @@ class SandboxRuntime:
         instruction: str,
         *,
         outputs: Sequence[str] = (),
-    ) -> AgentResult | Failure:
+        settle_on_timeout: bool = False,
+    ) -> AgentResult | AgentTimeoutResult | Failure:
         """运行 mini_agent -> 确认进程停止 -> 排空并结算模型会话 -> 快照工作区产物。"""
         validate_file_bindings(outputs)
         job = self._new_job(workspace.resource, "agent")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.budgets.agent
+        phase = "prepare" if settle_on_timeout else "agent"
         try:
-            # 一个范围覆盖 worker 准备、运行与报告收集；各 RPC 仍可有更短的超时。
-            async with asyncio.timeout(self.budgets.agent) as scope:
-                report = await self._run_worker(job, workspace, instruction)
+            async with asyncio.timeout_at(deadline) as scope:
+                environment = await self._capture_tool_environment(workspace)
+                if isinstance(environment, Failure):
+                    return environment
+                prepared = await self._prepare_worker_files(
+                    job, workspace, instruction, environment, deadline if settle_on_timeout else None
+                )
+                if isinstance(prepared, Failure):
+                    return prepared
+
+                # 准备和上传不能借用宽限。请求已写定剩余执行预算，只有宿主延长等待收尾回执的时间。
+                job_timeout = self.budgets.agent
+                if settle_on_timeout:
+                    if loop.time() >= deadline:
+                        return Failure("AGENT_TIMEOUT", "prepare", job.id)
+                    phase = "agent"
+                    deadline += min(30.0, self.budgets.request)
+                    scope.reschedule(deadline)
+                    # 内层命令不能抢先把宿主超时报成 JOB_TIMEOUT。
+                    job_timeout = deadline - loop.time() + 5.0
+                report = await self._run_worker(job, prepared, job_timeout)
         except TimeoutError:
             if not scope.expired():
-                # 宿主 Agent 计时器未到期，应保留内层超时的原来源。
                 raise
-            # 宿主预算确已到期，且原 Job 已走完停止，允许报告 AGENT_TIMEOUT。
-            return Failure("AGENT_TIMEOUT", "agent", job.id)
-        if isinstance(report, Failure):
+            # 宿主超时无法证明 worker 已经收割工具树，不能补验。
+            return job.stop_failure or job.outcome_failure or Failure("AGENT_TIMEOUT", phase, job.id)
+
+        if isinstance(report, Failure) and not (
+            settle_on_timeout and report.code == "AGENT_TIMEOUT" and report.phase == "harness"
+        ):
             return report
 
         stopped = await self._stop_jobs(kinds={"agent"}, timeout=10.0)
@@ -1313,7 +1344,11 @@ class SandboxRuntime:
 
         snapshots = await self._snapshot_outputs(workspace, outputs)
         if isinstance(snapshots, Failure):
+            if isinstance(report, Failure) and snapshots.code == "ARTIFACT_MISSING":
+                return report
             return snapshots
+        if isinstance(report, Failure):
+            return AgentTimeoutResult(report, snapshots)
         return AgentResult(report=report, artifacts=snapshots)
 
     @observe_phase("service/ready", failure=Failure)
@@ -1410,6 +1445,7 @@ class SandboxRuntime:
         workspace: PreparedWorkspace,
         instruction: str,
         tool_environment: dict[str, str],
+        agent_deadline: float | None,
     ) -> tuple[str, str, str] | Failure:
         """Deploy private credentials/request once.
 
@@ -1443,13 +1479,19 @@ class SandboxRuntime:
                 return up_key
             model_cfg = replace(model_cfg, api_key_file=remote_key)
 
+        agent_seconds = self.budgets.agent
+        if agent_deadline is not None:
+            agent_seconds = agent_deadline - asyncio.get_running_loop().time()
+            if agent_seconds <= 0:
+                return Failure("AGENT_TIMEOUT", "prepare", job.id)
+
         worker_req = ma.WorkerRequest(
             workspace=workspace.path,
             instruction=instruction,
             harness=replace(self.harness, install=()),
             model=model_cfg,
             limits=ma.HarnessLimits(
-                agent_seconds=self.budgets.agent,
+                agent_seconds=agent_seconds,
                 request_seconds=(
                     self.budgets.model_request if self.budgets.model_request is not None else self.budgets.request
                 ),
@@ -1476,23 +1518,13 @@ class SandboxRuntime:
         return req_path, res_path, fatal_path
 
     async def _run_worker(
-        self,
-        job: Job,
-        workspace: PreparedWorkspace,
-        instruction: str,
+        self, job: Job, prepared: tuple[str, str, str], job_timeout: float
     ) -> ma.AgentReport | Failure:
-        environment = await self._capture_tool_environment(workspace)
-        if isinstance(environment, Failure):
-            return environment
-        prepared = await self._prepare_worker_files(job, workspace, instruction, environment)
-        if isinstance(prepared, Failure):
-            return prepared
         req_path, res_path, fatal_path = prepared
         observation = current_observation()
         worker_env = dict(self.harness.env)
         if observation is not None and observation.directory is not None:
             worker_env["MINI_AGENT_OBSERVABILITY"] = "1"
-        job_rc = None
         try:
             job_out = await self._run_job(
                 job,
@@ -1510,7 +1542,7 @@ class SandboxRuntime:
                 ),
                 cwd=job.directory,
                 env=worker_env,
-                timeout=self.budgets.agent,
+                timeout=job_timeout,
                 outputs=(),
             )
             if isinstance(job_out, Failure):
@@ -1527,7 +1559,9 @@ class SandboxRuntime:
             # 原 Job 已交回取消及停止错误，退出 Runtime 前仍收回 worker 的 fatal 回执。
             diagnostic, deferred = await finish_owned(
                 asyncio.create_task(
-                    self._collect_worker_diagnostic(job, job_rc, fatal_path=fatal_path, timeout=self.budgets.request)
+                    self._collect_worker_diagnostic(
+                        job, job.wait_return_code, fatal_path=fatal_path, timeout=self.budgets.request
+                    )
                 )
             )
             errors = [error for error in (exc, deferred, diagnostic) if isinstance(error, BaseException)]
@@ -1627,10 +1661,15 @@ class SandboxRuntime:
         execution_error = None
         try:
             outcome = await self._execute_job(job, argv, cwd=cwd, env=env, timeout=timeout, outputs=outputs)
+            if isinstance(outcome, Failure):
+                outcome = job.record_failure(outcome)
         except BaseException as exc:
             execution_error = exc
         finally:
             stopped, deferred = await finish_owned(asyncio.create_task(job.stop_on_exit(timeout=10)))
+        if isinstance(stopped, Failure):
+            # 等待停止期间即使收到取消，也要把未确认停止交给宿主计时器。
+            job.stop_failure = stopped
         stop_error = stopped if isinstance(stopped, BaseException) else None
         # 已收到执行、停止等待和原停止三份结果，独立停止错误不能覆盖取消。
         errors = [error for error in (execution_error, deferred, stop_error) if error is not None]
@@ -1669,7 +1708,7 @@ class SandboxRuntime:
                     health = await service.check_health()
                     if isinstance(health, Failure):
                         record_job_finished(self.ctx.output_dir, service, asdict(health))
-                        return health
+                        return job.record_failure(health)
                 done, _ = await asyncio.wait({waiting}, timeout=1.0)
                 if done:
                     return waiting.result()
