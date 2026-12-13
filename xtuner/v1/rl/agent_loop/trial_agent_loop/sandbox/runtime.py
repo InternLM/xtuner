@@ -47,8 +47,10 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
+    ArtifactKind,
     ArtifactTransfer,
     CmdArg,
+    CollectStepInput,
     CommandSpec,
     ComposeSpecInput,
     ComposeTarget,
@@ -63,7 +65,13 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     WorkerCrashError,
     apply_runtime_memory_overhead,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
+    DEFAULT_COLLECT_TIMEOUT,
+    Budgets,
+    ResourceSpec,
+    TrialContext,
+    resolve_resources,
+)
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
 from xtuner.v1.rl.rollout.request_gate import PendingBackendError
 from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
@@ -446,17 +454,37 @@ class SandboxRuntime:
             request_timeout=self.budgets.request,
         )
 
+    async def run_collect_step(self, resource: ResourceHandle, step: CollectStepInput) -> Failure | None:
+        timeout = step.get("timeout_sec", DEFAULT_COLLECT_TIMEOUT)
+        service = step.get("service", resource.compose.service if resource.compose else "main")
+        if service != "main" and (resource.compose is None or not isinstance(self.client, ComposeAwareClient)):
+            return Failure("COLLECT_UNSUPPORTED", "artifact", f"collect service {service!r} requires compose")
+        if isinstance(self.client, ComposeAwareClient):
+            result = await self.client.exec(
+                resource, step["command"], cwd=None, timeout=timeout, service=service, heartbeat=timeout > 60
+            )
+        else:
+            result = await self.client.exec(resource, step["command"], cwd="/", timeout=timeout)
+        if isinstance(result, Failure):
+            return result
+        if result.return_code != 0:
+            detail = (result.stderr.rstrip(".") or result.stdout)[-400:]
+            return Failure("COLLECT_STEP_FAILED", "artifact", f"{service}: rc={result.return_code}: {detail}")
+        return None
+
     async def capture_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer
-    ) -> tuple[bytes, str] | Failure:
+    ) -> tuple[bytes, ArtifactKind] | None | Failure:
         if isinstance(self.client, ComposeAwareClient):
             return await self.client.capture_artifact(resource, artifact, timeout=self.budgets.request)
-        if artifact.get("kind", "file") != "file":
+        if artifact.get("kind", "file") not in ("file", "auto"):
             return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
         payload = await self.client.download(resource, artifact["source"], timeout=self.budgets.request)
         if isinstance(payload, Failure):
             return payload
-        return Failure("ARTIFACT_MISSING", "artifact", artifact["source"]) if payload is None else (payload, "file")
+        if payload is None:
+            return None if artifact.get("optional") else Failure("ARTIFACT_MISSING", "artifact", artifact["source"])
+        return (payload, "file")
 
     async def restore_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer, payload: bytes

@@ -3,6 +3,7 @@ attempt."""
 
 from __future__ import annotations
 
+import posixpath
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
 from urllib.parse import urlsplit
@@ -237,11 +238,24 @@ class ComposeSpecInput(TypedDict):
     up_timeout_sec: NotRequired[float]
 
 
+ArtifactKind: TypeAlias = Literal["file", "dir"]
+
+
+def normalize_artifact_path(path: str) -> str | None:
+    # normpath 保留双前导斜杠，先折叠它，避免 //tmp 绕过暂存目录保护。
+    path = path.strip()
+    if not path.startswith("/"):
+        return None
+    normalized = posixpath.normpath("/" + path.lstrip("/"))
+    return normalized if normalized != "/" else None
+
+
 class ArtifactTransfer(TypedDict):
     source: str
     dest: NotRequired[str]
-    kind: NotRequired[Literal["file", "dir"]]
+    kind: NotRequired[Literal["file", "dir", "auto"]]
     service: NotRequired[str]
+    optional: NotRequired[bool]
 
 
 class SandboxResourceInput(TypedDict):
@@ -272,10 +286,17 @@ class ServiceInput(TypedDict):
 SampleTimeout: TypeAlias = Annotated[StrictFloat | StrictInt, Field(gt=0, allow_inf_nan=False)]
 
 
+class CollectStepInput(TypedDict):
+    command: str
+    service: NotRequired[str]
+    timeout_sec: NotRequired[SampleTimeout]
+
+
 class AgentStageInput(TypedDict):
     sandbox: str
     outputs: NotRequired[dict[str, str]]  # 产物名 → 本箱工作区相对源路径
-    artifacts: NotRequired[list[ArtifactTransfer]]  # 目录级 tar 快照（独立 Verifier 双栈）
+    collect: NotRequired[list[CollectStepInput]]  # Agent 结束后、抓产物前在对应服务执行的采集命令
+    artifacts: NotRequired[list[ArtifactTransfer]]  # 文件/目录跨箱快照（独立 Verifier 双栈）
     timeout_sec: NotRequired[SampleTimeout]  # 样本级 Agent 预算；缺省回退全局 Budgets.agent
 
 

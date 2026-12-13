@@ -1,4 +1,4 @@
-"""Compose two-hop lifecycle fixes: NativeJob launch, artifacts, stop, YAML, auth."""
+"""Compose two-hop lifecycle: NativeJob launch, artifacts, stop, YAML, auth."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.compose import (
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import install_archive, run_package_mirror
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import NativeJob
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     ComposeTarget,
     PackageMirrorSpec,
@@ -195,22 +196,22 @@ def test_kill_inner_pgid_script_kills_setsid_group_under_posix_shell(tmp_path, s
         reaper.join(timeout=5)
 
 
-def test_capture_file_honours_secondary_service():
+@pytest.mark.parametrize("source", ["/trusted/expected_flag.txt", "/logs/artifacts/out.json"])
+def test_capture_file_honours_secondary_service(source):
+    # 只有主服务的日志目录映射到外箱，副服务的同名路径仍须从容器读取。
     async def scenario():
         inner = FakeInner()
         client = ComposeAwareClient(inner)
         payload = await client.capture_artifact(
             _handle(),
-            {"kind": "file", "source": "/trusted/expected_flag.txt", "service": "controller"},
+            {"kind": "file", "source": source, "service": "controller"},
             timeout=5.0,
         )
         assert payload == (b"payload", "file")
         commands = [call[1] for call in inner.calls if call[0] == "exec"]
         assert any(" ps -q controller" in command for command in commands)
-        assert any(
-            "test -e /trusted/expected_flag.txt" in command and "exec -T controller" in command for command in commands
-        )
-        assert any("docker exec cid-controller cat /trusted/expected_flag.txt" in command for command in commands)
+        assert any(f"test -e {source}" in command and "exec -T controller" in command for command in commands)
+        assert any(f"docker exec cid-controller cat {source}" in command for command in commands)
 
     asyncio.run(scenario())
 
@@ -478,3 +479,80 @@ def test_private_auth_logs_out_when_login_fails(monkeypatch):
         logout.assert_awaited_once()
 
     asyncio.run(scenario())
+
+
+class TestSeparateVerifier:
+    """独立评分前，先在原服务采集，再按实际类型交接产物。"""
+
+    def test_collect_and_heartbeat(self):
+        # 超过 60 秒才包外层心跳，单箱不允许点名副服务。
+        rt = SandboxRuntime.__new__(SandboxRuntime)
+        inner = FakeInner()
+        rt.client = ComposeAwareClient(inner)
+        for timeout in (60, 120):
+            step = {"service": "controller", "command": "dump", "timeout_sec": timeout}
+            assert asyncio.run(rt.run_collect_step(_handle(), step)) is None
+            command = inner.calls[-1][1]
+            assert "exec -T controller" in command and ("_xt_pid=$!" in command) == (timeout > 60)
+        assert asyncio.run(rt.run_collect_step(ResourceHandle("main", "sid"), step)).code == "COLLECT_UNSUPPORTED"
+
+    @pytest.mark.parametrize(
+        "kind,probe,expected",
+        [
+            ("auto", _result(0, "missing"), None),
+            ("auto", _result(0, "garbled"), "ARTIFACT_SNAPSHOT_FAILED"),
+            ("auto", _result(0, "file"), "DOWNLOAD_FAILED"),
+        ],
+    )
+    def test_snapshot_optional_and_staging_error(self, kind, probe, expected):
+        # 只有源路径确实缺失时才跳过可选产物；暂存下载 404 必须失败。
+        inner = FakeInner()
+        inner.exec = AsyncMock(return_value=probe)
+        inner.download = AsyncMock(return_value=None)
+        artifact = {"source": "/dump", "kind": kind, "optional": True}
+        result = asyncio.run(ComposeAwareClient(inner).capture_artifact(_handle(), artifact, timeout=5))
+        if expected is None:
+            assert result is None
+        else:
+            assert isinstance(result, Failure) and result.code == expected
+
+    def test_restore_dir_and_file(self, tmp_path):
+        # 真实 tar 往返清理旧残留，文件还原建父目录并设 644，危险根路径直接拒绝。
+        inner = ShellInner(tmp_path)
+        work = inner.inner_root / "workspace"
+        work.mkdir()
+        (work / "answer").write_bytes(b"42")
+        client = ComposeAwareClient(inner)
+        payload, kind = asyncio.run(
+            client.capture_artifact(_handle(), {"source": "/workspace", "kind": "auto"}, timeout=5)
+        )
+        assert kind == "dir"
+        (work / "answer").unlink()
+        (work / ".stale").touch()
+        assert (
+            asyncio.run(client.restore_artifact(_handle(), {"source": "/workspace", "kind": kind}, payload, timeout=5))
+            is None
+        )
+        assert (work / "answer").read_bytes() == b"42" and not (work / ".stale").exists()
+
+        fake = FakeInner()
+        fake.upload = AsyncMock(return_value=None)
+        single = ResourceHandle("judge", "sid")
+        assert (
+            asyncio.run(
+                ComposeAwareClient(fake).restore_artifact(
+                    single, {"source": "/dump", "dest": "/audit/dump"}, b"", timeout=5
+                )
+            )
+            is None
+        )
+        assert fake.calls == [("exec", "mkdir -p /audit")]
+        fake.upload.assert_awaited_once_with(single, "/audit/dump", b"", timeout=5, mode=644)
+        assert (
+            asyncio.run(
+                ComposeAwareClient(fake).restore_artifact(
+                    single, {"source": "/tmp/..", "kind": "dir"}, payload, timeout=5
+                )
+            ).code
+            == "ARTIFACT_RESTORE_FAILED"
+        )
