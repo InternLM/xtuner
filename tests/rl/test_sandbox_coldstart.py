@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from mini_agent import ArchiveInstall, HarnessSpec
 
 import xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client as client_mod
@@ -16,7 +24,11 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import (
     OpenSandboxClient,
     _wait_ready_poll_delay,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import _read_bundle_bytes, install_archive
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
+    _build_tar_extract_cmd,
+    _read_bundle_bytes,
+    install_archive,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle, SandboxRuntimeConfig
 
@@ -140,7 +152,7 @@ def test_read_bundle_bytes_node_local_cache(tmp_path, monkeypatch):
     got1 = _read_bundle_bytes(str(archive))
     assert got1 == payload
     assert len(replace_calls) == 1
-    cached_files = list(cache_dir.glob("*runtime-test.tar.gz"))
+    cached_files = list(cache_dir.glob("*.bundle"))
     assert len(cached_files) == 1
     assert cached_files[0].read_bytes() == payload
     assert list(cache_dir.glob(".*.tmp")) == []
@@ -151,12 +163,127 @@ def test_read_bundle_bytes_node_local_cache(tmp_path, monkeypatch):
     assert len(replace_calls) == 1
 
 
-def test_unpack_bundle_prefers_pigz_for_gzipped_archives(tmp_path):
+def test_read_bundle_bytes_single_flight_flock(tmp_path, monkeypatch):
+    monkeypatch.setattr(install_mod, "_NODE_CACHE_MIN_BYTES", 16)
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("XTUNER_RUNTIME_CACHE_DIR", str(cache_dir))
+
+    archive = tmp_path / "runtime.tar.gz"
+    payload = b"single-flight-data-" * 4
+    archive.write_bytes(payload)
+
+    source_reads = 0
+    read_lock = threading.Lock()
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self: Path) -> bytes:
+        nonlocal source_reads
+        if self == archive:
+            with read_lock:
+                source_reads += 1
+            time.sleep(0.05)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def _call(_idx: int) -> bytes:
+        barrier.wait()
+        return _read_bundle_bytes(str(archive))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_call, range(workers)))
+
+    assert results == [payload] * workers
+    assert source_reads == 1
+    assert len(list(cache_dir.glob("*.bundle"))) == 1
+
+
+def test_read_bundle_bytes_write_error_cleans_tmp_and_warns_once(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(install_mod, "_NODE_CACHE_MIN_BYTES", 16)
+    cache_dir = tmp_path / "cache-enospc"
+    monkeypatch.setenv("XTUNER_RUNTIME_CACHE_DIR", str(cache_dir))
+
+    archive = tmp_path / "runtime.tar.gz"
+    payload = b"0123456789abcdef" * 4
+    archive.write_bytes(payload)
+
+    orig_write_bytes = Path.write_bytes
+
+    def fail_tmp_write(self: Path, data: bytes) -> int:
+        if self.parent == cache_dir and self.suffix == ".tmp":
+            orig_write_bytes(self, b"partial-before-enospc")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_tmp_write)
+
+    with caplog.at_level(logging.WARNING, logger=install_mod.logger.name):
+        assert _read_bundle_bytes(str(archive)) == payload
+        assert _read_bundle_bytes(str(archive)) == payload
+
+    assert list(cache_dir.glob("*.tmp")) == []
+    assert list(cache_dir.glob(".*.tmp")) == []
+    assert list(cache_dir.glob("*.bundle")) == []
+    warnings = [r for r in caplog.records if str(cache_dir) in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_read_bundle_bytes_prunes_stale_versions_and_propagates_source_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(install_mod, "_NODE_CACHE_MIN_BYTES", 16)
+    cache_dir = tmp_path / "cache-prune"
+    monkeypatch.setenv("XTUNER_RUNTIME_CACHE_DIR", str(cache_dir))
+
+    archive = tmp_path / "runtime.tar.gz"
+    other = tmp_path / "other.tar.gz"
+    payload_v1 = b"v1-runtime-archive-" * 2
+    payload_v2 = b"v2-updated-runtime-archive-" * 2
+    other_payload = b"other-runtime-payload-" * 2
+    archive.write_bytes(payload_v1)
+    other.write_bytes(other_payload)
+
+    assert _read_bundle_bytes(str(archive)) == payload_v1
+    assert _read_bundle_bytes(str(other)) == other_payload
+    assert len(list(cache_dir.glob("*.bundle"))) == 2
+
+    archive.write_bytes(payload_v2)
+    os.utime(archive, ns=(archive.stat().st_atime_ns, archive.stat().st_mtime_ns + 1_000_000))
+    assert _read_bundle_bytes(str(archive)) == payload_v2
+
+    bundles = sorted(cache_dir.glob("*.bundle"))
+    assert len(bundles) == 2
+    assert {b.read_bytes() for b in bundles} == {payload_v2, other_payload}
+
+    with pytest.raises(FileNotFoundError):
+        _read_bundle_bytes(str(tmp_path / "missing.tar.gz"))
+
+
+def test_build_tar_extract_cmd_is_gzip_and_owner_flags():
+    gz_cmd = _build_tar_extract_cmd("/tmp/a.tar", "/opt/rt", is_gzip=True, no_same_owner=False)
+    assert gz_cmd.startswith("if command -v pigz")
+    assert "tar --use-compress-program=pigz -xf /tmp/a.tar -C /opt/rt" in gz_cmd
+
+    gz_owner_cmd = _build_tar_extract_cmd("/tmp/a.tar", "/opt/rt", is_gzip=True, no_same_owner=True)
+    assert "tar --no-same-owner --use-compress-program=pigz -xf /tmp/a.tar -C /opt/rt" in gz_owner_cmd
+
+    plain_cmd = _build_tar_extract_cmd("/tmp/a.tar", "/opt/rt", is_gzip=False, no_same_owner=True)
+    assert plain_cmd == "tar --no-same-owner -xf /tmp/a.tar -C /opt/rt"
+
+
+def test_unpack_bundle_uses_gzip_magic_and_skips_node_cache(tmp_path, monkeypatch):
     async def _run():
-        gz_archive = tmp_path / "runtime.tar.gz"
-        gz_archive.write_bytes(b"gz-payload")
-        plain_archive = tmp_path / "runtime.tar"
-        plain_archive.write_bytes(b"tar-payload")
+        monkeypatch.setattr(install_mod, "_NODE_CACHE_MIN_BYTES", 8)
+        cache_dir = tmp_path / "cache"
+        monkeypatch.setenv("XTUNER_RUNTIME_CACHE_DIR", str(cache_dir))
+
+        gz_upper = tmp_path / "RUNTIME.TAR.GZ"
+        gz_upper.write_bytes(b"\x1f\x8b\x08\x00gz-uppercase")
+        gz_no_ext = tmp_path / "sha256_content_addressed_blob"
+        gz_no_ext.write_bytes(b"\x1f\x8b\x08\x00gz-no-ext")
+        misnamed_plain = tmp_path / "misnamed.tar.gz"
+        misnamed_plain.write_bytes(b"plain-tar-not-gzip")
 
         rt = object.__new__(SandboxRuntime)
         rt.budgets = SimpleNamespace(request=10.0, command=30.0)
@@ -166,41 +293,52 @@ def test_unpack_bundle_prefers_pigz_for_gzipped_archives(tmp_path):
         )
         handle = ResourceHandle(name="main", id="sbx-1", url="http://127.0.0.1", token="tok")
 
-        assert await rt._unpack_bundle(handle, str(gz_archive), "/opt/rt") is None
-        gz_cmd = rt.client.exec.await_args.args[1]
-        assert "command -v pigz" in gz_cmd
-        assert "tar --use-compress-program=pigz -xf" in gz_cmd
-        assert "else tar -xf" in gz_cmd
+        for path in (gz_upper, gz_no_ext):
+            assert await rt._unpack_bundle(handle, str(path), "/opt/rt") is None
+            gz_cmd = rt.client.exec.await_args.args[1]
+            assert "command -v pigz" in gz_cmd
+            assert "tar --use-compress-program=pigz -xf" in gz_cmd
+            assert "else tar -xf" in gz_cmd
 
-        assert await rt._unpack_bundle(handle, str(plain_archive), "/opt/rt") is None
+        assert await rt._unpack_bundle(handle, str(misnamed_plain), "/opt/rt") is None
         plain_cmd = rt.client.exec.await_args.args[1]
         assert "pigz" not in plain_cmd
         assert "tar -xf" in plain_cmd
+        assert not cache_dir.exists()
 
     asyncio.run(_run())
 
 
-def test_install_archive_prefers_pigz_and_node_cache(tmp_path, monkeypatch):
+def test_install_archive_prefers_pigz_by_magic_and_node_cache(tmp_path, monkeypatch):
     async def _run():
         monkeypatch.setattr(install_mod, "_NODE_CACHE_MIN_BYTES", 8)
         cache_dir = tmp_path / "cache"
         monkeypatch.setenv("XTUNER_RUNTIME_CACHE_DIR", str(cache_dir))
 
-        gz_archive = tmp_path / "runtime.tar.gz"
-        gz_archive.write_bytes(b"0123456789abcdef")
+        gz_no_ext = tmp_path / "runtime_blob"
+        gz_no_ext.write_bytes(b"\x1f\x8b\x08\x00" + b"0123456789abcdef")
+        misnamed_plain = tmp_path / "fake.tar.gz"
+        misnamed_plain.write_bytes(b"not-actually-gzip-0123456789")
 
         client = SimpleNamespace(
             upload=AsyncMock(return_value=None),
             exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stderr="")),
         )
         handle = ResourceHandle(name="main", id="sbx-1", url="http://127.0.0.1", token="tok")
-        step = ArchiveInstall(source=str(gz_archive), dest="/opt/rt", world_readable=True)
 
-        assert await install_archive(client, handle, step, timeout=10.0) is None
-        cmd = client.exec.await_args.args[1]
-        assert "command -v pigz" in cmd
-        assert "tar --no-same-owner --use-compress-program=pigz -xf" in cmd
-        assert "chmod -R a+rX /opt/rt" in cmd
-        assert len(list(cache_dir.glob("*runtime.tar.gz"))) == 1
+        step_gz = ArchiveInstall(source=str(gz_no_ext), dest="/opt/rt", world_readable=True)
+        assert await install_archive(client, handle, step_gz, timeout=10.0) is None
+        cmd_gz = client.exec.await_args.args[1]
+        assert "command -v pigz" in cmd_gz
+        assert "tar --no-same-owner --use-compress-program=pigz -xf" in cmd_gz
+        assert "chmod -R a+rX /opt/rt" in cmd_gz
+
+        step_plain = ArchiveInstall(source=str(misnamed_plain), dest="/opt/rt", world_readable=False)
+        assert await install_archive(client, handle, step_plain, timeout=10.0) is None
+        cmd_plain = client.exec.await_args.args[1]
+        assert "pigz" not in cmd_plain
+        assert "tar --no-same-owner -xf" in cmd_plain
+
+        assert len(list(cache_dir.glob("*.bundle"))) == 2
 
     asyncio.run(_run())

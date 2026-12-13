@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import fcntl
+import hashlib
+import logging
 import os
 import shlex
+import stat
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,6 +24,9 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     PackageMirrorSpec,
     SandboxVolume,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def collect_create_volumes(harness: ma.HarnessSpec, *, include_harness_mounts: bool) -> tuple[SandboxVolume, ...]:
@@ -114,47 +123,108 @@ async def _check_mount(client: Any, handle: Any, step: ma.MountInstall) -> Failu
 
 
 _NODE_CACHE_MIN_BYTES = 10 * 1024 * 1024
+_GZIP_MAGIC = b"\x1f\x8b"
+_CACHE_WARN_LOCK = threading.Lock()
+_WARNED_CACHE_DIRS: set[str] = set()
+
+
+def _warn_cache_degraded_once(cache_dir: Path, exc: OSError) -> None:
+    key = str(cache_dir)
+    with _CACHE_WARN_LOCK:
+        if key in _WARNED_CACHE_DIRS:
+            return
+        _WARNED_CACHE_DIRS.add(key)
+    logger.warning(
+        "Node-local runtime cache degraded at %s (%s); falling back to direct reads.",
+        cache_dir,
+        exc,
+    )
+
+
+def _try_read_cached(cache_file: Path, expected_size: int) -> bytes | None:
+    try:
+        st = cache_file.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size != expected_size:
+            return None
+        data = cache_file.read_bytes()
+    except OSError:
+        return None
+    return data if len(data) == expected_size else None
 
 
 def _read_bundle_bytes(host_tar: str) -> bytes:
-    """Read a bundle archive, transparently caching large archives in node-
-    local storage.
+    """Read a static runtime archive, caching large bundles in node-local
+    storage.
 
-    Avoids simultaneous shared-filesystem read storms when many concurrent workers unpack the same large runtime
-    archive on a node. Falls back cleanly to direct reads on any local FS error.
+    Uses a per-key ``fcntl.flock`` lock so concurrent workers on the same node perform only a single shared-storage
+    read on cold start, cleans up temporary files and old versions, and propagates source-read failures.
     """
-    src_path = Path(host_tar)
-    try:
-        st = src_path.stat()
-    except OSError:
-        return src_path.read_bytes()
+    src = Path(host_tar)
+    st = src.stat()
     if st.st_size < _NODE_CACHE_MIN_BYTES:
-        return src_path.read_bytes()
+        return src.read_bytes()
 
-    cache_dir = Path(os.environ.get("XTUNER_RUNTIME_CACHE_DIR", "/tmp/xtuner_runtime_cache"))
-    cache_file = cache_dir / f"{st.st_size}_{st.st_mtime_ns}_{src_path.name}"
-    try:
-        if cache_file.is_file() and cache_file.stat().st_size == st.st_size:
-            return cache_file.read_bytes()
-    except OSError:
-        pass
+    cache_dir = Path(os.environ.get("XTUNER_RUNTIME_CACHE_DIR", "").strip() or "/tmp/xtuner_runtime_cache")
+    key = hashlib.sha256(os.fsencode(os.path.realpath(src))).hexdigest()[:16]
+    cache_file = cache_dir / f"{key}_{st.st_size}_{st.st_mtime_ns}.bundle"
 
-    data = src_path.read_bytes()
+    if (cached := _try_read_cached(cache_file, st.st_size)) is not None:
+        return cached
+
+    # Single-flight across workers on the same node: the first holder of flock populates the cache.
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_file = cache_dir / f".{cache_file.name}.{os.getpid()}.{uuid4().hex}.tmp"
-        tmp_file.write_bytes(data)
-        os.replace(tmp_file, cache_file)
-    except OSError:
-        pass
-    return data
+        lock_fp = (cache_dir / f".{key}.lock").open("a+b")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            lock_fp.close()
+            raise
+    except OSError as exc:
+        _warn_cache_degraded_once(cache_dir, exc)
+        return src.read_bytes()
+
+    with lock_fp:
+        st_locked = src.stat()
+        if st_locked.st_size < _NODE_CACHE_MIN_BYTES:
+            return src.read_bytes()
+        cache_file = cache_dir / f"{key}_{st_locked.st_size}_{st_locked.st_mtime_ns}.bundle"
+        if (cached := _try_read_cached(cache_file, st_locked.st_size)) is not None:
+            return cached
+
+        # Keep source reads outside cache-degradation handling so shared-storage errors propagate cleanly.
+        data = src.read_bytes()
+        st_after = src.stat()
+        if len(data) != st_locked.st_size or (st_after.st_size, st_after.st_mtime_ns, st_after.st_ino) != (
+            st_locked.st_size,
+            st_locked.st_mtime_ns,
+            st_locked.st_ino,
+        ):
+            return data
+
+        tmp = cache_dir / f".{key}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, cache_file)
+            for old in cache_dir.glob(f"{key}_*.bundle"):
+                if old != cache_file:
+                    old.unlink(missing_ok=True)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            _warn_cache_degraded_once(cache_dir, exc)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
+        return data
 
 
 def _build_tar_extract_cmd(
-    host_tar: str,
     remote_tar: str,
     dest_dir: str,
     *,
+    is_gzip: bool,
     no_same_owner: bool = False,
 ) -> str:
     """Build a tar extraction command using pigz when available for gzipped
@@ -162,7 +232,7 @@ def _build_tar_extract_cmd(
     owner_flag = "--no-same-owner " if no_same_owner else ""
     q_tar = shlex.quote(remote_tar)
     q_dest = shlex.quote(dest_dir)
-    if host_tar.endswith((".tar.gz", ".tgz")):
+    if is_gzip:
         return (
             f"if command -v pigz >/dev/null 2>&1; then "
             f"tar {owner_flag}--use-compress-program=pigz -xf {q_tar} -C {q_dest}; "
@@ -180,7 +250,12 @@ async def install_archive(client: Any, handle: Any, step: ma.ArchiveInstall, *, 
     if isinstance(uploaded, Failure):
         return uploaded
     chmod = " && chmod -R a+rX " + shlex.quote(step.dest) if step.world_readable else ""
-    tar_extract = _build_tar_extract_cmd(step.source, remote, step.dest, no_same_owner=True)
+    tar_extract = _build_tar_extract_cmd(
+        remote,
+        step.dest,
+        is_gzip=payload.startswith(_GZIP_MAGIC),
+        no_same_owner=True,
+    )
     command = f"mkdir -p {shlex.quote(step.dest)} && {tar_extract}{chmod} && rm -f {shlex.quote(remote)}"
     return await _exec_ok(client, handle, command, timeout=timeout, code="HARNESS_INSTALL_FAILED")
 
