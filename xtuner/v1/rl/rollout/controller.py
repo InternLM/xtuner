@@ -450,11 +450,19 @@ class RolloutController:
         """Shut down all rollout workers tracked by the controller."""
         self.health_manager.stop()
         try:
-            actors = self.registry.all_actors()
-            ray.get(
-                [actor.shutdown.remote(stop_session_server=True) for actor in actors],  # type: ignore[attr-defined]
-                timeout=ROLLOUT_RAY_GET_TIMEOUT,
-            )
+            workers = self.registry.all_workers()
+            refs = [
+                worker.actor.shutdown.remote(stop_session_server=True)  # type: ignore[attr-defined]
+                for worker in workers
+            ]
+            # 节点可能先于 driver 收到 SIGTERM：先并行发出关闭，再逐个收集回执，
+            # 已死 worker 只记录日志，不阻断其余 worker 与 proxy 路由的释放。
+            deadline = monotonic() + ROLLOUT_RAY_GET_TIMEOUT
+            for worker, ref in zip(workers, refs):
+                try:
+                    ray.get(ref, timeout=max(0.0, deadline - monotonic()))
+                except ray.exceptions.RayActorError as exc:
+                    self.logger.warning(f"Rollout worker rank={worker.rank} is already dead during shutdown: {exc}")
         finally:
             if self.proxy_manager is not None:
                 self.proxy_manager.close()

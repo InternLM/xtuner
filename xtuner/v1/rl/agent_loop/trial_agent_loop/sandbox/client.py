@@ -182,6 +182,31 @@ def _wait_ready_poll_delay(poll_idx: int) -> float:
     return 0.25 if poll_idx < 4 else 0.5 if poll_idx < 10 else 1.0
 
 
+def _failed_sandbox_detail(sandbox_id: str, info: JsonObject) -> str:
+    """提取平台失败诊断摘要；只认白名单字段，绝不序列化完整 Sandbox 对象。"""
+    status = info.get("status")
+    metadata = info.get("metadata")
+    # 1) DBox/HBox 标准失败原因，过滤 None 与空串。
+    details: dict[str, JsonValue] = (
+        {key: value for key in ("reason", "message") if (value := status.get(key)) not in (None, "")}
+        if isinstance(status, dict)
+        else {}
+    )
+    # 2) 顶层平铺诊断字段。
+    if not details:
+        details = {key: value for key in ("reason", "message", "error") if (value := info.get(key)) not in (None, "")}
+    # 3) DBox 官方失败原因字段。
+    if not details and isinstance(metadata, dict):
+        failure_reason = metadata.get("failureReason")
+        if failure_reason not in (None, ""):
+            details = {"failureReason": failure_reason}
+    # 无诊断字段时保持裸 id，避免 env/token 等非诊断字段进入日志。
+    if not details:
+        return sandbox_id
+    diag = json.dumps(details, ensure_ascii=False, sort_keys=True)
+    return f"{sandbox_id}: {diag[:500]}"
+
+
 class OpenSandboxClient:
     def __init__(self, cfg: SandboxRuntimeConfig, session_id: str) -> None:
         self.cfg: SandboxRuntimeConfig = cfg
@@ -306,7 +331,7 @@ class OpenSandboxClient:
                         if not isinstance(state, str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "create", "state must be str")
                         if state == "failed":
-                            return Failure("SANDBOX_NOT_READY", "create", handle.id)
+                            return Failure("SANDBOX_NOT_READY", "create", _failed_sandbox_detail(handle.id, info))
                         if state == "running":
                             ping = await self._req(
                                 "GET",
