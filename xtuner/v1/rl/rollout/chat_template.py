@@ -91,7 +91,7 @@ def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
         if message.get("content") is None:
             updates["content"] = ""
         tool_calls = message.get("tool_calls")
-        if isinstance(tool_calls, list):
+        if isinstance(tool_calls, list) and tool_calls:
             updates["tool_calls"] = [
                 {
                     **tc,

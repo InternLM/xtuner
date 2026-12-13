@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import ClientConnectionResetError, web
 from aiohttp.test_utils import TestClient, TestServer
-from tokenizers import Tokenizer
+from tokenizers import Regex, Tokenizer
 from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Split
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.rl.rollout import session_server as session_server_module
@@ -516,10 +517,6 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(trie.search(different_key, filter_none=True)[0], different_key)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
     async def test_incremental_trace_nodes_equal_full_transport(self):
         import numpy as np
@@ -625,8 +622,15 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
     async def test_null_assistant_content_matches_omitted_content_in_glm_style_template(self) -> None:
         # Reproduce GLM-5's visible_text(content) fallback where Python None renders as literal "None"
         # while an omitted "content" key (e.g. from lagent's proxy export) renders as "".
+        tokenizer_obj = Tokenizer(
+            WordLevel(
+                {"[UNK]": 0, "None": 1, "<|user|>": 2, "continue": 3, "<|assistant|>": 4},
+                unk_token="[UNK]",
+            )
+        )
+        tokenizer_obj.pre_tokenizer = Split(Regex(r"<\|[^|]+\|>|None|\w+"), behavior="isolated")
         tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            tokenizer_object=tokenizer_obj,
             chat_template=(
                 "{%- macro visible_text(content) -%}"
                 "{%- if content is string -%}{{- content -}}"
@@ -646,6 +650,12 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
                 "{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}"
             ),
         )
+        none_token_id = tokenizer.convert_tokens_to_ids("None")
+        self.assertEqual(none_token_id, 1)
+        expected_delta_ids = tokenizer.encode("<|user|>continue<|assistant|>", add_special_tokens=False)
+        self.assertEqual(expected_delta_ids, [2, 3, 4])
+        delta_len = len(expected_delta_ids)
+
         cases = [
             (
                 "thinking_truncated_at_max_tokens",
@@ -660,20 +670,27 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
                     "content": None,
                     "reasoning_content": "run pwd",
                     "tool_calls": [
-                        {"id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'}}
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'},
+                        }
                     ],
                 },
                 {
                     "role": "assistant",
                     "reasoning_content": "run pwd",
                     "tool_calls": [
-                        {"id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'}}
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'},
+                        }
                     ],
                 },
                 "tool_calls",
             ),
         ]
-        delta_len = len(tokenizer.encode("<|user|>continue<|assistant|>", add_special_tokens=False))
         for case_name, backend_msg, exported_msg, finish_reason in cases:
             with self.subTest(case=case_name):
                 trie = Trie()
@@ -706,6 +723,10 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
 
                 # Never mutate the backend response returned to the agent/client.
                 self.assertEqual(response, original_response)
+                stored_keys = trie.keys()
+                self.assertTrue(stored_keys)
+                for key in stored_keys:
+                    self.assertNotIn("None", key)
 
                 recorded_messages = [user_msg, copy.deepcopy(exported_msg)]
                 original_recorded = copy.deepcopy(recorded_messages)
@@ -725,13 +746,27 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(nodes[-1].value.labels, [10, 11])
                 self.assertEqual(nodes[-1].value.logprobs, [-0.1, -0.2])
 
-                # A follow-up turn echoing content=None must also reuse the prefix without injecting "None".
-                followup_req = {
-                    "model": "glm-5",
-                    "session_id": f"session-{case_name}",
-                    "messages": [user_msg, copy.deepcopy(backend_msg), {"role": "user", "content": "continue"}],
-                }
-                original_followup = copy.deepcopy(followup_req)
-                forwarded = await server.on_request(followup_req, session_server_module.FMT_OPENAI)
-                self.assertEqual(followup_req, original_followup)
-                self.assertEqual(forwarded["input_ids"][-delta_len - 2 : -delta_len], [10, 11])
+                # Follow-up turns echoing content=None, omitted content, or content="" must all
+                # reuse the prefix without mutating the request or injecting "None".
+                replay_variants = [
+                    ("content_none", copy.deepcopy(backend_msg)),
+                    ("content_omitted", copy.deepcopy(exported_msg)),
+                    ("content_empty", {**copy.deepcopy(exported_msg), "content": ""}),
+                ]
+                for variant_name, replay_msg in replay_variants:
+                    with self.subTest(case=case_name, replay=variant_name):
+                        followup_req = {
+                            "model": "glm-5",
+                            "session_id": f"session-{case_name}",
+                            "messages": [user_msg, replay_msg, {"role": "user", "content": "continue"}],
+                        }
+                        original_followup = copy.deepcopy(followup_req)
+                        forwarded = await server.on_request(followup_req, session_server_module.FMT_OPENAI)
+                        self.assertEqual(followup_req, original_followup)
+                        self.assertNotIn(none_token_id, forwarded["input_ids"])
+                        self.assertEqual(forwarded["input_ids"][-delta_len:], expected_delta_ids)
+                        self.assertEqual(forwarded["input_ids"][-delta_len - 2 : -delta_len], [10, 11])
+
+
+if __name__ == "__main__":
+    unittest.main()
