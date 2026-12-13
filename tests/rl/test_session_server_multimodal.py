@@ -10,13 +10,29 @@
 - TestNativeMultimodalHTTPTrace —— SessionServer 原生多模态前缀树 HTTP 透传、错误边界与回滚：
   - test_openai_and_anthropic_http_prefix_traces_preserve_tokens_and_observability
   - test_multimodal_http_rejects_bad_requests_with_400_and_fails_closed_on_500
+  - test_resolve_render_options_rejects_non_dict_chat_template_kwargs
   - test_multimodal_prefix_http_shares_named_store_and_preserves_rollback
+  - test_http_forward_request_verifies_forwarded_input_ids_without_prompt_token_ids
 - TestMultimodalTITO —— 多模态 TITO 前缀折叠、边界去重、回退与纯文本转多模态衔接：
   - test_multimodal_tito_recovers_template_drift_across_turns
-  - test_multimodal_tito_dedups_leading_newline_before_observation_boundary
-  - test_multimodal_tito_skips_zero_token_finished_response_on_retry_but_allows_continuation
   - test_multimodal_tito_fallbacks_on_rewritten_history_or_changed_image
   - test_pure_text_to_multimodal_transition_reuses_text_prefix
+  - test_string_list_content_turn1_to_multimodal_turn2_export
+  - test_pure_text_on_response_skips_collect_image_data_when_flag_false
+  - test_multimodal_tito_dedups_leading_newline_before_observation_boundary
+  - test_multimodal_tito_skips_zero_token_finished_response_on_retry_but_allows_continuation
+  - test_multimodal_tito_rejects_assistant_prefix_extension_and_reuses_stop_word_echo
+  - test_multimodal_tito_incremental_r3_slices_routes_and_rejects_mismatch
+  - test_multimodal_tito_incremental_r3_edge_cases
+  - test_multimodal_tito_disables_incremental_r3_after_unrendered_turn
+  - test_text_to_image_uses_selected_sibling_not_longest_matching_tokens
+  - test_multimodal_tito_isolates_edited_tool_call_id_and_edited_tools
+  - test_text_to_image_route_layout_mismatch_starts_separate_trace
+  - test_multimodal_tito_ambiguous_same_tokens_sibling_starts_separate_trace
+  - test_multimodal_tito_incremental_r3_reuses_unique_sibling_with_same_output_ids
+  - test_text_to_image_does_not_forward_ineligible_history
+  - test_text_to_image_multihop_blocks_ineligible_or_rewritten_ancestor
+  - test_text_to_image_sibling_and_text_continuation_train_shared_parent_once
 - TestRolloutTraceStoreMultimodalPrefix —— RolloutTraceStore 多模态前缀匹配、原子提交与隔离语义：
   - test_three_turns_export_with_route_and_image_deltas
   - test_partial_lcp_branches_at_last_complete_response
@@ -382,12 +398,21 @@ class TestNativeMultimodalHTTPTrace:
                 for fmt, path in ((FMT_OPENAI, "/v1/chat/completions"), (FMT_ANTHROPIC, "/v1/messages")):
                     sid = f"native-{fmt}"
                     request_ids = []
-                    for images in turn_images:
+                    history: list[dict] = []
+                    for idx, images in enumerate(turn_images):
+                        turn_imgs = images if idx == 0 else images[len(turn_images[idx - 1]) :]
                         req = (
-                            make_openai_request(images, session_id=sid)
+                            make_openai_request(turn_imgs, session_id=sid)
                             if fmt == FMT_OPENAI
-                            else make_anthropic_request(images, session_id=sid)
+                            else make_anthropic_request(turn_imgs, session_id=sid)
                         )
+                        if idx > 0:
+                            req["messages"] = [
+                                *history,
+                                {"role": "assistant", "content": f"reply {idx - 1}"},
+                                *req["messages"],
+                            ]
+                        history = list(req["messages"])
                         req.update(input_ids=[7], routed_experts_start_len=100, image_data=["client-stale"])
                         sent_by_fmt[fmt].append(req["messages"])
                         async with client.post(url + path, json=req) as response:
@@ -716,6 +741,79 @@ class TestNativeMultimodalHTTPTrace:
 
         asyncio.run(scenario())
 
+    def test_http_forward_request_verifies_forwarded_input_ids_without_prompt_token_ids(self, mm_http_actor):
+        # 行为：真实 HTTP _forward_request 透传 forwarded_input_ids，在后端省略 prompt_token_ids 时仍可校验并允许纯文本转多模态复用。
+        actor, url, _backend_url, _obs_dir, handler_box = mm_http_actor
+
+        async def scenario():
+            red = image_uri()
+            forwarded_inputs: list[list[int]] = []
+
+            def handle_post(_path: str, body: dict) -> tuple[int, dict]:
+                assert body["return_token_ids"] and body["return_logprob"] and body["return_routed_experts"]
+                if "input_ids" in body:
+                    assert body["messages"] == []
+                    forwarded_inputs.append(list(body["input_ids"]))
+                    start = body.get("routed_experts_start_len", 0)
+                    routes = [[[10 + i]] for i in range(start, len(body["input_ids"]))]
+                    return 200, {
+                        "id": f"ext-ok-{len(forwarded_inputs)}",
+                        "choices": [_plain_choice("ok", [2], routes=routes)],
+                    }
+
+                prompt = [*forwarded_inputs[-1], 2, 12, 99, 13]
+                routes = [[[20 + i]] for i in range(len(prompt))]
+                return 200, {
+                    "id": "ext-ok-mm",
+                    "prompt_token_ids": prompt,
+                    "choices": [_plain_choice("done", [20], routes=routes)],
+                }
+
+            handler_box[0] = handle_post
+            store = get_store()
+            async with ClientSession(trust_env=False) as client:
+                sid = "http-forwarded-ids-ok"
+                req1 = {"session_id": sid, "model": "test", "messages": [{"role": "user", "content": "ok"}]}
+                async with client.post(url + "/v1/chat/completions", json=req1) as resp:
+                    assert resp.status == 200, await resp.text()
+                    r1 = await resp.json()
+
+                req2 = {
+                    **req1,
+                    "messages": [
+                        *req1["messages"],
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "ok"},
+                    ],
+                }
+                async with client.post(url + "/v1/chat/completions", json=req2) as resp:
+                    assert resp.status == 200, await resp.text()
+                    r2 = await resp.json()
+                assert len(forwarded_inputs) == 2
+
+                req3 = {
+                    **req2,
+                    "messages": [
+                        *req2["messages"],
+                        {"role": "assistant", "content": "ok"},
+                        make_openai_request([red], session_id=sid)["messages"][0],
+                    ],
+                }
+                async with client.post(url + "/v1/chat/completions", json=req3) as resp:
+                    assert resp.status == 200, await resp.text()
+                    r3 = await resp.json()
+
+                await actor.finish_agent_session.remote(sid, 3)
+                [merged] = await store.export_session.remote(
+                    sid, [r1["id"], r2["id"], r3["id"]], require_routed_experts=True
+                )
+                assert merged["request_ids"] == [r1["id"], r2["id"], r3["id"]]
+                assert merged["image_data"] == [red]
+                assert merged["image_data_in_response"] is True
+                assert await store.release_sessions.remote([sid]) == [sid]
+
+        asyncio.run(scenario())
+
 
 @pytest.fixture
 def trace_store(cpu_ray_and_tokenizer):  # noqa: F811
@@ -747,6 +845,7 @@ def _commit_store_turn(
     common = {
         "text": "",
         "expert_layout": expert_layout,
+        "multimodal_prefix_eligible": True,
         "request_id": rid,
         "model_step": step,
         "routed_experts_shared": True,
@@ -906,6 +1005,18 @@ class TestRolloutTraceStoreMultimodalPrefix:
         assert second["labels"] == [-100] * len(second_prompt) + [21]
 
 
+def _plain_choice(content: str, output_ids: list[int], *, routes=None, **extra_msg) -> dict:
+    choice: dict = {
+        "message": {"role": "assistant", "content": content, **extra_msg},
+        "output_ids": output_ids,
+        "output_token_logprobs": [[-0.25, tid] for tid in output_ids],
+        "finish_reason": "stop",
+    }
+    if routes is not None:
+        choice["routed_experts"] = routes
+    return choice
+
+
 class _DriftMockTokenizer:
     """Mock tokenizer reproducing GLM-5.3's <tool_call> newline drift and
     <|observation|> boundary."""
@@ -922,10 +1033,11 @@ class _DriftMockTokenizer:
         "<|image|>": IMAGE_TOKEN_ID,
     }
 
-    def __init__(self, *, tool_prefix: str = "<|observation|>") -> None:
+    def __init__(self, *, tool_prefix: str = "<|observation|>", render_tools: bool = True) -> None:
         self.eos_token = "<eos>"
         self.all_special_ids = [self.EOS_TOKEN_ID, self.OBS_TOKEN_ID, self.IMAGE_TOKEN_ID]
         self._tool_prefix = tool_prefix
+        self._render_tools = render_tools
 
     @staticmethod
     def _render_content(content: object) -> str:
@@ -952,7 +1064,7 @@ class _DriftMockTokenizer:
         **_kwargs,
     ) -> str:
         assert not tokenize
-        chunks = [f"<|tools|>{json.dumps(tools, sort_keys=True)}"] if tools else []
+        chunks = [f"<|tools|>{json.dumps(tools, sort_keys=True)}"] if tools and self._render_tools else []
         for msg in messages:
             role = msg["role"]
             text = self._render_content(msg.get("content"))
@@ -1064,11 +1176,18 @@ def _make_tito_turn1_request(fmt: str, sid: str, user_text: str, image_url: str 
     }
 
 
-def _make_tito_turn2_request(
-    fmt: str, req1: dict, image_url: str, *, tool_text: str = "observed", override_turn1: tuple[str, str] | None = None
+def _append_tito_tool_turn(
+    fmt: str,
+    req: dict,
+    image_url: str | None,
+    *,
+    tool_text: str = "observed",
+    call_id: str = "call_1",
+    override_turn1: tuple[str, str] | None = None,
 ) -> dict:
-    msg0 = dict(req1["messages"][0])
+    messages = list(req["messages"])
     if override_turn1 is not None:
+        msg0 = dict(messages[0])
         new_text, new_img = override_turn1
         if fmt == FMT_OPENAI:
             msg0["content"] = [
@@ -1083,62 +1202,73 @@ def _make_tito_turn2_request(
                     "source": {"type": "base64", "media_type": "image/png", "data": new_img.split(",", 1)[1]},
                 },
             ]
+        messages[0] = msg0
     if fmt == FMT_OPENAI:
         assistant = {
             "role": "assistant",
             "content": "calling",
             "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
+                {"id": call_id, "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
             ],
         }
-        tool_msg = {
-            "role": "tool",
-            "tool_call_id": "call_1",
-            "content": [{"type": "text", "text": tool_text}, {"type": "image_url", "image_url": {"url": image_url}}],
-        }
-        return {**req1, "messages": [msg0, assistant, tool_msg]}
+        tool_content: str | list[dict] = (
+            [{"type": "text", "text": tool_text}, {"type": "image_url", "image_url": {"url": image_url}}]
+            if image_url is not None
+            else tool_text
+        )
+        tool_msg = {"role": "tool", "tool_call_id": call_id, "content": tool_content}
+        return {**req, "messages": [*messages, assistant, tool_msg]}
     assistant = {
         "role": "assistant",
         "content": [
             {"type": "text", "text": "calling"},
-            {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}},
+            {"type": "tool_use", "id": call_id, "name": "inspect", "input": {"x": 1}},
         ],
     }
+    tool_blocks: list[dict] = [{"type": "text", "text": tool_text}]
+    if image_url is not None:
+        tool_blocks.append(
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": image_url.split(",", 1)[1]},
+            }
+        )
     tool_msg = {
         "role": "user",
-        "content": [
-            {
-                "type": "tool_result",
-                "tool_use_id": "call_1",
-                "content": [
-                    {"type": "text", "text": tool_text},
-                    {
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": "image/png", "data": image_url.split(",", 1)[1]},
-                    },
-                ],
-            }
-        ],
+        "content": [{"type": "tool_result", "tool_use_id": call_id, "content": tool_blocks}],
     }
-    return {**req1, "messages": [msg0, assistant, tool_msg]}
+    return {**req, "messages": [*messages, assistant, tool_msg]}
+
+
+_make_tito_turn2_request = _append_tito_tool_turn
 
 
 def _make_tito_backend_response(
-    fmt: str, prompt_ids: list[int], output_ids: list[int], *, is_tool_turn: bool, logprob: float, route_offset: int
+    fmt: str,
+    prompt_ids: list[int],
+    output_ids: list[int],
+    *,
+    is_tool_turn: bool,
+    logprob: float,
+    route_offset: int = 100,
+    call_id: str = "call_1",
+    start_len: int = 0,
+    include_routes: bool = True,
 ) -> dict:
-    routes = [[[route_offset + idx]] for idx in range(len(prompt_ids) + len(output_ids) - 1)]
-    fields = {
+    fields: dict = {
         "output_ids": output_ids,
         "output_token_logprobs": [[logprob, tid] for tid in output_ids],
-        "routed_experts": routes,
     }
+    if include_routes:
+        routes = [[[route_offset + idx]] for idx in range(len(prompt_ids) + len(output_ids) - 1)]
+        fields["routed_experts"] = routes[start_len:] if start_len else routes
     if fmt == FMT_OPENAI:
         msg = (
             {
                 "role": "assistant",
                 "content": "calling",
                 "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
+                    {"id": call_id, "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
                 ],
             }
             if is_tool_turn
@@ -1151,7 +1281,7 @@ def _make_tito_backend_response(
     content = (
         [
             {"type": "text", "text": "calling"},
-            {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}},
+            {"type": "tool_use", "id": call_id, "name": "inspect", "input": {"x": 1}},
         ]
         if is_tool_turn
         else [{"type": "text", "text": "done"}]
@@ -1378,48 +1508,7 @@ class TestMultimodalTITO:
             )
 
             # Turn 3: continues from Turn 2 (hanging under pure-text Turn 1) with a second image
-            if fmt == FMT_OPENAI:
-                assistant2 = {
-                    "role": "assistant",
-                    "content": "calling",
-                    "tool_calls": [
-                        {"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": '{"x": 1}'}}
-                    ],
-                }
-                tool2 = {
-                    "role": "tool",
-                    "tool_call_id": "call_1",
-                    "content": [{"type": "text", "text": "page 2"}, {"type": "image_url", "image_url": {"url": img1}}],
-                }
-            else:
-                assistant2 = {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "calling"},
-                        {"type": "tool_use", "id": "call_1", "name": "inspect", "input": {"x": 1}},
-                    ],
-                }
-                tool2 = {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "call_1",
-                            "content": [
-                                {"type": "text", "text": "page 2"},
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": img1.split(",", 1)[1],
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                }
-            req3 = {**req2, "messages": [*req2["messages"], assistant2, tool2]}
+            req3 = _append_tito_tool_turn(fmt, req2, img1, tool_text="page 2")
             worker_req3 = await server.on_request(req3, fmt)
             assert worker_req3["messages"] == []
             assert worker_req3["image_data"] == [img0, img1]
@@ -1430,12 +1519,14 @@ class TestMultimodalTITO:
             turn3_prompt = _expand_image_tokens(worker_req3["input_ids"], 2)
             turn3_output = tok.encode("done")
             resp3 = _make_tito_backend_response(
-                fmt, turn3_prompt, turn3_output, is_tool_turn=False, logprob=-0.4, route_offset=300
+                fmt,
+                turn3_prompt,
+                turn3_output,
+                is_tool_turn=False,
+                logprob=-0.4,
+                route_offset=300,
+                start_len=expected_start3,
             )
-            if fmt == FMT_ANTHROPIC:
-                resp3["routed_experts"] = resp3["routed_experts"][expected_start3:]
-            else:
-                resp3["choices"][0]["routed_experts"] = resp3["choices"][0]["routed_experts"][expected_start3:]
             await server.on_response(
                 resp3,
                 fmt,
@@ -1609,7 +1700,9 @@ class TestMultimodalTITO:
 
             transcript1, img_keys1 = image_trace_metadata(req1["messages"])
             msg_keys1 = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript1]
-            assert await trace_store.find_multimodal_text_prefix.remote(sid, prompt_text1, img_keys1, msg_keys1) == (
+            assert await trace_store.find_multimodal_text_prefix.remote(
+                sid, prompt_text1, img_keys1, msg_keys1, req1["tools"]
+            ) == (
                 "",
                 [],
                 0,
@@ -1635,7 +1728,7 @@ class TestMultimodalTITO:
                 _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript_cont
             ]
             assert await trace_store.find_multimodal_text_prefix.remote(
-                sid, prompt_text_cont, img_keys1, msg_keys_cont
+                sid, prompt_text_cont, img_keys1, msg_keys_cont, req1["tools"]
             ) == (
                 prompt_text1,
                 turn1_prompt,
@@ -1893,6 +1986,7 @@ class TestMultimodalTITO:
             resp2 = _make_tito_backend_response(
                 FMT_OPENAI, t2_prompt, t2_out, is_tool_turn=False, logprob=-0.3, route_offset=200
             )
+            resp2["choices"][0]["message"]["content"] = "interim"
             resp2["choices"][0]["routed_experts"] = resp2["choices"][0]["routed_experts"][start2:]
 
             orig_apply = tok.apply_chat_template
@@ -1932,6 +2026,462 @@ class TestMultimodalTITO:
             assert trace["input_ids"] == [*t3_prompt, *t3_out]
             routes = np.concatenate(await asyncio.gather(*trace["routed_experts"]))
             assert len(routes) == len(trace["input_ids"])
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("backend_drift", [False, True])
+    def test_text_to_image_uses_selected_sibling_not_longest_matching_tokens(self, trace_store, backend_drift):
+        # 行为：纯文本兄弟 B 的末 token 恰好与选定兄弟 A 后续输入的首 token 相同，不能把后续输入误挂到 B 下成为监督标签。
+        async def scenario():
+            server = _make_tito_session_server(trace_store, _DriftMockTokenizer())
+            server.enable_return_routed_experts = server.supports_routed_experts_start_len = False
+            sid = f"selected-sibling-{backend_drift}"
+
+            req = make_openai_request([], session_id=sid)
+            prompt = (await server.on_request(req, FMT_OPENAI))["input_ids"]
+            msg_a = {"role": "assistant", "content": "reply a"}
+            await server.on_response(
+                {"prompt_token_ids": prompt, "choices": [_plain_choice("reply a", [20])]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("a", sid, 1, 1),
+            )
+
+            followup = {
+                **req,
+                "messages": [*req["messages"], msg_a, make_openai_request([image_uri()])["messages"][0]],
+            }
+            expected = (await server.on_request(followup, FMT_OPENAI))["input_ids"]
+            start = len(prompt)
+            delta_first = expected[start + 1]
+            output = 22 if backend_drift else 20
+            await server.on_response(
+                {"prompt_token_ids": prompt, "choices": [_plain_choice("reply b", [output, delta_first])]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("b", sid, 1, 2),
+            )
+
+            forwarded = (await server.on_request(followup, FMT_OPENAI))["input_ids"]
+            assert forwarded == expected and forwarded[start : start + 2] == [20, delta_first]
+            returned = forwarded.copy()
+            returned[start] = output
+            await server.on_response(
+                {"prompt_token_ids": returned, "choices": [_plain_choice("reply image", [30])]},
+                FMT_OPENAI,
+                followup,
+                lease=RequestLease("image", sid, 1, 3),
+            )
+
+            traces = await trace_store.export_session.remote(sid, ["a", "b", "image"])
+            [image] = [t for t in traces if t["request_ids"][-1] == "image"]
+            assert image["input_ids"] == [*returned, 30] and image["labels"][start + 1] == -100
+            if backend_drift:
+                assert image["request_ids"] == ["image"] and image["prompt_ids"] == returned
+            else:
+                assert image["request_ids"] == ["a", "image"] and image["labels"][start] == 20
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("edit_kind", ["tool_call_id", "tools"])
+    @pytest.mark.parametrize("enable_r3", [False, True])
+    def test_multimodal_tito_isolates_edited_tool_call_id_and_edited_tools(self, trace_store, edit_kind, enable_r3):
+        # 行为：改写历史 tool_call_id 或未渲染 tools 合约后，无论是否开启增量 R3，即使 token 完全相同也不得复用原父节点。
+        async def scenario():
+            tok = _DriftMockTokenizer(render_tools=(edit_kind != "tools"))
+            server = _make_tito_session_server(trace_store, tok)
+            server.enable_return_routed_experts = server.supports_routed_experts_start_len = enable_r3
+            img0 = image_uri("red")
+            sid = f"edit-isolation-{edit_kind}-{enable_r3}"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "open gdp.pdf", None)
+            t1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            t1_out = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, t1_prompt, t1_out, is_tool_turn=True, logprob=-0.2, include_routes=enable_r3
+            )
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("r-1", sid, 1, 1), forwarded_input_ids=t1_prompt
+            )
+
+            req2 = _make_tito_turn2_request(FMT_OPENAI, req1, img0, tool_text="page 1")
+            w2 = await server.on_request(req2, FMT_OPENAI)
+            assert w2["messages"] == [] and w2["image_data"] == [img0]
+            t2_prompt = _expand_image_tokens(w2["input_ids"], 1)
+            t2_out = tok.encode("done")
+            start_len = w2.get("routed_experts_start_len", 0)
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI,
+                t2_prompt,
+                t2_out,
+                is_tool_turn=False,
+                logprob=-0.3,
+                include_routes=enable_r3,
+                start_len=start_len,
+            )
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, routed_experts_start_len=start_len, lease=RequestLease("r-2", sid, 1, 2)
+            )
+
+            edited = json.loads(json.dumps(req2))
+            if edit_kind == "tool_call_id":
+                edited["messages"][1]["tool_calls"][0]["id"] = "edited"
+                edited["messages"][2]["tool_call_id"] = "edited"
+            else:
+                edited["tools"] = [
+                    {"type": "function", "function": {"name": "inspect_v2", "parameters": {"type": "object"}}}
+                ]
+
+            forwarded = await server.on_request(edited, FMT_OPENAI)
+            assert "input_ids" not in forwarded and forwarded["messages"] == edited["messages"]
+            resp_edited = _make_tito_backend_response(
+                FMT_OPENAI, t2_prompt, t2_out, is_tool_turn=False, logprob=-0.3, include_routes=enable_r3
+            )
+            await server.on_response(resp_edited, FMT_OPENAI, edited, lease=RequestLease("edited", sid, 1, 3))
+
+            [fresh] = await trace_store.export_session.remote(sid, ["edited"], require_routed_experts=enable_r3)
+            assert fresh["request_ids"] == ["edited"] and fresh["prompt_ids"] == t2_prompt
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize(("width", "dtype"), [(2, np.int32), (1, np.int64)], ids=["route_width", "route_dtype"])
+    def test_text_to_image_route_layout_mismatch_starts_separate_trace(self, trace_store, width, dtype):
+        # 行为：纯文本转多模态时路由宽度或 dtype 变化，安全开启独立轨迹而不误复用父链。
+        async def scenario():
+            server = _make_tito_session_server(trace_store, _DriftMockTokenizer())
+            server.supports_routed_experts_start_len = False
+            server.enable_return_routed_experts = True
+            sid = f"route-layout-{width}-{np.dtype(dtype).name}"
+
+            req = make_openai_request([], session_id=sid)
+            prompt = (await server.on_request(req, FMT_OPENAI))["input_ids"]
+            routes = np.ones((len(prompt), 1, 1), dtype=np.int32)
+            choice1 = _plain_choice("reply text", [20], routes=routes)
+            await server.on_response(
+                {"prompt_token_ids": prompt, "choices": [choice1]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("text", sid, 1, 1),
+            )
+
+            req["messages"].extend(
+                [choice1["message"], make_openai_request([image_uri()], session_id=sid)["messages"][0]]
+            )
+            second = (await server.on_request(req, FMT_OPENAI))["input_ids"]
+            assert second[: len(prompt) + 1] == [*prompt, 20]
+            new_routes = np.full((len(second), 1, width), 3, dtype=dtype)
+            await server.on_response(
+                {"prompt_token_ids": second, "choices": [_plain_choice("reply image", [30], routes=new_routes)]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("image", sid, 1, 2),
+            )
+            traces = await trace_store.export_session.remote(sid, require_routed_experts=True)
+            [image_trace] = [t for t in traces if t["request_ids"][-1] == "image"]
+            assert image_trace["request_ids"] == ["image"] and image_trace["prompt_ids"] == second
+            assert image_trace["labels"] == [-100] * len(second) + [30]
+
+        asyncio.run(scenario())
+
+    def test_multimodal_tito_ambiguous_same_tokens_sibling_starts_separate_trace(self, trace_store):
+        # 行为：同消息同 token 兄弟真歧义（含增量 R3 开启）时，请求侧不发 input_ids/start_len，响应侧安全开启独立轨迹不 500。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "ambiguous-same-tokens"
+
+            req = make_openai_request([image_uri("blue")], session_id=sid)
+            await server.on_request(req, FMT_OPENAI)
+            prompt = tok.encode(tok.apply_chat_template(req["messages"], add_generation_prompt=True))
+            routes = np.ones((len(prompt), 1, 1), dtype=np.int32)
+            choice1 = _plain_choice("reply text", [20], routes=routes, reasoning_content="thought 1")
+            choice2 = _plain_choice("reply text", [20], routes=routes, reasoning_content="thought 2")
+            await server.on_response(
+                {"prompt_token_ids": prompt, "choices": [choice1]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("t1", sid, 1, 1),
+            )
+            await server.on_response(
+                {"prompt_token_ids": prompt, "choices": [choice2]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("retry", sid, 1, 2),
+            )
+
+            req["messages"].extend(
+                [choice1["message"], make_openai_request([image_uri("green")], session_id=sid)["messages"][0]]
+            )
+            worker = await server.on_request(req, FMT_OPENAI)
+            assert "input_ids" not in worker and "routed_experts_start_len" not in worker
+            second = tok.encode(tok.apply_chat_template(req["messages"], add_generation_prompt=True))
+            new_routes = np.full((len(second), 1, 1), 3, dtype=np.int32)
+            await server.on_response(
+                {"prompt_token_ids": second, "choices": [_plain_choice("reply image", [30], routes=new_routes)]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("image", sid, 1, 3),
+            )
+            traces = await trace_store.export_session.remote(sid, require_routed_experts=True)
+            [image_trace] = [t for t in traces if t["request_ids"][-1] == "image"]
+            assert image_trace["request_ids"] == ["image"] and image_trace["prompt_ids"] == second
+            assert image_trace["labels"] == [-100] * len(second) + [30]
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("discriminator", ["tool_call_id", "tools"])
+    def test_multimodal_tito_incremental_r3_reuses_unique_sibling_with_same_output_ids(
+        self, trace_store, discriminator
+    ):
+        # 行为：同长度同 output_ids 的兄弟仅在 tool_call_id 或未渲染 tools 上不同时，增量 R3 请求/响应两侧一致选中唯一兄弟不 500。
+        async def scenario():
+            tok = _DriftMockTokenizer(render_tools=(discriminator != "tools"))
+            server = _make_tito_session_server(trace_store, tok)
+            img0, img1 = image_uri("red"), image_uri("blue")
+            sid = f"unique-sibling-r3-{discriminator}"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "read", img0)
+            await server.on_request(req1, FMT_OPENAI)
+            t1_prompt = _expand_image_tokens(
+                tok.encode(
+                    tok.apply_chat_template(req1["messages"], tools=req1.get("tools"), add_generation_prompt=True)
+                ),
+                1,
+            )
+            t1_out = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, t1_prompt, t1_out, is_tool_turn=True, logprob=-0.2, route_offset=100, call_id="call_1"
+            )
+            await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("r-1", sid, 1, 1))
+
+            req1_alt = (
+                {
+                    **req1,
+                    "tools": [
+                        {"type": "function", "function": {"name": "inspect_v2", "parameters": {"type": "object"}}}
+                    ],
+                }
+                if discriminator == "tools"
+                else req1
+            )
+            resp1_alt = _make_tito_backend_response(
+                FMT_OPENAI,
+                t1_prompt,
+                t1_out,
+                is_tool_turn=True,
+                logprob=-0.2,
+                route_offset=400,
+                call_id="call_2" if discriminator == "tool_call_id" else "call_1",
+            )
+            await server.on_response(resp1_alt, FMT_OPENAI, req1_alt, lease=RequestLease("r-2", sid, 1, 2))
+
+            req2 = _make_tito_turn2_request(FMT_OPENAI, req1, img1, call_id="call_1")
+            w2 = await server.on_request(req2, FMT_OPENAI)
+            expected_start = len(t1_prompt) + len(t1_out) - 1
+            assert w2["messages"] == [] and w2["image_data"] == [img0, img1]
+            assert w2["routed_experts_start_len"] == expected_start
+
+            t2_prompt = _expand_image_tokens(w2["input_ids"], 2)
+            t2_out = tok.encode("done")
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI,
+                t2_prompt,
+                t2_out,
+                is_tool_turn=False,
+                logprob=-0.3,
+                route_offset=200,
+                start_len=expected_start,
+            )
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, routed_experts_start_len=expected_start, lease=RequestLease("r-3", sid, 1, 3)
+            )
+
+            traces = await trace_store.export_session.remote(sid, ["r-1", "r-2", "r-3"], require_routed_experts=True)
+            [merged] = [t for t in traces if t["request_ids"][-1] == "r-3"]
+            assert merged["request_ids"] == ["r-1", "r-3"]
+            routes = np.concatenate(await asyncio.gather(*merged["routed_experts"]))
+            expected_col = [
+                0,
+                *[100 + i for i in range(expected_start)],
+                *[200 + i for i in range(expected_start, len(t2_prompt) + len(t2_out) - 1)],
+            ]
+            np.testing.assert_array_equal(routes[:, 0, 0], expected_col)
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "unleased",
+            "prompt_drift",
+            "forward_drift",
+            "conflicting_receipts",
+            "no_receipt",
+            "reserved_id_in_prompt",
+            "reserved_id_in_output",
+            "zero_dim_routes",
+        ],
+    )
+    def test_text_to_image_does_not_forward_ineligible_history(self, trace_store, case):
+        # 行为：纯文本历史未租约、回执漂移/冲突/缺失、含 image_token_id 或零维路由时，不获得多模态复用资格。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            server.enable_return_routed_experts = case == "zero_dim_routes"
+            server.supports_routed_experts_start_len = False
+            sid = f"ineligible-{case}"
+
+            req = make_openai_request([], session_id=sid)
+            if case == "reserved_id_in_prompt":
+                req["messages"][0]["content"] = "literal <|image|>"
+            prompt = (await server.on_request(req, FMT_OPENAI))["input_ids"]
+            output = tok.IMAGE_TOKEN_ID if case == "reserved_id_in_output" else 20
+            routes = np.zeros((len(prompt), 1, 0), dtype=np.int32) if case == "zero_dim_routes" else None
+            choice = _plain_choice("tool", [output], routes=routes)
+            lease = None if case == "unleased" else RequestLease("text", sid, 1, 1)
+            response: dict = {"choices": [choice]}
+            drifted = [*prompt[:-1], 1]
+            if case not in {"no_receipt", "forward_drift"}:
+                response["prompt_token_ids"] = drifted if case == "prompt_drift" else prompt
+            forwarded = drifted if case in {"forward_drift", "conflicting_receipts"} else None
+            await server.on_response(response, FMT_OPENAI, req, lease=lease, forwarded_input_ids=forwarded)
+
+            req["messages"].extend(
+                [choice["message"], make_openai_request([image_uri()], session_id=sid)["messages"][0]]
+            )
+            worker = await server.on_request(req, FMT_OPENAI)
+            assert "input_ids" not in worker and worker["messages"] == req["messages"]
+
+            second = [10, tok.IMAGE_TOKEN_ID, 11] if case.startswith("reserved_id") else [*prompt, output, 99, 11]
+            mm_routes = np.ones((len(second), 1, 1), dtype=np.int32) if case == "zero_dim_routes" else None
+            await server.on_response(
+                {"prompt_token_ids": second, "choices": [_plain_choice("reply image", [30], routes=mm_routes)]},
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("image", sid, 1, 2),
+            )
+            [trace] = await trace_store.export_session.remote(sid, ["image"])
+            assert trace["prompt_ids"] == second and trace["request_ids"] == ["image"]
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("reason", ["ineligible_ancestor", "edited_tool_call_id", "edited_tools"])
+    def test_text_to_image_multihop_blocks_ineligible_or_rewritten_ancestor(self, trace_store, reason):
+        # 行为：经纯文本中间轮 Turn 2 时，不可复用 Turn 1 或改写 tool_call_id / 未渲染 tools 均不得洗白资格，多模态 Turn 3 独立建轨。
+        async def scenario():
+            tok = _DriftMockTokenizer(render_tools=(reason != "edited_tools"))
+            server = _make_tito_session_server(trace_store, tok)
+            server.enable_return_routed_experts = server.supports_routed_experts_start_len = False
+            sid = f"multihop-{reason}"
+            tool_out = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "open gdp.pdf", None)
+            t1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            t1_receipt = [*t1_prompt[:-1], 777] if reason == "ineligible_ancestor" else t1_prompt
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI,
+                t1_receipt,
+                tool_out,
+                is_tool_turn=True,
+                logprob=-0.2,
+                call_id="call_1",
+                include_routes=False,
+            )
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("turn-1", sid, 1, 1), forwarded_input_ids=t1_prompt
+            )
+
+            call_id = "call_edited" if reason == "edited_tool_call_id" else "call_1"
+            req2 = _append_tito_tool_turn(FMT_OPENAI, req1, None, tool_text="page 1", call_id=call_id)
+            if reason == "edited_tools":
+                req2["tools"] = [
+                    {"type": "function", "function": {"name": "inspect_v2", "parameters": {"type": "object"}}}
+                ]
+            t2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI,
+                t2_prompt,
+                tool_out,
+                is_tool_turn=True,
+                logprob=-0.3,
+                call_id="call_2",
+                include_routes=False,
+            )
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, lease=RequestLease("turn-2", sid, 1, 2), forwarded_input_ids=t2_prompt
+            )
+
+            req3 = _append_tito_tool_turn(FMT_OPENAI, req2, image_uri("red"), tool_text="page 2", call_id="call_2")
+            w3 = await server.on_request(req3, FMT_OPENAI)
+            assert "input_ids" not in w3 and w3["messages"] == req3["messages"]
+
+            t3_prompt = [*t2_prompt, *tool_out, *tok.encode("<|tool|>page 2<|image|><|assistant|>")]
+            resp3 = _make_tito_backend_response(
+                FMT_OPENAI, t3_prompt, tok.encode("done"), is_tool_turn=False, logprob=-0.4, include_routes=False
+            )
+            await server.on_response(resp3, FMT_OPENAI, req3, lease=RequestLease("turn-3", sid, 1, 3))
+
+            [isolated] = await trace_store.export_session.remote(sid, ["turn-3"])
+            assert isolated["request_ids"] == ["turn-3"] and isolated["prompt_ids"] == t3_prompt
+
+        asyncio.run(scenario())
+
+    def test_text_to_image_sibling_and_text_continuation_train_shared_parent_once(self, trace_store):
+        # 行为：后端省略 prompt_token_ids 时由 forwarded_input_ids 验证纯文本父节点；多模态与纯文本同父分叉共享父节点且只监督一次。
+        async def scenario():
+            server = _make_tito_session_server(trace_store, _DriftMockTokenizer())
+            server.enable_return_routed_experts = server.supports_routed_experts_start_len = False
+            sid = "shared-parent-branch"
+
+            first = make_openai_request([], session_id=sid)
+            prompt = (await server.on_request(first, FMT_OPENAI))["input_ids"]
+            choice1 = _plain_choice("read", [20])
+            await server.on_response(
+                {"choices": [choice1]},
+                FMT_OPENAI,
+                first,
+                lease=RequestLease("read", sid, 1, 1),
+                forwarded_input_ids=prompt,
+            )
+
+            img = image_uri()
+
+            async def branch(images):
+                req = {
+                    **first,
+                    "messages": [*first["messages"], choice1["message"], make_openai_request(images)["messages"][0]],
+                }
+                return req, (await server.on_request(req, FMT_OPENAI))["input_ids"]
+
+            image_req, image_ids = await branch([img])
+            assert image_ids[: len(prompt) + 1] == [*prompt, 20]
+            await server.on_response(
+                {"prompt_token_ids": image_ids, "choices": [_plain_choice("view", [21])]},
+                FMT_OPENAI,
+                image_req,
+                lease=RequestLease("view", sid, 1, 2),
+            )
+
+            text_req, text_ids = await branch([])
+            assert text_ids[: len(prompt) + 1] == [*prompt, 20]
+            await server.on_response(
+                {"prompt_token_ids": text_ids, "choices": [_plain_choice("text", [22])]},
+                FMT_OPENAI,
+                text_req,
+                lease=RequestLease("text", sid, 1, 3),
+                forwarded_input_ids=text_ids,
+            )
+
+            branches = await trace_store.export_session.remote(sid, ["read", "view", "text"])
+            assert len(branches) == 2
+            by_leaf = {b["request_ids"][-1]: b for b in branches}
+            image, text = by_leaf["view"], by_leaf["text"]
+            assert image["request_ids"] == ["read", "view"] and text["request_ids"] == ["read", "text"]
+            assert image["image_data"] == [img] and "image_data" not in text
+            image_sup = [x for x in image["labels"] if x != -100]
+            text_sup = [x for x in text["labels"] if x != -100]
+            assert sorted(image_sup + text_sup) == [20, 21, 22]
+            assert (image_sup == [20, 21] and text_sup == [22]) or (image_sup == [21] and text_sup == [20, 22])
 
         asyncio.run(scenario())
 
