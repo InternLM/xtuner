@@ -1137,16 +1137,13 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
         for mode, top_k in (("sampled_token", None), ("topk", 2)):
             with self.subTest(mode=mode):
-                px_0 = np.full((2, 4), 1.5, dtype=np.float32)
                 px_1 = np.full((2, 4), 2.5, dtype=np.float32)
                 exp_0 = np.arange(3 * 2 * 2, dtype=np.uint16).reshape(3, 2, 2)
                 exp_1 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 1).reshape(3, 2, 2)
-                px_ref_0 = ray.ObjectRef.from_random()
                 px_ref_1 = ray.ObjectRef.from_random()
                 exp_ref_0 = ray.ObjectRef.from_random()
                 exp_ref_1 = ray.ObjectRef.from_random()
                 store: dict[Any, Any] = {
-                    px_ref_0: px_0,
                     px_ref_1: px_1,
                     exp_ref_0: exp_0,
                     exp_ref_1: exp_1,
@@ -1165,7 +1162,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         message=[],
                         prompt_ids=tokens[:2],
                         response_ids=tokens[2:],
-                        mm_info={"pixel_values": px_ref},
+                        mm_info={"pixel_values": px_ref} if px_ref is not None else None,
                         extra_fields={"origin_data_source": data_source},
                         routed_experts=exp_ref,
                     )
@@ -1178,7 +1175,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
                 # Sample 0 -> teacher 1 (pure text); Sample 1 -> teacher 0 (composed VLM).
                 # Each sample has 4 tokens -> shifted_labels length 3; combined pack len 6, padded to 8 (SP=2).
-                s0 = make_state([10, 11, 12, 13], px_ref_0, exp_ref_0, "text_src")
+                s0 = make_state([10, 11, 12, 13], None, exp_ref_0, "text_src")
                 s1 = make_state([20, 21, 22, 23], px_ref_1, exp_ref_1, "vl_src")
 
                 teacher_cfg_0 = TrainTeacherConfig(
@@ -1285,7 +1282,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
                 # Only composed teacher 0's sample 1 pixel_values was resolved via ray.get.
                 self.assertEqual(resolved_refs, [px_ref_1])
-                self.assertNotIn(px_ref_0, resolved_refs)
                 self.assertNotIn(exp_ref_0, resolved_refs)
                 self.assertNotIn(exp_ref_1, resolved_refs)
 
@@ -1312,13 +1308,10 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 resolved_refs.clear()
                 with patch.object(ray, "get", side_effect=fake_ray_get):
                     student_pack = batch.materialize((0, 1)).full_data["seq_ctx"]
-                    self.assertEqual(student_pack.pixel_values, [px_ref_0, px_ref_1])
+                    self.assertEqual(student_pack.pixel_values, [px_ref_1])
                     self.assertEqual(student_pack.rollout_routed_experts[:2], [exp_ref_0, exp_ref_1])
                     resolve_pack_refs(student_pack, model_cfg=model_cfg, pack_max_length=8)
-                torch.testing.assert_close(
-                    student_pack.pixel_values,
-                    torch.cat([torch.as_tensor(px_0), torch.as_tensor(px_1)], dim=0),
-                )
+                torch.testing.assert_close(student_pack.pixel_values, torch.as_tensor(px_1))
                 torch.testing.assert_close(student_pack.rollout_routed_experts[:3], torch.as_tensor(exp_0))
                 torch.testing.assert_close(student_pack.rollout_routed_experts[3:6], torch.as_tensor(exp_1))
 
@@ -1337,20 +1330,17 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         from xtuner.v1.rl.trainer.pack import RankPlan
         from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_mm_inputs
 
-        px_0 = np.full((2, 4), 1.0, dtype=np.float32)
         px_1 = np.full((2, 4), 2.0, dtype=np.float32)
         px_2 = np.full((2, 4), 3.0, dtype=np.float32)
         exp_0 = np.arange(3 * 2 * 2, dtype=np.uint16).reshape(3, 2, 2)
         exp_1 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 1).reshape(3, 2, 2)
         exp_2 = (np.arange(3 * 2 * 2, dtype=np.uint16) + 2).reshape(3, 2, 2)
-        px_ref_0 = ray.ObjectRef.from_random()
         px_ref_1 = ray.ObjectRef.from_random()
         px_ref_2 = ray.ObjectRef.from_random()
         exp_ref_0 = ray.ObjectRef.from_random()
         exp_ref_1 = ray.ObjectRef.from_random()
         exp_ref_2 = ray.ObjectRef.from_random()
         store: dict[Any, Any] = {
-            px_ref_0: px_0,
             px_ref_1: px_1,
             px_ref_2: px_2,
             exp_ref_0: exp_0,
@@ -1371,7 +1361,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 message=[],
                 prompt_ids=tokens[:2],
                 response_ids=tokens[2:],
-                mm_info={"pixel_values": px_ref},
+                mm_info={"pixel_values": px_ref} if px_ref is not None else None,
                 extra_fields={"origin_data_source": data_source},
                 routed_experts=exp_ref,
             )
@@ -1385,7 +1375,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         # Sample 0 -> text_teacher; Samples 1 & 2 -> vl_teacher.
         # Each sample has 4 tokens -> shifted length 3; pack_max_length=5 forces LPT to
         # place sample 1 and sample 2 into two separate logical chunks for vl_teacher.
-        s0 = make_state([10, 11, 12, 13], px_ref_0, exp_ref_0, "text_src")
+        s0 = make_state([10, 11, 12, 13], None, exp_ref_0, "text_src")
         s1 = make_state([20, 21, 22, 23], px_ref_1, exp_ref_1, "vl_src")
         s2 = make_state([30, 31, 32, 33], px_ref_2, exp_ref_2, "vl_src")
 
@@ -1553,6 +1543,80 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
                 eager_loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
             )
+
+    def test_only_llm_forward_composed_teacher_is_plain_text_and_fails_fast_on_pixels(self) -> None:
+        # 行为: only_llm_forward=True 的 BaseComposeConfig 被视为非视觉 Teacher;
+        # 非视觉 Teacher 收到非空 MM_PIXEL_FIELDS 时在 ray.get / forward 前直接 ValueError fail-fast。
+        import ray
+
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+        from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+
+        manager_cfg = TrainTeacherManagerConfig(
+            target_config=TeacherTargetConfig(mode="sampled_token"),
+            data_source_teacher_map={"src": "llm_only_vlm"},
+            prefetch=False,
+            teachers=[
+                TrainTeacherConfig(
+                    name="llm_only_vlm",
+                    model_path="/tmp/llm_only_vlm",
+                    model_cfg=Qwen3VLDense4BConfig(only_llm_forward=True),
+                    residency="disk",
+                ),
+                TrainTeacherConfig(
+                    name="full_vlm",
+                    model_path="/tmp/full_vlm",
+                    model_cfg=Qwen3VLDense4BConfig(only_llm_forward=False),
+                    residency="disk",
+                ),
+                TrainTeacherConfig(
+                    name="plain_llm",
+                    model_path="/tmp/plain_llm",
+                    model_cfg=Qwen3Dense4BConfig(),
+                    residency="disk",
+                ),
+            ],
+        )
+        manager = TrainTeacherManager(manager_cfg, chunk_size=None)
+        self.assertEqual(manager._teacher_is_composed, [False, True, False])
+
+        teacher_mock = MagicMock()
+        manager._teachers[0] = teacher_mock
+        seq_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3]], dtype=torch.long),), device="cpu")
+        seq_ctx.pixel_values = [ray.ObjectRef.from_random()]  # type: ignore[assignment]
+        pack = TrainTeacherPack(
+            seq_ctx=seq_ctx,
+            shifted_labels=torch.tensor([[2, 3, -100]], dtype=torch.long),
+            sample_indices=(0,),
+            sample_lengths=(3,),
+        )
+        loss_ctx_by_pack = {
+            (0,): SimpleNamespace(
+                loss_kwargs=SimpleNamespace(
+                    shifted_labels=torch.zeros((1, 3), dtype=torch.long),
+                    teacher_logprobs=None,
+                    target_token_ids=None,
+                )
+            )
+        }
+        with (
+            patch.object(ray, "get") as mock_ray_get,
+            patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+            patch.object(manager, "_onload_fp8_scales"),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_drop_teacher"),
+            patch.object(manager, "_collect_and_log_release"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Plain-text Teacher 'llm_only_vlm'"):
+                manager.compute_teacher_outputs_grouped(
+                    {0: [pack]},
+                    loss_ctx_by_pack,
+                    {0: ((0,), 0, 3)},
+                    sp_mesh=None,
+                    pack_max_length=3,
+                )
+        mock_ray_get.assert_not_called()
+        teacher_mock.assert_not_called()
 
 
 class TestDistillationLossMetrics(unittest.TestCase):

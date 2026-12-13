@@ -554,8 +554,8 @@ def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
         None
     """
     for name in MM_PIXEL_FIELDS:
-        value = getattr(seq_ctx, name)
-        if value is None:
+        value = getattr(seq_ctx, name, None)
+        if value is None or isinstance(value, torch.Tensor):
             continue
         assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
             f"{name} must be a list of Ray ObjectRef, got {type(value)}"
