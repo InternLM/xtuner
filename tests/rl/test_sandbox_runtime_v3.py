@@ -1339,6 +1339,55 @@ def test_cleanup_budget_includes_pending_create_handoff_and_records_unconfirmed_
     asyncio.run(scenario())
 
 
+_OOM_REASON = "container sandbox terminated reason=OOMKilled exitCode=137"
+
+
+@pytest.mark.parametrize(
+    "status,metadata_reason,code",
+    [
+        ({"reason": "OOMKilled"}, "", "SANDBOX_OOM"),
+        ({"reason": "", "message": "failed"}, "x " * 300 + _OOM_REASON + " y" * 300, "SANDBOX_OOM"),
+        ({"reason": "Evicted"}, _OOM_REASON, "SANDBOX_TERMINATED"),
+        ({}, "container sidecar terminated reason=OOMKilled", "SANDBOX_TERMINATED"),
+    ],
+)
+def test_runtime_sandbox_oom_requires_authoritative_reason(tmp_path, status, metadata_reason, code):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import OpenSandboxCommands
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+    async def scenario():
+        async def platform(req):
+            if "/command/status/" in req.path:
+                return web.Response(status=409)
+            return web.json_response(
+                {
+                    "state": "failed",
+                    "status": status,
+                    "metadata": {"failureReason": metadata_reason},
+                    "token": "secret",
+                }
+            )
+
+        key = tmp_path / "key"
+        key.write_text("external-test-key")
+        async with platform_server(platform) as url:
+            cfg = SandboxRuntimeConfig(
+                endpoint=url, project="test", credential_file=str(key), harness=HarnessSpec("mini_swe")
+            )
+            client = OpenSandboxClient(cfg, "attempt")
+            try:
+                commands = OpenSandboxCommands(client, ResourceHandle("main", "box", token=""))
+                result = await commands.get_command_status("id")
+                assert result.code == code
+                assert "secret" not in result.detail and len(result.detail.removeprefix("box: ")) <= 500
+                if code == "SANDBOX_OOM":
+                    assert "OOMKilled" in result.detail
+            finally:
+                await client.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(tmp_path):
     from time import monotonic
 
@@ -1410,7 +1459,7 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
                     main = await sb.acquire("main", image="test")
                     started = monotonic()
                     result = await sb.verify(main, command=cmd("true"), outputs=[])
-                    assert isinstance(result, Failure) and result.code == "SANDBOX_TERMINATED", result
+                    assert isinstance(result, Failure) and result.code == "SANDBOX_OOM", result
                     assert "OOMKilled" in result.detail and "137" in result.detail
                     assert monotonic() - started < 1
         assert deleted and len(launches) == 1 and len(polls) == 1 and not interrupts
@@ -1422,13 +1471,14 @@ def test_native_job_preserves_confirmed_sandbox_oom_without_recovery_or_replay(t
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("service_failed", [True, False])
-def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_unknown(tmp_path, service_failed):
+@pytest.mark.parametrize("failure_at", ["service", "main", None])
+def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_unknown(tmp_path, failure_at):
     from mini_agent import Failure
 
     from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import cmd
     from xtuner.v1.rl.observability import Observation, read_report
 
+    service_failed = failure_at is not None
     captured = json.loads(
         (Path(__file__).parent / "fixtures/opensandbox/service_oom_while_main_running.json").read_text()
     )
@@ -1454,6 +1504,8 @@ def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_
                     kind = "service" if service["sandbox_id"] in req.path else "main"
                     launched.append(kind)
                     event = {"type": "init", "text": kind + "-command", "timestamp": 0}
+                elif failure_at == "service" and launched:
+                    return web.Response(status=503)
                 else:
                     event = {"type": "execution_complete", "timestamp": 0}
                 return web.Response(text=json.dumps(event) + "\n", content_type="text/event-stream")
@@ -1478,7 +1530,7 @@ def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_
             sid = req.path.rsplit("/", 1)[-1]
             if sid in deleted:
                 return web.Response(status=404)
-            if sid == service["sandbox_id"] and "main" in launched and service_failed:
+            if sid == service["sandbox_id"] and failure_at in launched:
                 return web.json_response({"state": service["state"], "status": service["status"]})
             return web.json_response({"state": "running"})
 
@@ -1498,16 +1550,20 @@ def test_native_job_stops_for_confirmed_service_oom_but_retains_running_service_
                         tool_user=None,
                         tool_env={},
                     ),
-                    context(tmp_path, verifier=0.8, read_recovery=300, cleanup=1),
+                    context(tmp_path, attempt=3, verifier=0.8, read_recovery=300, cleanup=1),
                     ResourceSpec(),
                 ) as sb:
                     resource = await sb.acquire("task-server", image="service-image")
                     endpoint = await sb.start_service(resource, command=cmd("service"), port=9111, ready=["ready"])
+                    if failure_at == "service":
+                        assert isinstance(endpoint, Failure) and endpoint.code == "SANDBOX_OOM", endpoint
+                        assert launched == ["service"] and not interrupted
+                        return
                     assert not isinstance(endpoint, Failure), endpoint
                     resource = await sb.acquire("main", image="main-image")
                     result = await sb.verify(resource, command=cmd("main"), outputs=[])
                     if service_failed:
-                        assert isinstance(result, Failure) and result.code == "SANDBOX_TERMINATED", result
+                        assert isinstance(result, Failure) and result.code == "SANDBOX_OOM", result
                         assert service["sandbox_id"] in result.detail and "OOMKilled" in result.detail
                     else:
                         assert result.return_code == 7 and result.files == {}, result

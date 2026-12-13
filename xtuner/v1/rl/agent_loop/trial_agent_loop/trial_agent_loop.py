@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from mini_agent.protocol import SamplingParams
@@ -67,6 +67,18 @@ class TraceData(TypedDict):
     finish_reason: Literal["stop", "length"]
 
 
+_RolloutTerminal: TypeAlias = TrialTerminal | Literal["SandboxOOM"]
+
+
+@dataclass(frozen=True)
+class _FailureRecovery:
+    terminal: _RolloutTerminal
+    score: float
+    stage: str
+    reason: str
+    extra_fields: dict[str, Any]
+
+
 @dataclass
 class _TraceSession:
     # Release retains this fact even if export's observation or error handling raises.
@@ -81,6 +93,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     mode: Literal["train", "eval"] = "train"
     fail_fast: bool = False
     train_on_timeout: bool = False
+    train_on_sandbox_oom: bool = False
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -204,7 +217,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     # Execution owns model settlement (including route retirement).
                     # Record its original score before training conversion can fail.
                     record_execution_result(execution_outcome)
-                    exported = await self._export_trace_session(execution_outcome, ctx, trace_session)
+                    recovery = self._failure_recovery(execution_outcome)
+                    exported = await self._export_trace_session(execution_outcome, ctx, trace_session, recovery)
                     if isinstance(exported, list) and any(item.get("image_data") for item in exported):
                         build_task: asyncio.Future[Any] = asyncio.create_task(
                             asyncio.to_thread(
@@ -214,6 +228,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                                 ctx,
                                 exported,
                                 trace_session.stats,
+                                recovery,
                             )
                         )
                         outcome, deferred_cancel = await finish_owned(build_task)
@@ -229,7 +244,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                             raise deferred_cancel
                     else:
                         training_result = self._build_rollout_states(
-                            rollout_state, execution_outcome, ctx, exported, trace_session.stats
+                            rollout_state, execution_outcome, ctx, exported, trace_session.stats, recovery
                         )
                 finally:
                     # A completed list owns its R3 refs before this first release
@@ -259,13 +274,13 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
 
                 assert training_result, "successful Attempt must export at least one training segment"
                 if self.config.mode == "train":
-                    if isinstance(execution_outcome, Failure):
+                    if recovery is not None:
                         record_admission_decision(
                             training_result,
-                            stage="timeout",
+                            stage=recovery.stage,
                             accepted=True,
-                            reason="agent_timeout_recovered",
-                            training_score=self.config.timeout_reward,
+                            reason=recovery.reason,
+                            training_score=recovery.score,
                             execution_failure=asdict(execution_outcome),
                         )
                     record_admission_decision(training_result, stage="trace", accepted=True, reason="accepted")
@@ -283,16 +298,45 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                         raise
                 raise
 
+    def _failure_recovery(self, outcome: TrialResult | Failure) -> _FailureRecovery | None:
+        if self.config.mode != "train" or not isinstance(outcome, Failure):
+            return None
+        if outcome.code == "AGENT_TIMEOUT" and self.config.train_on_timeout:
+            return _FailureRecovery(
+                terminal="AgentTimeout",
+                score=self.config.timeout_reward,
+                stage="timeout",
+                reason="agent_timeout_recovered",
+                extra_fields={"agent_status": "timeout", "agent_timeout": asdict(outcome)},
+            )
+        if outcome.code == "SANDBOX_OOM" and self.config.train_on_sandbox_oom:
+            return _FailureRecovery(
+                terminal="SandboxOOM",
+                score=0.0,
+                stage="sandbox_oom",
+                reason="sandbox_oom_zero",
+                extra_fields={
+                    "reward_source": "sandbox_oom_zero",
+                    "verifier_present": False,
+                    "recovered_failure": asdict(outcome),
+                },
+            )
+        return None
+
     async def _export_trace_session(
-        self, execution_outcome: TrialResult | Failure, ctx: TrialContext, session: _TraceSession
+        self,
+        execution_outcome: TrialResult | Failure,
+        ctx: TrialContext,
+        session: _TraceSession,
+        recovery: _FailureRecovery | None = None,
     ) -> list[TraceData] | Failure | None:
         if self.config.mode == "eval":
             return None
         request_ids: list[str] | None
         if isinstance(execution_outcome, Failure):
-            if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
+            if recovery is None:
                 return None
-            if not isfinite(self.config.timeout_reward):
+            if not isfinite(recovery.score):
                 return Failure("INVALID_TIMEOUT_REWARD", "trace", "timeout_reward must be finite")
             request_ids = None
         else:
@@ -359,9 +403,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         ctx: TrialContext,
         exported: list[TraceData] | Failure | None,
         export_stats: TraceExportStats | None,
+        recovery: _FailureRecovery | None,
     ) -> list[RolloutState] | Failure:
         # Evaluation consumes execution truth, independently of training traces,
-        # pack limits and timeout reward policy. Settlement and Store cleanup are shared.
+        # pack limits and recovery policy. Settlement and Store cleanup are shared.
         if self.config.mode == "eval":
             if isinstance(execution_outcome, Failure):
                 return execution_outcome
@@ -371,13 +416,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             state.extra_fields.update(agent_session_id=state.session_id, agent_terminal=execution_outcome.terminal)
             return [state]
 
-        timeout_failure = None
+        terminal: _RolloutTerminal
         if isinstance(execution_outcome, Failure):
-            if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
+            if recovery is None:
                 return execution_outcome
-            timeout_failure = execution_outcome
-            score = self.config.timeout_reward
-            terminal: TrialTerminal = "AgentTimeout"
+            score = recovery.score
+            terminal = recovery.terminal
             request_ids = None  # Only server-committed requests; never invent client observations.
         else:
             score = execution_outcome.score
@@ -423,7 +467,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     score=score,
                     terminal=terminal,
                     pack=self.config.limits.pack,
-                    timeout_failure=timeout_failure,
+                    recovery=recovery,
                     processor=self.processor,
                 )
             except Exception as exc:
@@ -443,9 +487,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 if ctx.fail_fast or not settled:
                     raise
                 parts = Failure("TRACE_CONVERSION_EXCEPTION", "trace", str(exc))
-        if isinstance(parts, Failure) and timeout_failure is not None:
-            record_admission_decision([state], stage="timeout", accepted=False, reason=parts.code, detail=parts.detail)
-            return timeout_failure
+        if isinstance(parts, Failure) and recovery is not None:
+            assert isinstance(execution_outcome, Failure)
+            record_admission_decision(
+                [state], stage=recovery.stage, accepted=False, reason=parts.code, detail=parts.detail
+            )
+            return execution_outcome
         return parts
 
     async def generate_group(
@@ -569,7 +616,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         return samples
 
 
-def _finish_reason_for(terminal: TrialTerminal, *, trace_truncated: bool = False) -> str:
+def _finish_reason_for(terminal: _RolloutTerminal, *, trace_truncated: bool = False) -> str:
     """Map an Agent terminal to the rollout finish reason shared by train and
     eval."""
     if terminal == "FormatError":
@@ -586,9 +633,9 @@ def materialize_training_segments(
     exported: list[TraceData],
     *,
     score: float,
-    terminal: TrialTerminal,
+    terminal: _RolloutTerminal,
     pack: int,
-    timeout_failure: Failure | None = None,
+    recovery: _FailureRecovery | None = None,
     processor: Any = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
@@ -629,15 +676,14 @@ def materialize_training_segments(
                 agent_trace_segment_count=len(exported),
                 request_ids=item["request_ids"],
             )
-            if timeout_failure is not None:
-                part.finish_reason = "timeout"
-                part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
+            if recovery is not None:
+                part.extra_fields.update(recovery.extra_fields)
             attach_trace_multimodal_inputs(part, item, processor)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens
-        if timeout_failure is not None and supervised_tokens == 0:
-            return Failure("TRACE_INCOMPLETE", "trace", "timeout trace has no supervised tokens")
+        if recovery is not None and supervised_tokens == 0:
+            return Failure("TRACE_INCOMPLETE", "trace", f"{recovery.stage} trace has no supervised tokens")
         handed_off = True
         return segments
     finally:

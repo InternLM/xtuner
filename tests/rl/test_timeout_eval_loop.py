@@ -6,6 +6,7 @@ from builtins import BaseExceptionGroup
 
 import pytest
 import ray
+from aiohttp import web
 from mini_agent import Failure, HarnessLimits, HarnessSpec, SequenceLimits, WorkerRequest
 from mini_agent.bridge import SessionBridge
 from ray.actor import ActorMethod
@@ -33,7 +34,7 @@ class TimedRunner(Trial):
         if task.data.get("empty"):
             if task.data.get("normal"):
                 return TrialResult(task.data.get("score", 0), observed_request_ids=[])
-            return Failure("AGENT_TIMEOUT", "agent", "no request before budget expired")
+            return Failure(task.data.get("failure_code", "AGENT_TIMEOUT"), "agent", "no request before failure")
         request = WorkerRequest(
             str(ctx.output_dir), task.instruction, HarnessSpec("mini_swe"), ctx.model, HarnessLimits(30, 5)
         )
@@ -90,6 +91,56 @@ def input_state(sid=21, **data):
 
 def build(rig, **options):
     return rig.build(trial_cfg=TimedRunnerConfig(), budgets=Budgets(attempt=10, agent=2, request=5), **options)
+
+
+def test_sandbox_oom_recovery_is_train_only_and_preserves_execution_failure(tmp_path, monkeypatch):
+    async def scenario():
+        async with services(tmp_path, r3=True) as rig:
+            for sid, options in enumerate(({}, {"mode": "eval", "train_on_sandbox_oom": True}), start=21):
+                loop, _ = build(rig, **options)
+                with monkeypatch.context() as patch:
+                    export = gate_rpc(patch, loop.trace_store.export_session)
+                    export.release.set()
+                    (failed,) = await loop.generate_sample(input_state(sid, failure_code="SANDBOX_OOM"))
+                    assert failed.status == Status.FAILED and failed.reward is None
+                    assert failed.extra_fields["agent_failure"]["code"] == "SANDBOX_OOM"
+                    assert not export.entered.is_set()
+                    discard_rollout_state(failed)
+            loop, _ = build(rig, train_on_sandbox_oom=True, timeout_reward=-0.25)
+            (unrelated,) = await loop.generate_sample(input_state(23, failure_code="SANDBOX_TERMINATED"))
+            assert unrelated.status == Status.FAILED and unrelated.reward is None
+            discard_rollout_state(unrelated)
+            # Simulate a truncated final branch at the existing HTTP model boundary.
+            respond = web.json_response
+            rig.model_calls.clear()
+
+            def mixed_finish(body, **kwargs):
+                if body.get("model") == "test" and len(rig.model_calls) == 3:
+                    body["choices"][0]["finish_reason"] = "length"
+                return respond(body, **kwargs)
+
+            monkeypatch.setattr(web, "json_response", mixed_finish)
+            parts = await loop.generate_sample(input_state(24, failure_code="SANDBOX_OOM"))
+            assert {part.finish_reason for part in parts} == {"stop", "length"}
+            assert len(parts) == 2 and sum(part.train_meta.supervised_tokens for part in parts) == 3
+            report = read_report(tmp_path)
+            assert report["admission"]["sandbox_oom"]["reasons"] == {"sandbox_oom_zero": 1}
+            assert not report["attempts"]["22"].get("admission")
+            attempt = report["attempts"]["24"]
+            assert attempt["score"] is None
+            decision = attempt["admission"]["sandbox_oom"]
+            assert decision["accepted"] and decision["training_score"] == 0.0
+            assert decision["execution_failure"]["code"] == "SANDBOX_OOM"
+            for part in parts:
+                assert part.status == Status.COMPLETED and part.reward == {"score": 0.0}
+                assert part.extra_fields["agent_terminal"] == "SandboxOOM"
+                assert part.extra_fields["reward_source"] == "sandbox_oom_zero"
+                assert part.extra_fields["verifier_present"] is False
+                assert part.extra_fields["recovered_failure"] == decision["execution_failure"]
+                discard_rollout_state(part)
+            assert not await get_store().list_sessions.remote()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("enabled", [False, True])
