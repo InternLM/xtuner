@@ -8,28 +8,28 @@ from xtuner.v1.rl.advantage.base import AdvantageEstimator
 class GRPOEstimator(AdvantageEstimator):
     """Group Relative Policy Optimization (GRPO) advantage estimator. https://arxiv.org/abs/2402.03300
 
-    Computes advantages by normalizing rewards within each prompt group using
-    z-score normalization (mean=0, std=1).
-
-    For a group of K completions from the same prompt, the advantage for
+    Centers rewards within each prompt group. By default, the advantage for
     completion i is::
 
         adv_i = (reward_i - mean(rewards)) / (std(rewards) + eps)
 
     Args:
         eps (float): Small constant for numerical stability. Default 1e-8.
+        normalize_by_std (bool): Set to False to only subtract the group mean.
     """
 
-    def __init__(self, eps: float = 1e-8) -> None:
+    def __init__(self, eps: float = 1e-8, normalize_by_std: bool = True) -> None:
         self.eps = eps
+        self.normalize_by_std = normalize_by_std
 
     def compute(self, rewards: torch.Tensor, group: list[Any]) -> torch.Tensor:
-        mean = rewards.mean()
-        std = rewards.std() + self.eps
-        return (rewards - mean) / std
+        centered = rewards - rewards.mean()
+        if self.normalize_by_std:
+            return centered / (rewards.std() + self.eps)
+        return centered
 
     def __repr__(self) -> str:
-        return f"GRPOEstimator(eps={self.eps})"
+        return f"GRPOEstimator(eps={self.eps}, normalize_by_std={self.normalize_by_std})"
 
 
 class DrGRPOEstimator(AdvantageEstimator):
