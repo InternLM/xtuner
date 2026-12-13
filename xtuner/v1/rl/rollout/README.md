@@ -7,7 +7,7 @@
 
 - **纯文本 Agent**：`SessionServer.on_request()` 完成协议归一化 -> `canonicalize_messages_for_chat_template()` -> `tokenizer.apply_chat_template()` -> `RolloutTraceStore` 前缀 Trie 查找 -> 增量 `tokenizer.encode(delta, add_special_tokens=False)`，把已有前缀作为 TITO token 直传。
 - **多模态 Agent**：`_prepare_multimodal_request()` Turn 0 透传 LMDeploy 展开的图像 token；后续轮次经 `find_multimodal_text_prefix` + `collapse_image_token_spans` 做多模态 TITO。`on_response()` 记录展开后的 `prompt_token_ids`、`output_token_ids`、`image_data` 与 `image_keys`。
-- **训练回放对齐**：导出后由 `agent_loop/trial_agent_loop/multimodal.py` 校验逐图连续 image token span，重算 `mm_info` / `position_ids` 覆写到对应 segment 的 `RolloutState`，**绝不复用数据集阶段的预分词结果**。
+- **训练回放对齐**：导出后由 `agent_loop/trial_agent_loop/multimodal.py` 校验逐图连续 image token span，重算 `mm_info` / `position_ids` 覆写到对应 segment 的 `RolloutState`（并重置 `mm_info_shared=False`），**绝不复用数据集阶段的预分词结果**。
 
 ```mermaid
 flowchart LR
