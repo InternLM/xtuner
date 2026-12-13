@@ -1,116 +1,153 @@
-"""Teacher reconstruction must preserve the composed model's visual input contract."""
+"""Teacher packs preserve the composed model's visual contract.
 
-from unittest.mock import Mock
+Covered behavior:
+- TestTrainTeacherContext
+    - test_composed_teacher_keeps_visuals_and_mrope_positions: 组合 Teacher 保留像素、模态标记与 3D MRoPE 位置
+    - test_plain_text_teacher_drops_visuals_and_rebuilds_2d_positions: 纯文本 / only_llm_forward Teacher 丢弃视觉并重建 2D 位置
+    - test_teachers_never_inherit_rollout_routing: Teacher pack 永不继承 rollout routed experts
+    - test_plain_text_teacher_accepts_multimodal_student_batch: 纯文本 Teacher 消费 VLM Student batch 时不解析像素
+"""
 
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
-from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
+from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model.compose.qwen3_vl import Qwen3VLDense4BConfig
+from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
+
+
+PROMPT = [10, 11]
+RESPONSE = [20, 21, 22]
+
+
+def _state(mm_info: dict | None = None, *, use_3d: bool = False) -> RolloutState:
+    state = RolloutState(
+        rollout_id=1,
+        group_id=1,
+        message=[],
+        prompt_ids=list(PROMPT),
+        response_ids=list(RESPONSE),
+        status=Status.COMPLETED,
+        mm_info=mm_info,
+    )
+    state.set_training_fields(
+        input_ids=PROMPT + RESPONSE,
+        labels=[-100] * len(PROMPT) + RESPONSE,
+        logprobs=None,
+    )
+    if use_3d:
+        prompt_positions = np.arange(len(PROMPT), dtype=np.int64).reshape(1, 1, -1)
+        state.position_ids = np.broadcast_to(prompt_positions, (3, 1, len(PROMPT))).copy()
+    return state
+
+
+def _batch(states: list[RolloutState], *, use_3d: bool = False) -> TrainBatch:
+    return TrainBatch(
+        states,
+        RankPlan(global_indices=tuple(range(len(states))), steps=((tuple(range(len(states))),),)),
+        {
+            "rollout_idx": 0,
+            "use_3d_position_ids": use_3d,
+            "pack_loss_keys": [],
+            "has_routed_experts": False,
+        },
+        DistillationTrainerAdapter(None),
+        pack_max_length=len(PROMPT) + len(RESPONSE) - 1,
+        model_cfg=SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+        teacher_loss_keys=[],
+        distillation_config=None,
+    )
+
+
+def _mm_info() -> dict:
+    return {
+        "pixel_values": torch.full((4, 3), 10.0),
+        "image_grid_thw": np.array([[1, 2, 2]]),
+        "pixel_values_videos": torch.full((8, 3), 20.0),
+        "video_grid_thw": np.array([[2, 2, 2]]),
+        "mm_token_type_ids": np.array([[0, 1, 0, 0]]),
+        "num_img_tokens": [1],
+    }
 
 
 class TestTrainTeacherContext:
-    @pytest.mark.parametrize("media", ["text", "image", "video", "image_and_video"])
-    @pytest.mark.parametrize("is_composed", [False, True])
-    def test_teacher_preserves_or_drops_visual_fields(self, media: str, is_composed: bool) -> None:
-        student = SequenceContext.from_input_ids((torch.arange(6).view(1, -1),), device="cpu")
-        student.num_padding = 1
-        if media != "text":
-            student.position_ids = torch.arange(6).view(1, 1, 6).expand(3, 1, 6).clone()
-            student.mm_token_type_ids = torch.zeros(1, 6, dtype=torch.long)
-        if media in ("image", "image_and_video"):
-            student.pixel_values = torch.full((4, 3), 10.0)
-            student.image_grid_thw = torch.tensor([[1, 2, 2]])
-            student.num_img_tokens = [[1]]
-            student.mm_token_type_ids[0, 1] = 1
-        if media in ("video", "image_and_video"):
-            student.pixel_values_videos = torch.full((8, 3), 20.0)
-            student.video_grid_thw = torch.tensor([[2, 2, 2]])
-            student.mm_token_type_ids[0, 2:4] = 2
-        # Teacher must recompute its own embeddings and never reuse rollout routing metadata.
-        student.inputs_embeds = torch.ones(1, 6, 4)
-        student.deepstack_visual_embeds = [torch.ones(1, 4)]
-        student.visual_pos_masks = torch.ones(1, 6, dtype=torch.bool)
-        student.rollout_routed_experts = torch.ones(1, 6, 1, dtype=torch.long)
-        student.offload_rollout_routed_experts = True
-        original_fields = {
-            name: getattr(student, name)
-            for name in (
-                "pixel_values",
-                "image_grid_thw",
-                "pixel_values_videos",
-                "video_grid_thw",
-                "mm_token_type_ids",
-                "num_img_tokens",
+    """Teacher PackSpec 从 Teacher model_cfg 推导视觉与位置布局的公开行为。"""
+
+    def test_composed_teacher_keeps_visuals_and_mrope_positions(self) -> None:
+        # 行为:组合 Teacher 的 pack 保留像素/网格/模态标记,并沿用 Student 的 3D MRoPE 位置布局。
+        batch = _batch([_state(_mm_info(), use_3d=True)], use_3d=True)
+        spec = PackSpec.from_model_cfg(Qwen3VLDense4BConfig(), position_layout="mrope_3d", device="cpu")
+
+        (pack,) = list(batch.iter_chunks([(0,)], spec))
+
+        seq_ctx = pack.seq_ctx
+        torch.testing.assert_close(seq_ctx.pixel_values, torch.full((4, 3), 10.0))
+        torch.testing.assert_close(seq_ctx.pixel_values_videos, torch.full((8, 3), 20.0))
+        assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0]]
+        assert seq_ctx.position_ids.shape == (3, 1, len(PROMPT) + len(RESPONSE) - 1)
+
+    @pytest.mark.parametrize("teacher_cfg", [Qwen3Dense4BConfig(), Qwen3VLDense4BConfig(only_llm_forward=True)])
+    def test_plain_text_teacher_drops_visuals_and_rebuilds_2d_positions(self, teacher_cfg) -> None:
+        # 行为:纯文本(含 only_llm_forward) Teacher 收到 3D 多模态 Student batch 时
+        # 不携带任何视觉载荷,并重建标准 2D packed position ids。
+        batch = _batch([_state(_mm_info(), use_3d=True)], use_3d=True)
+        spec = PackSpec.from_model_cfg(teacher_cfg, position_layout="mrope_3d", device="cpu")
+        assert not spec.need_visual
+        assert spec.position_layout == "2d"
+
+        (pack,) = list(batch.iter_chunks([(0,)], spec))
+
+        seq_ctx = pack.seq_ctx
+        assert seq_ctx.pixel_values is None
+        assert seq_ctx.pixel_values_videos is None
+        assert seq_ctx.image_grid_thw is None
+        assert seq_ctx.video_grid_thw is None
+        assert seq_ctx.mm_token_type_ids is None
+        assert seq_ctx.num_img_tokens is None
+        assert seq_ctx.position_ids.shape == (1, len(PROMPT) + len(RESPONSE) - 1)
+        torch.testing.assert_close(seq_ctx.position_ids, torch.arange(len(PROMPT) + len(RESPONSE) - 1).view(1, -1))
+
+    def test_teachers_never_inherit_rollout_routing(self) -> None:
+        # 行为:Teacher pack 丢弃 rollout routed experts(教师模型自行路由)。
+        state = _state()
+        state.routed_experts = torch.zeros(5, 2, 2, dtype=torch.long)
+        batch = _batch([state])
+
+        (pack,) = list(
+            batch.iter_chunks(
+                [(0,)],
+                PackSpec(need_visual=False, need_routed_experts=False, device="cpu"),
             )
-        }
-        original_positions = student.position_ids
-
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(student, is_composed=is_composed)
-
-        assert teacher is not student
-        for name, value in original_fields.items():
-            assert getattr(teacher, name) is (value if is_composed else None)
-            assert getattr(student, name) is value
-        assert student.position_ids is original_positions
-        if is_composed:
-            assert teacher.position_ids is original_positions
-        else:
-            assert teacher.position_ids.ndim == 2
-            torch.testing.assert_close(teacher.position_ids, torch.arange(6).view(1, -1))
-        assert teacher.input_ids is student.input_ids
-        assert teacher.cu_seq_lens_q is student.cu_seq_lens_q
-        assert teacher.cu_seq_lens_k is student.cu_seq_lens_k
-        assert teacher.cu_seq_lens_q_cpu is student.cu_seq_lens_q_cpu
-        assert teacher.num_padding == 1
-        assert teacher.inputs_embeds is None
-        assert teacher.deepstack_visual_embeds is None
-        assert teacher.visual_pos_masks is None
-        assert teacher.rollout_routed_experts is None
-        assert not teacher.offload_rollout_routed_experts
-
-    @pytest.mark.parametrize("is_composed", [False, True])
-    def test_teacher_preserves_cpu_offsets_after_device_transfer(self, is_composed: bool) -> None:
-        student = SequenceContext.from_input_ids((torch.arange(6).view(1, -1),), device="cpu")
-        offsets_cpu = student.cu_seq_lens_q_cpu
-        # Meta exercises the constructor's non-CPU branch without launching CUDA.
-        # Keep explicit 2D positions so reconstruction does not read any meta scalars.
-        student.to("meta")
-        assert student.cu_seq_lens_q.device.type == "meta"
-        assert student.cu_seq_lens_q_cpu is offsets_cpu
-
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(student, is_composed=is_composed)
-
-        assert teacher.cu_seq_lens_q is student.cu_seq_lens_q
-        assert teacher.cu_seq_lens_k is student.cu_seq_lens_k
-        assert teacher.cu_seq_lens_q_cpu is offsets_cpu
-        assert teacher.cu_seq_lens_q_cpu.device.type == "cpu"
-        assert teacher.position_ids is student.position_ids
-        assert teacher.input_ids is student.input_ids
-
-    def test_composed_teacher_preserves_shard_reconstruction_metadata(self) -> None:
-        raw_ids = torch.arange(12).view(1, -1)
-        raw_embeds = torch.ones(1, 12, 4)
-        mesh = Mock()
-        mesh.get_local_rank.return_value = 1
-        student = SequenceContext.from_input_ids((raw_ids,), device="cpu").copy(
-            input_ids=raw_ids[:, 6:],
-            position_ids=torch.arange(6, 12).view(1, -1),
-            sequence_parallel_mesh=mesh,
-            raw_input_ids=raw_ids,
-            raw_inputs_embeds=raw_embeds,
-            shard_start=6,
-            shard_size=6,
-            mm_token_type_ids=torch.tensor([[0, 1, 0, 0, 0, 0]]),
         )
 
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(student, is_composed=True)
+        assert pack.seq_ctx.rollout_routed_experts is None
 
-        assert teacher.sequence_parallel_mesh is mesh
-        assert teacher.sp_rank == 1
-        assert teacher._raw_input_ids is raw_ids
-        assert teacher._raw_inputs_embeds is None
-        assert teacher._shard_start == 6
-        assert teacher._shard_size == 6
-        assert teacher.mm_token_type_ids is student.mm_token_type_ids
-        assert student._raw_inputs_embeds is raw_embeds
+    def test_plain_text_teacher_accepts_multimodal_student_batch(self) -> None:
+        # 行为:纯文本 Teacher 消费含像素 Ray Ref 的 Student batch 时不触发任何解析。
+        from unittest.mock import patch
+
+        import ray
+
+        ref = ray.ObjectRef.from_random()
+        state = _state({"pixel_values": [ref]})
+        state.set_training_fields(
+            input_ids=PROMPT + RESPONSE,
+            labels=[-100] * len(PROMPT) + RESPONSE,
+            logprobs=None,
+        )
+        batch = _batch([state])
+        spec = PackSpec.from_model_cfg(Qwen3Dense4BConfig(), device="cpu")
+
+        with patch("xtuner.v1.rl.trainer.train_batch.ray.get") as mock_ray_get:
+            (pack,) = list(batch.iter_chunks([(0,)], spec))
+
+        mock_ray_get.assert_not_called()
+        assert pack.seq_ctx.pixel_values is None

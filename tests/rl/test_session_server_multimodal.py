@@ -31,8 +31,8 @@
   - test_materialize_rejects_missing_processor_or_per_image_span_mismatch_and_cleans_refs
   - test_rollout_teacher_scores_single_and_multibranch_traces
   - test_image_training_info_mutually_exclusive_mrope_and_mm_token_type_ids
-- TestMultimodalTrainingEndToEnd —— 多模态轨迹到 TrainBatch packing、resolve_pack_refs 与 CriticWorker 的训练全链路：
-  - test_materialize_train_batch_and_resolve_pack_refs_preserve_refs_and_positions
+- TestMultimodalTrainingEndToEnd —— 多模态轨迹到 TrainBatch packing、PackSpec 物化与 CriticWorker 的训练全链路：
+  - test_materialize_train_batch_and_pack_spec_preserve_refs_and_positions
   - test_three_turn_response_images_materialize_and_resolve_with_routes
   - test_critic_worker_collect_values_handles_multimodal_batch_with_object_refs
 """
@@ -98,7 +98,7 @@ from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegmen
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_pack_refs
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
 
 
 def image_uri(color: str = "red", size: tuple[int, int] = (8, 8)) -> str:
@@ -428,9 +428,14 @@ class TestNativeMultimodalHTTPTrace:
                     assert pack["seq_ctx"].input_ids.tolist() == [part["input_ids"][:-1]]
                     assert pack["shifted_labels"].tolist() == [part["labels"][1:]]
                     assert pack["rollout_logprobs"].tolist() == [part["logprobs"][1:]]
-                    resolve_pack_refs(pack["seq_ctx"], model_cfg=model_cfg, pack_max_length=pack_len)
-                    assert pack["seq_ctx"].pixel_values.shape == (4 * len(part["image_data"]), 3)
-                    assert pack["seq_ctx"].rollout_routed_experts.shape == (pack_len, 1, 1)
+                    resolved = next(
+                        batch.iter_packs(
+                            [(0,)],
+                            PackSpec(need_visual=True, need_routed_experts=True, device="cpu"),
+                        )
+                    )
+                    assert resolved.seq_ctx.pixel_values.shape == (4 * len(part["image_data"]), 3)
+                    assert resolved.seq_ctx.rollout_routed_experts.shape == (pack_len, 1, 1)
 
                 model_events = [
                     json.loads(line)
@@ -3241,14 +3246,12 @@ class _InputValueCritic(CriticWorker):
 
 
 class TestMultimodalTrainingEndToEnd:
-    """多模态轨迹经 TrainBatch packing、resolve_pack_refs 与 CriticWorker 采集 values
+    """多模态轨迹经 TrainBatch packing、PackSpec 物化与 CriticWorker 采集 values
     的训练侧端到端行为。"""
 
     @pytest.mark.parametrize("use_3d", [False, True])
-    def test_materialize_train_batch_and_resolve_pack_refs_preserve_refs_and_positions(
-        self, use_3d: bool, monkeypatch
-    ):
-        # 行为：materialize_training_segments 到 TrainBatch.materialize 与 resolve_pack_refs 保持源 ref 不变，并正确拼接像素、模态标记、3D 位置与路由专家（含尾 padding）。
+    def test_materialize_train_batch_and_pack_spec_preserve_refs_and_positions(self, use_3d: bool, monkeypatch):
+        # 行为：materialize_training_segments 到 TrainBatch.materialize 与 PackSpec 物化保持源 ref 不变，并正确拼接像素、模态标记、3D 位置与路由专家（含尾 padding）。
         store = _fake_ray_object_store(monkeypatch)
         proc = _make_mm_processor(use_3d=use_3d)
         routes = np.arange(6, dtype=np.uint16).reshape(-1, 1, 1)
@@ -3286,15 +3289,21 @@ class TestMultimodalTrainingEndToEnd:
                 assert seq_ctx.mm_token_type_ids is None
             else:
                 assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
-            resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=12)
-            torch.testing.assert_close(seq_ctx.pixel_values, torch.from_numpy(store[pixel_ref]).repeat(2, 1))
-            assert seq_ctx.rollout_routed_experts.shape == (12, 1, 1)
-            assert seq_ctx.rollout_routed_experts[:10, 0, 0].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+            spec = PackSpec(
+                need_visual=True,
+                need_routed_experts=True,
+                position_layout="mrope_3d" if use_3d else "2d",
+                device="cpu",
+            )
+            resolved = next(batch.iter_packs([(0, 1)], spec)).seq_ctx
+            torch.testing.assert_close(resolved.pixel_values, torch.from_numpy(store[pixel_ref]).repeat(2, 1))
+            assert resolved.rollout_routed_experts.shape == (12, 1, 1)
+            assert resolved.rollout_routed_experts[:10, 0, 0].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
             if use_3d:
-                assert seq_ctx.position_ids.shape == (3, 1, 12)
+                assert resolved.position_ids.shape == (3, 1, 12)
 
     def test_three_turn_response_images_materialize_and_resolve_with_routes(self, monkeypatch):
-        # 行为：包含后缀图片的多轮轨迹在 TrainBatch 与 resolve_pack_refs 后保留 prompt 与 response 的多图像素与路由张量。
+        # 行为：包含后缀图片的多轮轨迹在 TrainBatch 与 PackSpec 物化后保留 prompt 与 response 的多图像素与路由张量。
         _fake_ray_object_store(monkeypatch)
         prompt0 = [10, 99, 11]
         prompt2 = [10, 99, 11, 20, 12, 99, 13, 21, 14]
@@ -3321,8 +3330,12 @@ class TestMultimodalTrainingEndToEnd:
         )
         model_cfg = SimpleNamespace(n_routed_experts=32, num_hidden_layers=1, num_experts_per_tok=1)
         batch = _make_mm_train_batch(states, pack_max_length=len(prompt2), model_cfg=model_cfg)
-        seq_ctx = batch.materialize((0,)).full_data["seq_ctx"]
-        resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=len(prompt2))
+        seq_ctx = next(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(need_visual=True, need_routed_experts=True, device="cpu"),
+            )
+        ).seq_ctx
         assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 1, 0, 0, 0]]
         assert seq_ctx.pixel_values.shape == (8, 3)
         assert seq_ctx.rollout_routed_experts.ravel().tolist() == list(range(11, 11 + len(prompt2)))

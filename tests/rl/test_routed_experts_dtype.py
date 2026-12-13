@@ -3,7 +3,9 @@
 Covered behavior:
 - test_rollout_routed_experts_use_uint16_storage / fall_back_to_long_above_uint16_capacity: 紧凑存储 dtype
 - test_rollout_routed_experts_reject_uint16_overflow: 越界 ID 直接报错
-- test_training_worker_keeps_ray_routes_and_padding_in_uint16: 真实 ref + padding 拼接保持紧凑 dtype
+- test_rollout_routed_experts_keep_uint16_through_train_batch: 真实 TrainBatch 拼接保持 uint16
+- test_empty_pack_uses_uint16_dummy_routes: 全 padding pack 的 dummy routes 使用紧凑 dtype
+- test_rollout_routed_experts_fall_back_to_long_in_train_batch: 超出 uint16 容量时回退 long
 - test_pack_spec_resolves_routed_experts_only_when_requested: PackSpec 开关与 offload 标记
 """
 
@@ -24,7 +26,6 @@ from xtuner.v1.rl.trainer.train_batch import (
     TrainBatch,
     _as_rollout_routed_experts_tensor,
     _rollout_routed_experts_storage_dtype,
-    resolve_pack_refs,
 )
 
 
@@ -51,53 +52,79 @@ def _language_cfg(*, n_routed_experts: int):
     )
 
 
-def test_training_worker_keeps_ray_routes_and_padding_in_uint16():
+def _state(input_ids: list[int], *, routed_experts: list) -> RolloutState:
+    state = RolloutState(message=[], prompt_ids=input_ids[:1], response_ids=input_ids[1:])
+    state.set_training_fields(
+        input_ids=input_ids,
+        labels=[-100] + input_ids[1:],
+        logprobs=None,
+    )
+    state.routed_experts = routed_experts
+    return state
+
+
+def _batch(states: list[RolloutState], *, n_routed_experts: int, pack_max_length: int) -> TrainBatch:
+    return TrainBatch(
+        states,
+        RankPlan(global_indices=tuple(range(len(states))), steps=((tuple(range(len(states))),),)),
+        {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": True},
+        DistillationTrainerAdapter(None),
+        pack_max_length=pack_max_length,
+        model_cfg=_language_cfg(n_routed_experts=n_routed_experts),  # type: ignore[arg-type]
+        teacher_loss_keys=[],
+        distillation_config=None,
+    )
+
+
+def test_rollout_routed_experts_keep_uint16_through_train_batch():
+    # 行为:真实 TrainBatch 解析 Ray route ref 并按样本拼接后保持 uint16 紧凑存储,
+    # 尾部 padding 段使用同 dtype 的 dummy route。
     route_ref = ray.ObjectRef(bytes(28))
-    routed_experts = np.array([[[0, 255], [256, 65535]]], dtype=np.uint16)
-    padding_marker = torch.empty(1)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 2), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref, padding_marker],
-    )
+    routes = np.array([[[0, 255], [256, 65535]], [[1, 2], [3, 4]]], dtype=np.uint16)
+    batch = _batch([_state([5, 6], routed_experts=[route_ref])], n_routed_experts=65536, pack_max_length=3)
 
-    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routed_experts):
-        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65536), pack_max_length=2)
+    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routes):
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(need_visual=False, need_routed_experts=True, device="cpu"),
+            )
+        )
 
-    assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
-    torch.testing.assert_close(
-        seq_ctx.rollout_routed_experts[0].long(),
-        torch.tensor([[0, 255], [256, 65535]], dtype=torch.long),
-    )
-
-
-def test_training_worker_uses_uint16_for_full_padding_batch():
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 2), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=torch.empty(0),
-    )
-
-    resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=257), pack_max_length=2)
-
-    assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
-    assert seq_ctx.rollout_routed_experts.shape == (2, 2, 2)
+    routed_experts = pack.seq_ctx.rollout_routed_experts
+    assert routed_experts.dtype == torch.uint16
+    assert routed_experts.shape == (3, 2, 2)
+    torch.testing.assert_close(routed_experts[0].long(), torch.tensor([[1, 2], [3, 4]], dtype=torch.long))
 
 
-def test_training_worker_preserves_long_fallback():
+def test_empty_pack_uses_uint16_dummy_routes():
+    # 行为:全 padding pack 的 dummy routes 使用与 n_routed_experts 匹配的紧凑 dtype。
+    batch = _batch([], n_routed_experts=257, pack_max_length=2)
+
+    (pack,) = list(batch.iter_packs([()], PackSpec(need_visual=False, need_routed_experts=True, device="cpu")))
+
+    routed_experts = pack.seq_ctx.rollout_routed_experts
+    assert routed_experts.dtype == torch.uint16
+    assert routed_experts.shape == (2, 2, 2)
+
+
+def test_rollout_routed_experts_fall_back_to_long_in_train_batch():
+    # 行为:expert id 超出 uint16 容量时回退 long,且数值原样保留。
     route_ref = ray.ObjectRef(bytes(28))
-    routed_experts = np.array([[[65536, 0], [1, 2]]], dtype=np.int64)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 1), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref],
-    )
+    routes = np.array([[[0, 0], [0, 0]], [[65536, 0], [1, 2]]], dtype=np.int64)
+    batch = _batch([_state([5, 6], routed_experts=[route_ref])], n_routed_experts=65537, pack_max_length=1)
 
-    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routed_experts):
-        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65537), pack_max_length=1)
+    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routes):
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(need_visual=False, need_routed_experts=True, device="cpu"),
+            )
+        )
 
-    assert seq_ctx.rollout_routed_experts.dtype == torch.long
-    assert seq_ctx.rollout_routed_experts[0, 0, 0].item() == 65536
+    routed_experts = pack.seq_ctx.rollout_routed_experts
+    assert routed_experts.dtype == torch.long
+    assert routed_experts[0, 0, 0].item() == 65536
 
 
 @pytest.mark.parametrize("offload_rollout_routed_experts", [False, True])
@@ -127,26 +154,11 @@ def test_uint16_layer_slice_is_converted_to_router_index_dtype(offload_rollout_r
 def test_pack_spec_resolves_routed_experts_only_when_requested():
     # 行为：need_routed_experts 决定 PackSpec 物化时是否解析 MoE 路由；offload 标记透传。
     route_ref = ray.ObjectRef(bytes(28))
-    routes = np.arange(20, dtype=np.uint16).reshape(5, 2, 2)
-    state = RolloutState(message=[], prompt_ids=[10, 11], response_ids=[20, 21, 22])
-    state.set_training_fields(
-        input_ids=[10, 11, 20, 21, 22],
-        labels=[-100, -100, 20, 21, 22],
-        logprobs=None,
-    )
-    state.routed_experts = [route_ref]
-    batch = TrainBatch(
-        [state],
-        RankPlan(global_indices=(0,), steps=(((0,),),)),
-        {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": True},
-        DistillationTrainerAdapter(None),
-        pack_max_length=6,
-        model_cfg=_language_cfg(n_routed_experts=8),  # type: ignore[arg-type]
-        teacher_loss_keys=[],
-        distillation_config=None,
-    )
+    batch = _batch([_state([10, 11, 20, 21, 22], routed_experts=[route_ref])], n_routed_experts=8, pack_max_length=6)
 
-    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routes):
+    # The sample route array covers the shifted input ids plus the trimmed first row.
+    full_routes = np.arange(20, dtype=np.uint16).reshape(5, 2, 2)
+    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=full_routes):
         (resolved,) = list(
             batch.iter_packs(
                 [(0,)],
