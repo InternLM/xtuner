@@ -200,6 +200,8 @@ class TrainBatchAttr(TypedDict):
     use_3d_position_ids: bool
     pack_loss_keys: list[str]
     has_routed_experts: bool
+    # Pre-IS trial totals in global rollout item order, only for sample reduction.
+    trial_supervised_tokens: NotRequired[list[int]]
 
 
 class WorkerTrainLogItem(TypedDict, total=False):

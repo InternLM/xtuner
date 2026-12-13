@@ -1,4 +1,4 @@
-from typing import Any, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 import torch
 import torch.distributed as dist
@@ -80,11 +80,20 @@ class BaseRLLossConfig(CELossConfig):
        with a reference model for KL divergence computation.
     """
 
+    _supported_reductions: ClassVar[tuple[str, ...]] = ("token",)
+
     policy_loss_cfg: dict[str, Any]
     use_kl_loss: bool = False
     kl_loss_coef: float = 0.001
     kl_loss_type: Literal["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"] | None = None
     rollout_is: RolloutImportanceSampling = RolloutImportanceSampling()
+
+    def model_post_init(self, _context: Any) -> None:
+        super().model_post_init(_context)
+        if self.loss_reduction not in self._supported_reductions:
+            raise ValueError(f"{type(self).__name__} supports loss_reduction in {self._supported_reductions}")
+        if self.loss_reduction == "sample" and self.ignore_idx != -100:
+            raise ValueError("Trial supervision counts require ignore_idx=-100")
 
     @property
     def loss_ctx_cls(self) -> type["BaseRLLossContext"]:
@@ -110,6 +119,8 @@ class BaseRLLossConfig(CELossConfig):
             data (dict): Data dictionary containing RL-specific fields:
                 - shifted_labels (torch.Tensor): The shifted labels
                 - advantages (torch.Tensor): Advantage estimates
+                - trial_grad_tokens (torch.Tensor): For sample reduction, pre-IS trial length per
+                  supervised token and zero at ignored positions
                 - rollout_logprobs (torch.Tensor | None): Rollout log probabilities
                 - old_logprobs (torch.Tensor | None): Old policy log probabilities (optional, can be set later)
                 - rollout_is_weights (torch.Tensor | None): Importance sampling weights
@@ -135,9 +146,24 @@ class BaseRLLossConfig(CELossConfig):
         rollout_is_weights = data.get("rollout_is_weights", None)
         ref_logprobs = data.get("ref_logprobs", None)
 
+        loss_weight = None
+        if self.loss_reduction == "sample":
+            # 每个 Trial 的监督 token 在 IS 筛选前合计权重为 1，后续随 labels 一起切分。
+            counts = data.get("trial_grad_tokens")
+            if not isinstance(counts, torch.Tensor) or counts.dtype not in (torch.int32, torch.int64):
+                raise ValueError("sample reduction requires an int32 or int64 trial_grad_tokens tensor")
+            if counts.shape != shifted_labels.shape:
+                raise ValueError("trial_grad_tokens must match shifted_labels shape")
+            counts = counts.to(shifted_labels.device)
+            mask = shifted_labels.ne(self.ignore_idx)
+            if not torch.where(mask, counts > 0, counts == 0).all():
+                raise ValueError("trial_grad_tokens must be positive on supervised tokens and zero elsewhere")
+            loss_weight = mask.double() / counts.clamp_min(1)
+
         LossKwargs = self._loss_kwargs_cls
         loss_kwargs = LossKwargs(
             shifted_labels=shifted_labels,
+            loss_weight=loss_weight,
             old_logprobs=old_logprobs,
             advantages=advantages,
             rollout_logprobs=rollout_logprobs,

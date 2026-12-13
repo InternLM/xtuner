@@ -57,6 +57,7 @@ loss.backward()
 ```python
 class GRPOLossConfig:
     policy_loss_cfg: dict[str, Any]
+    loss_reduction: Literal["token", "sample"] = "token"
     use_kl_loss: bool = False
     kl_loss_coef: float = 0.001
     kl_loss_type: Literal["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"] | None = None
@@ -67,6 +68,10 @@ class GRPOLossConfig:
 ```
 
 `policy_loss_cfg` selects the policy loss. `loss_type` is one of the two built-in functions below, or a `module.function` import path for a custom function. GRPO, OREAL, and distillation share this implementation. The default is `vanilla`.
+
+With two trials of three and one supervised tokens, the default `loss_reduction="token"` gives the trials 75% and 25% of the weight before filtering. Set `loss_reduction="sample"` for equal shares. The trainer combines segments by session ID within each group, falling back to rollout ID and then to individual segments. All segments of a trial must share one optimizer step.
+
+Trial lengths and the number of nonempty trials are fixed before rollout importance sampling (IS). Rejected tokens contribute zero to policy and KL losses. IS multipliers apply only to the policy term. When calling `build` directly, pass `trial_grad_tokens` aligned with `shifted_labels`, with the full trial length at each supervised position and zero at ignored positions (`-100`).
 
 ### Policy Loss
 
