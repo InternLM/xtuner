@@ -55,7 +55,8 @@ class ActorSnapshot:
 
     Args:
         shifted_labels (torch.Tensor): Labels after rollout importance sampling.
-        old_logprobs (torch.Tensor): Frozen old-policy log probabilities.
+        old_logprobs (torch.Tensor | None): Frozen old-policy log probabilities,
+            or ``None`` when the old-policy forward pass is skipped.
         is_weights (torch.Tensor | None): Rollout importance-sampling weights.
         ref_logprobs (torch.Tensor | None): Reference log probabilities.
         teacher_logprobs (torch.Tensor | None): Train-teacher log probabilities.
@@ -63,7 +64,7 @@ class ActorSnapshot:
     """
 
     shifted_labels: torch.Tensor
-    old_logprobs: torch.Tensor
+    old_logprobs: torch.Tensor | None
     is_weights: torch.Tensor | None
     ref_logprobs: torch.Tensor | None
     teacher_logprobs: torch.Tensor | None
@@ -146,6 +147,15 @@ class ActorWorker(RoleWorker):
 
         self._init_sft(worker_cfg)
         self.loss_cfg: BaseRLLossConfig | None = worker_cfg.loss_cfg
+        if (
+            self.rank == 0
+            and worker_cfg.loss_cfg.skip_unused_old_logprobs
+            and worker_cfg.loss_cfg.requires_old_logprobs
+        ):
+            self.logger.warning(
+                f"skip_unused_old_logprobs=True is ignored because {type(worker_cfg.loss_cfg).__name__} "
+                "requires old_logprobs under the current loss settings."
+            )
 
     def teacher_loss_keys(self) -> list[str]:
         """Return loss fields required from configured teachers.
@@ -180,7 +190,11 @@ class ActorWorker(RoleWorker):
             "train_metrics": [],
             "sft_train_metrics": {},
         }
-        snapshots_by_pack = self._collect_old_policy_snapshots(batch, worker_log_item)
+        snapshots_by_pack: dict[tuple[int, ...], ActorSnapshot] = (
+            self._collect_old_policy_snapshots(batch, worker_log_item)
+            if self.loss_cfg is None or self.loss_cfg.requires_old_logprobs
+            else {}
+        )
         try:
             self._stage_ref_logprobs(batch, snapshots_by_pack)
             teacher_timings = self._stage_teacher_outputs(batch, snapshots_by_pack)
@@ -362,6 +376,7 @@ class ActorWorker(RoleWorker):
                 ctx.bind_actor_snapshot(snapshot)
                 ref_logprobs = self._forward_ref_logprobs(seq_ctx, ctx.loss_kwargs.shifted_labels)
                 mask = ctx.loss_kwargs.shifted_labels != self.config.loss_cfg.ignore_idx
+                assert snapshot.old_logprobs is not None
                 kl_div = kl_penalty(
                     snapshot.old_logprobs.to(self.device),
                     ref_logprobs,
@@ -402,7 +417,8 @@ class ActorWorker(RoleWorker):
                 def _build_loss_ctx(full_pack: FullPack) -> BaseRLLossContext:
                     ctx = self.loss_cfg.build(full_pack.full_data, sp_mesh=self.sp_mesh, device=self.device)
                     assert ctx is not None
-                    ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
+                    if snapshots_by_pack:
+                        ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
                     return ctx
 
                 timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
@@ -494,7 +510,8 @@ class ActorWorker(RoleWorker):
                 )
                 for cfg in self.mtp_cfgs
             ]
-            main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            if snapshots_by_pack:
+                main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
             loss_ctx: dict[str, Any] = {"lm": main_ctx}
             if self.mtp_cfgs:
                 loss_ctx["mtp"] = mtp_ctxs
