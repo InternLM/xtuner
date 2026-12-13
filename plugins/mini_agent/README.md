@@ -73,7 +73,7 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 - `protocol.py` 是标准库边界。worker wire 只接受 Complete/MaxTurns/ContextLimit/FormatError、字符串或 null submission、非 null 字符串 ID 列表。核心 envelope 非法返回 RESULT_INCOMPLETE；可选 observation 与核心报告分开解码。
 - 采样映射按实际上游协议选择，Responses 先转换为 Chat。Anthropic 将显式布尔 enable_thinking 映射为原生 thinking，覆盖 CLI 默认；无法表达的显式模板设置明确拒绝。未指定时保留协议语义。
-- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。Anthropic `output_config.effort` 在三处模板渲染时映射为 `reasoning_effort`，但不进入上游 wire body（原始 `input_ids` 与 `output_config` 互斥）。
+- SessionServer 的请求、响应前缀和完整响应共用有效模板；非 trace 路径保留后端渲染字段。训练导出只使用实际生成的 token/logprob/路由。Anthropic 请求显式设置 `thinking.type=disabled` 时只传 `enable_thinking=False`；否则三处模板渲染都将非空字符串 `output_config.effort` 映射为 `reasoning_effort`。`output_config` 不进入上游 wire body（原始 `input_ids` 与 `output_config` 互斥）。
 - `/v1/messages/count_tokens` 使用同一鉴权、模型/会话身份、版本头和模板；绕过生成锁、失败锁存、采样覆写和 ID/trace 记录。上游失败原样返回，未知路径404。
 - `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 

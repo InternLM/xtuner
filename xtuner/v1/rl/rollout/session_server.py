@@ -350,14 +350,14 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
     """Use the same native template semantics at all three TITO boundaries."""
     if fmt == FMT_ANTHROPIC:
         thinking = body.get("thinking")
-        options = {"enable_thinking": thinking["type"] != "disabled"} if thinking is not None else {}
-        # LMDeploy 的非 input_ids 路径同样把 output_config.effort 映射为 reasoning_effort；
-        # TITO 在这里自行渲染模板，必须显式透传，未知 kwarg 对不消费它的模板无副作用。
+        if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+            return {"enable_thinking": False}
+        opts: dict[str, Any] = {"enable_thinking": True} if isinstance(thinking, dict) else {}
         output_config = body.get("output_config")
         effort = output_config.get("effort") if isinstance(output_config, dict) else None
         if isinstance(effort, str) and effort:
-            options["reasoning_effort"] = effort
-        return options
+            opts["reasoning_effort"] = effort
+        return opts
     return body.get("chat_template_kwargs") or {}
 
 
