@@ -619,3 +619,119 @@ class TestEvaluateOffsetHandling(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("routed_experts_start_len", forwarded)
         self.assertEqual(request["routed_experts_start_len"], 123)
         self.assertFalse(forwarded["return_token_ids"])
+
+
+class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
+    async def test_null_assistant_content_matches_omitted_content_in_glm_style_template(self) -> None:
+        # Reproduce GLM-5's visible_text(content) fallback where Python None renders as literal "None"
+        # while an omitted "content" key (e.g. from lagent's proxy export) renders as "".
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            chat_template=(
+                "{%- macro visible_text(content) -%}"
+                "{%- if content is string -%}{{- content -}}"
+                "{%- else -%}{{- content }}{%- endif -%}"
+                "{%- endmacro -%}"
+                "{%- for m in messages -%}"
+                "<|{{ m.role }}|>"
+                "{%- if m.role == 'assistant' -%}"
+                "{%- set content = visible_text(m.content) -%}"
+                "{%- if m.reasoning_content is string -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}"
+                "{%- if content.strip() -%}{{ content.strip() }}{%- endif -%}"
+                "{%- if m.tool_calls -%}"
+                "{%- for tc in m.tool_calls -%}<tool_call>{{ tc.function.name }}:{{ tc.function.arguments | tojson }}</tool_call>{%- endfor -%}"
+                "{%- endif -%}"
+                "{%- else -%}{{ visible_text(m.content) }}{%- endif -%}"
+                "{%- endfor -%}"
+                "{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}"
+            ),
+        )
+        cases = [
+            (
+                "thinking_truncated_at_max_tokens",
+                {"role": "assistant", "content": None, "reasoning_content": "still thinking..."},
+                {"role": "assistant", "reasoning_content": "still thinking..."},
+                "length",
+            ),
+            (
+                "pure_tool_call_with_null_content",
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": "run pwd",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'}}
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "run pwd",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'}}
+                    ],
+                },
+                "tool_calls",
+            ),
+        ]
+        delta_len = len(tokenizer.encode("<|user|>continue<|assistant|>", add_special_tokens=False))
+        for case_name, backend_msg, exported_msg, finish_reason in cases:
+            with self.subTest(case=case_name):
+                trie = Trie()
+                server = SessionServer.__new__(SessionServer)
+                server.tokenizer = tokenizer
+                server.stop_word = "<eos>"
+                server.enable_return_routed_experts = False
+                server.store = SimpleNamespace(
+                    search=SimpleNamespace(
+                        remote=AsyncMock(side_effect=lambda session_id, key, **kwargs: trie.search(key, **kwargs))
+                    ),
+                    insert=SimpleNamespace(
+                        remote=AsyncMock(side_effect=lambda session_id, key, value: trie.insert(key, value))
+                    ),
+                )
+                user_msg = {"role": "user", "content": "Solve the task"}
+                request = {"model": "glm-5", "session_id": f"session-{case_name}", "messages": [user_msg]}
+                response = {
+                    "choices": [
+                        {
+                            "message": copy.deepcopy(backend_msg),
+                            "finish_reason": finish_reason,
+                            "output_ids": [10, 11],
+                            "output_token_logprobs": [[-0.1, 10], [-0.2, 11]],
+                        }
+                    ]
+                }
+                original_response = copy.deepcopy(response)
+                await server.on_response(response, session_server_module.FMT_OPENAI, request)
+
+                # Never mutate the backend response returned to the agent/client.
+                self.assertEqual(response, original_response)
+
+                recorded_messages = [user_msg, copy.deepcopy(exported_msg)]
+                original_recorded = copy.deepcopy(recorded_messages)
+                canonical = canonicalize_messages_for_chat_template(recorded_messages)
+                self.assertIs(canonical[0], user_msg)
+                lookup_key = tokenizer.apply_chat_template(
+                    canonical,
+                    add_generation_prompt=False,
+                    tokenize=False,
+                ).rstrip()
+                self.assertNotIn("None", lookup_key)
+                self.assertEqual(recorded_messages, original_recorded)
+
+                matched, nodes = trie.search(lookup_key, filter_none=True)
+                self.assertEqual(matched, lookup_key)
+                self.assertEqual(nodes[-1].value.token_ids, [10, 11])
+                self.assertEqual(nodes[-1].value.labels, [10, 11])
+                self.assertEqual(nodes[-1].value.logprobs, [-0.1, -0.2])
+
+                # A follow-up turn echoing content=None must also reuse the prefix without injecting "None".
+                followup_req = {
+                    "model": "glm-5",
+                    "session_id": f"session-{case_name}",
+                    "messages": [user_msg, copy.deepcopy(backend_msg), {"role": "user", "content": "continue"}],
+                }
+                original_followup = copy.deepcopy(followup_req)
+                forwarded = await server.on_request(followup_req, session_server_module.FMT_OPENAI)
+                self.assertEqual(followup_req, original_followup)
+                self.assertEqual(forwarded["input_ids"][-delta_len - 2 : -delta_len], [10, 11])

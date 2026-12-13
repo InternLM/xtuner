@@ -73,27 +73,39 @@ def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     nor the generated token ids, labels, or raw rollout artifacts used for training.
 
     ``tool_calls[].function.arguments`` strings are parsed to dicts so the template's ``tojson`` filter sees a real
-    object.
+    object. ``None`` or missing ``content`` is normalized to ``""`` so templates whose fallback prints ``{{ content }}``
+    (e.g. GLM-5) do not render literal ``"None"`` when the backend returns ``content=None`` (such as thinking-only
+    max-token truncations or pure tool-call turns) while agent exporters omit null ``content``.
     """
     # Copy-on-write equivalent of ``copy.deepcopy(messages)``:
-    # 1. Messages without ``tool_calls`` (e.g. user/tool turns carrying images) are untouched and shared by reference.
-    # 2. For messages with ``tool_calls``, only the mutated 4-level path
-    #    ``messages -> message -> tool_calls -> tc -> function`` is shallow-cloned so the caller's input is never mutated.
+    # 1. Messages with non-null ``content`` and no ``tool_calls`` (e.g. user/tool turns carrying images) are untouched
+    #    and shared by reference.
+    # 2. Only mutated messages (and for ``tool_calls``, the 4-level path
+    #    ``messages -> message -> tool_calls -> tc -> function``) are shallow-cloned so the caller's input is never
+    #    mutated.
     result = list(messages)
     for idx, message in enumerate(result):
-        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
-        if not isinstance(tool_calls, list):
+        if not isinstance(message, dict):
             continue
-        new_tool_calls = [
-            {
-                **tc,
-                "function": {**tc["function"], "arguments": canonicalize_tool_arguments(tc["function"]["arguments"])},
-            }
-            if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
-            else tc
-            for tc in tool_calls
-        ]
-        result[idx] = {**message, "tool_calls": new_tool_calls}
+        updates: dict[str, Any] = {}
+        if message.get("content") is None:
+            updates["content"] = ""
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            updates["tool_calls"] = [
+                {
+                    **tc,
+                    "function": {
+                        **tc["function"],
+                        "arguments": canonicalize_tool_arguments(tc["function"]["arguments"]),
+                    },
+                }
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
+                else tc
+                for tc in tool_calls
+            ]
+        if updates:
+            result[idx] = {**message, **updates}
     return result
 
 
