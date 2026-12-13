@@ -1,5 +1,10 @@
 """Runtime lifecycle through a real HTTP connection to an external platform
-double."""
+double.
+
+- TestJobPrivateDirs
+  - test_job_private_dirs
+  - test_trial_job_directory
+"""
 
 import asyncio
 import json
@@ -1928,6 +1933,65 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_opt
             return await cfg.build(ctx).run()
 
 
+class TestJobPrivateDirs:
+    """沙盒私有作业目录与同箱复用。"""
+
+    def test_job_private_dirs(self):
+        # 只对私有目录及其两层子目录设置权限。
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import job_private_dirs
+
+        for root in ("/private", "/tmp/.xtuner-private-1000"):
+            assert job_private_dirs(f"{root}/jobs/jid") == (root, f"{root}/jobs", f"{root}/jobs/jid")
+        for path in ("/jobs/jid", "/tmp/jobs/jid"):
+            with pytest.raises(ValueError):
+                job_private_dirs(path)
+
+    @pytest.mark.parametrize("uid", [None, "0", "1000", "invalid"])
+    def test_trial_job_directory(self, tmp_path, uid):
+        # 同箱 Agent 和评分共用一次目录选择，只有确认非 root 后才允许回落。
+        from mini_agent import Failure
+        from named_sandbox_http_fixture import NamedSandboxPlatform
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+        # root 失败用分箱评分触发，避免误用 Agent 所在箱的缓存。
+        denied_box = "box1" if uid == "0" else "box0"
+        probes = []
+
+        class Platform(NamedSandboxPlatform):
+            async def __call__(self, req):
+                if req.method == "POST" and req.path.endswith("/command"):
+                    command = (await req.json())["command"]
+                    if command == "id -u":
+                        probes.append(command)
+                        return self.events({"type": "stdout", "text": f"{uid}\n"}, {"type": "execution_complete"})
+                    if (
+                        uid is not None
+                        and denied_box in req.path
+                        and command.startswith("install -d -m 700 /private ")
+                    ):
+                        probes.append("denied")
+                        return self.events(
+                            {"type": "stderr", "text": "Permission denied"},
+                            {"type": "error", "error": {"ename": "exit", "evalue": "1", "traceback": []}},
+                        )
+                return await super().__call__(req)
+
+        platform = Platform()
+        result = asyncio.run(run_named_trial(tmp_path, named_task(shared=uid != "0"), platform))
+        if uid == "0":
+            assert result == Failure("COMMAND_SETUP_FAILED", "grader", "Permission denied")
+        elif uid == "invalid":
+            assert result == Failure("WORKER_SETUP_FAILED", "worker", "Permission denied")
+            assert not platform.commands
+        else:
+            assert result == TrialResult(1, "MaxTurns", ["observed-a", "observed-b"])
+            root = "/private" if uid is None else "/tmp/.xtuner-private-1000"
+            assert len(platform.commands) == 2
+            assert all(f"{root}/jobs/" in command for _, command in platform.commands.values())
+        assert probes == ([] if uid is None else ["denied", "id -u"])
+
+
 @pytest.mark.parametrize(
     "shared,service_box,count",
     [(True, None, 1), (False, None, 2), (False, "solver", 2), (False, "judge", 2), (False, "third", 3)],
@@ -2355,6 +2419,7 @@ esac
             if "env -0" in body["command"]:
                 stdout, stderr, rc = b"LANG=C\0", b"", 0
             else:
+                assert not body["command"].startswith(("id -u", "install -d -m 700 /private "))
                 command = body["command"].replace("/private", str(private))
                 shell = await asyncio.create_subprocess_exec(
                     "/bin/sh",
