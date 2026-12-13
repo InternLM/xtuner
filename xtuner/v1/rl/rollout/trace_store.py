@@ -18,11 +18,15 @@ _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
-def _is_message_prefix(seg_messages: list[dict[str, Any]] | None, current_keys: list[str]) -> bool:
-    if not seg_messages or len(seg_messages) > len(current_keys):
+def _matches_multimodal_prefix_contract(
+    seg: "TokenizedSegment", message_keys: list[str] | None, tools: Any = None
+) -> bool:
+    if message_keys is None:
+        return True
+    if seg.tools != tools or not seg.messages or len(seg.messages) > len(message_keys):
         return False
-    seg_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in seg_messages]
-    return current_keys[: len(seg_keys)] == seg_keys
+    seg_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in seg.messages]
+    return message_keys[: len(seg_keys)] == seg_keys
 
 
 def _has_unrendered_committed_descendant(node: "TreeNode") -> bool:
@@ -241,6 +245,7 @@ class TokenizedSegment(BaseModel):
     expert_layout: tuple[int, int, str] | None = Field(default=None, repr=False)
     image_data: list[str] | None = Field(default=None, repr=False)
     image_keys: list[str] | None = Field(default=None, repr=False)
+    multimodal_prefix_eligible: bool = False
     rendered_prompt: str | None = Field(default=None, repr=False)
     # Assistant turns only: number of tool calls in that turn (0 = plain reply).
     # ``None`` on prompt-delta segments and on assistant turns written before
@@ -631,6 +636,8 @@ class RolloutTraceStore:
         image_spans: list[tuple[int, int]],
         image_keys: list[str],
         expert_layout: tuple[int, int, str] | None,
+        message_keys: list[str] | None = None,
+        tools: Any = None,
     ) -> tuple[str, int, int]:
         """Find the longest reusable prefix ending at an unambiguous committed
         response.
@@ -650,7 +657,11 @@ class RolloutTraceStore:
         while stack:
             key, node, offset, img_off = stack.pop()
             seg = node.value
-            if not isinstance(seg, TokenizedSegment) or seg.expert_layout != expert_layout:
+            if (
+                not isinstance(seg, TokenizedSegment)
+                or not seg.multimodal_prefix_eligible
+                or seg.expert_layout != expert_layout
+            ):
                 continue
             end = offset + len(seg.token_ids)
             if prompt_ids[offset:end] != seg.token_ids:
@@ -661,8 +672,12 @@ class RolloutTraceStore:
                 image_keys[img_off:img_end] != seg_image_keys
             ):
                 continue
-            if seg.finish_reason is not None and (seg.token_ids or end < len(prompt_ids)):
-                # 同长度有多个已提交回复时，不能猜测该前缀来自哪次采样。
+            if (
+                seg.finish_reason is not None
+                and (seg.token_ids or end < len(prompt_ids))
+                and _matches_multimodal_prefix_contract(seg, message_keys, tools)
+            ):
+                # 同长度有多个匹配兄弟回复时，不能猜测该前缀来自哪次采样。
                 insert_base = key if seg.image_keys is not None else key + _MULTIMODAL_PREFIX
                 matches[end] = (insert_base, img_end) if end not in matches else None
             stack.extend((key + edge, child, end, img_end) for edge, child in node.children.items())
@@ -675,6 +690,7 @@ class RolloutTraceStore:
         prompt_text: str,
         image_keys: list[str],
         message_keys: list[str],
+        tools: Any = None,
     ) -> tuple[str, list[int], int, bool]:
         """Find the longest committed prefix by rendered prompt text, image
         keys, and message keys for multimodal TITO."""
@@ -686,7 +702,7 @@ class RolloutTraceStore:
         while stack:
             key, node, img_off = stack.pop()
             seg = node.value
-            if not isinstance(seg, TokenizedSegment):
+            if not isinstance(seg, TokenizedSegment) or not seg.multimodal_prefix_eligible:
                 continue
             seg_image_keys = seg.image_keys or []
             img_end = img_off + len(seg_image_keys)
@@ -697,7 +713,7 @@ class RolloutTraceStore:
                 seg.finish_reason is not None
                 and node_rendered
                 and prompt_text.startswith(node_rendered)
-                and _is_message_prefix(seg.messages, message_keys)
+                and _matches_multimodal_prefix_contract(seg, message_keys, tools)
             ):
                 plen = len(node_rendered)
                 if seg.token_ids or plen < len(prompt_text):

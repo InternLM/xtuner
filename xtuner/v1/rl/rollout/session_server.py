@@ -53,7 +53,12 @@ from .session_routing import (
     validate_client_max_size,
 )
 from .trace_selection import _trace_message_key
-from .trace_store import _MULTIMODAL_PREFIX, TokenizedSegment, get_store
+from .trace_store import (
+    _MULTIMODAL_PREFIX,
+    TokenizedSegment,
+    _matches_multimodal_prefix_contract,
+    get_store,
+)
 from .utils import routed_expert_row_count
 
 
@@ -729,6 +734,7 @@ class SessionServer:
         orig_req_body: dict,
         *,
         routed_experts_start_len: int = 0,
+        forwarded_input_ids: list[int] | None = None,
         lease: RequestLease | None = None,
         is_multimodal: bool | None = None,
     ) -> dict:
@@ -845,8 +851,11 @@ class SessionServer:
             )
             if len(image_keys) != len(images):
                 raise ValueError("Native multimodal response adds unsupported image data")
+            message_keys = [
+                _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript[:-1]
+            ]
             prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
-                session_id, prompt_ids, spans, image_keys, expert_layout
+                session_id, prompt_ids, spans, image_keys, expert_layout, message_keys, tools
             )
             if routed_experts_start_len and routed_experts_start_len != routed_expert_row_count(matched_len):
                 raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
@@ -855,6 +864,7 @@ class SessionServer:
             common = {
                 "text": "",
                 "expert_layout": expert_layout,
+                "multimodal_prefix_eligible": True,
                 "request_id": lease.request_id,
                 "model_step": lease.model_step,
                 "routed_experts_shared": True,
@@ -962,7 +972,23 @@ class SessionServer:
         # raise above runs before any write, so a dropped turn leaves nothing
         # half-written in the store (and no orphan placeholder to clean up).
         text_expert_layout = (
-            (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None and routes.ndim == 3 else None
+            (routes.shape[1], routes.shape[2], routes.dtype.str)
+            if routes is not None and routes.ndim == 3 and all(routes.shape[1:])
+            else None
+        )
+        multimodal_prefix_eligible = (
+            lease is not None
+            and self.multimodal_trace_image_token_id is not None
+            and (routes is None or text_expert_layout is not None)
+            and self._is_text_turn_multimodal_eligible(
+                prompt_receipts=(worker_resp.get("prompt_token_ids"), forwarded_input_ids),
+                prefix_nodes=prefix_nodes,
+                delta_ids=delta_ids,
+                output_token_ids=output_token_ids,
+                expert_layout=text_expert_layout,
+                messages=messages,
+                tools=tools,
+            )
         )
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
@@ -972,6 +998,7 @@ class SessionServer:
                 token_ids=delta_ids,
                 expert_key=delta_expert,
                 expert_layout=text_expert_layout,
+                multimodal_prefix_eligible=multimodal_prefix_eligible,
                 request_id=request_id,
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
@@ -998,6 +1025,7 @@ class SessionServer:
                 labels=output_token_ids,
                 expert_key=response_expert,
                 expert_layout=text_expert_layout,
+                multimodal_prefix_eligible=multimodal_prefix_eligible,
                 tool_call_count=len(assistant_msg.get("tool_calls") or []),
                 request_id=request_id,
                 model_step=model_step,
@@ -1010,6 +1038,41 @@ class SessionServer:
         )
 
         return worker_resp
+
+    def _is_text_turn_multimodal_eligible(
+        self,
+        *,
+        prompt_receipts: tuple[Any, ...],
+        prefix_nodes: list[Any],
+        delta_ids: list[int],
+        output_token_ids: list[int],
+        expert_layout: tuple[int, int, str] | None,
+        messages: list[dict[str, Any]],
+        tools: Any,
+    ) -> bool:
+        """Return whether a committed plain-text turn is safe to reuse as a
+        multimodal TITO prefix."""
+        image_token_id = self.multimodal_trace_image_token_id
+        receipts = [r for r in prompt_receipts if r is not None]
+        expected_ids = [token for node in prefix_nodes for token in node.value.token_ids] + delta_ids
+        if (
+            not receipts
+            or any(r != expected_ids for r in receipts)
+            or image_token_id in expected_ids
+            or image_token_id in output_token_ids
+        ):
+            return False
+        last_terminal: TokenizedSegment | None = None
+        for node in prefix_nodes:
+            seg = node.value
+            if not (seg.multimodal_prefix_eligible and seg.image_keys is None and seg.expert_layout == expert_layout):
+                return False
+            if seg.finish_reason is not None:
+                last_terminal = seg
+        if last_terminal is None:
+            return True
+        message_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in messages]
+        return _matches_multimodal_prefix_contract(last_terminal, message_keys, tools)
 
     def _build_worker_request(
         self,
@@ -1141,7 +1204,7 @@ class SessionServer:
                     matched_images,
                     prefix_expert_ready,
                 ) = await self.store.find_multimodal_text_prefix.remote(
-                    session_id, prompt_text, image_keys, message_keys
+                    session_id, prompt_text, image_keys, message_keys, openai_tools
                 )
                 if matched_text and prefix_ids:
 
@@ -1611,6 +1674,7 @@ class SessionServer:
                         fmt,
                         orig_req_body,
                         lease=lease,
+                        forwarded_input_ids=request_data.get("input_ids"),
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
                         is_multimodal=request_is_multimodal,
                     )
