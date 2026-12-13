@@ -43,6 +43,17 @@ class WeightIterator:
             return
 
         if isinstance(self.config.model_cfg, BaseComposeConfig):
+            # LMDeploy turns vision modules into parameter-free dummies under
+            # `language_model_only`; cold load skips their prefixes, but the hot-update
+            # loader rejects vision keys. Export only the language submodule and let it
+            # send the single final marker, keeping frozen language params (e.g. MTP).
+            extra_rollout_config = getattr(self.rollout_info.rollout_config, "extra_rollout_config", None) or {}
+            if self.rollout_info.backend == "pytorch" and extra_rollout_config.get(
+                "lmdeploy_language_model_only", False
+            ):
+                yield self.iter_hf_batches(submodule="language_model", final_update=True)
+                return
+
             # Only the last compose submodule sends the final update marker.
             submodules = (
                 ("language_model", False),
