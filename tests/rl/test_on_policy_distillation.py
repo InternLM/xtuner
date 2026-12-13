@@ -15,20 +15,30 @@ Coverage map (one level per TestClass, one level per test):
 - TestTrainTeacherConfig: TrainTeacherConfig FSDP constraints.
   - test_train_teacher_config_forces_fsdp_requires_grad_false
   - test_disk_teacher_ignores_fsdp_cpu_offload
-- TestTrainTeacherManagerLifecycle: Teacher build/prefetch/onload/drop lifecycle
-  and the FP8 scale cache.
+- TestTrainTeacherManagerLifecycle: manager delegation of Teacher construction to the pool.
   - test_disk_teacher_is_not_built_during_manager_init
-  - test_prefetch_prepares_cpu_tensors_for_main_thread_model_shell
+  - test_cpu_teacher_is_built_once_during_manager_init
+  - test_offload_to_disk_rejects_unknown_teacher
+- TestModelResidencyPool: pure residency, prefetch, GC, process-group ownership, timings and FP8 cache.
+  - test_disk_models_are_released_after_each_callback
+  - test_disk_model_is_released_when_callback_raises
+  - test_gpu_resident_model_stays_on_device_across_with_model
+  - test_unconsumed_prefetch_releases_process_groups_and_stops_worker
+  - test_prefetch_different_index_while_pending_fails_fast
+  - test_with_model_prefetch_next_runs_after_onload_and_outside_compute
+  - test_with_model_accepts_omitted_timings
+  - test_duplicate_entry_names_are_rejected
+  - test_prefetch_result_is_consumed_by_model_factory
+  - test_prefetch_failure_is_cleaned_up
+  - test_prefetch_is_noop_for_cpu_and_disabled_entries
+  - test_disk_build_releases_only_its_own_process_groups
+  - test_prefetch_folds_materialize_process_groups_into_ownership
+  - test_prefetch_fallback_releases_process_groups_and_loads_directly
+  - test_offload_all_to_cpu_and_release_all
+  - test_lifecycle_timings_are_recorded_for_every_teacher
   - test_fp8_scales_are_cached_and_reattached_across_onloads
   - test_fp8_scale_onload_recomputes_on_mismatched_weights
   - test_fp8_precompute_skipped_when_scale_cache_exists
-  - test_lifecycle_timings_are_recorded_for_every_teacher
-  - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
-  - test_disk_teacher_destroys_only_process_groups_created_by_its_build
-  - test_prefetch_take_folds_materialize_process_groups_into_ownership
-  - test_prefetch_fallback_releases_materialize_process_groups
-  - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
-  - test_disk_teacher_is_dropped_when_compute_fails
 - TestTeacherOutputRegroupAndScatter: sample regrouping, Teacher forward and
   output scattering (non-SP, SP, dummy packs, batch entry point).
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
@@ -47,13 +57,15 @@ Coverage map (one level per TestClass, one level per test):
   - test_invalid_topk_response_is_retried_before_success
 """
 
+import gc
 import tempfile
+import threading
 import unittest
-from concurrent.futures import Future
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import torch
@@ -65,6 +77,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.model import Qwen3Dense4BConfig
 from xtuner.v1.model.compose.base import BaseComposeModel
+from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,
@@ -79,6 +92,7 @@ from xtuner.v1.rl.distillation import (
 )
 from xtuner.v1.rl.distillation import train_teacher_manager as train_teacher_manager_module
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossKwargs
+from xtuner.v1.rl.model_utils import ModelResidencyPool, ResidencyEntry
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
 
 
@@ -87,12 +101,9 @@ def _make_loss_config(**kwargs: Any) -> DistillationLossConfig:
 
 
 def _make_distillation_config(loss_config: DistillationLossConfig, **kwargs: Any) -> DistillationConfig:
-    return DistillationConfig(
-        loss_config=loss_config,
-        teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])],
-        data_source_teacher_map={"math": "teacher"},
-        **kwargs,
-    )
+    kwargs.setdefault("teachers", [RolloutTeacherConfig(name="teacher", endpoints=["http://teacher"])])
+    kwargs.setdefault("data_source_teacher_map", {"math": "teacher"})
+    return DistillationConfig(loss_config=loss_config, **kwargs)
 
 
 def _make_trainer_cfg(
@@ -281,7 +292,7 @@ class TestDistillationConfigProjection(unittest.TestCase):
             tokenizer_path="student",
             agent_loop_manager_cfg=manager_config,
             sync_weights_interval=1,
-            rollout_config=SimpleNamespace(cross_weight_update_rollout=None),
+            rollout_config=SimpleNamespace(cross_weight_update_rollout=None, enable_return_routed_experts=False),
         )
 
         with patch("xtuner.v1.train.rl_trainer.AutoTokenizer.from_pretrained", return_value=MagicMock()):
@@ -309,7 +320,7 @@ class TestTrainTeacherConfig(unittest.TestCase):
 
     def test_disk_teacher_ignores_fsdp_cpu_offload(self) -> None:
         # 行为:disk 驻留 Teacher 的 cpu_offload 被验证器改写,且不影响原始实例;
-        # build 时以 target=load=device 方式加载并携带 cpu_offload=False 配置。
+        # 磁盘 entry 现场构建时以 target=load=device 方式加载并携带 cpu_offload=False 配置。
         raw_fsdp_cfg = FSDPConfig(cpu_offload=True)
         teacher_config = TrainTeacherConfig(
             name="teacher",
@@ -318,16 +329,25 @@ class TestTrainTeacherConfig(unittest.TestCase):
             fsdp_cfg=raw_fsdp_cfg,
             residency="disk",
         )
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [teacher_config]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
+        pool = ModelResidencyPool(
+            [
+                ResidencyEntry(
+                    name=teacher_config.name,
+                    model_cfg=teacher_config.model_cfg,
+                    load_from=teacher_config.model_path,
+                    fsdp_cfg=teacher_config.fsdp_cfg,
+                    residency="disk",
+                )
+            ],
+            device="cpu",
+            enable_prefetch=False,
+        )
 
         with patch(
-            "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+            "xtuner.v1.rl.model_utils.build_frozen_model",
             return_value=MagicMock(),
         ) as build:
-            manager._build_disk_teacher(0, "cpu")
+            pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
 
         self.assertTrue(raw_fsdp_cfg.cpu_offload)
         self.assertIsNotNone(teacher_config.fsdp_cfg)
@@ -335,189 +355,470 @@ class TestTrainTeacherConfig(unittest.TestCase):
         self.assertFalse(teacher_config.fsdp_cfg.cpu_offload)
         self.assertFalse(build.call_args.args[2].cpu_offload)
         self.assertEqual(
-            build.call_args.kwargs, {"target_device": "cpu", "load_device": "cpu", "precompute_fp8_scales": True}
+            build.call_args.kwargs,
+            {
+                "target_device": torch.device("cpu"),
+                "load_device": torch.device("cpu"),
+                "precompute_fp8_scales": True,
+            },
         )
 
 
+def _make_residency_entry(name: str = "teacher", *, residency: str = "disk") -> ResidencyEntry:
+    return ResidencyEntry(
+        name=name,
+        model_cfg=Qwen3Dense4BConfig(),
+        load_from=f"/models/{name}",
+        residency=residency,  # type: ignore[arg-type]
+    )
+
+
+class _FakeResidentModel:
+    """Minimal model stand-in that records device moves."""
+
+    def __init__(self) -> None:
+        self.to_device_calls: list[Any] = []
+
+    def to_device(self, device: Any) -> None:
+        self.to_device_calls.append(device)
+
+
+class _FakeComposeTeacher(BaseComposeModel):
+    """FP8-capable model stand-in exposing one language model parameter list."""
+
+    def __init__(self, weights: list[Any]) -> None:
+        self.language_model = SimpleNamespace(parameters=lambda: weights)
+
+    def to_device(self, device: Any) -> None:
+        return None
+
+
 class TestTrainTeacherManagerLifecycle(unittest.TestCase):
-    """Teacher 构建、prefetch、onload、释放生命周期与 FP8 scale 缓存行为。"""
+    """TrainTeacherManager 将 Teacher 构建委托给驻留池的公开行为。"""
 
-    def _make_disk_manager(self, *, residency: str = "disk") -> TrainTeacherManager:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name="teacher",
-                residency=residency,
-                model_cfg=MagicMock(),
-                model_path="/models/teacher",
-                fsdp_cfg=None,
-            )
-        ]
-        manager._teachers = [None]
-        manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
-        manager._fp8_scale_cache = [None]
-        manager._prefetch_enabled = False
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
-        return manager
-
-    def test_disk_teacher_is_not_built_during_manager_init(self) -> None:
-        # 行为:disk 驻留 Teacher 在 manager 初始化时只登记配置,不构建模型。
-        config = TrainTeacherManagerConfig(
+    @staticmethod
+    def _make_config(*, residency: str = "disk") -> TrainTeacherManagerConfig:
+        return TrainTeacherManagerConfig(
             teachers=[
                 TrainTeacherConfig(
                     name="teacher",
                     model_path="/models/teacher",
                     model_cfg=Qwen3Dense4BConfig(),
-                    residency="disk",
+                    residency=residency,  # type: ignore[arg-type]
                 )
             ],
             data_source_teacher_map={"math": "teacher"},
             target_config=TeacherTargetConfig(mode="sampled_token"),
+            prefetch=False,
         )
 
-        with patch("xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model") as build:
-            manager = TrainTeacherManager(config, chunk_size=None)
+    def test_disk_teacher_is_not_built_during_manager_init(self) -> None:
+        # 行为:disk 驻留 Teacher 在 manager 初始化时只登记规格,不构建模型。
+        with patch("xtuner.v1.rl.model_utils.build_frozen_model") as build:
+            manager = TrainTeacherManager(self._make_config(residency="disk"), chunk_size=None)
 
-        self.assertEqual(manager._teachers, [None])
+        self.assertEqual(manager.teacher_count, 1)
         build.assert_not_called()
 
-    def test_prefetch_prepares_cpu_tensors_for_main_thread_model_shell(self) -> None:
-        # 行为:主线程构建 meta shell,后台线程负责 checkpoint 的 CPU preparation。
-        manager = self._make_disk_manager()
-        manager._prefetch_enabled = True
-        manager._prefetch_executor = MagicMock()
-        teacher_config = manager._teacher_configs[0]
-        model = MagicMock()
+    def test_cpu_teacher_is_built_once_during_manager_init(self) -> None:
+        # 行为:cpu 驻留 Teacher 在 manager 初始化时构建一次并常驻。
+        teacher = MagicMock()
+        with patch("xtuner.v1.rl.model_utils.build_frozen_model", return_value=teacher) as build:
+            manager = TrainTeacherManager(self._make_config(residency="cpu"), chunk_size=None)
+
+        self.assertEqual(manager.teacher_count, 1)
+        build.assert_called_once()
+
+    def test_offload_to_disk_rejects_unknown_teacher(self) -> None:
+        # 行为:按名称卸载未知 Teacher 时 fail-fast。
+        manager = TrainTeacherManager(self._make_config(residency="disk"), chunk_size=None)
+        with self.assertRaisesRegex(KeyError, "Unknown training Teacher"):
+            manager.offload_to_disk("missing")
+
+
+class TestModelResidencyPool(unittest.TestCase):
+    """驻留池的 onload/offload、预取、GC、进程组所有权、计时与 FP8 缓存行为。"""
+
+    def test_disk_models_are_released_after_each_callback(self) -> None:
+        # 行为:disk entry 每次 with_model 都重新构建,回调返回后模型立即被 GC 回收;
+        # 每次使用只触发一次 empty_cache,且触发时模型已释放。
+        refs: list[weakref.ref[_FakeResidentModel]] = []
+        empty_cache_states: list[bool] = []
+        real_empty_cache = model_utils_module._empty_device_cache
+
+        def factory(entry: ResidencyEntry, device: torch.device, prepared: Any) -> _FakeResidentModel:
+            model = _FakeResidentModel()
+            refs.append(weakref.ref(model))
+            return model
+
+        def probe(device: torch.device) -> None:
+            empty_cache_states.append(refs[-1]() is not None)
+            real_empty_cache(device)
+
+        pool = ModelResidencyPool(
+            [_make_residency_entry()], device="cpu", enable_prefetch=False, model_factory=factory
+        )
+        with patch("xtuner.v1.rl.model_utils._empty_device_cache", side_effect=probe):
+            for _ in range(2):
+                pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
+
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(all(ref() is None for ref in refs))
+        self.assertEqual(empty_cache_states, [False, False])
+
+    def test_disk_model_is_released_when_callback_raises(self) -> None:
+        # 行为:回调抛异常时,活跃 traceback 帧中的强引用被清理;disk 模型在唯一的
+        # empty_cache 触发前已释放,调用方 except 中 weakref 也已失效。
+        refs: list[weakref.ref[_FakeResidentModel]] = []
+        empty_cache_states: list[bool] = []
+        real_empty_cache = model_utils_module._empty_device_cache
+
+        def factory(entry: ResidencyEntry, device: torch.device, prepared: Any) -> _FakeResidentModel:
+            model = _FakeResidentModel()
+            refs.append(weakref.ref(model))
+            return model
+
+        def probe(device: torch.device) -> None:
+            empty_cache_states.append(refs[-1]() is not None)
+            real_empty_cache(device)
+
+        pool = ModelResidencyPool(
+            [_make_residency_entry()], device="cpu", enable_prefetch=False, model_factory=factory
+        )
+        alive_in_except = None
+        with patch("xtuner.v1.rl.model_utils._empty_device_cache", side_effect=probe):
+            try:
+                pool.with_model(
+                    0,
+                    lambda teacher: (_ for _ in ()).throw(RuntimeError("forward boom")),
+                    TrainTeacherTimings(),
+                )
+            except RuntimeError as exc:
+                alive_in_except = refs[-1]() is not None
+                self.assertIn("forward boom", str(exc))
+
+        self.assertFalse(alive_in_except)
+        self.assertEqual(empty_cache_states, [False])
+        self.assertIsNone(refs[0]())
+        gc.collect()
+        self.assertIsNone(refs[0]())
+
+    def test_gpu_resident_model_stays_on_device_across_with_model(self) -> None:
+        # 行为:gpu 驻留模型跨多次 with_model 始终留在计算设备,不会被卸载回 CPU。
+        model = _FakeResidentModel()
+        pool = ModelResidencyPool(
+            [_make_residency_entry(residency="gpu")],
+            device="meta",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: model,
+        )
+        timings = TrainTeacherTimings()
+        pool.with_model(0, lambda teacher: None, timings)
+        pool.with_model(0, lambda teacher: None, timings)
+
+        self.assertEqual(model.to_device_calls, [torch.device("meta"), torch.device("meta")])
+        self.assertNotIn("cpu", model.to_device_calls)
+
+    def test_unconsumed_prefetch_releases_process_groups_and_stops_worker(self) -> None:
+        # 行为:未被消费的预取在 finish_prefetch 中释放进程组并关闭线程池,
+        # 再次 release_all 幂等且无线程残留。
+        shell = MagicMock()
+        group = object()
+        pool = ModelResidencyPool([_make_residency_entry()], device="cpu")
+
+        def prefetch_threads() -> list[threading.Thread]:
+            return [thread for thread in threading.enumerate() if thread.name.startswith("model-residency-prefetch")]
+
+        threads_before = len(prefetch_threads())
+        with (
+            patch("xtuner.v1.rl.model_utils.build_frozen_model_shell", return_value=shell),
+            patch("xtuner.v1.rl.model_utils.prepare_frozen_model", return_value=(shell, object())),
+            patch("xtuner.v1.rl.model_utils._snapshot_process_groups", side_effect=[(), (group,)]),
+            patch("xtuner.v1.rl.model_utils._destroy_process_groups") as destroy,
+        ):
+            pool.prefetch(0)
+            pool.finish_prefetch()
+            destroy.assert_called_once_with([group])
+            pool.release_all()
+
+        self.assertEqual(len(prefetch_threads()), threads_before)
+
+    def test_prefetch_different_index_while_pending_fails_fast(self) -> None:
+        # 行为:已有待消费预取时再预取另一槽位立即报错;消费顺序错配也会显式报错。
+        pool = ModelResidencyPool(
+            [_make_residency_entry("first"), _make_residency_entry("second")],
+            device="cpu",
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+            prefetch_fn=lambda entry: object(),
+        )
+        pool.prefetch(0)
+        with self.assertRaisesRegex(RuntimeError, "Cannot prefetch model 1 while model 0"):
+            pool.prefetch(1)
+        with self.assertRaisesRegex(RuntimeError, "prefetch order mismatch: expected 0, got 1"):
+            pool.with_model(1, lambda teacher: None, TrainTeacherTimings())
+        pool.finish_prefetch()
+
+    def test_with_model_prefetch_next_runs_after_onload_and_outside_compute(self) -> None:
+        # 行为:prefetch_next 在 onload 计时结束后、compute 计时开始前调度,
+        # 不污染 timings.compute。
+        order: list[tuple[str, int, int]] = []
+        timings = TrainTeacherTimings()
+        perf_counter = MagicMock(side_effect=[1.0, 2.0, 3.0, 5.0, 6.0, 9.0])
+        pool = ModelResidencyPool(
+            [_make_residency_entry("first"), _make_residency_entry("second")],
+            device="cpu",
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+            prefetch_fn=lambda entry: object(),
+        )
+        original_prefetch = pool.prefetch
+
+        def spy_prefetch(index: int) -> None:
+            order.append(("prefetch", index, perf_counter.call_count))
+            original_prefetch(index)
+
+        pool.prefetch = spy_prefetch
+        with patch("xtuner.v1.rl.model_utils.time.perf_counter", perf_counter):
+            pool.with_model(
+                0,
+                lambda teacher: order.append(("callback", -1, perf_counter.call_count)),
+                timings,
+                prefetch_next=1,
+            )
+        pool.finish_prefetch()
+
+        self.assertEqual(order, [("prefetch", 1, 1), ("callback", -1, 3)])
+        self.assertEqual((timings.onload, timings.compute, timings.offload), (1.0, 2.0, 3.0))
+
+    def test_with_model_accepts_omitted_timings(self) -> None:
+        # 行为:timings 可省略,with_model 仍执行并返回回调结果。
+        pool = ModelResidencyPool(
+            [_make_residency_entry(residency="cpu")],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+        )
+        self.assertEqual(pool.with_model(0, lambda teacher: "ok"), "ok")
+
+    def test_duplicate_entry_names_are_rejected(self) -> None:
+        # 行为:重复的 entry name 在构造时 fail-fast,避免计时桶被静默合并。
+        with self.assertRaisesRegex(ValueError, "unique"):
+            ModelResidencyPool(
+                [_make_residency_entry("dup", residency="cpu"), _make_residency_entry("dup", residency="cpu")],
+                device="cpu",
+            )
+
+    def test_prefetch_result_is_consumed_by_model_factory(self) -> None:
+        # 行为:disk entry 的后台预取结果作为 prepared 交给 model_factory,且同一时刻只调度一个预取。
+        prepared = object()
+        received: list[Any] = []
+        submitted: list[ResidencyEntry] = []
+
+        def prefetch_fn(entry: ResidencyEntry) -> Any:
+            submitted.append(entry)
+            return prepared
+
+        def factory(entry: ResidencyEntry, device: torch.device, value: Any) -> _FakeResidentModel:
+            received.append(value)
+            return _FakeResidentModel()
+
+        pool = ModelResidencyPool(
+            [_make_residency_entry()],
+            device="cpu",
+            model_factory=factory,
+            prefetch_fn=prefetch_fn,
+        )
+        pool.prefetch(0)
+        pool.prefetch(0)
+        pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
+        pool.finish_prefetch()
+
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(received, [prepared])
+
+    def test_prefetch_failure_is_cleaned_up(self) -> None:
+        # 行为:预取线程异常在 with_model 处上抛;finish_prefetch 关闭线程池后仍可重新预取。
+        attempts = 0
+
+        def prefetch_fn(entry: ResidencyEntry) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("prefetch boom")
+            return "prepared"
+
+        pool = ModelResidencyPool(
+            [_make_residency_entry()],
+            device="cpu",
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+            prefetch_fn=prefetch_fn,
+        )
+        pool.prefetch(0)
+        with self.assertRaisesRegex(RuntimeError, "prefetch boom"):
+            pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
+        pool.finish_prefetch()
+
+        pool.prefetch(0)
+        pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
+        pool.finish_prefetch()
+        self.assertEqual(attempts, 2)
+
+    def test_prefetch_is_noop_for_cpu_and_disabled_entries(self) -> None:
+        # 行为:只有启用预取的 disk entry 才会调度后台准备。
+        submitted: list[ResidencyEntry] = []
+
+        def prefetch_fn(entry: ResidencyEntry) -> Any:
+            submitted.append(entry)
+            return None
+
+        cpu_pool = ModelResidencyPool(
+            [_make_residency_entry(residency="cpu")],
+            device="cpu",
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+            prefetch_fn=prefetch_fn,
+        )
+        cpu_pool.prefetch(0)
+        cpu_pool.finish_prefetch()
+
+        disabled_pool = ModelResidencyPool(
+            [_make_residency_entry()],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+            prefetch_fn=prefetch_fn,
+        )
+        disabled_pool.prefetch(0)
+        disabled_pool.finish_prefetch()
+
+        self.assertEqual(submitted, [])
+
+    def test_disk_build_releases_only_its_own_process_groups(self) -> None:
+        # 行为:disk 构建时新建的进程组在模型释放时按创建顺序销毁,既有进程组不受影响。
+        existing_group = object()
+        teacher_group = object()
+        pool = ModelResidencyPool(
+            [_make_residency_entry()],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+        )
 
         with (
             patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model_shell",
-                return_value=model,
-            ) as build_shell,
-            patch("xtuner.v1.rl.distillation.train_teacher_manager.prepare_frozen_model") as prepare,
+                "xtuner.v1.rl.model_utils._snapshot_process_groups",
+                side_effect=[(existing_group,), (existing_group, teacher_group)],
+            ),
+            patch("xtuner.v1.rl.model_utils._destroy_process_groups") as destroy,
         ):
-            manager._start_teacher_prefetch(0)
+            pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
 
-        build_shell.assert_called_once_with(teacher_config.model_cfg, None)
-        manager._prefetch_executor.submit.assert_called_once_with(prepare, model, teacher_config.model_path)
+        destroy.assert_called_once_with([teacher_group])
 
-    def test_fp8_scales_are_cached_and_reattached_across_onloads(self) -> None:
-        # 行为:首次 onload 快照 scale 到 CPU 缓存;wrapper 丢失 scale 后从缓存
-        # reattach,不重算 amax。
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._fp8_scale_cache = [None]
-        scale = torch.tensor([1.0])
-        weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=scale)
-        teacher = MagicMock(spec=BaseComposeModel)
-        teacher.language_model.parameters.return_value = [weight]
+    def test_prefetch_folds_materialize_process_groups_into_ownership(self) -> None:
+        # 行为:shell 与 materialize 创建的进程组并入同一 entry 所有权,回调期间不释放,
+        # 模型 drop 时按创建顺序统一释放。
+        shell_group = object()
+        fp8_group = object()
+        shell = MagicMock()
+        pool = ModelResidencyPool([_make_residency_entry()], device="cpu")
 
-        manager._onload_fp8_scales(teacher, 0)
-        cached_shape, cached_scale = manager._fp8_scale_cache[0][0]
-        self.assertEqual(cached_shape, (128, 128))
-        self.assertIsNot(cached_scale, scale)
-        self.assertTrue(torch.equal(cached_scale, scale))
+        with (
+            patch("xtuner.v1.rl.model_utils.build_frozen_model_shell", return_value=shell),
+            patch("xtuner.v1.rl.model_utils.prepare_frozen_model", return_value=(shell, object())),
+            patch(
+                "xtuner.v1.rl.model_utils.materialize_frozen_model",
+                return_value=_FakeResidentModel(),
+            ) as materialize,
+            patch(
+                "xtuner.v1.rl.model_utils._snapshot_process_groups",
+                side_effect=[(), (shell_group,), (shell_group,), (shell_group, fp8_group)],
+            ),
+            patch("xtuner.v1.rl.model_utils._destroy_process_groups") as destroy,
+        ):
+            pool.prefetch(0)
+            destroyed_during_forward: list[Any] = []
+            pool.with_model(
+                0,
+                lambda teacher: destroyed_during_forward.extend(destroy.call_args_list),
+                TrainTeacherTimings(),
+            )
+            pool.finish_prefetch()
 
-        # ``to_device`` recreates FP8 wrappers without the cached scales.
-        weight._precomputed_scale = None
-        with patch("xtuner.v1.rl.distillation.train_teacher_manager._precompute_float8_dynamic_scale") as recompute:
-            manager._onload_fp8_scales(teacher, 0)
-        recompute.assert_not_called()
-        self.assertTrue(torch.allclose(weight._precomputed_scale.cpu(), scale))
+        self.assertEqual(destroyed_during_forward, [])
+        materialize.assert_called_once()
+        destroy.assert_called_once_with([shell_group, fp8_group])
 
-    def test_fp8_scale_onload_recomputes_on_mismatched_weights(self) -> None:
-        # 行为:shape 或数量不匹配时放弃缓存,降级为一次完整的 amax 重算。
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._fp8_scale_cache = [None]
-        weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=torch.tensor([1.0]))
-        teacher = MagicMock(spec=BaseComposeModel)
-        teacher.language_model.parameters.return_value = [weight]
-        manager._onload_fp8_scales(teacher, 0)
-        self.assertIsNotNone(manager._fp8_scale_cache[0])
+    def test_prefetch_fallback_releases_process_groups_and_loads_directly(self) -> None:
+        # 行为:CPU materialization 不可用时释放预取期间创建的进程组,回退为同步构建。
+        shell_group = object()
+        fp8_group = object()
+        shell = MagicMock()
+        direct_model = _FakeResidentModel()
+        pool = ModelResidencyPool([_make_residency_entry()], device="cpu")
 
-        rebuilt = SimpleNamespace(shape=(256, 128), _precomputed_scale=None)
-        teacher.language_model.parameters.return_value = [rebuilt]
-        with patch("xtuner.v1.rl.distillation.train_teacher_manager._precompute_float8_dynamic_scale") as recompute:
-            manager._onload_fp8_scales(teacher, 0)
-        recompute.assert_called_once_with(teacher)
+        with (
+            patch("xtuner.v1.rl.model_utils.build_frozen_model_shell", return_value=shell),
+            patch("xtuner.v1.rl.model_utils.prepare_frozen_model", return_value=(shell, object())),
+            patch(
+                "xtuner.v1.rl.model_utils.materialize_frozen_model",
+                side_effect=NotImplementedError("CPU materialization is not supported"),
+            ),
+            patch("xtuner.v1.rl.model_utils.build_frozen_model", return_value=direct_model),
+            patch(
+                "xtuner.v1.rl.model_utils._snapshot_process_groups",
+                side_effect=[(), (shell_group,), (shell_group,), (shell_group, fp8_group), (), ()],
+            ),
+            patch("xtuner.v1.rl.model_utils._destroy_process_groups") as destroy,
+        ):
+            pool.prefetch(0)
+            seen: list[Any] = []
+            pool.with_model(0, seen.append, TrainTeacherTimings())
+            pool.finish_prefetch()
 
-        teacher.language_model.parameters.return_value = [weight, rebuilt]
-        with patch("xtuner.v1.rl.distillation.train_teacher_manager._precompute_float8_dynamic_scale") as recompute:
-            manager._onload_fp8_scales(teacher, 0)
-        recompute.assert_called_once_with(teacher)
+        self.assertEqual(seen, [direct_model])
+        self.assertEqual(destroy.call_args_list, [call([shell_group, fp8_group]), call([])])
 
-    def test_fp8_precompute_skipped_when_scale_cache_exists(self) -> None:
-        # 行为:已有 scale 缓存时,同步 build 与 prefetch materialize 两个出口
-        # 都跳过 amax 计算;首次构建(无缓存)则执行。
-        with self.subTest(path="sync_build"):
-            manager = self._make_disk_manager()
-            with (
-                patch(
-                    "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                    return_value=MagicMock(),
-                ) as build,
-                patch.object(manager, "_synchronize_device"),
-                patch.object(manager, "_empty_device_cache"),
-                patch.object(manager, "_onload_fp8_scales"),
-            ):
-                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                    pass
-                self.assertTrue(build.call_args.kwargs["precompute_fp8_scales"])
+    def test_offload_all_to_cpu_and_release_all(self) -> None:
+        # 行为:offload_all_to_cpu 把常驻模型退回 CPU;release_all 清空模型,后续使用重新构建。
+        built: list[_FakeResidentModel] = []
 
-                manager._fp8_scale_cache = [MagicMock()]
-                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                    pass
-                self.assertFalse(build.call_args.kwargs["precompute_fp8_scales"])
+        def factory(entry: ResidencyEntry, device: torch.device, prepared: Any) -> _FakeResidentModel:
+            model = _FakeResidentModel()
+            built.append(model)
+            return model
 
-        with self.subTest(path="prefetch_materialize"):
-            manager = self._make_disk_manager()
-            future: Future[tuple[MagicMock, MagicMock]] = Future()
-            future.set_result((MagicMock(), MagicMock()))
-            manager._prefetch_executor = MagicMock()
-            manager._prefetch_future = future
-            manager._prefetch_teacher_index = 0
-            manager._fp8_scale_cache = [MagicMock()]
+        pool = ModelResidencyPool(
+            [_make_residency_entry(residency="cpu")], device="cpu", enable_prefetch=False, model_factory=factory
+        )
+        pool.offload_all_to_cpu()
+        self.assertEqual(built[0].to_device_calls[-1], "cpu")
 
-            with (
-                patch("xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model") as build,
-                patch(
-                    "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                    return_value=MagicMock(),
-                ) as materialize,
-                patch.object(manager, "_synchronize_device"),
-                patch.object(manager, "_empty_device_cache"),
-                patch.object(manager, "_onload_fp8_scales"),
-            ):
-                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                    pass
-
-            build.assert_not_called()
-            self.assertFalse(materialize.call_args.kwargs["precompute_fp8_scales"])
+        pool.release_all()
+        pool.with_model(0, lambda teacher: None, TrainTeacherTimings())
+        self.assertEqual(len(built), 2)
+        self.assertEqual(pool.entries[0].name, "teacher")
 
     def test_lifecycle_timings_are_recorded_for_every_teacher(self) -> None:
         # 行为:onload/compute/offload 计时按 Teacher 名分桶并汇总。
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        manager._teacher_configs = [
-            SimpleNamespace(name="teacher", residency="cpu"),
-            SimpleNamespace(name="teacher", residency="cpu"),
-        ]
-        manager._teachers = [MagicMock(), MagicMock()]
+        pool = ModelResidencyPool(
+            [
+                _make_residency_entry("teacher_a", residency="cpu"),
+                _make_residency_entry("teacher_b", residency="cpu"),
+            ],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: _FakeResidentModel(),
+        )
         timings = TrainTeacherTimings()
 
         with (
             patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.time.perf_counter",
+                "xtuner.v1.rl.model_utils.time.perf_counter",
                 side_effect=[1.0, 2.0, 3.0, 5.0, 6.0, 9.0, 10.0, 14.0, 15.0, 20.0, 21.0, 27.0],
             ),
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_offload_to_cpu"),
+            patch("xtuner.v1.rl.model_utils._synchronize_device"),
         ):
-            with manager._teacher_on_device(0, timings, "teacher_a"):
-                pass
-            with manager._teacher_on_device(1, timings, "teacher_b"):
-                pass
+            pool.with_model(0, lambda teacher: None, timings)
+            pool.with_model(1, lambda teacher: None, timings)
 
         self.assertEqual(
             timings.to_dict(),
@@ -528,173 +829,80 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         )
         self.assertEqual((timings.compute, timings.onload, timings.offload), (7.0, 5.0, 9.0))
 
-    def test_disk_teacher_is_rebuilt_and_dropped_for_each_use(self) -> None:
-        # 行为:disk Teacher 每次使用时构建、用完即销毁,不常驻。
-        manager = self._make_disk_manager()
-        first_teacher = MagicMock()
-        second_teacher = MagicMock()
+    def test_fp8_scales_are_cached_and_reattached_across_onloads(self) -> None:
+        # 行为:首次 onload 快照 scale 到 CPU 缓存;wrapper 丢失 scale 后从缓存 reattach,不重算 amax。
+        scale = torch.tensor([1.0])
+        weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=scale)
+        teacher = _FakeComposeTeacher([weight])
+        pool = ModelResidencyPool(
+            [_make_residency_entry(residency="cpu")],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: teacher,
+        )
 
+        pool.with_model(0, lambda model: None, TrainTeacherTimings())
+        weight._precomputed_scale = None
+        with patch("xtuner.v1.rl.model_utils._precompute_float8_dynamic_scale") as recompute:
+            pool.with_model(0, lambda model: None, TrainTeacherTimings())
+
+        recompute.assert_not_called()
+        self.assertTrue(torch.allclose(weight._precomputed_scale.cpu(), scale))
+
+    def test_fp8_scale_onload_recomputes_on_mismatched_weights(self) -> None:
+        # 行为:shape 或数量不匹配时放弃缓存,降级为一次完整的 amax 重算。
+        weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=torch.tensor([1.0]))
+        teacher = _FakeComposeTeacher([weight])
+        pool = ModelResidencyPool(
+            [_make_residency_entry(residency="cpu")],
+            device="cpu",
+            enable_prefetch=False,
+            model_factory=lambda entry, device, prepared: teacher,
+        )
+
+        pool.with_model(0, lambda model: None, TrainTeacherTimings())
+        rebuilt = SimpleNamespace(shape=(256, 128), _precomputed_scale=None)
+        teacher.language_model = SimpleNamespace(parameters=lambda: [rebuilt])
+        with patch("xtuner.v1.rl.model_utils._precompute_float8_dynamic_scale") as recompute:
+            pool.with_model(0, lambda model: None, TrainTeacherTimings())
+        recompute.assert_called_once_with(teacher)
+
+        teacher.language_model = SimpleNamespace(parameters=lambda: [weight, rebuilt])
+        with patch("xtuner.v1.rl.model_utils._precompute_float8_dynamic_scale") as recompute:
+            pool.with_model(0, lambda model: None, TrainTeacherTimings())
+        recompute.assert_called_once_with(teacher)
+
+    def test_fp8_precompute_skipped_when_scale_cache_exists(self) -> None:
+        # 行为:已有 scale 缓存时,同步 disk build 与 prefetch materialize 都跳过 amax 计算;
+        # 首次构建(无缓存)则执行。
+        weight = SimpleNamespace(shape=(128, 128), _precomputed_scale=torch.tensor([1.0]))
+        teacher = _FakeComposeTeacher([weight])
+        pool = ModelResidencyPool([_make_residency_entry()], device="cpu", enable_prefetch=False)
+
+        with patch("xtuner.v1.rl.model_utils.build_frozen_model", return_value=teacher) as build:
+            pool.with_model(0, lambda model: None, TrainTeacherTimings())
+            self.assertTrue(build.call_args.kwargs["precompute_fp8_scales"])
+
+            pool.with_model(0, lambda model: None, TrainTeacherTimings())
+            self.assertFalse(build.call_args.kwargs["precompute_fp8_scales"])
+
+        prefetch_pool = ModelResidencyPool([_make_residency_entry()], device="cpu")
+        shell = MagicMock()
         with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                side_effect=[first_teacher, second_teacher],
-            ) as build,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache") as empty_cache,
+            patch("xtuner.v1.rl.model_utils.build_frozen_model", return_value=teacher),
+            patch("xtuner.v1.rl.model_utils.build_frozen_model_shell", return_value=shell),
+            patch("xtuner.v1.rl.model_utils.prepare_frozen_model", return_value=(shell, object())),
+            patch("xtuner.v1.rl.model_utils._snapshot_process_groups", return_value=()),
+            patch("xtuner.v1.rl.model_utils._destroy_process_groups"),
         ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher") as teacher:
-                self.assertIs(teacher, first_teacher)
-            self.assertIsNone(manager._teachers[0])
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher") as teacher:
-                self.assertIs(teacher, second_teacher)
-            self.assertIsNone(manager._teachers[0])
+            prefetch_pool.with_model(0, lambda model: None, TrainTeacherTimings())
 
-        self.assertEqual(build.call_count, 2)
-        self.assertEqual(empty_cache.call_count, 2)
-        first_teacher.to_device.assert_called_once()
-        second_teacher.to_device.assert_called_once()
+            with patch("xtuner.v1.rl.model_utils.materialize_frozen_model", return_value=teacher) as materialize:
+                prefetch_pool.prefetch(0)
+                prefetch_pool.with_model(0, lambda model: None, TrainTeacherTimings())
+                prefetch_pool.finish_prefetch()
 
-    def test_disk_teacher_destroys_only_process_groups_created_by_its_build(self) -> None:
-        # 行为:disk Teacher 释放时只销毁自己 build 期间新建的进程组。
-        manager = self._make_disk_manager()
-        existing_group = object()
-        teacher_group = object()
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                return_value=MagicMock(),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(existing_group,), (existing_group, teacher_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-
-        destroy.assert_called_once_with([teacher_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
-    def test_prefetch_take_folds_materialize_process_groups_into_ownership(self) -> None:
-        # 行为:prefetch materialize 期间新建的进程组并入 Teacher ownership,
-        # 保留创建顺序,不立即销毁。
-        manager = self._make_disk_manager()
-        prefetched_teacher = MagicMock()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        # shell-time ownership snapshot already recorded `shell_group`;
-        # materialize (FP8 handler/reduce mesh) registers `fp8_group` after it.
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                return_value=prefetched_teacher,
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIs(teacher, prefetched_teacher)
-        destroy.assert_not_called()
-        self.assertEqual(manager._teacher_process_groups[0], [shell_group, fp8_group])
-
-    def test_prefetch_fallback_releases_materialize_process_groups(self) -> None:
-        # 行为:prefetch 回退到同步加载时,shell 与 materialize 创建的进程组
-        # 一并按创建顺序释放。
-        manager = self._make_disk_manager()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                side_effect=NotImplementedError("CPU materialization is not supported for Float8 Teachers"),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIsNone(teacher)
-        destroy.assert_called_once_with([shell_group, fp8_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
-    def test_disk_teacher_consumes_cpu_prefetch_and_starts_next(self) -> None:
-        # 行为:onload 优先消费 prefetch future,并预取下一个 Teacher。
-        manager = self._make_disk_manager()
-        prefetched_teacher = MagicMock()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-
-        with (
-            patch("xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model") as build,
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                return_value=prefetched_teacher,
-            ),
-            patch.object(manager, "_start_teacher_prefetch") as start_prefetch,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-        ):
-            with manager._teacher_on_device(
-                0, TrainTeacherTimings(), "teacher", prefetch_next_teacher_index=1
-            ) as teacher:
-                self.assertIs(teacher, prefetched_teacher)
-                start_prefetch.assert_called_once_with(1)
-
-        build.assert_not_called()
-        prefetched_teacher.to_device.assert_called_once()
-        self.assertIsNone(manager._teachers[0])
-        self.assertIsNone(manager._prefetch_future)
-        self.assertIsNone(manager._prefetch_teacher_index)
-
-    def test_disk_teacher_is_dropped_when_compute_fails(self) -> None:
-        # 行为:Teacher 前向异常时 disk Teacher 被丢弃并回收设备缓存。
-        manager = self._make_disk_manager()
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                return_value=MagicMock(),
-            ),
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache") as empty_cache,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "forward failed"):
-                with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                    raise RuntimeError("forward failed")
-
-        self.assertIsNone(manager._teachers[0])
-        empty_cache.assert_called_once_with()
+        self.assertFalse(materialize.call_args.kwargs["precompute_fp8_scales"])
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
@@ -739,31 +947,31 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         teachers: list[Any],
         mode: str = "sampled_token",
         top_k: int | None = None,
-        residencies: list[str] | None = None,
     ) -> TrainTeacherManager:
-        manager = TrainTeacherManager.__new__(TrainTeacherManager)
-        residencies = residencies or ["cpu"] * len(teachers)
-        manager.target_config = TeacherTargetConfig(mode=mode, top_k=top_k)  # type: ignore[arg-type]
+        config = TrainTeacherManagerConfig(
+            teachers=[
+                TrainTeacherConfig(
+                    name=f"teacher_{i}",
+                    model_path=f"/m/{i}",
+                    model_cfg=Qwen3Dense4BConfig(),
+                )
+                for i in range(len(teachers))
+            ],
+            data_source_teacher_map={"math": "teacher_0"},
+            target_config=TeacherTargetConfig(mode=mode, top_k=top_k),
+            prefetch=False,
+        )
+        teachers_by_path = {f"/m/{i}": teacher for i, teacher in enumerate(teachers)}
+        with patch(
+            "xtuner.v1.rl.model_utils.build_frozen_model",
+            side_effect=lambda model_cfg, load_from, fsdp_cfg, **kwargs: teachers_by_path[str(load_from)],
+        ):
+            manager = TrainTeacherManager(config, chunk_size=None)
         manager.logprob_config = MagicMock()
         manager.logprob_config.build.side_effect = lambda data, **kwargs: SimpleNamespace(data=data, kwargs=kwargs)
         manager.topk_logprob_config = MagicMock() if mode == "topk" else None
         if manager.topk_logprob_config is not None:
             manager.topk_logprob_config.build.side_effect = lambda data: SimpleNamespace(data=data)
-        manager._teacher_configs = [
-            SimpleNamespace(
-                name=f"teacher_{i}", residency=residency, model_cfg=MagicMock(), model_path=f"/m/{i}", fsdp_cfg=None
-            )
-            for i, residency in enumerate(residencies)
-        ]
-        manager._teacher_names = [f"teacher_{i}" for i in range(len(teachers))]
-        manager._teacher_is_composed = [False] * len(teachers)
-        manager._teachers = list(teachers)
-        manager._teacher_process_groups = [[] for _ in teachers]
-        manager._fp8_scale_cache = [None for _ in teachers]
-        manager._prefetch_enabled = False
-        manager._prefetch_executor = None
-        manager._prefetch_future = None
-        manager._prefetch_teacher_index = None
         return manager
 
     def test_compute_teacher_outputs_grouped_scatters_sampled_and_topk(self) -> None:
@@ -833,9 +1041,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 with (
                     patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
                     patch.object(manager, "construct_teacher_seq_ctx", side_effect=lambda s, **_: s),
-                    patch.object(manager, "_onload_fp8_scales"),
-                    patch.object(manager, "_synchronize_device"),
-                    patch.object(manager, "_offload_to_cpu"),
                 ):
                     manager.compute_teacher_outputs_grouped(
                         teacher_packs,
@@ -956,9 +1161,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         patch.object(train_teacher_manager_module, "sp_gather", side_effect=fake_sp_gather),
                         patch.object(train_teacher_manager_module, "sp_split", side_effect=fake_sp_split),
                         patch.object(manager, "construct_teacher_seq_ctx", side_effect=lambda s, **_: s),
-                        patch.object(manager, "_onload_fp8_scales"),
-                        patch.object(manager, "_synchronize_device"),
-                        patch.object(manager, "_offload_to_cpu"),
                     ):
                         manager.compute_teacher_outputs_grouped(
                             teacher_packs,
@@ -1046,9 +1248,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 side_effect=lambda t, _m, split_dim=1, padding_value=0: t[:, :2],
             ),
             patch.object(manager, "construct_teacher_seq_ctx", side_effect=lambda s, **_: s),
-            patch.object(manager, "_onload_fp8_scales"),
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_offload_to_cpu"),
         ):
             manager.compute_teacher_outputs_grouped(
                 teacher_packs,
@@ -1267,9 +1466,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
                     patch.object(train_teacher_manager_module, "sp_gather", side_effect=fake_sp_gather),
                     patch.object(train_teacher_manager_module, "sp_split", side_effect=fake_sp_split),
-                    patch.object(manager, "_onload_fp8_scales"),
-                    patch.object(manager, "_synchronize_device"),
-                    patch.object(manager, "_offload_to_cpu"),
                 ):
                     manager.compute_teacher_outputs_for_batch(
                         batch=batch,
@@ -1460,9 +1656,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         with (
             patch.object(ray, "get", side_effect=fake_ray_get),
             patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
-            patch.object(manager, "_onload_fp8_scales"),
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_offload_to_cpu"),
         ):
             manager.compute_teacher_outputs_for_batch(
                 batch=batch,
@@ -1526,9 +1719,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         eager_manager._teacher_is_composed = [True, False]
         with (
             patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
-            patch.object(eager_manager, "_onload_fp8_scales"),
-            patch.object(eager_manager, "_synchronize_device"),
-            patch.object(eager_manager, "_offload_to_cpu"),
         ):
             eager_manager.compute_teacher_outputs_grouped(
                 eager_packs,
@@ -1581,7 +1771,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         self.assertEqual(manager._teacher_is_composed, [False, True, False])
 
         teacher_mock = MagicMock()
-        manager._teachers[0] = teacher_mock
         seq_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3]], dtype=torch.long),), device="cpu")
         seq_ctx.pixel_values = [ray.ObjectRef.from_random()]  # type: ignore[assignment]
         pack = TrainTeacherPack(
@@ -1602,10 +1791,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         with (
             patch.object(ray, "get") as mock_ray_get,
             patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
-            patch.object(manager, "_onload_fp8_scales"),
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_drop_teacher"),
-            patch.object(manager, "_collect_and_log_release"),
+            patch("xtuner.v1.rl.model_utils.build_frozen_model", return_value=teacher_mock),
         ):
             with self.assertRaisesRegex(ValueError, "Plain-text Teacher 'llm_only_vlm'"):
                 manager.compute_teacher_outputs_grouped(

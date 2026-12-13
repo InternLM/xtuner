@@ -1,41 +1,27 @@
 from __future__ import annotations
 
-import gc
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, cast
 
 import torch
 import torch.distributed as dist
-from torch.distributed._tensor import DTensor
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.loss import LogProbConfig, LogProbContext, TopKLogProbConfig, TopKLogProbContext
 from xtuner.v1.loss.utils import sp_gather, sp_split
-from xtuner.v1.model.base import BaseModel as XtunerBaseModel
-from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.rl.model_utils import (
     FrozenModel,
-    _precompute_float8_dynamic_scale,
-    build_frozen_model,
-    build_frozen_model_shell,
-    materialize_frozen_model,
-    prepare_frozen_model,
+    ModelResidencyPool,
+    ResidencyEntry,
+    TeacherTiming,
+    TrainTeacherTimings,
 )
-from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
+from xtuner.v1.utils import get_device
 
 from .config import TrainTeacherManagerConfig
-
-
-_DIST_WORLD: Any | None
-try:
-    from torch.distributed.distributed_c10d import _world as _DIST_WORLD
-except ImportError:  # pragma: no cover - depends on the installed PyTorch internals
-    _DIST_WORLD = None
 
 
 if TYPE_CHECKING:
@@ -43,54 +29,9 @@ if TYPE_CHECKING:
     from xtuner.v1.rl.trainer.train_batch import FullPack, TrainBatch
 
 
+__all__ = ["TeacherTiming", "TrainTeacherManager", "TrainTeacherPack", "TrainTeacherTimings"]
+
 DEVICE = get_device()
-DEVICE_MODULE = get_torch_device_module()
-logger = get_logger()
-
-
-def _registered_process_groups() -> tuple[Any, ...]:
-    """Return PyTorch's registered process groups behind one guarded private
-    seam."""
-    if not dist.is_available() or not dist.is_initialized():
-        return ()
-    pg_map = getattr(_DIST_WORLD, "pg_map", None)
-    if pg_map is None:
-        raise RuntimeError(
-            "Dynamic disk Teacher loading requires PyTorch's internal process-group registry, "
-            "but distributed_c10d._world.pg_map is unavailable in this PyTorch version."
-        )
-    return tuple(pg_map)
-
-
-@dataclass
-class TeacherTiming:
-    """Wall-clock seconds spent in one frozen Teacher lifecycle."""
-
-    compute: float = 0.0
-    onload: float = 0.0
-    offload: float = 0.0
-
-
-@dataclass
-class TrainTeacherTimings(TeacherTiming):
-    """Wall-clock seconds spent in each frozen Teacher lifecycle."""
-
-    by_teacher: dict[str, TeacherTiming] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, dict[str, float]]:
-        """Return per-Teacher lifecycle timings.
-
-        Returns:
-            dict[str, dict[str, float]]: Teacher names mapped to compute, onload, and offload seconds.
-        """
-        return {
-            teacher_name: {
-                "compute": timing.compute,
-                "onload": timing.onload,
-                "offload": timing.offload,
-            }
-            for teacher_name, timing in self.by_teacher.items()
-        }
 
 
 @dataclass
@@ -106,13 +47,14 @@ class TrainTeacherPack:
 class TrainTeacherManager:
     """Execute training-side Teachers in one TrainingWorker process.
 
-    The manager owns Teacher model construction, Teacher-grouped logical-pack execution, CPU/device residency, and
-    output scattering. The caller remains responsible for swapping the Actor and optimizer around the Teacher phase.
+    The manager owns Teacher grouping, logical-pack execution, and output scattering. Model construction,
+    residency, prefetch, FP8 scale caching, and process-group cleanup are delegated to ``ModelResidencyPool``.
+    The caller remains responsible for swapping the Actor and optimizer around the Teacher phase.
     """
 
     def __init__(self, config: TrainTeacherManagerConfig, *, chunk_size: int | None) -> None:
         self.target_config = config.target_config
-        mode = "chunk" if chunk_size is not None else "eager"
+        mode: Literal["eager", "chunk"] = "chunk" if chunk_size is not None else "eager"
         self.logprob_config = LogProbConfig(chunk_size=chunk_size, mode=mode)
         self.topk_logprob_config: TopKLogProbConfig | None = None
         if self.target_config.uses_topk_targets:
@@ -122,20 +64,21 @@ class TrainTeacherManager:
                 mode=mode,
             )
 
-        self._teacher_configs = config.teachers
-        self._prefetch_enabled = config.prefetch
-        self._teachers: list[FrozenModel | None] = []
-        for teacher_config in config.teachers:
-            if teacher_config.residency == "disk":
-                self._teachers.append(None)
-                continue
-            teacher = build_frozen_model(
-                teacher_config.model_cfg,
-                teacher_config.model_path,
-                teacher_config.fsdp_cfg,
-            )
-            self._teachers.append(teacher)
-
+        # 驻留、预取、FP8 scale 缓存与进程组所有权全部交给纯 ModelResidencyPool；
+        # manager 只保留样本分组、分块前向与输出 scatter。
+        self._pool = ModelResidencyPool(
+            [
+                ResidencyEntry(
+                    name=teacher_config.name,
+                    model_cfg=teacher_config.model_cfg,
+                    load_from=teacher_config.model_path,
+                    fsdp_cfg=teacher_config.fsdp_cfg,
+                    residency=teacher_config.residency,
+                )
+                for teacher_config in config.teachers
+            ],
+            enable_prefetch=config.prefetch,
+        )
         self._teacher_is_composed = [
             isinstance(teacher.model_cfg, BaseComposeConfig)
             and not getattr(teacher.model_cfg, "only_llm_forward", False)
@@ -144,124 +87,11 @@ class TrainTeacherManager:
         self._teacher_index_by_name = {
             teacher_config.name: teacher_index for teacher_index, teacher_config in enumerate(config.teachers)
         }
-        self._teacher_names = [teacher_config.name for teacher_config in config.teachers]
-        self._teacher_process_groups: list[list[Any]] = [[] for _ in config.teachers]
-        # Frozen Teacher weights never change, so their FP8 dynamic scales are
-        # constant across train steps. Cache them on CPU and reattach after
-        # every onload instead of redoing the full amax pass each step.
-        self._fp8_scale_cache: list[list[tuple[tuple[int, ...], torch.Tensor]] | None] = [
-            None for _ in config.teachers
-        ]
-        self._prefetch_executor: ThreadPoolExecutor | None = None
-        self._prefetch_future: Future[tuple[FrozenModel, Any]] | None = None
-        self._prefetch_teacher_index: int | None = None
 
     @property
     def teacher_count(self) -> int:
         """Return the number of configured training Teachers."""
-        return len(self._teacher_configs)
-
-    def _build_disk_teacher(self, teacher_index: int, device: torch.device | str) -> FrozenModel:
-        teacher_config = self._teacher_configs[teacher_index]
-        fsdp_cfg = teacher_config.fsdp_cfg
-        logger.info(f"[TrainTeacher] load start: teacher={teacher_config.name}, device={device}")
-        load_begin = time.monotonic()
-        process_groups_before = self._snapshot_process_groups()
-        try:
-            teacher = build_frozen_model(
-                teacher_config.model_cfg,
-                teacher_config.model_path,
-                fsdp_cfg,
-                target_device=device,
-                load_device=device,
-                # Skip the in-build amax pass when cached scales are available;
-                # ``_onload_fp8_scales`` reattaches them after this build.
-                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
-            )
-        except BaseException:
-            self._destroy_process_groups(self._new_process_groups(process_groups_before))
-            raise
-        self._record_process_groups(teacher_index, process_groups_before)
-        logger.info(
-            f"[TrainTeacher] load finished: teacher={teacher_config.name}, device={device}, "
-            f"elapsed={time.monotonic() - load_begin:.3f}s"
-        )
-        return teacher
-
-    def _start_teacher_prefetch(self, teacher_index: int) -> None:
-        """Prefetch one known-to-be-used disk Teacher."""
-        if not self._prefetch_enabled or self._prefetch_executor is None or self._prefetch_future is not None:
-            return
-        teacher_config = self._teacher_configs[teacher_index]
-        if teacher_config.residency != "disk":
-            return
-        self._prefetch_teacher_index = teacher_index
-        logger.info(f"[TrainTeacher] prefetch scheduled: teacher={self._teacher_names[teacher_index]}")
-        fsdp_cfg = teacher_config.fsdp_cfg
-        process_groups_before = self._snapshot_process_groups()
-        try:
-            model = build_frozen_model_shell(teacher_config.model_cfg, fsdp_cfg)
-        except BaseException:
-            self._destroy_process_groups(self._new_process_groups(process_groups_before))
-            raise
-        self._record_process_groups(teacher_index, process_groups_before)
-        self._prefetch_future = self._prefetch_executor.submit(prepare_frozen_model, model, teacher_config.model_path)
-
-    def _take_teacher_prefetch(self, teacher_index: int) -> FrozenModel | None:
-        if self._prefetch_future is None:
-            return None
-        if self._prefetch_teacher_index != teacher_index:
-            raise RuntimeError(
-                f"Teacher prefetch order mismatch: expected {self._prefetch_teacher_index}, got {teacher_index}"
-            )
-        future = self._prefetch_future
-        self._prefetch_future = None
-        self._prefetch_teacher_index = None
-        teacher_name = self._teacher_names[teacher_index]
-        wait_begin = time.monotonic()
-        groups_before_materialize = self._snapshot_process_groups()
-        teacher: FrozenModel | None = None
-        try:
-            model, prepared = future.result()
-            teacher = materialize_frozen_model(
-                model,
-                prepared,
-                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
-            )
-        except NotImplementedError:
-            logger.info(
-                f"[TrainTeacher] prefetch unavailable, falling back to GPU load: teacher={teacher_name}, "
-                f"wait={time.monotonic() - wait_begin:.3f}s"
-            )
-        finally:
-            # Fold process groups created by materialize (FP8 handler setup)
-            # into this teacher's ownership; release all of them when the
-            # prefetch failed or fell back.
-            self._teacher_process_groups[teacher_index].extend(self._new_process_groups(groups_before_materialize))
-            if teacher is None:
-                self._release_teacher_process_groups(teacher_index)
-        if teacher is None:
-            return None
-        logger.info(
-            f"[TrainTeacher] prefetch ready: teacher={teacher_name}, wait={time.monotonic() - wait_begin:.3f}s"
-        )
-        return teacher
-
-    def _finish_teacher_prefetch(self) -> None:
-        future = self._prefetch_future
-        teacher_index = self._prefetch_teacher_index
-        self._prefetch_future = None
-        self._prefetch_teacher_index = None
-        if future is not None:
-            try:
-                future.result()
-            except Exception:
-                pass
-            if teacher_index is not None:
-                self._release_teacher_process_groups(teacher_index)
-        if self._prefetch_executor is not None:
-            self._prefetch_executor.shutdown(wait=True)
-            self._prefetch_executor = None
+        return len(self._pool.entries)
 
     @torch.no_grad()
     def compute_teacher_outputs_for_batch(
@@ -421,60 +251,46 @@ class TrainTeacherManager:
 
         timings = TrainTeacherTimings()
         try:
-            if (
-                self._prefetch_enabled
-                and any(teacher_config.residency == "disk" for teacher_config in self._teacher_configs)
-                and active_teacher_indices
-            ):
-                self._prefetch_executor = ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix="train-teacher-prefetch",
-                )
-                self._start_teacher_prefetch(active_teacher_indices[0])
+            if active_teacher_indices:
+                self._pool.prefetch(active_teacher_indices[0])
 
             for active_pos, teacher_index in enumerate(active_teacher_indices):
-                teacher_name = self._teacher_names[teacher_index]
+                teacher_name = self._pool.entries[teacher_index].name
                 next_teacher_index = (
                     active_teacher_indices[active_pos + 1] if active_pos + 1 < len(active_teacher_indices) else None
                 )
                 teacher_local_packs = teacher_packs.get(teacher_index, [])
                 num_local_packs = active_pack_counts[teacher_index]
                 is_composed = self._teacher_is_composed[teacher_index]
-                teacher: FrozenModel | None = None
-                try:
-                    with self._teacher_on_device(
-                        teacher_index,
-                        timings,
-                        teacher_name,
-                        prefetch_next_teacher_index=next_teacher_index,
-                    ) as teacher:
-                        for local_pack_index in range(num_local_packs):
-                            pack_entry = (
-                                teacher_local_packs[local_pack_index]
-                                if local_pack_index < len(teacher_local_packs)
-                                else None
-                            )
-                            self._run_teacher_pack(
-                                teacher,
-                                pack_entry,
-                                teacher_name=teacher_name,
-                                is_composed=is_composed,
-                                uses_topk=uses_topk,
-                                sp_mesh=sp_mesh,
-                                sp_enabled=sp_enabled,
-                                pack_max_length=pack_max_length,
-                                output_buffers=output_buffers,
-                                sample_locations=sample_locations,
-                            )
-                finally:
-                    teacher = None
-                    if self._teacher_configs[teacher_index].residency == "disk":
-                        # This runs after the ``with`` statement has released
-                        # its caller-side Teacher reference.  Logging inside
-                        # _teacher_on_device() would sample memory too early.
-                        self._collect_and_log_release(teacher_name)
+
+                def _run_teacher_packs(teacher: FrozenModel) -> None:
+                    for local_pack_index in range(num_local_packs):
+                        pack_entry = (
+                            teacher_local_packs[local_pack_index]
+                            if local_pack_index < len(teacher_local_packs)
+                            else None
+                        )
+                        self._run_teacher_pack(
+                            teacher,
+                            pack_entry,
+                            teacher_name=teacher_name,
+                            is_composed=is_composed,
+                            uses_topk=uses_topk,
+                            sp_mesh=sp_mesh,
+                            sp_enabled=sp_enabled,
+                            pack_max_length=pack_max_length,
+                            output_buffers=output_buffers,
+                            sample_locations=sample_locations,
+                        )
+
+                self._pool.with_model(
+                    teacher_index,
+                    _run_teacher_packs,
+                    timings,
+                    prefetch_next=next_teacher_index,
+                )
         finally:
-            self._finish_teacher_prefetch()
+            self._pool.finish_prefetch()
             for original_pack_id, ctx in loss_ctx_by_pack.items():
                 loss_kwargs = cast(Any, ctx.loss_kwargs)
                 buffer = output_buffers[original_pack_id]
@@ -651,213 +467,14 @@ class TrainTeacherManager:
         return int(count.item())
 
     def offload_all_to_cpu(self) -> None:
-        for teacher_index, (teacher, teacher_config) in enumerate(zip(self._teachers, self._teacher_configs)):
-            if teacher is None:
-                continue
-            if teacher_config.residency == "disk":
-                self._drop_teacher(teacher_index)
-            else:
-                self._offload_to_cpu(teacher)
+        """Move every resident Teacher back to CPU."""
+        self._pool.offload_all_to_cpu()
 
     def offload_to_disk(self, teacher_name: str) -> None:
         """Drop a Teacher's weights so its next use reloads them from disk."""
         if teacher_name not in self._teacher_index_by_name:
             raise KeyError(f"Unknown training Teacher: {teacher_name!r}")
-        self._drop_teacher(self._teacher_index_by_name[teacher_name])
-
-    @staticmethod
-    def _empty_device_cache() -> None:
-        if hasattr(DEVICE_MODULE, "empty_cache"):
-            DEVICE_MODULE.empty_cache()
-
-    @staticmethod
-    def _offload_to_cpu(teacher: FrozenModel) -> None:
-        teacher.to_device("cpu")
-        TrainTeacherManager._empty_device_cache()
-
-    @staticmethod
-    def _synchronize_device() -> None:
-        if str(DEVICE) != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
-            DEVICE_MODULE.synchronize()
-
-    @staticmethod
-    def _snapshot_process_groups() -> tuple[Any, ...]:
-        """Return process groups registered in this worker, in creation
-        order."""
-        # PyTorch has no public process-group enumeration API. DeviceMesh uses
-        # this registry internally, so taking an identity snapshot around model
-        # construction lets disk Teachers release only the groups they own.
-        return _registered_process_groups()
-
-    def _new_process_groups(self, before: tuple[Any, ...]) -> list[Any]:
-        before_ids = {id(group) for group in before}
-        world_group = dist.group.WORLD if dist.is_available() and dist.is_initialized() else None
-        return [
-            group
-            for group in self._snapshot_process_groups()
-            if id(group) not in before_ids and group is not world_group
-        ]
-
-    def _record_process_groups(self, teacher_index: int, before: tuple[Any, ...]) -> None:
-        groups = self._new_process_groups(before)
-        if self._teacher_process_groups[teacher_index]:
-            self._destroy_process_groups(groups)
-            raise RuntimeError(f"Teacher {teacher_index} still owns process groups from a previous build")
-        self._teacher_process_groups[teacher_index] = groups
-
-    @staticmethod
-    def _destroy_process_groups(groups: list[Any]) -> None:
-        # Every rank builds and drops Teachers in the same order. Preserve the
-        # registry's creation order so NCCL communicators are destroyed in the
-        # same order on every rank.
-        for group in groups:
-            dist.destroy_process_group(group)
-
-    def _release_teacher_process_groups(self, teacher_index: int) -> None:
-        process_groups = self._teacher_process_groups[teacher_index]
-        self._teacher_process_groups[teacher_index] = []
-        self._destroy_process_groups(process_groups)
-
-    def _drop_teacher(self, teacher_index: int) -> None:
-        self._teachers[teacher_index] = None
-        self._synchronize_device()
-        self._release_teacher_process_groups(teacher_index)
-        self._empty_device_cache()
-
-    def _onload_fp8_scales(self, teacher: FrozenModel, teacher_index: int) -> None:
-        # ``parameters()`` follows module registration order, which stays
-        # stable across ``to_device`` round-trips, so cache indices line up.
-        if not isinstance(teacher, (BaseComposeModel, XtunerBaseModel)):
-            return
-        target = teacher.language_model if isinstance(teacher, BaseComposeModel) else teacher
-        tensors = []
-        for param in target.parameters():
-            tensor = param._local_tensor if isinstance(param, DTensor) else param
-            if hasattr(tensor, "_precomputed_scale"):
-                tensors.append(tensor)
-        if not tensors:
-            return
-        if all(tensor._precomputed_scale is not None for tensor in tensors):
-            # Freshly built Teachers already carry scales from the build path:
-            # snapshot them into the cache if not cached yet.
-            if self._fp8_scale_cache[teacher_index] is None:
-                self._fp8_scale_cache[teacher_index] = [
-                    (tuple(tensor.shape), tensor._precomputed_scale.detach().to("cpu", copy=True))
-                    for tensor in tensors
-                ]
-            return
-        cached = self._fp8_scale_cache[teacher_index]
-        if (
-            cached is not None
-            and len(cached) == len(tensors)
-            and all(tuple(tensor.shape) == shape for tensor, (shape, _) in zip(tensors, cached, strict=True))
-        ):
-            for tensor, (_, scale) in zip(tensors, cached, strict=True):
-                tensor._precomputed_scale = scale.to(DEVICE)
-            return
-        # Should not happen in normal flows (either the build path computed the
-        # scales or a valid cache serves them); this is a safety fallback, so
-        # log loudly whenever the amax pass has to run here.
-        logger.warning(
-            f"[TrainTeacher] FP8 scale cache miss, recomputing amax: teacher={self._teacher_names[teacher_index]}"
-        )
-        _precompute_float8_dynamic_scale(teacher)
-        if all(tensor._precomputed_scale is not None for tensor in tensors):
-            self._fp8_scale_cache[teacher_index] = [
-                (tuple(tensor.shape), tensor._precomputed_scale.detach().to("cpu", copy=True)) for tensor in tensors
-            ]
-
-    def _collect_and_log_release(self, teacher_name: str) -> None:
-        gc.collect()
-        self._empty_device_cache()
-        if str(DEVICE) != "cpu":
-            logger.info(
-                f"[TrainTeacher] released: teacher={teacher_name}, "
-                f"allocated={DEVICE_MODULE.memory_allocated() / 1024**3:.2f}GB, "
-                f"reserved={DEVICE_MODULE.memory_reserved() / 1024**3:.2f}GB"
-            )
-            if DEVICE == "cuda":
-                device = torch.cuda.current_device()
-                free, total = torch.cuda.mem_get_info(device)
-                logger.info(
-                    f"[GPU memory] event=teacher released, teacher={teacher_name}, device=cuda:{device}, "
-                    f"free={free / 1024**3:.2f}GiB, total={total / 1024**3:.2f}GiB, "
-                    f"used={(total - free) / 1024**3:.2f}GiB"
-                )
-
-    @contextmanager
-    def _teacher_on_device(
-        self,
-        teacher_index: int,
-        timings: TrainTeacherTimings,
-        teacher_name: str | None = None,
-        prefetch_next_teacher_index: int | None = None,
-    ) -> Iterator[FrozenModel]:
-        teacher_config = self._teacher_configs[teacher_index]
-        teacher_timing = (
-            timings.by_teacher.setdefault(teacher_name, TeacherTiming()) if teacher_name is not None else None
-        )
-
-        onload_begin = time.perf_counter()
-        teacher = self._teachers[teacher_index]
-        if teacher is None and teacher_config.residency == "disk":
-            teacher = self._take_teacher_prefetch(teacher_index)
-            if teacher is None:
-                teacher = self._build_disk_teacher(teacher_index, DEVICE)
-        elif teacher is None:
-            teacher = build_frozen_model(
-                teacher_config.model_cfg,
-                teacher_config.model_path,
-                teacher_config.fsdp_cfg,
-                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
-            )
-        if teacher is None:
-            raise RuntimeError(f"Failed to materialize Teacher {teacher_config.name!r}")
-        self._teachers[teacher_index] = teacher
-        h2d_begin = time.monotonic()
-        teacher.to_device(DEVICE)
-        # ``to_device`` recreates FP8 parameter wrappers without the cached
-        # dynamic scales. The Teacher is frozen, so reattach the scales cached
-        # from the first onload instead of recomputing them every step.
-        self._onload_fp8_scales(teacher, teacher_index)
-        h2d_elapsed = time.monotonic() - h2d_begin
-        # The grouped caller passes the next *active* Teacher explicitly.
-        # Do not fall back to ``teacher_index + 1``: a configured Teacher may
-        # have no samples in this batch and must not be prefetched.
-        if teacher_config.residency == "disk" and prefetch_next_teacher_index is not None:
-            self._start_teacher_prefetch(prefetch_next_teacher_index)
-        onload_elapsed = time.perf_counter() - onload_begin
-        timings.onload += onload_elapsed
-        if teacher_timing is not None:
-            teacher_timing.onload += onload_elapsed
-
-        compute_begin = time.perf_counter()
-        try:
-            yield teacher
-            self._synchronize_device()
-        finally:
-            compute_elapsed = time.perf_counter() - compute_begin
-            timings.compute += compute_elapsed
-            if teacher_timing is not None:
-                teacher_timing.compute += compute_elapsed
-            offload_begin = time.perf_counter()
-            if teacher_config.residency == "disk":
-                self._drop_teacher(teacher_index)
-                # Clear the context-manager's local Teacher reference.  The
-                # caller performs GC after the ``with`` statement so its
-                # context-manager target has also been released.
-                teacher = None
-            else:
-                self._offload_to_cpu(teacher)
-            offload_elapsed = time.perf_counter() - offload_begin
-            timings.offload += offload_elapsed
-            if teacher_timing is not None:
-                teacher_timing.offload += offload_elapsed
-            logger.info(
-                f"[TrainTeacher] lifecycle: teacher={teacher_config.name}, residency={teacher_config.residency}, "
-                f"onload={onload_elapsed:.3f}s, h2d={h2d_elapsed:.3f}s, compute={compute_elapsed:.3f}s, "
-                f"offload={offload_elapsed:.3f}s"
-            )
+        self._pool.drop(self._teacher_index_by_name[teacher_name])
 
     @staticmethod
     def construct_teacher_seq_ctx(seq_ctx: SequenceContext, *, is_composed: bool) -> SequenceContext:
