@@ -3,6 +3,7 @@
 TestProcessTreeDaemonRetention:
     test_default_reap_kills_detached_daemon_after_clean_exit
     test_opt_out_preserves_daemons_after_clean_exit
+    test_opt_out_reaps_on_nonzero_exit
     test_opt_out_still_reaps_detached_tool_on_agent_timeout
     test_opt_out_still_reaps_detached_tool_on_idle_timeout
     test_opt_out_still_reaps_detached_tool_on_external_cancel
@@ -38,6 +39,8 @@ Path("harness.pid").write_text(str(os.getpid()))
 Path("same_pgid.pid").write_text(str(same_pgid.pid))
 Path("setsid.pid").write_text(str(setsid.pid))
 Path("stdin-target").write_text(os.readlink("/proc/self/fd/0"))
+if MODE == "nonzero":
+    sys.exit(1)
 if MODE == "timeout":
     time.sleep(60)
 else:
@@ -163,6 +166,15 @@ class TestProcessTreeDaemonRetention:
             assert _alive(tmp_path, "setsid.pid")
 
         asyncio.run(scenario())
+
+    def test_opt_out_reaps_on_nonzero_exit(self, tmp_path, isolated_worker_python):
+        # CLI 非零退出时即使启用服务保留，也不应遗留本组或脱离会话的进程。
+        binary = _fake_cli(tmp_path, "nonzero")
+        req = _request(tmp_path, binary, reap_descendants=False, agent_seconds=10)
+        outcome = asyncio.run(_run_worker(tmp_path, isolated_worker_python, req))
+        assert isinstance(outcome, Failure) and outcome.code == "HARNESS_EXIT", outcome
+        assert not _alive(tmp_path, "setsid.pid")
+        assert not _alive(tmp_path, "same_pgid.pid")
 
     def test_opt_out_still_reaps_detached_tool_on_agent_timeout(self, tmp_path, isolated_worker_python):
         # 显式 False 遇 AGENT_TIMEOUT：subreaper 已收养全部后代，同组与 setsid 工具 0 残留。
