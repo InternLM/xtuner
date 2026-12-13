@@ -577,14 +577,14 @@ class TestAnthropicOutputConfigEffort(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(nodes)
 
     def test_render_options_only_add_present_non_empty_effort(self):
-        # 只有 output_config.effort 是非空字符串才映射 reasoning_effort；空值与其他格式保持原语义。
+        # 显式关闭 thinking 时忽略 effort；其余请求只映射非空字符串。
         self.assertEqual(session_server_module.resolve_render_options({}, session_server_module.FMT_ANTHROPIC), {})
         self.assertEqual(
             session_server_module.resolve_render_options(
                 {"thinking": {"type": "disabled"}, "output_config": {"effort": "max"}},
                 session_server_module.FMT_ANTHROPIC,
             ),
-            {"enable_thinking": False, "reasoning_effort": "max"},
+            {"enable_thinking": False},
         )
         for output_config in ({"effort": ""}, {"effort": None}, "max"):
             with self.subTest(output_config=output_config):

@@ -56,8 +56,8 @@ async def run_process_tree(
             # 已拿到启动或等待的原错误，仍须收回本 worker 名下的子工具。
             return_code, run_error = None, exc
         finally:
-            # 仅正常退出且显式保留时跳过收割；异常收尾必须走完整进程树回收。
-            should_reap = reap_descendants or run_error is not None or return_code is None
+            # 仅拿到零退出码且显式保留时跳过收割；异常收尾必须走完整进程树回收。
+            should_reap = reap_descendants or run_error is not None or return_code != 0
             stop_error, wait_cancel = await cleanup_process_tree(exit_wait, should_reap)
     return resolve_result_process_tree(return_code, run_error, stop_error, wait_cancel, stdout_log, stderr_log)
 
