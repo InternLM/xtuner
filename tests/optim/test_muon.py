@@ -10,6 +10,8 @@
                           model must match a single-process reference for every
                           parameter, covering all four communication strategies
                           (all_to_all, agrs, local, subgroup_allgather).
+4. TestMuonConfigBackend — CPU optimizer construction.
+    test_muon_nesterov_build                 默认开启或显式关闭 Nesterov 时，各参数组继承配置
 """
 
 import copy
@@ -361,6 +363,17 @@ def test_muon_clip_grad_mode_defaults_to_adamw_only():
 
 
 class TestMuonConfigBackend:
+    """Muon 配置到优化器的参数传递。"""
+
+    def test_muon_nesterov_build(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 默认开启 Nesterov，显式关闭时优化器默认值和各参数组应一起切换。
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        model = ToyMoEModelConfig(compile_cfg=False, n_routed_experts=1).build()
+        for config, expected in ((MuonConfig(), True), (MuonConfig(nesterov=False), False)):
+            optimizer = config.build(model)
+            assert optimizer.defaults["nesterov"] is expected
+            assert all(group["nesterov"] is expected for group in optimizer.param_groups)
+
     def test_muon_use_triton_defaults_to_false(self) -> None:
         assert MuonConfig().use_triton is False
 

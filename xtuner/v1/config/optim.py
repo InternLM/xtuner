@@ -92,6 +92,7 @@ class MuonConfig(OptimConfig):
         default=None, ge=0
     )
     momentum: Annotated[float, Parameter(help="Momentum coefficients for Muon optimizer")] = 0.95
+    nesterov: Annotated[bool, Parameter(help="Use Nesterov momentum for Muon updates")] = True
     betas: Annotated[Tuple[float, float], Parameter(help="Beta coefficients for AdamW optimizer")] = (0.9, 0.95)
     eps: Annotated[float, Parameter(help="Epsilon value for numerical stability in Muon optimizer")] = 1e-8
     adjust_lr: Annotated[
@@ -280,7 +281,7 @@ class MuonConfig(OptimConfig):
             mu=self.momentum,
             betas=self.betas,
             weight_decay=self.weight_decay,
-            nesterov=True,
+            nesterov=self.nesterov,
             flatten=True,
             adjust_lr=self.adjust_lr,
             use_triton=self.use_triton,
