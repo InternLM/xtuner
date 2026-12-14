@@ -24,7 +24,7 @@ flowchart LR
 | -------------------------------- | ------------------------------------------------------------------------------- |
 | `need_visual`                    | 组合模型且 `only_llm_forward=False` 时为 True；False 会清空像素、网格与模态标记 |
 | `need_routed_experts`            | 仅 MoE Actor/Ref 需要；Critic 与 Teacher 丢弃                                   |
-| `offload_rollout_routed_experts` | 必须在 `.to(device)` 之前写入，否则 MoE 路由表会被误拷到显存                    |
+| `offload_rollout_routed_experts` | 本地 `1/sp_size` 路由分片留在 CPU（False 时在 SP 切分后只搬运该分片上卡）       |
 | `strip_mm_token_type_ids`        | 解析视觉后丢弃模态标记，适配不接收该字段的混合配方                              |
 | `position_layout`                | 真实 pack 与 dummy pack 统一使用的 `2d` / `mrope_3d` 位置布局                   |
 | `loss_keys`                      | 消费方额外读取的 loss 字段；batch 未启用的可选字段在空 pack 中保持 `None`       |
@@ -54,6 +54,8 @@ Rollout Teacher 与 Train Teacher 共用 `TrainSample.teacher_targets` 一个槽
 - **position_layout 双向一致**：`from_model_cfg` 对 `only_llm_forward=True` 组合模型与无 MRoPE 的纯文本 `TransformerConfig` 强制 `2d`；`_materialize_pack` 对 `2d` 角色的 3D `position_ids` 用 `copy(position_ids=None)` 重建标准 2D packed 位置，真实 pack 与 dummy pack 永不出现维度分叉。
 - **混合多模态/纯文本 pack**：`need_visual and not strip_mm_token_type_ids` 时，只要 pack 内任一样本带 `mm_token_type_ids`，纯文本样本与 padding 段补 `TEXT_MODALITY_ID=0`。
 - **SP 往返**：`SequenceContext.split()` 记录 `_global_seq_len`；`sp_mesh is None` 或 `size() <= 1` 时是零克隆、零同步的 no-op。`gather_sequence()` 自动 all-gather、裁掉 SP padding，并在结果短于 `global_seq_len` 时直接报错；业务层禁止手写 `sp_gather` 与手工截断。
+- **路由专家 SP 预分片**：`rollout_routed_experts` 不参与 `SequenceContext.to()` / `split()`；`_materialize_pack()` 与 `make_dummy_pack()` 在 `split(sp_mesh)` 之后直接读取 `global_seq_len` / `shard_start` / 本地 `input_ids` 宽度，只分配并挂回本地 `1/sp_size` 分片（256K GLM-5.3 pack 在 `sp_size=16` 下 11.25 MiB，而非 180 MiB），`offload=False` 时也只搬运该分片；`sequence_context.py` 不得引入半切分标志。
+- **对称校验与确定性 padding**：单 pack 批量 `ray.get` 后在区间裁剪前校验越界 expert id（`uint8` / `uint16` 免扫表），坏值落在任何 rank 区间都会让全 SP 组对称报错、不触发 NCCL 死锁；pack padding 与 dummy padding 按全局位置 `(g*K + l + k) % E` 周期平铺，零全局 CPU RNG 扰动、逐比特 SP 等价，SP 对齐尾仍补 0。
 - **Loss 构建**：`loss_cfg.build(pack.loss_fields, like=pack.seq_ctx)`；先 CPU `sp_split` 再 `.to(device)`，避免全长目标张量先在 GPU 形成尖峰。外部 `BaseLossConfig` 子类若覆写 `build()`，必须接受关键字参数 `*, like=None`（或 `**kwargs`）。
 - **`compute_rollout_is` 实参**：传 `(seq_ctx.sp_mesh, seq_ctx.seq_lens_q)`，绝不传 `input_ids`。
 

@@ -10,6 +10,7 @@ Covered behavior:
     - test_require_teacher_targets_fails_fast: 仅有 teacher_indices 而无实际目标时报错
     - test_empty_pack_optional_loss_keys_follow_batch: 空 pack 可选字段严格跟随 batch 启用状态
     - test_2d_spec_rebuilds_3d_real_packs_and_dummy: 2D 角色的真实 pack 与 dummy pack 均降为 2D 位置
+    - test_sp_routed_experts_empty_and_real_pack_contract: SP>1 路由表行数等于本地宽度且无半切分标志
 - TestCompactTeacherTargets
     - test_from_dense_keeps_only_supervised_positions: 只存监督位且 token id 为 int32
     - test_set_teacher_targets_materializes_dense_pack_fields: 写回后经 iter_packs 展开为稠密 loss 字段
@@ -30,9 +31,12 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
+import ray
 import torch
 
+from xtuner.v1.data_proto import sequence_context as sequence_context_module
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, validate_rollout_group, validate_train_group
+from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult, _TaskRunner, take_train_batch
@@ -49,6 +53,33 @@ from xtuner.v1.rl.trainer.train_batch import (
     TrainBatch,
 )
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
+
+
+class _FakeSPMesh:
+    """Single-process stand-in for one rank of a one-dimension SP device mesh."""
+
+    def __init__(self, size: int, rank: int) -> None:
+        self._size = size
+        self._rank = rank
+
+    def size(self) -> int:
+        return self._size
+
+    def get_local_rank(self) -> int:
+        return self._rank
+
+
+def _fake_split_for_sequence_parallel(input, dim, sp_mesh, split_size=None):
+    """Replica of ``data_proto.utils.split_for_sequence_parallel`` without a process group."""
+    sp_size = sp_mesh.size()
+    if sp_size == 1:
+        return input
+    rank = sp_mesh.get_local_rank()
+    if split_size is None:
+        split_size = (input.size(dim) + sp_size - 1) // sp_size
+    start = min(rank * split_size, input.size(dim))
+    end = min(start + split_size, input.size(dim))
+    return input.narrow(dim, start, end - start).contiguous()
 
 
 def canonical_state(uid=1):
@@ -436,6 +467,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
         use_3d: bool = False,
         model_cfg: SimpleNamespace | None = None,
         pack_loss_keys: tuple[str, ...] = (),
+        has_routed_experts: bool = False,
     ) -> TrainBatch:
         return TrainBatch(
             states,
@@ -444,7 +476,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
                 "rollout_idx": 0,
                 "use_3d_position_ids": use_3d,
                 "pack_loss_keys": list(pack_loss_keys),
-                "has_routed_experts": False,
+                "has_routed_experts": has_routed_experts,
             },
             DistillationTrainerAdapter(None),
             pack_max_length=pack_max_length,
@@ -615,6 +647,48 @@ class TestPackSpecMaterialization(unittest.TestCase):
         mrope_spec = replace(plain_text_spec, position_layout="mrope_3d")
         (real,) = list(batch.iter_chunks([(0,)], mrope_spec))
         self.assertEqual(real.seq_ctx.position_ids.shape, (3, 1, 6))
+
+    def test_sp_routed_experts_empty_and_real_pack_contract(self):
+        # 行为：SP>1 下真实 pack 与空调度 pack 的路由表行数都等于本地 input_ids 宽度，
+        # offload 标记透传，且 SequenceContext 全程不带任何半切分标志。
+        routes = np.arange(16, dtype=np.uint16).reshape(4, 2, 2)
+        state = self._state()
+        state.routed_experts = ray.ObjectRef.from_random()
+        batch = self._batch(
+            [state],
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(n_routed_experts=8, num_hidden_layers=2, num_experts_per_tok=2),
+            has_routed_experts=True,
+        )
+
+        for offload in (False, True):
+            spec = PackSpec(
+                need_visual=False,
+                need_routed_experts=True,
+                offload_rollout_routed_experts=offload,
+                sp_mesh=_FakeSPMesh(4, 1),
+                device="cpu",
+            )
+            with (
+                patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routes]),
+                patch.object(
+                    sequence_context_module,
+                    "split_for_sequence_parallel",
+                    _fake_split_for_sequence_parallel,
+                ),
+            ):
+                real, empty = list(batch.iter_packs([(0,), ()], spec))
+
+            for pack in (real, empty):
+                self.assertIsNotNone(pack.seq_ctx.rollout_routed_experts)
+                self.assertEqual(pack.seq_ctx.rollout_routed_experts.size(0), pack.seq_ctx.input_ids.size(1))
+                self.assertEqual(pack.seq_ctx.rollout_routed_experts.size(0), 2)
+                self.assertIs(pack.seq_ctx.offload_rollout_routed_experts, offload)
+                self.assertFalse(hasattr(pack.seq_ctx, "_rollout_routed_experts_sharded"))
+
+        self.assertFalse(hasattr(SequenceContext, "_rollout_routed_experts_sharded"))
+        raw = batch.materialize((0,)).full_data["seq_ctx"].rollout_routed_experts
+        self.assertIs(raw[0], state.routed_experts)
 
 
 class TestCompactTeacherTargets(unittest.TestCase):

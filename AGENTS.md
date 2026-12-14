@@ -25,7 +25,7 @@
 
 RL 训练与 OPD 硬不变量：
 
-- `TrainBatch` 对外禁止夹带未解析的 `ray.ObjectRef`，消费方只通过 `PackSpec` 获取成品张量。
+- `TrainBatch` 对外禁止夹带未解析的 `ray.ObjectRef`，消费方只通过 `PackSpec` 获取成品张量；MoE `rollout_routed_experts` 由 `TrainBatch` 在 `split(sp_mesh)` 之后按本地 SP 区间直接预分片挂载，严禁在 `SequenceContext` 引入半切分标记。
 - 业务层禁止手写 `sp_split`/`sp_gather` 裁 pad，SP 往返只走 `SequenceContext.split()`/`gather_sequence()` 与 `LossConfig.build(..., like=seq_ctx)`（先 CPU 切分再上卡）。
 - 模型驻留与蒸馏：Teacher 生命周期只走 `ModelResidencyPool.with_model()` 回调，`disk` 模型必须在模型引用出栈后再 `gc.collect()`；禁止新增 `TrainTeacherManager.__new__` / `ModelResidencyPool.__new__` 单测。
 - 多 Teacher 前向须先 `all_reduce(MAX)` 对齐全局 chunk 数，0 命中 rank 仍跑架构匹配的分块 dummy pack 防死锁；Teacher 目标写回 CPU 只存 `int32` ID + 有效监督位，`top_k` 超过 `MAX_CACHED_TEACHER_TOP_K=256` 立即报错；纯 Top-K OPD 仅在 `requires_old_logprobs` 五门控全部证明旧策略 logprobs 未使用时才走零前向快路径。
