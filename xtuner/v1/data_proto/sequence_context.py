@@ -61,6 +61,7 @@ class SequenceContext:
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
     offload_rollout_routed_experts: bool
+    _rollout_routed_experts_sharded: bool
 
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
@@ -94,6 +95,7 @@ class SequenceContext:
         mm_token_type_ids: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         offload_rollout_routed_experts: bool = False,
+        rollout_routed_experts_sharded: bool = False,
         # SP shard metadata: private, accessed via properties below
         raw_input_ids: torch.LongTensor | None = None,
         raw_inputs_embeds: torch.FloatTensor | None = None,
@@ -135,6 +137,7 @@ class SequenceContext:
         self.mm_token_type_ids = mm_token_type_ids
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
+        self._rollout_routed_experts_sharded = rollout_routed_experts_sharded
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._shard_start = shard_start
@@ -282,15 +285,21 @@ class SequenceContext:
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
-            if self.rollout_routed_experts is not None:
-                assert isinstance(self.rollout_routed_experts, torch.Tensor), (
-                    f"rollout_routed_experts must be a tensor, but got {type(self.rollout_routed_experts)}"
+            sp_rollout_routed_experts = self.rollout_routed_experts
+            if sp_rollout_routed_experts is not None:
+                assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
+                    f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
                 )
-                pad_rollout_routed_experts = pad_to_multiple_of(self.rollout_routed_experts, 0, multiple_of, 0)
-                rollout_routed_experts = split_for_sequence_parallel(
-                    pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
-                )
-                self.rollout_routed_experts = rollout_routed_experts
+                if self._rollout_routed_experts_sharded:
+                    assert sp_rollout_routed_experts.size(0) == shard_size, (
+                        f"Pre-sharded rollout_routed_experts.size(0) {sp_rollout_routed_experts.size(0)} "
+                        f"!= SP shard_size {shard_size}"
+                    )
+                else:
+                    pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, multiple_of, 0)
+                    sp_rollout_routed_experts = split_for_sequence_parallel(
+                        pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
+                    )
 
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
@@ -312,8 +321,11 @@ class SequenceContext:
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=self.rollout_routed_experts,
+                rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
+                rollout_routed_experts_sharded=(
+                    sp_rollout_routed_experts is not None and (self._rollout_routed_experts_sharded or multiple_of > 1)
+                ),
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,
                 shard_size=shard_size,
@@ -354,6 +366,7 @@ class SequenceContext:
 
         for seq_ctx in sequence_context_list:
             assert seq_ctx.sequence_parallel_mesh is None
+            assert not seq_ctx._rollout_routed_experts_sharded
             if seq_ctx.input_ids is not None:
                 packed_input_ids.append(seq_ctx.input_ids)
             cu_seq_lens_q.append(
@@ -596,6 +609,10 @@ class SequenceContext:
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts
             ),
+            rollout_routed_experts_sharded=overrides.get(
+                "rollout_routed_experts_sharded",
+                self._rollout_routed_experts_sharded if "rollout_routed_experts" not in overrides else False,
+            ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
             shard_start=overrides.get("shard_start", self._shard_start),
@@ -704,6 +721,7 @@ class SequenceContext:
             "mm_token_type_ids": self.mm_token_type_ids,
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
+            "rollout_routed_experts_sharded": self._rollout_routed_experts_sharded,
         }
 
     @classmethod
