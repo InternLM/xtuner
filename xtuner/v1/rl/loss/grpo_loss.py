@@ -30,6 +30,8 @@ class GRPOLossConfig(BaseRLLossConfig):
     Args:
         policy_loss_cfg (dict[str, Any]): Configuration parameters for the main policy loss.
             Contains algorithm-specific parameters for policy optimization.
+        loss_reduction (str): Average over supervised tokens ("token", default) or
+            average per-trial means ("sample"). Trial lengths are measured before rollout IS.
         use_kl_loss (bool): Whether to include KL divergence penalty in the loss.
             When True, requires a reference model for KL computation. Defaults to False.
         kl_loss_coef (float): Coefficient for weighting the KL divergence penalty.
@@ -55,6 +57,8 @@ class GRPOLossConfig(BaseRLLossConfig):
             kl_loss_type="low_var_kl",
         )
     """
+
+    _supported_reductions = ("token", "sample")
 
     @property
     def loss_ctx_cls(self) -> type["GRPOLossContext"]:
@@ -101,6 +105,9 @@ class GRPOLossContext(BaseRLLossContext):
 
         loss_cfg = loss_ctx_list[0].loss_cfg
 
+        if loss_cfg.loss_reduction == "sample":
+            return GRPOLossContext._build_sample_mean_batches(loss_ctx_list)
+
         shifted_labels_list = [loss_ctx.loss_kwargs.shifted_labels for loss_ctx in loss_ctx_list]
 
         # Compute the denominator used in the global calibration of the loss
@@ -137,6 +144,33 @@ class GRPOLossContext(BaseRLLossContext):
             loss_kwargs.kl_loss_weight = kl_loss_weight
             loss_kwargs.global_grad_tokens = global_grad_tokens
         return loss_ctx_list
+
+    @staticmethod
+    def _build_sample_mean_batches(contexts: list["GRPOLossContext"]) -> list["GRPOLossContext"]:
+        cfg = contexts[0].loss_cfg
+        # 每条非空 Trial 的权重跨 pack、跨 rank 加起来为 1。IS 拒绝不改变这个分母。
+        weights = []
+        for ctx in contexts:
+            weight = ctx.loss_kwargs.loss_weight
+            assert weight is not None, "sample reduction requires pre-IS trial weights"
+            weights.append(weight)
+        denominator = cast(torch.Tensor, sum(weight.sum() for weight in weights))
+        if dist.is_initialized():
+            dist.all_reduce(denominator, op=dist.ReduceOp.SUM)
+        denominator.clamp_min_(1)  # 全空时所有权重均为零。
+
+        for ctx, weight in zip(contexts, weights, strict=True):
+            kwargs = ctx.loss_kwargs
+            assert kwargs.old_logprobs is not None, "old_logprobs can not be None"
+            ignored = kwargs.shifted_labels.eq(cfg.ignore_idx)
+            base = (weight / denominator).float().masked_fill_(ignored, 0)
+            kwargs.policy_loss_weight = base
+            if kwargs.is_weights is not None:
+                kwargs.policy_loss_weight = (base * kwargs.is_weights).masked_fill_(ignored, 0)
+            if cfg.use_kl_loss:
+                assert kwargs.ref_logprobs is not None, "ref_logprobs can not be None"
+                kwargs.kl_loss_weight = base * cfg.kl_loss_coef
+        return contexts
 
     def loss_fn(
         self,
