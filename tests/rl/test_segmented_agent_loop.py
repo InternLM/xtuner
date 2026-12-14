@@ -234,19 +234,21 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
 
             @ray.remote(num_cpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class Controller(RolloutController):
-                def __init__(self, model_worker, model_url):
+                def __init__(self, model_worker, model_url, model_server):
                     self.registry = RolloutWorkerRegistry(
                         rollout_topology=RolloutTopology(
                             (RolloutEngine((0,), "external-model", (RolloutServerProcess(0, (0,), (0,)),)),)
                         )
                     )
                     self.registry.register_started_servers(
-                        init_results=[RolloutWorkerInitResult(0, "external-model", model_url)],
+                        init_results=[
+                            RolloutWorkerInitResult(0, "external-model", model_url, session_server=model_server)
+                        ],
                         workers_by_rank=[model_worker],
                     )
                     self.proxy_manager = None
 
-            controller = Controller.remote(worker, url)
+            controller = Controller.remote(worker, url, server)
             try:
                 await controller.retire_route_sessions.remote([])
                 teacher_config = RolloutTeacherScorerConfig(
@@ -303,6 +305,8 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                     await loop._teacher_scorer.aclose()
                 for actor in [*actors, controller, worker]:
                     ray.kill(actor, no_restart=True)
+                # 清空单例 Store 的会话与废弃墓碑，避免后续用例复用固定 SID 时被历史 discard 拦截。
+                await get_store().release_all.remote()
     finally:
         clear_cpu_resource_manager()
 

@@ -695,7 +695,15 @@ def test_cleanup_cannot_mask_an_unsettled_original_model_request(
                     assert "MODEL_UNSETTLED" in outcome.detail
                 assert platform.deleted == {"sandbox-1"}
                 assert len((await server.request_status.remote())["active"]) == 1
-                assert error_record(caplog, "model/settle")["isolation"] == {"model_session": "unconfirmed"}
+                # 门控已退休但原请求仍在途，隔离状态是 retired_in_flight 而非控制面失联。
+                # 该降级来自返回值回执，没有原始异常堆栈，只校验结构化记录与唯一性。
+                (settlement_record,) = [
+                    record
+                    for record in caplog.records
+                    if getattr(record, "production_exception", {}).get("phase") == "model/settle"
+                ]
+                assert settlement_record.levelno == logging.ERROR
+                assert settlement_record.production_exception["isolation"] == {"model_session": "retired_in_flight"}
             finally:
                 release.set()
                 response = await pending

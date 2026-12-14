@@ -798,7 +798,7 @@ def _build_controller_double(
     )
     registry = RolloutWorkerRegistry(rollout_topology=topology)
     registry.register_started_servers(
-        init_results=(RolloutWorkerInitResult(0, "http://s0", "http://s0"),),
+        init_results=(RolloutWorkerInitResult(0, "http://s0", "http://s0", session_server=server),),
         workers_by_rank=(worker_actor,),
     )
     config: Any = SimpleNamespace(
@@ -892,7 +892,7 @@ def test_shutdown_aborts_active_agent_llm_request_without_draining_and_cleans_sa
             elapsed = time.monotonic() - t0
             assert elapsed < 3.0
 
-            assert events == ["get_server", "close_requests", "worker_pause_generation"]
+            assert events == ["close_requests", "worker_pause_generation"]
             assert cleanup_marker.exists(), "Sandbox DELETE cleanup must still run on fast shutdown"
             assert json.loads(cleanup_marker.read_text())["cleaned"] is True
 
@@ -929,7 +929,7 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
         close_requests=SimpleNamespace(remote=lambda: events.append("close_requests")),
         install_request_version=SimpleNamespace(remote=lambda epoch, step: events.append("install")),
         reopen_requests=SimpleNamespace(remote=lambda epoch: events.append("reopen")),
-        request_status=SimpleNamespace(remote=lambda: gate.snapshot()),
+        request_status=SimpleNamespace(remote=AsyncMock(side_effect=lambda: gate.snapshot())),
     )
     controller = _build_controller_double(events, server=server_double, settings=settings)
     controller._request_state.published_model_step = 0
@@ -941,6 +941,9 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
 
         return SimpleNamespace(remote=_call)
 
+    async def _gate_health_remote() -> None:
+        await controller.assert_request_gates_healthy()
+
     def _offload_remote() -> None:
         with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
             controller.offload()
@@ -948,7 +951,7 @@ def test_colocate_final_step_aborts_without_drain_and_allows_offload(tmp_path: P
     controller_proxy = SimpleNamespace(
         pause_generation=_sync_remote(controller.pause_generation),
         continue_generation=_sync_remote(controller.continue_generation),
-        assert_request_gates_healthy=_sync_remote(controller.assert_request_gates_healthy),
+        assert_request_gates_healthy=SimpleNamespace(remote=_gate_health_remote),
         abort_for_close=_sync_remote(controller.abort_for_close),
         offload=SimpleNamespace(remote=_offload_remote),
         shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),

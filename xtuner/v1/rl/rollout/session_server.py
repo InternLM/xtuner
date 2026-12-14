@@ -45,6 +45,7 @@ from .request_gate import (
     RequestLease,
     SessionRetiredError,
     SettlementReceipt,
+    SettlementStatus,
 )
 from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
@@ -1723,7 +1724,15 @@ class SessionServer:
             inject_request_id = terminal == "trace_committed"
 
         if session_error_msg:
-            get_logger().error(session_error_msg)
+            # 只有已被 Store 墓碑化的会话（晚到写入确定被拒）才降级；退休后仍在途的真实轨迹异常保持 ERROR。
+            discarded = (
+                lease is not None
+                and self.request_gate is not None
+                and self.request_gate.is_retired(lease.session_id)
+                and await self.store.is_discarded.remote(lease.session_id)
+            )
+            log = get_logger().warning if discarded else get_logger().error
+            log(session_error_msg)
 
         if is_stream:
             try:
@@ -2145,8 +2154,8 @@ class SessionServerActor:
     async def request_status(self) -> dict:
         return self._gate().snapshot()
 
-    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
-        await self._gate().finish_agent_session(session_id, timeout)
+    async def finish_agent_session(self, session_id: str, timeout: float) -> SettlementStatus:
+        return await self._gate().finish_agent_session(session_id, timeout)
 
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)

@@ -91,7 +91,8 @@ def controller_for(server, url):
     process = RolloutServerProcess(0, (0,), (0,))
     registry = RolloutWorkerRegistry(rollout_topology=RolloutTopology((RolloutEngine((0,), "unused", (process,)),)))
     registry.register_started_servers(
-        init_results=[RolloutWorkerInitResult(0, "external-model", url)], workers_by_rank=[worker]
+        init_results=[RolloutWorkerInitResult(0, "external-model", url, session_server=server)],
+        workers_by_rank=[worker],
     )
     # Provisioning GPUs belongs to the external model fixture; the actual
     # registry, controller method, server actor and trace store remain real.
@@ -561,7 +562,9 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
     asyncio.run(scenario())
 
 
-def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_tokenizer, tmp_path):
+@pytest.mark.parametrize("fail_fast", [False, True])
+def test_attempt_context_treats_a_hung_control_plane_as_a_hard_failure(cpu_ray_and_tokenizer, tmp_path, fail_fast):
+    # 外层 inner + rpc_grace 先到期说明控制面失联：第 3 层硬故障，无论 fail_fast 一律上抛。
     from mini_agent import ModelSettings, SequenceLimits
 
     from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TrialContext
@@ -580,10 +583,45 @@ def test_attempt_context_bounds_the_entire_model_settlement_rpc(cpu_ray_and_toke
             Budgets(request=0.02),
             ModelSettings("http://unused", "attempt", "test", {}, SequenceLimits(100, 100, 10)),
             actor,
+            fail_fast=fail_fast,
+        )
+        try:
+            with pytest.raises(RuntimeError, match="control-plane settlement RPC hung"):
+                await asyncio.wait_for(ctx.settle_session(rpc_grace=0.05), 0.5)
+        finally:
+            ray.kill(actor, no_restart=True)
+
+    asyncio.run(scenario())
+
+
+def test_legacy_finish_session_still_blocks_private_verification_on_an_unsettled_receipt(
+    cpu_ray_and_tokenizer, tmp_path
+):
+    # 既有 Trial 实现以异常作为私有验分许可；兼容入口须把未结清回执转为异常。
+    from mini_agent import ModelSettings, SequenceLimits
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TrialContext
+    from xtuner.v1.rl.rollout.request_gate import SettlementStatus
+
+    async def scenario():
+        @ray.remote(num_cpus=0, num_gpus=0)
+        class PendingOffloadControlPlane:
+            async def finish_agent_session(self, session_id, timeout):
+                return SettlementStatus("pending_offload", "MODEL_UNSETTLED: request awaits offload")
+
+        actor = PendingOffloadControlPlane.remote()
+        ctx = TrialContext(
+            TaskInput(("test", "settlement"), "settle", {}),
+            "attempt",
+            tmp_path,
+            Budgets(request=0.5),
+            ModelSettings("http://unused", "attempt", "test", {}, SequenceLimits(100, 100, 10)),
+            actor,
         )
         try:
             with pytest.raises(RuntimeError, match="MODEL_UNSETTLED"):
-                await asyncio.wait_for(ctx.finish_session(), 0.5)
+                await ctx.finish_session()
+            assert (await ctx.settle_session()).code == "MODEL_UNSETTLED"
         finally:
             ray.kill(actor, no_restart=True)
 
@@ -665,7 +703,8 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
                         rollout_topology=RolloutTopology((RolloutEngine((0,), "unused", (process,)),))
                     )
                     self.registry.register_started_servers(
-                        init_results=[RolloutWorkerInitResult(0, "external-model", url)], workers_by_rank=[worker]
+                        init_results=[RolloutWorkerInitResult(0, "external-model", url, session_server=server)],
+                        workers_by_rank=[worker],
                     )
                     self.proxy_manager = None
 

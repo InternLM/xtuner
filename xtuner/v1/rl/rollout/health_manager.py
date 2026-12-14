@@ -491,6 +491,8 @@ class RolloutHealthManager:
                     ],
                     timeout=ROLLOUT_RAY_GET_TIMEOUT,
                 )
+                # 重启后 SessionServer actor 已更换，注册表须持有新句柄再接收结算 RPC。
+                self._registry.refresh_session_servers(init_results)
                 logger.info(
                     "[recovery-test] reinit returned for rollout worker group "
                     f"ranks={group.ranks}, init_results=["

@@ -610,6 +610,10 @@ class RolloutTraceStore:
         """List all session ids currently stored in the actor."""
         return list(self.sessions.keys())
 
+    def is_discarded(self, session_id: str) -> bool:
+        """Whether late writes for this session are permanently discarded."""
+        return session_id in self._discarded_sessions
+
     def keys(self, session_id: str) -> List[str]:
         """Get all keys (i.e., strings) stored in a session's Trie.
 

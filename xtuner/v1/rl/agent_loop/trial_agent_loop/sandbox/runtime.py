@@ -81,7 +81,6 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     resolve_resources,
 )
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
-from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
 from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
 
 
@@ -1416,10 +1415,8 @@ class SandboxRuntime:
             return stopped
 
         # 已确认工具停止，再取得模型会话结算回执，才能放行私有验证材料。
-        try:
-            await self.ctx.finish_session()
-        except ModelSettlementError as exc:
-            return Failure("MODEL_UNSETTLED", "model/settle", str(exc))
+        if isinstance(unsettled := await self.ctx.settle_session(), Failure):
+            return unsettled
 
         snapshots = await self._snapshot_outputs(workspace, outputs)
         if isinstance(snapshots, Failure):

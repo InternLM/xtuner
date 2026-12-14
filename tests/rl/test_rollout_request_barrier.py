@@ -9,6 +9,7 @@ Bad Tests:
 - 不测试 SessionServer 内部的 RequestGate 状态机（见 test_request_gate.py）。
 """
 
+import asyncio
 import logging
 import unittest
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from unittest.mock import MagicMock, patch
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
+from xtuner.v1.rl.rollout.request_gate import RequestGatePoisonedError
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry
@@ -32,6 +34,16 @@ def _remote(value=None, calls=None, label=None):
     return _Remote()
 
 
+def _async_remote(value, calls=None, label=None):
+    class _AsyncRemote:
+        async def remote(self, *args, **kwargs):
+            if calls is not None:
+                calls.append((label, args))
+            return value
+
+    return _AsyncRemote()
+
+
 class _FakeSessionServer:
     def __init__(self, url, calls, *, status=None, outcome=True):
         self.url = url
@@ -41,7 +53,7 @@ class _FakeSessionServer:
         self.drain_requests = _remote({"pending_backend": {}}, calls, f"drain:{url}")
         self.install_request_version = _remote(None, calls, f"install:{url}")
         self.reopen_requests = _remote(None, calls, f"reopen:{url}")
-        self.request_status = _remote(self.status, calls, f"status:{url}")
+        self.request_status = _async_remote(self.status, calls, f"status:{url}")
 
 
 class _FakeWorker:
@@ -83,7 +95,7 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         registry = RolloutWorkerRegistry(rollout_topology=topology)
         registry.register_started_servers(
             init_results=tuple(
-                RolloutWorkerInitResult(rank, worker.session_url, worker.session_url)
+                RolloutWorkerInitResult(rank, worker.session_url, worker.session_url, session_server=worker.server)
                 for rank, worker in enumerate(workers)
             ),
             workers_by_rank=tuple(worker.actor for worker in workers),
@@ -140,7 +152,8 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
             controller.pause_generation()
 
         labels = [label for label, _ in calls]
-        self.assertEqual(labels[0], "get_server:http://s0")
+        # 会话入口句柄来自注册表缓存，不再向 Worker 默认组发 get_session_server RPC。
+        self.assertFalse(any(label.startswith("get_server:") for label in labels))
         self.assertEqual(
             [label for label in labels if label.startswith(("seal:", "drain:", "pause_backend:"))],
             [
@@ -154,9 +167,9 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         )
 
     def test_pause_rejects_entrypoint_without_session_server(self):
-        controller, calls, workers = self._build(worker_count=1)
-        # The single entrypoint lost its SessionServer.
-        workers[0].actor.get_session_server = _remote(None, calls, "get_server:missing")
+        controller, _, _ = self._build(worker_count=1)
+        # The single entrypoint lost its SessionServer after a restart.
+        controller.registry.refresh_session_servers([RolloutWorkerInitResult(0, "http://s0", "http://s0")])
 
         with (
             patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs),
@@ -253,17 +266,10 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
 
     def test_assert_healthy_reports_unsettled_requests(self):
         controller, _, workers = self._build(worker_count=2)
-        workers[0].actor.get_session_server = _remote(
-            _FakeSessionServer("http://s0", [], status={"failures": {"req": "unsettled"}}), [], None
-        )
-        workers[1].actor.get_session_server = _remote(
-            _FakeSessionServer("http://s1", [], status={"failures": {}}), [], None
-        )
-        with (
-            patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs),
-            self.assertRaisesRegex(RuntimeError, "Unsettled requests"),
-        ):
-            controller.assert_request_gates_healthy()
+        workers[0].server.request_status = _async_remote({"failures": {"req": "unsettled"}})
+        workers[1].server.request_status = _async_remote({"failures": {}})
+        with self.assertRaisesRegex(RequestGatePoisonedError, "Unsettled requests"):
+            asyncio.run(controller.assert_request_gates_healthy())
 
     def test_legacy_pause_and_continue_do_not_use_request_gates(self):
         controller, calls, _ = self._build(worker_count=1, pause_result=False, continue_result=False)
@@ -277,7 +283,7 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         self.assertIn("Abort request failed", logs.output[0])
         self.assertEqual([label for label, _ in calls], ["pause_backend:http://s0", "continue_backend:http://s0"])
         with self.assertRaisesRegex(RuntimeError, "not enabled"):
-            controller.assert_request_gates_healthy()
+            asyncio.run(controller.assert_request_gates_healthy())
 
     def test_continue_requires_model_step_and_accepts_initial_version_zero(self):
         controller, calls, _ = self._build(worker_count=1)

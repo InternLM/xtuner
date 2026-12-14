@@ -17,7 +17,6 @@ from typing_extensions import NotRequired, TypedDict
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.observability import observe_phase
-from xtuner.v1.rl.rollout.request_gate import SessionSettlementTimeoutError
 
 
 if TYPE_CHECKING:
@@ -188,21 +187,61 @@ class TrialContext:
     fail_fast: bool = False
     judger: RemoteJudger | None = None
 
-    @observe_phase("model/settle")
-    async def finish_session(self) -> None:
-        # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
+    @observe_phase("model/settle", failure=Failure)
+    async def settle_session(self, *, rpc_grace: float = 15.0) -> Failure | None:
+        """Settle this Attempt's model session and classify the receipt.
+
+        This is the only settlement adjudication point. Expected unsettled outcomes return a Failure; a hung or failed
+        control plane raises. The outer timeout stays `rpc_grace` above the inner budget so a healthy control plane
+        always answers first: only a control-plane hang reaches the outer timeout.
+
+        Args:
+            rpc_grace (float): Extra time granted to the control-plane RPC beyond the inner settlement budget.
+
+        Returns:
+            Failure | None: None when settled, otherwise the MODEL_UNSETTLED failure for this Attempt.
+        """
+        inner_budget = self.budgets.request
         try:
-            async with asyncio.timeout(self.budgets.request) as scope:
-                await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)
+            # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
+            async with asyncio.timeout(inner_budget + rpc_grace) as outer:
+                status = await self.rollout_ctl.finish_agent_session.remote(self.session_id, inner_budget)
         except Exception as exc:
             record_production_exception(
                 exc, phase="model/settle", ctx=self, isolation={"model_session": "unconfirmed"}
             )
-            if isinstance(exc, TimeoutError) and scope.expired():
-                raise SessionSettlementTimeoutError(
-                    f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out"
+            if isinstance(exc, TimeoutError) and outer.expired():
+                # 外层先响 = 控制面本身卡死或失联：第 3 层硬故障，无论 fail_fast 一律上抛。
+                raise RuntimeError(
+                    f"MODEL_UNSETTLED: control-plane settlement RPC hung for {self.session_id}"
                 ) from None
             raise
+
+        if status is None:
+            # 兼容旧版控制面回执：成功时返回 None。
+            return None
+        if status.is_settled:
+            return None
+        if status.state == "drain_timeout":
+            # 第 2 层（已确认退休隔离的异常）：先留档，再唯一依据 fail_fast 分流。
+            err = TimeoutError(status.detail)
+            record_production_exception(
+                err, phase="model/settle", ctx=self, isolation={"model_session": "retired_in_flight"}
+            )
+            if self.fail_fast:
+                raise err
+        # 第 1 层（pending_offload / gate_closed）或第 2 层长训降级统一返回 Failure。
+        return Failure("MODEL_UNSETTLED", "model/settle", status.detail)
+
+    async def finish_session(self) -> None:
+        """兼容既有 Trial 实现的判分前闸门：未结清回执一律升级为硬异常，阻止私有验分。
+
+        该入口会把 `pending_offload` / `gate_closed` / `drain_timeout` 全部转为 `RuntimeError`；在
+        `execute_trial` 内需要按分层容错返回 `Failure` 的 Trial 实现必须直接调用 `settle_session()`。
+        仅当调用方明确以异常中断当前运行时才使用本入口；跨仓适配由对应实验/MR 同步跟进。
+        """
+        if isinstance(unsettled := await self.settle_session(), Failure):
+            raise RuntimeError(unsettled.detail)
 
 
 @dataclass(frozen=True)
