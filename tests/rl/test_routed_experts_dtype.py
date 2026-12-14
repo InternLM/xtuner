@@ -8,6 +8,7 @@ import torch
 
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import _prepare_rollout_routed_experts_for_router
+from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.train_batch import (
     _rollout_routed_experts_storage_dtype,
     resolve_pack_refs,
@@ -42,11 +43,15 @@ def _fake_ref(tag: int) -> ray.ObjectRef:
     return ray.ObjectRef(tag.to_bytes(28, "little"))
 
 
-def _make_seq_ctx(seq_len: int, rollout_routed_experts=None, *, sharded: bool = False) -> SequenceContext:
+def _make_seq_ctx(
+    seq_len: int,
+    rollout_routed_experts=None,
+    *,
+    sp_meta: tuple[int, int] | None = None,
+) -> SequenceContext:
     input_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
     ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
-    ctx.rollout_routed_experts = rollout_routed_experts
-    ctx._rollout_routed_experts_sharded = sharded
+    ctx.set_rollout_routed_experts(rollout_routed_experts, sp_meta=sp_meta)
     return ctx
 
 
@@ -76,16 +81,12 @@ def test_training_worker_keeps_ray_routes_and_padding_in_uint16(sp_mesh: _FakeSP
     route_ref = ray.ObjectRef(bytes(28))
     routed_experts = np.array([[[0, 255], [256, 65535]]], dtype=np.uint16)
     padding_marker = torch.empty(1)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 2), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref, padding_marker],
-    )
+    seq_ctx = _make_seq_ctx(2, rollout_routed_experts=[route_ref, padding_marker])
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routed_experts]):
         resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65536), pack_max_length=2, sp_mesh=sp_mesh)
 
-    assert seq_ctx._rollout_routed_experts_sharded is False
+    assert seq_ctx._rollout_routed_experts_sp_meta is None
     assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
     torch.testing.assert_close(
         seq_ctx.rollout_routed_experts[0].long(),
@@ -106,7 +107,7 @@ def test_training_worker_uses_uint16_for_full_padding_batch(sp_size: int):
             pack_max_length=pack_max_length,
             sp_mesh=sp_mesh,
         )
-        assert seq_ctx._rollout_routed_experts_sharded is (sp_size > 1)
+        assert seq_ctx._rollout_routed_experts_sp_meta == ((sp_size, rank) if sp_size > 1 else None)
         assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
         assert seq_ctx.rollout_routed_experts.shape == (shard_size, 2, 2)
         valid = max(0, min(shard_size, pack_max_length - rank * shard_size))
@@ -118,11 +119,7 @@ def test_training_worker_uses_uint16_for_full_padding_batch(sp_size: int):
 def test_training_worker_preserves_long_fallback():
     route_ref = ray.ObjectRef(bytes(28))
     routed_experts = np.array([[[65536, 0], [1, 2]]], dtype=np.int64)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 1), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref],
-    )
+    seq_ctx = _make_seq_ctx(1, rollout_routed_experts=[route_ref])
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routed_experts]):
         resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65537), pack_max_length=1)
@@ -178,20 +175,20 @@ def test_resolve_pack_refs_mixed_pack_sp_shard_parity(sp_size: int):
     ):
         unsharded_ctx = _make_seq_ctx(total_len, rollout_routed_experts=list(raw_entries))
         resolve_pack_refs(unsharded_ctx, model_cfg=model_cfg, pack_max_length=total_len, sp_mesh=None)
-        assert unsharded_ctx._rollout_routed_experts_sharded is False
+        assert unsharded_ctx._rollout_routed_experts_sp_meta is None
         assert unsharded_ctx.rollout_routed_experts.shape == (total_len, 2, 2)
 
         for rank in range(sp_size):
             sp_mesh = _FakeSPMesh(size=sp_size, rank=rank)
             sharded_ctx = _make_seq_ctx(total_len, rollout_routed_experts=list(raw_entries))
             resolve_pack_refs(sharded_ctx, model_cfg=model_cfg, pack_max_length=total_len, sp_mesh=sp_mesh)
-            assert sharded_ctx._rollout_routed_experts_sharded is True
+            assert sharded_ctx._rollout_routed_experts_sp_meta == (sp_size, rank)
             assert sharded_ctx.rollout_routed_experts.dtype == torch.uint16
             assert sharded_ctx.rollout_routed_experts.shape == (shard_size, 2, 2)
 
             ref_split = unsharded_ctx.copy().split(sp_mesh)
             pre_split = sharded_ctx.copy().to("cpu").split(sp_mesh)
-            assert pre_split._rollout_routed_experts_sharded is True
+            assert pre_split._rollout_routed_experts_sp_meta == (sp_size, rank)
             assert pre_split.rollout_routed_experts is sharded_ctx.rollout_routed_experts
 
             start = rank * shard_size
@@ -208,31 +205,53 @@ def test_sequence_context_pre_sharded_routed_experts_lifecycle():
     sp_mesh = _FakeSPMesh(size=2, rank=0)
     full_experts = torch.arange(16, dtype=torch.int64).to(torch.uint16).reshape(4, 2, 2)
     shard_experts = full_experts[:2].clone()
-    sharded_ctx = _make_seq_ctx(4, rollout_routed_experts=shard_experts, sharded=True)
+    sharded_ctx = _make_seq_ctx(4, rollout_routed_experts=shard_experts, sp_meta=(2, 0))
 
-    # copy() preserves flag; overriding rollout_routed_experts resets flag to False.
-    assert sharded_ctx.copy()._rollout_routed_experts_sharded is True
-    assert sharded_ctx.copy(rollout_routed_experts=None)._rollout_routed_experts_sharded is False
-    assert sharded_ctx.copy(rollout_routed_experts=full_experts)._rollout_routed_experts_sharded is False
+    # copy() preserves sp_meta; overriding rollout_routed_experts resets sp_meta to None.
+    assert sharded_ctx.copy()._rollout_routed_experts_sp_meta == (2, 0)
+    assert sharded_ctx.copy(rollout_routed_experts=None)._rollout_routed_experts_sp_meta is None
+    assert sharded_ctx.copy(rollout_routed_experts=full_experts)._rollout_routed_experts_sp_meta is None
     with pytest.raises(AssertionError):
         SequenceContext.cat([sharded_ctx])
+    with pytest.raises(AssertionError, match="requires a matching sequence_parallel_mesh"):
+        sharded_ctx.copy().split(None)
 
     with patch("xtuner.v1.data_proto.utils.dist.get_rank", side_effect=lambda group: group.get_local_rank()):
-        # SequenceContext(**ctx.data) preserves flag through split(sp_mesh).
+        # SequenceContext(**ctx.data) preserves sp_meta through split(sp_mesh).
         rebuilt_ctx = SequenceContext(**sharded_ctx.data)
-        assert rebuilt_ctx._rollout_routed_experts_sharded is True
+        assert rebuilt_ctx._rollout_routed_experts_sp_meta == (2, 0)
         rebuilt_split = rebuilt_ctx.split(sp_mesh)
-        assert rebuilt_split._rollout_routed_experts_sharded is True
+        assert rebuilt_split._rollout_routed_experts_sp_meta == (2, 0)
         assert rebuilt_split.rollout_routed_experts is shard_experts
 
-        # split() does not mutate self.rollout_routed_experts in-place.
+        # Mismatched sp_rank or sp_size raises AssertionError instead of silently mis-routing.
+        with pytest.raises(AssertionError, match="SP meta"):
+            sharded_ctx.copy().split(_FakeSPMesh(size=2, rank=1))
+        with pytest.raises(AssertionError, match="SP meta"):
+            sharded_ctx.copy().split(_FakeSPMesh(size=4, rank=0))
+
+        # split() does not mutate self.rollout_routed_experts in-place; sp_size=1 leaves sp_meta=None.
         unsharded_ctx = _make_seq_ctx(4, rollout_routed_experts=full_experts)
+        assert unsharded_ctx.copy().split(_FakeSPMesh(size=1, rank=0))._rollout_routed_experts_sp_meta is None
         unsharded_split = unsharded_ctx.split(sp_mesh)
         assert unsharded_ctx.rollout_routed_experts is full_experts
         assert unsharded_split.rollout_routed_experts.shape == (2, 2, 2)
-        assert unsharded_split._rollout_routed_experts_sharded is True
+        assert unsharded_split._rollout_routed_experts_sp_meta == (2, 0)
 
         # Mismatched pre-sharded length raises AssertionError in split().
-        bad_ctx = _make_seq_ctx(4, rollout_routed_experts=full_experts[:3], sharded=True)
+        bad_ctx = _make_seq_ctx(4, rollout_routed_experts=full_experts[:3], sp_meta=(2, 0))
         with pytest.raises(AssertionError, match="Pre-sharded rollout_routed_experts"):
             bad_ctx.split(sp_mesh)
+
+    # Dense resolve_pack_refs and CriticWorker._resolve_refs clear both experts and sp_meta.
+    dense_ctx = _make_seq_ctx(4, rollout_routed_experts=shard_experts, sp_meta=(2, 0))
+    resolve_pack_refs(dense_ctx, model_cfg=_language_cfg(n_routed_experts=0), pack_max_length=4, sp_mesh=sp_mesh)
+    assert dense_ctx.rollout_routed_experts is None
+    assert dense_ctx._rollout_routed_experts_sp_meta is None
+    assert dense_ctx.split(None) is dense_ctx
+
+    critic = CriticWorker.__new__(CriticWorker)
+    critic_ctx = _make_seq_ctx(4, rollout_routed_experts=shard_experts, sp_meta=(2, 0))
+    critic._resolve_refs(critic_ctx)
+    assert critic_ctx.rollout_routed_experts is None
+    assert critic_ctx._rollout_routed_experts_sp_meta is None

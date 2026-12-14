@@ -445,7 +445,7 @@ class TrainBatch:
                 position_ids_list.append(position_ids)
             pad_seq_ctx.position_ids = torch.cat(position_ids_list, dim=-1)  # type: ignore[assignment]
         if self.attrs["has_routed_experts"]:
-            pad_seq_ctx.rollout_routed_experts = torch.zeros((padding_len, 1, 1), dtype=torch.long)
+            pad_seq_ctx.set_rollout_routed_experts(torch.zeros((padding_len, 1, 1), dtype=torch.long))
         return pad_seq_ctx
 
 
@@ -577,8 +577,8 @@ def resolve_pack_refs(
     When ``sp_mesh`` has ``size() > 1``, only the local SP shard of
     ``rollout_routed_experts`` is allocated and materialized on CPU (aligned to
     a multiple of ``sp_mesh.size()`` with zero tail padding), and
-    ``seq_ctx._rollout_routed_experts_sharded`` is set so
-    :meth:`SequenceContext.split` preserves it as-is.
+    ``seq_ctx._rollout_routed_experts_sp_meta`` records ``(sp_size, sp_rank)``
+    so :meth:`SequenceContext.split` verifies and preserves it as-is.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
@@ -599,7 +599,7 @@ def resolve_pack_refs(
     n_routed_experts = getattr(language_cfg, "n_routed_experts", 0)
     if not n_routed_experts:
         # Dense model with stale refs: drop them; the forward routes on its own.
-        seq_ctx.rollout_routed_experts = None
+        seq_ctx.set_rollout_routed_experts(None)
         return
     num_layers = language_cfg.num_hidden_layers
     num_experts = language_cfg.num_experts_per_tok
@@ -628,11 +628,12 @@ def resolve_pack_refs(
     resolved_refs = ray.get(pending_refs) if pending_refs else []
     if sp_mesh is not None and sp_mesh.size() > 1:
         sp_size = sp_mesh.size()
+        sp_rank = sp_mesh.get_local_rank()
         shard_size = (total_len + sp_size - 1) // sp_size
-        shard_start = sp_mesh.get_local_rank() * shard_size
-        sharded = True
+        shard_start = sp_rank * shard_size
+        sp_meta: tuple[int, int] | None = (sp_size, sp_rank)
     else:
-        shard_size, shard_start, sharded = total_len, 0, False
+        shard_size, shard_start, sp_meta = total_len, 0, None
     shard_end = shard_start + shard_size
     out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
 
@@ -668,8 +669,7 @@ def resolve_pack_refs(
     if shard_end > total_len:
         out[max(0, total_len - shard_start) :].zero_()
 
-    seq_ctx.rollout_routed_experts = out  # local shard or max_len,l,e
-    seq_ctx._rollout_routed_experts_sharded = sharded
+    seq_ctx.set_rollout_routed_experts(out, sp_meta=sp_meta)  # local shard or max_len,l,e
 
 
 def _validate_routed_experts_uint16_range(rollout_routed_experts: np.ndarray) -> None:
