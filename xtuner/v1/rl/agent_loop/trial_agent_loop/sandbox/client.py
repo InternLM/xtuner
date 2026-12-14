@@ -816,10 +816,11 @@ def make_sandbox_client(cfg: SandboxRuntimeConfig, session_id: str) -> OpenSandb
 
 
 def _runtime_failure(info: JsonObject, status: JsonObject) -> tuple[str, str]:
-    """Only the platform's reason for the sandbox container can establish OOM."""
+    """Only the platform's reason for the sandbox container can establish
+    OOM."""
     reason = status.get("reason")
     if reason == "OOMKilled":
-        return "SANDBOX_OOM", reason
+        return "SANDBOX_OOM", "OOMKilled"
 
     metadata = info.get("metadata")
     fallback = metadata.get("failureReason") if isinstance(metadata, dict) else None
