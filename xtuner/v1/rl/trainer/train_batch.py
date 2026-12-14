@@ -606,88 +606,70 @@ def resolve_pack_refs(
     storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
 
     pending_refs: list[ray.ObjectRef] = []
-    entry_plan: list[tuple[Literal["pad"], int] | tuple[Literal["refs"], slice, int]] = []
-    if not isinstance(rollout_routed_experts, list):
+    if isinstance(rollout_routed_experts, list):
+        assert seq_ctx.input_ids is not None
+        total_len = seq_ctx.input_ids.size(1)
+        entries: Sequence[object] = rollout_routed_experts
+        for entry in entries:
+            if isinstance(entry, ray.ObjectRef):
+                pending_refs.append(entry)
+            elif isinstance(entry, list):
+                pending_refs.extend(entry)
+            elif not isinstance(entry, torch.Tensor):
+                raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(entry)}")
+    else:
         # All-padding pack: rebuild dummy experts at the packed (l, e) shape.
         assert isinstance(rollout_routed_experts, torch.Tensor), (
             f"padding experts should be a dummy tensor, but got {type(rollout_routed_experts)}"
         )
         total_len = pack_max_length
-        entry_plan.append(("pad", pack_max_length))
-    else:
-        assert seq_ctx.input_ids is not None
-        total_len = seq_ctx.input_ids.size(1)
-        for entry in rollout_routed_experts:
-            if isinstance(entry, torch.Tensor):
-                entry_plan.append(("pad", entry.size(0)))
-            elif isinstance(entry, ray.ObjectRef):
-                idx = len(pending_refs)
-                pending_refs.append(entry)
-                entry_plan.append(("refs", slice(idx, idx + 1), 0))
-            elif isinstance(entry, list):
-                start = len(pending_refs)
-                pending_refs.extend(entry)
-                # Multi-turn trajectories drop the duplicate leading row before packing.
-                entry_plan.append(("refs", slice(start, len(pending_refs)), 1))
-            else:
-                raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(entry)}")
+        entries = (pack_max_length,)
 
     resolved_refs = ray.get(pending_refs) if pending_refs else []
-    sharded, shard_size, shard_start, shard_end = _resolve_sp_shard(total_len, sp_mesh)
+    if sp_mesh is not None and sp_mesh.size() > 1:
+        sp_size = sp_mesh.size()
+        shard_size = (total_len + sp_size - 1) // sp_size
+        shard_start = sp_mesh.get_local_rank() * shard_size
+        sharded = True
+    else:
+        shard_size, shard_start, sharded = total_len, 0, False
+    shard_end = shard_start + shard_size
     out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
 
-    pos = 0
-    for item in entry_plan:
-        if item[0] == "pad":
-            pad_len = item[1]
-            ov_start = max(pos, shard_start)
-            ov_end = min(pos + pad_len, shard_end)
+    pos = ref_idx = 0
+    for entry in entries:
+        if isinstance(entry, (int, torch.Tensor)):
+            step = entry if isinstance(entry, int) else entry.size(0)
+            ov_start, ov_end = max(pos, shard_start), min(pos + step, shard_end)
             if ov_start < ov_end:
                 out[ov_start - shard_start : ov_end - shard_start].random_(0, n_routed_experts)
-            pos += pad_len
+            pos += step
         else:
-            _, ref_slice, drop = item
-            for chunk in resolved_refs[ref_slice]:
+            # Multi-turn trajectories drop the duplicate leading row before packing.
+            drop = 1 if isinstance(entry, list) else 0
+            n_chunks = len(entry) if isinstance(entry, list) else 1
+            for chunk in resolved_refs[ref_idx : ref_idx + n_chunks]:
                 arr = np.asarray(chunk).reshape(-1, num_layers, num_experts)
-                if drop > 0:
-                    if arr.shape[0] <= drop:
-                        drop -= arr.shape[0]
-                        continue
-                    arr = arr[drop:]
-                    drop = 0
+                if drop:
+                    n_drop = min(drop, arr.shape[0])
+                    arr, drop = arr[n_drop:], drop - n_drop
                 if arr.shape[0] == 0:
                     continue
                 if storage_dtype == torch.uint16:
                     _validate_routed_experts_uint16_range(arr)
-                ov_start = max(pos, shard_start)
-                ov_end = min(pos + arr.shape[0], shard_end)
+                ov_start, ov_end = max(pos, shard_start), min(pos + arr.shape[0], shard_end)
                 if ov_start < ov_end:
                     out[ov_start - shard_start : ov_end - shard_start].numpy()[:] = arr[ov_start - pos : ov_end - pos]
                 pos += arr.shape[0]
+            ref_idx += n_chunks
 
     del resolved_refs
     assert pos == total_len, f"rollout_routed_experts.size(0) {pos} != input_ids.size(1) {total_len}"
     if shard_end > total_len:
-        tail_start = max(0, total_len - shard_start)
-        out[tail_start:].zero_()
+        out[max(0, total_len - shard_start) :].zero_()
 
     seq_ctx.rollout_routed_experts = out  # local shard or max_len,l,e
     seq_ctx._rollout_routed_experts_sharded = sharded
-
-
-def _resolve_sp_shard(
-    total_len: int,
-    sp_mesh: DeviceMesh | None,
-) -> tuple[bool, int, int, int]:
-    """Return ``(sharded, shard_size, shard_start, shard_end)`` for SP."""
-    if sp_mesh is None or sp_mesh.size() <= 1:
-        return False, total_len, 0, total_len
-    sp_size = sp_mesh.size()
-    sp_rank = sp_mesh.get_local_rank()
-    shard_size = (total_len + sp_size - 1) // sp_size
-    shard_start = sp_rank * shard_size
-    shard_end = shard_start + shard_size
-    return True, shard_size, shard_start, shard_end
 
 
 def _validate_routed_experts_uint16_range(rollout_routed_experts: np.ndarray) -> None:
