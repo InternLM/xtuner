@@ -41,6 +41,9 @@
   - test_identical_sampled_retries_do_not_guess_ancestor_provenance
   - test_same_tokens_with_changed_image_placement_do_not_reuse
   - test_prefix_is_session_local
+  - test_get_turn_tokens_uses_exact_terminal_and_prompt_tail_across_nodes
+  - test_get_turn_tokens_empty_text_generation_at_prompt_boundary
+  - test_get_turn_tokens_rejects_missing_unleased_or_ambiguous_terminal
 - TestTrialAgentLoopMultimodal —— TrialAgentLoop 公开链路与多模态训练回放重组行为：
   - test_trial_agent_loop_generate_sample_attaches_multimodal_training_inputs
   - test_materialize_training_segments_handles_response_images_and_text_retry_cleanup
@@ -1003,6 +1006,120 @@ class TestRolloutTraceStoreMultimodalPrefix:
         assert first["input_ids"] == [*prompt, 20]
         assert second["prompt_ids"] == second_prompt
         assert second["labels"] == [-100] * len(second_prompt) + [21]
+
+    def test_get_turn_tokens_uses_exact_terminal_and_prompt_tail_across_nodes(self, trace_store):
+        # 行为：get_turn_tokens 跨纯文本、多模态与空回复节点回溯最近 3 个 prompt token 并返回精确 output_ids 与 finish_reason。
+        server = _make_tito_session_server(trace_store, _DriftMockTokenizer())
+        server.enable_return_routed_experts = False
+        server.supports_routed_experts_start_len = False
+        req = {"session_id": "s", "model": "test", "messages": [{"role": "user", "content": "hi"}]}
+        prompt = asyncio.run(server.on_request(req, FMT_OPENAI))["input_ids"]
+        text_resp = {
+            "prompt_token_ids": prompt,
+            "choices": [_plain_choice("reply text", [20, 77])],
+        }
+        asyncio.run(
+            server.on_response(text_resp, FMT_OPENAI, req, lease=SimpleNamespace(request_id="text", model_step=1))
+        )
+
+        req["messages"].extend(
+            [{"role": "assistant", "content": "reply text"}, make_openai_request([image_uri()])["messages"][0]]
+        )
+        first_image = [*prompt, 20, 77, 99]
+        image_resp = {
+            "prompt_token_ids": first_image,
+            "choices": [_plain_choice("reply image", [21])],
+        }
+        asyncio.run(
+            server.on_response(image_resp, FMT_OPENAI, req, lease=SimpleNamespace(request_id="image", model_step=2))
+        )
+
+        req["messages"].extend(
+            [{"role": "assistant", "content": "reply image"}, {"role": "user", "content": "continue"}]
+        )
+        empty_resp = {
+            "prompt_token_ids": [*first_image, 21, 12],
+            "choices": [_plain_choice("", [])],
+        }
+        asyncio.run(
+            server.on_response(empty_resp, FMT_OPENAI, req, lease=SimpleNamespace(request_id="empty", model_step=3))
+        )
+
+        before = ray.get(trace_store.keys.remote("s"))
+        assert ray.get(trace_store.get_turn_tokens.remote("s", "text")) == {
+            "prompt_tail": prompt[-3:],
+            "output_ids": [20, 77],
+            "finish_reason": "stop",
+        }
+        assert ray.get(trace_store.get_turn_tokens.remote("s", "image")) == {
+            "prompt_tail": [20, 77, 99],
+            "output_ids": [21],
+            "finish_reason": "stop",
+        }
+        # 生成为空时，末三个输入分别来自首图、上一次回复和本轮输入。
+        assert ray.get(trace_store.get_turn_tokens.remote("s", "empty")) == {
+            "prompt_tail": [99, 21, 12],
+            "output_ids": [],
+            "finish_reason": "stop",
+        }
+        assert ray.get(trace_store.keys.remote("s")) == before
+        [trace] = ray.get(trace_store.export_session.remote("s", ["text", "image", "empty"]))
+        assert trace["request_ids"] == ["text", "image", "empty"]
+
+    def test_get_turn_tokens_empty_text_generation_at_prompt_boundary(self, trace_store):
+        # 行为：纯文本空生成停在 prompt 增量边界时，get_turn_tokens 仍返回 prompt_tail、空 output_ids 与 finish_reason。
+        tokenizer = Mock()
+        tokenizer.eos_token = "<eos>"
+        tokenizer.apply_chat_template.return_value = "Q"
+        tokenizer.encode.return_value = [10, 11]
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = tokenizer
+        server.stop_word = tokenizer.eos_token
+        server.store = trace_store
+        server.enable_return_routed_experts = False
+        server.supports_routed_experts_start_len = False
+        server.multimodal_trace_image_token_id = 99
+        server._lmdeploy_actor = None
+
+        choice = {"message": {"role": "assistant", "content": ""}, "finish_reason": "length", "output_ids": []}
+        req = {"session_id": "s", "model": "test", "messages": [{"role": "user", "content": "hi"}]}
+        asyncio.run(
+            server.on_response(
+                {"choices": [choice]},
+                FMT_OPENAI,
+                req,
+                lease=SimpleNamespace(request_id="empty", model_step=0),
+                forwarded_input_ids=[10, 11],
+            )
+        )
+        assert ray.get(trace_store.get_turn_tokens.remote("s", "empty")) == {
+            "prompt_tail": [10, 11],
+            "output_ids": [],
+            "finish_reason": "length",
+        }
+
+    def test_get_turn_tokens_rejects_missing_unleased_or_ambiguous_terminal(self, trace_store):
+        # 行为：缺失会话、未命中、重复 request_id 或未租约终端均拒绝返回，且查询缺失会话不污染 store。
+        with pytest.raises(ValueError, match="Expected one committed"):
+            ray.get(trace_store.get_turn_tokens.remote("missing", "req"))
+        assert "missing" not in ray.get(trace_store.list_sessions.remote())
+
+        # 模拟已有两个相同 request_id 的终端记录，不能按写入顺序任选一条。
+        for key, rid, step in (("a", "dup", 1), ("b", "dup", 2), ("c", "unleased", None)):
+            terminal = TokenizedSegment(
+                text=key,
+                token_ids=[20],
+                labels=[20],
+                messages=[{"role": "assistant", "content": key}],
+                request_id=rid,
+                model_step=step,
+                routed_experts_shared=step is not None,
+                finish_reason="stop",
+            )
+            ray.get(trace_store.insert.remote("s", key, terminal))
+        for rid in ("missing", "dup", "unleased"):
+            with pytest.raises(ValueError, match="Expected one committed"):
+                ray.get(trace_store.get_turn_tokens.remote("s", rid))
 
 
 def _plain_choice(content: str, output_ids: list[int], *, routes=None, **extra_msg) -> dict:

@@ -629,6 +629,47 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
+    def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
+        """Return one leased turn's sampled IDs and at most three preceding
+        context IDs."""
+        trie = self.sessions.get(session_id)
+        terminal = None
+        stack = [trie.root] if trie is not None and request_id else []
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            segment = node.value
+            if (
+                not isinstance(segment, TokenizedSegment)
+                or segment.request_id != request_id
+                or not segment.finish_reason
+            ):
+                continue
+            if (
+                terminal is not None
+                or segment.model_step is None
+                or segment.messages is None
+                or not segment.routed_experts_shared
+            ):
+                raise ValueError("Expected one committed leased turn")
+            terminal = node
+        if terminal is None:
+            raise ValueError("Expected one committed leased turn")
+
+        # 仅按已提交标签取真实输出。空回复的终点可能就是全掩码的 prompt 增量。
+        turn = terminal.value
+        labels = turn.labels
+        if labels is None or len(labels) != len(turn.token_ids):
+            raise ValueError("Invalid committed turn labels")
+        start = next((i for i, label in enumerate(labels) if label != -100), len(labels))
+        output_ids = [token for token, label in zip(turn.token_ids, labels) if label != -100]
+        tail = turn.token_ids[max(0, start - 3) : start]
+        parent = terminal.parent
+        while len(tail) < 3 and parent is not None and parent.parent is not None:
+            tail = parent.value.token_ids[len(tail) - 3 :] + tail
+            parent = parent.parent
+        return {"prompt_tail": tail, "output_ids": output_ids, "finish_reason": turn.finish_reason}
+
     def find_multimodal_prefix(
         self,
         session_id: str,
