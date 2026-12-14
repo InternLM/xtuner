@@ -161,17 +161,22 @@ class GRPOAdvantageConfig(BaseAdvantageConfig):
 
     Attributes:
         eps (float): Small constant for numerical stability. Default 1e-8.
+        normalize_by_std (bool): Divide centered rewards by the group standard deviation plus eps. Default True.
     """
 
     eps: Annotated[
         float,
         Parameter(group=advantage_group, help="Small constant for numerical stability."),
     ] = 1e-8
+    normalize_by_std: Annotated[
+        bool,
+        Parameter(group=advantage_group, help="Divide centered rewards by the group standard deviation plus eps."),
+    ] = True
 
     def build(self) -> AdvantageEstimator:
         from xtuner.v1.rl.advantage.grpo import GRPOEstimator
 
-        return GRPOEstimator(eps=self.eps)
+        return GRPOEstimator(eps=self.eps, normalize_by_std=self.normalize_by_std)
 
 
 class DrGRPOAdvantageConfig(BaseAdvantageConfig):
