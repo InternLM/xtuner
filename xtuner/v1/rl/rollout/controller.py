@@ -17,7 +17,7 @@ from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
-from .request_gate import ModelSettlementError, SessionSettlementTimeoutError
+from .request_gate import ModelSettlementError, RequestGatePoisonedError, SessionSettlementTimeoutError
 from .rollout_topology import RolloutTopology
 from .utils import SessionRouter, routing_key_for
 from .worker import (
@@ -192,19 +192,30 @@ class RolloutController:
     def assert_request_gates_healthy(self) -> None:
         """Fail fast if an admission gate or its settled-request ledger is
         unhealthy."""
-        if self.config.cross_weight_update_rollout is None:
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
             raise RuntimeError("Cross-weight-update rollout request gates are not enabled")
+        if self.proxy_manager is not None and (faulted := self.proxy_manager.faulted_backends()):
+            # 路由面已收到 SessionServer 投毒回执，零 RPC 立即暴露第 3 层硬故障。
+            raise RequestGatePoisonedError(
+                f"Unsettled requests stop this run: router quarantined faulted backends {faulted}"
+            )
+
+        deadline = monotonic() + settings.freeze_timeout
         workers = self.registry.active_entrypoints()
         servers = ray.get(
             [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
-            timeout=ROLLOUT_RAY_GET_TIMEOUT,
+            timeout=settings.freeze_timeout,
         )
         if not servers or any(server is None for server in servers):
             raise RuntimeError("A fixed request entrypoint is missing")
-        states = ray.get([server.request_status.remote() for server in servers], timeout=ROLLOUT_RAY_GET_TIMEOUT)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Request gate health check deadline exceeded")
+        states = ray.get([server.request_status.remote() for server in servers], timeout=remaining)
         failures = [state for state in states if state["failures"]]
         if failures:
-            raise RuntimeError(f"Unsettled requests stop this run: {failures}")
+            raise RequestGatePoisonedError(f"Unsettled requests stop this run: {failures}")
 
     def abort_workers(self) -> None:
         """Repeat backend abort without re-entering the request barrier."""

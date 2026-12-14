@@ -7,12 +7,17 @@ Good Tests:
 Bad Tests:
 - 不读取 _active/_failures 等内部字典。
 - 不断言内部 condition 的实现细节。
+
+覆盖矩阵:
+- TestRequestGate: 准入等待、结算、版本发布与后续请求的投毒拒绝。
+- TestRequestGatePoisoning: 投毒后 finish_agent_session 立即唤醒且优先级高于关门态。
 """
 
 import asyncio
+import time
 import unittest
 
-from xtuner.v1.rl.rollout.request_gate import RequestGate, SettlementReceipt
+from xtuner.v1.rl.rollout.request_gate import RequestGate, RequestGatePoisonedError, SettlementReceipt
 
 
 class TestRequestGate(unittest.IsolatedAsyncioTestCase):
@@ -149,3 +154,36 @@ class TestRequestGate(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             async with gate.request("session-0"):
                 pass
+
+
+class TestRequestGatePoisoning(unittest.IsolatedAsyncioTestCase):
+    """Poisoned-gate wake-up ordering for session settlement."""
+
+    async def test_finish_agent_session_wakes_immediately_on_poison_before_close(self):
+        # 请求未结清导致投毒后，finish_agent_session 必须立即上抛硬故障，关闭后仍优先于关门态而非被掩盖。
+        gate = RequestGate(wait_timeout=5, initially_open=True)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def serve() -> None:
+            async with gate.request("session-0"):
+                entered.set()
+                await release.wait()
+
+        server = asyncio.create_task(serve())
+        await entered.wait()
+        release.set()
+        await asyncio.wait_for(server, timeout=1)
+        self.assertTrue(gate.is_poisoned)
+        with self.assertRaises(RequestGatePoisonedError):
+            async with gate.request("session-1"):
+                pass
+
+        started = time.perf_counter()
+        with self.assertRaisesRegex(RequestGatePoisonedError, "MODEL_UNSETTLED"):
+            await gate.finish_agent_session("session-0", timeout=30.0)
+        self.assertLess(time.perf_counter() - started, 0.1)
+
+        await gate.close()
+        with self.assertRaisesRegex(RequestGatePoisonedError, "MODEL_UNSETTLED"):
+            await gate.finish_agent_session("session-0", timeout=1.0)

@@ -95,6 +95,14 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         if affinity is not None:
             affinity.retire_sessions(session_ids)
 
+    def faulted_backends(self) -> dict[str, str]:
+        """Return router-quarantined faulted backends without blocking the
+        caller."""
+        affinity = self._affinity
+        if affinity is None:
+            return {}
+        return affinity.faulted_backends()
+
     def close(self) -> None:
         try:
             for session_url in list(self._registered_session_urls):

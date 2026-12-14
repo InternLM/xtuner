@@ -71,6 +71,8 @@ flowchart LR
 
 逐Attempt的`model_request_ids`关联门控已接纳并留下终态事件的模型请求，失败Attempt也保留。原`request_ids`仅来自成功导出的训练轨迹，空列表不能说明没有调用模型。`model/admitted_requests`统计模型门控接纳，`solution/admitted`统计实际入训；按SID查询可分别查看请求状态与训练准入。`model/client_failed_attempts`按SID统计MODEL_REQUEST_FAILED的独立Attempt，覆盖客户端连接/协议等失败；它与服务端已记录的请求终态使用不同单位和观察边界。后端failed=0不能说明整条模型调用链无失败，两类数量不能直接相加。
 
+非 2xx 与非完整的模型响应（含预生成 400、上游 5xx、转发超时与断连）在 `request_terminal` 日志与 `model_request.error` 中保留分类 `category`、`http_status` 与有界单行响应摘要：摘要仅取自上游错误响应体，折叠换行并截断至 512 字符，绝不记录 prompt、base64 图片或鉴权头。`backend_ended=True` 表示后端已证停机或从未开始生成（预生成拒绝），此类请求按预期失败结算而不毒化网关。在分层容错下，第 2 层降级项（`fail_fast=False` 下转为单条 `Failure` 的已确认隔离异常）必须先落 `record_production_exception` 结构化记录，不得因降级丢失原异常类型、阶段与堆栈排障证据。
+
 HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚无汇总的 Trial 只贡献已记录错误，报告以 `counts_are_lower_bound` 明示不完整。响应头耗时不含流式正文读取。日志不读取 HTTP 请求正文、鉴权头或 URL 查询参数。外层 worker 正常返回失败 envelope 时，Harness 仍可能已异常退出，因此失败详情另保留内层退出码与 stdout/stderr 尾部。作业已观测的退出码独立保留，后续日志或产物读取失败仍按原错误返回，同时记录已知退出码；不把缺文件等同平台未返回退出码。
 
 原生命令已结束但退出码为负时，单列`negative_exit_code`并保留已有响应中的起止时间，不增加请求。该记录只证明平台返回了负值，不能单凭`-1`认定具体信号、OOM或返回值丢失；命令正文不进入观测文件。

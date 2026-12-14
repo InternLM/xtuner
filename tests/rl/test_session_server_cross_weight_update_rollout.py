@@ -7,23 +7,52 @@ Good Tests:
 Bad Tests:
 - 不 mock SessionServer._forward_request 或 gate 内部状态。
 - 不断言内部 lease 字段以外的实现细节。
+
+覆盖矩阵:
+- TestSessionServerCrossWeightUpdateRollout: 准入等待、结算/投毒、多模 TraceStore 与超时路径。
+- TestPreGenerationHttp400Isolation: 预生成 400 安全结算、歧义/后生成错误 fail-closed、诊断有界落盘与超大/深嵌套错误体防护。
 """
 
 import asyncio
 import base64
 import io
 import json
+import socket
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from aiohttp import TCPConnector, web
+from aiohttp import ConnectionTimeoutError, TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
+from loguru import logger as loguru_logger
 from PIL import Image
 
 from xtuner.v1.rl.rollout.request_gate import RequestGate
-from xtuner.v1.rl.rollout.session_server import SessionServer
+from xtuner.v1.rl.rollout.session_server import (
+    _MAX_DIAGNOSTIC_SCAN_BYTES,
+    SessionServer,
+    _classify_upstream_error,
+    _format_bounded_diagnostic,
+    _raw_body_diagnostic,
+)
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+
+_FAULT_HEADER = "X-Xtuner-Backend-Fault"
+
+
+def _closed_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def _close_async_server(server: asyncio.Server) -> None:
+    server.close()
+    await server.wait_closed()
 
 
 def _image_uri(color: str = "red") -> str:
@@ -61,7 +90,7 @@ def _chat_response(*, finish_reason: str = "stop", status: int = 200) -> web.Res
     )
 
 
-class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase):
+class _SessionServerFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.upstream_calls: list[dict] = []
         self.upstream_response = _chat_response()
@@ -142,6 +171,14 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
             ]
         return self._payload(session_id=session_id, messages=[{"role": "user", "content": content}], **overrides)
 
+    @staticmethod
+    def _build_upstream_response(status: int, payload_or_text: dict | str) -> web.Response:
+        if isinstance(payload_or_text, dict):
+            return web.json_response(payload_or_text, status=status)
+        return web.Response(text=payload_or_text, status=status)
+
+
+class TestSessionServerCrossWeightUpdateRollout(_SessionServerFixture):
     async def test_request_waits_closed_and_returns_the_lease_id_after_publish(self):
         request = asyncio.create_task(self.proxy_client.post("/v1/chat/completions", json=self._payload()))
         await asyncio.sleep(0.05)
@@ -229,12 +266,6 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         await gate.seal(2)
         with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
             await gate.drain(timeout=1)
-
-    @staticmethod
-    def _build_upstream_response(status: int, payload_or_text: dict | str) -> web.Response:
-        if isinstance(payload_or_text, dict):
-            return web.json_response(payload_or_text, status=status)
-        return web.Response(text=payload_or_text, status=status)
 
     async def test_bad_image_preprocess_rejection_settles_safely_on_400_and_500(self):
         # 多模态请求的生成前图像/多模预处理校验拒绝（400 与未补丁 500）应安全结算，不投毒 gate 且后续健康请求可正常完成。
@@ -634,6 +665,380 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.upstream_gate.set()
         self.assertEqual((await asyncio.wait_for(first, timeout=2)).status, 200)
         self.assertEqual(self.session_server.request_gate.snapshot()["failures"], {})
+
+
+class TestPreGenerationHttp400Isolation(_SessionServerFixture):
+    """Pre-generation HTTP 400 isolation, fail-closed guards, and bounded diagnostics."""
+
+    async def test_anthropic_and_openai_multimodal_unsupported_400_settles_safely(self):
+        # 不支持多模态的上游 400（Anthropic/OpenAI 信封、纯文本/多模态请求）属于第 1 层预期失败，不投毒网关也无故障头。
+        await self._publish()
+        openai_envelope = {
+            "object": "error",
+            "type": "invalid_request_error",
+            "code": 400,
+            "message": "Multimodal input is not supported by this model.",
+        }
+        anthropic_envelope = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "Multimodal input is not supported by this model."},
+        }
+        cases = [
+            ("/v1/chat/completions", self._multimodal_payload(session_id="mm-openai"), openai_envelope),
+            ("/v1/chat/completions", self._payload(session_id="text-openai"), openai_envelope),
+            ("/v1/messages", self._multimodal_payload(session_id="mm-anthropic", anthropic=True), anthropic_envelope),
+            ("/v1/messages", self._payload(session_id="text-anthropic"), anthropic_envelope),
+        ]
+
+        gate = self.session_server.request_gate
+        for index, (path, request_payload, response_payload) in enumerate(cases):
+            self.upstream_response = lambda payload=response_payload: web.json_response(payload, status=400)
+            response = await self.proxy_client.post(path, json=request_payload)
+            self.assertEqual(response.status, 400, msg=f"case {index}")
+            self.assertNotIn(_FAULT_HEADER, response.headers)
+            self.assertEqual(gate.snapshot()["failures"], {})
+            self.assertEqual(gate.snapshot()["active"], [])
+        self.on_response.assert_not_awaited()
+
+        self.upstream_response = _chat_response
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="healthy-after"))
+        self.assertEqual(healthy.status, 200)
+        self.on_response.assert_awaited_once()
+        self.assertEqual(gate.snapshot()["failures"], {})
+        await gate.seal(2)
+        await gate.drain(timeout=1)
+
+    async def test_deterministic_pre_generation_400_categories_settle_safely(self):
+        # 四大预生成 400 类别（上下文/内容块/预处理/schema 校验）全部安全结算，后续健康请求可完成换权。
+        await self._publish()
+        messages = [
+            "max_new_tokens must be at least 1, got 0.",
+            "The request exceeds the model context length.",
+            "Unsupported content block type 'video' at `messages.0.content`.",
+            "Invalid content block at `messages.1`. Expected an object.",
+            "Request preprocessing failed: tokenizer exploded",
+            "messages.0.content: Input should be a valid list",
+            "max_tokens: Input should be a valid integer",
+            "temperature 3.0 must be smaller than 2.0",
+            "`tool_choice='required'` requires at least one tool",
+            "Unsupported response format: xml",
+            "Unsupported reasoning_effort minimal",
+            "service_tier: Input should be 'auto' or 'standard_only'",
+            "enable_thinking: Input should be a valid boolean",
+            "stream_options.include_usage: Input should be a valid boolean",
+            "user: Input should be a valid string",
+        ]
+
+        gate = self.session_server.request_gate
+        for index, message in enumerate(messages):
+            self.upstream_response = lambda text=message: web.json_response(
+                {"object": "error", "type": "invalid_request_error", "code": 400, "message": text}, status=400
+            )
+            response = await self.proxy_client.post(
+                "/v1/chat/completions", json=self._payload(session_id=f"pre-gen-{index}")
+            )
+            self.assertEqual(response.status, 400, msg=message)
+            self.assertNotIn(_FAULT_HEADER, response.headers)
+            self.assertEqual(gate.snapshot()["failures"], {}, msg=message)
+            self.assertEqual(gate.snapshot()["active"], [], msg=message)
+
+        self.upstream_response = _chat_response
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="healthy-after"))
+        self.assertEqual(healthy.status, 200)
+        await gate.seal(2)
+        await gate.drain(timeout=1)
+        await gate.install_version(2, 1)
+        await gate.reopen(2)
+
+    async def test_post_generation_and_ambiguous_400_poison_gate_and_emit_fault_header(self):
+        # 后生成/未知/歧义 400 与非多模 500 保持 fail-closed：触发响应带故障头，后续请求返 503 + 原生错误体 + 故障头。
+        unsafe_cases: list[tuple[str, dict | str, int]] = [
+            (
+                "post_generation_parse",
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Failed to parse output: x",
+                },
+                400,
+            ),
+            (
+                "client_disconnected",
+                {"object": "error", "type": "invalid_request_error", "code": 400, "message": "Client disconnected"},
+                400,
+            ),
+            (
+                "unknown_generation",
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Unknown generation failure",
+                },
+                400,
+            ),
+            (
+                "plain_other",
+                {"object": "error", "type": "invalid_request_error", "code": 400, "message": "other"},
+                400,
+            ),
+            (
+                "with_usage",
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Multimodal input is not supported by this model.",
+                    "usage": {},
+                },
+                400,
+            ),
+            (
+                "with_choices",
+                {
+                    "choices": [],
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Multimodal input is not supported by this model.",
+                },
+                400,
+            ),
+            (
+                "with_output_ids",
+                {
+                    "output_ids": [1],
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Multimodal input is not supported by this model.",
+                },
+                400,
+            ),
+            (
+                "multiline",
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Multimodal input is not supported by this model.\nRuntimeError: boom",
+                },
+                400,
+            ),
+            ("plain_text", "Bad Request", 400),
+            (
+                "context_inequality",
+                {
+                    "object": "error",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                    "message": "Input length (50) must be smaller than the model context length (100).",
+                },
+                400,
+            ),
+            (
+                "non_multimodal_500",
+                {"object": "error", "type": "server_error", "code": 500, "message": "CUDA out of memory"},
+                500,
+            ),
+        ]
+
+        for index, (name, response_payload, status) in enumerate(unsafe_cases):
+            with self.subTest(case=name):
+                self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
+                gate = self.session_server.request_gate
+                await self._publish()
+                self.upstream_response = lambda payload=response_payload, s=status: self._build_upstream_response(
+                    s, payload
+                )
+                session_id = f"unsafe-{index}"
+                trigger = await self.proxy_client.post(
+                    "/v1/chat/completions", json=self._payload(session_id=session_id)
+                )
+                self.assertEqual(trigger.status, status)
+                self.assertEqual(trigger.headers.get(_FAULT_HEADER), "gate_poisoned")
+                self.assertTrue(gate.snapshot()["failures"])
+
+                poisoned = await self.proxy_client.post(
+                    "/v1/chat/completions", json=self._payload(session_id=session_id)
+                )
+                self.assertEqual(poisoned.status, 503)
+                self.assertEqual(poisoned.headers.get(_FAULT_HEADER), "gate_poisoned")
+                body = await poisoned.json()
+                self.assertEqual((body["object"], body["type"], body["code"]), ("error", "service_unavailable", 503))
+
+    async def test_unsettled_timeout_and_disconnect_stamp_fault_header_preserving_status(self):
+        # 转发超时与半包断连保留原 504/500 状态码并附故障头；未发请求头的建连失败不投毒也不带故障头。
+        await self._publish()
+        self.session_server.request_timeout = 0.05
+        self.upstream_gate = asyncio.Event()
+        try:
+            timed_out = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="timeout"))
+        finally:
+            self.upstream_gate.set()
+        self.assertEqual(timed_out.status, 504)
+        self.assertEqual(timed_out.headers.get(_FAULT_HEADER), "gate_poisoned")
+        self.assertTrue(self.session_server.request_gate.snapshot()["failures"])
+
+        self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
+        gate = self.session_server.request_gate
+        await self._publish()
+        original_base_url = self.session_server.worker_base_url
+        self.session_server.worker_base_url = await self._serve_truncated_body()
+        try:
+            truncated = await self.proxy_client.post(
+                "/v1/chat/completions", json=self._payload(session_id="truncated")
+            )
+        finally:
+            self.session_server.worker_base_url = original_base_url
+            self.session_server.request_timeout = 10.0
+        self.assertEqual(truncated.status, 500)
+        self.assertEqual(truncated.headers.get(_FAULT_HEADER), "gate_poisoned")
+        self.assertTrue(gate.snapshot()["failures"])
+
+        self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
+        gate = self.session_server.request_gate
+        await self._publish()
+        connect = TCPConnector.connect
+
+        async def connect_with_timeout(connector, request, **kwargs):
+            if request.url.port == self.upstream_server.port:
+                raise ConnectionTimeoutError("connect timeout")
+            return await connect(connector, request, **kwargs)
+
+        with patch.object(TCPConnector, "connect", connect_with_timeout):
+            connect_timed_out = await self.proxy_client.post(
+                "/v1/chat/completions", json=self._payload(session_id="connect-timeout")
+            )
+        self.assertEqual(connect_timed_out.status, 504)
+        self.assertNotIn(_FAULT_HEADER, connect_timed_out.headers)
+        self.assertEqual(gate.snapshot()["failures"], {})
+        self.assertEqual(gate.snapshot()["pending_backend"], {})
+
+        self.session_server.worker_base_url = f"http://127.0.0.1:{_closed_port()}"
+        try:
+            connector_error = await self.proxy_client.post(
+                "/v1/chat/completions", json=self._payload(session_id="connector-error")
+            )
+        finally:
+            self.session_server.worker_base_url = original_base_url
+        self.assertEqual(connector_error.status, 502)
+        self.assertNotIn(_FAULT_HEADER, connector_error.headers)
+        self.assertEqual(gate.snapshot()["failures"], {})
+        self.assertEqual(gate.snapshot()["pending_backend"], {})
+
+    async def test_400_and_error_diagnostics_log_and_observability_bounded(self):
+        # 上游 400/异常诊断落 request_terminal 与 model_request.error：单行、<=512 字符、只含响应体摘要且不含 prompt/鉴权头。
+        observation_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(observation_dir.cleanup)
+        self.session_server.observation_dir = observation_dir.name
+        self.session_server.run_id = "diagnostics"
+        terminal_logs: list[str] = []
+        sink_id = loguru_logger.add(lambda message: terminal_logs.append(message.record["message"]), level="INFO")
+        self.addCleanup(loguru_logger.remove, sink_id)
+        await self._publish()
+
+        self.upstream_response = _chat_response
+        healthy_payload = self._payload(
+            session_id="diag-healthy", messages=[{"role": "user", "content": "SECRET_PROMPT_MARKER"}]
+        )
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=healthy_payload)
+        self.assertEqual(healthy.status, 200)
+
+        long_message = "messages.0.content: " + "x" * 2000 + "\r\n" + "tail"
+        self.upstream_response = lambda: web.json_response(
+            {"object": "error", "type": "invalid_request_error", "code": 400, "message": long_message}, status=400
+        )
+        failed = await self.proxy_client.post(
+            "/v1/chat/completions",
+            json=self._payload(
+                session_id="diag-failed", messages=[{"role": "user", "content": "SECRET_PROMPT_MARKER"}]
+            ),
+            headers={"Authorization": "Bearer SECRET_AUTHORIZATION"},
+        )
+        self.assertEqual(failed.status, 400)
+        self.assertEqual(failed.headers.get(_FAULT_HEADER), "gate_poisoned")
+
+        records = [
+            json.loads(line)
+            for path in Path(observation_dir.name).glob("events.*.jsonl")
+            for line in path.read_text().splitlines()
+        ]
+        model_requests = [record["data"] for record in records if record["event"] == "model_request"]
+        healthy_request = next(data for data in model_requests if data["http_status"] == 200)
+        self.assertIsNone(healthy_request["error"])
+        failed_request = next(data for data in model_requests if data["http_status"] == 400)
+        error = failed_request["error"]
+        self.assertEqual(error["http_status"], 400)
+        self.assertEqual(error["category"], "multiline_or_empty_error")
+        self.assertLessEqual(len(error["detail"]), 512)
+        self.assertNotIn("\n", error["detail"])
+        self.assertNotIn("\r", error["detail"])
+        self.assertTrue(error["detail"].endswith("...[truncated]"))
+        self.assertNotIn("SECRET_PROMPT_MARKER", error["detail"])
+        self.assertNotIn("SECRET_AUTHORIZATION", error["detail"])
+
+        terminal = next(
+            message for message in terminal_logs if "request_terminal" in message and "http_status=400" in message
+        )
+        self.assertIn("category=multiline_or_empty_error", terminal)
+        upstream_error = json.loads(terminal.split("upstream_error=", 1)[1])
+        self.assertLessEqual(len(upstream_error), 512)
+        self.assertNotIn("\n", upstream_error)
+        self.assertNotIn("SECRET_PROMPT_MARKER", terminal)
+        self.assertNotIn("SECRET_AUTHORIZATION", terminal)
+
+    async def test_deeply_nested_error_json_fails_closed_without_recursion_error(self):
+        # 超深嵌套 JSON 错误体不得让分类器抛 RecursionError：按非原生信封 fail-closed 投毒并给出有界诊断。
+        await self._publish()
+        nested = b'{"a":' * 10_000 + b"1" + b"}" * 10_000
+        self.upstream_response = lambda: web.Response(body=nested, status=400, content_type="application/json")
+
+        response = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="deep-json"))
+
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.headers.get(_FAULT_HEADER), "gate_poisoned")
+        gate = self.session_server.request_gate
+        self.assertTrue(gate.snapshot()["failures"])
+
+    def test_huge_error_body_diagnostic_is_bounded_and_fast(self):
+        # 10MB 非 JSON 错误体只允许有界前缀解码/正则：诊断必须 <10ms 且单行 <=512 字符。
+        huge_body = b"x" * (10 * 1024 * 1024)
+        started = time.perf_counter()
+        disposition = _classify_upstream_error(400, huge_body)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.01)
+        self.assertFalse(disposition.backend_ended)
+        self.assertEqual(disposition.category, "non_native_error_envelope")
+        self.assertIsNotNone(disposition.summary)
+        self.assertLessEqual(len(disposition.summary), 512)
+        self.assertNotIn("\n", disposition.summary)
+
+    def test_diagnostic_truncation_respects_small_max_chars(self):
+        # 预算小于截断标记长度时也不能负切片；任何 max_chars 下输出都必须严格有界。
+        self.assertEqual(_format_bounded_diagnostic("a" * 50, max_chars=10), "a" * 10)
+        self.assertEqual(len(_format_bounded_diagnostic("a" * 50, max_chars=14)), 14)
+        self.assertEqual(_format_bounded_diagnostic("short", max_chars=10), "short")
+
+    def test_oversized_whitespace_prefix_marks_truncation(self):
+        # 超长空白前缀响应体也必须被识别为截断，而不是静默折叠成空摘要。
+        self.assertEqual(_raw_body_diagnostic(b" " * (_MAX_DIAGNOSTIC_SCAN_BYTES + 1)), "...[truncated]")
+
+    async def _serve_truncated_body(self) -> str:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"id":"truncated"'
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.addAsyncCleanup(_close_async_server, server)
+        return f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
 
 
 if __name__ == "__main__":
