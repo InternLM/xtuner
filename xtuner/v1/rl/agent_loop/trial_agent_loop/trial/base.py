@@ -135,7 +135,8 @@ def _stage_timeout(section: object, stage: str) -> float | None:
 
 
 def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
-    """Apply sample-level Agent and verifier overrides and budget sequential collect steps.
+    """Apply sample-level Agent and verifier overrides and budget sequential
+    collect steps.
 
     ``Budgets.agent`` covers the whole wall clock of an Attempt, including the pause of a cross-weight-update
     rollout, while the sample-level ``run_agent.timeout_sec`` only describes pure execution time. A sample-level
