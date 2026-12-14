@@ -258,6 +258,7 @@ class ActorWorker(RoleWorker):
             seq_ctx,
             model_cfg=self.config.model_cfg,
             pack_max_length=self.config.pack_max_length,
+            sp_mesh=self.sp_mesh,
         )
 
     def _forward_ref_logprobs(self, seq_ctx: SequenceContext, shifted_labels: torch.Tensor) -> torch.Tensor:

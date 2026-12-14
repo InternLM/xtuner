@@ -61,6 +61,7 @@ class SequenceContext:
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
     offload_rollout_routed_experts: bool
+    _rollout_routed_experts_sp_meta: tuple[int, int] | None
 
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
@@ -94,6 +95,7 @@ class SequenceContext:
         mm_token_type_ids: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         offload_rollout_routed_experts: bool = False,
+        rollout_routed_experts_sp_meta: tuple[int, int] | None = None,
         # SP shard metadata: private, accessed via properties below
         raw_input_ids: torch.LongTensor | None = None,
         raw_inputs_embeds: torch.FloatTensor | None = None,
@@ -135,6 +137,8 @@ class SequenceContext:
         self.mm_token_type_ids = mm_token_type_ids
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
+        assert rollout_routed_experts_sp_meta is None or rollout_routed_experts is not None
+        self._rollout_routed_experts_sp_meta = rollout_routed_experts_sp_meta
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._shard_start = shard_start
@@ -224,6 +228,9 @@ class SequenceContext:
         self.sequence_parallel_mesh = sequence_parallel_mesh
 
         if sequence_parallel_mesh is None:
+            assert self._rollout_routed_experts_sp_meta is None, (
+                "Pre-sharded rollout_routed_experts requires a matching sequence_parallel_mesh in split()"
+            )
             return self
 
         multiple_of = sequence_parallel_mesh.size()
@@ -282,15 +289,33 @@ class SequenceContext:
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
-            if self.rollout_routed_experts is not None:
-                assert isinstance(self.rollout_routed_experts, torch.Tensor), (
-                    f"rollout_routed_experts must be a tensor, but got {type(self.rollout_routed_experts)}"
+            sp_rollout_routed_experts = self.rollout_routed_experts
+            sp_routed_meta: tuple[int, int] | None = None
+            if sp_rollout_routed_experts is not None:
+                assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
+                    f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
                 )
-                pad_rollout_routed_experts = pad_to_multiple_of(self.rollout_routed_experts, 0, multiple_of, 0)
-                rollout_routed_experts = split_for_sequence_parallel(
-                    pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
+                expected_meta = (multiple_of, sequence_parallel_mesh.get_local_rank())
+                if self._rollout_routed_experts_sp_meta is not None:
+                    assert self._rollout_routed_experts_sp_meta == expected_meta, (
+                        f"Pre-sharded rollout_routed_experts SP meta {self._rollout_routed_experts_sp_meta} "
+                        f"!= expected {expected_meta}"
+                    )
+                    assert sp_rollout_routed_experts.size(0) == shard_size, (
+                        f"Pre-sharded rollout_routed_experts.size(0) {sp_rollout_routed_experts.size(0)} "
+                        f"!= SP shard_size {shard_size}"
+                    )
+                    sp_routed_meta = expected_meta
+                else:
+                    pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, multiple_of, 0)
+                    sp_rollout_routed_experts = split_for_sequence_parallel(
+                        pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
+                    )
+                    sp_routed_meta = expected_meta if multiple_of > 1 else None
+            else:
+                assert self._rollout_routed_experts_sp_meta is None, (
+                    "Pre-sharded rollout_routed_experts metadata set without rollout_routed_experts"
                 )
-                self.rollout_routed_experts = rollout_routed_experts
 
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
@@ -312,14 +337,18 @@ class SequenceContext:
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=self.rollout_routed_experts,
+                rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
+                rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,
                 shard_size=shard_size,
             )
             return sp_seq_ctx
         else:
+            assert self._rollout_routed_experts_sp_meta is None, (
+                "Pre-sharded rollout_routed_experts requires input_ids in split()"
+            )
             return self
 
     @classmethod
@@ -354,6 +383,7 @@ class SequenceContext:
 
         for seq_ctx in sequence_context_list:
             assert seq_ctx.sequence_parallel_mesh is None
+            assert seq_ctx._rollout_routed_experts_sp_meta is None
             if seq_ctx.input_ids is not None:
                 packed_input_ids.append(seq_ctx.input_ids)
             cu_seq_lens_q.append(
@@ -559,6 +589,17 @@ class SequenceContext:
         self._sp_rank = sp_mesh.get_local_rank()
         return self
 
+    def set_rollout_routed_experts(
+        self,
+        routed_experts: torch.Tensor | None,
+        *,
+        sp_meta: tuple[int, int] | None = None,
+    ) -> None:
+        """Update rollout_routed_experts and its SP shard metadata together."""
+        assert sp_meta is None or routed_experts is not None
+        self.rollout_routed_experts = routed_experts
+        self._rollout_routed_experts_sp_meta = sp_meta
+
     def copy(self, **overrides) -> Self:
         """Create a shallow copy of the SequenceContext with optional attribute
         overrides.
@@ -595,6 +636,10 @@ class SequenceContext:
             rollout_routed_experts=overrides.get("rollout_routed_experts", self.rollout_routed_experts),
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts
+            ),
+            rollout_routed_experts_sp_meta=overrides.get(
+                "rollout_routed_experts_sp_meta",
+                self._rollout_routed_experts_sp_meta if "rollout_routed_experts" not in overrides else None,
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
@@ -704,6 +749,7 @@ class SequenceContext:
             "mm_token_type_ids": self.mm_token_type_ids,
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
+            "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
         }
 
     @classmethod
