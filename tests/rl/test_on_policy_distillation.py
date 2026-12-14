@@ -2151,9 +2151,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
 
         with (
             patch.object(role_worker_module, "DEVICE", "cpu"),
-            patch.object(role_worker_module.DEVICE_MODULE, "reset_peak_memory_stats"),
+            patch.object(role_worker_module.DEVICE_MODULE, "reset_peak_memory_stats", create=True),
             patch.object(role_worker_module, "get_device_memory_stats", return_value={}),
-            patch.object(actor_worker_module.DEVICE_MODULE, "empty_cache"),
+            patch.object(actor_worker_module.DEVICE_MODULE, "empty_cache", create=True),
             patch.object(actor_worker_module.dist, "all_reduce"),
         ):
             # 1. 默认 skip_unused_old_logprobs=False 照常调用 engine.forward_only()。

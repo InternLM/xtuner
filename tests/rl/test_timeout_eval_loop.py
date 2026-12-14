@@ -88,6 +88,15 @@ def ship_timed_runner():
     ray.cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
 
 
+@pytest.fixture(autouse=True)
+def fresh_trace_store():
+    """每个用例从干净的模块级 TraceStore 开始。"""
+    # 用例复用固定 session id；#2450 会把取消或结算异常的会话记为废弃墓碑，
+    # release_all() 同时清空墓碑，让每例从干净 Store 开始。
+    ray.get(get_store().release_all.remote())
+    yield
+
+
 def input_state(sid=21, **data):
     source = state(sid)
     source.extra_fields["task"]["data"].update(data)
@@ -386,6 +395,7 @@ class TestOutputLimit:
                     source = input_state(
                         sid, failure_code=code, empty=case == "empty", unsupervised=case == "unsupervised"
                     )
+                    published = len(ObservedState.parts)
                     parts = await loop.generate_sample(source)
                     attempt = read_report(tmp_path)["attempts"][str(sid)]
                     assert attempt["score"] is None and not await get_store().list_sessions.remote()
@@ -406,6 +416,9 @@ class TestOutputLimit:
                     else:
                         assert not audit["accepted"]
                         assert audit["reason"] == ("SEQUENCE_LIMIT" if case == "pack" else "TRACE_INCOMPLETE")
+                        if case == "unsupervised":
+                            # 零 token 轨迹须真实导出并发布训练字段后再拒绝，而非命中空会话。
+                            assert len(ObservedState.parts) > published
                         assert len(parts) == 1 and parts[0].status == Status.FAILED and parts[0].reward is None
                         assert parts[0].extra_fields["agent_failure"]["code"] == code
                     for part in parts:
