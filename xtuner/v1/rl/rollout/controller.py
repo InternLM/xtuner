@@ -415,8 +415,8 @@ class RolloutController:
         """Retire routing, then drain the original leases on every
         SessionServer.
 
-        A pending or timed-out session prevents grading and ends only the
-        current Attempt; non-settlement errors propagate immediately.
+        A pending or timed-out session prevents grading and ends only the current Attempt; non-settlement errors
+        propagate immediately.
         """
 
         async def _finish_one(server: Any) -> ModelSettlementError | None:

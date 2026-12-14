@@ -208,10 +208,10 @@ class RequestGate:
                         raise RuntimeError(
                             f"MODEL_UNSETTLED: session {session_id}, request {request_id} failed: {reason}"
                         )
-                    if request_id := self._pending_backend.get(session_id):
+                    if pending_request_id := self._pending_backend.get(session_id):
                         # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
                         raise PendingBackendError(
-                            f"MODEL_UNSETTLED: session {session_id}, request {request_id} awaits ordinary offload"
+                            f"MODEL_UNSETTLED: session {session_id}, request {pending_request_id} awaits ordinary offload"
                         )
         except TimeoutError:
             if not scope.expired():
