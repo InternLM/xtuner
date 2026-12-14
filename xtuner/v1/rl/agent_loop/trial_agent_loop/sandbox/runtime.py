@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import shlex
 import tarfile
@@ -44,7 +45,14 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
     run_harness_install,
     run_package_mirror,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import (
+    DetachedJob,
+    Job,
+    JobKind,
+    NativeJob,
+    job_private_dirs,
+    shell_command,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
     ArtifactTransfer,
@@ -178,6 +186,7 @@ class SandboxRuntime:
         self._job_type = NativeJob if cfg.command_mode == "native" else DetachedJob
         self._creates: dict[str, _CreateEntry] = {}
         self._mirrored: set[str] = set()
+        self._job_roots: dict[str, str] = {}
         self._native_workspaces: dict[str, str] = {}
         self._native_workspace_lock = asyncio.Lock()
         self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
@@ -914,7 +923,9 @@ class SandboxRuntime:
         if setup is None:
             return PreparedWorkspace(resource, workspace)
 
-        job = self._new_job(resource, "setup")
+        job = await self._new_job(resource, "setup")
+        if isinstance(job, Failure):
+            return job
         public_dir: str | None = None if public_bundle is None else f"{job.directory}/public"
         staged = await self._stage_command(
             job,
@@ -955,7 +966,9 @@ class SandboxRuntime:
         if blobs:
             validate_file_bindings((), blobs.keys(), command)
         digests = {dest: hashlib.sha256(blob).hexdigest() for dest, blob in blobs.items()}
-        job = self._new_job(resource, "grader")
+        job = await self._new_job(resource, "grader")
+        if isinstance(job, Failure):
+            return job
         if blobs:
             (self.ctx.output_dir / "verification_inputs.json").write_text(
                 json.dumps(
@@ -995,7 +1008,12 @@ class SandboxRuntime:
             return chk
         return None if chk.return_code == 0 else Failure("WORKSPACE_MISSING", "setup", workspace)
 
-    def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job:
+    async def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job | Failure:
+        if self._close_task is not None:
+            raise asyncio.CancelledError()
+        root = await self._resolve_job_root(resource, kind)
+        if isinstance(root, Failure):
+            return root
         if self._close_task is not None:
             raise asyncio.CancelledError()
         jid: str = uuid4().hex
@@ -1003,7 +1021,7 @@ class SandboxRuntime:
             id=jid,
             resource=resource,
             kind=kind,
-            directory=f"/private/jobs/{jid}",
+            directory=f"{root}/{jid}",
             client=self.outer_client,
             budgets=self.budgets,
             output_dir=self.ctx.output_dir,
@@ -1021,6 +1039,31 @@ class SandboxRuntime:
                 output_dir=str(self.ctx.output_dir),
             )
         return rec
+
+    async def _resolve_job_root(self, resource: ResourceHandle, kind: JobKind) -> str | Failure:
+        root = "/private/jobs"
+        if self.tool_user is not None:
+            return root
+        if resource.id in self._job_roots:
+            return self._job_roots[resource.id]
+
+        probe = await self.client.exec(
+            resource, "install -d -m 700 /private /private/jobs", cwd="/tmp", timeout=self.budgets.request
+        )
+        if isinstance(probe, Failure):
+            return probe
+        if probe.return_code:
+            uid = await self.client.exec(resource, "id -u", cwd="/tmp", timeout=self.budgets.request)
+            if isinstance(uid, Failure):
+                return uid
+            # 只有确认镜像以非 root 用户运行才允许回落，否则保留原目录错误。
+            if uid.return_code or not re.fullmatch(r"[1-9][0-9]*", uid.stdout.strip()):
+                if kind == "agent":
+                    return Failure("WORKER_SETUP_FAILED", "worker", probe.stderr)
+                return Failure("COMMAND_SETUP_FAILED", kind, probe.stderr)
+            root = f"/tmp/.xtuner-private-{uid.stdout.strip()}/jobs"
+        self._job_roots[resource.id] = root
+        return root
 
     @staticmethod
     def _resolve_arg(
@@ -1156,9 +1199,7 @@ class SandboxRuntime:
         all_dirs: list[str] = list(
             dict.fromkeys(
                 (
-                    "/private",
-                    "/private/jobs",
-                    job.directory,
+                    *job_private_dirs(job.directory),
                     task_dir,
                     result_dir,
                     *(
@@ -1267,7 +1308,9 @@ class SandboxRuntime:
     ) -> str | Failure:
         if not ready:
             raise ValueError("service ready probe argv must not be empty")
-        job = self._new_job(resource, "service")
+        job = await self._new_job(resource, "service")
+        if isinstance(job, Failure):
+            return job
         staged = await self._stage_command(job, command, workspace=workspace, public_dir=None, services=services)
         if isinstance(staged, Failure):
             return staged
@@ -1287,17 +1330,20 @@ class SandboxRuntime:
     ) -> AgentResult | Failure:
         """运行 mini_agent -> 确认进程停止 -> 排空并结算模型会话 -> 快照工作区产物。"""
         validate_file_bindings(outputs)
-        job = self._new_job(workspace.resource, "agent")
+        job: Job | Failure | None = None
         try:
             # 一个范围覆盖 worker 准备、运行与报告收集；各 RPC 仍可有更短的超时。
             async with asyncio.timeout(self.budgets.agent) as scope:
+                job = await self._new_job(workspace.resource, "agent")
+                if isinstance(job, Failure):
+                    return job
                 report = await self._run_worker(job, workspace, instruction)
         except TimeoutError:
             if not scope.expired():
                 # 宿主 Agent 计时器未到期，应保留内层超时的原来源。
                 raise
             # 宿主预算确已到期，且原 Job 已走完停止，允许报告 AGENT_TIMEOUT。
-            return Failure("AGENT_TIMEOUT", "agent", job.id)
+            return Failure("AGENT_TIMEOUT", "agent", job.id if isinstance(job, Job) else "agent")
         if isinstance(report, Failure):
             return report
 
@@ -1365,7 +1411,7 @@ class SandboxRuntime:
         )
         init_cmd = (
             f"set -e; id {user_q} >/dev/null 2>&1 || useradd -m -U -d {shlex.quote(tool_home)} {user_q}; "
-            f"install -d -m 700 /private /private/jobs {shlex.quote(job.directory)}; "
+            f"install -d -m 700 {shlex.join(job_private_dirs(job.directory))}; "
             # 递归授权失败时，只跳过内核用溢出 ID 表示的镜像条目。根目录和其余条目仍须授权。
             f"if ! chown -R -- {owner_q} {workspace_q}; then "
             f"chown -h -- {owner_q} {workspace_q}; "
@@ -1422,7 +1468,7 @@ class SandboxRuntime:
         else:
             access_err = await self._mkdir(
                 res,
-                ("/private", "/private/jobs", job.directory),
+                job_private_dirs(job.directory),
                 mode="700",
                 code="WORKER_SETUP_FAILED",
                 phase="worker",
