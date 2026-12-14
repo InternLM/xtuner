@@ -100,15 +100,15 @@ class LateFaultHarness(HarnessAdapter):
         if self.fault == "bridge_crash":
             release = asyncio.Event()
             self._release_crash = release
-            inflight = ctx.work_dir / "bridge-inflight"
+            in_flight = ctx.work_dir / "bridge-in-flight"
 
             async def delayed_crash(client, *args, **kwargs):
-                inflight.touch()
+                in_flight.touch()
                 await release.wait()
                 raise RuntimeError("late bridge transport crash")
 
             httpx.AsyncClient.post = delayed_crash
-            argv = (self.binary, ctx.bridge_url, ctx.bridge_token, str(inflight))
+            argv = (self.binary, ctx.bridge_url, ctx.bridge_token, str(in_flight))
         else:
             original_close = httpx.AsyncClient.aclose
 
@@ -218,14 +218,21 @@ def _request(
     agent_seconds: float,
     idle_seconds: float | None = 900,
 ) -> WorkerRequest:
-    kwargs = {} if reap_descendants is None else {"reap_descendants": reap_descendants}
+    if reap_descendants is None:
+        return WorkerRequest(
+            str(tmp_path),
+            "daemon",
+            HarnessSpec("codex", options={"codex_bin": str(binary)}),
+            ModelSettings("http://127.0.0.1:1", "daemon", "test", {}, SequenceLimits(100, 100, 10)),
+            HarnessLimits(agent_seconds, 2, idle_seconds=idle_seconds),
+        )
     return WorkerRequest(
         str(tmp_path),
         "daemon",
         HarnessSpec("codex", options={"codex_bin": str(binary)}),
         ModelSettings("http://127.0.0.1:1", "daemon", "test", {}, SequenceLimits(100, 100, 10)),
         HarnessLimits(agent_seconds, 2, idle_seconds=idle_seconds),
-        **kwargs,
+        reap_descendants=reap_descendants,
     )
 
 

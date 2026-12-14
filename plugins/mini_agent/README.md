@@ -61,13 +61,13 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 `SessionBridge.generate` 每次只提交一个原模型请求，真实 `Failure` 与非 Anthropic 协议的超长回执锁存后不重放；Anthropic 上下文超长返回 `"prompt is too long"` 并允许客户端按自身策略发起压缩或后续请求，仅在未恢复时结算为 `ContextLimit`（无观测请求时为 `CONTEXT_LIMIT`），后续出现真实 `Failure`（含坏 JSON）则覆写并锁存。只有完整回复中的真实 ID 进入观测历史。worker 只在自己的计时器 `expired()` 时报告 AGENT_TIMEOUT，内层同名异常保留来源。`finalize_report → Bridge 关闭 → raise_if_crashed → publish_worker_result` 确认报告与收尾后，才原子发布 result.json；这些回执不代替宿主的模型会话结算。
 
-| 公开入口                      | 行为测试                                                                                                                                            |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布                          |
+| 公开入口                      | 行为测试                                                                                                                                                   |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布                                 |
 | 进程树收割与守护进程保留      | `test_process_tree.py`：默认收割、零退出码保留同组与 setsid 守护进程、非零退出/超时/空闲超时/取消及关桥前迟到取消与 Bridge 崩溃完整收割、`stdin=/dev/null` |
-| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭                                    |
-| Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、Anthropic 超长透传与压缩续跑/未恢复结算、完整回复和计数隔离                          |
-| 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障                      |
+| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭                                           |
+| Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、Anthropic 超长透传与压缩续跑/未恢复结算、完整回复和计数隔离                                 |
+| 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障                             |
 
 宿主从已准备的工作区与公开指令构造 WorkerRequest，worker 返回 AgentReport 或 Failure。具名资源调度、候选交接、私有 grader 投放与确认删除均由宿主负责；worker 不解释资源表。完整契约与接入样例见 [Sandbox Trial](../../xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。共享协议与包入口继续只依赖标准库。
 
