@@ -31,6 +31,7 @@ from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_origin
 
 
 JobKind: TypeAlias = Literal["setup", "service", "agent", "grader"]
+_DEAD_SANDBOX_CODES = frozenset({"SANDBOX_TERMINATED", "SANDBOX_OOM"})
 logger = logging.getLogger(__name__)
 
 
@@ -193,7 +194,7 @@ class NativeJob(Job):
         while True:
             status = await self._commands.get_command_status(self.command_id)
             if isinstance(status, Failure):
-                if status.code == "SANDBOX_TERMINATED":
+                if status.code in _DEAD_SANDBOX_CODES:
                     self.terminal = True
                     return status
                 unknown_since = unknown_since or monotonic()
@@ -221,7 +222,7 @@ class NativeJob(Job):
         if self.terminal or self.command_id is None:
             return None
         status = await self._commands.get_command_status(self.command_id)
-        if isinstance(status, Failure) and status.code == "SANDBOX_TERMINATED":
+        if isinstance(status, Failure) and status.code in _DEAD_SANDBOX_CODES:
             self.terminal = True
             return status
         return None
@@ -245,10 +246,9 @@ class NativeJob(Job):
                 self.pgid_file or f"{self.directory}/worker.pgid",
                 timeout=min(timeout, 10.0),
             )
-        outer_err = await self._stop_outer(timeout)
-        return outer_err or inner_err
+        return await self._stop_outer(timeout, inner_err)
 
-    async def _stop_outer(self, timeout: float) -> Failure | None:
+    async def _stop_outer(self, timeout: float, inner_err: Failure | None) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
                 if self.command_id is None:
@@ -261,15 +261,16 @@ class NativeJob(Job):
                 # Interrupt acknowledgement is not proof of termination.
                 while True:
                     status = await self._commands.get_command_status(command_id)
-                    if isinstance(status, Failure) and status.code == "SANDBOX_TERMINATED":
+                    if isinstance(status, Failure) and status.code in _DEAD_SANDBOX_CODES:
+                        # The whole box is gone, including any unreachable inner process group.
                         self.terminal = True
                         return None
                     if not isinstance(status, Failure) and status["running"] is False:
-                        self.terminal = True
+                        self.terminal = inner_err is None
                         rc = status["return_code"]
                         if type(rc) is int:
                             self.return_code = rc
-                        return None
+                        return inner_err
                     await asyncio.sleep(0.2)
         except TimeoutError:
             return Failure("STOP_UNCONFIRMED", "stop", self.id)

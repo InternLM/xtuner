@@ -421,7 +421,8 @@ def test_package_mirror_injects_script_into_inner_container_without_upload(tmp_p
     asyncio.run(scenario())
 
 
-def test_native_job_stop_runs_outer_stop_even_when_inner_kill_fails(monkeypatch):
+@pytest.mark.parametrize("outer_failure", ["SANDBOX_OOM", "SANDBOX_TERMINATED", None])
+def test_native_job_stop_runs_outer_stop_even_when_inner_kill_fails(monkeypatch, outer_failure):
     async def scenario():
         job = NativeJob.__new__(NativeJob)
         job.terminal = False
@@ -432,10 +433,14 @@ def test_native_job_stop_runs_outer_stop_even_when_inner_kill_fails(monkeypatch)
         job.directory = "/tmp"
         inner_failure = Failure("STOP_UNCONFIRMED", "stop", "inner pgid alive")
         monkeypatch.setattr(jobs_mod, "kill_inner_pgid", AsyncMock(return_value=inner_failure))
-        outer_stop = AsyncMock(return_value=None)
-        monkeypatch.setattr(NativeJob, "_stop_outer", outer_stop)
-        assert await job.stop(1.0) is inner_failure
-        outer_stop.assert_awaited_once()
+        job.command_id = "outer"
+        status = Failure(outer_failure, "monitor", "box") if outer_failure else {"running": False, "return_code": 0}
+        job._commands = SimpleNamespace(
+            interrupt_command=AsyncMock(), get_command_status=AsyncMock(return_value=status)
+        )
+        assert await job.stop(1.0) is (None if outer_failure else inner_failure)
+        assert job.terminal is bool(outer_failure)
+        job._commands.interrupt_command.assert_awaited_once_with("outer")
 
     asyncio.run(scenario())
 

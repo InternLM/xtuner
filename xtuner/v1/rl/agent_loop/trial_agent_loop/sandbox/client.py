@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -841,6 +842,28 @@ def make_sandbox_client(cfg: SandboxRuntimeConfig, session_id: str) -> OpenSandb
     return OpenSandboxClient(cfg, session_id)
 
 
+def _runtime_failure(info: JsonObject, status: JsonObject) -> tuple[str, str]:
+    """Only the platform's reason for the sandbox container can establish
+    OOM."""
+    reason = status.get("reason")
+    if reason == "OOMKilled":
+        return "SANDBOX_OOM", "OOMKilled"
+
+    metadata = info.get("metadata")
+    fallback = metadata.get("failureReason") if isinstance(metadata, dict) else None
+    evidence = fallback if reason in (None, "") else reason
+    if isinstance(evidence, str):
+        match = re.search(r"(?<!\S)container sandbox terminated reason=OOMKilled(?!\S)", evidence)
+        if match:
+            # Keep the marker visible to the runtime failure report even after a long pod prefix.
+            start = max(0, match.end() - 500)
+            return "SANDBOX_OOM", evidence[start : start + 500]
+
+    diagnostics = (reason, status.get("message"), info.get("reason"), info.get("message"), info.get("error"), fallback)
+    detail = next((value for value in diagnostics if isinstance(value, str) and value), "")
+    return "SANDBOX_TERMINATED", detail[:500]
+
+
 class OpenSandboxCommands:
     """Explicit optional command-ID capability, bound to one sandbox."""
 
@@ -897,10 +920,10 @@ class OpenSandboxCommands:
                         if not isinstance(state.get("state"), str):
                             return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "state must be str")
                         if state.get("state") == "failed":
-                            details = state.get("status") or {}
-                            if not isinstance(details, dict):
+                            details = state.get("status")
+                            if details is not None and not isinstance(details, dict):
                                 return Failure("SANDBOX_RESPONSE_INVALID", "monitor", "status must be object")
-                            reason = details.get("reason") or details.get("message", "")
+                            code, reason = _runtime_failure(state, details or {})
                             observation = current_observation()
                             if observation:
                                 observation.emit(
@@ -911,7 +934,7 @@ class OpenSandboxCommands:
                                     state="failed",
                                     reason=reason,
                                 )
-                            return Failure("SANDBOX_TERMINATED", "monitor", f"{self.handle.id}: {reason}")
+                            return Failure(code, "monitor", f"{self.handle.id}: {reason}")
                 return Failure("COMMAND_UNKNOWN", "monitor", str(response.status_code))
             status = _response_object(response, "monitor")
             if isinstance(status, Failure):

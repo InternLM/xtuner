@@ -67,7 +67,7 @@ class TraceData(TypedDict):
     finish_reason: Literal["stop", "length"]
 
 
-RolloutTerminal: TypeAlias = TrialTerminal | Literal["OutputTokenLimit"]
+RolloutTerminal: TypeAlias = TrialTerminal | Literal["OutputTokenLimit", "SandboxOOM"]
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,7 @@ class _Recovery:
     score: float
     stage: str
     reason: str
+    reward_source: str | None = None
 
 
 @dataclass
@@ -95,6 +96,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     fail_fast: bool = False
     train_on_timeout: bool = False
     train_on_output_limit: bool = False
+    train_on_sandbox_oom: bool = False
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -301,7 +303,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 raise
 
     async def _export_trace_session(
-        self, execution_outcome: TrialResult | Failure, ctx: TrialContext, session: _TraceSession
+        self,
+        execution_outcome: TrialResult | Failure,
+        ctx: TrialContext,
+        session: _TraceSession,
     ) -> list[TraceData] | Failure | None:
         if self.config.mode == "eval":
             return None
@@ -316,7 +321,21 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     return Failure("INVALID_TIMEOUT_REWARD", "trace", "timeout_reward must be finite")
             elif execution_outcome.code == "HARNESS_MAX_OUTPUT_TOKENS" and self.config.train_on_output_limit:
                 session.recovery = _Recovery(
-                    execution_outcome, "OutputTokenLimit", 0.0, "budget", "output_token_limit_zero"
+                    execution_outcome,
+                    "OutputTokenLimit",
+                    0.0,
+                    "budget",
+                    "output_token_limit_zero",
+                    reward_source="agent_budget_zero",
+                )
+            elif execution_outcome.code == "SANDBOX_OOM" and self.config.train_on_sandbox_oom:
+                session.recovery = _Recovery(
+                    execution_outcome,
+                    "SandboxOOM",
+                    0.0,
+                    "sandbox_oom",
+                    "sandbox_oom_zero",
+                    reward_source="sandbox_oom_zero",
                 )
             else:
                 return None
@@ -661,11 +680,11 @@ def materialize_training_segments(
                 request_ids=item["request_ids"],
             )
             if recovery is not None:
-                if terminal == "AgentTimeout":
+                if recovery.reward_source is None:
                     part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(recovery.failure))
                 else:
                     part.extra_fields.update(
-                        reward_source="agent_budget_zero",
+                        reward_source=recovery.reward_source,
                         verifier_present=False,
                         recovered_failure=asdict(recovery.failure),
                     )

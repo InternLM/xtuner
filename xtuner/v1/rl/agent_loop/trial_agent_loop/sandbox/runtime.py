@@ -1346,7 +1346,7 @@ class SandboxRuntime:
         started = await job.start(argv, cwd=cwd, env=env, timeout=self.budgets.attempt)
         if isinstance(started, Failure):
             return started
-        return await self._wait_service_ready(resource, port=port, ready=ready, cwd=cwd, env=env)
+        return await self._wait_service_ready(job, port=port, ready=ready, cwd=cwd, env=env)
 
     @observe_phase("agent/run", failure=Failure)
     async def run_agent(
@@ -1395,7 +1395,7 @@ class SandboxRuntime:
     @observe_phase("service/ready", failure=Failure)
     async def _wait_service_ready(
         self,
-        resource: ResourceHandle,
+        job: Job,
         *,
         port: int,
         ready: Sequence[str],
@@ -1404,7 +1404,7 @@ class SandboxRuntime:
     ) -> str | Failure:
         """Repeat readiness reads only; service launch remains owned and runs
         once."""
-        """解析对外服务地址并轮询服务容器内的就绪探测命令。"""
+        resource = job.resource
         try:
             async with asyncio.timeout(self.budgets.attempt):
                 endpoint = await self.client.resolve_endpoint(resource, port, timeout=self.budgets.request)
@@ -1421,6 +1421,10 @@ class SandboxRuntime:
                     )
                     if not isinstance(res, Failure) and res.return_code == 0:
                         return endpoint
+                    health = await job.check_health()
+                    if isinstance(health, Failure):
+                        record_job_finished(self.ctx.output_dir, job, asdict(health))
+                        return health
                     await asyncio.sleep(1.0)
         except TimeoutError:
             return Failure("SERVICE_NOT_READY", "service", resource.name)
@@ -1713,12 +1717,7 @@ class SandboxRuntime:
         errors = [error for error in (execution_error, deferred, stop_error) if error is not None]
         if errors:
             raise errors[0] if len(errors) == 1 else BaseExceptionGroup("job execution and stop", errors)
-        if (
-            isinstance(outcome, Failure)
-            and outcome.code == "JOB_TIMEOUT"
-            and isinstance(stopped, Failure)
-            and stopped.code == "STOP_UNCONFIRMED"
-        ):
+        if isinstance(outcome, Failure) and isinstance(stopped, Failure) and stopped.code == "STOP_UNCONFIRMED":
             logger.warning(
                 "Sandbox job sid=%s job=%s native_command_id=%s: %s followed by %s",
                 self.ctx.session_id,
