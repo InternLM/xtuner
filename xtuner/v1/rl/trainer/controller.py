@@ -549,6 +549,44 @@ class TrainingController:
             finally:
                 refs_by_dp.clear()
 
+    @staticmethod
+    def _trial_supervised_tokens(groups: list[list[RolloutState]], plan: PackPlan) -> list[int]:
+        """Return the complete trial length for each segment in global
+        order."""
+        # 先按全局下标还原 step，同一 Trial 可以跨 DP 和 pack，但不能跨参数更新。
+        steps = {
+            rank.global_indices[index]: step
+            for rank in plan.ranks
+            for step, packs in enumerate(rank.steps)
+            for pack in packs
+            for index in pack
+        }
+        session_groups: dict[int, int] = {}
+        totals: list[int] = []
+        for group_idx, group in enumerate(groups):
+            segments: dict[tuple[str, int], list[int]] = {}
+            for state in group:
+                index = len(totals)
+                if state.session_id is not None:
+                    if session_groups.setdefault(state.session_id, group_idx) != group_idx:
+                        raise ValueError(f"Duplicate session_id={state.session_id} across rollout groups")
+                    key = ("session", state.session_id)
+                elif state.rollout_id is not None:
+                    key = ("rollout", state.rollout_id)
+                else:
+                    key = ("index", index)
+                segments.setdefault(key, []).append(index)
+                assert state.train_meta is not None
+                totals.append(state.train_meta.supervised_tokens)
+
+            for indices in segments.values():
+                if len({steps[i] for i in indices}) > 1:
+                    raise ValueError("All segments of a trial must be in the same optimizer step")
+                count = sum(totals[i] for i in indices)
+                for i in indices:
+                    totals[i] = count
+        return totals
+
     def fit(
         self,
         rollout_groups: list[list[RolloutState]],
@@ -567,6 +605,11 @@ class TrainingController:
         data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
 
         pack_plan = self._build_pack_plan(rollout_items, pack_max_length, worker_cfg, data_replicate_size)
+
+        if worker_cfg.loss_cfg.loss_reduction == "sample":
+            prepared["batch_attr"]["trial_supervised_tokens"] = self._trial_supervised_tokens(
+                rollout_groups, pack_plan
+            )
 
         sample_advantages: list[float] | None = None
         token_stats: TokenStats | None = None

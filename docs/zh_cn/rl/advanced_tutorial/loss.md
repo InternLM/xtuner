@@ -65,7 +65,7 @@ class GRPOLossConfig(BaseRLLossConfig):
     ignore_idx: int = -100
     mode: Literal["eager", "chunk", "liger"] = "eager"
     chunk_size: int | None = 1024
-    loss_reduction: Literal["token", "sample", "square"] = "token"
+    loss_reduction: Literal["token", "sample"] = "token"
 ```
 
 - `policy_loss_cfg` 配置 policy loss。`loss_type` 选择下面两种内置实现，也可以写成 `模块.函数` 的导入路径来挂自定义函数。
@@ -73,6 +73,10 @@ class GRPOLossConfig(BaseRLLossConfig):
 - `rollout_is` 是 rollout importance sampling 配置，用于根据 rollout 阶段和训练阶段的 logprob 差异过滤或重加权样本。
 - `ignore_idx` 表示不参与 loss 的 label id，默认是 `-100`。
 - `mode` 和 `chunk_size` 控制 loss 的计算方式。RL 训练中常用 `mode="chunk"` 来降低显存占用。
+
+两条 Trial 分别有 3 个和 1 个监督 token。过滤前，默认的 `loss_reduction="token"` 分配 75% 和 25% 的权重，`loss_reduction="sample"` 各分配 50%。训练器在组内按 session ID 合并分段，缺失时使用 rollout ID，两者都缺失时每段独立计算。同一 Trial 的所有分段必须在同一个优化步内。
+
+Trial 长度和非空 Trial 数在 rollout IS 前确定。被拒绝的 token 对策略损失和 KL 损失均贡献零，IS 倍率只作用于策略项。直接调用 `build` 时，sample 模式需要传入与 `shifted_labels` 对齐的 `trial_grad_tokens`，监督位置填该 Trial 的监督 token 总数，忽略位置（`-100`）填零。
 
 ### Policy Loss
 
@@ -129,7 +133,7 @@ loss = sum(-loss_weights * advantages * clipped_ratio * log_prob * pg_mask)
 - `old_logprobs`：旧策略在训练 token 上的 logprob，GRPO policy loss 必需。
 - `rollout_logprobs` 和 `is_weights`：rollout importance sampling 相关字段。
 - `ref_logprobs` 和 `kl_loss_weight`：KL loss 相关字段，仅在 `use_kl_loss=True` 时需要。
-- `policy_loss_weight` 和 `global_grad_tokens`：由 `GRPOLossContext.build_batches()` 根据当前 batch 的有效 token 数计算。
+- `GRPOLossContext.build_batches()` 按所选方式计算 `policy_loss_weight`。仅 token 模式记录 `global_grad_tokens`。
 
 当前接口中不再使用旧版输入项结构，也不再实现旧版批处理 kwargs 构造接口。对应关系如下：
 

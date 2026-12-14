@@ -11,11 +11,15 @@
 | CLI、模板、worker wire   | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试                                                                                                                                                                                                                                                                              |
 | 诊断、统计与增量产物     | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py`                                                                                                                                                                                                                                                                |
 
+Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPUT_TOKENS`。训练恢复由 `train_on_output_limit` 单独控制，见 [Trial 训练与评测](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md) 和 `test_timeout_eval_loop.py`。
+
 只读挂载按平台区分：DBox 用 `SandboxVolume(host_path="@project|@shared|@user", sub_path=...)`；HBox 只接受 `SandboxVolume(host_path="gpfs://gpfs1|gpfs2/<真实路径>")`，客户端把 `sub_path` 拼进 `host.path` 且请求体不发 `subPath`（HBox 会静默忽略该字段），路径须先 `resolve()` 掉 symlink。
 
 创建和命令不重放；取消等待原任务收尾；工具停止、模型结算后才投放私有验证材料；真实 token/logprob/版本/路由不能用重建文本替代。内部不一致必须暴露，合法0分与基础设施失败分别处理。
 
 运行 `.dev_scripts/check_agent_boundaries.py` 检查导入边界；共享协议用现有 `python -S` 测试验证。测试走公开 API 和真实项目路径，仅替换外部依赖。必要说明与测试保存在本仓库，独立设计仓库仅补充历史。
+
+分箱交接遵循 [Trial 契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。先执行 `run_agent.collect` 再快照，释放前确定实际产物类型，评分前还原。可选源缺失与暂存传输失败须区分，见 `tests/rl/test_sandbox_compose.py`。
 
 ## 错误处理与中文注释
 
@@ -29,6 +33,10 @@
 
 - **减法精简优先，切忌先拆碎**：先删死代码、合并重复逻辑、用冻结 dataclass 收口多字段比对、用提前返回消深嵌套，不为凑行数造浅层包装。例：用 `_AcquireSpec` 一行 `entry.spec != spec` 取代 20 行逐字段元组比对；把重复的二跳传输收敛为共用原语。
 - **业务不可再减时，按 Step-Down Rule 线性排布**：高层入口写成一屏读完的线性主干，细节下沉到高内聚子步骤，文件内按调用顺序自顶向下排布、顺读不回跳。例：`run_task` 在上依次调用 `_start_services` → `_run_agent_stage` → `_run_verify_stage`，共用底层工具置于文末。
+
+## GRPO 损失归约
+
+默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
 ## 构建、文档与测试约定
 

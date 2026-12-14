@@ -34,6 +34,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     VerifyStageInput,
     WorkerCrashError,
     WorkspaceInput,
+    normalize_artifact_path,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     ResourceSpec,
@@ -201,11 +202,17 @@ class SandboxTrial(Trial, Generic[OptsT]):
         inputs = bind_agent_inputs(self.ctx.output_dir, outputs, agent.artifacts, verify_stage.get("inputs", {}))
         if isinstance(inputs, Failure):
             return inputs
+        for step in agent_stage.get("collect", []):
+            if isinstance(collect_err := await rt.run_collect_step(agent_handle, step), Failure):
+                return collect_err
         captured: list[tuple[ArtifactTransfer, bytes]] = []
         for artifact in agent_stage.get("artifacts", []):
-            if isinstance(snapshot := await rt.capture_artifact(agent_handle, artifact), Failure):
+            snapshot = await rt.capture_artifact(agent_handle, artifact)
+            if isinstance(snapshot, Failure):
                 return snapshot
-            captured.append((artifact, snapshot[0]))
+            if snapshot is not None:
+                payload, kind = snapshot
+                captured.append(({**artifact, "kind": kind}, payload))
         # 已核验候选原始 bytes；独立 solver 再取得删除回执后，才允许创建 grader。
         if (
             agent_name != verify_name
@@ -328,10 +335,12 @@ class TaskSpec(BaseModel, Generic[OptsT]):
             resources = resource.get("resources")
             if resources is not None:
                 ResourceSpec(**resources)
-            if "network_policy" in resource:
+            for policy in (resource.get("network_policy"), resource.get("post_start_network_policy")):
+                if policy is None:
+                    continue
                 if backend != "opensandbox":
-                    raise ValueError("create-time network policy requires OpenSandbox")
-                NetworkPolicy.resolve(resource["network_policy"], model_url)
+                    raise ValueError("network policy requires OpenSandbox")
+                NetworkPolicy.resolve(policy, model_url)
 
         # Check command references in the same fixed order as execution. A workspace is prepared once.
         ready, prepared = set(), set()
@@ -371,6 +380,18 @@ class TaskSpec(BaseModel, Generic[OptsT]):
         if any(not path for path in self.verify["outputs"]):
             raise ValueError("empty verifier output path")
         validate_file_bindings(outputs.values(), inputs.keys(), self.verify["command"])
+        for step in self.run_agent.get("collect", []):
+            if not step["command"].strip():
+                raise ValueError("empty collect command")
+            if "service" in step and not step["service"].strip():
+                raise ValueError("empty collect service")
+        for artifact in self.run_agent.get("artifacts", []):
+            if normalize_artifact_path(artifact["source"]) is None:
+                raise ValueError(f"invalid artifact source: {artifact['source']!r}")
+            if "dest" in artifact and normalize_artifact_path(artifact["dest"]) is None:
+                raise ValueError(f"invalid artifact dest: {artifact['dest']!r}")
+            if "service" in artifact and not artifact["service"].strip():
+                raise ValueError("empty artifact service")
 
     def write_bindings(self, root: Path, *, mode: Literal["online", "snapshot"], required: bool) -> None:
         stages = {

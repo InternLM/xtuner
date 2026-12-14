@@ -22,6 +22,7 @@ PYTHONPATH="$PWD/plugins:$PYTHONPATH" python -m pytest tests/plugins/mini_agent/
 `request.json` 对应 `dataclasses.asdict(WorkerRequest(...))`。mini-swe 的 `prompt_profile` 可选，缺省使用 `mini`（`plugins/mini_agent/prompts/mini.yaml`，源于 mini-swe-agent 2.4.6）；SWE 任务显式设置 `HarnessSpec("mini_swe", options={"prompt_profile": "swebench"})`。模型采样和模板设置由 `ModelSettings` 统一覆盖 CLI 默认值，单轮输出不超过 `SequenceLimits.max_output`。
 
 - `WorkerRequest.trace_carrier` 可选，旧请求文件缺少该字段时使用空字典。Bridge 在生成请求上保留认证头，并透传 `traceparent`、`tracestate` 和调用路径 baggage。worker 使用标准库处理这些字段。
+- `WorkerRequest.reap_descendants` 可选且必须为布尔，默认 `True`，旧请求文件缺失时沿用。`True` 在 Harness 退出后收干净整棵工具树；`False` 且 Harness 以状态码 0 退出并完成关桥确认时不发信号，存活后代随 worker 退出由内核向上重新托付给祖先 subreaper（常见为容器 PID 1），供常驻服务题的 Verifier 访问。stdin 始终为 `DEVNULL`，不占用 `execd` 管道。
 - `AgentReport` 只报告终态、提交内容和有序原始请求 ID；训练轨迹由服务端 TITO 提供。原生轮次触顶映射为 `MaxTurns`；未恢复的上下文触顶在已有观测请求时映射为 `ContextLimit`，无观测请求时映射为 `CONTEXT_LIMIT`。Anthropic 协议遇到上下文超长时返回 `"prompt is too long"` 并允许客户端按自身策略发起压缩或后续请求，收到新的完整回复后清除未恢复的超长状态。
 - 真实模型与协议 `Failure` 锁存后不重放请求（包括 Anthropic 超长之后新出现的上游失败或客户端坏 JSON）。未知 worker 异常保留完整 fatal 诊断。SIGTERM/SIGINT 触发协作取消，重复信号不打断回收。
 - Agent 总预算覆盖准备与全部轮次；请求有独立时长。进程树另有 10 秒回收预算，桥接关闭最多等待在途 handler 1 秒，不以新的请求预算拖延退出。
@@ -33,6 +34,7 @@ worker主流程为读取请求、检查工具环境、打开Bridge、执行Harne
 
 部署的worker、mini-swe控制子进程和工具降权包装器均通过独立解释器加`-I`启动。`WorkerRequest.tool_env`是宿主在注入控制变量前取得的完整题目环境；普通与降权工具都只使用该基线加工具配置，不继承SDK的私有HOME、PYTHONPATH或凭据。直接调用worker的CLI也须显式提供其题目环境。工具输出持续排空，只保留有界UTF-8头尾；截断不修改命令退出码。
 
+- Claude Code 输出触顶时返回 `HARNESS_MAX_OUTPUT_TOKENS`。2.1.337 在末条 `result` 中给出 `api_error=max_output_tokens`。2.1.119 要求前一条事件为 `assistant(error=max_output_tokens)`，且该 `result` 的 `subtype=success`、`is_error=true`、`api_error` 为空值或缺失。退出码和错误文本不能单独证明触顶。
 - Claude Code 固定注入 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`：2.1.119/2.1.337 在后台任务存活时会拒绝退出（即使已吐最终答复或撞 `--max-turns`），禁用后 `BASH_*_TIMEOUT_MS` 恢复为真正的杀进程超时。
 - Claude Code 使用 Anthropic Messages；OpenCode 使用 Chat Completions；Codex 使用 Responses。桥接只在完整上游响应提交后发送生成内容。Anthropic 流式等待期间发送 ping，已开始的流用 error event 交付上游失败。连接中断不会重放生成。Responses 的普通文本、函数调用和连续轮次映射至 Chat，未支持的服务端工具明确失败。
 - mini-swe 工具输出在读取时持续排空，内存最多保留1MiB头尾；普通输出和提交内容保持完整，较大输出用真实字符数计算现有5000字头尾模板的截断数量。UTF-8及换行处理、命令退出码、超时进程组回收和原生提交终态保留；避免先完整缓冲stdout再截断导致OOM。
@@ -56,16 +58,17 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 
 ## 协议契约与回归
 
-主进程退出码、子工具停止、模型回复是三份独立证据。`run_process_tree` 依次 `find_error_harness_exit`、`cleanup_process_tree`、`resolve_result_process_tree`：只启动一次 Harness，收回整棵工具树和原等待任务，再交付输出。独立 10 秒清理预算不被 Agent 预算消耗，重复取消仍等同一收尾任务。只有停止未确认时返回 AGENT_STOP_UNCONFIRMED；同时有取消或 Bridge 故障时合并上抛。
+主进程退出码、子工具停止、模型回复是三份独立证据。`run_process_tree` 依次 `find_error_harness_exit`、`cleanup_process_tree`、`resolve_result_process_tree`：只启动一次 Harness，默认收回整棵工具树和原等待任务，再交付输出。worker 始终是 subreaper；仅 `reap_descendants=False`、Harness 以状态码 0 退出且关桥确认前未发生超时/取消/Bridge 崩溃时跳过回收；非零退出或上述任意异常（含零退出后关桥确认前的迟到取消与 Bridge 崩溃）仍走 `reap_all_descendants(10s)` 完整收割。独立 10 秒清理预算不被 Agent 预算消耗，重复取消仍等同一收尾任务。只有停止未确认时返回 AGENT_STOP_UNCONFIRMED；同时有取消或 Bridge 故障时合并上抛。
 
 `SessionBridge.generate` 每次只提交一个原模型请求，真实 `Failure` 与非 Anthropic 协议的超长回执锁存后不重放；Anthropic 上下文超长返回 `"prompt is too long"` 并允许客户端按自身策略发起压缩或后续请求，仅在未恢复时结算为 `ContextLimit`（无观测请求时为 `CONTEXT_LIMIT`），后续出现真实 `Failure`（含坏 JSON）则覆写并锁存。只有完整回复中的真实 ID 进入观测历史。worker 只在自己的计时器 `expired()` 时报告 AGENT_TIMEOUT，内层同名异常保留来源。`finalize_report → Bridge 关闭 → raise_if_crashed → publish_worker_result` 确认报告与收尾后，才原子发布 result.json；这些回执不代替宿主的模型会话结算。
 
-| 公开入口                      | 行为测试                                                                                                                       |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布     |
-| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭               |
-| Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、Anthropic 超长透传与压缩续跑/未恢复结算、完整回复和计数隔离     |
-| 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障 |
+| 公开入口                      | 行为测试                                                                                                                                                   |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `python -m mini_agent.worker` | `test_worker.py`：真实外部 Harness、主进程先退出后的子工具回收、Agent 预算与内层超时、取消和独立收尾错误、fatal 与原子发布                                 |
+| 进程树收割与守护进程保留      | `test_process_tree.py`：默认收割、零退出码保留同组与 setsid 守护进程、非零退出/超时/空闲超时/取消及关桥前迟到取消与 Bridge 崩溃完整收割、`stdin=/dev/null` |
+| 请求态空闲看门狗              | `test_idle_watchdog.py`：在途请求冻结计时、慢请求/多轮间隔不误杀、静默收割 setsid 后代、`idle_seconds=None` 关闭                                           |
+| Bridge HTTP 入口              | `test_bridge.py`：HTTP 500 仅生成一次、失败锁存与真实请求历史、Anthropic 超长透传与压缩续跑/未恢复结算、完整回复和计数隔离                                 |
+| 共享协议与宿主交接            | `test_protocol.py` 的 `python -S` 与坏 wire；`tests/rl/test_sandbox_rollout_error_handling.py` 的宿主取消/fatal 和私有验证屏障                             |
 
 宿主从已准备的工作区与公开指令构造 WorkerRequest，worker 返回 AgentReport 或 Failure。具名资源调度、候选交接、私有 grader 投放与确认删除均由宿主负责；worker 不解释资源表。完整契约与接入样例见 [Sandbox Trial](../../xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。共享协议与包入口继续只依赖标准库。
 

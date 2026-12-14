@@ -2,6 +2,9 @@
 
 覆盖的行为（一级为 TestClass，二级为 test 函数）：
 
+- TestGRPOAdvantageEstimation —— 组内奖励归一化
+  - test_std_normalization —— 默认按标准差缩放，关闭后只减均值
+  - test_constant_rewards —— 组内奖励相同时两种模式均返回零
 - TestGAEAdvantageEstimation —— GAE 优势/回报与 session 目标语义
 - TestTrainingSchedule —— pass 顺序、update 切分与 warmup 计数
 - TestResidencyAndGuards —— set_residency 跨角色搬运与 role placement 守卫
@@ -65,6 +68,26 @@ def _state(**overrides) -> RolloutState:
     }
     fields.update(overrides)
     return RolloutState(**fields)
+
+
+class TestGRPOAdvantageEstimation(unittest.TestCase):
+    """GRPO 组内优势计算。"""
+
+    def test_std_normalization(self):
+        # 默认除以组内标准差加 eps，关闭后保留原始奖励差值。
+        rewards = torch.tensor([1.0, 3.0, 5.0])
+        centered = torch.tensor([-2.0, 0.0, 2.0])
+        default = GRPOAdvantageConfig(eps=0.5).build()
+        disabled = GRPOAdvantageConfig(normalize_by_std=False).build()
+        torch.testing.assert_close(default.compute(rewards, []), centered / 2.5)
+        torch.testing.assert_close(disabled.compute(rewards, []), centered)
+
+    def test_constant_rewards(self):
+        # 组内奖励相同时，两种模式都应给出零优势。
+        rewards = torch.ones(3)
+        for enabled in (True, False):
+            estimator = GRPOAdvantageConfig(normalize_by_std=enabled).build()
+            torch.testing.assert_close(estimator.compute(rewards, []), torch.zeros_like(rewards))
 
 
 class TestGAEAdvantageEstimation(unittest.TestCase):
@@ -865,7 +888,13 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
 
         worker = SimpleNamespace(
             get_worker_cfg=_rpc(
-                SimpleNamespace(optimizer_steps=1, pack_strategy="legacy", pack_seed=None, pack_extra_buffer_size=0)
+                SimpleNamespace(
+                    optimizer_steps=1,
+                    pack_strategy="legacy",
+                    pack_seed=None,
+                    pack_extra_buffer_size=0,
+                    loss_cfg=SimpleNamespace(loss_reduction="token"),
+                )
             ),
             get_data_replicate_size=_rpc(1),
             load_train_batch=_rpc(None),

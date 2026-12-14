@@ -106,7 +106,7 @@ class CriticWorker(RoleWorker):
     def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
         """Multimodal refs only: the critic routes experts on its own."""
         resolve_mm_inputs(seq_ctx)
-        seq_ctx.rollout_routed_experts = None
+        seq_ctx.set_rollout_routed_experts(None)
 
     def forward_only(self, seq_ctx: SequenceContext) -> torch.Tensor:
         """Return raw value-head predictions of one sequence context.

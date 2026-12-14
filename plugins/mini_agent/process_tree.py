@@ -1,4 +1,5 @@
-"""Own and reap the entire worker subtree, including setsid grandchildren."""
+"""Own the worker subtree; reap it fully by default, or preserve detached
+daemons on request."""
 
 from __future__ import annotations
 
@@ -25,7 +26,10 @@ async def run_process_tree(
     invocation: Invocation,
     crash_signal: asyncio.Future[int],
     stderr_log: Path,
+    reap_descendants: bool = True,
 ) -> ProcessOutput | Failure:
+    # 始终做 subreaper：零退出保留时内核把存活后代托付给祖先 subreaper（常见为容器 PID 1），
+    # 异常收尾时全部后代（含 detached 新 session）都已在本 worker 名下，可一次收干净。
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
@@ -40,6 +44,8 @@ async def run_process_tree(
                 cwd=invocation.cwd,
                 env=invocation.env,
                 start_new_session=True,
+                # 不继承 execd 的 stdin 管道；stdout/stderr 已落普通文件。
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
             )
@@ -50,8 +56,9 @@ async def run_process_tree(
             # 已拿到启动或等待的原错误，仍须收回本 worker 名下的子工具。
             return_code, run_error = None, exc
         finally:
-            # 主进程退出码不能证明工具已停，先等同一个进程树收尾任务的回执。
-            stop_error, wait_cancel = await cleanup_process_tree(exit_wait)
+            # 仅拿到零退出码且显式保留时跳过收割；异常收尾必须走完整进程树回收。
+            should_reap = reap_descendants or run_error is not None or return_code != 0
+            stop_error, wait_cancel = await cleanup_process_tree(exit_wait, should_reap)
     return resolve_result_process_tree(return_code, run_error, stop_error, wait_cancel, stdout_log, stderr_log)
 
 
@@ -79,13 +86,15 @@ def find_error_harness_exit(
 
 async def cleanup_process_tree(
     exit_wait: asyncio.Task[int] | None,
+    reap: bool = True,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     async def cleanup() -> None:
         try:
-            with phase("worker/tools/stop"):
-                reaped = await reap_all_descendants(timeout=10.0)
-            if not reaped:
-                raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
+            if reap:
+                with phase("worker/tools/stop"):
+                    reaped = await reap_all_descendants(timeout=10.0)
+                if not reaped:
+                    raise AgentStopUnconfirmed("residual tool processes survived SIGKILL")
         finally:
             if exit_wait is not None:
                 if not exit_wait.done():
@@ -106,8 +115,18 @@ async def cleanup_process_tree(
     try:
         stop_task.result()
     except BaseException as exc:
-        return exc, wait_cancel
-    return None, wait_cancel
+        stop_error: BaseException | None = exc
+    else:
+        stop_error = None
+    if not reap and (wait_cancel is not None or stop_error is not None):
+        # 跳过收割期间收到迟到取消或收尾异常，必须补一次受保护的完整收割。
+        reap_error, late_cancel = await cleanup_process_tree(None, reap=True)
+        wait_cancel = wait_cancel or late_cancel
+        if stop_error is None:
+            stop_error = reap_error
+        elif reap_error is not None:
+            stop_error = BaseExceptionGroup("process tree cleanup", [stop_error, reap_error])
+    return stop_error, wait_cancel
 
 
 def resolve_result_process_tree(
@@ -125,7 +144,7 @@ def resolve_result_process_tree(
         # 仅停止未确认时保留单异常出口；取消或 Bridge 故障并存就一并上抛。
         raise errors[0] if len(errors) == 1 else BaseExceptionGroup("Harness execution and tool cleanup", errors)
     assert exit_code is not None
-    # 已取得主进程退出和整棵工具树停止两份回执，现在才交付输出。
+    # 已取得主进程退出回执，且默认回收已完成（或显式零退出保留无异常），现在才交付输出。
     return ProcessOutput(exit_code, stdout_log.read_bytes(), stderr_log.read_bytes())
 
 

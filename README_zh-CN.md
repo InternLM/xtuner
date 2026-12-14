@@ -97,7 +97,7 @@ XTuner V1 致力于持续提升超大规模 MoE 模型的预训练、指令微�
 
 - ✅ **多模态预训练** - 全面支持视觉语言模型训练
 - ✅ **多模态监督微调** - 针对指令跟随优化
-- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization
+- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization ([按 token 或 Trial 归约](docs/zh_cn/rl/advanced_tutorial/loss.md#grpolossconfig))
 
 **即将推出**
 

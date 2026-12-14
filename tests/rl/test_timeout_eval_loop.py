@@ -1,4 +1,9 @@
-"""Timeout policy and evaluation through real CPU execution, traces and HTTP."""
+"""Training recovery and evaluation through real CPU execution, traces and HTTP.
+
+TestOutputLimit
+    test_output_limit_requires_opt_in_and_exact_code
+    test_output_limit_training_admission
+"""
 
 import asyncio
 import sys
@@ -343,15 +348,82 @@ def test_timeout_recovery_export_cancel_still_releases_original_session(tmp_path
     asyncio.run(scenario())
 
 
-def test_timeout_model_settlement_error_cannot_enter_recovery(tmp_path, monkeypatch):
+class TestOutputLimit:
+    """训练恢复只覆盖已结算、可监督的输出触顶轨迹。"""
+
+    def test_output_limit_requires_opt_in_and_exact_code(self, tmp_path, monkeypatch):
+        # 默认关闭、评测模式和相似失败码均不导出轨迹。
+        async def scenario():
+            async with services(tmp_path, r3=True) as rig:
+                code = "HARNESS_MAX_OUTPUT_TOKENS"
+                for sid, failure, options in (
+                    (21, code, {}),
+                    (22, code, {"mode": "eval", "train_on_output_limit": True}),
+                    (23, code + "_OTHER", {"train_on_output_limit": True}),
+                ):
+                    loop, _ = build(rig, **options)
+                    with monkeypatch.context() as patch:
+                        export = gate_rpc(patch, loop.trace_store.export_session)
+                        export.release.set()
+                        [part] = await loop.generate_sample(input_state(sid, failure_code=failure))
+                    assert not export.entered.is_set()
+                    assert part.status == Status.FAILED and part.reward is None
+                    assert part.extra_fields["agent_failure"]["code"] == failure
+                    discard_rollout_state(part)
+                assert "budget" not in read_report(tmp_path)["admission"]
+                assert not await get_store().list_sessions.remote()
+
+        asyncio.run(scenario())
+
+    def test_output_limit_training_admission(self, tmp_path):
+        # 仅有效分支获得训练零分，执行记录始终无分数，拒绝时保留原失败。
+        async def scenario():
+            async with services(tmp_path, r3=True) as rig:
+                code = "HARNESS_MAX_OUTPUT_TOKENS"
+                for sid, case in enumerate(("empty", "unsupervised", "pack", "valid"), start=21):
+                    limits = SequenceLimits(4096, 2 if case == "pack" else 4096, 100)
+                    loop, _ = build(rig, train_on_output_limit=True, limits=limits)
+                    source = input_state(
+                        sid, failure_code=code, empty=case == "empty", unsupervised=case == "unsupervised"
+                    )
+                    parts = await loop.generate_sample(source)
+                    attempt = read_report(tmp_path)["attempts"][str(sid)]
+                    assert attempt["score"] is None and not await get_store().list_sessions.remote()
+                    audit = attempt["admission"]["budget"]
+                    if case == "valid":
+                        assert audit["accepted"] and audit["reason"] == "output_token_limit_zero"
+                        assert audit["training_score"] == 0.0 and audit["execution_failure"]["code"] == code
+                        assert len(parts) == 2 and sum(p.train_meta.supervised_tokens for p in parts) == 3
+                        for part in parts:
+                            assert part.status == Status.COMPLETED and part.reward == {"score": 0.0}
+                            assert (
+                                part.finish_reason == "length"
+                                and part.extra_fields["agent_terminal"] == "OutputTokenLimit"
+                            )
+                            assert part.extra_fields["reward_source"] == "agent_budget_zero"
+                            assert part.extra_fields["verifier_present"] is False
+                            assert part.extra_fields["recovered_failure"]["code"] == code
+                    else:
+                        assert not audit["accepted"]
+                        assert audit["reason"] == ("SEQUENCE_LIMIT" if case == "pack" else "TRACE_INCOMPLETE")
+                        assert len(parts) == 1 and parts[0].status == Status.FAILED and parts[0].reward is None
+                        assert parts[0].extra_fields["agent_failure"]["code"] == code
+                    for part in parts:
+                        discard_rollout_state(part)
+
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_code", [None, "HARNESS_MAX_OUTPUT_TOKENS", "SANDBOX_OOM"])
+def test_model_settlement_error_cannot_enter_recovery(tmp_path, monkeypatch, failure_code):
     async def scenario():
         async with services(tmp_path, r3=True) as rig:
-            loop, _ = build(rig, train_on_timeout=True)
+            loop, _ = build(rig, train_on_timeout=True, train_on_output_limit=True, train_on_sandbox_oom=True)
             # An invalid external RPC packet fails the real controller method.
             gate = gate_rpc(monkeypatch, loop.rollout_ctl.finish_agent_session, corrupt=True)
             gate.release.set()
             with pytest.raises(TypeError):
-                await loop.generate_sample(input_state())
+                await loop.generate_sample(input_state(failure_code=failure_code))
             assert gate.submissions and not ObservedState.parts
             assert not await get_store().list_sessions.remote()
             assert not read_report(tmp_path)["admission"]
