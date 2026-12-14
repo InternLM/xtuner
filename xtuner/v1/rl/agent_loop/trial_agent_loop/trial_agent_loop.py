@@ -205,6 +205,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             )
             ctx.output_dir.mkdir(parents=True, exist_ok=True)
 
+            execution_outcome: TrialResult | Failure | None = None
             training_result: list[RolloutState] | Failure = []
             trace_session = _TraceSession()
             try:
@@ -251,6 +252,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     await self._release_trace_session(
                         ctx,
                         expect_session=trace_session.confirmed_sid,
+                        discard=execution_outcome is None
+                        or (isinstance(execution_outcome, Failure) and execution_outcome.code == "MODEL_UNSETTLED"),
                     )
 
                 if gate is not None and isinstance(execution_outcome, TrialResult):
@@ -352,13 +355,16 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                 raise
             return Failure("TRACE_EXPORT_EXCEPTION", "trace", str(exc))
 
-    async def _release_trace_session(self, ctx: TrialContext, *, expect_session: bool) -> None:
+    async def _release_trace_session(self, ctx: TrialContext, *, expect_session: bool, discard: bool = False) -> None:
         sid = ctx.session_id
         deferred = None
         try:
-            released, deferred = await finish_owned(
-                asyncio.ensure_future(self.trace_store.release_sessions.remote([sid]))
+            release_ref = (
+                self.trace_store.release_sessions.remote([sid], discard=True)
+                if discard
+                else self.trace_store.release_sessions.remote([sid])
             )
+            released, deferred = await finish_owned(asyncio.ensure_future(release_ref))
             if isinstance(released, BaseException):
                 raise released
             if expect_session and released != [sid]:

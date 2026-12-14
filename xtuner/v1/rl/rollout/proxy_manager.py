@@ -91,8 +91,9 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
                     self._register_session_url(worker.session_url)
 
     def retire_sessions(self, session_ids: list[str]) -> None:
-        if self._affinity is not None:
-            self._affinity.retire_sessions(session_ids)
+        affinity = self._affinity
+        if affinity is not None:
+            affinity.retire_sessions(session_ids)
 
     def close(self) -> None:
         try:

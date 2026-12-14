@@ -679,11 +679,20 @@ def test_cleanup_cannot_mask_an_unsettled_original_model_request(
             pending = asyncio.create_task(probe("original model request"))
             try:
                 await asyncio.wait_for(arrived.wait(), 5)
-                with pytest.raises(Exception) as caught:
-                    await execute_trial(cfg, replace(ctx, fail_fast=fail_fast), dispatch_mode="local", trial_cpus=1)
-                errors = error_leaves(caught.value)
-                assert any("MODEL_UNSETTLED" in str(exc) for exc in errors), errors
-                assert any(isinstance(exc, UnexpectedCleanupError) for exc in errors) is fail_fast
+                if fail_fast:
+                    with pytest.raises(Exception) as caught:
+                        await execute_trial(cfg, replace(ctx, fail_fast=True), dispatch_mode="local", trial_cpus=1)
+                    errors = error_leaves(caught.value)
+                    assert any("MODEL_UNSETTLED" in str(exc) for exc in errors), errors
+                    assert any(isinstance(exc, UnexpectedCleanupError) for exc in errors)
+                else:
+                    outcome = await execute_trial(
+                        cfg, replace(ctx, fail_fast=False), dispatch_mode="local", trial_cpus=1
+                    )
+                    assert isinstance(outcome, Failure)
+                    assert outcome.code == "MODEL_UNSETTLED"
+                    assert outcome.phase == "model/settle"
+                    assert "MODEL_UNSETTLED" in outcome.detail
                 assert platform.deleted == {"sandbox-1"}
                 assert len((await server.request_status.remote())["active"]) == 1
                 assert error_record(caplog, "model/settle")["isolation"] == {"model_session": "unconfirmed"}

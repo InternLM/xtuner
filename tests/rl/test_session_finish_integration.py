@@ -14,7 +14,7 @@ from tokenizers.models import WordLevel
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput
-from xtuner.v1.rl.rollout.controller import RolloutController
+from xtuner.v1.rl.rollout.controller import ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS, RolloutController
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.session_server import SessionServerActor
@@ -657,7 +657,7 @@ def test_real_cpu_trial_stops_tools_and_settles_model_before_private_grader_uplo
             _, worker = controller_for(server, url)
             await worker.get_session_server.remote()
 
-            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})
+            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class ExistingModelController(RolloutController):
                 def __init__(self):
                     process = RolloutServerProcess(0, (0,), (0,))

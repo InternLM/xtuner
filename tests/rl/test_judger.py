@@ -168,7 +168,7 @@ class TestComposedJudgerUnit(unittest.TestCase):
             preprocessor.executor = threading.Lock()
             remote = RemoteJudger(actor, judger_name="shared", preprocess_judger=preprocessor)
             serial_remote = RemoteJudger("shared-judge-actor", judger_name="shared", preprocess_judger=preprocessor)
-            store = Mock(release_sessions=Mock(remote=AsyncMock(side_effect=lambda ids: ids)))
+            store = Mock(release_sessions=Mock(remote=AsyncMock(side_effect=lambda ids, **_: ids)))
             settled = []
             rollout_ctl = Mock()
 
