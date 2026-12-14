@@ -65,6 +65,10 @@ class Job:
     command_id: str | None = None
     terminal: bool = False
     return_code: int | None = None
+    # wait 收到的自然退出码与 stop 后的退出码有不同语义。
+    wait_return_code: int | None = field(default=None, init=False)
+    outcome_failure: Failure | None = field(default=None, init=False)
+    stop_failure: Failure | None = field(default=None, init=False)
     artifact_paths: dict[str, str] = field(default_factory=dict)
     artifact_errors: dict[str, str] = field(default_factory=dict)
     session_id: str | None = None
@@ -85,7 +89,17 @@ class Job:
     async def _start(self, command: str, cwd: str, timeout: float) -> Failure | None:
         raise NotImplementedError
 
+    def record_failure(self, failure: Failure) -> Failure:
+        # 主命令和服务检查并发，先收到的失败不能被后到的回执或超时覆盖。
+        if self.outcome_failure is None:
+            self.outcome_failure = failure
+        return self.outcome_failure
+
     async def wait(self, timeout: float) -> int | Failure:
+        result = await self._wait(timeout)
+        return self.record_failure(result) if isinstance(result, Failure) else result
+
+    async def _wait(self, timeout: float) -> int | Failure:
         raise NotImplementedError
 
     async def collect(self, outputs: Sequence[str]) -> tuple[int, dict[str, bytes]] | Failure:
@@ -186,7 +200,7 @@ class NativeJob(Job):
             self.launch_error_seen = True
             raise
 
-    async def wait(self, timeout: float) -> int | Failure:
+    async def _wait(self, timeout: float) -> int | Failure:
         assert self.command_id is not None
         # Recover reads of this original ID only. A terminal status needs an
         # actual rc for execution evidence; capture it before any log download.
@@ -208,7 +222,7 @@ class NativeJob(Job):
                     if type(rc) is not int:
                         return Failure("EXIT_CODE_MISSING", "job", self.command_id)
                     # Keep this fact even if a later log or artifact read fails.
-                    self.return_code = rc
+                    self.return_code = self.wait_return_code = rc
                     output = await self._commands.get_command_output(self.command_id)
                     if isinstance(output, Failure):
                         return output
@@ -291,6 +305,8 @@ class NativeJob(Job):
 
 
 class DetachedJob(Job):
+    _launched: bool = False
+
     async def _start(self, command: str, cwd: str, timeout: float) -> Failure | None:
         script = (
             "#!/bin/bash\n"
@@ -305,6 +321,7 @@ class DetachedJob(Job):
         uploaded = await self.client.upload(self.resource, path, script.encode(), timeout=self.budgets.request)
         if isinstance(uploaded, Failure):
             return uploaded
+        self._launched = True
         launched = await self.client.exec(
             self.resource,
             f"setsid nohup bash {shlex.quote(path)} >/dev/null 2>&1 </dev/null &",
@@ -313,10 +330,13 @@ class DetachedJob(Job):
         )
         if isinstance(launched, Failure):
             return None  # Unknown receipt: recover the original PID instead of relaunching.
-        return None if launched.return_code == 0 else Failure("JOB_LAUNCH", "launch", launched.stderr)
+        if launched.return_code:
+            self._launched = False
+            return Failure("JOB_LAUNCH", "launch", launched.stderr)
+        return None
 
-    async def _read_pid(self) -> int | Failure | None:
-        value = await self.client.download(self.resource, self.directory + "/pid", timeout=self.budgets.request)
+    async def _read_pid(self, timeout: float) -> int | Failure | None:
+        value = await self.client.download(self.resource, self.directory + "/pid", timeout=timeout)
         if not isinstance(value, bytes):
             return value
         try:
@@ -327,7 +347,7 @@ class DetachedJob(Job):
         except ValueError:
             return Failure("JOB_LOST", "monitor", "invalid PID")
 
-    async def wait(self, timeout: float) -> int | Failure:
+    async def _wait(self, timeout: float) -> int | Failure:
         """Recover the original PID/rc files; observe_process owns bounded read
         recovery.
 
@@ -336,7 +356,7 @@ class DetachedJob(Job):
         """
         async with asyncio.timeout(self.budgets.read_recovery):
             while True:
-                pid = await self._read_pid()
+                pid = await self._read_pid(self.budgets.request)
                 if type(pid) is int:
                     break
                 if isinstance(pid, Failure) and pid.code == "JOB_LOST":
@@ -354,7 +374,7 @@ class DetachedJob(Job):
             read_rc=self.read_rc,
         )
         if rc is not None:
-            self.return_code = rc
+            self.return_code = self.wait_return_code = rc
             self.terminal = True
         self._write_diagnostic("json", json.dumps(diagnostics))
         if rc is None:
@@ -380,16 +400,33 @@ class DetachedJob(Job):
         except ValueError as exc:
             raise httpx.RemoteProtocolError("invalid exit code") from exc
 
+    async def stop_on_exit(self, timeout: float) -> Failure | None:
+        if self.terminal or not self._launched:
+            return None
+        return await self.stop(timeout)
+
     async def stop(self, timeout: float) -> Failure | None:
-        pid = await self._read_pid()
-        if type(pid) is not int:
-            return Failure("STOP_UNCONFIRMED", "stop", self.id + ": " + repr(pid))
-        command = (
-            f"kill -TERM -- -{pid} 2>/dev/null || true; "
-            f"for i in {{1..20}}; do kill -0 -- -{pid} 2>/dev/null || exit 0; sleep 0.1; done; "
-            f"kill -KILL -- -{pid} 2>/dev/null || true; ! kill -0 -- -{pid} 2>/dev/null"
-        )
-        result = await self.client.exec(self.resource, command, cwd="/tmp", timeout=timeout)
-        if isinstance(result, Failure) or result.return_code != 0:
-            return Failure("STOP_UNCONFIRMED", "stop", self.id)
-        return None
+        # 读 PID 和停止进程组共享一个期限，不能各等一个完整的 RPC 预算。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            async with asyncio.timeout_at(deadline) as scope:
+                pid = await self._read_pid(min(timeout, self.budgets.request))
+                if type(pid) is not int:
+                    return Failure("STOP_UNCONFIRMED", "stop", self.id + ": " + repr(pid))
+                command = (
+                    f"kill -TERM -- -{pid} 2>/dev/null || true; "
+                    f"for i in {{1..20}}; do kill -0 -- -{pid} 2>/dev/null || exit 0; sleep 0.1; done; "
+                    f"kill -KILL -- -{pid} 2>/dev/null || true; ! kill -0 -- -{pid} 2>/dev/null"
+                )
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return Failure("STOP_UNCONFIRMED", "stop", self.id)
+                result = await self.client.exec(self.resource, command, cwd="/tmp", timeout=remaining)
+                if not isinstance(result, Failure) and result.return_code == 0:
+                    self.terminal = True
+                    return None
+        except TimeoutError:
+            if not scope.expired():
+                raise
+        return Failure("STOP_UNCONFIRMED", "stop", self.id)

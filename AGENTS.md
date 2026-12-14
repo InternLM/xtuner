@@ -19,6 +19,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 运行 `.dev_scripts/check_agent_boundaries.py` 检查导入边界；共享协议用现有 `python -S` 测试验证。测试走公开 API 和真实项目路径，仅替换外部依赖。必要说明与测试保存在本仓库，独立设计仓库仅补充历史。
 
+超时补验默认关闭。`verify_on_agent_timeout` 只接受 worker 的 `AGENT_TIMEOUT/harness` 回执，仍须确认工具停止与模型结算。回归见 `tests/rl/test_agent_timeout_verify.py`。
+
 分箱交接遵循 [Trial 契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。先执行 `run_agent.collect` 再快照，释放前确定实际产物类型，评分前还原。可选源缺失与暂存传输失败须区分，见 `tests/rl/test_sandbox_compose.py`。
 
 ## 错误处理与中文注释

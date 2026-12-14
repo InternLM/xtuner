@@ -15,7 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import read_project_quota
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import SandboxRuntime, validate_file_bindings
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.runtime import (
+    AgentTimeoutResult,
+    SandboxRuntime,
+    validate_file_bindings,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
     AgentStageInput,
@@ -66,6 +70,7 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
     default_resources。"""
 
     runtime: SandboxRuntimeConfig
+    verify_on_agent_timeout: bool = False
     decode_grade: GradeDecoder[OptsT] | None = None  # 走默认 run_task 时必填；子类覆写 run_task 时可省略
     # 单次 Attempt 的准入资源标价 (CPU, GiB, boxes)。可填资源峰值，也可填异构
     # 数据集的预估均值；None 保留原固定并发。
@@ -145,12 +150,16 @@ class SandboxTrial(Trial, Generic[OptsT]):
         if isinstance(agent_stage, Failure):
             return agent_stage
         agent, inputs, captured = agent_stage
-        evidence = await self._run_verify_stage(spec, rt, inputs, captured)
+        timeout = agent.failure if isinstance(agent, AgentTimeoutResult) else None
+        evidence = await self._run_verify_stage(spec, rt, inputs, captured, timeout)
         if isinstance(evidence, Failure):
             return evidence
         score = self._decode_grade(evidence, spec.grade_options)
         if isinstance(score, Failure):
-            return score
+            return timeout if timeout is not None and score.code == "VERIFIER_INCOMPLETE" else score
+        if isinstance(agent, AgentTimeoutResult):
+            # 超时回执没有请求列表，按服务端已提交顺序导出。
+            return TrialResult(score=score, terminal="AgentTimeout", observed_request_ids=None)
         return TrialResult(
             score=score, terminal=agent.report.terminal, observed_request_ids=agent.report.observed_request_ids
         )
@@ -186,7 +195,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
 
     async def _run_agent_stage(
         self, task: TaskInput, spec: TaskSpec, rt: SandboxRuntime
-    ) -> tuple[AgentResult, dict[str, bytes], list[tuple[ArtifactTransfer, bytes]]] | Failure:
+    ) -> tuple[AgentResult | AgentTimeoutResult, dict[str, bytes], list[tuple[ArtifactTransfer, bytes]]] | Failure:
         agent_stage, verify_stage = spec.run_agent, spec.verify
         agent_name, verify_name = agent_stage["sandbox"], verify_stage["sandbox"]
         bound = await self._use(agent_name, rt, include_harness_mounts=True)
@@ -196,7 +205,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
         if isinstance(err := await rt.install_harness(agent_handle, stage="before_agent"), Failure):
             return err
         outputs, paths = agent_stage.get("outputs", {}), tuple(dict.fromkeys(agent_stage.get("outputs", {}).values()))
-        agent = await rt.run_agent(ws, task.instruction, **({"outputs": paths} if paths else {}))
+        agent = await rt.run_agent(
+            ws, task.instruction, outputs=paths, settle_on_timeout=self.cfg.verify_on_agent_timeout
+        )
         if isinstance(agent, Failure):
             return agent
         inputs = bind_agent_inputs(self.ctx.output_dir, outputs, agent.artifacts, verify_stage.get("inputs", {}))
@@ -209,6 +220,8 @@ class SandboxTrial(Trial, Generic[OptsT]):
         for artifact in agent_stage.get("artifacts", []):
             snapshot = await rt.capture_artifact(agent_handle, artifact)
             if isinstance(snapshot, Failure):
+                if isinstance(agent, AgentTimeoutResult) and snapshot.code == "ARTIFACT_MISSING":
+                    return agent.failure
                 return snapshot
             if snapshot is not None:
                 payload, kind = snapshot
@@ -229,6 +242,7 @@ class SandboxTrial(Trial, Generic[OptsT]):
         rt: SandboxRuntime,
         inputs: dict[str, bytes],
         captured: list[tuple[ArtifactTransfer, bytes]],
+        timeout: Failure | None,
     ) -> GradeEvidence | Failure:
         verify_stage = spec.verify
         bound = await self._use(verify_stage["sandbox"], rt)
@@ -247,6 +261,9 @@ class SandboxTrial(Trial, Generic[OptsT]):
             **({"inputs": inputs} if inputs else {}),
         )
         if isinstance(evidence, Failure):
+            # 只有验分命令本身无分才回落，准备、恢复和释放失败仍原样交回。
+            if timeout is not None and evidence.code in {"JOB_TIMEOUT", "RESULT_MISSING"}:
+                return timeout
             return evidence
         # 已取得验分回执；所需释放全部确认后才允许 decoder 出分。
         for name in reversed(self._opened):
