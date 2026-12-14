@@ -243,13 +243,15 @@ flowchart LR
 
 训练默认`train_on_timeout=False`；显式开启后，仅已完成执行和模型结算的`AGENT_TIMEOUT`可恢复。转换边界按SID导出服务端已提交的完整TITO分支（`observed_request_ids=None`），沿用真实token、logprob、模型版本、共享祖先去重、R3、回滚与pack校验。至少一个有效监督token才恢复为完成样本，奖励使用有限的`timeout_reward`（默认0.0），`finish_reason="timeout"`、`agent_terminal="AgentTimeout"`，并在`agent_timeout`保留原Failure。
 
-原执行仍记超时、无评分；恢复或拒绝单独记录`admission/timeout`。无轨迹、无监督或pack拒绝回收半成品并保留原超时Failure。轨迹导出或字段损坏在 `fail_fast=False` 时拒绝恢复并保留原超时，开启时收尾后抛出。`ATTEMPT_TIMEOUT`、`TRIAL_CLEANUP_EXCEPTION` 和其他失败不恢复。恢复样本继续通过Teacher、任务校验和按SID组准入，因此全组相同固定奖励仍会被过滤。
+原执行仍记超时、无评分；恢复或拒绝单独记录`admission/timeout`。无轨迹、无监督或pack拒绝回收半成品并保留原超时Failure。轨迹导出或字段损坏在 `fail_fast=False` 时拒绝恢复并保留原超时，开启时收尾后抛出。`ATTEMPT_TIMEOUT`、`TRIAL_CLEANUP_EXCEPTION` 等失败不适用超时恢复。恢复样本继续通过Teacher、任务校验和按SID组准入，因此全组相同固定奖励仍会被过滤。
+
+`train_on_output_limit` 默认关闭。显式开启后，训练仅对 `HARNESS_MAX_OUTPUT_TOKENS` 复用上述结算、监督和 pack 检查。通过时各分段记 `OutputTokenLimit`、`finish_reason="length"` 和训练奖励 0.0，来源为 `agent_budget_zero`，没有验证器评分。执行仍记原失败，准入结果单独记录在 `admission/budget`，评测保持无分数。
 
 ```mermaid
 flowchart LR
     A["执行、模型结算与原始事实"] --> B{"构建模式"}
     B -->|"eval"| C["单个真实成绩或无分数Failure"]
-    B -->|"train"| D["正常轨迹或显式Agent超时恢复"]
+    B -->|"train"| D["正常轨迹或显式恢复超时、输出触顶"]
     D --> E["完整训练分段；原组准入"]
     C --> F["等待Store释放后交接"]
     E --> F

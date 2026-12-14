@@ -1,5 +1,9 @@
 """Installed CLI programs call a real bridge; only their external model is
-replaced."""
+replaced.
+
+TestClaudeOutputLimit
+    test_claude_output_limit_requires_structured_terminal_evidence
+"""
 
 import asyncio
 import json
@@ -22,7 +26,7 @@ from mini_agent import (
     WorkerRequest,
     decode_worker_result,
 )
-from mini_agent.harness_api import HarnessContext
+from mini_agent.harness_api import HarnessContext, ProcessOutput
 from mini_agent.harnesses import claude_code_text_only_hook
 from mini_agent.harnesses.claude_code import ClaudeCodeHarness
 from mini_agent.protocol import Failure
@@ -186,6 +190,32 @@ def _claude_context(tmp_path, tool_user=None):
         tool_env=dict(os.environ),
         env={},
     )
+
+
+class TestClaudeOutputLimit:
+    """Claude Code 两种输出上限回执。"""
+
+    def test_claude_output_limit_requires_structured_terminal_evidence(self, tmp_path):
+        # 旧版必须紧邻末条 result，新版直接读取 api_error，普通错误文本不能证明触顶。
+        assistant = {"type": "assistant", "error": "max_output_tokens"}
+        result = {"type": "result", "subtype": "success", "is_error": True, "result": "max_output_tokens"}
+
+        def interpret(*events):
+            stdout = "\n".join(map(json.dumps, events)).encode()
+            return ClaudeCodeHarness().interpret(ProcessOutput(1, stdout, b""), _claude_context(tmp_path))
+
+        limit = Failure("HARNESS_MAX_OUTPUT_TOKENS", "agent", "max_output_tokens")
+        assert interpret(dict(result, api_error="max_output_tokens")) == limit
+        assert interpret(assistant, result) == limit
+        for events in (
+            (result,),
+            (assistant, {"type": "system"}, result),
+            (assistant, result, result),
+            (assistant, dict(result, api_error="other")),
+            (assistant, dict(result, is_error=False)),
+            (assistant, dict(result, subtype="error")),
+        ):
+            assert interpret(*events) == Failure("HARNESS_EXIT", "agent", "claude exit=1")
 
 
 def _read_event(path, cwd=None):

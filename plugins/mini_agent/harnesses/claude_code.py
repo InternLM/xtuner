@@ -82,18 +82,31 @@ class ClaudeCodeHarness(HarnessAdapter):
         return ctx.cli_invocation(argv, home=home, env=cli_env)
 
     def interpret(self, proc: ProcessOutput, ctx: HarnessContext) -> HarnessOutcome | Failure:
-        # 1) 先找 JSONL 里的 result 事件：原生 --max-turns 即使以非零码退出也属于策略触顶而非 HARNESS_EXIT。
+        # 先读末条 result 及其紧邻事件，策略触顶时 Claude 也可能非零退出。
         events = parse_jsonl_stdout(proc, strict=False)
         result_ev: JsonObject | None = None
+        previous: JsonObject = {}
         if not isinstance(events, Failure):
-            result_ev = next((ev for ev in reversed(events) if ev.get("type") == "result"), None)
-        if result_ev is not None and result_ev.get("subtype") == "error_max_turns":
+            stream = reversed(events)
+            result_ev = next((ev for ev in stream if ev.get("type") == "result"), None)
+            previous = next(stream, {})
+        if result_ev is not None:
             text: JsonValue = result_ev.get("result")
-            return HarnessOutcome("MaxTurns", text if isinstance(text, str) else None)
-        # 2) 非 max-turns 场景仍要求退出码为 0。
+            if result_ev.get("subtype") == "error_max_turns":
+                return HarnessOutcome("MaxTurns", text if isinstance(text, str) else None)
+            # 2.1.337 直接报告 api_error，2.1.119 只在紧邻的 assistant 事件中报告错误码。
+            if result_ev.get("api_error") == "max_output_tokens" or (
+                result_ev.get("api_error") is None
+                and result_ev.get("subtype") == "success"
+                and result_ev.get("is_error") is True
+                and previous.get("type") == "assistant"
+                and previous.get("error") == "max_output_tokens"
+            ):
+                detail = text if isinstance(text, str) and text else "max_output_tokens"
+                return Failure("HARNESS_MAX_OUTPUT_TOKENS", "agent", detail)
         if (err := proc.require_zero_exit("claude")) is not None:
             return err
-        # 3) 校验正常完成事件。
+        # 校验正常完成事件。
         if result_ev is None:
             return (
                 events
