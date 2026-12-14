@@ -11,6 +11,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 from builtins import BaseExceptionGroup
 from collections.abc import Mapping
@@ -25,6 +26,7 @@ from . import otel
 
 _files: dict[tuple[str, int], Any] = {}
 _write_errors: set[str] = set()
+_write_lock = threading.Lock()
 _writer_id = uuid4().hex[:12]
 _active: contextvars.ContextVar[Observation | None] = contextvars.ContextVar("rollout_observation", default=None)
 _span: contextvars.ContextVar[Span | None] = contextvars.ContextVar("rollout_span", default=None)
@@ -34,9 +36,10 @@ _parent_carrier: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.
 
 
 def _close_journals() -> None:
-    for stream in _files.values():
-        stream.close()
-    _files.clear()
+    with _write_lock:
+        for stream in _files.values():
+            stream.close()
+        _files.clear()
 
 
 atexit.register(_close_journals)
@@ -109,16 +112,21 @@ class Observation:
         key = (str(directory), os.getpid())
         try:
             line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-            if key not in _files:
-                directory.mkdir(parents=True, exist_ok=True)
-                path = directory / f"events.{socket.gethostname()}.{os.getpid()}.{_writer_id}.jsonl"
-                _files[key] = path.open("a", encoding="utf-8", buffering=1)
-            # Each process has a separate file. Line buffering persists records
-            # without depending on Ray's deduplicated terminal output.
-            _files[key].write(line)
+            with _write_lock:
+                if key not in _files:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    path = directory / f"events.{socket.gethostname()}.{os.getpid()}.{_writer_id}.jsonl"
+                    _files[key] = path.open("a", encoding="utf-8", buffering=1)
+                # Each process has a separate file. Line buffering persists records
+                # without depending on Ray's deduplicated terminal output.
+                _files[key].write(line)
         except (TypeError, ValueError, OSError) as exc:
-            if key[0] not in _write_errors:
-                _write_errors.add(key[0])
+            should_warn = False
+            with _write_lock:
+                if key[0] not in _write_errors:
+                    _write_errors.add(key[0])
+                    should_warn = True
+            if should_warn:
                 logging.getLogger(__name__).warning(
                     "Rollout observation journal failed (%s): %s", type(exc).__name__, directory
                 )

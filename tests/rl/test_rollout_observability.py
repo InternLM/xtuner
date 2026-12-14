@@ -194,3 +194,23 @@ def test_report_exposes_missing_terminal_when_observation_ends_inside_utf8(tmp_p
     assert report["execution"]["attempts"]["finished"] == 0
     assert report["coverage"]["malformed_lines"] == 1
     assert report["coverage"]["missing_terminals"] == 1
+
+
+def test_observation_emit_is_thread_safe_under_concurrent_writers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    num_threads, per_thread = 8, 40
+
+    def worker(tid: int) -> None:
+        obs = Observation(tmp_path, {"run_id": "mt", "session_id": f"s-{tid}"})
+        for idx in range(per_thread):
+            obs.emit("tick", thread=tid, seq=idx, payload="x" * 64)
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        list(pool.map(worker, range(num_threads)))
+
+    journal = next(tmp_path.glob("events.*.jsonl"))
+    lines = journal.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == num_threads * per_thread
+    parsed = [json.loads(line) for line in lines]
+    assert len({(r["data"]["thread"], r["data"]["seq"]) for r in parsed}) == num_threads * per_thread

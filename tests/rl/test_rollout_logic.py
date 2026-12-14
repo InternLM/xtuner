@@ -11,9 +11,12 @@
 """
 
 import asyncio
+import json
+import tempfile
 import threading
 import unittest
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -506,16 +509,22 @@ class TestRolloutProxyManager(unittest.TestCase):
     _ROUTED_PROXY_URL = "http://routed-proxy"
     _ROUTED_PROXY_ADMIN_URL = "http://routed-proxy-admin"
 
-    def _build_manager(self):
+    def _build_manager(self, *, routed_proxy_url=_ROUTED_PROXY_URL, routed_proxy_admin_url=_ROUTED_PROXY_ADMIN_URL):
         config = SimpleNamespace(
             model_name="test-model",
-            routed_proxy_url=self._ROUTED_PROXY_URL,
-            routed_proxy_admin_url=self._ROUTED_PROXY_ADMIN_URL,
+            routed_proxy_url=routed_proxy_url,
+            routed_proxy_admin_url=routed_proxy_admin_url,
             worker_log_dir=None,
             cross_weight_update_rollout=None,
             session_affinity=False,
         )
         return RolloutProxyManager(config)
+
+    def test_missing_proxy_urls_raise_instead_of_falling_back_to_stale_domain(self):
+        with self.assertRaisesRegex(ValueError, r"routed_proxy_url \(e.g. from ROLLOUT_PROXY_URL\)"):
+            self._build_manager(routed_proxy_url="")
+        with self.assertRaisesRegex(ValueError, r"routed_proxy_admin_url \(e.g. from ROLLOUT_PROXY_ADMIN_URL\)"):
+            self._build_manager(routed_proxy_admin_url="")
 
     def test_replace_registered_session_urls_replaces_proxy_registrations(self):
         manager = self._build_manager()
@@ -848,6 +857,45 @@ class TestSGLangWorker(unittest.TestCase):
 
 
 class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
+    def test_start_session_server_forwards_multimodal_image_token_id(self):
+        # 行为：_start_session_server 从 config.json 透传非负整数 image_token_id，纯文本模型透传 None。
+        for cfg_json, expected in (({"image_token_id": 99}, 99), ({}, None), ({"image_token_id": -1}, None)):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                (Path(tmpdir) / "config.json").write_text(json.dumps(cfg_json))
+                worker = RolloutWorker.__new__(RolloutWorker)
+                worker.server_launch_spec = SimpleNamespace(
+                    accepts_rollout_requests=True, placement_group_bundle_idxs=[0]
+                )
+                worker.session_server_actor = None
+                worker.server_url, worker.host, worker.session_server_port, worker.rank = (
+                    "http://127.0.0.1:8000",
+                    "127.0.0.1",
+                    8080,
+                    0,
+                )
+                worker.enable_return_routed_experts = worker.supports_routed_experts_start_len = False
+                worker.config = SimpleNamespace(
+                    model_path=tmpdir,
+                    tokenizer_path=None,
+                    session_server_timeout=10.0,
+                    session_http_max_body_bytes=1024,
+                    cross_weight_update_rollout=None,
+                    worker_log_dir=Path(tmpdir),
+                    model_name="test",
+                )
+                actor_cls = MagicMock()
+                actor_cls.options.return_value.remote.return_value = MagicMock()
+                with (
+                    patch("xtuner.v1.rl.rollout.worker.ray.util.get_current_placement_group", return_value=None),
+                    patch("xtuner.v1.rl.rollout.worker.PlacementGroupSchedulingStrategy", return_value=None),
+                    patch("xtuner.v1.rl.rollout.worker.ray.remote", return_value=actor_cls),
+                    patch("xtuner.v1.rl.rollout.worker.ray.get", return_value="http://127.0.0.1:8080"),
+                ):
+                    worker._start_session_server()
+                self.assertEqual(
+                    actor_cls.options.return_value.remote.call_args.kwargs["multimodal_trace_image_token_id"], expected
+                )
+
     def _build_partial_rollout_worker(self, *, eos_token: list[int] | None = None):
         worker = RolloutWorker.__new__(RolloutWorker)
         worker.receive_abort_request = threading.Event()

@@ -29,6 +29,12 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
     _PROBE_MAX_TOKENS = 1024
 
     def __init__(self, config: "RolloutConfig"):
+        for field, env in (
+            ("routed_proxy_url", "ROLLOUT_PROXY_URL"),
+            ("routed_proxy_admin_url", "ROLLOUT_PROXY_ADMIN_URL"),
+        ):
+            if not getattr(config, field):
+                raise ValueError(f"RolloutConfig must set {field} (e.g. from {env}) when enable_proxy=True.")
         self._cross_weight_update_rollout = config.cross_weight_update_rollout is not None
         self._model_name = config.model_name
         self._routed_proxy_url = config.routed_proxy_url

@@ -177,6 +177,11 @@ def decode_command_status(status: JsonObject, sandbox_id: str, command_id: str) 
     return {"running": running, "return_code": rc}
 
 
+def _wait_ready_poll_delay(poll_idx: int) -> float:
+    """Progressive polling interval: 0.25s × 4 -> 0.5s × 6 -> 1.0s."""
+    return 0.25 if poll_idx < 4 else 0.5 if poll_idx < 10 else 1.0
+
+
 def _failed_sandbox_detail(sandbox_id: str, info: JsonObject) -> str:
     """提取平台失败诊断摘要；只认白名单字段，绝不序列化完整 Sandbox 对象。"""
     status = info.get("status")
@@ -316,6 +321,7 @@ class OpenSandboxClient:
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
+                poll_idx = 0
                 while True:
                     info = await self.get_info(handle.id, timeout=5.0)
                     if isinstance(info, Failure) and info.code == "SANDBOX_RESPONSE_INVALID":
@@ -335,7 +341,8 @@ class OpenSandboxClient:
                             )
                             if not isinstance(ping, Failure) and ping.is_success:
                                 return None
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(_wait_ready_poll_delay(poll_idx))
+                    poll_idx += 1
         except TimeoutError:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
 
@@ -681,6 +688,7 @@ class EnvGatewayClient:
             return Failure("CREATE_FAILED", "create", f"{handle.id}: invalid gateway url: {exc}")
         try:
             async with asyncio.timeout(timeout):
+                poll_idx = 0
                 while True:
                     resp = await self._req("GET", f"{self.base_url}/envs/{handle.id}", timeout=5.0)
                     if not isinstance(resp, Failure) and resp.is_success:
@@ -708,7 +716,8 @@ class EnvGatewayClient:
                                     return Failure("SANDBOX_RESPONSE_INVALID", "create", "ok must be bool")
                                 if body["ok"]:
                                     return None
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(_wait_ready_poll_delay(poll_idx))
+                    poll_idx += 1
         except TimeoutError:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
 

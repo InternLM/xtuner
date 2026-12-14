@@ -5,12 +5,14 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
 
 import torch
 import torch.distributed as dist
 from torch.distributed._tensor import DTensor
 
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.loss import LogProbConfig, LogProbContext, TopKLogProbConfig, TopKLogProbContext
 from xtuner.v1.loss.utils import sp_gather, sp_split
@@ -134,7 +136,11 @@ class TrainTeacherManager:
             )
             self._teachers.append(teacher)
 
-        self._teacher_is_composed = [isinstance(teacher.model_cfg, BaseComposeConfig) for teacher in config.teachers]
+        self._teacher_is_composed = [
+            isinstance(teacher.model_cfg, BaseComposeConfig)
+            and not getattr(teacher.model_cfg, "only_llm_forward", False)
+            for teacher in config.teachers
+        ]
         self._teacher_index_by_name = {
             teacher_config.name: teacher_index for teacher_index, teacher_config in enumerate(config.teachers)
         }
@@ -265,14 +271,12 @@ class TrainTeacherManager:
         pack_indices: Sequence[Sequence[int]],
         loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext],
         build_loss_ctx: Callable[[FullPack], BaseRLLossContext],
-        resolve_refs: Callable[[SequenceContext], None],
         sp_mesh=None,
         pack_max_length: int,
     ) -> TrainTeacherTimings:
         """Scan original training packs, regroup samples by Teacher, and fill
         loss contexts."""
         from xtuner.v1.rl.trainer.pack import get_lpt_pack_infos
-        from xtuner.v1.rl.trainer.train_batch import iter_cpu_packs
 
         # Step 1: 扫描原始 pack,记录原始 pack 与 Teacher repack 的对应关系,
         # Teacher 输出通过该映射 scatter 回原始 pack。
@@ -284,7 +288,10 @@ class TrainTeacherManager:
         # token offsets) for scattering outputs back.
         sample_locations: dict[int, tuple[tuple[int, ...], int, int]] = {}
 
-        for full_pack in iter_cpu_packs(batch, pack_indices, resolve_refs):
+        # Step 1 only reads CPU teacher_indices and lengths; materialize directly
+        # without resolving pixel_values or rollout_routed_experts ObjectRefs.
+        for indices in pack_indices:
+            full_pack = batch.materialize(tuple(indices))
             loss_ctx_by_pack[full_pack.indices] = build_loss_ctx(full_pack)
             teacher_indices = full_pack.full_data["teacher_indices"]
             offset = 0
@@ -304,8 +311,20 @@ class TrainTeacherManager:
                 )
                 offset += sample_length
 
-        # Step 2: 按 Teacher 分组,把各 Teacher 的样本用 LPT 重新装箱成逻辑 pack。
-        teacher_packs: dict[int, list[TrainTeacherPack]] = {}
+        # Step 2: 按 Teacher 分组,把各 Teacher 的样本用 LPT 重新装箱成轻量逻辑
+        # pack 构造器;延迟到 Step 3 逐 chunk 物化并按需解析视觉 ref,避免整批 CPU
+        # 像素张量同时常驻。
+        def _materialize_teacher_pack(chunk_indices: tuple[int, ...]) -> TrainTeacherPack:
+            full_pack = batch.materialize(chunk_indices)
+            data = full_pack.full_data
+            return TrainTeacherPack(
+                seq_ctx=data["seq_ctx"],
+                shifted_labels=data["shifted_labels"],
+                sample_indices=full_pack.indices,
+                sample_lengths=full_pack.lengths,
+            )
+
+        teacher_packs: dict[int, list[Callable[[], TrainTeacherPack]]] = {}
         for teacher_index in range(self.teacher_count):
             indices = teacher_sample_indices.get(teacher_index, [])
             lengths = [sample_lengths[index] for index in indices]
@@ -316,39 +335,25 @@ class TrainTeacherManager:
                 num_bins=1,
                 dp_size=1,
             )
-            teacher_packs[teacher_index] = []
-            for chunk_indices in logical_chunks:
-                if not chunk_indices:
-                    continue
-                for full_pack in iter_cpu_packs(batch, [chunk_indices], resolve_refs):
-                    data = full_pack.full_data
-                    teacher_packs[teacher_index].append(
-                        TrainTeacherPack(
-                            # Keep regrouped packs on CPU; the manager
-                            # moves one chunk at a time before forward.
-                            seq_ctx=data["seq_ctx"].copy(),
-                            shifted_labels=data["shifted_labels"],
-                            sample_indices=full_pack.indices,
-                            sample_lengths=full_pack.lengths,
-                        )
-                    )
+            teacher_packs[teacher_index] = [
+                partial(_materialize_teacher_pack, tuple(chunk_indices))
+                for chunk_indices in logical_chunks
+                if chunk_indices
+            ]
 
         # Step 3: 按 Teacher 依次前向,并把输出 scatter 回原始 pack 的 loss ctx。
-        try:
-            return self.compute_teacher_outputs_grouped(
-                teacher_packs,
-                loss_ctx_by_pack,
-                sample_locations,
-                sp_mesh=sp_mesh,
-                pack_max_length=pack_max_length,
-            )
-        finally:
-            teacher_packs.clear()
+        return self.compute_teacher_outputs_grouped(
+            teacher_packs,
+            loss_ctx_by_pack,
+            sample_locations,
+            sp_mesh=sp_mesh,
+            pack_max_length=pack_max_length,
+        )
 
     @torch.no_grad()
     def compute_teacher_outputs_grouped(
         self,
-        teacher_packs: dict[int, list[TrainTeacherPack]],
+        teacher_packs: Mapping[int, Sequence[TrainTeacherPack | Callable[[], TrainTeacherPack]]],
         loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext],
         sample_locations: dict[int, tuple[tuple[int, ...], int, int]],
         *,
@@ -434,6 +439,7 @@ class TrainTeacherManager:
                 )
                 teacher_local_packs = teacher_packs.get(teacher_index, [])
                 num_local_packs = active_pack_counts[teacher_index]
+                is_composed = self._teacher_is_composed[teacher_index]
                 teacher: FrozenModel | None = None
                 try:
                     with self._teacher_on_device(
@@ -443,95 +449,23 @@ class TrainTeacherManager:
                         prefetch_next_teacher_index=next_teacher_index,
                     ) as teacher:
                         for local_pack_index in range(num_local_packs):
-                            if local_pack_index < len(teacher_local_packs):
-                                teacher_local_pack = teacher_local_packs[local_pack_index]
-                                # Only one logical chunk is resident on the
-                                # device at a time; the remaining regrouped
-                                # packs stay on CPU.
-                                input_ids = teacher_local_pack.seq_ctx.input_ids
-                                if input_ids is None:
-                                    raise RuntimeError("Teacher logical pack must contain input_ids")
-                                global_length = input_ids.shape[1]
-                                seq_ctx = teacher_local_pack.seq_ctx.copy().to(DEVICE)
-                                if sp_enabled:
-                                    seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
-                                shifted_labels = teacher_local_pack.shifted_labels
-                            else:
-                                teacher_local_pack = None
-                                dummy_length = pack_max_length or 1
-                                dummy_input_ids = cast(
-                                    torch.LongTensor,
-                                    torch.zeros((1, dummy_length), dtype=torch.long, device=DEVICE),
-                                )
-                                seq_ctx = SequenceContext.from_input_ids(
-                                    (dummy_input_ids,),
-                                    device=DEVICE,
-                                )
-                                if sp_enabled:
-                                    seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
-                                shifted_labels = torch.full((1, dummy_length), -100, dtype=torch.long, device=DEVICE)
-
-                            loss_ctx: LogProbContext | TopKLogProbContext
-                            if uses_topk:
-                                loss_ctx = cast(TopKLogProbConfig, self.topk_logprob_config).build(data={})
-                            else:
-                                logprob_ctx = self.logprob_config.build(
-                                    data={"shifted_labels": shifted_labels},
-                                    sp_mesh=sp_mesh,
-                                    device=DEVICE,
-                                )
-                                assert logprob_ctx is not None
-                                loss_ctx = logprob_ctx
-                            with torch.no_grad():
-                                output = teacher(
-                                    seq_ctx=self.construct_teacher_seq_ctx(
-                                        seq_ctx,
-                                        is_composed=self._teacher_is_composed[teacher_index],
-                                    ),
-                                    loss_ctx={"lm": loss_ctx},
-                                )
-                            if teacher_local_pack is None:
-                                continue
-
-                            # Teacher output is local under SP.  Gather only
-                            # the log-probs/top-k ids needed for distillation;
-                            # the model activation path remains sharded.
-                            output_loss = self._local_to_global_teacher_output(
-                                cast(torch.Tensor, output.loss),
-                                sp_mesh=sp_mesh,
-                                global_length=global_length,
+                            pack_entry = (
+                                teacher_local_packs[local_pack_index]
+                                if local_pack_index < len(teacher_local_packs)
+                                else None
                             )
-                            output_logits = None
-                            if uses_topk:
-                                output_logits = self._local_to_global_teacher_output(
-                                    cast(torch.Tensor, output.logits),
-                                    sp_mesh=sp_mesh,
-                                    global_length=global_length,
-                                )
-                            output_offset = 0
-                            for sample_index, sample_length in zip(
-                                teacher_local_pack.sample_indices, teacher_local_pack.sample_lengths
-                            ):
-                                original_pack_id, start, end = sample_locations[sample_index]
-                                buffer = output_buffers[original_pack_id]
-                                buffer_teacher_logprobs = cast(torch.Tensor, buffer["teacher_logprobs"])
-                                if uses_topk:
-                                    # Top-k outputs have shape ``[B, T, K]``.  The
-                                    # sequence range must be selected before the
-                                    # final K dimension; ``output_loss[..., start:end]``
-                                    # would slice K instead and leave all T tokens
-                                    # in ``output_slice``.
-                                    output_slice = output_loss[..., output_offset : output_offset + sample_length, :]
-                                    buffer_teacher_logprobs[..., start:end, :] = output_slice
-                                else:
-                                    output_slice = output_loss[..., output_offset : output_offset + sample_length]
-                                    buffer_teacher_logprobs[..., start:end] = output_slice
-                                buffer_target_token_ids = cast(torch.Tensor | None, buffer["target_token_ids"])
-                                if buffer_target_token_ids is not None:
-                                    buffer_target_token_ids[..., start:end, :] = cast(torch.Tensor, output_logits)[
-                                        ..., output_offset : output_offset + sample_length, :
-                                    ]
-                                output_offset += sample_length
+                            self._run_teacher_pack(
+                                teacher,
+                                pack_entry,
+                                teacher_name=teacher_name,
+                                is_composed=is_composed,
+                                uses_topk=uses_topk,
+                                sp_mesh=sp_mesh,
+                                sp_enabled=sp_enabled,
+                                pack_max_length=pack_max_length,
+                                output_buffers=output_buffers,
+                                sample_locations=sample_locations,
+                            )
                 finally:
                     teacher = None
                     if self._teacher_configs[teacher_index].residency == "disk":
@@ -569,6 +503,122 @@ class TrainTeacherManager:
                     )
             self.offload_all_to_cpu()
         return timings
+
+    def _run_teacher_pack(
+        self,
+        teacher: FrozenModel,
+        pack_entry: TrainTeacherPack | Callable[[], TrainTeacherPack] | None,
+        *,
+        teacher_name: str,
+        is_composed: bool,
+        uses_topk: bool,
+        sp_mesh: Any,
+        sp_enabled: bool,
+        pack_max_length: int | None,
+        output_buffers: dict[tuple[int, ...], dict[str, torch.Tensor | None]],
+        sample_locations: dict[int, tuple[tuple[int, ...], int, int]],
+    ) -> None:
+        from xtuner.v1.rl.trainer.train_batch import resolve_mm_inputs
+
+        teacher_local_pack: TrainTeacherPack | None = None
+        if pack_entry is not None:
+            local_pack = pack_entry() if callable(pack_entry) else pack_entry
+            teacher_local_pack = local_pack
+            # Only one logical chunk is materialized and resident at a time.
+            input_ids = local_pack.seq_ctx.input_ids
+            if input_ids is None:
+                raise RuntimeError("Teacher logical pack must contain input_ids")
+            global_length = input_ids.shape[1]
+            if not is_composed and any(
+                getattr(local_pack.seq_ctx, field, None) is not None for field in MM_PIXEL_FIELDS
+            ):
+                raise ValueError(
+                    f"Plain-text Teacher {teacher_name!r} received multimodal pixel inputs "
+                    f"for samples {local_pack.sample_indices}; check data_source_teacher_map "
+                    f"or configure a composed VLM Teacher."
+                )
+            # Construct Teacher context before device transfer / SP split:
+            # clears rollout_routed_experts for all Teachers and drops visual
+            # fields for plain-text Teachers so unused refs are never resolved.
+            seq_ctx = self.construct_teacher_seq_ctx(
+                local_pack.seq_ctx,
+                is_composed=is_composed,
+            )
+            if is_composed:
+                resolve_mm_inputs(seq_ctx)
+            seq_ctx = seq_ctx.to(DEVICE)
+            if sp_enabled:
+                seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
+            shifted_labels = local_pack.shifted_labels
+        else:
+            dummy_length = pack_max_length or 1
+            dummy_input_ids = cast(
+                torch.LongTensor,
+                torch.zeros((1, dummy_length), dtype=torch.long, device=DEVICE),
+            )
+            seq_ctx = SequenceContext.from_input_ids(
+                (dummy_input_ids,),
+                device=DEVICE,
+            )
+            if sp_enabled:
+                seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
+            shifted_labels = torch.full((1, dummy_length), -100, dtype=torch.long, device=DEVICE)
+
+        loss_ctx: LogProbContext | TopKLogProbContext | None
+        if uses_topk:
+            loss_ctx = cast(TopKLogProbConfig, self.topk_logprob_config).build(data={})
+        else:
+            loss_ctx = self.logprob_config.build(
+                data={"shifted_labels": shifted_labels},
+                sp_mesh=sp_mesh,
+                device=DEVICE,
+            )
+            assert loss_ctx is not None
+
+        output = teacher(
+            seq_ctx=seq_ctx,
+            loss_ctx={"lm": loss_ctx},
+        )
+        if teacher_local_pack is None:
+            return
+
+        # Teacher output is local under SP.  Gather only
+        # the log-probs/top-k ids needed for distillation;
+        # the model activation path remains sharded.
+        output_loss = self._local_to_global_teacher_output(
+            cast(torch.Tensor, output.loss),
+            sp_mesh=sp_mesh,
+            global_length=global_length,
+        )
+        output_logits: torch.Tensor | None = None
+        if uses_topk:
+            output_logits = self._local_to_global_teacher_output(
+                cast(torch.Tensor, output.logits),
+                sp_mesh=sp_mesh,
+                global_length=global_length,
+            )
+        output_offset = 0
+        for sample_index, sample_length in zip(teacher_local_pack.sample_indices, teacher_local_pack.sample_lengths):
+            original_pack_id, start, end = sample_locations[sample_index]
+            buffer = output_buffers[original_pack_id]
+            buffer_teacher_logprobs = cast(torch.Tensor, buffer["teacher_logprobs"])
+            if uses_topk:
+                # Top-k outputs have shape ``[B, T, K]``.  The
+                # sequence range must be selected before the
+                # final K dimension; ``output_loss[..., start:end]``
+                # would slice K instead and leave all T tokens
+                # in ``output_slice``.
+                output_slice = output_loss[..., output_offset : output_offset + sample_length, :]
+                buffer_teacher_logprobs[..., start:end, :] = output_slice
+            else:
+                output_slice = output_loss[..., output_offset : output_offset + sample_length]
+                buffer_teacher_logprobs[..., start:end] = output_slice
+            buffer_target_token_ids = cast(torch.Tensor | None, buffer["target_token_ids"])
+            if buffer_target_token_ids is not None:
+                buffer_target_token_ids[..., start:end, :] = cast(torch.Tensor, output_logits)[
+                    ..., output_offset : output_offset + sample_length, :
+                ]
+            output_offset += sample_length
 
     @staticmethod
     def _local_to_global_teacher_output(

@@ -1,4 +1,3 @@
-import copy
 import json
 from errno import EEXIST, ENOTEMPTY
 from pathlib import Path
@@ -68,30 +67,46 @@ def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str |
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     """Render a copied, trace-store-only view of agent messages.
 
-    Some LLM tool-call messages are not directly accepted by Qwen-style
-    Jinja chat templates, but trace-store writes and reads both need a stable
-    prompt string key. This helper hardcodes the copied messages into a
-    template-renderable shape before ``apply_chat_template``. It must not
-    mutate model responses returned to the agent/client, nor the generated
-    token ids, labels, or raw rollout artifacts used for training.
+    Some LLM tool-call messages are not directly accepted by Qwen-style Jinja chat templates, but trace-store writes
+    and reads both need a stable prompt string key. This helper hardcodes the copied messages into a template-
+    renderable shape before ``apply_chat_template``. It must not mutate model responses returned to the agent/client,
+    nor the generated token ids, labels, or raw rollout artifacts used for training.
 
-    ``tool_calls[].function.arguments`` strings are parsed to dicts so the
-    template's ``tojson`` filter sees a real object.
+    ``tool_calls[].function.arguments`` strings are parsed to dicts so the template's ``tojson`` filter sees a real
+    object. ``None`` or missing ``content`` is normalized to ``""`` so templates whose fallback prints ``{{ content }}``
+    (e.g. GLM-5) do not render literal ``"None"`` when the backend returns ``content=None`` (such as thinking-only
+    max-token truncations or pure tool-call turns) while agent exporters omit null ``content``.
     """
-
-    messages = copy.deepcopy(messages)
-    for message in messages:
-        tool_calls = message.get("tool_calls")
-        if not isinstance(tool_calls, list):
+    # Copy-on-write equivalent of ``copy.deepcopy(messages)``:
+    # 1. Messages with non-null ``content`` and no ``tool_calls`` (e.g. user/tool turns carrying images) are untouched
+    #    and shared by reference.
+    # 2. Only mutated messages (and for ``tool_calls``, the 4-level path
+    #    ``messages -> message -> tool_calls -> tc -> function``) are shallow-cloned so the caller's input is never
+    #    mutated.
+    result = list(messages)
+    for idx, message in enumerate(result):
+        if not isinstance(message, dict):
             continue
-        for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                continue
-            function = tool_call.get("function")
-            if not isinstance(function, dict) or "arguments" not in function:
-                continue
-            function["arguments"] = canonicalize_tool_arguments(function["arguments"])
-    return messages
+        updates: dict[str, Any] = {}
+        if message.get("content") is None:
+            updates["content"] = ""
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            updates["tool_calls"] = [
+                {
+                    **tc,
+                    "function": {
+                        **tc["function"],
+                        "arguments": canonicalize_tool_arguments(tc["function"]["arguments"]),
+                    },
+                }
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
+                else tc
+                for tc in tool_calls
+            ]
+        if updates:
+            result[idx] = {**message, **updates}
+    return result
 
 
 def canonicalize_tool_arguments(arguments: Any) -> dict[str, Any]:

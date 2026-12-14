@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional, cast
 import ray
 from ray import ObjectRef
 
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.utils.logger import get_logger
 
 from .misc import find_free_ports
@@ -113,6 +114,17 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
         ray._private.internal_api.free(valid_refs, local_only=False)
     except Exception:
         ray.internal.free(valid_refs, local_only=False)
+
+
+def put_to_ray(data: RolloutState) -> RolloutState:
+    """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object
+    store."""
+    if data.mm_info is not None:
+        for name in MM_PIXEL_FIELDS:
+            value = data.mm_info.get(name, None)
+            if value is not None and not isinstance(value, ray.ObjectRef):
+                data.mm_info[name] = ray.put(value)
+    return data
 
 
 def close_ray():

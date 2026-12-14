@@ -101,6 +101,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
             agent_loop._set_teacher_scorer(
                 rollout_teacher_scorer_config.build(
                     defers_to_filter=is_valid_sample_fn is not None,
+                    image_token_id=getattr(agent_loop.processor, "image_token_id", None),
                 )
                 if rollout_teacher_scorer_config is not None
                 else RolloutTeacherScorer.disabled(),
@@ -509,6 +510,7 @@ class AgentLoopActor(Generic[SampleT]):
         self.agent_loop._set_teacher_scorer(
             rollout_teacher_scorer_config.build(
                 defers_to_filter=is_valid_sample_fn is not None,
+                image_token_id=getattr(self.agent_loop.processor, "image_token_id", None),
             )
             if rollout_teacher_scorer_config is not None
             else RolloutTeacherScorer.disabled(),

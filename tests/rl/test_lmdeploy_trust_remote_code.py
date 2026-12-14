@@ -217,3 +217,32 @@ class TestLMDeployPrefixCaching:
             **settings,
         )
         assert {name: getattr(server.backend_config, name) for name in settings} == settings
+
+
+@dataclass(kw_only=True)
+class _LanguageModelOnlyEngineConfig(_LegacyPytorchEngineConfig):
+    language_model_only: bool = False
+
+
+class TestLMDeployLanguageModelOnly:
+    @pytest.fixture(autouse=True)
+    def _stub_ray_placement(self, monkeypatch):
+        monkeypatch.setattr("ray.get_runtime_context", lambda: Namespace(namespace="test"))
+        monkeypatch.setattr("ray.util.get_current_placement_group", lambda: None)
+        monkeypatch.setattr("xtuner.v1.rl.rollout.lmdeploy.placement_group_table", lambda _: {"name": "test"})
+
+    def test_language_model_only_reaches_pytorch_engine_config(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _LanguageModelOnlyEngineConfig)
+        server = _server_config(
+            tmp_path,
+            with_auto_map=False,
+            extra={"lmdeploy_backend": "pytorch", "lmdeploy_language_model_only": True},
+        )
+        assert server.backend_config.language_model_only is True
+        assert "language_model_only" not in vars(server)
+
+    def test_language_model_only_defaults_to_false(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("lmdeploy.messages.PytorchEngineConfig", _LanguageModelOnlyEngineConfig)
+        server = _server_config(tmp_path, with_auto_map=False, extra={"lmdeploy_backend": "pytorch"})
+        assert server.backend_config.language_model_only is False
+        assert "language_model_only" not in vars(server)

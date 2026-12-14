@@ -41,9 +41,10 @@ def get_rope_index_3(
         for i, input_ids in enumerate(total_input_ids):
             input_ids = input_ids[attention_mask[i] == 1]
             vision_start_indices = torch.argwhere(input_ids == vision_start_token_id).squeeze(1)
+            vision_start_indices = vision_start_indices[vision_start_indices + 1 < input_ids.shape[0]]
             vision_tokens = input_ids[vision_start_indices + 1]
-            image_nums = (vision_tokens == image_token_id).sum()
-            video_nums = (vision_tokens == video_token_id).sum()
+            image_nums = int((vision_tokens == image_token_id).sum().item()) if image_grid_thw is not None else 0
+            video_nums = int((vision_tokens == video_token_id).sum().item()) if video_grid_thw is not None else 0
             input_tokens = input_ids.tolist()
             llm_pos_ids_list: list = []
             st = 0
