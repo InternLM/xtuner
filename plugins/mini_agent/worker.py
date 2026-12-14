@@ -117,7 +117,12 @@ async def _run_harness_in_bridge(
         watcher = asyncio.create_task(watch_idle())
     try:
         try:
-            proc_out = await run_process_tree(invocation, bridge.crash_signal, stderr_log=work_dir / "harness.stderr")
+            proc_out = await run_process_tree(
+                invocation,
+                bridge.crash_signal,
+                stderr_log=work_dir / "harness.stderr",
+                reap_descendants=req.reap_descendants,
+            )
         finally:
             if watcher is not None:
                 watcher.cancel()
@@ -161,6 +166,45 @@ def publish_worker_result(result: AgentReport | Failure, result_file: Path) -> N
     tmp.replace(result_file)
 
 
+async def _reap_after_deferred_failure(
+    result: AgentReport | Failure | None,
+    run_error: BaseException | None,
+) -> AgentReport | Failure:
+    from .process_tree import AgentStopUnconfirmed, cleanup_process_tree
+
+    result_unconfirmed = isinstance(result, Failure) and result.code == "AGENT_STOP_UNCONFIRMED"
+    error_unconfirmed = isinstance(run_error, AgentStopUnconfirmed) or (
+        isinstance(run_error, BaseExceptionGroup) and run_error.subgroup(AgentStopUnconfirmed) is not None
+    )
+    already_unconfirmed = result_unconfirmed or error_unconfirmed
+    need_reap = not already_unconfirmed and (
+        run_error is not None
+        or (isinstance(result, Failure) and result.code in {"AGENT_TIMEOUT", "AGENT_IDLE_TIMEOUT"})
+    )
+    if not need_reap:
+        if run_error is not None:
+            if result_unconfirmed and not error_unconfirmed:
+                # 首次停止未确认叠加关桥期取消或崩溃：不重复等待 10s，保留双份回执。
+                assert isinstance(result, Failure)
+                raise BaseExceptionGroup(
+                    "Harness execution and tool cleanup",
+                    [run_error, AgentStopUnconfirmed(result.detail)],
+                )
+            raise run_error
+        assert result is not None
+        return result
+
+    # 显式保留模式下关桥确认前发生取消、超时或异常，必须在退出或发布前补完受保护的后代收割。
+    stop_error, wait_cancel = await cleanup_process_tree(None, reap=True)
+    if run_error is None and wait_cancel is None and isinstance(stop_error, AgentStopUnconfirmed):
+        return Failure("AGENT_STOP_UNCONFIRMED", "stop", str(stop_error))
+    errors = [error for error in (run_error, wait_cancel, stop_error) if error is not None]
+    if errors:
+        raise errors[0] if len(errors) == 1 else BaseExceptionGroup("Harness execution and tool cleanup", errors)
+    assert result is not None
+    return result
+
+
 @observe_worker
 async def run_worker(request_file: Path, result_file: Path) -> None:
     from .bridge import SessionBridge
@@ -168,39 +212,49 @@ async def run_worker(request_file: Path, result_file: Path) -> None:
     req: WorkerRequest = WorkerRequest.from_json(request_file.read_text())
     adapter: HarnessAdapter = load_harness(req.harness.module, req.harness.options)
 
-    result: AgentReport | Failure
+    result: AgentReport | Failure | None = None
     if req.limits.agent_seconds <= 0:
         result = Failure("AGENT_TIMEOUT", "prepare", "budget exhausted before launch")
     else:
         work_dir: Path = result_file.parent / "work"
         work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        async with SessionBridge(req, adapter.protocol) as bridge:
-            ctx = HarnessContext(
-                workspace=req.workspace,
-                instruction=req.instruction,
-                bridge_url=bridge.url,
-                bridge_token=bridge.token,
-                work_dir=work_dir,
-                model=req.model,
-                limits=req.limits,
-                tool_user=req.tool_user,
-                tool_env=dict(req.tool_env),
-                env=dict(req.harness.env),
-            )
-            try:
-                # 一次超时覆盖准备和整个多轮 Harness；请求次数不会重置 Agent 预算。
-                async with asyncio.timeout(req.limits.agent_seconds) as scope:
-                    result = await _run_harness_in_bridge(adapter, req, ctx, bridge, work_dir)
-            except TimeoutError:
-                if not scope.expired():
-                    # worker 计时器尚未到期，这份超时来自内层，保留原来源。
-                    raise
-                # 本次 Agent 预算确已用尽，且进程树收尾已返回，才可报告预算超时。
-                result = Failure("AGENT_TIMEOUT", "harness", "agent execution timed out")
+        run_error: BaseException | None = None
+        try:
+            async with SessionBridge(req, adapter.protocol) as bridge:
+                ctx = HarnessContext(
+                    workspace=req.workspace,
+                    instruction=req.instruction,
+                    bridge_url=bridge.url,
+                    bridge_token=bridge.token,
+                    work_dir=work_dir,
+                    model=req.model,
+                    limits=req.limits,
+                    tool_user=req.tool_user,
+                    tool_env=dict(req.tool_env),
+                    env=dict(req.harness.env),
+                )
+                try:
+                    # 一次超时覆盖准备和整个多轮 Harness；请求次数不会重置 Agent 预算。
+                    async with asyncio.timeout(req.limits.agent_seconds) as scope:
+                        result = await _run_harness_in_bridge(adapter, req, ctx, bridge, work_dir)
+                except TimeoutError:
+                    if not scope.expired():
+                        # worker 计时器尚未到期，这份超时来自内层，保留原来源。
+                        raise
+                    # 本次 Agent 预算确已用尽，且进程树收尾已返回，才可报告预算超时。
+                    result = Failure("AGENT_TIMEOUT", "harness", "agent execution timed out")
 
-        bridge.raise_if_crashed()
+            bridge.raise_if_crashed()
+        except BaseException as exc:
+            if req.reap_descendants:
+                raise
+            run_error = exc
+
+        if not req.reap_descendants:
+            result = await _reap_after_deferred_failure(result, run_error)
 
     # Bridge 已关闭且无遗留故障，可以发布已知结果；工具停止未确认时只发布对应失败码。
+    assert result is not None
     publish_worker_result(result, result_file)
 
 

@@ -418,3 +418,38 @@ def test_trial_and_real_model_settlement_errors_both_survive_in_order(tmp_path, 
             assert len((tmp_path / "starts").read_text().splitlines()) == 1
 
     asyncio.run(scenario())
+
+
+def test_driver_settlement_timeout_degrades_to_model_unsettled_without_crashing_task_group(
+    tmp_path,
+    cpu_ray_and_tokenizer,  # noqa: F811
+):
+    # Driver 侧结算超时降级为单条 MODEL_UNSETTLED，不向外抛错炸穿 TaskGroup。
+    async def scenario():
+        release = asyncio.Event()
+        async with model_session(
+            tmp_path,
+            cpu_ray_and_tokenizer,
+            request_budget=0.3,
+            release=release,
+            task=TaskInput(("test", "1"), "complete_after_request", {}),
+        ) as (ctx, server, probe, arrived):
+            pending = asyncio.create_task(probe("slow model request"))
+            try:
+                await asyncio.wait_for(arrived.wait(), 10)
+                (ctx.output_dir / "request-arrived").touch()
+                async with asyncio.TaskGroup() as tg:
+                    trial_task = tg.create_task(
+                        execute_trial(LifecycleConfig(), ctx, dispatch_mode="local", trial_cpus=0.5)
+                    )
+                result = trial_task.result()
+                assert isinstance(result, Failure)
+                assert result.code == "MODEL_UNSETTLED"
+                assert result.phase == "model/settle"
+                assert len((await server.request_status.remote())["active"]) == 1
+            finally:
+                release.set()
+                response = await pending
+                await response.read()
+
+    asyncio.run(scenario())

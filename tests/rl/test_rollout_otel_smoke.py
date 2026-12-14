@@ -31,7 +31,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInp
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
 from xtuner.v1.rl.observability import Observation, read_report
 from xtuner.v1.rl.rollout.affinity_router import SessionAffinityRouter
-from xtuner.v1.rl.rollout.controller import RolloutController
+from xtuner.v1.rl.rollout.controller import ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS, RolloutController
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.trace_store import get_store
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
@@ -267,7 +267,7 @@ def test_real_ray_rollout_otlp(cpu_ray_and_tokenizer, isolated_worker_python, tm
             router = SessionAffinityRouter("127.0.0.1")
             _, worker = controller_for(model_server, model_url)
 
-            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})
+            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class Controller(RolloutController):
                 def __init__(self, worker, url):
                     process = RolloutServerProcess(0, (0,), (0,))

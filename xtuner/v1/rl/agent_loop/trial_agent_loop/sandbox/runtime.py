@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import shlex
 import tarfile
@@ -44,11 +45,20 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.install import (
     run_harness_install,
     run_package_mirror,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import DetachedJob, Job, JobKind, NativeJob, shell_command
+from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import (
+    DetachedJob,
+    Job,
+    JobKind,
+    NativeJob,
+    job_private_dirs,
+    shell_command,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     AgentResult,
+    ArtifactKind,
     ArtifactTransfer,
     CmdArg,
+    CollectStepInput,
     CommandSpec,
     ComposeSpecInput,
     ComposeTarget,
@@ -63,9 +73,15 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     WorkerCrashError,
     apply_runtime_memory_overhead,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
+    DEFAULT_COLLECT_TIMEOUT,
+    Budgets,
+    ResourceSpec,
+    TrialContext,
+    resolve_resources,
+)
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
-from xtuner.v1.rl.rollout.request_gate import PendingBackendError
+from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
 from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
 
 
@@ -186,6 +202,7 @@ class SandboxRuntime:
         self._job_type = NativeJob if cfg.command_mode == "native" else DetachedJob
         self._creates: dict[str, _CreateEntry] = {}
         self._mirrored: set[str] = set()
+        self._job_roots: dict[str, str] = {}
         self._native_workspaces: dict[str, str] = {}
         self._native_workspace_lock = asyncio.Lock()
         self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
@@ -454,17 +471,37 @@ class SandboxRuntime:
             request_timeout=self.budgets.request,
         )
 
+    async def run_collect_step(self, resource: ResourceHandle, step: CollectStepInput) -> Failure | None:
+        timeout = step.get("timeout_sec", DEFAULT_COLLECT_TIMEOUT)
+        service = step.get("service", resource.compose.service if resource.compose else "main")
+        if service != "main" and (resource.compose is None or not isinstance(self.client, ComposeAwareClient)):
+            return Failure("COLLECT_UNSUPPORTED", "artifact", f"collect service {service!r} requires compose")
+        if isinstance(self.client, ComposeAwareClient):
+            result = await self.client.exec(
+                resource, step["command"], cwd=None, timeout=timeout, service=service, heartbeat=timeout > 60
+            )
+        else:
+            result = await self.client.exec(resource, step["command"], cwd="/", timeout=timeout)
+        if isinstance(result, Failure):
+            return result
+        if result.return_code != 0:
+            detail = (result.stderr.rstrip(".") or result.stdout)[-400:]
+            return Failure("COLLECT_STEP_FAILED", "artifact", f"{service}: rc={result.return_code}: {detail}")
+        return None
+
     async def capture_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer
-    ) -> tuple[bytes, str] | Failure:
+    ) -> tuple[bytes, ArtifactKind] | None | Failure:
         if isinstance(self.client, ComposeAwareClient):
             return await self.client.capture_artifact(resource, artifact, timeout=self.budgets.request)
-        if artifact.get("kind", "file") != "file":
+        if artifact.get("kind", "file") not in ("file", "auto"):
             return Failure("ARTIFACT_UNSUPPORTED", "artifact", "directory artifacts require OpenSandbox compose")
         payload = await self.client.download(resource, artifact["source"], timeout=self.budgets.request)
         if isinstance(payload, Failure):
             return payload
-        return Failure("ARTIFACT_MISSING", "artifact", artifact["source"]) if payload is None else (payload, "file")
+        if payload is None:
+            return None if artifact.get("optional") else Failure("ARTIFACT_MISSING", "artifact", artifact["source"])
+        return (payload, "file")
 
     async def restore_artifact(
         self, resource: ResourceHandle, artifact: ArtifactTransfer, payload: bytes
@@ -922,7 +959,9 @@ class SandboxRuntime:
         if setup is None:
             return PreparedWorkspace(resource, workspace)
 
-        job = self._new_job(resource, "setup")
+        job = await self._new_job(resource, "setup")
+        if isinstance(job, Failure):
+            return job
         public_dir: str | None = None if public_bundle is None else f"{job.directory}/public"
         staged = await self._stage_command(
             job,
@@ -963,7 +1002,9 @@ class SandboxRuntime:
         if blobs:
             validate_file_bindings((), blobs.keys(), command)
         digests = {dest: hashlib.sha256(blob).hexdigest() for dest, blob in blobs.items()}
-        job = self._new_job(resource, "grader")
+        job = await self._new_job(resource, "grader")
+        if isinstance(job, Failure):
+            return job
         if blobs:
             (self.ctx.output_dir / "verification_inputs.json").write_text(
                 json.dumps(
@@ -1003,7 +1044,12 @@ class SandboxRuntime:
             return chk
         return None if chk.return_code == 0 else Failure("WORKSPACE_MISSING", "setup", workspace)
 
-    def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job:
+    async def _new_job(self, resource: ResourceHandle, kind: JobKind) -> Job | Failure:
+        if self._close_task is not None:
+            raise asyncio.CancelledError()
+        root = await self._resolve_job_root(resource, kind)
+        if isinstance(root, Failure):
+            return root
         if self._close_task is not None:
             raise asyncio.CancelledError()
         jid: str = uuid4().hex
@@ -1011,7 +1057,7 @@ class SandboxRuntime:
             id=jid,
             resource=resource,
             kind=kind,
-            directory=f"/private/jobs/{jid}",
+            directory=f"{root}/{jid}",
             client=self.outer_client,
             budgets=self.budgets,
             output_dir=self.ctx.output_dir,
@@ -1029,6 +1075,31 @@ class SandboxRuntime:
                 output_dir=str(self.ctx.output_dir),
             )
         return rec
+
+    async def _resolve_job_root(self, resource: ResourceHandle, kind: JobKind) -> str | Failure:
+        root = "/private/jobs"
+        if self.tool_user is not None:
+            return root
+        if resource.id in self._job_roots:
+            return self._job_roots[resource.id]
+
+        probe = await self.client.exec(
+            resource, "install -d -m 700 /private /private/jobs", cwd="/tmp", timeout=self.budgets.request
+        )
+        if isinstance(probe, Failure):
+            return probe
+        if probe.return_code:
+            uid = await self.client.exec(resource, "id -u", cwd="/tmp", timeout=self.budgets.request)
+            if isinstance(uid, Failure):
+                return uid
+            # 只有确认镜像以非 root 用户运行才允许回落，否则保留原目录错误。
+            if uid.return_code or not re.fullmatch(r"[1-9][0-9]*", uid.stdout.strip()):
+                if kind == "agent":
+                    return Failure("WORKER_SETUP_FAILED", "worker", probe.stderr)
+                return Failure("COMMAND_SETUP_FAILED", kind, probe.stderr)
+            root = f"/tmp/.xtuner-private-{uid.stdout.strip()}/jobs"
+        self._job_roots[resource.id] = root
+        return root
 
     @staticmethod
     def _resolve_arg(
@@ -1164,9 +1235,7 @@ class SandboxRuntime:
         all_dirs: list[str] = list(
             dict.fromkeys(
                 (
-                    "/private",
-                    "/private/jobs",
-                    job.directory,
+                    *job_private_dirs(job.directory),
                     task_dir,
                     result_dir,
                     *(
@@ -1274,7 +1343,9 @@ class SandboxRuntime:
     ) -> str | Failure:
         if not ready:
             raise ValueError("service ready probe argv must not be empty")
-        job = self._new_job(resource, "service")
+        job = await self._new_job(resource, "service")
+        if isinstance(job, Failure):
+            return job
         staged = await self._stage_command(job, command, workspace=workspace, public_dir=None, services=services)
         if isinstance(staged, Failure):
             return staged
@@ -1295,12 +1366,16 @@ class SandboxRuntime:
     ) -> AgentResult | AgentTimeoutResult | Failure:
         """运行 mini_agent -> 确认进程停止 -> 排空并结算模型会话 -> 快照工作区产物。"""
         validate_file_bindings(outputs)
-        job = self._new_job(workspace.resource, "agent")
+        job: Job | Failure | None = None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.budgets.agent
         phase = "prepare" if settle_on_timeout else "agent"
         try:
+            # 一个范围覆盖 worker 准备、运行与报告收集；各 RPC 仍可有更短的超时。
             async with asyncio.timeout_at(deadline) as scope:
+                job = await self._new_job(workspace.resource, "agent")
+                if isinstance(job, Failure):
+                    return job
                 environment = await self._capture_tool_environment(workspace)
                 if isinstance(environment, Failure):
                     return environment
@@ -1325,11 +1400,15 @@ class SandboxRuntime:
             if not scope.expired():
                 raise
             # 宿主超时无法证明 worker 已经收割工具树，不能补验。
-            return job.stop_failure or job.outcome_failure or Failure("AGENT_TIMEOUT", phase, job.id)
+            if isinstance(job, Job):
+                return job.stop_failure or job.outcome_failure or Failure("AGENT_TIMEOUT", phase, job.id)
+            return Failure("AGENT_TIMEOUT", phase, "agent")
 
         if isinstance(report, Failure) and not (
             settle_on_timeout and report.code == "AGENT_TIMEOUT" and report.phase == "harness"
         ):
+            # 沙箱执行失败或异常退出时尽早返回，让清理流程尽快释放沙箱配额。
+            # TODO: 复核 Worker 与 Driver 的结算边界，当前由 Driver 的 execute_trial → settle_trial 兜底结算模型会话。
             return report
 
         stopped = await self._stop_jobs(kinds={"agent"}, timeout=10.0)
@@ -1339,7 +1418,7 @@ class SandboxRuntime:
         # 已确认工具停止，再取得模型会话结算回执，才能放行私有验证材料。
         try:
             await self.ctx.finish_session()
-        except PendingBackendError as exc:
+        except ModelSettlementError as exc:
             return Failure("MODEL_UNSETTLED", "model/settle", str(exc))
 
         snapshots = await self._snapshot_outputs(workspace, outputs)
@@ -1400,7 +1479,7 @@ class SandboxRuntime:
         )
         init_cmd = (
             f"set -e; id {user_q} >/dev/null 2>&1 || useradd -m -U -d {shlex.quote(tool_home)} {user_q}; "
-            f"install -d -m 700 /private /private/jobs {shlex.quote(job.directory)}; "
+            f"install -d -m 700 {shlex.join(job_private_dirs(job.directory))}; "
             # 递归授权失败时，只跳过内核用溢出 ID 表示的镜像条目。根目录和其余条目仍须授权。
             f"if ! chown -R -- {owner_q} {workspace_q}; then "
             f"chown -h -- {owner_q} {workspace_q}; "
@@ -1458,7 +1537,7 @@ class SandboxRuntime:
         else:
             access_err = await self._mkdir(
                 res,
-                ("/private", "/private/jobs", job.directory),
+                job_private_dirs(job.directory),
                 mode="700",
                 code="WORKER_SETUP_FAILED",
                 phase="worker",
@@ -1502,6 +1581,7 @@ class SandboxRuntime:
             tool_env=tool_environment,
             trace_carrier=otel.current_carrier() if current_observation() else {},
             max_request_body_bytes=self.bridge_max_body_bytes,
+            reap_descendants=self.sandbox_cfg.reap_descendants,
         )
         req_path: str = f"{job.directory}/request.json"
         res_path: str = f"{job.directory}/result.json"

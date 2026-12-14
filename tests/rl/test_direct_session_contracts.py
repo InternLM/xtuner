@@ -19,6 +19,7 @@ from mini_agent import (
 )
 from mini_agent.bridge import SessionBridge
 from test_session_finish_integration import (  # noqa: F401
+    ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
     RolloutController,
     RolloutEngine,
     RolloutServerProcess,
@@ -135,7 +136,7 @@ def test_direct_session_contract(cpu_ray_and_tokenizer, tmp_path, observability,
             _, worker = controller_for(server, url)
             await worker.get_session_server.remote()
 
-            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})
+            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class Controller(RolloutController):
                 def __init__(self):
                     process = RolloutServerProcess(0, (0,), (0,))

@@ -21,6 +21,8 @@ from .pack import RankPlan, TokenBatchProto
 
 
 if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
+
     from xtuner.v1.model.base import TransformerConfig
     from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 
@@ -99,6 +101,15 @@ class TrainBatch:
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
 
+        if "trial_supervised_tokens" in attrs:
+            totals = attrs["trial_supervised_tokens"]
+            for sample, index in zip(self._samples, rank_plan.global_indices, strict=True):
+                if not 0 <= index < len(totals):
+                    raise ValueError(f"Invalid global sample index {index} for trial_supervised_tokens")
+                count = totals[index]
+                if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
+                    raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
+
     def materialize(self, indices: tuple[int, ...]) -> FullPack:
         """Concatenate one pack's CPU samples and tail-pad it to capacity.
 
@@ -170,6 +181,17 @@ class TrainBatch:
                 )
                 for key, value in fields.items()
             }
+
+        if "trial_supervised_tokens" in self.attrs:
+            totals = self.attrs["trial_supervised_tokens"]
+            counts = torch.zeros((1, self.pack_max_length), dtype=torch.int32)
+            offset = 0
+            for index, length in zip(indices, lengths):
+                counts[:, offset : offset + length] = totals[self.plan.global_indices[index]]
+                offset += length
+            labels = fields["shifted_labels"]
+            assert labels is not None
+            fields["trial_grad_tokens"] = counts.masked_fill_(labels.eq(-100), 0)
 
         seq_ctx_list = [sample.seq_ctx for sample in samples]
         if padding_len > 0:
@@ -443,10 +465,7 @@ class TrainBatch:
                 position_ids_list.append(position_ids)
             pad_seq_ctx.position_ids = torch.cat(position_ids_list, dim=-1)  # type: ignore[assignment]
         if self.attrs["has_routed_experts"]:
-            language_cfg = _language_cfg(self.model_cfg)
-            pad_seq_ctx.rollout_routed_experts = torch.randint(
-                low=0, high=language_cfg.n_routed_experts, size=(padding_len, 1, 1)
-            )
+            pad_seq_ctx.set_rollout_routed_experts(torch.zeros((padding_len, 1, 1), dtype=torch.long))
         return pad_seq_ctx
 
 
@@ -568,16 +587,25 @@ def resolve_pack_refs(
     *,
     model_cfg: TransformerConfig | BaseComposeConfig,
     pack_max_length: int,
+    sp_mesh: DeviceMesh | None = None,
 ) -> None:
     """Materialize multimodal and routed-expert refs of one pack on CPU.
 
     Never frees refs: every stage re-resolves from the pristine cache and the
     trainer releases the batch's remote resources after training.
 
+    When ``sp_mesh`` has ``size() > 1``, only the local SP shard of
+    ``rollout_routed_experts`` is allocated and materialized on CPU (aligned to
+    a multiple of ``sp_mesh.size()`` with zero tail padding), and
+    ``seq_ctx._rollout_routed_experts_sp_meta`` records ``(sp_size, sp_rank)``
+    so :meth:`SequenceContext.split` verifies and preserves it as-is.
+
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config.
         pack_max_length (int): Pack capacity for dummy routed-expert padding.
+        sp_mesh (DeviceMesh | None): Optional sequence-parallel mesh. When
+            provided with ``size() > 1``, only this rank's shard is resolved.
 
     Returns:
         None
@@ -588,62 +616,91 @@ def resolve_pack_refs(
     if rollout_routed_experts is None:
         return
     language_cfg = _language_cfg(model_cfg)
-    if not getattr(language_cfg, "n_routed_experts", 0):
+    n_routed_experts = getattr(language_cfg, "n_routed_experts", 0)
+    if not n_routed_experts:
         # Dense model with stale refs: drop them; the forward routes on its own.
-        seq_ctx.rollout_routed_experts = None
+        seq_ctx.set_rollout_routed_experts(None)
         return
-    storage_dtype = _rollout_routed_experts_storage_dtype(language_cfg.n_routed_experts)
+    num_layers = language_cfg.num_hidden_layers
+    num_experts = language_cfg.num_experts_per_tok
+    storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
 
-    if not isinstance(rollout_routed_experts, list):
+    pending_refs: list[ray.ObjectRef] = []
+    if isinstance(rollout_routed_experts, list):
+        assert seq_ctx.input_ids is not None
+        total_len = seq_ctx.input_ids.size(1)
+        entries: Sequence[object] = rollout_routed_experts
+        for entry in entries:
+            if isinstance(entry, ray.ObjectRef):
+                pending_refs.append(entry)
+            elif isinstance(entry, list):
+                pending_refs.extend(entry)
+            elif not isinstance(entry, torch.Tensor):
+                raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(entry)}")
+    else:
         # All-padding pack: rebuild dummy experts at the packed (l, e) shape.
         assert isinstance(rollout_routed_experts, torch.Tensor), (
-            f"padding experts should be a dummy tensor, bug got {type(rollout_routed_experts)}"
+            f"padding experts should be a dummy tensor, but got {type(rollout_routed_experts)}"
         )
-        seq_ctx.rollout_routed_experts = torch.randint(
-            low=0,
-            high=language_cfg.n_routed_experts,
-            size=(pack_max_length, language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok),
-            dtype=storage_dtype,
-        )
-        return
+        total_len = pack_max_length
+        entries = (pack_max_length,)
 
-    out_rollout_routed_expert = []
-    for rollout_routed_expert in rollout_routed_experts:
-        if isinstance(rollout_routed_expert, torch.Tensor):
-            # Padding slot inside a mixed pack.
-            out_rollout_routed_expert.append(
-                torch.randint(
-                    low=0,
-                    high=language_cfg.n_routed_experts,
-                    size=(
-                        rollout_routed_expert.size(0),
-                        language_cfg.num_hidden_layers,
-                        language_cfg.num_experts_per_tok,
-                    ),
-                    dtype=storage_dtype,
-                )
-            )
-            continue
-        if isinstance(rollout_routed_expert, ray.ObjectRef):
-            rollout_routed_expert = ray.get(rollout_routed_expert)
-        elif isinstance(rollout_routed_expert, list):
-            rollout_routed_expert = np.concatenate(
-                [ray.get(rollout_routed_expert_ref) for rollout_routed_expert_ref in rollout_routed_expert],
-                axis=0,
-            )[1:, ...]
+    resolved_refs = ray.get(pending_refs) if pending_refs else []
+    if sp_mesh is not None and sp_mesh.size() > 1:
+        sp_size = sp_mesh.size()
+        sp_rank = sp_mesh.get_local_rank()
+        shard_size = (total_len + sp_size - 1) // sp_size
+        shard_start = sp_rank * shard_size
+        sp_meta: tuple[int, int] | None = (sp_size, sp_rank)
+    else:
+        shard_size, shard_start, sp_meta = total_len, 0, None
+    shard_end = shard_start + shard_size
+    out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
+
+    pos = ref_idx = 0
+    for entry in entries:
+        if isinstance(entry, (int, torch.Tensor)):
+            step = entry if isinstance(entry, int) else entry.size(0)
+            ov_start, ov_end = max(pos, shard_start), min(pos + step, shard_end)
+            if ov_start < ov_end:
+                out[ov_start - shard_start : ov_end - shard_start].random_(0, n_routed_experts)
+            pos += step
         else:
-            raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(rollout_routed_expert)}")
-        rollout_routed_expert = _as_rollout_routed_experts_tensor(
-            rollout_routed_expert,
-            n_routed_experts=language_cfg.n_routed_experts,
-        ).reshape(-1, language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok)
-        out_rollout_routed_expert.append(rollout_routed_expert)
+            # Multi-turn trajectories drop the duplicate leading row before packing.
+            drop = 1 if isinstance(entry, list) else 0
+            n_chunks = len(entry) if isinstance(entry, list) else 1
+            for chunk in resolved_refs[ref_idx : ref_idx + n_chunks]:
+                arr = np.asarray(chunk).reshape(-1, num_layers, num_experts)
+                if drop:
+                    n_drop = min(drop, arr.shape[0])
+                    arr, drop = arr[n_drop:], drop - n_drop
+                if arr.shape[0] == 0:
+                    continue
+                if storage_dtype == torch.uint16:
+                    _validate_routed_experts_uint16_range(arr)
+                ov_start, ov_end = max(pos, shard_start), min(pos + arr.shape[0], shard_end)
+                if ov_start < ov_end:
+                    out[ov_start - shard_start : ov_end - shard_start].numpy()[:] = arr[ov_start - pos : ov_end - pos]
+                pos += arr.shape[0]
+            ref_idx += n_chunks
 
-    seq_ctx.rollout_routed_experts = torch.cat(out_rollout_routed_expert, dim=0)  # max_len,l,e
-    assert seq_ctx.rollout_routed_experts.size(0) == seq_ctx.input_ids.size(1), (
-        f"rollout_routed_experts.size(0) {seq_ctx.rollout_routed_experts.size(0)} "
-        f"!= input_ids.size(1) {seq_ctx.input_ids.size(1)}"
-    )
+    del resolved_refs
+    assert pos == total_len, f"rollout_routed_experts.size(0) {pos} != input_ids.size(1) {total_len}"
+    if shard_end > total_len:
+        out[max(0, total_len - shard_start) :].zero_()
+
+    seq_ctx.set_rollout_routed_experts(out, sp_meta=sp_meta)  # local shard or max_len,l,e
+
+
+def _validate_routed_experts_uint16_range(rollout_routed_experts: np.ndarray) -> None:
+    if rollout_routed_experts.size == 0 or rollout_routed_experts.dtype == np.uint16:
+        return
+    min_expert_id = rollout_routed_experts.min()
+    max_expert_id = rollout_routed_experts.max()
+    if min_expert_id < 0 or max_expert_id >= _UINT16_CAPACITY:
+        raise ValueError(
+            f"Routed-expert IDs cannot be represented as uint16: min={min_expert_id}, max={max_expert_id}"
+        )
 
 
 def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig):
@@ -662,21 +719,3 @@ def _rollout_routed_experts_storage_dtype(n_routed_experts: int) -> torch.dtype:
     if n_routed_experts <= _UINT16_CAPACITY:
         return torch.uint16
     return torch.long
-
-
-def _as_rollout_routed_experts_tensor(
-    rollout_routed_experts: np.ndarray,
-    *,
-    n_routed_experts: int,
-) -> torch.Tensor:
-    """Convert finalized routed-expert IDs to their CPU storage dtype."""
-    storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
-    if storage_dtype == torch.uint16 and rollout_routed_experts.dtype != np.uint16:
-        if rollout_routed_experts.size > 0:
-            min_expert_id = rollout_routed_experts.min()
-            max_expert_id = rollout_routed_experts.max()
-            if min_expert_id < 0 or max_expert_id >= _UINT16_CAPACITY:
-                raise ValueError(
-                    f"Routed-expert IDs cannot be represented as uint16: min={min_expert_id}, max={max_expert_id}"
-                )
-    return torch.as_tensor(rollout_routed_experts, dtype=storage_dtype)

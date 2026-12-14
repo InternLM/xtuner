@@ -17,11 +17,13 @@ from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
-from .request_gate import PendingBackendError
+from .request_gate import ModelSettlementError, SessionSettlementTimeoutError
 from .rollout_topology import RolloutTopology
 from .utils import SessionRouter, routing_key_for
 from .worker import (
     ROLLOUT_CONCURRENCY_GROUP_GENERATE,
+    ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE,
+    ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
     RolloutConfig,
     get_rollout_worker_base_cls,
 )
@@ -408,13 +410,22 @@ class RolloutController:
         if any(result is False for result in results):
             raise RuntimeError(f"Backend {method} failed under request barrier")
 
+    @ray.method(concurrency_group=ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE)
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
         """Retire routing, then drain the original leases on every
         SessionServer.
 
-        A pending request prevents grading until ordinary offload certifies the backend stop. An Attempt returns this
-        outcome within its own budget.
+        A pending or timed-out session prevents grading and ends only the current Attempt; non-settlement errors
+        propagate immediately.
         """
+
+        async def _finish_one(server: Any) -> ModelSettlementError | None:
+            try:
+                await server.finish_agent_session.remote(session_id, timeout)
+            except ModelSettlementError as exc:
+                return exc
+            return None
+
         try:
             async with asyncio.timeout(timeout) as scope:
                 self.retire_route_sessions([session_id])
@@ -424,21 +435,16 @@ class RolloutController:
                 )
                 if not servers or any(server is None for server in servers):
                     raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
-                outcomes = await asyncio.gather(
-                    *(server.finish_agent_session.remote(session_id, timeout) for server in servers),
-                    return_exceptions=True,
-                )
-                # 全部入口都确认退休才允许将已知待 offload 降为单次 Attempt 失败。
-                errors = [result for result in outcomes if isinstance(result, BaseException)]
-                for error in errors:
-                    if not isinstance(error, PendingBackendError):
-                        raise error
-                if errors:
-                    raise errors[0]
+                # 仅收集 ModelSettlementError，非结算硬错误由 gather 立即中断上抛，避免被慢入口超时掩盖。
+                settlement_errors = [
+                    error for error in await asyncio.gather(*(_finish_one(server) for server in servers)) if error
+                ]
+                if settlement_errors:
+                    raise settlement_errors[0]
         except TimeoutError:
             if not scope.expired():
                 raise
-            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+            raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
@@ -450,11 +456,19 @@ class RolloutController:
         """Shut down all rollout workers tracked by the controller."""
         self.health_manager.stop()
         try:
-            actors = self.registry.all_actors()
-            ray.get(
-                [actor.shutdown.remote(stop_session_server=True) for actor in actors],  # type: ignore[attr-defined]
-                timeout=ROLLOUT_RAY_GET_TIMEOUT,
-            )
+            workers = self.registry.all_workers()
+            refs = [
+                worker.actor.shutdown.remote(stop_session_server=True)  # type: ignore[attr-defined]
+                for worker in workers
+            ]
+            # 节点可能先于 driver 收到 SIGTERM：先并行发出关闭，再逐个收集回执，
+            # 已死 worker 只记录日志，不阻断其余 worker 与 proxy 路由的释放。
+            deadline = monotonic() + ROLLOUT_RAY_GET_TIMEOUT
+            for worker, ref in zip(workers, refs):
+                try:
+                    ray.get(ref, timeout=max(0.0, deadline - monotonic()))
+                except ray.exceptions.RayActorError as exc:
+                    self.logger.warning(f"Rollout worker rank={worker.rank} is already dead during shutdown: {exc}")
         finally:
             if self.proxy_manager is not None:
                 self.proxy_manager.close()
@@ -663,5 +677,5 @@ class RolloutController:
         return registry
 
 
-RayRolloutController = ray.remote(RolloutController)
+RayRolloutController = ray.remote(concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)(RolloutController)
 RolloutControllerProxy: TypeAlias = ActorProxy[RayRolloutController]

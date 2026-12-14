@@ -92,7 +92,7 @@ The algorithm component is actively evolving. We welcome community contributions
 
 - ✅ **Multimodal Pre-training** - Full support for vision-language model training
 - ✅ **Multimodal Supervised Fine-tuning** - Optimized for instruction following	
-- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization
+- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization ([Token and trial reduction](docs/en/rl/advanced_tutorial/loss.md#grpolossconfig))
 
 
 **Coming Soon**

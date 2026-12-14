@@ -12,6 +12,7 @@ from mini_agent import Failure, HarnessSpec, ModelSettings, SequenceLimits
 from sandbox_http_fixture import SandboxPlatform
 from test_sandbox_runtime_v3 import platform_server
 from test_session_finish_integration import (  # noqa: F401
+    ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
     RolloutController,
     RolloutEngine,
     RolloutServerProcess,
@@ -81,7 +82,7 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
         ):
             _, worker = controller_for(server, url)
 
-            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})
+            @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class ExistingController(RolloutController):
                 def __init__(self):
                     process = RolloutServerProcess(0, (0,), (0,))

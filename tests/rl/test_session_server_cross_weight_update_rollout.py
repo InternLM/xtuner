@@ -480,7 +480,8 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
 
         # Turn 1: healthy multimodal turn.
         self.upstream_response = lambda: _mm_ok([10, 99, 11], 20, "reply 1")
-        r1 = await self.proxy_client.post("/v1/chat/completions", json=self._multimodal_payload([red], session_id=sid))
+        turn1_payload = self._multimodal_payload([red], session_id=sid)
+        r1 = await self.proxy_client.post("/v1/chat/completions", json=turn1_payload)
         self.assertEqual(r1.status, 200)
         req_id_1 = (await r1.json())["id"]
         parts_after_turn1 = store_impl.export_session(sid, require_routed_experts=False)
@@ -509,9 +510,15 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
 
         # Turn 3: subsequent healthy multimodal turn reuses the prior prefix and exports cleanly.
         self.upstream_response = lambda: _mm_ok([10, 99, 11, 20, 12, 99, 13], 21, "reply 2")
-        r2 = await self.proxy_client.post(
-            "/v1/chat/completions", json=self._multimodal_payload([red, blue], session_id=sid)
-        )
+        turn3_payload = {
+            **turn1_payload,
+            "messages": [
+                *turn1_payload["messages"],
+                {"role": "assistant", "content": "reply 1"},
+                *self._multimodal_payload([blue], session_id=sid)["messages"],
+            ],
+        }
+        r2 = await self.proxy_client.post("/v1/chat/completions", json=turn3_payload)
         self.assertEqual(r2.status, 200)
         req_id_2 = (await r2.json())["id"]
 

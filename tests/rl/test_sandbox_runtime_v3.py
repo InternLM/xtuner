@@ -1,5 +1,10 @@
 """Runtime lifecycle through a real HTTP connection to an external platform
-double."""
+double.
+
+- TestJobPrivateDirs
+  - test_job_private_dirs
+  - test_trial_job_directory
+"""
 
 import asyncio
 import json
@@ -1928,6 +1933,65 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_opt
             return await cfg.build(ctx).run()
 
 
+class TestJobPrivateDirs:
+    """沙盒私有作业目录与同箱复用。"""
+
+    def test_job_private_dirs(self):
+        # 只对私有目录及其两层子目录设置权限。
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.jobs import job_private_dirs
+
+        for root in ("/private", "/tmp/.xtuner-private-1000"):
+            assert job_private_dirs(f"{root}/jobs/jid") == (root, f"{root}/jobs", f"{root}/jobs/jid")
+        for path in ("/jobs/jid", "/tmp/jobs/jid"):
+            with pytest.raises(ValueError):
+                job_private_dirs(path)
+
+    @pytest.mark.parametrize("uid", [None, "0", "1000", "invalid"])
+    def test_trial_job_directory(self, tmp_path, uid):
+        # 同箱 Agent 和评分共用一次目录选择，只有确认非 root 后才允许回落。
+        from mini_agent import Failure
+        from named_sandbox_http_fixture import NamedSandboxPlatform
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+        # root 失败用分箱评分触发，避免误用 Agent 所在箱的缓存。
+        denied_box = "box1" if uid == "0" else "box0"
+        probes = []
+
+        class Platform(NamedSandboxPlatform):
+            async def __call__(self, req):
+                if req.method == "POST" and req.path.endswith("/command"):
+                    command = (await req.json())["command"]
+                    if command == "id -u":
+                        probes.append(command)
+                        return self.events({"type": "stdout", "text": f"{uid}\n"}, {"type": "execution_complete"})
+                    if (
+                        uid is not None
+                        and denied_box in req.path
+                        and command.startswith("install -d -m 700 /private ")
+                    ):
+                        probes.append("denied")
+                        return self.events(
+                            {"type": "stderr", "text": "Permission denied"},
+                            {"type": "error", "error": {"ename": "exit", "evalue": "1", "traceback": []}},
+                        )
+                return await super().__call__(req)
+
+        platform = Platform()
+        result = asyncio.run(run_named_trial(tmp_path, named_task(shared=uid != "0"), platform))
+        if uid == "0":
+            assert result == Failure("COMMAND_SETUP_FAILED", "grader", "Permission denied")
+        elif uid == "invalid":
+            assert result == Failure("WORKER_SETUP_FAILED", "worker", "Permission denied")
+            assert not platform.commands
+        else:
+            assert result == TrialResult(1, "MaxTurns", ["observed-a", "observed-b"])
+            root = "/private" if uid is None else "/tmp/.xtuner-private-1000"
+            assert len(platform.commands) == 2
+            assert all(f"{root}/jobs/" in command for _, command in platform.commands.values())
+        assert probes == ([] if uid is None else ["denied", "id -u"])
+
+
 @pytest.mark.parametrize(
     "shared,service_box,count",
     [(True, None, 1), (False, None, 2), (False, "solver", 2), (False, "judge", 2), (False, "third", 3)],
@@ -2355,6 +2419,7 @@ esac
             if "env -0" in body["command"]:
                 stdout, stderr, rc = b"LANG=C\0", b"", 0
             else:
+                assert not body["command"].startswith(("id -u", "install -d -m 700 /private "))
                 command = body["command"].replace("/private", str(private))
                 shell = await asyncio.create_subprocess_exec(
                     "/bin/sh",
@@ -2448,6 +2513,43 @@ def test_sandbox_trial_sends_body_limit_in_worker_request(tmp_path, limit):
     assert request.max_request_body_bytes == (16 * 1024**2 if limit is None else limit)
 
 
+@pytest.mark.parametrize("invalid", [1, 0, "false", None])
+def test_sandbox_trial_rejects_non_boolean_reap_descendants(tmp_path, invalid):
+    # 宿主配置入口同样拒绝非布尔值，避免静默反转守护进程保留语义。
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="reap_descendants"):
+        SandboxRuntimeConfig(
+            endpoint="http://127.0.0.1",
+            project="test",
+            credential_file=str(tmp_path / "key"),
+            harness=HarnessSpec("mini_swe"),
+            reap_descendants=invalid,
+        )
+
+
+@pytest.mark.parametrize("reap_descendants", [None, False])
+def test_sandbox_trial_sends_reap_descendants_in_worker_request(tmp_path, reap_descendants):
+    # 宿主配置必须原样落进 request.json：默认 True，显式 False 不得被默认值覆盖。
+    from mini_agent import WorkerRequest
+    from named_sandbox_http_fixture import NamedSandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialResult
+
+    platform = NamedSandboxPlatform()
+    options = {} if reap_descendants is None else {"reap_descendants": reap_descendants}
+    result = asyncio.run(run_named_trial(tmp_path, named_task(shared=True), platform, **options))
+    assert isinstance(result, TrialResult), result
+    (wire,) = (
+        content
+        for files in platform.files.values()
+        for path, content in files.items()
+        if path.endswith("/request.json")
+    )
+    request = WorkerRequest.from_json(wire.decode())
+    assert request.reap_descendants is (True if reap_descendants is None else reap_descendants)
+
+
 def test_task_documentation_entry_links_resolve_to_the_shared_contract():
     import re
 
@@ -2477,3 +2579,160 @@ def test_shell_command_uses_absolute_env_to_bypass_image_path_shadows():
     # 相对名 `env` 会静默执行 0 字节命令；固定绝对路径后 worker 才能真正启动。
     command = shell_command({"LANG": "C.UTF-8"}, ("python3", "-I", "-c", "print(1)"))
     assert command == "/usr/bin/env -u EXECD_ACCESS_TOKEN LANG=C.UTF-8 python3 -I -c 'print(1)'"
+
+
+class TestWaitReadyDiagnostics:
+    """Sandbox/ready 失败终态保留平台诊断，且绝不泄露凭据或非诊断字段。"""
+
+    @staticmethod
+    def _dbox_info(**overrides):
+        # DBox 真实失败报文的最小完整形状：env.token、image 等非诊断字段不得进入 detail。
+        info = {
+            "id": "failed-id",
+            "sandboxID": "failed-id",
+            "state": "failed",
+            "status": {"state": "failed"},
+            "runtimeType": "container",
+            "capabilities": {"snapshot": False, "pause": False},
+            "projectID": "test",
+            "createdBy": "user",
+            "image": {"uri": "registry.example/secret-image:1"},
+            "metadata": {"operation_id": "op", "purpose": "agent-rl-attempt"},
+            "timeout": 600,
+            "maxLifeTime": 600,
+            "entrypoint": ["sleep", "inf"],
+            "resourceLimits": {"cpu": "1", "memory": "1024Mi"},
+            "env": {"EXECD_ACCESS_TOKEN": "sha256:secret-token"},
+            "ports": [{"containerPort": 18080, "name": "p18080", "protocol": "tcp"}],
+            "extensions": {"project": "test", "runtimeClassName": "sysbox-runc"},
+            "backendName": "opensandbox",
+        }
+        info.update(overrides)
+        return info
+
+    @staticmethod
+    def _wait_ready(tmp_path, info):
+        # 走真实 OpenSandboxClient 与本地 HTTP 平台替身，只替换外部平台报文。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                return web.json_response(info)
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = OpenSandboxClient(
+                    SandboxRuntimeConfig(
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    return await client.wait_ready(ResourceHandle("main", "failed-id", token="execd"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        return result
+
+    @pytest.mark.parametrize(
+        ("info", "expected_detail"),
+        [
+            (
+                {
+                    "state": "failed",
+                    "status": {"state": "failed", "reason": "ImagePullBackOff", "message": "pull failed"},
+                },
+                'failed-id: {"message": "pull failed", "reason": "ImagePullBackOff"}',
+            ),
+            ({"state": "failed", "message": "ImagePullBackOff"}, 'failed-id: {"message": "ImagePullBackOff"}'),
+            ({"state": "failed"}, "failed-id"),
+        ],
+    )
+    def test_failed_state_reports_platform_diagnostics(self, tmp_path, info, expected_detail):
+        # 失败终态应把平台 status 或顶层 reason/message 拼进 detail，无诊断字段时返回裸 id。
+        assert self._wait_ready(tmp_path, info).detail == expected_detail
+
+    def test_full_dbox_payload_never_leaks_env_token(self, tmp_path):
+        # 完整 DBox 报文必须使用平铺 message，且 detail 不包含 env 凭据或 image 等非诊断字段。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="ImagePullBackOff: image not found")).detail
+        assert detail == 'failed-id: {"message": "ImagePullBackOff: image not found"}'
+        assert "secret-token" not in detail
+        assert "secret-image" not in detail
+
+    def test_empty_status_fields_fall_back_to_metadata_failure_reason(self, tmp_path):
+        # status 的 reason/message 为空串时不得阻止回退，应保留 metadata.failureReason。
+        info = self._dbox_info(
+            status={"state": "failed", "reason": "", "message": ""},
+            metadata={"failureReason": "exitCode=137", "operation_id": "op"},
+        )
+        detail = self._wait_ready(tmp_path, info).detail
+        assert detail == 'failed-id: {"failureReason": "exitCode=137"}'
+        assert "secret-token" not in detail
+
+    def test_full_payload_without_diagnostics_returns_bare_id(self, tmp_path):
+        # 完整报文没有任何诊断字段时必须严格返回裸 sandbox_id，不 dump 其他配置。
+        assert self._wait_ready(tmp_path, self._dbox_info()).detail == "failed-id"
+
+    def test_long_platform_diagnostics_are_truncated(self, tmp_path):
+        # 平台报文可能很长，Failure.detail 只保留前 500 个诊断字符。
+        detail = self._wait_ready(tmp_path, self._dbox_info(message="x" * 600)).detail
+        assert len(detail) == len("failed-id: ") + 500
+        assert detail.startswith('failed-id: {"message": "xxxx')
+
+    def test_hbox_failed_state_reports_diagnostics_without_access_token(self, tmp_path):
+        # HBox 嵌套 status 失败终态同样保留 reason/message，且不泄露 create 返回的 accessToken。
+        from mini_agent import Failure
+
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import HBoxClient
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import ResourceHandle
+
+        async def scenario():
+            async def platform(req):
+                assert req.query["project"] == "test"
+                if req.method == "POST":
+                    return web.json_response(
+                        {"id": "hbox-failed", "status": {"state": "Pending"}, "accessToken": "server-secret-sat"},
+                        status=202,
+                    )
+                return web.json_response({"status": {"state": "Failed", "reason": "OOMKilled", "message": "killed"}})
+
+            key = tmp_path / "key"
+            key.write_text("external-key")
+            async with platform_server(platform) as url:
+                client = HBoxClient(
+                    SandboxRuntimeConfig(
+                        platform="hbox",
+                        endpoint=url,
+                        project="test",
+                        credential_file=str(key),
+                        harness=HarnessSpec("mini_swe"),
+                    ),
+                    "attempt-1",
+                )
+                try:
+                    created = await client.create(
+                        image="swe-image",
+                        ports=(),
+                        resources=ResourceSpec(cpus=1, memory_mb=1024),
+                        ttl=60,
+                        token="execd-token",
+                        op_id="op",
+                        timeout=2,
+                    )
+                    assert created == ("hbox-failed", "")
+                    return await client.wait_ready(ResourceHandle("main", created[0], token="execd-token"), timeout=2)
+                finally:
+                    await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
+        assert result.detail == 'hbox-failed: {"message": "killed", "reason": "OOMKilled"}'
+        assert "server-secret-sat" not in result.detail
