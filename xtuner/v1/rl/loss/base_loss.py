@@ -45,6 +45,11 @@ class BaseRLLossConfig(CELossConfig):
         rollout_is (RolloutImportanceSampling): Configuration parameters for the rollout importance sampling.
             Contains algorithm-specific parameters for rollout importance sampling.
             Defaults to RolloutImportanceSampling().
+        skip_unused_old_logprobs (bool): Opt-in flag to skip the old-policy forward pass
+            when the active loss configuration does not use ``old_logprobs`` in its loss or
+            gradients (e.g. pure Direct GKD). When skipped, ``entropy/train`` stays ``0.0``
+            and ``entropy/rollout``, ``mismatch/*``, ``max_ratio``, and
+            ``reduced_train_policy_*`` metrics are omitted. Defaults to False.
     **Abstract Method:**
         loss_ctx_cls: Must be implemented by subclasses to return the appropriate
         loss context class for the specific RL algorithm.
@@ -85,6 +90,12 @@ class BaseRLLossConfig(CELossConfig):
     kl_loss_coef: float = 0.001
     kl_loss_type: Literal["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"] | None = None
     rollout_is: RolloutImportanceSampling = RolloutImportanceSampling()
+    skip_unused_old_logprobs: bool = False
+
+    @property
+    def requires_old_logprobs(self) -> bool:
+        """Whether an old-policy forward pass is required before updates."""
+        return True
 
     @property
     def loss_ctx_cls(self) -> type["BaseRLLossContext"]:
@@ -219,7 +230,7 @@ class ActorSnapshotLike(Protocol):
     def shifted_labels(self) -> torch.Tensor: ...
 
     @property
-    def old_logprobs(self) -> torch.Tensor: ...
+    def old_logprobs(self) -> torch.Tensor | None: ...
 
     @property
     def is_weights(self) -> torch.Tensor | None: ...
@@ -256,7 +267,7 @@ class BaseRLLossContext(CELossContext):
             raise ValueError("Snapshot belongs to a different local layout")
         device = kwargs.shifted_labels.device
         kwargs.shifted_labels = snapshot.shifted_labels.to(device)
-        kwargs.old_logprobs = snapshot.old_logprobs.to(device)
+        kwargs.old_logprobs = None if snapshot.old_logprobs is None else snapshot.old_logprobs.to(device)
         for field in ("is_weights", "ref_logprobs", "teacher_logprobs", "target_token_ids"):
             value = getattr(snapshot, field)
             if value is not None:
