@@ -551,7 +551,8 @@ class TrainingController:
 
     @staticmethod
     def _trial_supervised_tokens(groups: list[list[RolloutState]], plan: PackPlan) -> list[int]:
-        """Return the complete trial length for each segment in global order."""
+        """Return the complete trial length for each segment in global
+        order."""
         # 先按全局下标还原 step，同一 Trial 可以跨 DP 和 pack，但不能跨参数更新。
         steps = {
             rank.global_indices[index]: step
