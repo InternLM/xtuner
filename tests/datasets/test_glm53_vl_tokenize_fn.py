@@ -47,6 +47,9 @@ TestGlm53LiteralTokens
 TestGlm53CacheInvalidation
     test_glm53_cache_invalidates_on_processor_or_pack_change  processor/pack 变化使缓存失效
     test_glm53_hash_covers_every_init_parameter  逐参数 hash 失效 + __init__ 参数分类完备性
+TestGlm53SingleRenderAndStatelessness
+    test_single_chat_template_render_per_sample  单条样本只渲染一次 chat template
+    test_concurrent_codec_renders_do_not_cross_contaminate  codec 并发调用无状态串扰
 """
 
 import base64
@@ -55,6 +58,7 @@ import inspect
 import json
 import os
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -75,7 +79,7 @@ from xtuner.v1.data_proto.messages.glm53_chat import (
 )
 from xtuner.v1.datasets.mllm_tokenize_fn import Glm53VLTokenizeFnConfig, Glm53VLTokenizeFunction
 from xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn import collect_image_video_paths_and_extra
-from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import _expand_marker
+from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec import _expand_marker
 from xtuner.v1.datasets.mllm_tokenize_fn.qwen3_vl_utils import sort_frames
 
 
@@ -305,7 +309,7 @@ class TestGlm53MmTokenTypeIdsMatchesProcessorGolden:
         item = _image_item(image_fixture)
         tokenize_fn.state = "runtime"
         ret = tokenize_fn(item)
-        text, _ = tokenize_fn._render_base(item)
+        text, _ = render_glm53_chat(item["messages"])
         golden = processor(text=[text], images=[Image.open(image_fixture).convert("RGB")], return_tensors="pt")
 
         assert golden["input_ids"][0].tolist() == ret["input_ids"]
@@ -316,7 +320,7 @@ class TestGlm53MmTokenTypeIdsMatchesProcessorGolden:
         item = _video_item(video_fixture)
         tokenize_fn.state = "runtime"
         ret = tokenize_fn(item)
-        text, _ = tokenize_fn._render_base(item)
+        text, _ = render_glm53_chat(item["messages"])
 
         frames = [Image.open(os.path.join(video_fixture, f)).convert("RGB") for f in sorted(os.listdir(video_fixture))]
         video_tensor = torch.from_numpy(np.stack([np.array(f) for f in frames])).permute(0, 3, 1, 2)
@@ -353,7 +357,7 @@ class TestGlm53NativeHFInputContract:
                 {"role": "user", "content": "再说一次"},
                 {"role": "assistant", "content": "紫色。"},
             ]
-        tokenize_fn.add_generation_prompt = generation
+        tokenize_fn.codec.add_generation_prompt = generation
         tokenize_fn.state = "runtime"
         actual = tokenize_fn(item)
         text = processor.apply_chat_template(
@@ -385,7 +389,7 @@ class TestGlm53NativeHFInputContract:
 
     def test_enable_thinking_false_rejected(self, tokenize_fn, image_fixture) -> None:
         # 官方模板忽略 enable_thinking；False 会被静默忽略，xtuner 侧显式拒绝（cache/runtime 同）。
-        tokenize_fn.enable_thinking = False
+        tokenize_fn.codec.enable_thinking = False
         item = _image_item(image_fixture)
         for state in ("runtime", "cache"):
             tokenize_fn.state = state
@@ -444,7 +448,7 @@ class TestGlm53MixedMediaAndTruncation:
         # 且都必须发生在加载任何媒体之前。混合样本在基类 __call__ 的收集阶段被拒绝，下面的
         # load 断言保证拒绝发生在任何媒体加载之前。
         load = Mock(side_effect=AssertionError("Mixed samples must be discarded before loading media"))
-        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn.load_image", load)
+        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec.load_image", load)
         logger_mock = Mock()
         monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn.logger", logger_mock)
         item = {
@@ -510,7 +514,7 @@ class TestGlm53SingleMediaTokenizeReuse:
         # 而不是 cat 出来的全量拷贝（引用相等 = 零拷贝），且值与真实 processor 输出一致。
         original = tokenize_fn.image_processor
         recorded = []
-        monkeypatch.setattr(tokenize_fn, "image_processor", self._recording_processor(original, recorded))
+        monkeypatch.setattr(tokenize_fn.codec, "image_processor", self._recording_processor(original, recorded))
         tokenize_fn.state = "runtime"
         actual = tokenize_fn(_image_item(image_fixture))
 
@@ -520,7 +524,7 @@ class TestGlm53SingleMediaTokenizeReuse:
         assert actual["image_grid_thw"] is recorded[0]["image_grid_thw"]
 
         monkeypatch.undo()
-        from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_tokenize_fn as module
+        from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_codec as module
 
         image = module.apply_exif_orientation(module.load_image(image_fixture))
         expected = original(images=[image], return_tensors="pt")
@@ -532,7 +536,7 @@ class TestGlm53SingleMediaTokenizeReuse:
         # 单视频样本同上：pixel_values_videos 是 video processor 原输出对象本身（零拷贝），值逐位一致。
         original = tokenize_fn.video_processor
         recorded = []
-        monkeypatch.setattr(tokenize_fn, "video_processor", self._recording_processor(original, recorded))
+        monkeypatch.setattr(tokenize_fn.codec, "video_processor", self._recording_processor(original, recorded))
         tokenize_fn.state = "runtime"
         actual = tokenize_fn(_video_item(video_fixture))
 
@@ -859,7 +863,7 @@ class TestGlm53DirtyDataDoesNotHalt:
     def test_config_error_still_raises_in_cache(self, tokenize_fn: Glm53VLTokenizeFunction) -> None:
         # 配置错误不是脏数据：enable_thinking=False 的 AssertionError 必须继续暴露（每条样本
         # 都会触发，若被丢弃通道吞掉会静默掏空整个数据集）。
-        tokenize_fn.enable_thinking = False
+        tokenize_fn.codec.enable_thinking = False
         tokenize_fn.state = "cache"
         with pytest.raises(AssertionError, match="enable_thinking"):
             tokenize_fn({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]})
@@ -915,7 +919,9 @@ class TestGlm53DirtyDataDoesNotHalt:
         image_token_id = tokenize_fn.processor.image_token_id
         # Deliberately omit literal spans here to reproduce the old first-match expansion.
         text, loss_mask = render_glm53_chat(item["messages"])
-        grid = tokenize_fn._predict_image_grid(448, 448)
+        grid = tokenize_fn.image_processor(images=[Image.open(image_fixture).convert("RGB")], return_tensors="pt")[
+            "image_grid_thw"
+        ][0].tolist()
         expansion = tokenize_fn.processor.replace_image_token({"image_grid_thw": torch.tensor([grid])}, 0)
         expanded_text, expanded_mask = _expand_marker(text, loss_mask, "<|image|>", [expansion])
         full_ids, _ = _tokenize_with_loss_mask(tokenize_fn.tokenizer, expanded_text, expanded_mask)
@@ -924,7 +930,7 @@ class TestGlm53DirtyDataDoesNotHalt:
         assert full_ids[:cut].count(image_token_id) == (grid[1] * grid[2]) // tokenize_fn.merge_unit
 
         logger_mock = Mock()
-        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn.logger", logger_mock)
+        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec.logger", logger_mock)
         tokenize_fn.max_length = cut
         tokenize_fn.state = "cache"
         assert tokenize_fn(item)["num_tokens"] == 0
@@ -995,7 +1001,7 @@ class TestGlm53DirtyDataDoesNotHalt:
         assert cached["num_tokens"] == runtime["num_tokens"] > 0
         assert tokenize_fn.processor.image_token_id not in runtime["input_ids"]
         assert not runtime["mm_token_type_ids"].any()
-        text, _ = tokenize_fn._render_base(item)
+        text, _ = render_glm53_chat(item["messages"], tools=item.get("tools"))
         assert tokenize_fn.tokenizer.decode(runtime["input_ids"], skip_special_tokens=False) == text
 
 
@@ -1009,13 +1015,15 @@ class TestGlm53LiteralTokens:
         item["id"] = "marker-mismatch-42"
         marker = f"<|{media}|>"
 
-        def render_without_real_marker(data_item, literal_spans=None):
+        def render_without_real_marker(messages, tools=None, *, _literal_spans=None, **kwargs):
             text = marker if literal_only else "no media marker"
-            if literal_only and literal_spans is not None:
-                literal_spans.append((0, len(text)))
+            if literal_only and _literal_spans is not None:
+                _literal_spans.append((0, len(text)))
             return text, [False] * len(text)
 
-        monkeypatch.setattr(tokenize_fn, "_render_base", render_without_real_marker)
+        monkeypatch.setattr(
+            "xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec.render_glm53_chat", render_without_real_marker
+        )
         logger_mock = Mock()
         monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn.logger", logger_mock)
         tokenize_fn.state = "cache"
@@ -1159,8 +1167,10 @@ class TestGlm53LiteralTokens:
         assert runtime["num_imgs"] == [2]
         grids = runtime["image_grid_thw"].tolist()
         assert grids == [
-            list(tokenize_fn._predict_image_grid(448, 448)),
-            list(tokenize_fn._predict_image_grid(224, 448)),
+            tokenize_fn.image_processor(images=[Image.open(path).convert("RGB")], return_tensors="pt")[
+                "image_grid_thw"
+            ][0].tolist()
+            for path in (image_fixture, str(other))
         ]
         expected_pixels = torch.cat(
             [
@@ -1320,7 +1330,7 @@ _ALT_VALUES = {
 
 @pytest.mark.parametrize("use_oss", [False, True])
 def test_images_processed_incrementally_match_batched(tokenize_fn, tmp_path, monkeypatch, use_oss):
-    from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_tokenize_fn as module
+    from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_codec as module
 
     # Repeated shapes exercise grouping; the rotated long image checks EXIF and order.
     paths = []
@@ -1365,7 +1375,7 @@ def test_images_processed_incrementally_match_batched(tokenize_fn, tmp_path, mon
             check_previous_released()
             return payloads[url]
 
-        tokenize_fn.oss_loader = Mock(client=Mock(get=Mock(side_effect=get_image_bytes)))
+        tokenize_fn.codec.oss_loader = Mock(client=Mock(get=Mock(side_effect=get_image_bytes)))
     else:
         original_load = module.load_image
 
@@ -1400,7 +1410,7 @@ class TestGlm53Base64Images:
         "case", ["user_single", "user_multi", "tool_single", "tool_multi", "both", "reversed_tools"]
     )
     def test_source_parity(self, tokenize_fn, tmp_path, monkeypatch, case):
-        module = "xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn"
+        module = "xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec"
         paths, uris, source_bytes = [], [], {}
         for index, (size, color) in enumerate([((56, 84), (220, 10, 30)), ((112, 56), (10, 80, 240))]):
             path = tmp_path / f"image{index}.png"
@@ -1477,8 +1487,8 @@ class TestGlm53Base64Images:
             no_decode.assert_not_called()
         tokenize_fn.state = "runtime"
         local_output = tokenize_fn(local)
-        tokenize_fn.oss_loader = Mock()
-        client = tokenize_fn.oss_loader.client
+        tokenize_fn.codec.oss_loader = Mock()
+        client = tokenize_fn.codec.oss_loader.client
         client.get.side_effect = source_bytes.__getitem__
         remote_output = tokenize_fn(remote, media_root="s3://test/")
         assert [c.args[0] for c in client.get.call_args_list] == [f"s3://test/image{i}.png" for i in expected_order]
@@ -1500,18 +1510,18 @@ class TestGlm53Base64Images:
     @pytest.mark.parametrize("value", ["data:image/png;base64,@@@", "data:image/png;base64,YQ=="])
     def test_invalid_uri_does_not_try_path_or_oss(self, tokenize_fn, monkeypatch, value):
         path_loader = Mock(side_effect=AssertionError("unexpected path access"))
-        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn.get_image_path", path_loader)
-        tokenize_fn.oss_loader = Mock()
+        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec.get_image_path", path_loader)
+        tokenize_fn.codec.oss_loader = Mock()
         tokenize_fn.state = "runtime"
         with pytest.raises(ValueError, match="Invalid image data URI"):
             tokenize_fn(_image_item(value), media_root="s3://test/")
         path_loader.assert_not_called()
-        tokenize_fn.oss_loader.client.get.assert_not_called()
+        tokenize_fn.codec.oss_loader.client.get.assert_not_called()
 
     @pytest.mark.parametrize("value", ["aGVsbG8=", " data:image/png;base64,YQ==", "DATA:image/png;base64,YQ=="])
     def test_non_data_prefix_uses_reference_loader(self, tokenize_fn, image_fixture, monkeypatch, value):
         loader = Mock(side_effect=lambda path: Image.open(image_fixture).convert("RGB"))
-        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn.load_image", loader)
+        monkeypatch.setattr("xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec.load_image", loader)
         tokenize_fn.state = "runtime"
         tokenize_fn(_image_item(value), media_root="/reference-root")
         loader.assert_called_once_with(f"/reference-root/{value}")
@@ -1553,3 +1563,66 @@ class TestGlm53Base64Images:
             else:
                 assert expected == actual, field
         assert packs[0]["seq_ctx"].pixel_values.dtype == torch.bfloat16
+
+
+class TestGlm53SingleRenderAndStatelessness:
+    @pytest.mark.parametrize("media", ["text", "image", "video"])
+    def test_single_chat_template_render_per_sample(
+        self, tokenize_fn, image_fixture: str, video_fixture: str, media: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 单条样本只渲染一次 chat template：raw_prompt 与训练 token 共用同一次渲染结果。
+        import xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec as codec_module
+
+        if media == "image":
+            item = _image_item(image_fixture)
+        elif media == "video":
+            item = _video_item(video_fixture.rstrip("/") + "/")
+        else:
+            item = {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]}
+
+        calls = []
+        original = codec_module.render_glm53_chat
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(codec_module, "render_glm53_chat", counting)
+        tokenize_fn.state = "runtime"
+        tokenize_fn(item)
+        assert len(calls) == 1
+
+    def test_concurrent_codec_renders_do_not_cross_contaminate(
+        self, tokenize_fn: Glm53VLTokenizeFunction, tmp_path: Path
+    ) -> None:
+        # codec 不保存逐样本状态：同一实例并发渲染不同图片，结果与串行逐条渲染逐位一致。
+        codec = tokenize_fn.codec
+        sizes = [(56, 84), (112, 56), (84, 112), (112, 112)]
+        for index, (width, height) in enumerate(sizes):
+            Image.new("RGB", (width, height), (index * 40, 20, 60)).save(tmp_path / f"img-{index}.png")
+
+        def render(index: int):
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "image": {"url": f"img-{index}.png", "image_wh": list(sizes[index])},
+                        },
+                        {"type": "text", "text": f"image {index}"},
+                    ],
+                }
+            ]
+            media = codec.collect_media(messages)
+            return codec.render(messages, media, str(tmp_path))
+
+        expected = [render(index) for index in range(len(sizes))]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(render, list(range(len(sizes))) * 3))
+        for repeat in range(3):
+            for index, reference in enumerate(expected):
+                actual = results[repeat * len(sizes) + index]
+                assert actual.raw_prompt == reference.raw_prompt
+                assert actual.input_ids == reference.input_ids
+                assert torch.equal(actual.pixel_values, reference.pixel_values)

@@ -1,6 +1,5 @@
-import copy
 from pathlib import Path
-from typing import Any, Iterator, Optional, cast
+from typing import Iterator, Optional, cast
 from uuid import uuid4
 
 import torch
@@ -60,18 +59,6 @@ class SamplerConfig(BaseModel):
         return Sampler(dataloader=dataloader, prompt_repeat_k=self.prompt_repeat_k, replay_buffer=replay_buffer)
 
 
-def _clone_rollout_state(data: RolloutState) -> RolloutState:
-    """Clone a prompt ``RolloutState`` without per-element deepcopy over large
-    prompt token-ID lists."""
-    memo: dict[int, Any] = {}
-    train_prompt_ids = data.extra_fields.get("train_prompt_ids")
-    if isinstance(train_prompt_ids, list):
-        memo[id(train_prompt_ids)] = list(train_prompt_ids)
-    if data.prompt_ids is not None:
-        memo[id(data.prompt_ids)] = list(data.prompt_ids)
-    return copy.deepcopy(data, memo)
-
-
 class _DatasetSampler:
     def __init__(self, dataloader: Dataloader, prompt_repeat_k: int):
         self.dataloader = dataloader
@@ -103,17 +90,19 @@ class _DatasetSampler:
         group_id = self._consumed_samples
         rollout_id_base = self._consumed_samples * self.prompt_repeat_k
 
+        # put_to_ray 之后同组 K 份 sibling 共享同一份像素 ObjectRef，克隆时一并打上共享标记。
+        share_mm_info = data.mm_info is not None
         group_data = []
         for item_idx in range(self.prompt_repeat_k):
-            new_data = _clone_rollout_state(data)
             rollout_id = rollout_id_base + item_idx
-            new_data.group_id = group_id
-            new_data.rollout_id = rollout_id
-            # A fresh Attempt owns its identity before routing, tracing or observation.
-            new_data.session_id = rollout_id if XTUNER_DETERMINISTIC else uuid4().int
-            # Deprecated compatibility field for downstream libraries.
-            # TODO: remove after callers migrate to rollout_id.
-            new_data.uid = rollout_id
+            # A fresh Attempt owns its identity and top-level extra_fields before routing,
+            # tracing or observation; read-only prompt payloads stay shared with its siblings.
+            new_data = data.clone_for_attempt(
+                group_id=group_id,
+                rollout_id=rollout_id,
+                session_id=rollout_id if XTUNER_DETERMINISTIC else uuid4().int,
+                share_mm_info=share_mm_info,
+            )
             group_data.append(new_data)
         self._consumed_samples += 1
         return cast(list[RolloutState], group_data)

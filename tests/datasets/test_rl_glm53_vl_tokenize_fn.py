@@ -2,6 +2,7 @@
 
 import copy
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +13,9 @@ import ray
 from PIL import Image
 
 from transformers import AutoTokenizer
+from xtuner.v1.data_proto.messages.glm53_chat import render_glm53_chat
 from xtuner.v1.data_proto.rl_data import Status
+from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig
 from xtuner.v1.datasets.rl_tokenize_fn import RLGlm53VLTokenizeFnConfig
 from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop
@@ -181,8 +184,8 @@ class TestRLGlm53VLTokenize:
         assert bad_state.status == Status.FAILED
         assert "Invalid image data URI:" in bad_state.error_msg
 
-    def test_rl_tokenize_calls_render_base_once_and_matches_baseline(self, tokenizer, tmp_path: Path) -> None:
-        from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig
+    def test_rl_tokenize_renders_once_and_matches_baseline(self, tokenizer, tmp_path: Path) -> None:
+        import xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec as codec_module
 
         image_path = tmp_path / "img.png"
         Image.new("RGB", (112, 112), (10, 20, 30)).save(image_path)
@@ -263,18 +266,20 @@ class TestRLGlm53VLTokenize:
             cached = fn(item, media_root=str(tmp_path))
 
             fn.set_state("runtime")
-            with patch.object(fn, "_render_base", wraps=fn._render_base) as spy:
+            with patch.object(codec_module, "render_glm53_chat", wraps=render_glm53_chat) as spy:
                 state = fn(item, media_root=str(tmp_path))
             assert spy.call_count == 1
 
-            # Independent baseline via parent SFT tokenizer on a fresh copy.
+            # Independent baseline via the public renderer on a fresh copy.
             prompt_copy = copy.deepcopy(item["prompt"])
             sft_item = (
                 {"messages": prompt_copy["messages"], "tools": prompt_copy.get("tools")}
                 if isinstance(prompt_copy, dict)
                 else {"messages": prompt_copy, "tools": item.get("tools")}
             )
-            expected_raw, _ = baseline._render_base(copy.deepcopy(sft_item))
+            expected_raw, _ = render_glm53_chat(
+                copy.deepcopy(sft_item["messages"]), tools=sft_item.get("tools"), add_generation_prompt=True
+            )
             expected_sft = baseline(copy.deepcopy(sft_item), media_root=str(tmp_path))
 
             assert state.extra_fields["raw_prompt"] == expected_raw
@@ -300,19 +305,120 @@ class TestRLGlm53VLTokenize:
 
         inner_states = []
         reentered = False
-        orig_finalize = fn._finalize
+        orig_render = fn.codec.render
 
-        def reentrant_finalize(*args, **kwargs):
+        def reentrant_render(*args, **kwargs):
             nonlocal reentered
             if not reentered:
                 reentered = True
                 inner_states.append(fn(item_b))
-            return orig_finalize(*args, **kwargs)
+            return orig_render(*args, **kwargs)
 
-        with patch.object(fn, "_finalize", side_effect=reentrant_finalize):
+        with patch.object(fn.codec, "render", side_effect=reentrant_render):
             outer_state = fn(item_a)
 
         assert len(inner_states) == 1
         assert inner_states[0].extra_fields["raw_prompt"] == expected_b
         assert outer_state.extra_fields["raw_prompt"] == expected_a
         assert outer_state.prompt_ids == tokenizer.encode(expected_a, add_special_tokens=False)
+
+    def test_rl_hash_matches_sft_across_options_and_explicit_override(self, tokenizer) -> None:
+        # 覆盖所有影响 cache 的参数组合、显式 hash 以及状态切换下的 hash 幂等性。
+        model_path = os.environ["GLM_5_3_FLASH_PATH"]
+        option_sets = (
+            {},
+            {"min_pixels": 64, "max_pixels": 512, "max_length": 4096},
+            {"fps": 4.0, "max_frames": 16},
+            {
+                "system_message": "sys",
+                "max_length": 4096,
+                "llm_pack_weight": 0.5,
+                "visual_pack_weight": 2.0,
+            },
+            {"reasoning_effort": "low", "enable_thinking": False},
+            {"hash": "explicit-tag"},
+        )
+        for options in option_sets:
+            sft = Glm53VLTokenizeFnConfig(processor_path=model_path, add_generation_prompt=True, **options).build(
+                tokenizer, tokenizer_hash="tok123"
+            )
+            rl = RLGlm53VLTokenizeFnConfig(processor_path=model_path, **options).build(
+                tokenizer, tokenizer_hash="tok123"
+            )
+            assert rl.hash() == "rl_glm53_vl_v1_" + sft.hash()
+            assert rl.hash() == rl.hash()
+            rl.set_state("cache")
+            assert rl.hash() == "rl_glm53_vl_v1_" + sft.hash()
+
+    def test_cache_does_not_swallow_unexpected_not_implemented(self, tokenizer) -> None:
+        # codec.inspect 内部未实现分支属于代码缺陷，cache 必须原样上抛而不是报 0 丢弃整条数据。
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=os.environ["GLM_5_3_FLASH_PATH"]).build(tokenizer)
+        fn.set_state("cache")
+        item = {"prompt": [{"role": "user", "content": "hi"}], "data_source": "text"}
+        with patch.object(fn.codec, "inspect", side_effect=NotImplementedError("unexpected processor branch")):
+            with pytest.raises(NotImplementedError, match="unexpected processor branch"):
+                fn(item)
+
+    def test_runtime_max_length_overflow_bypasses_failed_image_fallback(self, tokenizer, monkeypatch) -> None:
+        # 超长是过滤契约错误，不是坏图：ValueError 必须绕过 failed_image_rollout 直接暴露。
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=os.environ["GLM_5_3_FLASH_PATH"], max_length=2).build(tokenizer)
+        fn.set_state("runtime")
+        fallback = Mock()
+        monkeypatch.setattr("xtuner.v1.datasets.rl_tokenize_fn.glm53_vl_tokenize_fn.failed_image_rollout", fallback)
+        item = {"prompt": [{"role": "user", "content": "A long enough prompt."}], "data_source": "text"}
+        with pytest.raises(ValueError, match="exceeds max_length"):
+            fn(item)
+        fallback.assert_not_called()
+
+    def test_rl_concurrent_calls_do_not_cross_contaminate(self, tokenizer, tmp_path: Path) -> None:
+        # 同一 RL 实例并发渲染不同图片：raw_prompt/image_data/像素签名必须与各自输入一致。
+        sizes = [(56, 84), (112, 56), (84, 112), (112, 112)]
+        for index, (width, height) in enumerate(sizes):
+            Image.new("RGB", (width, height), (index * 40, 20, 60)).save(tmp_path / f"img-{index}.png")
+
+        def item(index: int) -> dict:
+            return {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "image": {"url": f"img-{index}.png", "image_wh": list(sizes[index])},
+                            },
+                            {"type": "text", "text": f"concurrent sample-{index}"},
+                        ],
+                    }
+                ],
+                "data_source": "vl",
+            }
+
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=os.environ["GLM_5_3_FLASH_PATH"]).build(tokenizer)
+        fn.set_state("runtime")
+        expected = [fn(item(index), media_root=str(tmp_path)) for index in range(len(sizes))]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(
+                pool.map(lambda index: fn(item(index), media_root=str(tmp_path)), list(range(len(sizes))) * 4)
+            )
+
+        for repeat in range(4):
+            for index, reference in enumerate(expected):
+                state = results[repeat * len(sizes) + index]
+                assert state.extra_fields["raw_prompt"] == reference.extra_fields["raw_prompt"]
+                assert f"concurrent sample-{index}" in state.extra_fields["raw_prompt"]
+                assert state.extra_fields["image_data"] == [str(tmp_path / f"img-{index}.png")]
+                assert state.prompt_ids == reference.prompt_ids
+                assert state.extra_fields["train_prompt_ids"] == reference.extra_fields["train_prompt_ids"]
+                np.testing.assert_array_equal(state.mm_info["pixel_values"], reference.mm_info["pixel_values"])
+
+    def test_enable_thinking_false_rejected(self, tokenizer) -> None:
+        # 官方模板会静默忽略 enable_thinking；RL 的 cache/runtime 都必须在渲染器断言处暴露。
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=os.environ["GLM_5_3_FLASH_PATH"], enable_thinking=False).build(
+            tokenizer
+        )
+        item = {"prompt": [{"role": "user", "content": "hi"}], "data_source": "text"}
+        for state in ("runtime", "cache"):
+            fn.set_state(state)
+            with pytest.raises(AssertionError, match="enable_thinking"):
+                fn(item)

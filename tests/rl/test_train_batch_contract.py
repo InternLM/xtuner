@@ -1,18 +1,85 @@
-"""Canonical field validation, staleness metadata and reusable packing layouts."""
+"""Canonical field validation, staleness metadata, reusable packing layouts and PackSpec materialization.
+
+Covered behavior:
+- TestPackSpecMaterialization
+    - test_from_model_cfg_covers_only_llm_forward: only_llm_forward / 纯文本 / 测试桩的 need_visual 与 position_layout
+    - test_only_llm_forward_pack_strips_visual_payloads: 无视觉模型不解析像素/模态标记
+    - test_empty_schedule_pack_materializes_chunked_padding: 空调度 pack () 满长分块物化
+    - test_dummy_pack_matches_position_layout_and_chunking: dummy pack 1024 分块与 2D/3D 布局，且不注入模态标记
+    - test_mixed_multimodal_and_text_pack_keeps_zero_modality_ids: 混合 pack 纯文本补 0
+    - test_require_teacher_targets_fails_fast: 仅有 teacher_indices 而无实际目标时报错
+    - test_empty_pack_optional_loss_keys_follow_batch: 空 pack 可选字段严格跟随 batch 启用状态
+    - test_2d_spec_rebuilds_3d_real_packs_and_dummy: 2D 角色的真实 pack 与 dummy pack 均降为 2D 位置
+    - test_sp_routed_experts_empty_and_real_pack_contract: SP>1 路由表行数等于本地宽度且无半切分标志
+- TestCompactTeacherTargets
+    - test_from_dense_keeps_only_supervised_positions: 只存监督位且 token id 为 int32
+    - test_set_teacher_targets_materializes_dense_pack_fields: 写回后经 iter_packs 展开为稠密 loss 字段
+    - test_compact_targets_satisfy_require_teacher_targets: 紧凑目标满足 Stage 4 目标校验
+    - test_full_vocab_width_is_rejected: K 超过 MAX_CACHED_TEACHER_TOP_K 时立即报错
+    - test_out_of_int32_token_ids_are_rejected: 超出 int32 的 token id 立即报错
+    - test_shape_mismatch_is_rejected: 与样本长度不一致的目标立即报错并带 sample 上下文
+    - test_zero_supervision_roundtrip: 全 -100 样本存成 0 行并展开为全零
+    - test_non_integer_token_ids_are_rejected: 非整型 id 与 2D 目标立即报错
+    - test_guard_runs_before_cpu_copy: 宽度 / dtype 护栏先于任何 D2H 拷贝
+    - test_stage1_requested_keys_skip_teacher_targets: Stage 1 请求键不展开也不合成 Teacher 目标
+"""
 
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
+import ray
 import torch
 
+from xtuner.v1.data_proto import sequence_context as sequence_context_module
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, validate_rollout_group, validate_train_group
+from xtuner.v1.data_proto.sequence_context import SequenceContext
+from xtuner.v1.model.dense.qwen3 import Qwen3Dense0P6BConfig
+from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult, _TaskRunner, take_train_batch
 from xtuner.v1.rl.agent_loop_manager.producer import ProduceProgress
+from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
+from xtuner.v1.rl.loss import DistillationLossConfig
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 from xtuner.v1.rl.trainer.controller import TrainingController
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import (
+    MAX_CACHED_TEACHER_TOP_K,
+    CompactTeacherTargets,
+    PackSpec,
+    TrainBatch,
+)
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
+
+
+class _FakeSPMesh:
+    """Single-process stand-in for one rank of a one-dimension SP device mesh."""
+
+    def __init__(self, size: int, rank: int) -> None:
+        self._size = size
+        self._rank = rank
+
+    def size(self) -> int:
+        return self._size
+
+    def get_local_rank(self) -> int:
+        return self._rank
+
+
+def _fake_split_for_sequence_parallel(input, dim, sp_mesh, split_size=None):
+    """Replica of ``data_proto.utils.split_for_sequence_parallel`` without a process group."""
+    sp_size = sp_mesh.size()
+    if sp_size == 1:
+        return input
+    rank = sp_mesh.get_local_rank()
+    if split_size is None:
+        split_size = (input.size(dim) + sp_size - 1) // sp_size
+    start = min(rank * split_size, input.size(dim))
+    end = min(start + split_size, input.size(dim))
+    return input.narrow(dim, start, end - start).contiguous()
 
 
 def canonical_state(uid=1):
@@ -360,6 +427,469 @@ class TestBatchLifecycle(unittest.TestCase):
         self.assertIn(pixel_ref, freed)
         self.assertIn(video_ref, freed)
         self.assertNotIn(trace_ref, freed)
+
+
+class TestPackSpecMaterialization(unittest.TestCase):
+    """PackSpec 声明与 TrainBatch 成品物化契约：空调度 pack、分块 dummy、视觉裁剪与模态补齐。"""
+
+    @staticmethod
+    def _state(
+        *,
+        uid: int = 1,
+        prompt: tuple[int, ...] = (10, 11),
+        response: tuple[int, ...] = (20, 21, 22),
+        mm_info: dict | None = None,
+        logprobs: list[float] | None = None,
+    ) -> RolloutState:
+        state = RolloutState(
+            rollout_id=uid,
+            group_id=1,
+            message=[],
+            prompt_ids=list(prompt),
+            response_ids=list(response),
+            status=Status.COMPLETED,
+            mm_info=mm_info,
+        )
+        if logprobs is not None:
+            logprobs = [0.0] * len(prompt) + logprobs
+        state.set_training_fields(
+            input_ids=list(prompt) + list(response),
+            labels=[-100] * len(prompt) + list(response),
+            logprobs=logprobs,
+        )
+        return state
+
+    def _batch(
+        self,
+        states: list[RolloutState],
+        *,
+        pack_max_length: int,
+        use_3d: bool = False,
+        model_cfg: SimpleNamespace | None = None,
+        pack_loss_keys: tuple[str, ...] = (),
+        has_routed_experts: bool = False,
+    ) -> TrainBatch:
+        return TrainBatch(
+            states,
+            RankPlan(global_indices=tuple(range(len(states))), steps=((tuple(range(len(states))),),)),
+            {
+                "rollout_idx": 0,
+                "use_3d_position_ids": use_3d,
+                "pack_loss_keys": list(pack_loss_keys),
+                "has_routed_experts": has_routed_experts,
+            },
+            DistillationTrainerAdapter(None),
+            pack_max_length=pack_max_length,
+            model_cfg=model_cfg or SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+
+    def test_from_model_cfg_covers_only_llm_forward(self):
+        # 行为：组合模型按 only_llm_forward 推导 need_visual，纯文本配置恒为 False，测试桩保留入参布局。
+        composed = SimpleNamespace(vision_config=object(), text_config=object())
+        only_llm = SimpleNamespace(vision_config=object(), text_config=object(), only_llm_forward=True)
+
+        self.assertTrue(PackSpec.from_model_cfg(composed).need_visual)
+        self.assertFalse(PackSpec.from_model_cfg(only_llm).need_visual)
+        self.assertEqual(PackSpec.from_model_cfg(only_llm, position_layout="mrope_3d").position_layout, "2d")
+        self.assertFalse(PackSpec.from_model_cfg(SimpleNamespace()).need_visual)
+        # Unknown/stub configs keep the caller's layout instead of crushing MRoPE.
+        self.assertEqual(
+            PackSpec.from_model_cfg(SimpleNamespace(), position_layout="mrope_3d").position_layout, "mrope_3d"
+        )
+        plain_text = PackSpec.from_model_cfg(Qwen3Dense0P6BConfig(), position_layout="mrope_3d")
+        self.assertFalse(plain_text.need_visual)
+        self.assertEqual(plain_text.position_layout, "2d")
+        mrope_text = PackSpec.from_model_cfg(
+            Qwen3Dense0P6BConfig(rope_parameters_cfg=RopeParametersConfig(mrope_section=[4, 3, 3])),
+            position_layout="mrope_3d",
+        )
+        self.assertEqual(mrope_text.position_layout, "mrope_3d")
+
+    def test_only_llm_forward_pack_strips_visual_payloads(self):
+        # 行为：need_visual=False 的 pack 不解析像素并清空模态标记，避免 only_llm_forward 模型断言。
+        pixels = torch.ones(2, 3)
+        state = self._state(mm_info={"pixel_values": pixels, "mm_token_type_ids": np.array([[0, 1]])})
+        batch = self._batch([state], pack_max_length=6)
+        composed_only_llm = SimpleNamespace(vision_config=object(), text_config=object(), only_llm_forward=True)
+        stripped = next(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec.from_model_cfg(composed_only_llm, device="cpu"),
+            )
+        )
+
+        self.assertIsNone(stripped.seq_ctx.pixel_values)
+        self.assertIsNone(stripped.seq_ctx.mm_token_type_ids)
+
+        visual = next(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec.from_model_cfg(SimpleNamespace(vision_config=object(), text_config=object()), device="cpu"),
+            )
+        )
+        torch.testing.assert_close(visual.seq_ctx.pixel_values, pixels)
+        # Prompt-only modality flags are extended with text/padding zeros.
+        self.assertEqual(visual.seq_ctx.mm_token_type_ids.tolist(), [[0, 1, 0, 0, 0, 0]])
+
+    def test_empty_schedule_pack_materializes_chunked_padding(self):
+        # 行为：RLDataPacker 的空调度 pack () 物化为满长、1024 分块的全 padding pack。
+        batch = self._batch([self._state()], pack_max_length=2048)
+        spec = PackSpec(need_visual=False, need_routed_experts=False, loss_keys=("advantages",), device="cpu")
+
+        (pack,) = list(batch.iter_packs([()], spec))
+
+        self.assertEqual(pack.indices, ())
+        self.assertEqual(pack.seq_ctx.input_ids.shape, (1, 2048))
+        self.assertEqual(pack.seq_ctx.cu_seq_lens_q.tolist(), [0, 1024, 2048])
+        self.assertEqual(pack.seq_ctx.num_padding, 2048)
+        self.assertTrue(pack.loss_fields["shifted_labels"].eq(-100).all())
+        self.assertTrue(pack.loss_fields["advantages"].eq(0).all())
+
+    def test_dummy_pack_matches_position_layout_and_chunking(self):
+        # 行为：make_dummy_pack 按 1024-token 分块并精确匹配 2D / 3D MRoPE 位置布局。
+        batch = self._batch([self._state()], pack_max_length=8)
+        pack_3d = batch.make_dummy_pack(
+            PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu"),
+            length=2050,
+        )
+        self.assertEqual(pack_3d.seq_ctx.cu_seq_lens_q.tolist(), [0, 1024, 2048, 2050])
+        self.assertEqual(pack_3d.seq_ctx.position_ids.shape, (3, 1, 2050))
+        self.assertTrue(torch.equal(pack_3d.seq_ctx.position_ids[0], pack_3d.seq_ctx.position_ids[2]))
+        self.assertEqual(pack_3d.seq_ctx.position_ids[0, 0, 1024].item(), 0)
+        self.assertEqual(pack_3d.seq_ctx.position_ids[0, 0, 2049].item(), 1)
+        # Dummy packs have no pixels: never allocate all-zero modality IDs.
+        self.assertIsNone(pack_3d.seq_ctx.mm_token_type_ids)
+
+        pack_2d = batch.make_dummy_pack(
+            PackSpec(need_visual=False, need_routed_experts=False, device="cpu"), length=2050
+        )
+        self.assertEqual(pack_2d.seq_ctx.position_ids.shape, (1, 2050))
+        self.assertIsNone(pack_2d.seq_ctx.mm_token_type_ids)
+        self.assertEqual(pack_2d.seq_ctx.position_ids[0, 1024].item(), 0)
+
+    def test_mixed_multimodal_and_text_pack_keeps_zero_modality_ids(self):
+        # 行为：混合图文/纯文本 pack 中纯文本段与 padding 段补 TEXT_MODALITY_ID=0，strip 时整体丢弃。
+        mm_state = self._state(uid=1, mm_info={"mm_token_type_ids": np.array([[0, 1]])})
+        text_state = self._state(uid=2, prompt=(30, 31), response=(40,))
+        batch = self._batch([mm_state, text_state], pack_max_length=8)
+        spec = PackSpec(need_visual=True, need_routed_experts=False, device="cpu")
+
+        (pack,) = list(batch.iter_packs([(0, 1)], spec))
+
+        self.assertEqual(pack.seq_ctx.mm_token_type_ids.tolist(), [[0, 1, 0, 0, 0, 0, 0, 0]])
+
+        stripped = next(batch.iter_packs([(0, 1)], replace(spec, strip_mm_token_type_ids=True)))
+        self.assertIsNone(stripped.seq_ctx.mm_token_type_ids)
+
+    def test_require_teacher_targets_fails_fast(self):
+        # 行为：仅有 teacher_indices 而无实际 Teacher 目标键时，物化前直接报错。
+        batch = self._batch([self._state()], pack_max_length=6)
+        batch._samples[0].teacher_targets = {"teacher_indices": torch.zeros(1, 4, dtype=torch.long)}
+        spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            require_teacher_targets=True,
+            device="cpu",
+        )
+
+        with self.assertRaisesRegex(ValueError, "missing Teacher targets"):
+            list(batch.iter_packs([(0,)], spec))
+
+        batch._samples[0].teacher_targets["teacher_logprobs"] = torch.zeros(1, 4)
+        (pack,) = list(batch.iter_packs([(0,)], spec))
+        self.assertEqual(pack.indices, (0,))
+
+    def test_empty_pack_optional_loss_keys_follow_batch(self):
+        # 行为：空 pack 的 rollout_logprobs 严格跟随 batch 是否启用，禁用时为 None 而不是零张量。
+        state = self._state()
+        disabled = self._batch([state], pack_max_length=6)
+        spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            loss_keys=("advantages", "rollout_logprobs"),
+            device="cpu",
+        )
+        real, empty = list(disabled.iter_packs([(0,), ()], spec))
+        self.assertIsNone(real.loss_fields["rollout_logprobs"])
+        self.assertIsNone(empty.loss_fields["rollout_logprobs"])
+
+        enabled_state = self._state(logprobs=[-0.1, -0.2, -0.3])
+        enabled = self._batch([enabled_state], pack_max_length=6, pack_loss_keys=("rollout_logprobs",))
+        real, empty = list(enabled.iter_packs([(0,), ()], spec))
+        self.assertIsNotNone(real.loss_fields["rollout_logprobs"])
+        self.assertIsNotNone(empty.loss_fields["rollout_logprobs"])
+        self.assertTrue(empty.loss_fields["rollout_logprobs"].eq(0).all())
+
+        # Teacher keys not enabled by the batch stay None in empty packs.
+        teacher_spec = replace(spec, loss_keys=("advantages", "teacher_logprobs"))
+        (empty_teacher,) = list(disabled.iter_packs([()], teacher_spec))
+        self.assertIsNone(empty_teacher.loss_fields["teacher_logprobs"])
+
+    def test_2d_spec_rebuilds_3d_real_packs_and_dummy(self):
+        # 行为：2D 角色（纯文本配置 / only_llm_forward）对 3D batch 的真实 pack 与 dummy pack 都输出 2D 位置。
+        batch = self._batch([self._state()], pack_max_length=6, use_3d=True)
+        plain_text_spec = PackSpec.from_model_cfg(Qwen3Dense0P6BConfig(), device="cpu")
+        self.assertEqual(plain_text_spec.position_layout, "2d")
+
+        (real,) = list(batch.iter_chunks([(0,)], plain_text_spec))
+        self.assertEqual(real.seq_ctx.position_ids.shape, (1, 6))
+        self.assertEqual(batch.make_dummy_pack(plain_text_spec).seq_ctx.position_ids.shape, (1, 6))
+
+        only_llm = SimpleNamespace(vision_config=object(), text_config=object(), only_llm_forward=True)
+        only_llm_spec = PackSpec.from_model_cfg(only_llm, position_layout="mrope_3d", device="cpu")
+        self.assertEqual(only_llm_spec.position_layout, "2d")
+        (real,) = list(batch.iter_chunks([(0,)], only_llm_spec))
+        self.assertEqual(real.seq_ctx.position_ids.shape, (1, 6))
+        self.assertEqual(batch.make_dummy_pack(only_llm_spec).seq_ctx.position_ids.shape, (1, 6))
+
+        mrope_spec = replace(plain_text_spec, position_layout="mrope_3d")
+        (real,) = list(batch.iter_chunks([(0,)], mrope_spec))
+        self.assertEqual(real.seq_ctx.position_ids.shape, (3, 1, 6))
+
+    def test_sp_routed_experts_empty_and_real_pack_contract(self):
+        # 行为：SP>1 下真实 pack 与空调度 pack 的路由表行数都等于本地 input_ids 宽度，
+        # offload 标记透传，且 SequenceContext 全程不带任何半切分标志。
+        routes = np.arange(16, dtype=np.uint16).reshape(4, 2, 2)
+        state = self._state()
+        state.routed_experts = ray.ObjectRef.from_random()
+        batch = self._batch(
+            [state],
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(n_routed_experts=8, num_hidden_layers=2, num_experts_per_tok=2),
+            has_routed_experts=True,
+        )
+
+        for offload in (False, True):
+            spec = PackSpec(
+                need_visual=False,
+                need_routed_experts=True,
+                offload_rollout_routed_experts=offload,
+                sp_mesh=_FakeSPMesh(4, 1),
+                device="cpu",
+            )
+            with (
+                patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routes]),
+                patch.object(
+                    sequence_context_module,
+                    "split_for_sequence_parallel",
+                    _fake_split_for_sequence_parallel,
+                ),
+            ):
+                real, empty = list(batch.iter_packs([(0,), ()], spec))
+
+            for pack in (real, empty):
+                self.assertIsNotNone(pack.seq_ctx.rollout_routed_experts)
+                self.assertEqual(pack.seq_ctx.rollout_routed_experts.size(0), pack.seq_ctx.input_ids.size(1))
+                self.assertEqual(pack.seq_ctx.rollout_routed_experts.size(0), 2)
+                self.assertIs(pack.seq_ctx.offload_rollout_routed_experts, offload)
+                self.assertFalse(hasattr(pack.seq_ctx, "_rollout_routed_experts_sharded"))
+
+        self.assertFalse(hasattr(SequenceContext, "_rollout_routed_experts_sharded"))
+        raw = batch.materialize((0,)).full_data["seq_ctx"].rollout_routed_experts
+        self.assertIs(raw[0], state.routed_experts)
+
+
+class TestCompactTeacherTargets(unittest.TestCase):
+    """紧凑 Teacher 目标的监督位存储、int32 id、稠密展开与 full-vocab 护栏。"""
+
+    @staticmethod
+    def _batch(*, teacher_loss_keys: tuple[str, ...] = ("teacher_logprobs", "target_token_ids")) -> TrainBatch:
+        state = RolloutState(
+            rollout_id=1,
+            group_id=1,
+            message=[],
+            prompt_ids=[10, 11],
+            response_ids=[20, 21, 22],
+            status=Status.COMPLETED,
+        )
+        state.set_training_fields(input_ids=[10, 11, 20, 21, 22], labels=[-100, -100, 20, 21, 22], logprobs=None)
+        return TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(None),
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+            teacher_loss_keys=list(teacher_loss_keys),
+            distillation_config=SimpleNamespace(  # type: ignore[arg-type]
+                loss_config=DistillationLossConfig(
+                    policy_loss_cfg={"loss_type": "vanilla"},
+                    loss_mode="reverse",
+                    use_policy_gradient=False,
+                    top_k=2,
+                )
+            ),
+        )
+
+    def test_from_dense_keeps_only_supervised_positions(self):
+        # 行为：from_dense 只保留 shifted_labels != -100 的行，token id 降为 int32，
+        # 在 90% 掩码下存储量至少缩小 5 倍；展开回稠密时忽略位补零、id 升为 long。
+        labels = torch.full((1, 100), -100)
+        labels[0, 90:] = torch.arange(10)
+        dense_logprobs = torch.arange(200, dtype=torch.float32).reshape(1, 100, 2)
+        dense_ids = torch.arange(200, dtype=torch.long).reshape(1, 100, 2)
+
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+
+        self.assertEqual(tuple(targets.logprobs.shape), (10, 2))
+        self.assertEqual(targets.token_ids.dtype, torch.int32)
+        # 90% 掩码下只存监督位，logprobs 存储量至少缩小 5 倍。
+        self.assertLessEqual(targets.logprobs.numel() * 5, dense_logprobs.numel())
+        torch.testing.assert_close(targets.logprobs, dense_logprobs[0, 90:])
+        torch.testing.assert_close(targets.token_ids.long(), dense_ids[0, 90:])
+
+        fields = targets.expand_fields(labels)
+        self.assertTrue(fields["teacher_logprobs"][0, :90].eq(0).all())
+        self.assertEqual(fields["target_token_ids"].dtype, torch.long)
+        torch.testing.assert_close(fields["teacher_logprobs"][0, 90:], dense_logprobs[0, 90:])
+
+    def test_set_teacher_targets_materializes_dense_pack_fields(self):
+        # 行为：set_teacher_targets 按样本监督位写回；iter_packs 展开的稠密字段
+        # 在监督位携带 Teacher 输出，prompt 与尾部 padding 位为零。
+        batch = self._batch()
+        dense_logprobs = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2)
+        dense_ids = torch.arange(8, dtype=torch.long).reshape(1, 4, 2)
+
+        batch.set_teacher_targets(0, logprobs=dense_logprobs, token_ids=dense_ids)
+
+        (pack,) = list(batch.iter_packs([(0,)], PackSpec(need_visual=False, need_routed_experts=False, device="cpu")))
+        teacher_logprobs = cast(torch.Tensor, pack.loss_fields["teacher_logprobs"])
+        target_token_ids = cast(torch.Tensor, pack.loss_fields["target_token_ids"])
+        self.assertEqual(tuple(teacher_logprobs.shape), (1, 8, 2))
+        self.assertTrue(teacher_logprobs[0, 0].eq(0).all())
+        self.assertTrue(teacher_logprobs[0, 4:].eq(0).all())
+        torch.testing.assert_close(teacher_logprobs[0, 1:4], dense_logprobs[0, 1:4])
+        torch.testing.assert_close(target_token_ids[0, 1:4], dense_ids[0, 1:4])
+        self.assertTrue(target_token_ids[0, :1].eq(0).all())
+
+    def test_compact_targets_satisfy_require_teacher_targets(self):
+        # 行为：紧凑目标已写入时 Stage 4 的 require_teacher_targets 校验通过。
+        batch = self._batch()
+        batch.set_teacher_targets(
+            0,
+            logprobs=torch.zeros(1, 4, 2),
+            token_ids=torch.zeros(1, 4, 2, dtype=torch.long),
+        )
+
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(need_visual=False, need_routed_experts=False, require_teacher_targets=True, device="cpu"),
+            )
+        )
+
+        self.assertIsNotNone(pack.loss_fields["teacher_logprobs"])
+
+    def test_full_vocab_width_is_rejected(self):
+        # 行为：K 超过 MAX_CACHED_TEACHER_TOP_K 时 fail-fast，禁止 full-vocab 目标写回 CPU。
+        labels = torch.zeros((1, 3), dtype=torch.long)
+        too_wide = torch.zeros((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), dtype=torch.float32)
+
+        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
+            CompactTeacherTargets.from_dense(labels, too_wide)
+
+    def test_out_of_int32_token_ids_are_rejected(self):
+        # 行为：token id 超出 int32 表示范围时立即报错，避免静默截断。
+        labels = torch.zeros((1, 2), dtype=torch.long)
+        logprobs = torch.zeros((1, 2, 2), dtype=torch.float32)
+        token_ids = torch.zeros((1, 2, 2), dtype=torch.long)
+        token_ids[0, 0, 0] = 2**31
+
+        with self.assertRaisesRegex(ValueError, "fit int32"):
+            CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+
+    def test_shape_mismatch_is_rejected(self):
+        # 行为：Teacher 输出长度与样本 shifted labels 不一致时立即报错，错误带 sample 上下文。
+        batch = self._batch()
+
+        with self.assertRaisesRegex(ValueError, r"Sample 0: .*must be"):
+            batch.set_teacher_targets(0, logprobs=torch.zeros(1, 3, 2))
+
+    def test_zero_supervision_roundtrip(self):
+        # 行为：全部 -100 的样本存成 0 行紧凑目标，展开回稠密仍是全零且不崩溃。
+        labels = torch.full((1, 9), -100, dtype=torch.long)
+        dense_logprobs = torch.randn(1, 9, 4)
+        dense_ids = torch.randint(0, 100, (1, 9, 4), dtype=torch.long)
+
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+
+        self.assertEqual(tuple(targets.logprobs.shape), (0, 4))
+        self.assertEqual(tuple(targets.token_ids.shape), (0, 4))
+        self.assertEqual(targets.token_ids.dtype, torch.int32)
+        fields = targets.expand_fields(labels)
+        self.assertEqual(tuple(fields["teacher_logprobs"].shape), (1, 9, 4))
+        self.assertTrue(fields["teacher_logprobs"].eq(0).all())
+        self.assertTrue(fields["target_token_ids"].eq(0).all())
+
+    def test_non_integer_token_ids_are_rejected(self):
+        # 行为：bool / 浮点 / 复数 token id 以及 2D logprobs 下的 token id 均立即报错。
+        labels = torch.zeros((1, 2), dtype=torch.long)
+        logprobs = torch.zeros((1, 2, 2), dtype=torch.float32)
+        for dtype in (torch.bool, torch.float32, torch.complex64):
+            with self.subTest(dtype=dtype):
+                token_ids = torch.zeros((1, 2, 2), dtype=dtype)
+                with self.assertRaisesRegex(ValueError, "integer tensors"):
+                    CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+
+        with self.assertRaisesRegex(ValueError, "only valid for 3D"):
+            CompactTeacherTargets.from_dense(labels, torch.zeros((1, 2)), torch.zeros((1, 2), dtype=torch.long))
+
+    def test_guard_runs_before_cpu_copy(self):
+        # 行为：宽度与 dtype 护栏先于任何 D2H 拷贝；meta 张量无法被拷贝，
+        # 仍能拿到 ValueError 即证明校验发生在 .to("cpu") 之前。
+        labels = torch.zeros((1, 3), dtype=torch.long)
+        meta_wide = torch.empty((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), device="meta")
+        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
+            CompactTeacherTargets.from_dense(labels, meta_wide)
+
+        meta_logprobs = torch.empty((1, 3, 2), device="meta")
+        meta_bool_ids = torch.empty((1, 3, 2), dtype=torch.bool, device="meta")
+        with self.assertRaisesRegex(ValueError, "integer tensors"):
+            CompactTeacherTargets.from_dense(labels, meta_logprobs, meta_bool_ids)
+
+    def test_stage1_requested_keys_skip_teacher_targets(self):
+        # 行为：spec.loss_keys 只请求 Stage 1 字段时，非空 pack 与空调度 pack 都不展开
+        # 也不合成 Teacher 目标；未请求的标准 loss 键保持 None 以维持 dict 同构。
+        batch = self._batch()
+        # 行数与样本监督位不一致的紧凑目标：一旦被展开就会报错。
+        batch._samples[0].teacher_targets = CompactTeacherTargets(  # noqa: SLF001 - 证明未触发展开
+            logprobs=torch.zeros(99, 2),
+            token_ids=torch.zeros(99, 2, dtype=torch.int32),
+        )
+        stage1_spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            loss_keys=("advantages", "rollout_logprobs"),
+            device="cpu",
+        )
+
+        real, empty = list(batch.iter_packs([(0,), ()], stage1_spec))
+
+        for pack in (real, empty):
+            self.assertNotIn("teacher_logprobs", pack.loss_fields)
+            self.assertNotIn("target_token_ids", pack.loss_fields)
+            self.assertNotIn("teacher_indices", pack.loss_fields)
+            self.assertIsNone(pack.loss_fields["returns"])
+            self.assertIsNone(pack.loss_fields["old_values"])
+
+        # Stage 4 请求 Teacher 键时才展开：非空 pack 带真实值，空 pack 合成零张量。
+        batch.set_teacher_targets(
+            0,
+            logprobs=torch.zeros(1, 4, 2),
+            token_ids=torch.zeros(1, 4, 2, dtype=torch.long),
+        )
+        stage4_spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            loss_keys=("advantages", "teacher_indices", "teacher_logprobs", "target_token_ids"),
+            device="cpu",
+        )
+        real4, empty4 = list(batch.iter_packs([(0,), ()], stage4_spec))
+        self.assertIsNotNone(real4.loss_fields["teacher_logprobs"])
+        empty4_logprobs = cast(torch.Tensor, empty4.loss_fields["teacher_logprobs"])
+        self.assertTrue(empty4_logprobs.eq(0).all())
 
 
 class TestPackPlanDispatch(unittest.TestCase):

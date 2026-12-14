@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 import torch.distributed as dist
@@ -11,6 +11,10 @@ from torch.utils.checkpoint import checkpoint
 from xtuner.v1.loss.ce_loss import CELossConfig, CELossKwargs, LMHeadLossContext
 from xtuner.v1.loss.utils import sp_split
 from xtuner.v1.utils.device import get_device
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -77,6 +81,8 @@ class MTPLossConfig(CELossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "MTPLossContext | None":
         """Build MTPLossContext from data dict.
 
@@ -88,10 +94,12 @@ class MTPLossConfig(CELossConfig):
 
         Args:
             data (dict): Data dict containing loss-related fields.
-                Required keys: ``shifted_labels``, ``seq_ctx``.
+                Required keys: ``shifted_labels``; ``seq_ctx`` unless ``like`` is given.
                 Optional keys: ``logprobs``.
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
             device (str | torch.device): Device of the returned context.
+            like (SequenceContext | None): Already split pack context; supplies the
+                mesh, device and packed boundaries when ``data`` has no ``seq_ctx``.
 
         Returns:
             MTPLossContext | None: Built loss context, or ``None`` if
@@ -102,11 +110,12 @@ class MTPLossConfig(CELossConfig):
 
         if "shifted_labels" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
 
         shifted_labels = data["shifted_labels"]
-        seq_ctx = data["seq_ctx"]
+        seq_ctx = data.get("seq_ctx") or like
+        if seq_ctx is None:
+            raise ValueError("MTPLossConfig.build requires seq_ctx in data or like=seq_ctx")
         cu_seq_lens = seq_ctx.cu_seq_lens_k
         # Label rolling only reads boundaries on the host. Reuse the collator's
         # CPU offsets when query and key share the packed layout.
@@ -270,16 +279,20 @@ class MTPE2ETVLossConfig(CELossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "MTPE2ETVLossContext | None":
         from xtuner.v1.module.mtp.utils import roll_packed_tensor
 
         if "shifted_labels" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
 
         shifted_labels = data["shifted_labels"]
-        cu_seq_lens = data["seq_ctx"].cu_seq_lens_k
+        seq_ctx = data.get("seq_ctx") or like
+        if seq_ctx is None:
+            raise ValueError("MTPE2ETVLossConfig.build requires seq_ctx in data or like=seq_ctx")
+        cu_seq_lens = seq_ctx.cu_seq_lens_k
         padded_len = int(cu_seq_lens[-1].item())
         seq_len = shifted_labels.shape[-1]
         if padded_len > seq_len:
@@ -312,15 +325,16 @@ class MTPE2ETVLossConfig(CELossConfig):
             torch.zeros_like(shifted_labels),
             torch.full_like(shifted_labels, self.ignore_idx),
         )
-        loss_weight = self._build_loss_weight(mask_labels, data["seq_ctx"])
+        loss_weight = self._build_loss_weight(mask_labels, seq_ctx)
         loss_kwargs = MTPE2ETVLossKwargs(
             shifted_labels=mask_labels,
             loss_weight=loss_weight,
             sp_mesh=sp_mesh,
-        ).to(device)
+        )
+        # Shard on CPU first so only this rank's slice crosses to the device.
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)
-        return MTPE2ETVLossContext(self, loss_kwargs)
+        return MTPE2ETVLossContext(self, loss_kwargs.to(device))
 
 
 def _shift_target_hidden_states(
