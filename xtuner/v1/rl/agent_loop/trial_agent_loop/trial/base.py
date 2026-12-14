@@ -115,8 +115,10 @@ class Budgets:
     ready: float | None = None  # None retains the attempt limit for existing recipes.
 
 
-def _stage_timeout(data: JsonObject, stage: str) -> float | None:
-    section = data.get(stage)
+DEFAULT_COLLECT_TIMEOUT = 60.0
+
+
+def _stage_timeout(section: object, stage: str) -> float | None:
     if section is None:
         return None
     if not isinstance(section, dict):
@@ -133,8 +135,8 @@ def _stage_timeout(data: JsonObject, stage: str) -> float | None:
 
 
 def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
-    """Apply sample-level ``run_agent.timeout_sec`` / ``verify.timeout_sec``
-    overrides.
+    """Apply sample-level Agent and verifier overrides and budget sequential
+    collect steps.
 
     ``Budgets.agent`` covers the whole wall clock of an Attempt, including the pause of a cross-weight-update
     rollout, while the sample-level ``run_agent.timeout_sec`` only describes pure execution time. A sample-level
@@ -144,14 +146,23 @@ def resolve_task_budgets(budgets: Budgets, data: JsonObject) -> Budgets:
     The attempt deadline and sandbox TTL are widened so a longer per-task Agent or verifier budget cannot be truncated
     by the shorter global defaults. Missing overrides keep the original Budgets object unchanged.
     """
-    agent = _stage_timeout(data, "run_agent")
-    verifier = _stage_timeout(data, "verify")
-    if agent is None and verifier is None:
+    run_agent = data.get("run_agent")
+    agent = _stage_timeout(run_agent, "run_agent")
+    verifier = _stage_timeout(data.get("verify"), "verify")
+    steps = run_agent.get("collect", []) if isinstance(run_agent, dict) else []
+    if not isinstance(steps, list):
+        raise ValueError("task run_agent.collect must be a list")
+    collect = 0.0
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError("task run_agent.collect entries must be JSON objects")
+        collect += _stage_timeout(step, "run_agent.collect") or DEFAULT_COLLECT_TIMEOUT
+    if agent is None and verifier is None and collect == 0.0:
         return budgets
     agent = budgets.agent if agent is None else max(budgets.agent, agent)
     verifier = budgets.verifier if verifier is None else verifier
-    # Control RPCs, model settlement and cleanup still run inside the attempt.
-    overhead = budgets.cleanup + budgets.request
+    # Control RPCs, collect hooks, model settlement and cleanup still run inside the attempt.
+    overhead = budgets.cleanup + budgets.request + collect
     attempt = max(budgets.attempt, agent + verifier + overhead)
     sandbox_ttl = max(budgets.sandbox_ttl, attempt + budgets.cleanup + budgets.create_rpc)
     return replace(

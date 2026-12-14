@@ -71,6 +71,15 @@ task = TaskInput.from_dict(row["extra_info"]["task"])
 result = await cfg.build(ctx).run()  # ctx.task=task；示例配置见测试。
 ```
 
+如果要把 DinD 中数据库服务的状态交给独立 judge，可在同一个 `data` 中声明导出命令与跨箱产物：
+
+```python
+data["run_agent"]["collect"] = [{"service": "db", "command": "pg_dump app > /tmp/app.sql", "timeout_sec": 120}]
+data["run_agent"]["artifacts"] = [{"service": "db", "source": "/tmp/app.sql", "dest": "/audit/app.sql", "kind": "auto"}]
+```
+
+Agent 的 `outputs` 绑定完成后，按声明顺序运行 `collect`（每条默认 60 秒），再读取 `artifacts`，最后按原策略释放 solver。judge 准备好后先还原，再执行评分命令。OpenSandbox 支持 `file`（默认）、`dir` 和自动探测类型的 `auto`。源与目标须为非根绝对路径。目录还原会清空目标目录中的旧条目。仅当源缺失且显式设置 `optional=True` 时才跳过，采集失败或暂存文件丢失均结束本次尝试。
+
 五个业务原语均异步，预期执行错误返回 `Failure`；调用方立即结束本次业务流程，由父 `run()` 完成根清理。内部不一致继续抛出，不把失败转成 0 分。
 
 | 原语                                                                              | 参数与成功返回                                                                                            |

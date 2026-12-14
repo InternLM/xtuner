@@ -446,14 +446,16 @@ class OpenSandboxClient:
             scheme = "http"
         return raw_ep if "://" in raw_ep else f"{scheme}://{raw_ep}"
 
-    async def upload(self, handle: ResourceHandle, path: str, content: bytes, *, timeout: float) -> Failure | None:
+    async def upload(
+        self, handle: ResourceHandle, path: str, content: bytes, *, timeout: float, mode: int = 600
+    ) -> Failure | None:
         resp = await self._req(
             "POST",
             f"/v1/sandboxes/{handle.id}/proxy/44772/files/upload",
             timeout=timeout,
             headers=self.proxy_headers(handle),
             files=[
-                ("metadata", ("metadata", json.dumps({"path": path, "mode": 600}), "application/json")),
+                ("metadata", ("metadata", json.dumps({"path": path, "mode": mode}), "application/json")),
                 ("file", (path, content, "application/octet-stream")),
             ],
         )

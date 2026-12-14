@@ -16,6 +16,7 @@ from mini_agent import Failure
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.client import EnvGatewayClient, OpenSandboxClient
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
+    ArtifactKind,
     ArtifactTransfer,
     ComposeSpecInput,
     ComposeTarget,
@@ -23,6 +24,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     RuntimeClassName,
     SandboxRuntimeConfig,
     SandboxVolume,
+    normalize_artifact_path,
 )
 
 
@@ -460,12 +462,14 @@ class ComposeAwareClient:
         cwd: str | None,
         timeout: float,
         service: str | None = None,
+        heartbeat: bool = False,
     ):
-        if handle.compose is None:
-            return await self.inner.exec(handle, command, cwd=cwd, timeout=timeout)
-        return await self.inner.exec(
-            handle, wrap_inner_exec(handle.compose, command, cwd=cwd, service=service), cwd="/", timeout=timeout
-        )
+        if handle.compose is not None:
+            command = wrap_inner_exec(handle.compose, command, cwd=cwd, service=service)
+            cwd = "/"
+        if heartbeat:
+            command = _with_sse_heartbeat(command)
+        return await self.inner.exec(handle, command, cwd=cwd, timeout=timeout)
 
     async def native_cwd(self, handle: ResourceHandle, *, timeout: float) -> str | Failure:
         if handle.compose is None:
@@ -502,7 +506,9 @@ class ComposeAwareClient:
     async def download(
         self, handle: ResourceHandle, path: str, *, timeout: float, service: str | None = None
     ) -> bytes | None | Failure:
-        if handle.compose is None or path.startswith(SELF_BOUND_LOG_PREFIXES):
+        if handle.compose is None or (
+            path.startswith(SELF_BOUND_LOG_PREFIXES) and (service is None or service == handle.compose.service)
+        ):
             return await self.inner.download(handle, path, timeout=timeout)
         cid = await self._service_container(handle, service, timeout=timeout)
         if isinstance(cid, Failure):
@@ -520,13 +526,54 @@ class ComposeAwareClient:
 
     async def capture_artifact(
         self, handle: ResourceHandle, artifact: ArtifactTransfer, *, timeout: float
-    ) -> tuple[bytes, str] | Failure:
-        kind, source, service = artifact.get("kind", "file"), artifact["source"], artifact.get("service", "main")
+    ) -> tuple[bytes, ArtifactKind] | None | Failure:
+        kind = artifact.get("kind", "file")
+        source, service = artifact["source"], artifact.get("service")
+        optional = artifact.get("optional", False)
+        if kind == "auto":
+            path = shlex.quote(source)
+            probe = await self.exec(
+                handle,
+                f"if [ -d {path} ]; then echo dir; elif [ -e {path} ]; then echo file; else echo missing; fi",
+                cwd="/",
+                timeout=timeout,
+                service=service,
+            )
+            if isinstance(probe, Failure):
+                return probe
+            if probe.return_code != 0:
+                return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", probe.stderr[-500:])
+            detected = probe.stdout.strip().rpartition("\n")[-1]
+            if detected == "missing":
+                return None if optional else Failure("ARTIFACT_MISSING", "artifact", source)
+            if detected not in ("file", "dir"):
+                return Failure(
+                    "ARTIFACT_SNAPSHOT_FAILED", "artifact", f"unexpected probe output: {probe.stdout[-200:]!r}"
+                )
+            kind = detected
+        elif kind == "dir" and optional:
+            exists = await self.exec(
+                handle, f"test -d {shlex.quote(source)}", cwd="/", timeout=timeout, service=service
+            )
+            if isinstance(exists, Failure):
+                return exists
+            if exists.return_code == 1:
+                return None
+            if exists.return_code != 0:
+                return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", exists.stderr[-500:])
+
         if kind == "file":
             payload = await self.download(handle, source, timeout=timeout, service=service)
             if isinstance(payload, Failure):
                 return payload
-            return (payload, "file") if payload is not None else Failure("ARTIFACT_MISSING", "artifact", source)
+            if payload is None:
+                # 已探明文件存在但读回为空（如外层暂存 404），按快照失败处理，绝不静默跳过。
+                if artifact.get("kind") == "auto":
+                    return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", f"missing after probe: {source}")
+                return None if optional else Failure("ARTIFACT_MISSING", "artifact", source)
+            return (payload, "file")
+        if kind != "dir":
+            return Failure("ARTIFACT_UNSUPPORTED", "artifact", f"unsupported artifact kind: {kind!r}")
         cid = await self._service_container(handle, service, timeout=timeout) if handle.compose is not None else None
         if isinstance(cid, Failure):
             return cid
@@ -561,16 +608,40 @@ class ComposeAwareClient:
             await self.exec(handle, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0, service=service)
         if isinstance(payload, Failure):
             return payload
-        return (payload, "dir") if payload is not None else Failure("ARTIFACT_MISSING", "artifact", source)
+        if payload is None:
+            return Failure("ARTIFACT_SNAPSHOT_FAILED", "artifact", f"snapshot archive missing: {source}")
+        return (payload, "dir")
 
     async def restore_artifact(
         self, handle: ResourceHandle, artifact: ArtifactTransfer, payload: bytes, *, timeout: float
     ) -> Failure | None:
         kind, dest = artifact.get("kind", "file"), artifact.get("dest") or artifact["source"]
-        service = artifact.get("service", "main")
+        service = artifact.get("service")
         if kind == "file":
-            return await self.upload(handle, dest, payload, timeout=timeout, service=service)
-        inner_tar = f"/tmp/xt-art-in-{uuid4().hex}.tar.gz"
+            if handle.compose is not None:
+                return await self.upload(handle, dest, payload, timeout=timeout, service=service)
+            parent = str(PurePosixPath(dest).parent)
+            if parent != "/":
+                err = await _exec_ok(
+                    self.inner,
+                    handle,
+                    shlex.join(["mkdir", "-p", parent]),
+                    code="ARTIFACT_RESTORE_FAILED",
+                    phase="artifact",
+                    timeout=timeout,
+                )
+                if isinstance(err, Failure):
+                    return err
+            # 独立评分器中的非 root 进程也需要读到文件。
+            return await self.inner.upload(handle, dest, payload, timeout=timeout, mode=644)
+        if kind != "dir":
+            return Failure("ARTIFACT_RESTORE_FAILED", "artifact", f"unsupported artifact kind: {kind!r}")
+        norm_dest = normalize_artifact_path(dest)
+        if norm_dest is None:
+            return Failure("ARTIFACT_RESTORE_FAILED", "artifact", f"refusing unsafe dir restore dest: {dest!r}")
+        # 根目录已拒绝，只有还原 /tmp 本身时需要移走暂存包。
+        staging = "/var/tmp" if norm_dest == "/tmp" else "/tmp"
+        inner_tar = f"{staging}/xt-art-in-{uuid4().hex}.tar.gz"
         if handle.compose is None:
             up = await self.inner.upload(handle, inner_tar, payload, timeout=timeout)
         else:
@@ -591,8 +662,13 @@ class ComposeAwareClient:
         if isinstance(up, Failure):
             return up
         try:
-            # 保持精确 `tar -xzf` 子串以与 test_sandbox_compose.py 契约一致。
-            command = f"mkdir -p {shlex.quote(dest)} && tar -xzf {shlex.quote(inner_tar)} -C {shlex.quote(dest)}"
+            # 先清空目录，避免镜像中的旧文件覆盖 Agent 删除文件的结果。
+            quoted_dest = shlex.quote(norm_dest)
+            command = (
+                f"mkdir -p {quoted_dest} && "
+                f"find {quoted_dest} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} + && "
+                f"tar -xzf {shlex.quote(inner_tar)} -C {quoted_dest} --no-same-owner"
+            )
             result = await self.exec(handle, command, cwd="/", timeout=timeout, service=service)
         finally:
             await self.exec(handle, f"rm -f {shlex.quote(inner_tar)}", cwd="/", timeout=10.0, service=service)
@@ -668,7 +744,7 @@ class ComposeAwareClient:
         timeout: float,
         *,
         stage_suffix: str = "",
-    ) -> bytes | None | Failure:
+    ) -> bytes | Failure:
         stage = f"{stage_prefix}{uuid4().hex}{stage_suffix}"
         try:
             # 直接从目标容器 mount namespace 读出文件流，支持 tmpfs /tmp 内的临时 tar 与文件。
@@ -676,7 +752,10 @@ class ComposeAwareClient:
             err = await _exec_ok(self.inner, handle, command, code=code, phase=phase, timeout=timeout)
             if isinstance(err, Failure):
                 return err
-            return await self.inner.download(handle, stage, timeout=timeout)
+            payload = await self.inner.download(handle, stage, timeout=timeout)
+            if payload is None:
+                return Failure(code, phase, f"staged file missing: {stage}")
+            return payload
         finally:
             await self.inner.exec(handle, f"rm -f {shlex.quote(stage)}", cwd="/", timeout=10.0)
 
