@@ -888,7 +888,13 @@ class TestGAEFitSkipsGroupAdvantages(unittest.TestCase):
 
         worker = SimpleNamespace(
             get_worker_cfg=_rpc(
-                SimpleNamespace(optimizer_steps=1, pack_strategy="legacy", pack_seed=None, pack_extra_buffer_size=0)
+                SimpleNamespace(
+                    optimizer_steps=1,
+                    pack_strategy="legacy",
+                    pack_seed=None,
+                    pack_extra_buffer_size=0,
+                    loss_cfg=SimpleNamespace(loss_reduction="token"),
+                )
             ),
             get_data_replicate_size=_rpc(1),
             load_train_batch=_rpc(None),

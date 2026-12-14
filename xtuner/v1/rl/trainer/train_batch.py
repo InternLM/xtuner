@@ -101,6 +101,15 @@ class TrainBatch:
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
 
+        if "trial_supervised_tokens" in attrs:
+            totals = attrs["trial_supervised_tokens"]
+            for sample, index in zip(self._samples, rank_plan.global_indices, strict=True):
+                if not 0 <= index < len(totals):
+                    raise ValueError(f"Invalid global sample index {index} for trial_supervised_tokens")
+                count = totals[index]
+                if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
+                    raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
+
     def materialize(self, indices: tuple[int, ...]) -> FullPack:
         """Concatenate one pack's CPU samples and tail-pad it to capacity.
 
@@ -172,6 +181,17 @@ class TrainBatch:
                 )
                 for key, value in fields.items()
             }
+
+        if "trial_supervised_tokens" in self.attrs:
+            totals = self.attrs["trial_supervised_tokens"]
+            counts = torch.zeros((1, self.pack_max_length), dtype=torch.int32)
+            offset = 0
+            for index, length in zip(indices, lengths):
+                counts[:, offset : offset + length] = totals[self.plan.global_indices[index]]
+                offset += length
+            labels = fields["shifted_labels"]
+            assert labels is not None
+            fields["trial_grad_tokens"] = counts.masked_fill_(labels.eq(-100), 0)
 
         seq_ctx_list = [sample.seq_ctx for sample in samples]
         if padding_len > 0:
