@@ -65,7 +65,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, ResourceSpec, TrialContext, resolve_resources
 from xtuner.v1.rl.observability import current_observation, observe_phase, otel
-from xtuner.v1.rl.rollout.request_gate import PendingBackendError
+from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
 from xtuner.v1.rl.utils.async_utils import cleanup_owned_task, find_error_original_task, finish_owned
 
 
@@ -1299,6 +1299,8 @@ class SandboxRuntime:
             # 宿主预算确已到期，且原 Job 已走完停止，允许报告 AGENT_TIMEOUT。
             return Failure("AGENT_TIMEOUT", "agent", job.id)
         if isinstance(report, Failure):
+            # 沙箱执行失败或异常退出时尽早返回，让清理流程尽快释放沙箱配额。
+            # TODO: 复核 Worker 与 Driver 的结算边界，当前由 Driver 的 execute_trial → settle_trial 兜底结算模型会话。
             return report
 
         stopped = await self._stop_jobs(kinds={"agent"}, timeout=10.0)
@@ -1308,7 +1310,7 @@ class SandboxRuntime:
         # 已确认工具停止，再取得模型会话结算回执，才能放行私有验证材料。
         try:
             await self.ctx.finish_session()
-        except PendingBackendError as exc:
+        except ModelSettlementError as exc:
             return Failure("MODEL_UNSETTLED", "model/settle", str(exc))
 
         snapshots = await self._snapshot_outputs(workspace, outputs)

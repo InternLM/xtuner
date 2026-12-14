@@ -440,6 +440,7 @@ class RolloutTraceStore:
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
+        self._discarded_sessions: set[str] = set()
 
     def export_session(
         self,
@@ -593,6 +594,9 @@ class RolloutTraceStore:
         Returns:
             Trie: The Trie instance associated with the session.
         """
+        if session_id in self._discarded_sessions:
+            # 已废弃会话不再入表，避免晚到 search()/keys() 重建永不释放的空 Trie。
+            return Trie()
         if session_id not in self.sessions:
             self.sessions[session_id] = Trie()
         return self.sessions[session_id]
@@ -621,6 +625,9 @@ class RolloutTraceStore:
             key (str): The key string.
             value (Any): The trace segment/value to store.
         """
+        if session_id in self._discarded_sessions:
+            # 该会话已因未结算废弃，忽略晚到写回，避免重建无人释放的 Trie 并钉住 R3 ObjectRef。
+            return None
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
@@ -745,17 +752,21 @@ class RolloutTraceStore:
         trie = self.sessions.pop(session_id) if key is None else self.sessions[session_id]
         trie.release(key)
 
-    def release_sessions(self, session_ids: list[str]) -> list[str]:
+    def release_sessions(self, session_ids: list[str], *, discard: bool = False) -> list[str]:
         """Release existing trace sessions in one actor call.
 
         Args:
             session_ids (list[str]): Session identifiers that no longer own live rollout state.
+            discard (bool): Whether to record the sessions as discarded so late trace writes do not
+                recreate orphaned Tries.
 
         Returns:
             list[str]: Session identifiers that existed and were released.
         """
         released_session_ids = []
         for session_id in dict.fromkeys(session_ids):
+            if discard:
+                self._discarded_sessions.add(session_id)
             if session_id not in self.sessions:
                 continue
             self.release(session_id)
@@ -765,6 +776,7 @@ class RolloutTraceStore:
     def release_all(self):
         """Release all sessions and free associated resources."""
         self.release_sessions(list(self.sessions))
+        self._discarded_sessions.clear()
         self.objects.clear()
         self.updated_at.clear()
 

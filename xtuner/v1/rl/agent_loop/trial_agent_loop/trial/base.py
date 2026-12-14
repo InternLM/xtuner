@@ -17,6 +17,7 @@ from typing_extensions import NotRequired, TypedDict
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.error_handling import record_production_exception
 from xtuner.v1.rl.observability import observe_phase
+from xtuner.v1.rl.rollout.request_gate import SessionSettlementTimeoutError
 
 
 if TYPE_CHECKING:
@@ -180,15 +181,17 @@ class TrialContext:
     async def finish_session(self) -> None:
         # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
         try:
-            async with asyncio.timeout(self.budgets.request):
+            async with asyncio.timeout(self.budgets.request) as scope:
                 await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)
         except Exception as exc:
             record_production_exception(
                 exc, phase="model/settle", ctx=self, isolation={"model_session": "unconfirmed"}
             )
-            if not isinstance(exc, TimeoutError):
-                raise
-            raise RuntimeError(f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out") from None
+            if isinstance(exc, TimeoutError) and scope.expired():
+                raise SessionSettlementTimeoutError(
+                    f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out"
+                ) from None
+            raise
 
 
 @dataclass(frozen=True)

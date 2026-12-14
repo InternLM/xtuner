@@ -18,8 +18,17 @@ from uuid import uuid4
 FORWARD_TIMEOUT = "forward_timeout"
 
 
-class PendingBackendError(RuntimeError):
+class ModelSettlementError(RuntimeError):
+    """Base error for an unsettled model session that blocks grading and
+    training."""
+
+
+class PendingBackendError(ModelSettlementError):
     """The session's previous request still needs backend stop confirmation."""
+
+
+class SessionSettlementTimeoutError(ModelSettlementError):
+    """Model session settlement did not drain within its budget."""
 
 
 class SessionRetiredError(RuntimeError):
@@ -139,7 +148,10 @@ class RequestGate:
             async with self._condition:
                 receipt = lease.settlement
                 if self._closed:
-                    # Training is shutting down: release the aborted lease without poisoning failures.
+                    # Training is shutting down: release the aborted lease without poisoning failures,
+                    # but retain pending_backend when backend stop is unconfirmed so late grading stays blocked.
+                    if receipt is None or not receipt.backend_ended:
+                        self._pending_backend[lease.session_id] = lease.request_id
                     self._active.pop(lease.request_id, None)
                 elif receipt is None or not (receipt.backend_ended or receipt.outcome == FORWARD_TIMEOUT):
                     # 没有本地终态回执或后端停止证据时，保留 lease 并阻止 drain。
@@ -161,6 +173,12 @@ class RequestGate:
             self._pending_backend.clear()
             self._condition.notify_all()
 
+    def _failed_request_for(self, session_id: str) -> tuple[str, str] | None:
+        for lease in self._active.values():
+            if lease.session_id == session_id and (reason := self._failures.get(lease.request_id)) is not None:
+                return lease.request_id, reason
+        return None
+
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
         """Retire admission and certify that the session has no unsettled
         request."""
@@ -172,10 +190,24 @@ class RequestGate:
                     await self._condition.wait_for(
                         lambda: self._closed
                         or session_id in self._pending_backend
+                        or self._failed_request_for(session_id) is not None
                         or not any(lease.session_id == session_id for lease in self._active.values())
                     )
                     if self._closed:
+                        if session_id in self._pending_backend or any(
+                            lease.session_id == session_id for lease in self._active.values()
+                        ):
+                            # 关门中止不等待在途或待确认请求结清，必须阻止放行快照与私有验分。
+                            raise ModelSettlementError(
+                                f"MODEL_UNSETTLED: session {session_id} gate closed before settlement"
+                            )
                         return
+                    if failed := self._failed_request_for(session_id):
+                        request_id, reason = failed
+                        # 未知后端或 trace 故障已投毒门控，不可降级为单条结算超时。
+                        raise RuntimeError(
+                            f"MODEL_UNSETTLED: session {session_id}, request {request_id} failed: {reason}"
+                        )
                     if request_id := self._pending_backend.get(session_id):
                         # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
                         raise PendingBackendError(
@@ -184,7 +216,7 @@ class RequestGate:
         except TimeoutError:
             if not scope.expired():
                 raise
-            raise RuntimeError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+            raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     async def seal(self, epoch: int) -> None:
         async with self._condition:

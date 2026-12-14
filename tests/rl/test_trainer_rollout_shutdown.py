@@ -11,7 +11,7 @@ import pytest
 import ray
 
 from xtuner.v1._writer import JsonlWriter
-from xtuner.v1.rl.rollout.controller import RolloutController
+from xtuner.v1.rl.rollout.controller import ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS, RolloutController
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
 from xtuner.v1.rl.rollout.proxy_manager import RolloutProxyManager
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
@@ -113,7 +113,9 @@ def test_fit_retires_owned_routes_and_preserves_training_failure(
             self.proxy_manager.replace_registered_session_urls(["http://session"])
 
     worker = ExternalModel.remote()
-    controller = ray.remote(num_cpus=0, num_gpus=0, concurrency_groups={"generate": 1})(CpuController).remote(worker)
+    controller = ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)(
+        CpuController
+    ).remote(worker)
     # An ordinary controller RPC certifies construction without model probing.
     ray.get(controller.get_weight_update_targets.remote())
     assert "owned-model" in routes

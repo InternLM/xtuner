@@ -57,6 +57,11 @@ if TYPE_CHECKING:
 
 infer_group = Group("inference", help="Inference worker configuration.")
 ROLLOUT_CONCURRENCY_GROUP_GENERATE = "generate"
+ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE = "session_settle"
+ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS = {
+    ROLLOUT_CONCURRENCY_GROUP_GENERATE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
+    ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
+}
 
 
 @dataclass(frozen=True)
@@ -605,9 +610,7 @@ class RolloutConfig(BaseModel):
             actor_options["runtime_env"] = {"env_vars": trace_env_vars}
         return (
             ray.remote(
-                concurrency_groups={
-                    ROLLOUT_CONCURRENCY_GROUP_GENERATE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
-                },
+                concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
             )(RolloutController)
             .options(**actor_options)
             .remote(self, placement_group)
