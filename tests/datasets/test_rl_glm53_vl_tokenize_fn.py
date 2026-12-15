@@ -316,3 +316,41 @@ class TestRLGlm53VLTokenize:
         assert inner_states[0].extra_fields["raw_prompt"] == expected_b
         assert outer_state.extra_fields["raw_prompt"] == expected_a
         assert outer_state.prompt_ids == tokenizer.encode(expected_a, add_special_tokens=False)
+
+    @pytest.mark.parametrize("media", ["text", "image"])
+    def test_literal_special_tokens_preserved_in_prompt_ids(self, media: str, tokenizer, tmp_path: Path) -> None:
+        model_path = os.environ["GLM_5_3_FLASH_PATH"]
+        fn = RLGlm53VLTokenizeFnConfig(processor_path=model_path).build(tokenizer)
+        fn.set_state("runtime")
+
+        text_body = "Keep <think>literal</think> and <|user|> as literal text."
+        if media == "text":
+            content: str | list[dict] = text_body
+        else:
+            image_path = tmp_path / "literal_img.png"
+            Image.new("RGB", (64, 64), (100, 150, 200)).save(image_path)
+            content = [
+                {"type": "image", "image": {"url": image_path.name, "image_wh": [64, 64]}},
+                {"type": "text", "text": text_body},
+            ]
+
+        item = {"prompt": [{"role": "user", "content": content}], "data_source": "literal_test"}
+        state = fn(item, media_root=str(tmp_path))
+        prompt_ids = state.prompt_ids
+        train_prompt_ids = state.extra_fields["train_prompt_ids"]
+
+        think_id = tokenizer.convert_tokens_to_ids("<think>")
+        end_think_id = tokenizer.convert_tokens_to_ids("</think>")
+        user_id = tokenizer.convert_tokens_to_ids("<|user|>")
+        image_id = tokenizer.convert_tokens_to_ids("<|image|>")
+
+        assert prompt_ids.count(think_id) == train_prompt_ids.count(think_id) == 1
+        assert prompt_ids.count(end_think_id) == train_prompt_ids.count(end_think_id) == 0
+        assert prompt_ids.count(user_id) == train_prompt_ids.count(user_id) == 1
+        if media == "text":
+            assert prompt_ids == train_prompt_ids
+        else:
+            assert prompt_ids.count(image_id) == 1
+            grid = state.mm_info["image_grid_thw"]
+            expanded_img_tokens = int(np.prod(grid, axis=1).sum() // fn.merge_unit)
+            assert len(train_prompt_ids) - len(prompt_ids) == expanded_img_tokens - 1
