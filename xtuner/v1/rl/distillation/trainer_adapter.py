@@ -93,7 +93,10 @@ class DistillationTrainerAdapter:
 
     @staticmethod
     def _protocol_rows(state: RolloutState, length: int) -> torch.Tensor:
-        """Map trace target j to prediction j-1. Columns are error flag and forbidden close ID."""
+        """Map trace target j to prediction j-1.
+
+        Columns are error flag and forbidden close ID.
+        """
         rows = torch.full((1, length, 2), -1, dtype=torch.int32)
         audit = state.extra_fields.get("glm_tool_audit")
         if audit is None:
