@@ -310,17 +310,40 @@ class TestTrainTeacherConfig(unittest.TestCase):
     """TrainTeacherConfig 的 FSDP 冻结约束验证。"""
 
     def test_train_teacher_config_forces_fsdp_requires_grad_false(self) -> None:
-        # 行为:传入 requires_grad=True 的 FSDPConfig 被强制改写为 False。
-        teacher_config = TrainTeacherConfig(
+        # 行为:默认和显式 FSDPConfig 均强制关闭 requires_grad 与文本/视觉 recompute,
+        # 保留显式 cpu_offload 且不原地修改调用方配置实例。
+        from xtuner.v1.rl.model_utils import _normalize_frozen_fsdp_cfg
+
+        default_teacher = TrainTeacherConfig(
+            name="teacher_default",
+            model_path="/models/teacher",
+            model_cfg=Qwen3Dense4BConfig(),
+        )
+        raw_fsdp_cfg = FSDPConfig(
+            requires_grad=True, recompute_ratio=0.5, vision_recompute_ratio=1.0, cpu_offload=True
+        )
+        explicit_teacher = TrainTeacherConfig(
             name="teacher",
             model_path="/models/teacher",
             model_cfg=Qwen3Dense4BConfig(),
-            fsdp_cfg=FSDPConfig(requires_grad=True),
+            fsdp_cfg=raw_fsdp_cfg,
         )
+        normalized = _normalize_frozen_fsdp_cfg(raw_fsdp_cfg)
 
-        self.assertIsNotNone(teacher_config.fsdp_cfg)
-        assert teacher_config.fsdp_cfg is not None
-        self.assertFalse(teacher_config.fsdp_cfg.requires_grad)
+        for cfg, expect_offload in (
+            (default_teacher.fsdp_cfg, False),
+            (explicit_teacher.fsdp_cfg, True),
+            (normalized, True),
+        ):
+            assert cfg is not None
+            self.assertEqual(
+                (cfg.requires_grad, cfg.recompute_ratio, cfg.vision_recompute_ratio, cfg.cpu_offload),
+                (False, 0.0, 0.0, expect_offload),
+            )
+        self.assertEqual(
+            (raw_fsdp_cfg.requires_grad, raw_fsdp_cfg.recompute_ratio, raw_fsdp_cfg.vision_recompute_ratio),
+            (True, 0.5, 1.0),
+        )
 
     def test_disk_teacher_ignores_fsdp_cpu_offload(self) -> None:
         # 行为:disk 驻留 Teacher 的 cpu_offload 被验证器改写,且不影响原始实例;

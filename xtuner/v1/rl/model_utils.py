@@ -27,11 +27,14 @@ def _precompute_float8_dynamic_scale(model: FrozenModel) -> None:
 
 
 def _normalize_frozen_fsdp_cfg(fsdp_cfg: FSDPConfig | None) -> FSDPConfig:
-    if fsdp_cfg is None:
-        return FSDPConfig(recompute_ratio=0, cpu_offload=False, requires_grad=False)
-    if fsdp_cfg.requires_grad:
-        return fsdp_cfg.model_copy(update={"requires_grad": False})
-    return fsdp_cfg
+    base_cfg = FSDPConfig(cpu_offload=False) if fsdp_cfg is None else fsdp_cfg
+    return base_cfg.model_copy(
+        update={
+            "requires_grad": False,
+            "recompute_ratio": 0.0,
+            "vision_recompute_ratio": 0.0,
+        }
+    )
 
 
 def build_frozen_model(
