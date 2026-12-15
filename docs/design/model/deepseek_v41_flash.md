@@ -1014,9 +1014,10 @@ The integration is four stacked PRs on `main`; each one is checked on its own
 4. **Sequence parallelism** (`pr_dsv41_04_sequence_parallel`): local queries
    with gathered K/V under `SP_SIZE`, the 8-GPU parity test.
 
-The vision side continues the stack on top of the fourth, in four more layers
+The vision side continues the stack on top of the fourth, in five more layers
 (§9): 5. the data, 6. the vision tower and the aligner, 7. images in the
-backbone, 8. the documentation and the examples.
+backbone, 8. the documentation and the examples, 9. the images of a row
+shared over the sequence-parallel ranks.
 
 ## 9. Vision: images in the backbone
 
@@ -1264,20 +1265,80 @@ record of PyTorch's peak allocated memory; no probe ran in these runs.
 |---|---|
 | The flash attention against the eager one: one GPU, bfloat16, the small tower (2026-12-13) | the features of a pack of two images 1.35e-3 relative apart |
 | The small model on eight GPUs (2026-12-13): bfloat16, FSDP, expert parallelism 8, the flash attention, every block and layer recomputed, images on half the ranks | every parameter of the tower and of the aligner has a finite gradient on every rank, and one that is not zero once summed over the ranks, on those whose row has no image too |
-| The released weights, 20 updates, twice | loss 14.0025 to 10.5578 and 14.0025 to 10.5318; the mean of updates 11 to 20 is 10.935 and 10.882 against 13.023 and 13.010 of updates 1 to 10; gradient norm 32.50 at the first update and 42.0 at the last; 116.9 and 116.8 GiB on the first rank, 118.4 on the largest of the eight; 15.9 and 15.8 s an update at the median (the first 115 s and 87 s) |
-| The same with the blocks of the tower compiled (`FSDPConfig.torch_compile` true) | loss 14.0057 to 10.5475: the first loss 2.3e-4 relative from the eager runs', the first gradient norm 7.6e-3 (32.25 against 32.49); 116.8 GiB on the first rank; 14.7 s an update at the median; the first 96 s |
+| The released weights, 20 updates, twice, on the stack as re-cut | loss 14.0025 to 10.5352 and 14.0025 to 10.5453; the mean of updates 11 to 20 is 10.882 and 10.888 against 13.010 and 13.009 of updates 1 to 10; gradient norm 32.49 and 32.50 at the first update, 42.1 and 41.9 at the last, 30.6 at the least; 116.9 and 116.8 GiB on the first rank, 118.4 on the largest of the eight; 15.2 and 16.1 s an update at the median (the first 84 s and 83 s) |
+| The same with the blocks of the tower compiled (`FSDPConfig.torch_compile` true) | loss 14.0057 to 10.5299: the first loss 2.3e-4 relative from the eager runs', the first gradient norm 7.6e-3 (32.25 against 32.49 and 32.50); 116.8 GiB on the first rank, 118.4 on the largest of the eight; 14.6 s an update at the median; the first 85 s |
 
-The first eager run took a spike of the gradient norm in its second update
-(§9.7), and it is 2.0e-3 relative apart from the second in the loss at the
-median and 1.2e-2 at the most. The compiled run, which took a spike later, is
-7.7e-4 and 1.6e-3 apart from the eager run that took none. On 2026-12-13,
-before the norm weights were float32, two eager runs without a spike were
-5.8e-4 and 1.6e-3 apart, with the same first loss and first gradient norms
-2.9e-5 apart. A difference between two runs of this model over twenty updates
-is to be read against 1e-3 relative in the loss, and a spike makes runs part
-by ten times that. Compiling the blocks made an update faster by 0.1 s to
-1.1 s at the median over the four comparisons of the two days (15.0 and 14.7 s
-against 15.1 to 15.9 s with the blocks eager).
+None of the three runs on the stack as re-cut took a spike of the gradient
+norm (§9.7). The two eager runs are 4.9e-4 relative apart in the loss at the
+median and 1.1e-3 at the most, with the same first loss and first gradient
+norms 2.7e-5 apart; the compiled run is 3.1e-4 and 3.2e-4 from the two at the
+median and 1.5e-3 at the most. The same three runs on the stack before the
+re-cut, the same day, took the same peaks to 0.1 GiB and medians within 0.7 s
+(15.9, 15.8 and 14.7 s; the first 115, 87 and 96 s), and two of them a spike
+of the gradient norm (§9.7): the first eager run in its second update, and
+the compiled run later. With a spike in one of them, the two eager runs were
+2.0e-3 relative apart in the loss at the median and 1.2e-2 at the most. On
+2026-12-13, before the norm weights were float32, two eager runs without a
+spike were 5.8e-4 and 1.6e-3 apart, with the same first loss and first
+gradient norms 2.9e-5 apart. A difference between two runs of this model over
+twenty updates is to be read against 1e-3 relative in the loss, and a spike
+makes runs part by ten times that. Compiling the blocks made an update faster
+by 0.6 s to 1.5 s at the median on the stack as re-cut (14.6 s against 15.2
+and 16.1 s), and by 0.1 s to 1.2 s over the four comparisons of the days
+before (15.0 and 14.7 s against 15.1 to 15.9 s with the blocks eager).
+
+**With the ranks sharing the images** (2026-12-15, one node of eight H200. The
+three runs below were taken again after the re-cut, on a state of the stack
+before the last of the review fixes were folded in; those change docstrings,
+type annotations and one refusal this configuration does not meet, not the
+sharing of the images. The peaks are the same to 0.1 GiB and the medians
+within 4.1 %, and the four runs of the first configuration, two before and two
+after, are within 1.21e-3 of each other in the loss at every update and within
+9.9e-3 in the gradient norm, the two pairs of one code by 7.6e-4 and 6.5e-4 at
+the most. Against the limits written down before the three runs—validity, the
+loss within 1e-3 of the run before the re-cut at every update, the gradient
+norm within 1e-2, the median time of an update within 10 %, the peak memory
+within 2 GiB—four passed and the loss did not: the first run is 1.21e-3 from
+its run before the re-cut at one update, over the 1e-3 the limit names, in a
+run that took no spike of the gradient norm.) On the GPUs, the stretches of a
+row of three images
+give the loss of the whole row within 1e-3 relative and every gradient of the
+vision side within the limits of §3.13
+(`test_stretches_of_a_row_with_images_match_the_whole_row`). On the released
+weights, the first four layers with their vision side, rows of 16384 tokens
+with 10 to 75 images, eight packs an update, Muon at 3e-5, `SP_SIZE` 8, twenty
+updates, three runs (two of one configuration and one with the `torch`
+attention kernel), nothing saved:
+
+| What | Result |
+|---|---|
+| An update at the median, over the updates 1 to 19 | 11.6 s, 11.5 s and 11.7 s, against 23.1 s, 22.2 s and 22.4 s of the same three runs with every rank encoding every image, and faster at every update. The forward and the backward go from 19.65 s to 8.15 s; the part of it that follows the images from 14.9 s to 2.5 s, one sixth and not one eighth: the slowest rank holds 13 % to 20 % of the patches of its row, one eighth shared evenly |
+| The loss and the gradient norm of the twenty updates | within 7.7e-4 and 8.5e-3 relative of the runs without the sharing at every update, and within 1.15e-3 and 7.4e-3 of AutoModel with its frame sharding, which takes 10.5 s an update |
+| The peak memory of a GPU, by the memory probe | 109.4 GiB, 109.4 GiB and 112.6 GiB, against 116.8, 116.8 and 119.9; no allocation retry, against 7, 11 and 7 |
+
+The *memory probe* is the probe of the alignment runs, read on every rank
+after every update: the peak memory PyTorch allocated since its last reading
+(`torch.cuda.max_memory_allocated`) and the counters of the CUDA caching
+allocator (`torch.cuda.memory_stats`). An *allocation retry* is one of them,
+`num_alloc_retries`: an allocation that found no free block in the cache and
+was made again once cached blocks had been freed, which holds the rank for a
+fraction of a second.
+
+What every rank's vision side read was recorded: in every forward the eight
+ranks read each patch of the row once, and no rank read a whole row.
+
+**Rows of 32768 tokens** (2026-12-15, the same weights and settings, seven
+updates over 56 rows once each, with 22 to 150 images and 34,468 to 228,888
+patches, nothing saved). They fit: 114.4 GiB at the peak by the memory probe
+and 129.8 GiB reserved, no allocation retry, 2 GiB under the reserved size at
+which the run on these rows failed in its first update with every rank
+encoding every image (the reduction of the gradients could get no memory
+there). An update takes 14.8 s to 18.3 s by the patches it reads, 0.47 to
+1.77 million, at 2220 to 1790 tokens per second per GPU; the loss goes from
+14.4034 to 13.5091 and the gradient norm from 30.39 to 38.06. The 64 losses
+of the eight forwards of the first update, rank by rank, are those of that
+run, to the last bit. The slowest rank holds at the most 15 % of the patches
+of its row, and 13 % of the heaviest row's.
 
 ### 9.6 Tests
 
@@ -1303,28 +1364,30 @@ against 15.1 to 15.9 s with the blocks eager).
   becomes, the router bias, the checkpoint, the whole model against AutoModel
   (`XTUNER_TEST_AUTOMODEL_DIR`), and the row under sequence parallelism, with
   the images shared over the ranks and with every rank encoding all of them,
-  on rows with fewer images than ranks, with more, and without any. The
+  on rows with fewer images than ranks and with more, and without any on the
+  backbone without Engram. The
   blocks of the tower stay eager for the whole module (§9.5). On eight GPUs
   (`gpu` mark), a backward pass with images on half the ranks, and the
   stretches of a row with images against the whole row under the sharing.
 
 ### 9.7 Not done
-- The sharing of the images on the GPUs. Its comparison with the whole row
-  (`test_stretches_of_a_row_with_images_match_the_whole_row`) had not been run
-  when this was written (2026-12-15), and its limits are those of §3.13,
-  settled on the text backbone; nor is the gain in time measured on the
-  released weights. Before the sharing existed, with every rank encoding every
-  image, on eight GPUs in BF16 under FSDP and expert parallelism, with the
-  limits of §3.13 and the trainer's reduction of the gradients after the
-  backward pass, a row of one document with two images gave the loss, the
-  logits and every gradient of the whole row, and so did rows of text; a row of
-  three documents with two images missed the cosine limit on one mHC coefficient
-  tensor (`layers.2.hc_ffn_fn`, 0.99987 where 0.9999 is asked, a difference of
-  1.6 % of its norm, whose size 1.1e-3 is just over the floor), and on one rank
-  of the eight on the first matrix of the aligner
-  (`multi_modal_projector.w1.weight`, 0.99985). The loss and the logits of that
-  row passed. A float32 gradient reduction changed neither. The mechanism is
-  not located.
+- The sharing of the images with `SP_SIZE` 2 or 4 on the released weights, and
+  the gradients of the text backbone tensor by tensor under the sharing:
+  neither was run. Rows of 32768 tokens ran once, seven updates over their 56
+  rows, on the released weights: they fit (§9.5). No run of AutoModel on these
+  rows stood next to them, and they were not run a second time. Before the
+  sharing existed,
+  with every rank encoding every image, on eight GPUs in BF16 under FSDP and
+  expert parallelism, with the limits of §3.13 and the trainer's reduction of
+  the gradients after the backward pass, a row of one document with two images
+  gave the loss, the logits and every gradient of the whole row, and so did
+  rows of text; a row of three documents with two images missed the cosine
+  limit on one mHC coefficient tensor (`layers.2.hc_ffn_fn`, 0.99987 where
+  0.9999 is asked, a difference of 1.6 % of its norm, whose size 1.1e-3 is
+  just over the floor), and on one rank of the eight on the first matrix of
+  the aligner (`multi_modal_projector.w1.weight`, 0.99985). The loss and the
+  logits of that row passed. A float32 gradient reduction changed neither. The
+  mechanism is not located.
 - Saving the vision-language model in HuggingFace format on the node: the save
   of the text backbone ran out of memory there, asking for one buffer of 183
   GiB. Which tensors it gathers that way was not looked into; the example saves
@@ -1333,10 +1396,12 @@ against 15.1 to 15.9 s with the blocks eager).
 - The vision side against AutoModel on GPUs.
 - The gradient norm spikes in one update of some runs (§9.5), and it is not
   located: the trainer logs the norm of the whole gradient only. On
-  2026-12-15, 110.5 in the second update of the first eager run, where its
-  neighbours are 32.5 and 31.5, and 55.3 in the twelfth update of the run with
-  the blocks compiled; on 2026-12-13, 37.6 in the fourth update of the compiled
-  run and none in three eager runs. The update is clipped, and the loss of the
-  run goes on apart from that of a run without a spike.
+  2026-12-15, on the stack before the re-cut, 110.5 in the second update of
+  the first eager run, where its neighbours are 32.5 and 31.5, and 55.3 in the
+  twelfth update of the run with the blocks compiled; the three runs of the
+  same configuration on the stack as re-cut took none. On 2026-12-13, 37.6 in
+  the fourth update of the compiled run and none in two eager runs. The
+  update is clipped, and the loss of the run goes on apart from that of a run
+  without a spike.
 - An update rule for the bias of the image tokens: the release has
   `router_bias_update_speed` 0, so there is none.
