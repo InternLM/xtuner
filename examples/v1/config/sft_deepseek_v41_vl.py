@@ -23,8 +23,9 @@ dataset replaces it with a fake sample and logs a warning. Paths are relative to
 
 A pack may hold images and text-only samples alike. The vision side runs on every pack, also on
 one without images, so that its parameters take part in the forward and the backward pass on every
-GPU alike. Under ``SP_SIZE`` every GPU of a row encodes all the images of the pack and reads what
-the tokens of its own stretch take.
+GPU alike. Under ``SP_SIZE`` the images of a pack are shared over the GPUs of a row and each
+encodes a run of them (``vision_config.shard_images_over_sequence_parallel``, on by default);
+switched off, every GPU encodes all the images and reads what the tokens of its own stretch take.
 
 Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``VL_DATA_PATH``. The rest is as in the text
 configuration, Muon included (``OPTIMIZER=muon``; ``LR`` defaults to AdamW's value, Muon needs a
