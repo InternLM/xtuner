@@ -26,6 +26,14 @@ result = await trial_cfg.build(ctx).run()
 # 由其保留总期限、原 Trial 取消与模型兜底结算。
 ```
 
+## GLM 工具调用审计
+
+训练任务设 `TrialAgentLoopConfig(audit_glm_tools=True, ...)`，蒸馏配置设 `DistillationLossConfig(tool_protocol_mode="audit", ...)`。两项默认分别为 `False` 和 `"off"`。仅支持直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。混训时只在目标任务开启导出。
+
+`export_session` 在共享前缀去重后导出有监督的回复区间与当轮工具要求。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。跳过思考内容、正文后的示例、不明确的工具声明及条件要求。仅处理独立 GLM 控制符。
+
+`audit` 保留原损失。`reduced_tool_audited_tokens` 统计有可用声明的回复监督位，`reduced_tool_student_error_tokens` 统计缺参、结构损坏、截断值、特定重复参数和无变化编辑的区间并集。`reduced_tool_forbidden_close_positions` 统计已识别工具仍缺必填键或参数对未完成的预测位。其间教师唯一最高概率为 `</tool_call>` 的位置计入 `reduced_tool_teacher_error_tokens`。计数单位均为 token。
+
 ## 开发一个沙盒任务
 
 优先在任务包实现 `build_task(row) -> TaskInput` 与 `decode_grade(evidence, options) -> float | Failure`。默认线性流程先启动声明的服务，再运行 Agent，最后评分。具名资源的放置、文件交接与释放分别声明。缺少可复用的宿主能力时，小幅扩展字段或原语，并同时验证同箱、分箱；执行顺序由任务动态决定时，在任务包覆写 `run_task`。公共层不按数据集、镜像或题型选分支。

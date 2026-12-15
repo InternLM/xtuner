@@ -7,6 +7,7 @@ import ray
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
+from xtuner.v1.rl.tool_protocol import ToolTurn
 from xtuner.v1.utils import get_logger
 
 from .trace_selection import _select_train_trace_segments, _trace_message_key
@@ -455,6 +456,7 @@ class RolloutTraceStore:
         enable_last_assistant_rollback: bool = False,
         require_routed_experts: bool = False,
         return_stats: bool = False,
+        include_tool_turns: bool = False,
     ):
         """Return the exported traces, or (traces, stats) when requested.
 
@@ -545,11 +547,30 @@ class RolloutTraceStore:
                 path.append(node)
                 node = node.parent
             offset = 0
+            turns = []
             for node in reversed(path):
                 size = len(node.value.token_ids)
                 if id(node) in claimed:
                     trace["labels"][offset : offset + size] = [-100] * size
+                elif (
+                    include_tool_turns
+                    and node.value.finish_reason is not None
+                    and isinstance(node.value.tools, list)
+                    and node.value.tools
+                    and any(label != -100 for label in node.value.labels or ())
+                ):
+                    turns.append(
+                        ToolTurn.from_tools(
+                            offset,
+                            offset + size,
+                            node.value.request_id,
+                            node.value.tools,
+                            node.value.finish_reason == "length",
+                        )
+                    )
                 offset += size
+            if include_tool_turns:
+                trace["tool_turns"] = turns
             # Claim actual shared nodes, not request IDs: another branch may
             # reuse only a request's prompt while keeping its response unique.
             claimed.update(id(node) for node in path)

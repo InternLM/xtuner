@@ -167,6 +167,8 @@ class ActorWorker(RoleWorker):
         if distillation_config is None:
             return []
         keys: list[str] = []
+        if distillation_config.loss_config.tool_protocol_mode != "off":
+            keys.append("tool_protocol")
         if distillation_config.rollout_teachers:
             keys.append("teacher_logprobs")
             if not distillation_config.loss_config.uses_sampled_token_targets:

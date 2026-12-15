@@ -36,6 +36,10 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 - **减法精简优先，切忌先拆碎**：先删死代码、合并重复逻辑、用冻结 dataclass 收口多字段比对、用提前返回消深嵌套，不为凑行数造浅层包装。例：用 `_AcquireSpec` 一行 `entry.spec != spec` 取代 20 行逐字段元组比对；把重复的二跳传输收敛为共用原语。
 - **业务不可再减时，按 Step-Down Rule 线性排布**：高层入口写成一屏读完的线性主干，细节下沉到高内聚子步骤，文件内按调用顺序自顶向下排布、顺读不回跳。例：`run_task` 在上依次调用 `_start_services` → `_run_agent_stage` → `_run_verify_stage`，共用底层工具置于文末。
 
+## GLM 工具调用审计
+
+训练任务用 `TrialAgentLoopConfig.audit_glm_tools` 导出逐轮证据，直接蒸馏用 `DistillationLossConfig.tool_protocol_mode="audit"` 汇总。保持默认关闭，遵守 [Trial 导出约定](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#glm-工具调用审计)。改动时运行 `pytest tests/rl/test_opd_tool_protocol.py --durations=0`。
+
 ## GRPO 损失归约
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
