@@ -9,6 +9,7 @@ import torch
 from PIL import UnidentifiedImageError
 
 from transformers import PreTrainedTokenizerBase
+from xtuner.v1.data_proto.messages.glm53_chat import _tokenize_with_loss_mask
 from xtuner.v1.data_proto.rl_data import MultimodalInfo, RolloutState
 from xtuner.v1.datasets.data_item import CacheItem, Glm53VLDataItem
 from xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn import get_image_path
@@ -21,7 +22,9 @@ from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import is_data_uri
 from .failed_image import failed_image_rollout
 
 
-_CAPTURED_RAW_PROMPT: ContextVar[list[str] | None] = ContextVar("_CAPTURED_RAW_PROMPT", default=None)
+_CAPTURED_RAW_PROMPT: ContextVar[list[tuple[str, list[bool], list[tuple[int, int]]]] | None] = ContextVar(
+    "_CAPTURED_RAW_PROMPT", default=None
+)
 
 
 class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
@@ -47,7 +50,7 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
         text, loss_mask = super()._render_base(data_item, literal_spans)
         captured = _CAPTURED_RAW_PROMPT.get()
         if captured is not None:
-            captured.append(text)
+            captured.append((text, list(loss_mask), list(literal_spans) if literal_spans is not None else []))
         return text, loss_mask
 
     def __call__(self, item: dict, media_root: str = "", **kwargs: Any) -> RolloutState | CacheItem:
@@ -59,7 +62,7 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
             messages.insert(0, {"role": "system", "content": self.system_message})
         sft_item = {"messages": messages, "tools": tools}
         # 2. 复用 SFT 父类：runtime 生成展开后的训练 token 和媒体字段，cache 只计算长度等元信息。
-        captured_raw_prompt: list[str] = []
+        captured_raw_prompt: list[tuple[str, list[bool], list[tuple[int, int]]]] = []
         capture_token = _CAPTURED_RAW_PROMPT.set(captured_raw_prompt)
         try:
             data = super().__call__(sft_item, media_root=media_root)
@@ -91,8 +94,11 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
         # 4. rollout 使用未展开的媒体占位符，训练使用 HF 展开后的 token，两套 prompt 不能互换。
         # 复用父类 _render_base 在第 2 步已渲染好的原始占位符文本，避免重复渲染。
         assert captured_raw_prompt
-        raw_prompt = captured_raw_prompt[-1]
-        prompt_ids = self.tokenizer.encode(raw_prompt, add_special_tokens=False)
+        raw_prompt, raw_loss_mask, raw_literal_spans = captured_raw_prompt[-1]
+        if not self._image_path and not self._video_path:
+            prompt_ids = list(data["input_ids"])
+        else:
+            prompt_ids, _ = _tokenize_with_loss_mask(self.tokenizer, raw_prompt, raw_loss_mask, raw_literal_spans)
         extra = copy.deepcopy(item.get("extra_info", {}))
         extra.update(raw_prompt=raw_prompt, train_prompt_ids=data["input_ids"])
         # 5. 父类 __call__ 的媒体收集阶段已记录路径；补齐相对路径供 rollout 加载，图片 data URI 保持原样。
