@@ -176,6 +176,7 @@ class TestMultimodalTrainingInputs:
         )
         put_to_ray(state)
         refs = [state.mm_info[name] for name in ("pixel_values", "pixel_values_videos")]
+        assert all(isinstance(store[ref], torch.Tensor) and store[ref].dtype == torch.bfloat16 for ref in refs)
         put_to_ray(state)
         assert len(store) == 2  # No nested ObjectRefs if the sampler is called twice.
         ctx = get_train_seq_ctx(torch.arange(4).view(1, -1), multimodal_train_info=state.mm_info)
@@ -183,8 +184,12 @@ class TestMultimodalTrainingInputs:
         worker_ctx = packed.copy()
         resolve_mm_inputs(worker_ctx)
         teacher = TrainTeacherManager.construct_teacher_seq_ctx(worker_ctx, is_composed=True)
-        torch.testing.assert_close(teacher.pixel_values, torch.from_numpy(np.concatenate([image, image])))
-        torch.testing.assert_close(teacher.pixel_values_videos, torch.from_numpy(np.concatenate([video, video])))
+        torch.testing.assert_close(
+            teacher.pixel_values, torch.from_numpy(np.concatenate([image, image])).to(torch.bfloat16)
+        )
+        torch.testing.assert_close(
+            teacher.pixel_values_videos, torch.from_numpy(np.concatenate([video, video])).to(torch.bfloat16)
+        )
         assert teacher.mm_token_type_ids.tolist() == [[1, 2, 2, 0] * 2]
         assert teacher.video_grid_thw.tolist() == [[2, 2, 2], [2, 2, 2]]
         with patch("xtuner.v1.rl.utils.ray_utils.ray._private.internal_api.free") as free:

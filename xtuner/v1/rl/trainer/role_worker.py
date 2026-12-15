@@ -289,7 +289,7 @@ class RoleWorker(ABC):
         Returns:
             None
         """
-        resolve_mm_inputs(seq_ctx)
+        resolve_mm_inputs(seq_ctx, sp_mesh=getattr(self, "sp_mesh", None))
 
     def _to_device_seq(self, seq_ctx: SequenceContext) -> SequenceContext:
         """Copy a packed CPU context to the device and split it for SP.

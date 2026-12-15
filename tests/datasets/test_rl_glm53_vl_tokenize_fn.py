@@ -126,7 +126,7 @@ class TestRLGlm53VLTokenize:
         for field in ("pixel_values", "pixel_values_videos"):
             values = getattr(packed, field)
             if values is not None:
-                np.testing.assert_array_equal(getattr(repeated, field).numpy(), values.numpy())
+                assert getattr(repeated, field).equal(values)
         assert packed_batch["teacher_indices"][0, -3:].tolist() == [-1] * 3
         teacher = TrainTeacherManager.construct_teacher_seq_ctx(packed, is_composed=True)
         assert teacher.mm_token_type_ids.shape == teacher.input_ids.shape

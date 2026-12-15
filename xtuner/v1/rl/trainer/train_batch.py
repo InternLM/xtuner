@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
 import numpy as np
 import ray
 import torch
+import torch.distributed as dist
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .pack import RankPlan, TokenBatchProto
 
@@ -565,15 +567,59 @@ def get_train_seq_ctx(
     return seq_ctx
 
 
-def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
+def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
+    if sp_mesh is None or sp_mesh.size() <= 1:
+        return None
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    group = sp_mesh.get_group()
+    return group if isinstance(group, dist.ProcessGroup) else None
+
+
+def _scatter_cpu_tensor_over_sp(
+    full_tensor: torch.Tensor | None,
+    *,
+    shard_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    sp_group: dist.ProcessGroup,
+) -> torch.Tensor:
+    """Scatter a CPU tensor along dim 0 from SP rank 0 back to CPU on each SP
+    rank."""
+    comm_device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if dist.get_backend(sp_group) == "nccl"
+        else torch.device("cpu")
+    )
+    # NCCL/Gloo 的 scatter 不支持 torch.uint16（Gloo 亦不支持 int16），按零拷贝 uint8 字节视图完成 scatter 再恢复原 dtype。
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    recv_buf = torch.empty((*shard_shape[:-1], shard_shape[-1] * elem_bytes), dtype=torch.uint8, device=comm_device)
+    scatter_list: list[torch.Tensor] | None = None
+    if dist.get_rank(sp_group) == 0:
+        assert full_tensor is not None
+        wire = full_tensor.contiguous().view(torch.uint8)
+        if comm_device.type != "cpu":
+            wire = wire.to(comm_device)
+        scatter_list = list(wire.chunk(dist.get_world_size(sp_group), dim=0))
+    dist.scatter(recv_buf, scatter_list=scatter_list, src=dist.get_process_group_ranks(sp_group)[0], group=sp_group)
+    del scatter_list
+    return (recv_buf.cpu() if comm_device.type != "cpu" else recv_buf).view(dtype)
+
+
+def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
     """Materialize multimodal pixel-value object refs into one CPU tensor.
+
+    When ``sp_mesh`` has ``size() > 1`` and a live distributed process group,
+    only ``sp_rank == 0`` calls ``ray.get`` and broadcasts the concatenated CPU
+    tensor to the rest of the SP group via :func:`broadcast_batch`.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose pixel refs are resolved.
+        sp_mesh (DeviceMesh | None): Optional sequence-parallel mesh.
 
     Returns:
         None
     """
+    sp_group = _get_sp_process_group(sp_mesh)
     for name in MM_PIXEL_FIELDS:
         value = getattr(seq_ctx, name, None)
         if value is None or isinstance(value, torch.Tensor):
@@ -581,7 +627,76 @@ def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
         assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
             f"{name} must be a list of Ray ObjectRef, got {type(value)}"
         )
-        setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+        if sp_group is None:
+            setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+            continue
+        # 仅 SP rank 0 从 Ray 拉取并拼接像素，其余 rank 通过 SP 广播接收。
+        local_tensor = (
+            torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
+            if dist.get_rank(sp_group) == 0
+            else None
+        )
+        resolved, _, _ = broadcast_batch(local_tensor, sp_group)
+        setattr(seq_ctx, name, resolved)
+
+
+def _materialize_routed_experts(
+    entries: Sequence[object],
+    pending_refs: list[ray.ObjectRef],
+    *,
+    target_start: int,
+    target_end: int,
+    total_len: int,
+    language_cfg: TransformerConfig,
+    storage_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Resolve ``pending_refs`` from Ray and assemble routed experts for
+    ``[target_start, target_end)`` on CPU."""
+    num_layers = language_cfg.num_hidden_layers
+    num_experts = language_cfg.num_experts_per_tok
+    n_routed_experts = language_cfg.n_routed_experts
+    resolved_iter = iter(ray.get(pending_refs)) if pending_refs else iter(())
+    out = torch.empty((target_end - target_start, num_layers, num_experts), dtype=storage_dtype)
+
+    pos = 0
+    for entry in entries:
+        if isinstance(entry, (int, torch.Tensor)):
+            # padding 段：int 表示全 padding pack 的长度，Tensor 表示混合 pack 中的 padding 占位张量。
+            seg_len = entry if isinstance(entry, int) else entry.size(0)
+            start, end = max(pos, target_start), min(pos + seg_len, target_end)
+            if start < end:
+                chunk_start, chunk_end = start - target_start, end - target_start
+                out[chunk_start:chunk_end].random_(0, n_routed_experts)
+            pos += seg_len
+            continue
+
+        # 真实样本段：单轮（ObjectRef）存入前已对齐 shift 偏移，这里只需对多轮（list[ObjectRef]）跳过开头多出的第 0 行。
+        chunks = [next(resolved_iter) for _ in entry] if isinstance(entry, list) else [next(resolved_iter)]
+        need_drop_first_row = isinstance(entry, list)
+        for raw in chunks:
+            arr = np.asarray(raw).reshape(-1, num_layers, num_experts)
+            if arr.shape[0] == 0:
+                continue
+            if need_drop_first_row:
+                arr = arr[1:]
+                need_drop_first_row = False
+                if arr.shape[0] == 0:
+                    continue
+            if storage_dtype == torch.uint16:
+                _validate_routed_experts_uint16_range(arr)
+            # 裁剪出落在目标区间 [target_start, target_end) 内的片段写入 out。
+            start, end = max(pos, target_start), min(pos + arr.shape[0], target_end)
+            if start < end:
+                chunk_start, chunk_end = start - target_start, end - target_start
+                out[chunk_start:chunk_end].numpy()[:] = arr[start - pos : end - pos]
+            pos += arr.shape[0]
+
+    del resolved_iter
+    assert pos == total_len, f"rollout_routed_experts.size(0) {pos} != input_ids.size(1) {total_len}"
+    if target_end > total_len:
+        # 按 sp_size 向上对齐多出的尾部补 0，与 SequenceContext.split 保持一致。
+        out[max(0, total_len - target_start) :].zero_()
+    return out
 
 
 def resolve_pack_refs(
@@ -597,10 +712,12 @@ def resolve_pack_refs(
     trainer releases the batch's remote resources after training.
 
     When ``sp_mesh`` has ``size() > 1``, only the local SP shard of
-    ``rollout_routed_experts`` is allocated and materialized on CPU (aligned to
-    a multiple of ``sp_mesh.size()`` with zero tail padding), and
+    ``rollout_routed_experts`` is materialized on CPU (aligned to a multiple of
+    ``sp_mesh.size()`` with zero tail padding), and
     ``seq_ctx._rollout_routed_experts_sp_meta`` records ``(sp_size, sp_rank)``
-    so :meth:`SequenceContext.split` verifies and preserves it as-is.
+    so :meth:`SequenceContext.split` verifies and preserves it as-is. When a
+    live SP process group is active, only ``sp_rank == 0`` calls ``ray.get``
+    and scatters each rank's shard over the SP group.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
@@ -612,7 +729,7 @@ def resolve_pack_refs(
     Returns:
         None
     """
-    resolve_mm_inputs(seq_ctx)
+    resolve_mm_inputs(seq_ctx, sp_mesh=sp_mesh)
 
     rollout_routed_experts = seq_ctx.rollout_routed_experts
     if rollout_routed_experts is None:
@@ -623,8 +740,6 @@ def resolve_pack_refs(
         # Dense model with stale refs: drop them; the forward routes on its own.
         seq_ctx.set_rollout_routed_experts(None)
         return
-    num_layers = language_cfg.num_hidden_layers
-    num_experts = language_cfg.num_experts_per_tok
     storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
 
     pending_refs: list[ray.ObjectRef] = []
@@ -647,7 +762,6 @@ def resolve_pack_refs(
         total_len = pack_max_length
         entries = (pack_max_length,)
 
-    resolved_refs = ray.get(pending_refs) if pending_refs else []
     if sp_mesh is not None and sp_mesh.size() > 1:
         sp_size = sp_mesh.size()
         sp_rank = sp_mesh.get_local_rank()
@@ -655,42 +769,41 @@ def resolve_pack_refs(
         shard_start = sp_rank * shard_size
         sp_meta: tuple[int, int] | None = (sp_size, sp_rank)
     else:
+        sp_size, sp_rank = 1, 0
         shard_size, shard_start, sp_meta = total_len, 0, None
-    shard_end = shard_start + shard_size
-    out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
 
-    pos = ref_idx = 0
-    for entry in entries:
-        if isinstance(entry, (int, torch.Tensor)):
-            step = entry if isinstance(entry, int) else entry.size(0)
-            ov_start, ov_end = max(pos, shard_start), min(pos + step, shard_end)
-            if ov_start < ov_end:
-                out[ov_start - shard_start : ov_end - shard_start].random_(0, n_routed_experts)
-            pos += step
-        else:
-            # Multi-turn trajectories drop the duplicate leading row before packing.
-            drop = 1 if isinstance(entry, list) else 0
-            n_chunks = len(entry) if isinstance(entry, list) else 1
-            for chunk in resolved_refs[ref_idx : ref_idx + n_chunks]:
-                arr = np.asarray(chunk).reshape(-1, num_layers, num_experts)
-                if drop:
-                    n_drop = min(drop, arr.shape[0])
-                    arr, drop = arr[n_drop:], drop - n_drop
-                if arr.shape[0] == 0:
-                    continue
-                if storage_dtype == torch.uint16:
-                    _validate_routed_experts_uint16_range(arr)
-                ov_start, ov_end = max(pos, shard_start), min(pos + arr.shape[0], shard_end)
-                if ov_start < ov_end:
-                    out[ov_start - shard_start : ov_end - shard_start].numpy()[:] = arr[ov_start - pos : ov_end - pos]
-                pos += arr.shape[0]
-            ref_idx += n_chunks
-
-    del resolved_refs
-    assert pos == total_len, f"rollout_routed_experts.size(0) {pos} != input_ids.size(1) {total_len}"
-    if shard_end > total_len:
-        out[max(0, total_len - shard_start) :].zero_()
-
+    sp_group = _get_sp_process_group(sp_mesh)
+    if sp_group is not None and pending_refs and shard_size > 0:
+        # 仅 SP rank 0 从 Ray 拉取并拼出完整对齐张量，其余 rank 直接通过 scatter 接收本地分片。
+        full = (
+            _materialize_routed_experts(
+                entries,
+                pending_refs,
+                target_start=0,
+                target_end=sp_size * shard_size,
+                total_len=total_len,
+                language_cfg=language_cfg,
+                storage_dtype=storage_dtype,
+            )
+            if sp_rank == 0
+            else None
+        )
+        out = _scatter_cpu_tensor_over_sp(
+            full,
+            shard_shape=(shard_size, language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok),
+            dtype=storage_dtype,
+            sp_group=sp_group,
+        )
+    else:
+        out = _materialize_routed_experts(
+            entries,
+            pending_refs,
+            target_start=shard_start,
+            target_end=shard_start + shard_size,
+            total_len=total_len,
+            language_cfg=language_cfg,
+            storage_dtype=storage_dtype,
+        )
     seq_ctx.set_rollout_routed_experts(out, sp_meta=sp_meta)  # local shard or max_len,l,e
 
 
