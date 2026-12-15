@@ -79,14 +79,18 @@ def _make_batch(
     use_3d: bool = False,
     pack_loss_keys: list[str] | None = None,
     has_routed_experts: bool = False,
+    trial_supervised_tokens: list[int] | None = None,
 ) -> TrainBatch:
     if pack_max_length is None:
         pack_max_length = sum(len(state.labels or []) - 1 for state in states) or 16
     config = _worker_config(distillation_config, pack_max_length=pack_max_length)
+    attr = _batch_attr(use_3d, pack_loss_keys, has_routed_experts)
+    if trial_supervised_tokens is not None:
+        attr["trial_supervised_tokens"] = trial_supervised_tokens
     batch = TrainBatch(
         states,
         RankPlan(global_indices=tuple(range(len(states))), steps=((tuple(range(len(states))),),)),
-        _batch_attr(use_3d, pack_loss_keys, has_routed_experts),  # type: ignore[arg-type]
+        attr,  # type: ignore[arg-type]
         DistillationTrainerAdapter(distillation_config),
         pack_max_length=pack_max_length,
         model_cfg=config.model_cfg,  # type: ignore[arg-type]
@@ -499,6 +503,38 @@ class TestTrainBatchPack(unittest.TestCase):
         self.assertEqual([index for index, _ in rows], [0, 1])
         torch.testing.assert_close(rows[0][1], torch.tensor([[0.0, 1.0, 2.0, 3.0]]))
         torch.testing.assert_close(rows[1][1], torch.tensor([[4.0, 5.0, 6.0, 7.0, 8.0]]))
+
+    def test_materialize_pad_to_targets_validation_and_empty_pack(self):
+        # Two samples with non-SP-divisible combined shifted length 7 (3 + 4), capacity 16.
+        batch = _make_batch(
+            [
+                _make_state(uid=1, prompt_ids=[10, 11], response_ids=[20, 21], supervised_mask=[1, 1]),
+                _make_state(uid=2, prompt_ids=[10, 11, 12], response_ids=[30, 31], supervised_mask=[0, 1]),
+            ],
+            pack_max_length=16,
+            trial_supervised_tokens=[5, 7],
+        )
+        expected_prefix = torch.tensor([[0, 5, 5, 0, 0, 0, 7]], dtype=torch.int32)
+        for pad_to, expected_len, expected_padding in ((None, 16, 9), (7, 7, 0), (8, 8, 1), (16, 16, 9)):
+            with self.subTest(pad_to=pad_to):
+                pack = batch.materialize((0, 1), pad_to=pad_to)
+                self.assertEqual(pack.full_data["seq_ctx"].input_ids.shape[1], expected_len)
+                self.assertEqual(pack.full_data["seq_ctx"].num_padding, expected_padding)
+                self.assertEqual(pack.full_data["shifted_labels"].shape, (1, expected_len))
+                counts = pack.full_data["trial_grad_tokens"]
+                self.assertEqual(counts.shape, (1, expected_len))
+                torch.testing.assert_close(counts[:, :7], expected_prefix)
+                self.assertTrue(torch.all(counts[:, 7:] == 0))
+
+        for invalid_pad_to in (6, 17, True, False, 8.0, float("nan")):
+            with self.subTest(invalid_pad_to=invalid_pad_to):
+                with self.assertRaisesRegex(ValueError, "pad_to"):
+                    batch.materialize((0, 1), pad_to=invalid_pad_to)  # type: ignore[arg-type]
+
+        empty_zero = batch.materialize((), pad_to=0)
+        self.assertEqual(empty_zero.full_data["seq_ctx"].input_ids.shape[1], 1)
+        self.assertEqual(empty_zero.full_data["seq_ctx"].num_padding, 1)
+        self.assertEqual(empty_zero.full_data["trial_grad_tokens"].shape, (1, 1))
 
 
 class TestConfiguredTeacherLossKeys(unittest.TestCase):

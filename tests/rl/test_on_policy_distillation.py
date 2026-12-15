@@ -766,7 +766,11 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             manager.topk_logprob_config.build.side_effect = lambda data: SimpleNamespace(data=data)
         manager._teacher_configs = [
             SimpleNamespace(
-                name=f"teacher_{i}", residency=residency, model_cfg=MagicMock(), model_path=f"/m/{i}", fsdp_cfg=None
+                name=f"teacher_{i}",
+                residency=residency,
+                model_cfg=SimpleNamespace(),
+                model_path=f"/m/{i}",
+                fsdp_cfg=None,
             )
             for i, residency in enumerate(residencies)
         ]
@@ -1110,7 +1114,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
         batch = MagicMock()
         batch.materialize.side_effect = (
-            lambda chunk: original_pack if tuple(chunk) == (0, 1) else regrouped_by_chunk[tuple(chunk)]
+            lambda chunk, pad_to=None: original_pack if tuple(chunk) == (0, 1) else regrouped_by_chunk[tuple(chunk)]
         )
 
         def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None):
@@ -1138,6 +1142,8 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         materialized_1 = [entry() for entry in captured["teacher_packs"][1]]
         self.assertEqual([p.sample_indices for p in materialized_0], [(1,)])
         self.assertEqual([p.sample_indices for p in materialized_1], [(0,)])
+        self.assertEqual(batch.materialize.call_args_list[1].kwargs, {"pad_to": 3})
+        self.assertEqual(batch.materialize.call_args_list[2].kwargs, {"pad_to": 2})
 
     def test_compute_teacher_outputs_for_batch_real_train_batch_skips_redundant_refs(self) -> None:
         # 行为:经由真实 TrainBatch -> iter_cpu_packs -> manager -> SP split/scatter:
@@ -1247,8 +1253,8 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 manager._teacher_is_composed = [True, False]
 
                 def fake_sp_gather(tensor: torch.Tensor, _mesh: Any, dim: int = 1) -> torch.Tensor:
-                    # Simulate rank 0 + rank 1 shards forming length-8 global tensor.
-                    return torch.cat([tensor, tensor + 100.0], dim=dim)
+                    # Simulate rank 0 + rank 1 shards forming the SP-padded global tensor (len 4 for real_len=3).
+                    return torch.cat([tensor, tensor + tensor.shape[1]], dim=dim)
 
                 def fake_sp_split(
                     tensor: torch.Tensor, _mesh: Any, split_dim: int = 1, padding_value: Any = 0
@@ -1300,6 +1306,9 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 self.assertNotIn(exp_ref_0, resolved_refs)
                 self.assertNotIn(exp_ref_1, resolved_refs)
 
+                # Each sample has real_len=3 -> dynamically padded to 4 under SP=2 (shard_len=2, not 4).
+                self.assertEqual(seen_seq_ctx[0].input_ids.shape[1], 2)
+                self.assertEqual(seen_seq_ctx[1].input_ids.shape[1], 2)
                 # Composed teacher 0 saw resolved pixel_values and cleared routed_experts.
                 torch.testing.assert_close(seen_seq_ctx[0].pixel_values, torch.as_tensor(px_1))
                 self.assertIsNone(seen_seq_ctx[0].rollout_routed_experts)
@@ -1558,6 +1567,296 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
                 eager_loss_ctx_by_pack[pack_id].loss_kwargs.teacher_logprobs,
             )
+
+    @staticmethod
+    def _make_token_state(tokens: list[int], data_source: str) -> RolloutState:
+        state = RolloutState(
+            message=[],
+            prompt_ids=tokens[:2],
+            response_ids=tokens[2:],
+            extra_fields={"origin_data_source": data_source},
+        )
+        state.set_training_fields(input_ids=tokens, labels=[-100, -100] + tokens[2:], logprobs=None)
+        return state
+
+    @staticmethod
+    def _make_distill_batch(
+        states: list[RolloutState],
+        teachers: list[TrainTeacherConfig],
+        data_source_teacher_map: dict[str, str],
+        pack_max_length: int,
+        loss_config: DistillationLossConfig | None = None,
+    ) -> Any:
+        from xtuner.v1.rl.trainer.pack import RankPlan
+        from xtuner.v1.rl.trainer.train_batch import TrainBatch
+
+        distill_cfg = DistillationConfig(
+            loss_config=loss_config or _make_loss_config(),
+            teachers=teachers,
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        indices = tuple(range(len(states)))
+        return TrainBatch(
+            states,
+            RankPlan(global_indices=indices, steps=((indices,),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(distill_cfg),
+            pack_max_length=pack_max_length,
+            model_cfg=SimpleNamespace(n_routed_experts=0, num_hidden_layers=1, num_experts_per_tok=1),
+            teacher_loss_keys=["teacher_indices"],
+            distillation_config=distill_cfg,
+        )
+
+    def test_compute_teacher_outputs_grouped_sp_dummy_lengths(self) -> None:
+        # 行为:公开入口 compute_teacher_outputs_grouped 下,缺包 DP 的 dummy_length 按 SP 缩放
+        # 并受 pack_max_length 上限约束,pack_max_length=None 亦安全。
+        for sp_size, pack_max_length, expected_local, expected_global in (
+            (1, 262144, 128, 128),
+            (16, 262144, 8, 128),
+            (64, 262144, 8, 512),
+            (16, 64, 4, 64),
+            (1, None, 128, 128),
+        ):
+            with self.subTest(sp_size=sp_size, pack_max_length=pack_max_length):
+                sp_mesh = SimpleNamespace(size=lambda s=sp_size: s, get_local_rank=lambda: 0, get_group=lambda: None)
+                seen_shapes: list[tuple[int, int]] = []
+
+                def _forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+                    seen_shapes.append(
+                        (int(seq_ctx.input_ids.shape[1]), int(loss_ctx["lm"].data["shifted_labels"].shape[1]))
+                    )
+                    return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32), logits=None)
+
+                manager = self._make_grouped_manager(teachers=[MagicMock(side_effect=_forward)], mode="sampled_token")
+                with (
+                    patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+                    patch("xtuner.v1.data_proto.utils.dist.get_rank", return_value=0),
+                    patch.object(manager, "_global_max_count", return_value=1),
+                    patch.object(manager, "_onload_fp8_scales"),
+                    patch.object(manager, "_synchronize_device"),
+                    patch.object(manager, "_offload_to_cpu"),
+                ):
+                    manager.compute_teacher_outputs_grouped(
+                        teacher_packs={0: []},
+                        loss_ctx_by_pack={},
+                        sample_locations={},
+                        sp_mesh=sp_mesh if sp_size > 1 else None,
+                        pack_max_length=pack_max_length,
+                    )
+                self.assertEqual(seen_shapes, [(expected_local, expected_global)])
+
+    def test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy(self) -> None:
+        # 行为(真实 split_for_sequence_parallel / sp_split):262K 槽位下真实 Teacher pack 以 0 padding
+        # 物化(real_len=19),经 SP=16 切分(shard=2) -> rank0 forward -> all_gather -> narrow -> scatter 回
+        # 262K Student buffer 并 split 到本地分片;缺包 Teacher 走 dummy=128 (shard=8)。
+        pack_max_length, sp_size = 262144, 16
+        sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
+        # Sample 0: shifted len 9, Sample 1: shifted len 10 -> real_len=19 (not divisible by SP=16).
+        batch = self._make_distill_batch(
+            [
+                self._make_token_state(list(range(100, 110)), "src_a"),
+                self._make_token_state(list(range(200, 211)), "src_a"),
+            ],
+            [
+                TrainTeacherConfig(name="t0", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig()),
+                TrainTeacherConfig(name="t1", model_path="/tmp/t1", model_cfg=Qwen3Dense4BConfig()),
+            ],
+            {"src_a": "t0", "src_b": "t1"},
+            pack_max_length,
+            DistillationLossConfig(
+                policy_loss_cfg={"loss_type": "vanilla"},
+                loss_mode="forward_kl_topk",
+                use_policy_gradient=False,
+                top_k=2,
+            ),
+        )
+
+        seen_unpadded: list[tuple[int, int]] = []
+        seen_shards: dict[str, list[int]] = {"t0": [], "t1": []}
+        orig_construct = TrainTeacherManager.construct_teacher_seq_ctx
+
+        def spy_construct(seq_ctx: Any, *, is_composed: bool) -> Any:
+            seen_unpadded.append((int(seq_ctx.input_ids.shape[1]), seq_ctx.num_padding))
+            return orig_construct(seq_ctx, is_composed=is_composed)
+
+        def _make_stub(name: str) -> Any:
+            def _forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+                seen_shards[name].append(int(seq_ctx.input_ids.shape[1]))
+                ids = seq_ctx.input_ids
+                return SimpleNamespace(
+                    loss=torch.stack([ids.float(), ids.float() + 0.5], dim=-1),
+                    logits=torch.stack([ids + 10, ids + 100], dim=-1),
+                )
+
+            return MagicMock(side_effect=_forward)
+
+        # LPT orders s1 [200..209] before s0 [100..108], padded from 19 to 32 (shard=2) by SP=16.
+        full_padded_ids = torch.tensor([[*range(200, 210), *range(100, 109), *([0] * 13)]], dtype=torch.long)
+
+        def fake_all_gather(tensor: torch.Tensor, group: Any = None) -> list[torch.Tensor]:
+            self.assertEqual(tensor.shape[1], 2)
+            full = (
+                torch.stack([full_padded_ids + 10, full_padded_ids + 100], dim=-1)
+                if tensor.dtype == torch.long
+                else torch.stack([full_padded_ids.float(), full_padded_ids.float() + 0.5], dim=-1)
+            )
+            torch.testing.assert_close(tensor, full[:, :2])
+            return [tensor, *(full[:, 2 * r : 2 * (r + 1)] for r in range(1, sp_size))]
+
+        manager = self._make_grouped_manager(teachers=[_make_stub("t0"), _make_stub("t1")], mode="topk", top_k=2)
+        loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
+        with (
+            patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+            patch("xtuner.v1.data_proto.utils.dist.get_rank", return_value=0),
+            patch("xtuner.v1.loss.utils.dist.all_gather", side_effect=fake_all_gather),
+            patch.object(manager, "_global_max_count", side_effect=[1, 1]),
+            patch.object(manager, "construct_teacher_seq_ctx", side_effect=spy_construct),
+            patch.object(manager, "_onload_fp8_scales"),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_offload_to_cpu"),
+        ):
+            manager.compute_teacher_outputs_for_batch(
+                batch=batch,
+                pack_indices=[[0, 1]],
+                loss_ctx_by_pack=loss_ctx_by_pack,
+                build_loss_ctx=lambda _fp: SimpleNamespace(
+                    loss_kwargs=SimpleNamespace(
+                        shifted_labels=torch.zeros((1, pack_max_length // sp_size), dtype=torch.long),
+                        teacher_logprobs=None,
+                        target_token_ids=None,
+                    )
+                ),
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
+
+        self.assertEqual(seen_unpadded, [(19, 0)])
+        self.assertEqual(seen_shards, {"t0": [2], "t1": [8]})
+        shard_lp = loss_ctx_by_pack[(0, 1)].loss_kwargs.teacher_logprobs
+        shard_ids = loss_ctx_by_pack[(0, 1)].loss_kwargs.target_token_ids
+        self.assertEqual(tuple(shard_lp.shape), (1, pack_max_length // sp_size, 2))
+        self.assertEqual(tuple(shard_ids.shape), (1, pack_max_length // sp_size, 2))
+        expected_real = torch.tensor([*range(100, 109), *range(200, 210)], dtype=torch.float32)
+        torch.testing.assert_close(shard_lp[0, :19, 0], expected_real)
+        torch.testing.assert_close(shard_ids[0, :19, 0], expected_real.long() + 10)
+        self.assertTrue(torch.all(shard_lp[0, 19:, :] == 0.0))
+        self.assertTrue(torch.all(shard_ids[0, 19:, :] == 0))
+
+    def test_kda_fla_min_sp_local_length_and_pack_max_length_guard(self) -> None:
+        # 行为:KDA FLA SP 下真实 pack 与 dummy 均满足 sp_size * (conv_kernel_size - 1) 下界;
+        # real_len=13, sp_size=16 时 FLA kernel=4 -> 48 (shard=3), FLA kernel=17 dummy -> 256 (shard=16),
+        # Ulysses kernel=4 不多 pad (16, shard=1); pack_max_length 不足时 fail-fast。
+        from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
+        from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+        from xtuner.v1.module.attention.kda import KDAConfig
+
+        def _kda(kernel: int, sp_impl: str) -> KDAConfig:
+            return KDAConfig(num_heads=4, head_dim=16, conv_kernel_size=kernel, sp_impl=sp_impl)  # type: ignore[arg-type]
+
+        for sp_impl, kernel, expected in (("fla", 4, 3), ("fla", 1, 1), ("fla", 17, 16), ("ulysses", 4, 1)):
+            with self.subTest(sp_impl=sp_impl, kernel=kernel):
+                self.assertEqual(_kda(kernel, sp_impl).min_sp_local_length, expected)
+
+        teachers = [
+            TrainTeacherConfig(
+                name="fla_k4",
+                model_path="/tmp/t0",
+                model_cfg=Glm53BaseConfig(text_config=Glm53TextMoEConfig(linear_attention=_kda(4, "fla"))),
+                residency="disk",
+            ),
+            TrainTeacherConfig(
+                name="fla_k17_dummy",
+                model_path="/tmp/t1",
+                model_cfg=Glm53TextMoEConfig(linear_attention=_kda(17, "fla")),
+                residency="disk",
+            ),
+            TrainTeacherConfig(
+                name="ulysses_k4",
+                model_path="/tmp/t2",
+                model_cfg=Glm53TextMoEConfig(linear_attention=_kda(4, "ulysses")),
+                residency="disk",
+            ),
+            TrainTeacherConfig(
+                name="inactive", model_path="/tmp/t3", model_cfg=Qwen3Dense4BConfig(), residency="disk"
+            ),
+        ]
+        src_map = {"src_fla": "fla_k4", "src_dummy": "fla_k17_dummy", "src_ulysses": "ulysses_k4"}
+        manager = TrainTeacherManager(
+            TrainTeacherManagerConfig(
+                target_config=TeacherTargetConfig(mode="sampled_token"),
+                data_source_teacher_map=src_map,
+                prefetch=False,
+                teachers=teachers,
+            ),
+            chunk_size=None,
+        )
+        sp_size = 16
+        sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
+        states = [
+            self._make_token_state(list(range(100, 107)), "src_fla"),
+            self._make_token_state(list(range(200, 208)), "src_fla"),
+            self._make_token_state(list(range(300, 314)), "src_ulysses"),
+        ]
+
+        for bad_cap, expected_msg in ((47, "requires at least 48 tokens"), (255, "requires at least 256 tokens")):
+            with self.subTest(pack_max_length=bad_cap):
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    manager.compute_teacher_outputs_for_batch(
+                        batch=self._make_distill_batch(states, teachers, src_map, bad_cap),
+                        pack_indices=[[0, 1, 2]],
+                        loss_ctx_by_pack={},
+                        build_loss_ctx=lambda _fp: SimpleNamespace(
+                            loss_kwargs=SimpleNamespace(shifted_labels=torch.zeros((1, 1), dtype=torch.long))
+                        ),
+                        sp_mesh=sp_mesh,
+                        pack_max_length=bad_cap,
+                    )
+
+        seen_shards: dict[str, list[int]] = {}
+
+        def _make_stub(name: str) -> Any:
+            seen_shards[name] = []
+
+            def _forward(seq_ctx: Any, loss_ctx: Any) -> Any:
+                seen_shards[name].append(int(seq_ctx.input_ids.shape[1]))
+                return SimpleNamespace(loss=seq_ctx.input_ids.to(torch.float32), logits=None)
+
+            return MagicMock(side_effect=_forward)
+
+        with (
+            patch.object(train_teacher_manager_module, "DEVICE", "cpu"),
+            patch("xtuner.v1.data_proto.utils.dist.get_rank", return_value=0),
+            patch(
+                "xtuner.v1.loss.utils.dist.all_gather",
+                side_effect=lambda t, group=None: [t] + [torch.zeros_like(t) for _ in range(sp_size - 1)],
+            ),
+            patch.object(manager, "logprob_config", MagicMock()),
+            patch.object(manager, "_global_max_count", side_effect=[1, 1, 1, 0]),
+            patch.object(
+                manager,
+                "_build_disk_teacher",
+                side_effect=[_make_stub("fla_k4"), _make_stub("fla_k17_dummy"), _make_stub("ulysses_k4")],
+            ),
+            patch.object(manager, "_onload_fp8_scales"),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_collect_and_log_release"),
+        ):
+            manager.compute_teacher_outputs_for_batch(
+                batch=self._make_distill_batch(states, teachers, src_map, 256),
+                pack_indices=[[0, 1, 2]],
+                loss_ctx_by_pack={},
+                build_loss_ctx=lambda _fp: SimpleNamespace(
+                    loss_kwargs=SimpleNamespace(
+                        shifted_labels=torch.zeros((1, 256 // sp_size), dtype=torch.long),
+                        teacher_logprobs=None,
+                        target_token_ids=None,
+                    )
+                ),
+                sp_mesh=sp_mesh,
+                pack_max_length=256,
+            )
+
+        self.assertEqual(seen_shards, {"fla_k4": [3], "fla_k17_dummy": [16], "ulysses_k4": [1]})
 
     def test_only_llm_forward_composed_teacher_is_plain_text_and_fails_fast_on_pixels(self) -> None:
         # 行为: only_llm_forward=True 的 BaseComposeConfig 被视为非视觉 Teacher;

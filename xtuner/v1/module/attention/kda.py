@@ -194,6 +194,10 @@ class KDAConfig(BaseModel):
     # Opt-in: keep sensitive gate projections outside FP8 and fix their token-row shape.
     gate_projection_block_size: int = Field(default=0, ge=0)
 
+    @property
+    def min_sp_local_length(self) -> int:
+        return max(1, self.conv_kernel_size - 1) if self.sp_impl == "fla" else 1
+
     def build(
         self,
         hidden_size: int,
