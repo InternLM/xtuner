@@ -34,6 +34,8 @@ result = await trial_cfg.build(ctx).run()
 
 `audit` 保留原损失。`reduced_tool_audited_tokens` 统计有可用声明的回复监督位，`reduced_tool_student_error_tokens` 统计缺参、结构损坏、截断值、特定重复参数和无变化编辑的区间并集。`reduced_tool_forbidden_close_positions` 统计已识别工具仍缺必填键或参数对未完成的预测位。其间教师唯一最高概率为 `</tool_call>` 的位置计入 `reduced_tool_teacher_error_tokens`。计数单位均为 token。
 
+训练日志 `distillation/reduced_tool_*` 累加各 mini-batch 已跨 rank 规约的计数。原有损失标量仍报告均值。
+
 ## 开发一个沙盒任务
 
 优先在任务包实现 `build_task(row) -> TaskInput` 与 `decode_grade(evidence, options) -> float | Failure`。默认线性流程先启动声明的服务，再运行 Agent，最后评分。具名资源的放置、文件交接与释放分别声明。缺少可复用的宿主能力时，小幅扩展字段或原语，并同时验证同箱、分箱；执行顺序由任务动态决定时，在任务包覆写 `run_task`。公共层不按数据集、镜像或题型选分支。

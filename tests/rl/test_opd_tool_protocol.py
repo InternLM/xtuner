@@ -248,8 +248,14 @@ class TestToolDistillation:
             config.validate_trainer(trainer)
         task.agent_loop_config.audit_glm_tools = True
         config.validate_trainer(trainer)
+        adapter = DistillationTrainerAdapter(config)
+        _, _, metrics = run_loss("audit")
+        summary = adapter.metric_scalars([metrics, metrics])
+        assert summary["distillation/reduced_tool_audited_tokens"] == 10
+        assert summary["distillation/reduced_tool_teacher_error_tokens"] == 4
+        assert summary["distillation/reduced_topk_opd_loss"] == metrics["reduced_topk_opd_loss"]
         with pytest.raises(ValueError, match="training sequence"):
-            DistillationTrainerAdapter(config).rollout_teacher_targets(segments[0], shifted_labels=[OPEN, AGENT])
+            adapter.rollout_teacher_targets(segments[0], shifted_labels=[OPEN, AGENT])
 
     @pytest.mark.parametrize("chunk", [False, True])
     def test_audit_only(self, chunk):

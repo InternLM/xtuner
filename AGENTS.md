@@ -40,6 +40,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 训练任务用 `TrialAgentLoopConfig.audit_glm_tools` 导出逐轮证据，直接蒸馏用 `DistillationLossConfig.tool_protocol_mode="audit"` 汇总。保持默认关闭，遵守 [Trial 导出约定](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#glm-工具调用审计)。改动时运行 `pytest tests/rl/test_opd_tool_protocol.py --durations=0`。
 
+`distillation/reduced_tool_*` 按 token 总数汇总，保持各 mini-batch 的计数可加。
+
 ## GRPO 损失归约
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。

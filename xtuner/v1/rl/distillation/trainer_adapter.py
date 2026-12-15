@@ -193,6 +193,9 @@ class DistillationTrainerAdapter:
 
         scalars: dict[str, float] = {}
         for key, values in metric_values.items():
+            if key.startswith("reduced_tool_"):
+                scalars[f"distillation/{key}"] = sum(values)
+                continue
             if "opd" not in key and "distillation" not in key:
                 continue
             value = sum(values) / len(values)
