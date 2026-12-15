@@ -44,6 +44,7 @@ from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41Visi
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, ImageEmbeddings
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, compressed_token_map
 from xtuner.v1.utils.compile import is_compiled_function
+from xtuner.v1.utils.test_utils import init_data_mesh
 
 from .test_deepseek_v41_reference_parity import (
     ENGRAM_TEXT,
@@ -60,6 +61,11 @@ from .test_deepseek_v41_reference_parity import (
     tiny_xtuner_config,
 )
 from .test_deepseek_v41_sequence_parallel import (
+    GPU_GRADIENT_ABSOLUTE,
+    GPU_GRADIENT_COSINE,
+    GPU_GRADIENT_NORM_FLOOR,
+    GPU_GRADIENT_RELATIVE,
+    GPU_LOSS_RTOL,
     LOGITS_ATOL,
     LOGITS_RTOL,
     LOSS_ATOL,
@@ -844,13 +850,39 @@ def averaged_gradients(model, world_size):
     return gradients
 
 
+# The rows of the comparison with sequence parallelism: their documents, and the padding of the row.
+# The third has more images than any group of the comparison has ranks, the last one none.
+SEQUENCE_PARALLEL_ROWS = (
+    ([WITH_TWO_IMAGES], 0),
+    (
+        [
+            [("text", 2), ("image", *GRIDS[1])],
+            [("text", 3), ("image", *GRIDS[0]), ("text", 1)],
+            [("text", 5), ("text", 2)],
+        ],
+        3,
+    ),
+    (
+        [
+            [("text", 2), ("image", *GRIDS[1]), ("text", 1), ("image", 1, 1), ("text", 2)],
+            [("text", 3), ("image", *GRIDS[0])],
+            [("text", 1), ("image", 2, 3), ("text", 1), ("image", 1, 2), ("image", 3, 3)],
+        ],
+        0,
+    ),
+    ([[("text", 6)], [("text", 4), ("text", 5)]], 2),
+)
+
+
 # The text backbones of the comparison: the tiny one without Engram, and the tiny one with Engram,
-# where a stretch's image span has to end the n-grams as it does on the whole row.
+# where a stretch's image span has to end the n-grams as it does on the whole row. The one with
+# Engram takes the rows with images.
 SEQUENCE_PARALLEL_BACKBONES = {"without Engram": False, "with Engram": True}
 
 
 def _run_on_cpu(rank, world_size, store, output, with_engram=False):
-    """One process: the whole row with its images, then its stretch with sequence parallelism."""
+    """One process: the whole row with its images, then its stretch with sequence parallelism, the
+    images shared over the ranks and every rank encoding all of them."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=world_size, timeout=timedelta(seconds=300)
@@ -861,58 +893,98 @@ def _run_on_cpu(rank, world_size, store, output, with_engram=False):
         text = engram_text_config(vision_enabled=True) if with_engram else None
         baseline_model, sp_model = build(vision_language_config(text)), build(vision_language_config(text))
         sp_model.load_state_dict(baseline_model.state_dict())
+        # The vision config turns the sharing of the images off: every rank encodes all of them.
+        whole_model = build(vision_language_config(text, shard_images_over_sequence_parallel=False))
+        whole_model.load_state_dict(baseline_model.state_dict())
         baseline_model.train()
         sp_model.train()
-        rows = (
-            ([WITH_TWO_IMAGES], 0),
-            (
-                [
-                    [("text", 2), ("image", *GRIDS[1])],
-                    [("text", 3), ("image", *GRIDS[0]), ("text", 1)],
-                    [("text", 5), ("text", 2)],
-                ],
-                3,
-            ),
-        )
+        whole_model.train()
+        rows = SEQUENCE_PARALLEL_ROWS if not with_engram else SEQUENCE_PARALLEL_ROWS[:-1]
         for documents, padding in rows:
             context = image_row(documents, with_engram=with_engram, seed=5, padding=padding)
             real = context.mask[0]
             labels = torch.where(real[1:] & real[:-1], context.input_ids[0, 1:], -100)
             labels = torch.cat((labels, torch.full((1,), -100, dtype=torch.long)))
             data = {"seq_ctx": context, "shifted_labels": labels.view(1, -1)}
-            # Every rank holds the patches of the whole row; they are leaves on both sides.
-            patches_of = [context.pixel_values.clone().requires_grad_() for _ in range(2)]
+            # Every rank holds the patches of the whole row; they are leaves on every side.
+            patches_of = (
+                [context.pixel_values.clone().requires_grad_() for _ in range(3)]
+                if context.pixel_values is not None
+                else [None] * 3
+            )
             with torch_moe_path():
                 data["seq_ctx"] = context.copy(pixel_values=patches_of[0])
                 loss_ctx = baseline_model.build_loss_ctx_batch([data], sp_mesh=None)[0]
                 baseline_output = baseline_model(seq_ctx=data["seq_ctx"], loss_ctx=loss_ctx)
                 baseline_output["loss"].backward()
-                data["seq_ctx"] = context.copy(pixel_values=patches_of[1])
-                loss_ctx = sp_model.build_loss_ctx_batch([data], sp_mesh=sp_mesh)[0]
-                sp_output = sp_model(seq_ctx=data["seq_ctx"].split(sp_mesh), loss_ctx=loss_ctx)
-                sp_output["loss"].backward()
+                outputs = []
+                # The patches the tower of a model reads in its forward: what tells that the sharing
+                # was taken, since both ways give the same numbers.
+                read = {}
+                for model, pixels in ((sp_model, patches_of[1]), (whole_model, patches_of[2])):
+                    data["seq_ctx"] = context.copy(pixel_values=pixels)
+                    loss_ctx = model.build_loss_ctx_batch([data], sp_mesh=sp_mesh)[0]
+                    align, read[id(model)] = model._align, []
+                    seen = read[id(model)]
+
+                    def counting(pixel_values, image_grid_thw, _align=align, _seen=seen):
+                        # The patches the tower reads, and whether they are the one empty patch that a
+                        # rank without an image runs it on.
+                        _seen.append((pixel_values.shape[0], int(pixel_values.abs().sum()) == 0))
+                        return _align(pixel_values, image_grid_thw)
+
+                    model._align = counting
+                    try:
+                        stretched = model(seq_ctx=data["seq_ctx"].split(sp_mesh), loss_ctx=loss_ctx)
+                    finally:
+                        del model._align
+                    stretched["loss"].backward()
+                    outputs.append((model, stretched, pixels))
+            if context.pixel_values is not None:
+                # What tells the sharing apart from every rank encoding the whole row: not the numbers,
+                # which are the same, but the patches the tower reads. Under the sharing the ranks read
+                # each patch of the row once between them, and a rank reads fewer than the row holds.
+                whole = context.pixel_values.shape[0]
+                for name, model in (
+                    ("the ranks share the images", sp_model),
+                    ("every rank encodes every image", whole_model),
+                ):
+                    patches, empty = read[id(model)][0]
+                    # A rank without an image runs the tower on one empty patch: it reads none. It is
+                    # told by its content, not by its length: a rank may read one real patch.
+                    counts = [torch.tensor(0) for _ in range(world_size)]
+                    dist.all_gather(counts, torch.tensor(0 if empty else patches), group=sp_mesh.get_group())
+                    counts = [int(count) for count in counts]
+                    if name == "the ranks share the images":
+                        assert sum(counts) == whole and max(counts) < whole, (counts, whole)
+                    else:
+                        assert counts == [whole] * world_size, (counts, whole)
             baseline_gradients = averaged_gradients(baseline_model, world_size)
-            sp_gradients = averaged_gradients(sp_model, world_size)
-            # The loss is the mean over the tokens of the whole row on both sides.
-            torch.testing.assert_close(sp_output["loss"], baseline_output["loss"], rtol=LOSS_RTOL, atol=LOSS_ATOL)
-            # Every real token's logits, from the stretch of the rank that holds it.
-            logits = [torch.empty_like(sp_output["logits"]) for _ in range(world_size)]
-            dist.all_gather(logits, sp_output["logits"].contiguous(), group=sp_mesh.get_group())
-            sp_logits = torch.cat(logits, dim=0)[: context.input_ids.shape[-1]]
-            torch.testing.assert_close(
-                sp_logits[real], baseline_output["logits"][real], rtol=LOGITS_RTOL, atol=LOGITS_ATOL
-            )
-            assert sp_gradients.keys() == baseline_gradients.keys()
-            for name, expected in baseline_gradients.items():
-                _compare(name, sp_gradients[name], expected)
-            pixel_gradients = []
-            for pixels in patches_of:
-                gradient = pixels.grad.detach().float().clone()
-                dist.all_reduce(gradient)
-                pixel_gradients.append(gradient / world_size)
-            _compare("patches", pixel_gradients[1], pixel_gradients[0])
+            for name, (model, stretched, pixels) in zip(
+                ("the ranks share the images", "every rank encodes every image"), outputs, strict=True
+            ):
+                # The loss is the mean over the tokens of the whole row on every side.
+                torch.testing.assert_close(stretched["loss"], baseline_output["loss"], rtol=LOSS_RTOL, atol=LOSS_ATOL)
+                # Every real token's logits, from the stretch of the rank that holds it.
+                logits = [torch.empty_like(stretched["logits"]) for _ in range(world_size)]
+                dist.all_gather(logits, stretched["logits"].contiguous(), group=sp_mesh.get_group())
+                sp_logits = torch.cat(logits, dim=0)[: context.input_ids.shape[-1]]
+                torch.testing.assert_close(
+                    sp_logits[real], baseline_output["logits"][real], rtol=LOGITS_RTOL, atol=LOGITS_ATOL
+                )
+                gradients = averaged_gradients(model, world_size)
+                assert gradients.keys() == baseline_gradients.keys()
+                for parameter, expected in baseline_gradients.items():
+                    _compare(f"{name}: {parameter}", gradients[parameter], expected)
+                if pixels is not None:
+                    # A rank whose run holds no image leaves the patches without a gradient.
+                    gradient = (
+                        torch.zeros_like(pixels) if pixels.grad is None else pixels.grad.detach().float().clone()
+                    )
+                    dist.all_reduce(gradient)
+                    _compare(f"{name}: the patches", gradient / world_size, patches_of[0].grad)
+                model.zero_grad(set_to_none=True)
             baseline_model.zero_grad(set_to_none=True)
-            sp_model.zero_grad(set_to_none=True)
         dist.barrier()
         if rank == 0:
             Path(output).write_text("ok")
@@ -942,9 +1014,12 @@ def test_a_row_with_images_under_sequence_parallelism_matches_the_whole_row(tmp_
     """Stretches of a row with images give the loss, the logits and the
     gradients of the whole row, the vision side included.
 
-    The limits are those of the text-only comparison. Every rank encodes the images of the whole row and reads what the
-    tokens of its own stretch take; the gradients are averaged over the ranks. The backbone is the tiny one without
-    Engram, then the tiny one with Engram.
+    The limits are those of the text-only comparison. Every rank of a sequence-parallel group holds the images of the
+    whole row and reads what the tokens of its own stretch take. Each rank encodes one run of the images and the ranks
+    exchange what they made, or every rank encodes all of them when the vision config turns the sharing off; both ways
+    run next to each other, on rows with fewer images than ranks and with more, and without any on the backbone without
+    Engram. The gradients are averaged over the ranks. The backbone is the tiny one without Engram, then the tiny one
+    with Engram, which takes the rows with images.
     """
     for world_size in (2, 4):
         store, output = tmp_path / f"store{world_size}", tmp_path / f"output{world_size}"
@@ -1071,3 +1146,69 @@ class TestTheModelOnGpus(DeterministicDDPTestCase):
                 assert float(size) > 0, name
         gradient = local_shard(model.language_model.embed_tokens.weight.grad)
         assert gradient is not None and torch.isfinite(gradient).all() and float(gradient.abs().sum()) > 0
+
+    @staticmethod
+    def _difference(actual, expected):
+        """The size of the difference of two tensors, the size of the expected
+        one, and the cosine between them."""
+        actual, expected = actual.flatten().float(), expected.flatten().float()
+        norm = float(expected.norm())
+        cosine = float(F.cosine_similarity(actual, expected, dim=0)) if norm > 0 else 1.0
+        return float((actual - expected).norm()), norm, cosine
+
+    def test_stretches_of_a_row_with_images_match_the_whole_row(self):
+        """Under sequence parallelism every rank encodes one run of the images of a row and the ranks
+        exchange what they made: the loss and the gradients of the vision side are those of the whole
+        row, held to the limits of the text-only comparison on the GPUs."""
+        self.create_pg("cuda")
+        world_size = dist.get_world_size()
+        sp_mesh = init_data_mesh("cuda", world_size)["sp"]
+        torch.manual_seed(0)
+        baseline_model, sp_model = gpu_model(world_size), gpu_model(world_size)
+        sp_model.load_state_dict(baseline_model.state_dict())
+        documents = [
+            [("text", 2), ("image", *GRIDS[1]), ("text", 1), ("image", 1, 1)],
+            [("text", 3), ("image", *GRIDS[0])],
+        ]
+        context = image_row(documents, seed=5).to("cuda")
+        # The patches the vision side of this rank reads under sequence parallelism; the empty patch
+        # counts as none.
+        encoded = []
+        align = sp_model._align
+
+        def recording(patches, grid):
+            encoded.append(0 if not patches.abs().sum() else patches.shape[0])
+            return align(patches, grid)
+
+        sp_model._align = recording
+        data = {"seq_ctx": context, "shifted_labels": next_token_labels(context)}
+        loss_ctx = baseline_model.build_loss_ctx_batch([data], sp_mesh=None)[0]
+        baseline = baseline_model(seq_ctx=context, loss_ctx=loss_ctx)
+        baseline["loss"].backward()
+        loss_ctx = sp_model.build_loss_ctx_batch([data], sp_mesh=sp_mesh)[0]
+        stretched = sp_model(seq_ctx=context.split(sp_mesh), loss_ctx=loss_ctx)
+        assert torch.isfinite(stretched["loss"])
+        torch.testing.assert_close(stretched["loss"], baseline["loss"], rtol=GPU_LOSS_RTOL, atol=0)
+        stretched["loss"].backward()
+        # Every image is read once, by the rank whose run holds it: no rank reads them all.
+        read = torch.tensor(encoded, dtype=torch.long, device="cuda")
+        reads = [torch.zeros_like(read) for _ in range(world_size)]
+        dist.all_gather(reads, read)
+        patches = [GRIDS[1][0] * GRIDS[1][1], 1, GRIDS[0][0] * GRIDS[0][1]]
+        assert len(encoded) == 1
+        assert sum(number for piece in reads for number in piece.tolist()) == sum(patches)
+        assert max(number for piece in reads for number in piece.tolist()) < sum(patches)
+        # What the trainer does before it clips.
+        baseline_model.scale_and_reduce_grad()
+        sp_model.scale_and_reduce_grad()
+        for part in VISION_PARTS:
+            expected = dict(getattr(baseline_model, part).named_parameters())
+            for name, parameter in getattr(sp_model, part).named_parameters():
+                mine, theirs = local_shard(parameter.grad), local_shard(expected[name].grad)
+                assert mine is not None and theirs is not None and torch.isfinite(mine).all(), name
+                difference, norm, cosine = self._difference(mine, theirs)
+                if norm >= GPU_GRADIENT_NORM_FLOOR:
+                    assert difference <= GPU_GRADIENT_RELATIVE * norm, f"{name}: {difference:.3e} of {norm:.3e}"
+                    assert cosine > GPU_GRADIENT_COSINE, f"{name}: cosine {cosine:.6f}"
+                else:
+                    assert difference <= GPU_GRADIENT_ABSOLUTE, f"{name}: differs by {difference:.3e}"

@@ -1151,15 +1151,37 @@ wherever its parameters are, on every rank alike.
 
 ### 9.4 Sequence parallelism
 
-Under `SP_SIZE` every rank holds the images of the whole row and encodes all
-of them, so that the ranks run the same collectives in the same order, and
-reads what the tokens of its own stretch take: the image tokens of a stretch
-are the same tokens as in the whole row, at the same positions, so a token
-takes its feature by its index in the whole row. This is the behaviour of
-AutoModel with its frame sharding off; the gradients averaged over the ranks
-are those of the whole row. `SequenceContext.raw_mm_token_type_ids` carries the
-types of the whole padded row to every rank. Sharding the patches over the
-ranks is not done: a rank encodes every image of the pack.
+Under `SP_SIZE` every rank holds the images of the whole row and reads what the
+tokens of its own stretch take: the image tokens of a stretch are the same
+tokens as in the whole row, at the same positions, so a token takes its feature
+by its index in the whole row, whoever made it. `SequenceContext.raw_mm_token_type_ids`
+carries the types of the whole padded row to every rank.
+
+**The ranks share the images.** They are cut into one run of neighbouring
+images per rank of the sequence-parallel group, the run with the most patches
+as light as a cut into neighbouring runs can leave it (`vision_utils.image_shards`:
+a binary search over the capacity of a run, the least under which the images
+fit into the runs). Every rank runs the tower and the aligner on its run alone,
+a rank without an image on an empty patch, so that the ranks run the
+collectives of the vision side in the same order. The ranks all-gather their
+features, padded to the same number of tokens, and cut the real parts out one
+after the other, in the order of the ranks: those are the features of the whole
+row (`_GatherImages`). `SequenceContext` leaves the patches on the CPU; a rank
+moves its run to the GPU inside the tower.
+
+The gradients are those of the whole row. The loss of a rank reads the features
+of every run, so the backward of the gather reduce-scatters their gradient
+with a sum, in float32: a rank gets what the loss of every rank contributed to
+the tokens of its own run. FSDP then averages the gradients of the parameters
+over the ranks as it does for any parameter, and the ranks' backward through
+their own images, summed, is the backward of the whole row through all of them.
+What differs from a rank encoding every image is the order of the additions in
+the matrix products, which run over fewer patches.
+
+`shard_images_over_sequence_parallel` on the vision config turns the sharing
+off: every rank then encodes all the images of the row, which is the behaviour
+of AutoModel with its frame sharding off. A row without images runs an empty
+patch through the vision side on every rank, under both settings.
 
 ### 9.5 Against the references
 
@@ -1189,9 +1211,10 @@ and the difference over the floor below it. The two vision sides give the same
 features bit for bit on these rows.
 
 A row without images gives the logits of the text-only backbone bit for bit,
-with the same weights. Two and four interpreters over gloo give the loss, the
+with the same weights. Two and four interpreters over gloo gave the loss, the
 logits and the gradients of the whole row with its images, within the limits of
-§3.13.
+§3.13, with every rank encoding every image (2026-12-12, before the sharing of
+§9.4 existed).
 
 **A pitfall.** `e_score_correction_bias_vl` is a buffer that comes from the
 checkpoint, and `MoE.init_weights` zeroed the bias of the text only. From
@@ -1267,31 +1290,41 @@ against 15.1 to 15.9 s with the blocks eager).
   cache and of the runtime, the truncation, the packs.
 - `tests/model/test_deepseek_v41_vision.py`: the rotary embedding, the images
   of a pack, the merge of the aligner and the delimiters it gives out, the
-  initialization under the wrapper of the recomputation, the fp32 declaration
-  of the norm weights, the names, the loading, and the released weights
-  (opt-in, `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`). On a GPU (`gpu` mark), the flash
+  token count of the merge, the cut of the images into runs for the sequence
+  parallel ranks (neighbouring, every image once, the largest run as light as
+  a search through every cut makes it), the initialization under the wrapper
+  of the recomputation, the fp32 declaration of the norm weights, the names,
+  the loading, and the released weights (opt-in,
+  `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`). On a GPU (`gpu` mark), the flash
   attention against the eager one in bfloat16. On GPUs (`gpu` mark), that a
   norm reads its float32 master under FSDP in bfloat16 and that the loss
   reaches the norm weights through the recomputed blocks.
 - `tests/model/test_deepseek_v41_vision_language.py`: what an image span
   becomes, the router bias, the checkpoint, the whole model against AutoModel
-  (`XTUNER_TEST_AUTOMODEL_DIR`), and the row under sequence parallelism. The
+  (`XTUNER_TEST_AUTOMODEL_DIR`), and the row under sequence parallelism, with
+  the images shared over the ranks and with every rank encoding all of them,
+  on rows with fewer images than ranks, with more, and without any. The
   blocks of the tower stay eager for the whole module (§9.5). On eight GPUs
-  (`gpu` mark), a backward pass with images on half the ranks.
+  (`gpu` mark), a backward pass with images on half the ranks, and the
+  stretches of a row with images against the whole row under the sharing.
 
 ### 9.7 Not done
-- Sequence parallelism with images on the GPUs. The CPU comparison passes; on
-  eight GPUs in BF16 under FSDP and expert parallelism, with the limits of
-  §3.13 and the trainer's reduction of the gradients after the backward pass, a
-  row of one document with two images gives the loss, the logits and every
-  gradient of the whole row, and so do rows of text; a row of three documents
-  with two images misses the cosine limit on one mHC coefficient tensor
-  (`layers.2.hc_ffn_fn`, 0.99987 where 0.9999 is asked, a difference of 1.6 %
-  of its norm, whose size 1.1e-3 is just over the floor), and on one rank of
-  the eight on the first matrix of the aligner (`multi_modal_projector.w1.weight`,
-  0.99985). The loss and the logits of that row pass. A float32 gradient
-  reduction changes neither. The mechanism is not located, and the comparison
-  is not a test of the repository until it is.
+- The sharing of the images on the GPUs. Its comparison with the whole row
+  (`test_stretches_of_a_row_with_images_match_the_whole_row`) had not been run
+  when this was written (2026-12-15), and its limits are those of §3.13,
+  settled on the text backbone; nor is the gain in time measured on the
+  released weights. Before the sharing existed, with every rank encoding every
+  image, on eight GPUs in BF16 under FSDP and expert parallelism, with the
+  limits of §3.13 and the trainer's reduction of the gradients after the
+  backward pass, a row of one document with two images gave the loss, the
+  logits and every gradient of the whole row, and so did rows of text; a row of
+  three documents with two images missed the cosine limit on one mHC coefficient
+  tensor (`layers.2.hc_ffn_fn`, 0.99987 where 0.9999 is asked, a difference of
+  1.6 % of its norm, whose size 1.1e-3 is just over the floor), and on one rank
+  of the eight on the first matrix of the aligner
+  (`multi_modal_projector.w1.weight`, 0.99985). The loss and the logits of that
+  row passed. A float32 gradient reduction changed neither. The mechanism is
+  not located.
 - Saving the vision-language model in HuggingFace format on the node: the save
   of the text backbone ran out of memory there, asking for one buffer of 183
   GiB. Which tensors it gathers that way was not looked into; the example saves

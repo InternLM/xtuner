@@ -39,7 +39,7 @@ from xtuner.v1.model.compose.deepseek_v41.modeling_vision import (
     apply_vision_rotary,
     vision_cos_sin,
 )
-from xtuner.v1.model.compose.deepseek_v41.vision_utils import check_image_grid
+from xtuner.v1.model.compose.deepseek_v41.vision_utils import check_image_grid, image_shards, merged_tokens
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
 
 
@@ -244,6 +244,14 @@ class TestVisionConfig:
         with pytest.raises(ValueError, match="Not a DeepSeek-V4.1 checkpoint"):
             DeepseekV41AlignerConfig.from_hf(tmp_path)
 
+    def test_the_images_are_shared_over_the_sequence_parallel_ranks_unless_turned_off(self, tmp_path):
+        assert DeepseekV41VisionConfig().shard_images_over_sequence_parallel
+        off = DeepseekV41VisionConfig(shard_images_over_sequence_parallel=False)
+        assert off.shard_images_over_sequence_parallel is False
+        # A checkpoint says nothing about it: its config keeps the default.
+        directory, _ = write_vision_checkpoint(tmp_path / "checkpoint", VISION, TEXT_HIDDEN)
+        assert DeepseekV41VisionConfig.from_hf(directory).shard_images_over_sequence_parallel
+
 
 class TestVisionRotary:
     def test_the_table_grows_with_the_row_then_with_the_column(self):
@@ -312,6 +320,89 @@ class TestImageGrid:
             check_image_grid(36, grid_thw((5, 7)))
         with pytest.raises(ValueError, match="images, 3"):
             check_image_grid(4, torch.tensor([[1, 2, 2, 1]]))
+
+
+def patches_of(grids):
+    return [height * width for height, width in grids]
+
+
+# Fifteen images of very different sizes: cut into eight runs, the image of 72 patches sits alone.
+UNEVEN_GRIDS = ((3, 7), (3, 6), (4, 9), (1, 6), (7, 7), (1, 4), (2, 6))
+UNEVEN_GRIDS += ((3, 8), (9, 2), (9, 2), (8, 9), (6, 8), (1, 3), (9, 3), (8, 4))
+
+
+def lightest_largest_run(patches, runs):
+    """The fewest patches the largest of ``runs`` neighbouring runs can hold,
+    found by trying every cut."""
+    if runs == 1:
+        return sum(patches)
+    largest = float("inf")
+    for cut in range(1, len(patches) - runs + 2):
+        largest = min(largest, max(sum(patches[:cut]), lightest_largest_run(patches[cut:], runs - 1)))
+    return largest
+
+
+class TestImageShards:
+    """How the images of a pack are cut into one run per rank of a sequence-
+    parallel group."""
+
+    @pytest.mark.parametrize(
+        "grids, runs, expected",
+        [
+            (((5, 7), (4, 4)), 1, [(0, 2)]),
+            (((5, 7), (4, 4)), 2, [(0, 1), (1, 2)]),
+            # Fewer images than runs: the last runs stay empty.
+            (((5, 7), (4, 4)), 4, [(0, 1), (1, 2), (2, 2), (2, 2)]),
+            (((1, 1), (1, 1), (100, 1)), 4, [(0, 1), (1, 2), (2, 3), (3, 3)]),
+            (((2, 3),) * 75, 8, [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50), (50, 60), (60, 70), (70, 75)]),
+            # An image with more patches than its share sits alone in its run.
+            (UNEVEN_GRIDS, 8, [(0, 2), (2, 4), (4, 7), (7, 10), (10, 11), (11, 13), (13, 14), (14, 15)]),
+        ],
+    )
+    def test_the_runs_are_neighbouring_images_whose_largest_is_as_light_as_it_can_be(self, grids, runs, expected):
+        shards = image_shards(list(grids), runs)
+        assert shards == expected
+        assert shards[0][0] == 0 and shards[-1][1] == len(grids)
+        assert all(before[1] == after[0] for before, after in zip(shards, shards[1:]))
+        patches = patches_of(grids)
+        largest = max(sum(patches[first:last]) for first, last in shards)
+        assert largest == lightest_largest_run(patches, min(len(grids), runs))
+
+    def test_a_pack_without_images_leaves_every_run_empty(self):
+        assert image_shards([], 3) == [(0, 0)] * 3
+
+    def test_no_run_is_refused(self):
+        with pytest.raises(ValueError, match="at least one run"):
+            image_shards([(1, 1)], 0)
+
+    def test_every_run_takes_an_image_and_the_largest_stays_as_light_as_it_can_be(self):
+        generator = torch.Generator().manual_seed(0)
+
+        def draw(low, high):
+            return int(torch.randint(low, high, (1,), generator=generator))
+
+        for _ in range(300):
+            grids = [(draw(1, 13), draw(1, 13)) for _ in range(draw(1, 11))]
+            runs = draw(1, 5)
+            shards = image_shards(grids, runs)
+            assert len(shards) == runs and shards[0][0] == 0 and shards[-1][1] == len(grids)
+            assert all(before[1] == after[0] for before, after in zip(shards, shards[1:]))
+            sizes = [last - first for first, last in shards]
+            # While the images last every run takes one; the runs beyond them stay empty.
+            used = min(len(grids), runs)
+            assert all(size >= 1 for size in sizes[:used]) and sum(sizes) == len(grids)
+            patches = patches_of(grids)
+            largest = max(sum(patches[first:last]) for first, last in shards)
+            assert largest == lightest_largest_run(patches, used)
+
+    @pytest.mark.parametrize("ratio", [1, 2, 3, 4])
+    def test_the_merged_tokens_are_what_the_merge_makes(self, ratio):
+        generator = torch.Generator().manual_seed(0)
+        for _ in range(30):
+            height, width = (int(number) for number in torch.randint(1, 13, (2,), generator=generator))
+            features = torch.randn(height * width, 3, generator=generator)
+            assert _merge_image(features, height, width, ratio).shape[0] == merged_tokens([(height, width)], ratio)[0]
+        assert merged_tokens(GRIDS, 2) == [3 * 4, 2 * 2]
 
 
 class TestVisionTower:
