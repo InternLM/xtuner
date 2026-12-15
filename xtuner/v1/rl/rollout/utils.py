@@ -28,6 +28,33 @@ __all__ = [
 ]
 
 
+async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
+    """Claim once. Only a subsequent request may look up a replacement directory."""
+    store = client._lmdeploy_actor
+    if store is None:
+        store = ray.get_actor("shared_store", namespace="lmdeploy")
+        client._lmdeploy_actor = store
+
+    try:
+        # Select the protocol before claiming: both operations consume the key.
+        if not hasattr(store, "take_ref"):
+            return await store.get.remote(key)
+        ref, rows = await store.take_ref.remote(key)
+    except ray.exceptions.ActorDiedError:
+        # A late failure must not invalidate a newer handle.
+        if client._lmdeploy_actor is store:
+            client._lmdeploy_actor = None
+        raise
+
+    # The claim succeeded. Owner failures must not invalidate the directory.
+    routes = np.asarray(await ref)
+    if not 0 <= rows <= len(routes):
+        raise ValueError(
+            f"Invalid routed expert row count: rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}"
+        )
+    return routes[:rows]
+
+
 def format_response_body_preview(response: Any, limit: int = 512) -> str:
     try:
         body = response.text
