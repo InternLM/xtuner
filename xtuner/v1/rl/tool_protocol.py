@@ -18,7 +18,7 @@ class ToolTurn:
     @classmethod
     def from_tools(cls, start: int, end: int, request_id: str, tools: list, truncated: bool) -> "ToolTurn":
         """Retain only unambiguous, unconditional top-level requirements."""
-        required = {}
+        required: dict[str, frozenset[str]] = {}
         seen = set()
         for tool in tools:
             if not isinstance(tool, dict):
