@@ -217,6 +217,7 @@ class WorkerLogItem(TypedDict):
     rollout_entropy: NotRequired[float]
     mismatch_metrics: NotRequired[dict[str, float]]
     rollout_is_metrics: NotRequired[dict[str, float]]
+    staleness_metrics: NotRequired[dict[str, float]]
     train_metrics: list[WorkerTrainLogItem]
     sft_train_metrics: NotRequired[dict[str, float]]
     packing_conversion_time_s: NotRequired[float]
@@ -354,6 +355,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             pack_max_length=self.config.pack_max_length,
             model_cfg=self.config.model_cfg,
             teacher_loss_keys=self.actor.teacher_loss_keys(),
+            collect_staleness=getattr(self.actor.loss_cfg.rollout_is, "staleness_max", None) is not None,
             distillation_config=self.config.distillation_config,
         )
 

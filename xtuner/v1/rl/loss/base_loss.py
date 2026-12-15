@@ -263,7 +263,7 @@ class BaseRLLossContext(CELossContext):
                 setattr(kwargs, field, value.to(device))
 
     def compute_rollout_is(
-        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor
+        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor, **diagnostic_args
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         shifted_labels = self.loss_kwargs.shifted_labels
         rollout_logprobs = self.loss_kwargs.rollout_logprobs
@@ -287,6 +287,7 @@ class BaseRLLossContext(CELossContext):
                 rollout_log_prob=rollout_logprobs,
                 num_tokens=num_tokens,
                 response_mask=mask,
+                **diagnostic_args,
             )
         )
         if sp_mesh and sp_mesh.size() > 1:
