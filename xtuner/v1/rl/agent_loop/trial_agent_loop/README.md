@@ -28,6 +28,8 @@ result = await trial_cfg.build(ctx).run()
 
 ## GLM 工具调用审计
 
+要屏蔽学生实际生成的错误，设置 `tool_protocol_mode="student_mask"`。命中位置由 `reduced_tool_student_error_tokens` 计数，即使教师可以纠错也会屏蔽。其他位置的权重及全局有效 token 分母保持不变。`reduced_topk_opd_loss` 记录干预后的损失，KL 指标保留干预前的值。
+
 训练任务设 `TrialAgentLoopConfig(audit_glm_tools=True, ...)`，蒸馏配置设 `DistillationLossConfig(tool_protocol_mode="audit", ...)`。两项默认分别为 `False` 和 `"off"`。仅支持直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。混训时只在目标任务开启导出。
 
 `export_session` 在共享前缀去重后导出有监督的回复区间与当轮工具要求。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。跳过思考内容、正文后的示例、不明确的工具声明及条件要求。仅处理独立 GLM 控制符。

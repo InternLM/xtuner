@@ -10,6 +10,7 @@ TestToolEvidence
 TestToolDistillation
     test_training_alignment
     test_audit_only
+    test_student_mask
     test_reject_misalignment
 """
 
@@ -267,6 +268,18 @@ class TestToolDistillation:
         assert metrics["reduced_tool_teacher_error_tokens"] == 2
         assert metrics["reduced_tool_forbidden_close_positions"] == 4
         assert metrics["reduced_tool_audited_tokens"] == 5
+
+    @pytest.mark.parametrize("chunk", [False, True])
+    def test_student_mask(self, chunk):
+        """学生出错的区间清零，保留教师单独偏好非法动作的位置及原规约分母。"""
+        baseline, original, _ = run_loss("off", chunk)
+        loss, grad, metrics = run_loss("student_mask", chunk)
+        assert original[[0, 4]].abs().sum(dim=-1).gt(0).all()
+        assert grad[[0, 3, 4]].eq(0).all()
+        assert torch.equal(grad[[1, 2, 5]], original[[1, 2, 5]])
+        assert 0 < loss < baseline
+        assert metrics["reduced_topk_opd_loss"] == pytest.approx(loss.item())
+        assert metrics["reduced_tool_student_error_tokens"] == 2
 
     def test_reject_misalignment(self):
         """非直接蒸馏配方不能误开规则。"""
