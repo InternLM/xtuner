@@ -451,6 +451,9 @@ class Glm53VisionModel(BaseModel):
         sp_size = sequence_parallel_mesh.size() if sequence_parallel_mesh is not None else 1
         split_size: int | None = None
         embed_before_sp = _vision_embed_before_sp()
+        # Move grid metadata to CPU once so `max_seqlen` stays on CPU and avoids
+        # repeated per-layer FA3 `.item()` GPU->CPU syncs.
+        grid_thw = grid_thw.cpu()
 
         if embed_before_sp:
             # Full-sequence Conv3D before any SP split matches no-SP / AutoModel CP batch shape.
@@ -475,11 +478,11 @@ class Glm53VisionModel(BaseModel):
         # stays global because the all-to-all hands attention the whole sequence.
         position_ids = _get_vision_position_ids(grid_thw, self.spatial_merge_size)
         cu_seqlens = _get_vision_cu_seqlens(grid_thw)
-        # Kept as a tensor, never `int(...item())`: `flash_attn_varlen_func` v2 declares
-        # `max_seqlen_q` as a Tensor and rejects an int outright, and materializing it would also
-        # force a device sync. This mirrors every other XTuner attention call site, which passes
-        # `SequenceContext.max_length_q` (a CPU tensor) straight through.
+        # Kept as a CPU tensor, never `int(...item())` and never CUDA: `flash_attn_varlen_func` v2
+        # declares `max_seqlen_q` as a Tensor, and FA3 calls `.item()` per layer which would force
+        # repeated GPU->CPU syncs if `max_seqlen` lived on CUDA. This mirrors `SequenceContext.max_length_q`.
         max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        cu_seqlens = cu_seqlens.to(hidden_states.device)
 
         cos, sin = self.rotary_pos_emb(position_ids.to(hidden_states.device))
         if sp_size > 1:

@@ -322,7 +322,20 @@ class TestGlm53VisionProductionAttention:
         pixel_values = torch.randn(20, patch_dim, device="cuda", dtype=torch.bfloat16)
 
         eager_out = eager_vision(pixel_values, grid_thw)
-        flash_out = flash_vision(pixel_values, grid_thw)
+        observed: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        handle = flash_vision.blocks[0].register_forward_pre_hook(
+            lambda _m, args: observed.append((args[0], args[1], args[2], args[3][0]))
+        )
+        try:
+            flash_out = flash_vision(pixel_values, grid_thw)
+        finally:
+            handle.remove()
+        assert len(observed) == 1
+        block_hidden, block_cu_seqlens, block_max_seqlen, block_cos = observed[0]
+        assert block_max_seqlen.device.type == "cpu"
+        assert int(block_max_seqlen.item()) == 16
+        assert block_cu_seqlens.device == block_hidden.device
+        assert block_cos.device == block_hidden.device
         torch.testing.assert_close(flash_out, eager_out, rtol=2e-2, atol=2e-2)
 
     @pytest.mark.gpu
