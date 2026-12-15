@@ -36,8 +36,6 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
         return False
 
 
-
-
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
     """Forward supported SSM options and warn about ignored settings."""
     supported = {field.name for field in fields(engine_config_type) if field.init}

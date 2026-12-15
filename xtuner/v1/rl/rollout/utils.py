@@ -29,7 +29,10 @@ __all__ = [
 
 
 async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
-    """Claim once. Only a subsequent request may look up a replacement directory."""
+    """Claim once.
+
+    Only a subsequent request may look up a replacement directory.
+    """
     store = client._lmdeploy_actor
     if store is None:
         store = ray.get_actor("shared_store", namespace="lmdeploy")
