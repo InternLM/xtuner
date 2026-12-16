@@ -3,6 +3,10 @@
 TestToolEvidence
     test_prefix_and_observation
     test_thinking_defaults_and_uncertainty
+    test_mixed_text_and_calls
+    test_incomplete_name
+    test_missing_name
+    test_uncertain_schema
     test_local_error_spans
     test_shared_turns
     test_partial_arguments
@@ -128,12 +132,58 @@ class TestToolEvidence:
     def test_thinking_defaults_and_uncertainty(self):
         """跳过思考示例、带默认值的参数和无法确认的工具定义。"""
         assert not inspect([THINK, OPEN, AGENT, CLOSE, END_THINK]).forbidden
-        assert not inspect([TEXT, OPEN, AGENT, CLOSE]).errors
         assert not inspect([OPEN, AGENT, CLOSE], tools=TOOLS + [TOOLS[0]]).forbidden
         assert not inspect([OPEN, FREE, CLOSE]).errors
         assert not inspect([OPEN, AGENT, CLOSE], tools=[]).forbidden
         assert not inspect([OPEN, AGENT, CLOSE], tools=TOOLS + [TOOLS[0]]).errors
         assert not inspect([OPEN, AGENT], truncated=True).errors
+
+    def test_mixed_text_and_calls(self):
+        """跳过思考内的示例，正文和调用间的文本不打断后续检测。"""
+        call = [OPEN, AGENT, CLOSE]
+        single = inspect([TEXT, *call])
+        assert single.errors == [(2, 5, "missing_required", "request")]
+        assert single.forbidden == [(4, 5)]
+        mixed = inspect([THINK, *call, END_THINK, TEXT, *call, *call, TEXT, *call])
+        assert mixed.errors == [(start, start + 3, "missing_required", "request") for start in (7, 10, 14)]
+        assert mixed.forbidden == [(9, 10), (12, 13), (16, 17)]
+
+    def test_incomplete_name(self):
+        """轮末按完整名称判断学生错误，教师闭合判断仍只看当前位置之前的前缀。"""
+        assert inspect([OPEN, AGENT]).errors == [(1, 3, "malformed_tool_call", "request")]
+        unknown = inspect([OPEN, AGENT, TEXT])
+        assert not unknown.errors
+        assert unknown.forbidden == [(3, 4)]
+        assert not inspect([OPEN, *([TEXT] * 65), CLOSE]).errors
+
+    def test_missing_name(self):
+        """空工具名带参数仍属结构错误，遇到下一块时恢复扫描。"""
+        pair = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
+        audit = inspect([OPEN, *pair, CLOSE, OPEN, OPEN, AGENT, CLOSE])
+        assert audit.errors == [
+            (1, 9, "malformed_tool_call", "request"),
+            (9, 10, "malformed_tool_call", "request"),
+            (10, 13, "missing_required", "request"),
+        ]
+        assert audit.forbidden == [(12, 13)]
+        assert inspect([OPEN, *pair]).errors == [(1, 8, "malformed_tool_call", "request")]
+        assert not inspect([OPEN, *pair], truncated=True).errors
+
+    @pytest.mark.parametrize("tools", [[TOOLS[1], TOOLS[1]], [{"name": "Write", "input_schema": {"oneOf": [{}, {}]}}]])
+    def test_uncertain_schema(self, tools):
+        """声明不唯一或约束有条件时跳过必填与禁止闭合判断，保留独立的结构和字段检查。"""
+        pair = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
+        audit = inspect(
+            [OPEN, WRITE, *pair, *pair, CLOSE, OPEN, WRITE, CLOSE, OPEN, WRITE, END_KEY, CLOSE], tools=tools
+        )
+        assert audit.errors == [
+            (9, 15, "duplicate_identical_value", "request"),
+            (19, 23, "malformed_tool_call", "request"),
+        ]
+        assert not audit.forbidden
+        assert not inspect([OPEN, AGENT, *pair, *pair, CLOSE], tools=tools).errors
+        truncated = inspect([OPEN, WRITE, *pair[:-1]], truncated=True, tools=tools)
+        assert truncated.errors == [(7, 8, "truncated_argument", "request")]
 
     def test_local_error_spans(self):
         """相同重复只标记后续参数，截断只标记未闭合值，保留后续调用。"""
@@ -156,6 +206,11 @@ class TestToolEvidence:
         assert inspect([OPEN, EDIT, *old, *new, CLOSE], tools=tools).errors == [(1, 16, "noop_edit", "request")]
         new[4] = CONTENT
         assert not inspect([OPEN, EDIT, *old, *new, CLOSE], tools=tools).errors
+        new[4] = TEXT
+        conditional = [{"name": "Edit", "input_schema": {"$ref": "#/$defs/Edit"}}]
+        audit = inspect([OPEN, EDIT, *old, *new, CLOSE], tools=conditional)
+        assert audit.errors == [(1, 16, "noop_edit", "request")]
+        assert not audit.forbidden
 
 
 def loss_config(mode, chunk=False):

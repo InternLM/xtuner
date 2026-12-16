@@ -5,6 +5,7 @@ from typing import Any
 
 
 _TAGS = ("<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")
+_MAX_NAME_TOKENS = 64
 
 
 @dataclass(frozen=True)
@@ -12,12 +13,13 @@ class ToolTurn:
     start: int
     end: int
     request_id: str
+    declared_tools: frozenset[str]
     required: dict[str, frozenset[str]]
     truncated: bool
 
     @classmethod
     def from_tools(cls, start: int, end: int, request_id: str, tools: list, truncated: bool) -> "ToolTurn":
-        """Retain only unambiguous, unconditional top-level requirements."""
+        """Keep declared names even when their requirements are ambiguous."""
         required: dict[str, frozenset[str]] = {}
         seen = set()
         for tool in tools:
@@ -42,7 +44,7 @@ class ToolTurn:
             if not all(isinstance(key, str) and isinstance(properties.get(key, {}), dict) for key in keys):
                 continue
             required[name] = frozenset(key for key in keys if "default" not in properties.get(key, {}))
-        return cls(start, end, request_id, required, truncated)
+        return cls(start, end, request_id, frozenset(seen), required, truncated)
 
 
 @dataclass
@@ -83,14 +85,13 @@ class GLMToolDetector:
             if not previous <= turn.start < turn.end <= len(ids):
                 raise ValueError("Tool turn outside the trace or overlapping another turn")
             previous = turn.end
-            if turn.required:
+            if turn.declared_tools:
                 audit.turns.append((turn.start, turn.end))
                 self._scan(ids, turn, audit)
         return audit
 
     def _scan(self, ids: list[int], turn: ToolTurn, audit: ToolAudit) -> None:
         thinking = turn.start > 0 and ids[turn.start - 1] == self.think
-        text_start = turn.start
         state = "outside"
         start = key_start = value_start = 0
         name = key = ""
@@ -102,31 +103,30 @@ class GLMToolDetector:
                     thinking = True
                 elif token == self.end_think:
                     thinking = False
-                    text_start = pos + 1
                 elif not thinking and token == self.open:
-                    if (
-                        pos > text_start
-                        and self.tokenizer.decode(ids[text_start:pos], skip_special_tokens=False).strip()
-                    ):
-                        return
                     start, state, name, fields = pos, "name", "", {}
                 continue
 
-            if state == "name" and pos - start <= 65:
-                name = self.tokenizer.decode(ids[start + 1 : pos], skip_special_tokens=False).strip()
-            if state == "name" and pos - start > 65:
-                state, name = "unknown", ""
-            known = name in turn.required
-            missing = known and not turn.required[name].issubset(fields)
-            if known and state != "malformed" and (missing or state in ("key", "before_value", "value")):
+            required = turn.required.get(name)
+            missing = required is not None and not required.issubset(fields)
+            if (
+                required is not None
+                and state != "malformed"
+                and (missing or state in ("key", "before_value", "value"))
+            ):
                 audit.forbid_close(pos)
 
-            if token == self.open:
-                if known:
+            if state == "name" and token not in self.tags:
+                if pos - start > _MAX_NAME_TOKENS:
+                    state = "outside"
+                else:
+                    name = self.tokenizer.decode(ids[start + 1 : pos + 1], skip_special_tokens=False).strip()
+            elif token == self.open:
+                if not name or name in turn.declared_tools:
                     audit.errors.append((start, pos, "malformed_tool_call", turn.request_id))
                 start, state, name, fields = pos, "name", "", {}
             elif token == self.close:
-                if known or (state == "name" and not name):
+                if not name or name in turn.declared_tools:
                     if not name or state not in ("name", "between"):
                         audit.errors.append((start, pos + 1, "malformed_tool_call", turn.request_id))
                     elif missing:
@@ -134,8 +134,7 @@ class GLMToolDetector:
                     else:
                         self._check_fields(ids, start, pos + 1, name, fields, turn.request_id, audit)
                 state = "outside"
-                text_start = pos + 1
-            elif token == self.key and state in ("name", "between"):
+            elif token == self.key and name and state in ("name", "between"):
                 key_start, state = pos, "key"
             elif token == self.end_key and state == "key":
                 key = self.tokenizer.decode(ids[key_start + 1 : pos], skip_special_tokens=False).strip()
@@ -148,7 +147,7 @@ class GLMToolDetector:
             elif token in self.tags:
                 state = "malformed"
 
-        if state != "outside" and name in turn.required:
+        if state != "outside" and (not name or name in turn.declared_tools):
             if not turn.truncated:
                 audit.errors.append((start, turn.end, "malformed_tool_call", turn.request_id))
             elif state == "value" and value_start < turn.end:
