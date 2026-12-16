@@ -104,6 +104,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
+    mask_truncated_turns: bool = True  # 默认将 finish_reason=="length" 的单轮标签掩码为 -100；依赖截断叶施加惩罚的场景（如 OverlongRLOO）可显式传 False。
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
     trial_cfg: TrialConfig
@@ -358,6 +359,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     ctx.session_id,
                     request_ids,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
+                    mask_truncated_turns=self.config.mask_truncated_turns,
                     require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
                     **({"include_tool_turns": True} if self.tool_detector is not None else {}),

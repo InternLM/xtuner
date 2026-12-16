@@ -609,17 +609,18 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                     assert ready.status == Status.COMPLETED, ready.error_msg
                     assert ready.reward == {"score": 0 if mode == "zero" else 1}
                     assert ready.response_model_steps == [0] * len(ready.response_ids)
-                    expected_count = 1 if mode == "context" else 2
-                    assert [label for label in ready.labels if label != -100] == [2] * expected_count
+                    expected_requests = 1 if mode == "context" else 2
+                    expected_supervised = 1 if mode in {"context", "length"} else 2
+                    assert [label for label in ready.labels if label != -100] == [2] * expected_supervised
                     assert [lp for lp, label in zip(ready.logprobs, ready.labels) if label != -100] == [
                         -0.25
-                    ] * expected_count
-                    assert ready.train_meta.supervised_tokens == expected_count
+                    ] * expected_supervised
+                    assert ready.train_meta.supervised_tokens == expected_supervised
                     assert ready.extra_fields["agent_terminal"] == (
                         "ContextLimit" if mode == "context" else "Complete"
                     )
                     assert ready.finish_reason == ("length" if mode in {"length", "context"} else "stop")
-                    assert len(ready.extra_fields["request_ids"]) == expected_count
+                    assert len(ready.extra_fields["request_ids"]) == expected_requests
                     assert len(calls) == (4 if mode == "group" else 2)
                     assert sid not in await get_store().list_sessions.remote()
                     if mode == "zero":
@@ -672,7 +673,9 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
     asyncio.run(scenario())
 
 
-def test_export_session_forwards_require_routed_experts():
+@pytest.mark.parametrize("mask_truncated_turns", [True, False])
+def test_export_session_forwards_trace_options(mask_truncated_turns):
+    # 行为：_export_trace_session 将 require_routed_experts 与 mask_truncated_turns 配置原样透传给 TraceStore。
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -681,7 +684,12 @@ def test_export_session_forwards_require_routed_experts():
 
     loop = TrialAgentLoop.__new__(TrialAgentLoop)
     loop.require_routed_experts = True
-    loop.config = SimpleNamespace(mode="train", train_on_timeout=False, enable_last_assistant_rollback=False)
+    loop.config = SimpleNamespace(
+        mode="train",
+        train_on_timeout=False,
+        enable_last_assistant_rollback=False,
+        mask_truncated_turns=mask_truncated_turns,
+    )
     remote = AsyncMock(return_value=[])
     loop.trace_store = SimpleNamespace(export_session=SimpleNamespace(remote=remote))
     ctx = SimpleNamespace(session_id="sid")
@@ -690,3 +698,4 @@ def test_export_session_forwards_require_routed_experts():
     result = asyncio.run(loop._export_trace_session(TrialResult(0.0, observed_request_ids=[]), ctx, session))
     assert result == []
     assert remote.await_args.kwargs["require_routed_experts"] is True
+    assert remote.await_args.kwargs["mask_truncated_turns"] is mask_truncated_turns
