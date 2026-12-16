@@ -1,5 +1,8 @@
 import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiohttp import web
@@ -11,6 +14,7 @@ from xtuner.v1.rl.rollout.session_server import (
     SessionServer,
     _detect_format,
     _is_generation_endpoint,
+    _resolve_stop_words,
 )
 
 
@@ -261,6 +265,134 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(responses.status, 501)
         self.assertEqual(self.upstream_calls, [])
+
+
+class TestStopWordCleanerAndCompat(unittest.TestCase):
+    def test_resolve_stop_words_handles_generation_config_and_fallbacks(self):
+        vocab = {1: "<eos>", 2: "<|user|>", 3: "<|observation|>", 4: "   "}
+        tok = SimpleNamespace(eos_token="<eos>", decode=lambda ids, skip_special_tokens=False: vocab.get(ids[0], ""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Missing generation_config.json falls back to tokenizer.eos_token.
+            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(_resolve_stop_words("", tok), ("<eos>",))
+
+            # List eos_token_id merges, filters blank, deduplicates, sorts longest-first.
+            (root / "generation_config.json").write_text(json.dumps({"eos_token_id": [1, 2, 3, 4, 2]}))
+            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<|user|>", "<eos>"))
+
+            # Scalar int eos_token_id is supported.
+            (root / "generation_config.json").write_text(json.dumps({"eos_token_id": 3}))
+            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<eos>"))
+
+            # Malformed JSON or null eos_token_id safely falls back without raising.
+            (root / "generation_config.json").write_text("{not-json")
+            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            (root / "generation_config.json").write_text(json.dumps({"eos_token_id": None}))
+            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+
+        empty_tok = SimpleNamespace(eos_token=None, decode=lambda ids, skip_special_tokens=False: "")
+        self.assertEqual(_resolve_stop_words("", empty_tok), ())
+
+    def test_new_instance_stop_words_compat(self):
+        bare = SessionServer.__new__(SessionServer)
+        self.assertEqual(bare._active_stop_words, ())
+
+        legacy = SessionServer.__new__(SessionServer)
+        legacy.stop_word = "<eos>"
+        self.assertEqual(legacy._active_stop_words, ("<eos>",))
+
+        multi = SessionServer.__new__(SessionServer)
+        multi.stop_word = "<eos>"
+        multi.stop_words = ("<|observation|>", "<|user|>", "<eos>")
+        self.assertEqual(multi._active_stop_words, ("<|observation|>", "<|user|>", "<eos>"))
+
+    def test_data_cleaner_strips_non_eos_stop_words_and_short_circuits_when_empty(self):
+        server = SessionServer.__new__(SessionServer)
+        server.stop_words = ("<|observation|>", "<|user|>", "<eos>")
+
+        # OpenAI non-stream + stream: strips trailing stop words, keeps mid-text/reasoning/tool_calls/output_ids.
+        openai_cleaner = server._build_data_cleaner(
+            FMT_OPENAI,
+            orig_return_logprob=True,
+            orig_return_token_ids=True,
+            orig_return_routed_experts=True,
+        )
+        openai_nonstream = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "mid <|user|> body<|user|>",
+                        "reasoning_content": "think<|user|>",
+                        "tool_calls": [
+                            {"id": "c1", "function": {"name": "f", "arguments": '{"a":"<|observation|>"}'}}
+                        ],
+                    },
+                    "output_ids": [10, 11, 51],
+                }
+            ]
+        }
+        self.assertTrue(openai_cleaner(openai_nonstream))
+        msg = openai_nonstream["choices"][0]["message"]
+        self.assertEqual(msg["content"], "mid <|user|> body")
+        self.assertEqual(msg["reasoning_content"], "think<|user|>")
+        self.assertEqual(msg["tool_calls"][0]["function"]["arguments"], '{"a":"<|observation|>"}')
+        self.assertEqual(openai_nonstream["choices"][0]["output_ids"], [10, 11, 51])
+
+        openai_stream = {"choices": [{"delta": {"content": "chunk<|observation|>"}, "output_ids": [12, 50]}]}
+        self.assertTrue(openai_cleaner(openai_stream))
+        self.assertEqual(openai_stream["choices"][0]["delta"]["content"], "chunk")
+        self.assertEqual(openai_stream["choices"][0]["output_ids"], [12, 50])
+
+        # Anthropic non-stream multi-block + stream delta: strips only last non-empty text block, keeps output_ids.
+        anthropic_cleaner = server._build_data_cleaner(
+            FMT_ANTHROPIC,
+            orig_return_logprob=True,
+            orig_return_token_ids=True,
+            orig_return_routed_experts=True,
+        )
+        anthropic_nonstream = {
+            "content": [
+                {"type": "thinking", "thinking": "reason<|user|>"},
+                {"type": "text", "text": "earlier <|user|>"},
+                {"type": "text", "text": "mid <|user|> end<|observation|>"},
+                {"type": "tool_use", "id": "t1", "name": "f", "input": {"k": "<|observation|>"}},
+            ],
+            "output_ids": [20, 21, 50],
+        }
+        self.assertTrue(anthropic_cleaner(anthropic_nonstream))
+        self.assertEqual(anthropic_nonstream["content"][0]["thinking"], "reason<|user|>")
+        self.assertEqual(anthropic_nonstream["content"][1]["text"], "earlier <|user|>")
+        self.assertEqual(anthropic_nonstream["content"][2]["text"], "mid <|user|> end")
+        self.assertEqual(anthropic_nonstream["content"][3]["input"], {"k": "<|observation|>"})
+        self.assertEqual(anthropic_nonstream["output_ids"], [20, 21, 50])
+
+        anthropic_stream = {
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "piece<|user|>"},
+            "output_ids": [30, 51],
+        }
+        self.assertTrue(anthropic_cleaner(anthropic_stream))
+        self.assertEqual(anthropic_stream["delta"]["text"], "piece")
+        self.assertEqual(anthropic_stream["output_ids"], [30, 51])
+
+        # Short-circuit when stop_words=() (no false-positive re-serialization).
+        empty_server = SessionServer.__new__(SessionServer)
+        for fmt, payload in (
+            (FMT_ANTHROPIC, {"content": [{"type": "text", "text": "hello"}]}),
+            (FMT_ANTHROPIC, {"delta": {"type": "text_delta", "text": "hello"}}),
+            (FMT_OPENAI, {"choices": [{"message": {"role": "assistant", "content": "hello"}}]}),
+            (FMT_OPENAI, {"choices": [{"delta": {"content": "hello"}}]}),
+        ):
+            cleaner = empty_server._build_data_cleaner(
+                fmt,
+                orig_return_logprob=True,
+                orig_return_token_ids=True,
+                orig_return_routed_experts=True,
+            )
+            self.assertFalse(cleaner(payload))
 
 
 if __name__ == "__main__":

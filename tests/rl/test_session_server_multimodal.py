@@ -18,6 +18,8 @@
   - test_text_tito_length_truncation_preserves_leading_special_token
   - test_text_tito_dedups_glm_user_shared_boundary
   - test_text_tito_keeps_rendered_eos_and_skips_shared_stop_text
+  - test_text_tito_strips_leaked_non_eos_stop_word_across_escape_and_echo_modes
+  - test_stop_word_stripping_preserves_mid_assistant_and_non_assistant_literals
 - TestMultimodalTITO —— 多模态 TITO 前缀折叠、边界去重、回退与纯文本转多模态衔接：
   - test_multimodal_tito_recovers_template_drift_across_turns
   - test_multimodal_tito_fallbacks_on_rewritten_history_or_changed_image
@@ -118,6 +120,9 @@ from xtuner.v1.rl.rollout.session_server import (
     SessionServerActor,
     _anthropic_request_to_openai,
     _BadRequestError,
+    _resolve_stop_words,
+    _strip_messages_stop_words,
+    _strip_stop_words,
     resolve_render_options,
 )
 from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment, slice_delta_after_prefix
@@ -1668,6 +1673,167 @@ class TestTextTITO:
             [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
             assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
             assert sum(label != -100 for label in trace["labels"]) == len(turn1_output) + len(turn2_output)
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("mode", ["text_user", "tool_obs"])
+    @pytest.mark.parametrize("escape_specials", [False, True])
+    @pytest.mark.parametrize("client_echoes", [False, True])
+    def test_text_tito_strips_leaked_non_eos_stop_word_across_escape_and_echo_modes(
+        self, trace_store, tmp_path, mode: str, escape_specials: bool, client_echoes: bool
+    ):
+        # 行为：非 EOS 停机符（<|user|> 纯文本轮 / <|observation|> 工具轮）泄露到 assistant content 时，
+        # 无论 tokenizer 是否对字面特殊 token 转义、客户端丢弃还是原样回显，均产出单叶、无双边界且监督 token 守恒。
+        class _GlmStopTokenizer(_DriftMockTokenizer):
+            USER_TOKEN_ID = 51
+            _SPECIAL_TOKENS = {**_DriftMockTokenizer._SPECIAL_TOKENS, "<|user|>": USER_TOKEN_ID}
+
+            def __init__(self, *, escape: bool) -> None:
+                super().__init__()
+                self.all_special_ids = [*self.all_special_ids, self.USER_TOKEN_ID]
+                self._escape = escape
+
+            def _render_content(self, content: object) -> str:
+                text = super()._render_content(content)
+                if self._escape:
+                    text = text.replace("<|user|>", "<\ufdd0\ufdd1|user|>")
+                    text = text.replace("<|observation|>", "<\ufdd0\ufdd1|observation|>")
+                return text
+
+        async def scenario():
+            tok = _GlmStopTokenizer(escape=escape_specials)
+            (tmp_path / "generation_config.json").write_text(
+                json.dumps({"eos_token_id": [tok.EOS_TOKEN_ID, tok.USER_TOKEN_ID, tok.OBS_TOKEN_ID]}),
+                encoding="utf-8",
+            )
+            server = _make_tito_session_server(trace_store, tok)
+            server.stop_words = _resolve_stop_words(str(tmp_path), tok)
+            assert server.stop_words == ("<|observation|>", "<|user|>", "<eos>")
+
+            sid = f"text-tito-leaked-{mode}-{int(escape_specials)}-{int(client_echoes)}"
+            if mode == "text_user":
+                req1 = {"session_id": sid, "model": "test", "messages": [{"role": "user", "content": "hi"}]}
+                turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+                turn1_output = tok.encode("hello<|user|>")
+                resp1 = {
+                    "prompt_token_ids": turn1_prompt,
+                    "choices": [
+                        _plain_choice(
+                            "hello<|user|>",
+                            turn1_output,
+                            routes=[[[100 + i]] for i in range(len(turn1_prompt) + len(turn1_output) - 1)],
+                        )
+                    ],
+                }
+                await server.on_response(
+                    resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+                )
+                req2 = {
+                    "session_id": sid,
+                    "model": "test",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "hello<|user|>" if client_echoes else "hello"},
+                        {"role": "user", "content": "next"},
+                    ],
+                }
+                expected_delta = tok.encode("next<|assistant|>")
+            else:
+                req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "open", None)
+                turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+                turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+                resp1 = _make_tito_backend_response(
+                    FMT_OPENAI, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
+                )
+                resp1["choices"][0]["message"]["content"] = "calling<|observation|>"
+                await server.on_response(
+                    resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+                )
+                req2 = _append_tito_tool_turn(FMT_OPENAI, req1, None)
+                if client_echoes:
+                    req2["messages"][1] = {**req2["messages"][1], "content": "calling<|observation|>"}
+                expected_delta = tok.encode("<|tool|>observed<|assistant|>")
+
+            turn2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
+            boundary = len(turn1_prompt) + len(turn1_output)
+            assert turn2_prompt[:boundary] == turn1_prompt + turn1_output
+            assert turn2_prompt[boundary:] == expected_delta
+            if mode == "text_user":
+                assert turn2_prompt.count(tok.USER_TOKEN_ID) == 2
+            else:
+                assert turn2_prompt.count(tok.OBS_TOKEN_ID) == 1
+            assert "\ufdd0" not in tok.decode(turn2_prompt, skip_special_tokens=False)
+
+            turn2_output = tok.encode("done")
+            resp2 = {
+                "prompt_token_ids": turn2_prompt,
+                "choices": [
+                    _plain_choice(
+                        "done",
+                        turn2_output,
+                        routes=[[[200 + i]] for i in range(len(turn2_prompt) + len(turn2_output) - 1)],
+                    )
+                ],
+            }
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, lease=RequestLease("req-2", sid, 1, 5), is_multimodal=False
+            )
+
+            traces = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert len(traces) == 1
+            [trace] = traces
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+            assert sum(label != -100 for label in trace["labels"]) == len(turn1_output) + len(turn2_output)
+
+        asyncio.run(scenario())
+
+    def test_stop_word_stripping_preserves_mid_assistant_and_non_assistant_literals(self, trace_store):
+        # 行为：仅剥离 assistant content 末尾停机符，保留 assistant 正文中间与 user/tool/system 末尾的字面停机符。
+        stop_words = ("<|observation|>", "<|user|>", "<eos>")
+
+        stripped, changed = _strip_stop_words("mid <|user|> and <|observation|> body<|user|>", stop_words)
+        assert changed is True
+        assert stripped == "mid <|user|> and <|observation|> body"
+
+        parts = [{"type": "text", "text": "keep <|user|>"}, {"type": "text", "text": "tail<|observation|>"}]
+        stripped_parts, changed_parts = _strip_stop_words(parts, stop_words)
+        assert changed_parts is True
+        assert stripped_parts == [{"type": "text", "text": "keep <|user|>"}, {"type": "text", "text": "tail"}]
+        assert parts[1]["text"] == "tail<|observation|>"
+
+        msgs = [
+            {"role": "system", "content": "sys end<|user|>"},
+            {"role": "user", "content": "quote <|user|>"},
+            {"role": "assistant", "content": "say <|user|> ok<|observation|>"},
+            {"role": "tool", "tool_call_id": "c1", "content": "stdout <|observation|>"},
+        ]
+        cleaned = _strip_messages_stop_words(msgs, stop_words)
+        assert [m["content"] for m in cleaned] == [
+            "sys end<|user|>",
+            "quote <|user|>",
+            "say <|user|> ok",
+            "stdout <|observation|>",
+        ]
+        assert msgs[2]["content"] == "say <|user|> ok<|observation|>"
+
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            server.stop_words = stop_words
+            sid = "stop-word-literal-preserve"
+            req = {
+                "session_id": sid,
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "quote <|user|>"},
+                    {"role": "assistant", "content": "mid <|user|> reply<|user|>"},
+                    {"role": "tool", "tool_call_id": "c1", "content": "out <|observation|>"},
+                ],
+            }
+            worker_req = await server.on_request(req, FMT_OPENAI)
+            rendered = tok.decode(worker_req["input_ids"], skip_special_tokens=False)
+            assert "<|user|>quote <|user|>" in rendered
+            assert "<|assistant|>mid <|user|> reply<|observation|><|tool|>out <|observation|>" in rendered
 
         asyncio.run(scenario())
 
