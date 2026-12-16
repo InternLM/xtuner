@@ -18,6 +18,15 @@ _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
+def slice_delta_after_prefix(prompt_text: str, matched_prefix: str, shared_stop_text: str = "") -> str:
+    delta = prompt_text[len(matched_prefix) :]
+    if shared_stop_text and delta:
+        stripped = delta.lstrip("\n")
+        if stripped.startswith(shared_stop_text):
+            return stripped[len(shared_stop_text) :]
+    return delta
+
+
 def _matches_multimodal_prefix_contract(
     seg: "TokenizedSegment", message_keys: list[str] | None, tools: Any = None
 ) -> bool:
@@ -260,6 +269,9 @@ class TokenizedSegment(BaseModel):
     messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
     tools: Any = Field(default=None, repr=False)
     finish_reason: Literal["stop", "length"] | None = None
+    # Trailing special stop token text only when turn finished with "stop" and
+    # the template key does not already end with it; "" otherwise.
+    shared_stop_text: str = ""
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -739,12 +751,17 @@ class RolloutTraceStore:
         image_keys: list[str],
         message_keys: list[str],
         tools: Any = None,
-    ) -> tuple[str, list[int], int, bool]:
+    ) -> tuple[str, list[int], int, bool, str]:
         """Find the longest committed prefix by rendered prompt text, image
-        keys, and message keys for multimodal TITO."""
+        keys, and message keys for multimodal TITO.
+
+        Returns ``(rendered_prefix, token_ids, image_count, prefix_expert_ready,
+        shared_stop_text)``, where ``shared_stop_text`` is the leaf segment's
+        unrendered trailing stop token text (or ``""`` when none applies).
+        """
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
-            return "", [], 0, False
+            return "", [], 0, False, ""
         matches: dict[int, tuple[str, TreeNode, int] | None] = {}
         stack = [(k, n, 0) for k, n in trie.root.children.items()]
         while stack:
@@ -769,7 +786,7 @@ class RolloutTraceStore:
             stack.extend((key + edge, child, img_end) for edge, child in node.children.items())
         best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
         if best is None:
-            return "", [], 0, False
+            return "", [], 0, False, ""
         rendered, leaf, img_count = best[1]
         segs: list[TokenizedSegment] = []
         cur: TreeNode | None = leaf
@@ -781,7 +798,13 @@ class RolloutTraceStore:
         prefix_expert_ready = all(s.expert_key is not None for s in segs) and not _has_unrendered_committed_descendant(
             leaf
         )
-        return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
+        return (
+            rendered,
+            [tok for s in segs for tok in s.token_ids],
+            img_count,
+            prefix_expert_ready,
+            segs[-1].shared_stop_text,
+        )
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.

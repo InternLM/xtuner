@@ -58,6 +58,7 @@ from .trace_store import (
     TokenizedSegment,
     _matches_multimodal_prefix_contract,
     get_store,
+    slice_delta_after_prefix,
 )
 from .utils import routed_expert_row_count
 
@@ -696,7 +697,8 @@ class SessionServer:
         prefix, nodes = await self.store.search.remote(session_id, prompt_text, filter_none=True)
         if prefix:
             get_logger().debug(f"Hit prefix cache for session {session_id}")
-        delta = prompt_text[len(prefix) :]
+        shared_stop_text = nodes[-1].value.shared_stop_text if nodes else ""
+        delta = slice_delta_after_prefix(prompt_text, prefix, shared_stop_text)
         delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
         input_ids = reduce(add, [node.value.token_ids for node in nodes] + [delta_ids])
 
@@ -803,11 +805,12 @@ class SessionServer:
             )
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
+        # Store the canonical (template-rendered) tool-result order on both paths so text and multimodal
+        # transcripts share one message-key contract; the template sorts anyway, so rendering is unchanged.
+        if self._reorders_parallel_tool_results:
+            messages = sort_tool_messages(messages)
         images = [] if is_multimodal is False else collect_image_data(messages)
         if images:
-            if self._reorders_parallel_tool_results:
-                messages = sort_tool_messages(messages)
-                images = collect_image_data(messages)
             image_token_id = self.multimodal_trace_image_token_id
             if lease is None or image_token_id is None:
                 raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
@@ -887,6 +890,7 @@ class SessionServer:
                 messages=transcript,
                 tools=tools,
                 finish_reason=turn_finish,
+                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, rendered_prompt),
             )
             edge = f"{lease.request_id.encode().hex()}:"
             base = prefix or _MULTIMODAL_PREFIX
@@ -929,7 +933,8 @@ class SessionServer:
         # across (prefix, delta, response) using the same boundaries on_request
         # used to build ``input_ids``.
         matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        delta_text = old_prompt[len(matched_prefix) :]
+        shared_stop_text = prefix_nodes[-1].value.shared_stop_text if prefix_nodes else ""
+        delta_text = slice_delta_after_prefix(old_prompt, matched_prefix, shared_stop_text)
         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
         prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
         delta_len = len(delta_ids)
@@ -1021,6 +1026,7 @@ class SessionServer:
                 messages=full_messages if lease is not None else None,
                 tools=tools if lease is not None else None,
                 finish_reason=turn_finish if lease is not None else None,
+                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, new_prompt),
             ),
         )
 
@@ -1130,19 +1136,24 @@ class SessionServer:
             return None
         return rendered if add_generation_prompt else rendered.rstrip()
 
-    def _strip_duplicate_turn_boundary(self, delta_text: str, last_token_id: int, image_token_id: int) -> str:
-        if not delta_text or last_token_id == image_token_id or not hasattr(self.tokenizer, "decode"):
-            return delta_text
+    def _shared_stop_text(
+        self, output_token_ids: list[int], turn_finish: str | None, rendered_prompt: str | None
+    ) -> str:
+        if turn_finish != "stop" or not output_token_ids or not hasattr(self.tokenizer, "decode"):
+            return ""
+        last_token_id = output_token_ids[-1]
+        if last_token_id == getattr(self, "multimodal_trace_image_token_id", None):
+            return ""
         last_tok_str = self.tokenizer.decode([last_token_id], skip_special_tokens=False)
         if not isinstance(last_tok_str, str) or not last_tok_str.strip():
-            return delta_text
+            return ""
         special_ids = getattr(self.tokenizer, "all_special_ids", ()) or ()
         is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
-        if is_special:
-            stripped = delta_text.lstrip("\n")
-            if stripped.startswith(last_tok_str):
-                return stripped[len(last_tok_str) :]
-        return delta_text
+        if not is_special:
+            return ""
+        if rendered_prompt is not None and rendered_prompt.endswith(last_tok_str):
+            return ""
+        return last_tok_str
 
     async def _prepare_multimodal_request(
         self, session_id: str, req_body: dict, fmt: str, openai_messages: list[dict], openai_tools: Any
@@ -1190,6 +1201,7 @@ class SessionServer:
                     prefix_ids,
                     matched_images,
                     prefix_expert_ready,
+                    shared_stop_text,
                 ) = await self.store.find_multimodal_text_prefix.remote(
                     session_id, prompt_text, image_keys, message_keys, openai_tools
                 )
@@ -1200,9 +1212,7 @@ class SessionServer:
                             collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
                         except ValueError:
                             return None
-                        delta_text = self._strip_duplicate_turn_boundary(
-                            prompt_text[len(matched_text) :], prefix_ids[-1], image_token_id
-                        )
+                        delta_text = slice_delta_after_prefix(prompt_text, matched_text, shared_stop_text)
                         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
                         return collapsed + delta_ids
 

@@ -13,6 +13,11 @@
   - test_resolve_render_options_rejects_non_dict_chat_template_kwargs
   - test_multimodal_prefix_http_shares_named_store_and_preserves_rollback
   - test_http_forward_request_verifies_forwarded_input_ids_without_prompt_token_ids
+- TestTextTITO —— 纯文本 TITO 边界去重、截断保护与已渲染停止符负例：
+  - test_text_tito_dedups_observation_boundary_and_keeps_r3_split
+  - test_text_tito_length_truncation_preserves_leading_special_token
+  - test_text_tito_dedups_glm_user_shared_boundary
+  - test_text_tito_keeps_rendered_eos_and_skips_shared_stop_text
 - TestMultimodalTITO —— 多模态 TITO 前缀折叠、边界去重、回退与纯文本转多模态衔接：
   - test_multimodal_tito_recovers_template_drift_across_turns
   - test_multimodal_tito_fallbacks_on_rewritten_history_or_changed_image
@@ -20,6 +25,7 @@
   - test_string_list_content_turn1_to_multimodal_turn2_export
   - test_pure_text_on_response_skips_collect_image_data_when_flag_false
   - test_multimodal_tito_dedups_leading_newline_before_observation_boundary
+  - test_text_parallel_tool_results_out_of_order_then_image_keeps_single_trace
   - test_multimodal_tito_skips_zero_token_finished_response_on_retry_but_allows_continuation
   - test_multimodal_tito_rejects_assistant_prefix_extension_and_reuses_stop_word_echo
   - test_multimodal_tito_incremental_r3_slices_routes_and_rejects_mismatch
@@ -83,6 +89,7 @@ from tokenizers.models import WordLevel
 
 from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VLProcessor
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.agent_loop.trial_agent_loop.multimodal import image_training_info
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, Trial, TrialConfig, TrialResult
@@ -113,7 +120,7 @@ from xtuner.v1.rl.rollout.session_server import (
     _BadRequestError,
     resolve_render_options,
 )
-from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment
+from xtuner.v1.rl.rollout.trace_store import _MULTIMODAL_PREFIX, TokenizedSegment, slice_delta_after_prefix
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
@@ -1411,6 +1418,260 @@ def _make_tito_backend_response(
     }
 
 
+class TestTextTITO:
+    """纯文本 TITO 边界去重、length 截断保护及跨模型已渲染 EOS 负例。"""
+
+    def test_text_tito_dedups_observation_boundary_and_keeps_r3_split(self, trace_store):
+        # 行为：纯文本 TITO 下一轮 delta 以模板 <|observation|> 开头而前缀 output_ids 已以 <|observation|> 结尾时去重；
+        # on_response 用同一 delta 切分 R3，导出单叶子轨迹且监督 token 守恒。
+        async def scenario():
+            tok = _DriftMockTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "text-tito-obs-dedup"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "open", None)
+            turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
+            )
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+            )
+
+            req2 = _append_tito_tool_turn(FMT_OPENAI, req1, None)
+            worker_req2 = await server.on_request(req2, FMT_OPENAI)
+            turn2_prompt = worker_req2["input_ids"]
+            boundary = len(turn1_prompt) + len(turn1_output)
+            assert turn2_prompt[:boundary] == turn1_prompt + turn1_output
+            assert turn2_prompt[boundary:] == tok.encode("<|tool|>observed<|assistant|>")
+            start_len = worker_req2["routed_experts_start_len"]
+            assert start_len == boundary - 1
+            turn2_output = tok.encode("done")
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI,
+                turn2_prompt,
+                turn2_output,
+                is_tool_turn=False,
+                logprob=-0.3,
+                route_offset=200,
+                start_len=start_len,
+            )
+            await server.on_response(
+                resp2,
+                FMT_OPENAI,
+                req2,
+                routed_experts_start_len=start_len,
+                lease=RequestLease("req-2", sid, 1, 5),
+                is_multimodal=False,
+            )
+
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+            assert sum(label != -100 for label in trace["labels"]) == len(turn1_output) + len(turn2_output)
+            routes = np.concatenate(await asyncio.gather(*trace["routed_experts"]))
+            assert len(routes) == len(trace["input_ids"])
+            assert routes[boundary, 0, 0] == 200 + boundary - 1
+
+        asyncio.run(scenario())
+
+    def test_text_tito_length_truncation_preserves_leading_special_token(self, trace_store):
+        # 行为：finish_reason="length" 截断且末 token 恰为特殊边界 token 时，不视为共享停机边界，下一轮保留完整 "\n<|observation|>"。
+        async def scenario():
+            tok = _DriftMockTokenizer(tool_prefix="\n<|observation|>")
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "text-tito-length-guard"
+
+            req1 = _make_tito_turn1_request(FMT_OPENAI, sid, "open", None)
+            turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            turn1_output = tok.encode('calling<tool_call>inspect:{"x": 1}</tool_call><|observation|>')
+            resp1 = _make_tito_backend_response(
+                FMT_OPENAI, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
+            )
+            resp1["choices"][0]["finish_reason"] = "length"
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+            )
+
+            req2 = _append_tito_tool_turn(FMT_OPENAI, req1, None)
+            turn2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
+            boundary = len(turn1_prompt) + len(turn1_output)
+            assert turn2_prompt[:boundary] == turn1_prompt + turn1_output
+            assert turn2_prompt[boundary:] == tok.encode("\n<|observation|><|tool|>observed<|assistant|>")
+            turn2_output = tok.encode("done")
+            resp2 = _make_tito_backend_response(
+                FMT_OPENAI, turn2_prompt, turn2_output, is_tool_turn=False, logprob=-0.3, route_offset=200
+            )
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, lease=RequestLease("req-2", sid, 1, 5), is_multimodal=False
+            )
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+
+        asyncio.run(scenario())
+
+    def test_text_tito_dedups_glm_user_shared_boundary(self, trace_store):
+        # 行为：GLM 风格助手回复以 <|user|> 正常停机，下一轮用户消息以 <|user|> 开头时去重为单个 <|user|>，监督 token 守恒。
+        class _GlmUserBoundaryTokenizer(_DriftMockTokenizer):
+            USER_TOKEN_ID = 51
+            _SPECIAL_TOKENS = {**_DriftMockTokenizer._SPECIAL_TOKENS, "<|user|>": USER_TOKEN_ID}
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.all_special_ids = [*self.all_special_ids, self.USER_TOKEN_ID]
+
+        async def scenario():
+            tok = _GlmUserBoundaryTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "text-tito-glm-user-boundary"
+
+            req1 = {"session_id": sid, "model": "test", "messages": [{"role": "user", "content": "hi"}]}
+            turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            turn1_output = tok.encode("hello<|user|>")
+            resp1 = {
+                "prompt_token_ids": turn1_prompt,
+                "choices": [
+                    _plain_choice(
+                        "hello",
+                        turn1_output,
+                        routes=[[[100 + i]] for i in range(len(turn1_prompt) + len(turn1_output) - 1)],
+                    )
+                ],
+            }
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+            )
+
+            req2 = {
+                "session_id": sid,
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                    {"role": "user", "content": "next"},
+                ],
+            }
+            turn2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
+            boundary = len(turn1_prompt) + len(turn1_output)
+            assert turn2_prompt[:boundary] == turn1_prompt + turn1_output
+            assert turn2_prompt[boundary:] == tok.encode("next<|assistant|>")
+            assert turn2_prompt.count(tok.USER_TOKEN_ID) == 2
+            turn2_output = tok.encode("ok")
+            resp2 = {
+                "prompt_token_ids": turn2_prompt,
+                "choices": [
+                    _plain_choice(
+                        "ok",
+                        turn2_output,
+                        routes=[[[200 + i]] for i in range(len(turn2_prompt) + len(turn2_output) - 1)],
+                    )
+                ],
+            }
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, lease=RequestLease("req-2", sid, 1, 5), is_multimodal=False
+            )
+
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+            assert sum(label != -100 for label in trace["labels"]) == len(turn1_output) + len(turn2_output)
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("eos_token", ["<|im_end|>", "<｜end▁of▁sentence｜>"])
+    def test_text_tito_keeps_rendered_eos_and_skips_shared_stop_text(self, trace_store, eos_token):
+        # 行为：Qwen/DeepSeek 等模板的 rendered new_prompt 已以 EOS 结尾时，不写入 shared_stop_text，
+        # 下一轮保留单个 EOS 与完整角色边界且轨迹监督 token 守恒。
+        class _RenderedEosTokenizer(_DriftMockTokenizer):
+            def __init__(self, stop_tok: str) -> None:
+                super().__init__()
+                self.eos_token = stop_tok
+                self._SPECIAL_TOKENS = {**self._SPECIAL_TOKENS, stop_tok: self.EOS_TOKEN_ID}
+
+            def apply_chat_template(
+                self,
+                messages: list[dict],
+                tools=None,
+                add_generation_prompt: bool = True,
+                tokenize: bool = False,
+                **_kwargs,
+            ) -> str:
+                assert not tokenize
+                chunks: list[str] = []
+                for idx, msg in enumerate(messages):
+                    role = msg["role"]
+                    text = self._render_content(msg.get("content"))
+                    if role == "user":
+                        prefix = "\n" if idx > 0 else ""
+                        chunks.append(f"{prefix}<|user|>{text}")
+                    elif role == "assistant":
+                        chunks.append(f"<|assistant|>{text}{self.eos_token}")
+                if add_generation_prompt:
+                    chunks.append("<|assistant|>")
+                return "".join(chunks)
+
+        async def scenario():
+            tok = _RenderedEosTokenizer(eos_token)
+            server = _make_tito_session_server(trace_store, tok)
+            sid = f"text-tito-rendered-eos-{tok.encode(eos_token)[0]}-{len(eos_token)}"
+
+            req1 = {"session_id": sid, "model": "test", "messages": [{"role": "user", "content": "hi"}]}
+            turn1_prompt = (await server.on_request(req1, FMT_OPENAI))["input_ids"]
+            turn1_output = tok.encode(f"hello{eos_token}")
+            resp1 = {
+                "prompt_token_ids": turn1_prompt,
+                "choices": [
+                    _plain_choice(
+                        "hello",
+                        turn1_output,
+                        routes=[[[100 + i]] for i in range(len(turn1_prompt) + len(turn1_output) - 1)],
+                    )
+                ],
+            }
+            await server.on_response(
+                resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+            )
+
+            req2 = {
+                "session_id": sid,
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                    {"role": "user", "content": "next"},
+                ],
+            }
+            turn2_prompt_text = tok.apply_chat_template(req2["messages"], add_generation_prompt=True)
+            _, matched_nodes = await trace_store.search.remote(sid, turn2_prompt_text, filter_none=True)
+            assert matched_nodes[-1].value.shared_stop_text == ""
+
+            turn2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
+            boundary = len(turn1_prompt) + len(turn1_output)
+            assert turn2_prompt[:boundary] == turn1_prompt + turn1_output
+            assert turn2_prompt[boundary:] == tok.encode("\n<|user|>next<|assistant|>")
+            assert turn2_prompt.count(tok.EOS_TOKEN_ID) == 1
+
+            turn2_output = tok.encode(f"ok{eos_token}")
+            resp2 = {
+                "prompt_token_ids": turn2_prompt,
+                "choices": [
+                    _plain_choice(
+                        "ok",
+                        turn2_output,
+                        routes=[[[200 + i]] for i in range(len(turn2_prompt) + len(turn2_output) - 1)],
+                    )
+                ],
+            }
+            await server.on_response(
+                resp2, FMT_OPENAI, req2, lease=RequestLease("req-2", sid, 1, 5), is_multimodal=False
+            )
+
+            [trace] = await trace_store.export_session.remote(sid, ["req-1", "req-2"], require_routed_experts=True)
+            assert trace["input_ids"] == [*turn2_prompt, *turn2_output]
+            assert sum(label != -100 for label in trace["labels"]) == len(turn1_output) + len(turn2_output)
+
+        asyncio.run(scenario())
+
+
 class TestMultimodalTITO:
     """多模态 TITO（Token-In-Token-Out）对抗模板漂移、边界去重、回退及纯文本转多模态行为。"""
 
@@ -1777,10 +2038,82 @@ class TestMultimodalTITO:
             boundary_idx = len(turn1_prompt_raw) + len(turn1_output)
             assert worker_req2["input_ids"][boundary_idx - 1] == tok.OBS_TOKEN_ID
             assert worker_req2["input_ids"][boundary_idx:] == tok.encode("<|tool|>observed<|image|><|assistant|>")
-            assert (
-                server._strip_duplicate_turn_boundary("\n<|tool|>ok", tok.OBS_TOKEN_ID, tok.IMAGE_TOKEN_ID)
-                == "\n<|tool|>ok"
+            assert slice_delta_after_prefix("p\n<|tool|>ok", "p", "<|observation|>") == "\n<|tool|>ok"
+
+        asyncio.run(scenario())
+
+    def test_text_parallel_tool_results_out_of_order_then_image_keeps_single_trace(self, trace_store):
+        # 行为：纯文本轮次并行工具结果乱序 [b, a] 时按模板顺序保存 messages，后续首次带图轮次走多模态 TITO
+        # 仍命中纯文本前缀，导出单叶子轨迹且监督 token 守恒。
+        class _SortingTokenizer(_DriftMockTokenizer):
+            def apply_chat_template(self, messages, *args, **kwargs):
+                return super().apply_chat_template(sort_tool_messages(messages), *args, **kwargs)
+
+        def _call(call_id: str) -> dict:
+            return {"id": call_id, "type": "function", "function": {"name": "inspect", "arguments": {"x": call_id}}}
+
+        def _response(prompt_ids, output_ids, message, offset):
+            routes = [[[offset + i]] for i in range(len(prompt_ids) + len(output_ids) - 1)]
+            choice = {**_plain_choice("", output_ids, routes=routes), "message": message}
+            return {"prompt_token_ids": prompt_ids, "choices": [choice]}
+
+        async def scenario():
+            tok = _SortingTokenizer()
+            server = _make_tito_session_server(trace_store, tok)
+            sid = "text-parallel-tools-to-mm"
+            tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
+            obs_output = tok.encode("calling<tool_call>x</tool_call><|observation|>")
+            pair = {"role": "assistant", "content": "calling", "tool_calls": [_call("a"), _call("b")]}
+            single = {"role": "assistant", "content": "calling", "tool_calls": [_call("c")]}
+            history = [
+                {"role": "user", "content": "open"},
+                pair,
+                {"role": "tool", "tool_call_id": "b", "content": "B"},
+                {"role": "tool", "tool_call_id": "a", "content": "A"},
+            ]
+            img = image_uri("red")
+            turns = [
+                ([history[0]], pair, obs_output, False),
+                (history, single, obs_output, False),
+                (
+                    [
+                        *history,
+                        single,
+                        {
+                            "role": "tool",
+                            "tool_call_id": "c",
+                            "content": [{"type": "image_url", "image_url": {"url": img}}],
+                        },
+                    ],
+                    {"role": "assistant", "content": "done"},
+                    tok.encode("done"),
+                    True,
+                ),
+            ]
+            for idx, (messages, assistant, output_ids, is_mm) in enumerate(turns, start=1):
+                req = {"session_id": sid, "model": "test", "tools": tools, "messages": messages}
+                state: dict = {}
+                worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
+                assert state == {"is_multimodal": is_mm}
+                assert "input_ids" in worker_req
+                prompt_ids = _expand_image_tokens(worker_req["input_ids"], int(is_mm))
+                await server.on_response(
+                    _response(prompt_ids, output_ids, assistant, 100 * idx),
+                    FMT_OPENAI,
+                    req,
+                    forwarded_input_ids=worker_req["input_ids"],
+                    lease=RequestLease(f"req-{idx}", sid, 1, 5),
+                    is_multimodal=is_mm,
+                )
+
+            traces = await trace_store.export_session.remote(
+                sid, ["req-1", "req-2", "req-3"], require_routed_experts=True
             )
+            assert len(traces) == 1
+            [trace] = traces
+            assert trace["request_ids"] == ["req-1", "req-2", "req-3"]
+            assert trace["image_data"] == [img]
+            assert sum(label != -100 for label in trace["labels"]) == 2 * len(obs_output) + len(tok.encode("done"))
 
         asyncio.run(scenario())
 
@@ -1824,6 +2157,7 @@ class TestMultimodalTITO:
                 [],
                 0,
                 False,
+                "",
             )
             worker_retry = await server.on_request(req1, FMT_OPENAI)
             assert "input_ids" not in worker_retry
@@ -1851,6 +2185,7 @@ class TestMultimodalTITO:
                 turn1_prompt,
                 1,
                 True,
+                "",
             )
             worker_cont = await server.on_request(req_cont, FMT_OPENAI)
             assert worker_cont["messages"] == []
@@ -2099,7 +2434,7 @@ class TestMultimodalTITO:
             w2 = await server.on_request(req2, FMT_OPENAI)
             start2 = w2["routed_experts_start_len"]
             t2_prompt = _expand_image_tokens(w2["input_ids"], 2)
-            t2_out = tok.encode("interim")
+            t2_out = tok.encode("interim<|observation|>")
             resp2 = _make_tito_backend_response(
                 FMT_OPENAI, t2_prompt, t2_out, is_tool_turn=False, logprob=-0.3, route_offset=200
             )
