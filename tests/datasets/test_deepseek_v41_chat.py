@@ -7,8 +7,13 @@ the reference checkout; it runs when ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a che
 ``XTUNER_TEST_AUTOMODEL_DIR`` are set.
 """
 
+import copy
+import importlib.util
+import json
 import os
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 import torch
@@ -19,6 +24,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.data_proto.messages import DeepseekV41ChatMessages
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT,
+    ASSISTANT_TOKEN,
     BOS,
     EOS,
     SPECIAL_TOKENS,
@@ -150,18 +156,16 @@ def test_text_blocks_are_joined_by_blank_lines():
 
 
 @pytest.mark.parametrize(
-    "message, tools",
+    "message",
     [
-        ({"role": "tool", "content": "42"}, None),
-        ({"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}, None),
-        ({"role": "assistant", "content": "x", "thinking": "let me think"}, None),
-        ({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a.png"}}]}, None),
-        ({"role": "user", "content": "Hello"}, [{"type": "function", "function": {"name": "f"}}]),
+        {"role": "developer", "content": "unknown role"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a.png"}}]},
+        {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "result.png"}}]},
     ],
 )
-def test_what_the_template_does_not_render_is_rejected(message, tools):
+def test_what_the_template_does_not_render_is_rejected(message):
     with pytest.raises(NotImplementedError):
-        DeepseekV41ChatMessages(messages=[message], tools=tools).get_prompt()
+        DeepseekV41ChatMessages(messages=[message]).get_prompt()
 
 
 def test_a_tokenizer_without_the_special_tokens_is_rejected():
@@ -246,3 +250,201 @@ def test_special_tokens_are_single_tokens_of_the_released_tokenizer():
     tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, trust_remote_code=False)
     check_special_tokens(tokenizer)
     print("special token IDs:", {token: tokenizer.convert_tokens_to_ids(token) for token in SPECIAL_TOKENS})
+
+
+TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+CALL = {"id": "a", "type": "function", "function": {"name": "lookup", "arguments": '{"q":"北京","n":2}'}}
+DSML = (
+    '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="lookup">\n'
+    '<｜DSML｜ parameter name="q" string="true">北京</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="n" string="false">2</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+
+
+def _conversation() -> list[dict[str, Any]]:
+    return [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "reasoning_content": "world", "content": "Sure", "tool_calls": [copy.deepcopy(CALL)]},
+        {"role": "tool", "tool_call_id": "a", "content": "result"},
+        {"role": "assistant", "reasoning_content": "thanks", "content": "好的"},
+    ]
+
+
+def _kept(item: dict) -> list[int]:
+    return [label for label in item["labels"] if label != IGNORE_INDEX]
+
+
+class TestThinkingAndTools:
+    @pytest.mark.parametrize(
+        "effort,budget", [(None, 75), ("low", 50), ("high", 75), ("max", 100), (1, 1), (100, 100)]
+    )
+    def test_generation_header_and_budget(self, effort: str | int | None, budget: int) -> None:
+        chat = DeepseekV41ChatMessages(
+            messages=[{"role": "user", "content": "Hello"}], thinking_mode="thinking", reasoning_effort=effort
+        )
+        prompt = chat.get_prompt(add_generation_prompt=True)
+        assert prompt.startswith(f"{BOS}{SYSTEM}Reasoning Effort: {budget} ")
+        assert prompt.endswith(f"{USER}Hello{ASSISTANT_TOKEN}<think>")
+        assert _kept(chat.tokenize(tiny_tokenizer(), add_generation_prompt=True)) == []
+
+    @pytest.mark.parametrize("effort", [True, False, 0, 101, 1.5, "medium", "75"])
+    def test_reject_invalid_budget(self, effort: Any) -> None:
+        with pytest.raises(ValueError, match="reasoning_effort"):
+            DeepseekV41ChatMessages(messages=_conversation(), reasoning_effort=effort).get_prompt()
+
+    def test_thinking_history_and_mode(self) -> None:
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "thinking": "old", "content": "world"},
+            {"role": "system", "content": "system"},
+            {"role": "assistant", "reasoning_content": "new", "content": "Sure"},
+        ]
+        chat = DeepseekV41ChatMessages(messages=messages)
+        assert chat.get_prompt().count("Reasoning Effort:") == 1
+        assert chat.get_prompt().endswith(
+            f"{ASSISTANT_TOKEN}</think>world{EOS}{SYSTEM}system{ASSISTANT_TOKEN}<think>new</think>Sure{EOS}"
+        )
+        assert "<think>old</think>" in chat.model_copy(update={"drop_thinking": False}).get_prompt()
+        plain = chat.model_copy(update={"thinking_mode": "chat"}).get_prompt()
+        assert "Reasoning Effort" not in plain and "<think>" not in plain and "new" not in plain
+        with pytest.raises(ValueError, match="Conflicting"):
+            DeepseekV41ChatMessages(messages=[{**messages[1], "reasoning_content": "other"}]).get_prompt()
+
+    def test_sft_supervises_reasoning_calls_answer_and_eos(self) -> None:
+        tokenizer = tiny_tokenizer()
+        sample = {"messages": _conversation(), "tools": TOOLS, "reasoning_effort": 32}
+        original = copy.deepcopy(sample)
+        chat = DeepseekV41ChatMessages(**sample)
+        prompt = chat.get_prompt()
+        assert "Reasoning Effort: 32 " in prompt
+        assert f"world</think>Sure{DSML}{EOS}{USER}<tool_result>result</tool_result>" in prompt
+        fn = OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1")
+        tokenized = fn(sample)
+        assert tokenized["input_ids"] == tokenizer.encode(prompt, add_special_tokens=False)
+        expected = f"world</think>Sure{DSML}{EOS}thanks</think>好的{EOS}"
+        assert _kept(tokenized) == tokenizer.encode(expected, add_special_tokens=False)
+        assert tokenized["labels"][0] == IGNORE_INDEX
+        assert tokenized["num_tokens"] == len(tokenized["labels"])
+        template = CHAT_TEMPLATE_MAP["deepseek-v4.1"].model_copy(update={"only_last_assistant_loss": True})
+        last = chat.tokenize(tokenizer, template)
+        assert _kept(last) == tokenizer.encode(f"thanks</think>好的{EOS}", add_special_tokens=False)
+        assert last["input_ids"] == tokenized["input_ids"]
+        assert sample == original
+        messages = _conversation()
+        messages[2]["loss"] = False
+        assert fn({**sample, "messages": messages})["labels"] == last["labels"]
+
+    def test_text_tokenizer_checks_the_message_list(self) -> None:
+        fn = OpenaiTokenizeFunction(tiny_tokenizer(), chat_template="deepseek-v4.1")
+        messages = _conversation()
+        assert fn(messages)["labels"] == fn({"dialogs": messages})["labels"]
+        assert fn({"messages": []})["num_tokens"] == 0
+        with pytest.raises(ValueError, match="a list of messages"):
+            fn({"messages": {"role": "user", "content": "Hello"}})
+
+    @pytest.mark.parametrize("include_first_id", [True, False])
+    def test_parallel_calls_result_order_and_typed_parameters(self, include_first_id: bool) -> None:
+        messages = _conversation()
+        if not include_first_id:
+            del messages[3]["tool_call_id"]
+        messages[2]["tool_calls"].append(
+            {
+                "id": "b",
+                "namespace": "demo",
+                "function": {"name": "demo::lookup", "arguments": json.dumps(json.dumps({"args": [True, None]}))},
+            }
+        )
+        messages.insert(3, {"role": "tool", "tool_call_id": "b", "content": [{"type": "text", "text": "second"}]})
+        sample = {"messages": messages[1:], "tools": TOOLS, "thinking_mode": "chat"}
+        before = copy.deepcopy(sample)
+        prompt = DeepseekV41ChatMessages(**sample).get_prompt()
+        assert prompt.startswith(f"{BOS}{SYSTEM}\n\n## Tools")
+        assert '<｜DSML｜ invoke name="demo::lookup">' in prompt
+        assert '<｜DSML｜ parameter name="args" string="false">[true, null]</｜DSML｜ parameter>' in prompt
+        assert f"{USER}<tool_result>result</tool_result>\n\n<tool_result>second</tool_result>" in prompt
+        assert sample == before
+
+    def test_rejects_ambiguous_or_unsafe_content(self) -> None:
+        messages = _conversation()
+        messages[2]["tool_calls"][0]["function"]["name"] = "a::lookup"
+        messages[2]["tool_calls"][0]["namespace"] = "b"
+        with pytest.raises(ValueError, match="namespace"):
+            DeepseekV41ChatMessages(messages=messages).get_prompt()
+        for index, field in ((2, "reasoning_content"), (3, "content")):
+            messages = _conversation()
+            messages[index][field] = "<｜deepseek_image｜>"
+            with pytest.raises(ValueError, match="placeholder"):
+                DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+
+@pytest.fixture(scope="module")
+def reference() -> tuple[Path, ModuleType, PreTrainedTokenizerFast]:
+    location = CHECKPOINT
+    if not location or not (Path(location) / "encoding" / "encoding.py").is_file():
+        pytest.skip("Set XTUNER_TEST_DEEPSEEK_V41_WEIGHTS to a release with encoding/encoding.py")
+    path = Path(location)
+    spec = importlib.util.spec_from_file_location("dsv41_reference_encoding", path / "encoding" / "encoding.py")
+    assert spec and spec.loader
+    encoder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(encoder)
+    return path / "encoding" / "tests", encoder, AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+
+
+class TestReleasedEncoding:
+    @pytest.mark.parametrize("mode", ["chat", "thinking"])
+    def test_supervised_tokens_parse_as_a_tool_completion(
+        self, reference: tuple[Path, ModuleType, PreTrainedTokenizerFast], mode: str
+    ) -> None:
+        _, encoder, tokenizer = reference
+        messages = _conversation()[:3]
+        messages[0]["tools"] = TOOLS
+        item = DeepseekV41ChatMessages(messages=messages, thinking_mode=mode).tokenize(tokenizer)
+        completion = tokenizer.decode(_kept(item), skip_special_tokens=False)
+        parsed = encoder.parse_message_from_completion_text(completion, mode)
+        assert parsed["reasoning_content"] == ("world" if mode == "thinking" else "")
+        assert parsed["content"] == "Sure"
+        (call,) = parsed["tool_calls"]
+        assert call["function"]["name"] == "lookup"
+        assert json.loads(call["function"]["arguments"]) == {"q": "北京", "n": 2}
+
+    @pytest.mark.parametrize("number", [1, 2, 3])
+    def test_release_golden(self, reference: tuple[Path, ModuleType, PreTrainedTokenizerFast], number: int) -> None:
+        directory, _, tokenizer = reference
+        data = json.loads((directory / f"test_input_{number}.json").read_text())
+        sample = {"messages": data, "thinking_mode": "chat"} if isinstance(data, list) else data
+        chat = DeepseekV41ChatMessages(**sample)
+        expected = (directory / f"test_output_{number}.txt").read_text()
+        assert chat.get_prompt() == expected
+        assert chat.tokenize(tokenizer)["input_ids"] == tokenizer.encode(expected, add_special_tokens=False)
+
+    def test_reject_release_image_input(self, reference: tuple[Path, ModuleType, PreTrainedTokenizerFast]) -> None:
+        directory, _, tokenizer = reference
+        messages = json.loads((directory / "test_input_5.json").read_text())
+        if isinstance(messages, dict):
+            messages = messages["messages"]
+        with pytest.raises(NotImplementedError, match="image_url"):
+            DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer)
+
+    @pytest.mark.parametrize("mode", ["chat", "thinking"])
+    @pytest.mark.parametrize("drop", [False, True])
+    @pytest.mark.parametrize("schemas", [False, True])
+    def test_compare_reference(
+        self, reference: tuple[Path, ModuleType, PreTrainedTokenizerFast], mode: str, drop: bool, schemas: bool
+    ) -> None:
+        _, encoder, tokenizer = reference
+        messages = _conversation()
+        if schemas:
+            messages[0]["tools"] = [{**TOOLS[0], "namespace": {"name": "demo", "description": "Example"}}]
+            messages[2]["tool_calls"][0]["namespace"] = "demo"
+        messages[2]["content"] = "好！\n"
+        options = {"thinking_mode": mode, "drop_thinking": drop, "reasoning_effort": 17}
+        expected = encoder.encode_messages(messages, **options)
+        chat = DeepseekV41ChatMessages(messages=messages, **options)
+        assert chat.get_prompt() == expected
+        tokenized = chat.tokenize(tokenizer)
+        assert tokenized["input_ids"] == tokenizer.encode(expected, add_special_tokens=False)
+        parts = expected.split(ASSISTANT_TOKEN)[1:]
+        generated = [part.removeprefix("<think>").removeprefix("</think>").split(EOS)[0] + EOS for part in parts]
+        assert _kept(tokenized) == tokenizer.encode("".join(generated), add_special_tokens=False)

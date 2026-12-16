@@ -174,10 +174,9 @@ layout the AutoModel recipes fine-tune with (`tulu3_chat_template.jinja`):
 <｜begin▁of▁sentence｜><｜System｜>{system}<｜User｜>{user}<｜Assistant｜></think>{answer}<｜end▁of▁sentence｜>…
 ```
 
-Every conversation starts with the BOS token and every message is rendered in
-place, a system message in the middle of a conversation included. Only the
-content of an assistant message and its `<｜end▁of▁sentence｜>` are supervised;
-the prompt `<｜Assistant｜></think>` is not. An assistant message may carry
+In standard chat mode every conversation starts with BOS. The template keeps
+system messages in place and masks the assistant header `<｜Assistant｜></think>`.
+Only the assistant response and its `<｜end▁of▁sentence｜>` are supervised. An assistant message may carry
 `loss: false`, and `only_last_assistant_loss` keeps the loss on the last answer.
 
 The conversation is rendered into pieces separated by special tokens, and each
@@ -186,10 +185,41 @@ anything else, so this equals the tokenization of the whole conversation; the
 tests assert it on the released tokenizer. A tokenizer that lacks one of the
 special tokens is rejected before any token is produced.
 
-Thinking mode and tool calls have their own markup, which this template does
-not render: they are rejected, also as fields of a message (`thinking`,
-`reasoning_content`, `tool_calls`), rather than dropped silently. So are images
-and every role but system, user and assistant.
+Text SFT also accepts these optional fields on each JSONL row.
+
+| Field | Meaning |
+| --- | --- |
+| `thinking_mode` | `"chat"` or `"thinking"`. If absent, a nonempty assistant `reasoning_content` (alias `thinking`) or an explicit effort enables thinking. |
+| `reasoning_effort` | Integer 1–100 or `"low"` (50), `"high"` (75, default), `"max"` (100). The prefix appears once in thinking mode. |
+| `drop_thinking` | Defaults to true. As in the released encoder, history before the last user or mid-conversation system message loses its reasoning. Tool schemas keep history. Use false to train every reasoning turn. |
+| `tools` | OpenAI function definitions. These go on the first system message, inserting one if needed. Definitions can also be supplied directly on a system message. |
+
+For example, one training row (shown formatted for readability) can contain
+a complete tool exchange.
+
+```json
+{
+  "thinking_mode": "thinking",
+  "reasoning_effort": 50,
+  "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}}}],
+  "messages": [
+    {"role": "user", "content": "Look up record 7."},
+    {"role": "assistant", "reasoning_content": "Use the record ID.", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "lookup", "arguments": {"id": 7}}}]},
+    {"role": "tool", "tool_call_id": "c", "content": "Blue"},
+    {"role": "assistant", "reasoning_content": "The lookup succeeded.", "content": "Blue"}
+  ]
+}
+```
+
+The assistant header including the opening `<think>` is masked. The generated
+reasoning, closing `</think>`, answer, DSML calls and EOS are supervised together.
+In chat mode the header includes `</think>`, which is masked. A per-message
+`loss: false` or `only_last_assistant_loss` applies to the entire assistant turn.
+Tool replies are rendered in a user turn, ordered by call ID to match the
+assistant's calls. Tool definitions, results and other prompt tokens stay
+outside the loss. The text backbone rejects images, including images inside
+tool replies. If you set a custom cache hash, change it and rebuild the
+tokenization and packing caches before using the new format.
 
 Registered as `deepseek-v4.1` in four places: the messages module, its package
 `__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
@@ -545,6 +575,12 @@ and without the generation prompt: the same token IDs, and the supervised
 tokens are the ones of the template's `{% generation %}` blocks (14 tokens with
 3 supervised for a system, a user and an assistant turn, for example). The test
 needs a checkpoint directory and the reference checkout.
+
+The optional release tests also use `encoding/encoding.py` from the checkpoint
+directory. They compare prompts, input IDs and supervised tokens in chat and
+thinking modes, with and without tools and with both settings of
+`drop_thinking`. The release parser must reconstruct the function call from
+the decoded supervised tokens.
 
 ### 5.4 Compression alignment (stage 2)
 

@@ -50,9 +50,8 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
 
     @with_proxy_attention_flops
     def __call__(self, item: dict | list, **kwargs) -> DataItem | CacheItem:
-        tools = None
-        if isinstance(item, dict) and "tools" in item:
-            tools = item["tools"]
+        sample = item if isinstance(item, dict) else {}
+        tools = sample.get("tools")
         if isinstance(item, dict) and "messages" in item:
             item = item["messages"]
         if isinstance(item, dict) and "dialogs" in item:
@@ -69,7 +68,9 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         elif self.chat_template_name == "glm5.3":
             messages = Glm53ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "deepseek-v4.1":
-            messages = DeepseekV41ChatMessages(messages=item, tools=tools)
+            if not isinstance(item, list):
+                raise ValueError("DeepSeek V4.1 SFT expects a list of messages in 'messages' or 'dialogs'")
+            messages = DeepseekV41ChatMessages.from_sample(item, sample)
         else:
             messages = ChatMessages(messages=item, tools=tools)
         tokenized = messages.tokenize(self.tokenizer, self.chat_template)
@@ -107,7 +108,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
             if self.chat_template_name == "deepseek-v4.1":
-                _source_hash += "_deepseek_v41_chat_v1"
+                _source_hash += "_deepseek_v41_chat_v2"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (
