@@ -123,21 +123,25 @@ def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         list[dict[str, Any]]: Messages with tool results in call order, without changing the input.
     """
     merged: list[dict[str, Any]] = []
-    order: dict[str, int] = {}
+    pending: list[str | None] = []
     for is_user, group in groupby(messages, key=lambda m: m["role"] in ("user", "tool")):
         if not is_user:
             for message in group:
-                if message.get("tool_calls"):
-                    order = _call_order(message["tool_calls"])
+                if message["role"] == "assistant":
+                    if pending:
+                        raise ValueError("Missing tool results before the next assistant turn")
+                    # A final assistant call can be the completion being learned.
+                    pending = _call_ids(message.get("tool_calls") or [])
                 merged.append(message)
             continue
         content = [block for message in group for block in _user_blocks(message)]
-        # Only reorder results. Interleaved user text stays in place.
+        # Reorder only the result slots, leaving interleaved user content in place.
         indices = [i for i, b in enumerate(content) if isinstance(b, Mapping) and b.get("type") == "tool_result"]
-        if len(indices) > 1 and order:
-            results = sorted((content[i] for i in indices), key=lambda b: order.get(b.get("tool_use_id") or "", 0))
+        if indices or pending:
+            results = _ordered_results(pending, [content[i] for i in indices])
             for i, result in zip(indices, results, strict=True):
                 content[i] = result
+        pending = []
         merged.append({"role": "user", "content": content})
     return merged
 
@@ -177,21 +181,64 @@ def iter_content_parts(message: Mapping[str, Any]) -> Iterator[str]:
             raise NotImplementedError(f"DeepSeek-V4.1 text SFT cannot render a {block.get('type')!r} block")
 
 
-def _call_order(calls: list[dict[str, Any]]) -> dict[str, int]:
-    order = {}
-    for index, call in enumerate(calls):
+def _tool_id(value: Any, fallback: Any) -> str | None:
+    if value is None:
+        value = fallback
+    elif fallback is not None and fallback != value:
+        raise ValueError("Conflicting tool call IDs")
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ValueError("A tool call ID must be a nonempty string")
+    return value
+
+
+def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
+    ids: list[str | None] = []
+    for call in calls:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
             raise ValueError("Expected an OpenAI function call")
-        call_id = call.get("id") or call["function"].get("id")
-        if call_id:
-            order[call_id] = index
-    return order
+        ids.append(_tool_id(call.get("id"), call["function"].get("id")))
+    if len(ids) > 1 and None in ids:
+        raise ValueError("Parallel tool calls require an ID for each call")
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate tool call ID")
+    return ids
+
+
+def _ordered_results(calls: list[str | None], results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not calls:
+        raise ValueError("Tool result without a preceding assistant tool call")
+    unmatched = set(calls)
+    by_id: dict[str | None, dict[str, Any]] = {}
+    anonymous = None
+    for result in results:
+        key = _tool_id(result.get("tool_use_id"), result.get("tool_call_id"))
+        # The release pairs an unnamed single call with a generated reply ID.
+        if key is None or calls == [None]:
+            if anonymous is not None:
+                raise ValueError("Ambiguous tool results with missing tool_call_id")
+            anonymous = result
+        else:
+            if key in by_id:
+                raise ValueError(f"Duplicate tool result for {key!r}")
+            if key not in unmatched:
+                raise ValueError(f"Unknown tool_call_id {key!r}")
+            by_id[key] = result
+            unmatched.remove(key)
+    # A legacy id-less reply is unambiguous only after matching all explicit IDs.
+    if anonymous is not None:
+        if len(unmatched) != 1:
+            raise ValueError("Cannot infer a unique missing tool_call_id")
+        by_id[unmatched.pop()] = anonymous
+    if unmatched:
+        raise ValueError("Missing tool results for one or more calls")
+    return [by_id[key] for key in calls]
 
 
 def _user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     content = message.get("content_blocks", message.get("content", ""))
     if message["role"] == "tool":
-        return [{"type": "tool_result", "tool_use_id": message.get("tool_call_id"), "content": content}]
+        key = _tool_id(message.get("tool_call_id"), message.get("tool_use_id"))
+        return [{"type": "tool_result", "tool_use_id": key, "content": content}]
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     if not isinstance(content, list):

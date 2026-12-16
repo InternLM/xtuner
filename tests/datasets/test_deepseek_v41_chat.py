@@ -164,8 +164,11 @@ def test_text_blocks_are_joined_by_blank_lines():
     ],
 )
 def test_what_the_template_does_not_render_is_rejected(message):
+    messages = [message]
+    if message["role"] == "tool":
+        messages.insert(0, {"role": "assistant", "tool_calls": [CALL]})
     with pytest.raises(NotImplementedError):
-        DeepseekV41ChatMessages(messages=[message]).get_prompt()
+        DeepseekV41ChatMessages(messages=messages).get_prompt()
 
 
 def test_a_tokenizer_without_the_special_tokens_is_rejected():
@@ -377,6 +380,138 @@ class TestThinkingAndTools:
             messages[index][field] = "<｜deepseek_image｜>"
             with pytest.raises(ValueError, match="placeholder"):
                 DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+
+class TestStructuredSFT:
+    @pytest.mark.parametrize("wo_eos", [False, True])
+    def test_keeps_only_whole_supervised_replies(self, wo_eos: bool) -> None:
+        tokenizer = tiny_tokenizer()
+        messages = _conversation()
+        messages[2]["wo_eos"] = wo_eos
+        messages[2]["reasoning_content"] = f"hello {EOS} world"
+        row = {"messages": messages, "tools": TOOLS}
+        full = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")
+        first = full({**row, "messages": messages[:3]})
+        cut = first["num_tokens"]
+        length = full(row)["num_tokens"]
+        for limit, expected in ((1, 0), (cut - 1, 0), (cut, cut), (cut + 1, cut), (length - 1, cut), (length, length)):
+            fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1", max_length=limit)
+            result = fn(row)
+            assert result["num_tokens"] == expected
+            for key in ("input_ids", "labels"):
+                assert result[key] == full(row)[key][:expected]
+            fn.set_state("cache")
+            assert fn(row)["num_tokens"] == expected
+
+    def test_cut_inside_reasoning_drops_row_even_after_literal_eos(self) -> None:
+        tokenizer = tiny_tokenizer()
+        row = {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "thinking": f"world{EOS}thanks", "content": "Sure"},
+            ]
+        }
+        full = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(row)
+        limit = full["labels"].index(tokenizer.convert_tokens_to_ids(EOS)) + 1
+        limited = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1", max_length=limit)
+        assert limited(row)["num_tokens"] == 0
+
+    @pytest.mark.parametrize("only_last", [True, False])
+    def test_cut_does_not_unmask_old_responses(self, only_last: bool) -> None:
+        row = {"messages": _conversation(), "tools": TOOLS}
+        tokenizer = tiny_tokenizer()
+        size = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(row)["num_tokens"]
+        fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1", max_length=size - 1)
+        if only_last:
+            fn.chat_template = fn.chat_template.model_copy(update={"only_last_assistant_loss": True})
+        else:
+            row["messages"][2]["loss"] = False
+        assert fn(row)["num_tokens"] == 0
+
+    def test_length_budget_is_part_of_the_cache_key(self) -> None:
+        tokenizer = tiny_tokenizer()
+        keys = [
+            OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1", tokenizer_hash="toy", max_length=n).hash()
+            for n in (None, 10, 20)
+        ]
+        assert len(set(keys)) == len(keys)
+
+    @pytest.mark.parametrize(
+        ("call_ids", "result_ids", "error"),
+        [
+            (["a", "a"], [], "Duplicate tool call ID"),
+            (["a", None], ["a", None], "ID for each call"),
+            (["a", "b"], ["b", "b"], "Duplicate tool result"),
+            (["a", "b"], ["b", "c"], "Unknown tool_call_id"),
+            (["a", "b"], [None, None], "Ambiguous"),
+            (["a", "b"], [None], "unique"),
+            (["a", "b"], ["b"], "Missing tool results"),
+            (["a", "b"], ["a", "b", None], "unique"),
+            (["a"], [" "], "nonempty"),
+            (["a"], [1], "nonempty"),
+            ([], ["a"], "without a preceding"),
+        ],
+    )
+    def test_invalid_calls_and_results(self, call_ids: list, result_ids: list, error: str) -> None:
+        calls = [{**CALL, "id": key} for key in call_ids]
+        messages = [{"role": "assistant", "content": "", "tool_calls": calls}]
+        messages.extend({"role": "tool", "tool_call_id": key, "content": "result"} for key in result_ids)
+        with pytest.raises(ValueError, match=error):
+            DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+    @pytest.mark.parametrize("field", ["content", "content_blocks"])
+    def test_orphan_result_block(self, field: str) -> None:
+        message = {"role": "user", field: [{"type": "tool_result", "content": "orphan"}]}
+        with pytest.raises(ValueError, match="without a preceding"):
+            DeepseekV41ChatMessages(messages=[message]).get_prompt()
+
+    @pytest.mark.parametrize("followup", ["user", "assistant"])
+    def test_only_a_terminal_call_can_omit_its_results(self, followup: str) -> None:
+        messages = _conversation()[:3]
+        assert DeepseekV41ChatMessages(messages=messages).get_prompt()
+        messages.append({"role": followup, "content": "next"})
+        with pytest.raises(ValueError, match="Missing tool results"):
+            DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+    @pytest.mark.parametrize("conflict", ["call", "result"])
+    def test_conflicting_ids_are_rejected(self, conflict: str) -> None:
+        messages = _conversation()
+        if conflict == "call":
+            messages[2]["tool_calls"][0]["function"]["id"] = "b"
+        else:
+            messages[3]["tool_use_id"] = "b"
+        with pytest.raises(ValueError, match="Conflicting tool call IDs"):
+            DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+    def test_missing_last_id_is_inferred_after_matching_named_results(self) -> None:
+        messages = _conversation()
+        messages[2]["tool_calls"].append({**CALL, "id": "b"})
+        messages[3] = {
+            "role": "user",
+            "content_blocks": [
+                {"type": "tool_result", "content": "second"},
+                {"type": "text", "text": "middle"},
+                {"type": "tool_result", "tool_use_id": "a", "content": "first"},
+            ],
+        }
+        before = copy.deepcopy(messages)
+        prompt = DeepseekV41ChatMessages(messages=messages).get_prompt()
+        assert prompt.index(">first<") < prompt.index("middle") < prompt.index(">second<")
+        assert messages == before
+
+    def test_single_unnamed_call_accepts_generated_reply_id(self) -> None:
+        messages = _conversation()
+        del messages[2]["tool_calls"][0]["id"]
+        assert "<tool_result>result</tool_result>" in DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+    def test_ids_are_scoped_to_one_turn(self) -> None:
+        messages = _conversation()
+        messages.extend(_conversation()[2:])
+        chat = DeepseekV41ChatMessages(messages=messages)
+        assert chat.get_prompt().count("<tool_result>result") == 2
+        messages.append({"role": "tool", "tool_call_id": "a", "content": "late"})
+        with pytest.raises(ValueError, match="without a preceding"):
+            DeepseekV41ChatMessages(messages=messages).get_prompt()
 
 
 @pytest.fixture(scope="module")

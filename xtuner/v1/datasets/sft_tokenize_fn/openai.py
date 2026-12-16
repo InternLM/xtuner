@@ -78,11 +78,12 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
         if self.max_length is not None and len(input_ids) > self.max_length:
-            logger.info(
-                f"WARNING: input_ids length {len(input_ids)} exceeds model_max_length {self.max_length}. truncated!"
-            )
-            input_ids = input_ids[: self.max_length]
-            labels = labels[: self.max_length]
+            end = self.max_length
+            if isinstance(messages, DeepseekV41ChatMessages):
+                end = messages.sft_cutoff(labels, end)
+            logger.info(f"Truncating {len(input_ids)} tokens to {end} (max_length={self.max_length})")
+            input_ids = input_ids[:end]
+            labels = labels[:end]
 
         return DataItem(
             input_ids=input_ids,
@@ -108,7 +109,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
             if self.chat_template_name == "deepseek-v4.1":
-                _source_hash += "_deepseek_v41_chat_v2"
+                _source_hash += f"_deepseek_v41_chat_v3_{self.max_length}"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (

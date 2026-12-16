@@ -20,6 +20,7 @@ In thinking mode the prompt ends with ``<think>``. The assistant generates its r
 The text backbone rejects images, including images in tool replies.
 """
 
+from collections.abc import Mapping
 from typing import Any, Dict, List, Literal, NamedTuple, Optional
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
@@ -105,8 +106,15 @@ def _prepare_messages(messages: list[dict[str, Any]], tools: list[dict[str, Any]
             messages = [{**messages[0], "tools": tools}, *messages[1:]]
         else:
             messages = [{"role": "system", "content": "", "tools": tools}, *messages]
-    if any(m["role"] == "tool" or m.get("tool_calls") or m.get("content_blocks") for m in messages):
-        return merge_tool_results(messages)
+    for message in messages:
+        if message["role"] == "tool" or message.get("tool_calls") or message.get("content_blocks"):
+            return merge_tool_results(messages)
+        # A result can also appear in user content without a standalone tool message.
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content
+        ):
+            return merge_tool_results(messages)
     return messages
 
 
@@ -322,6 +330,46 @@ class DeepseekV41ChatMessages(BaseModel):
             drop_thinking=self.drop_thinking,
         )
         return {"input_ids": input_ids, "labels": labels}
+
+    def sft_cutoff(self, labels: list[int], max_length: int) -> int:
+        """Find a safe prefix for an overlong SFT row.
+
+        Plain chat keeps its historical token limit. For thinking and tools, a
+        supervised run is a whole assistant response including its reasoning,
+        calls and optional EOS. Assistant headers always separate runs. Use the
+        mask so that literal special tokens cannot manufacture a cutoff.
+
+        Args:
+            labels (list[int]): Untruncated labels, after applying turn loss flags.
+            max_length (int): Token budget of this row.
+
+        Returns:
+            int: Prefix length, or zero if no supervised response fits.
+        """
+        if max_length < 0:
+            raise ValueError("max_length must be non-negative")
+        if len(labels) <= max_length:
+            return len(labels)
+        structured = (
+            self.tools
+            or self.thinking_mode == "thinking"
+            or self.reasoning_effort is not None
+            or any(
+                m.get("tools") or m.get("tool_calls") or m.get("role") == "tool" or _reasoning(m)
+                for m in self.messages
+            )
+        )
+        if not structured:
+            return max_length
+
+        # If the first omitted token is supervised, back up past its entire response.
+        end = max_length
+        while end and labels[end] != IGNORE_INDEX:
+            end -= 1
+        # Also remove any trailing prompts and results (including their image spans).
+        while end and labels[end - 1] == IGNORE_INDEX:
+            end -= 1
+        return end
 
     def _loss_messages(self, chat_template: Optional[HybridChatTemplate]) -> List[Dict[str, Any]]:
         """The messages, with the loss kept on the last assistant message only

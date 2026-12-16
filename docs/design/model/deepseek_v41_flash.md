@@ -221,6 +221,18 @@ outside the loss. The text backbone rejects images, including images inside
 tool replies. If you set a custom cache hash, change it and rebuild the
 tokenization and packing caches before using the new format.
 
+Parallel calls need unique, nonempty string IDs within the turn. Results must
+cover all calls in that turn. One missing result ID is allowed if exactly one
+call remains after matching the named results. A single unnamed call may use
+a generated result ID. An assistant call can end a training example before
+any results arrive.
+
+For overlong thinking or tool-use examples, `SAMPLE_MAX_LENGTH` keeps the
+prefix through the last complete supervised assistant turn that fits. This
+includes EOS unless `wo_eos` is set. If no such turn fits, the tokenizer
+reports zero tokens so the dataset drops the example. The turn loss masks
+are applied before choosing the cutoff. Plain chat keeps its token limit.
+
 Registered as `deepseek-v4.1` in four places: the messages module, its package
 `__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
 `datasets/sft_tokenize_fn/openai.py`.
