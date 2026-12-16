@@ -12,6 +12,9 @@ Under sequence parallelism the ranks of a group share the images of a row: each 
 of them, and they exchange what they made (:class:`_GatherImages`).
 """
 
+from collections.abc import Mapping
+from pathlib import Path
+
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
@@ -67,6 +70,12 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
 
     config: DeepseekV41BaseConfig
     language_model: DeepseekV41
+
+    @override
+    def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
+        # The last submodule can copy the source config again. Reconcile the
+        # final config once the index includes vision, aligner and text weights.
+        self.language_model._write_hf_index(hf_dir, weight_map)
 
     @property
     @override

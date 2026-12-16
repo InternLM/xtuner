@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -60,6 +61,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     load_token_map,
     shard_row_range,
 )
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram_save import save_engram_rows
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_collapse
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.module.mtp import MTPConfig
@@ -149,6 +151,30 @@ def _linked(embedded: torch.Tensor, images: ImageEmbeddings) -> torch.Tensor:
         + images.image_newline[:1].sum()
     )
     return embedded + added * 0.0
+
+
+def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
+    text = raw.get("text_config", raw)
+    # Released FP8/FP4 weights have a sibling .scale, XTuner FP8 uses
+    # .weight_scale_inv. A decoded BF16 export carries neither.
+    quantized = any(
+        (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in weight_map)
+        or (key.endswith("_scale_inv") and key.removesuffix("_scale_inv") in weight_map)
+        for key in weight_map
+    )
+    if not quantized:
+        raw.pop("quantization_config", None)
+        text.pop("quantization_config", None)
+
+    stages = {int(match[1]) for key in weight_map if (match := re.match(r"^mtp\.(\d+)\.", key))}
+    if stages != set(range(len(stages))):
+        raise ValueError("Exported DSpark stages must be contiguous starting at mtp.0")
+    if stages or "num_nextn_predict_layers" in text:
+        text["num_nextn_predict_layers"] = len(stages)
+    if not stages:
+        for field in list(text):
+            if field.startswith("dspark_"):
+                del text[field]
 
 
 class DeepseekV41(MoE):
@@ -689,6 +715,41 @@ class DeepseekV41(MoE):
         return [prefix + tail]
 
     @override
+    def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
+        # Both sync and async exports have the global key set here. Async tensor
+        # files need not exist yet, so inspect names rather than opening shards.
+        path = hf_dir / "config.json"
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw.get("model_type") == "deepseek_v41":
+                _align_export_config(raw, weight_map)
+                path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        super()._write_hf_index(hf_dir, weight_map)
+
+    @override
+    def _prepare_hf_save_params(
+        self, hf_dir: Path, safetensors_prefix: str
+    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
+        params, weight_map = super()._prepare_hf_save_params(hf_dir, safetensors_prefix)
+        if self.engram_mesh is None:
+            return params, weight_map
+
+        # A single released table occupies 183 GiB in BF16. Even a one-item save bucket would
+        # exceed an H200. Write the row shards in place before the ordinary HF snapshot is staged.
+        remaining = []
+        for param, spec in params:
+            if not spec.name.endswith(".engram.embed.weight"):
+                remaining.append((param, spec))
+                continue
+            (key,) = spec.global_hf_keys
+            filename = f"{safetensors_prefix}-engram-{spec.name.split('.')[1]}.safetensors"
+            dtype = self.precision.save_dtype(spec.name, param.dtype, is_buffer=False)
+            save_engram_rows(hf_dir / filename, key, param, dtype, self.config.hf_save_cfg.bucket_size)
+            if dist.get_rank() == 0:
+                weight_map[key] = filename
+        return remaining, weight_map
+
+    @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
         """Let strict loading accept the checkpoint tensors that are read
         indirectly or not built.
@@ -1003,5 +1064,6 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The released configuration is copied verbatim when saving."""
+        """Start from the source config and align it with the exported
+        weights."""
         return None
