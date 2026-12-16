@@ -211,6 +211,7 @@ class BaseComposeModel(BaseModel):
             (self.multi_modal_projector, "model-projector"),
         ):
             file_to_names, weight_map = module._prepare_async_hf_snapshot(
+                hf_dir=tmp_hf_dir,
                 save_dtype=save_dtype,
                 safetensors_prefix=prefix,
                 device=DEVICE,

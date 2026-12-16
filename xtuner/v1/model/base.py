@@ -1198,6 +1198,7 @@ class BaseModel(nn.Module):
             tmp_hf_dir.mkdir(parents=True, exist_ok=True)
 
         file_to_names, weight_map = self._prepare_async_hf_snapshot(
+            hf_dir=tmp_hf_dir,
             save_dtype=save_dtype,
             safetensors_prefix=safetensors_prefix,
             device=DEVICE,
@@ -1259,6 +1260,7 @@ class BaseModel(nn.Module):
 
     def _prepare_async_hf_snapshot(
         self,
+        hf_dir: Path,
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
         device: torch.device | str = DEVICE,
@@ -1268,9 +1270,11 @@ class BaseModel(nn.Module):
         # matching the public synchronous save path.
         self._init_load_spec()
         self._assert_load_spec_initialized()
+        assert save_dtype in [torch.float8_e4m3fn, torch.bfloat16], f"save_dtype {save_dtype} is not supported"
         file_to_names: list[tuple[str, list[str]]] = []
-        weight_map: dict[str, str] = {}
+        params, weight_map = self._prepare_hf_save_params(hf_dir, safetensors_prefix)
         for safetensor_name, name_list, hf_tensor_list in self._iter_hf_save_chunks(
+            params=params,
             save_dtype=save_dtype,
             safetensors_prefix=safetensors_prefix,
             device=device,
@@ -1902,19 +1906,26 @@ class BaseModel(nn.Module):
             name = name.replace("_orig_mod.", "")
         return name
 
+    def _prepare_hf_save_params(
+        self, hf_dir: Path, safetensors_prefix: str
+    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
+        # Models can stream individual parameters that cannot be reconstructed on one device.
+        # Return the remaining parameters and index entries already written into this snapshot.
+        return self._load_spec_params(), {}
+
     def _iter_hf_save_chunks(
         self,
+        params: list[tuple[torch.Tensor, LoadSpec]],
         save_dtype: torch.dtype = torch.bfloat16,
         safetensors_prefix: str = "model",
         device: torch.device | str = "cpu",
     ) -> Generator[tuple[str, list[str], list[torch.Tensor]], None, None]:
-        assert save_dtype in [torch.float8_e4m3fn, torch.bfloat16], f"save_dtype {save_dtype} is not supported"
         save_rank = dist.get_rank() if dist.is_initialized() else 0
         saved_names: set[str] = set()
         safetensor_index = 0
 
         param_gen = self._get_hf_param(
-            self._load_spec_params(),
+            params,
             dtype=save_dtype,
             device=device,
             distributed_save=True,
@@ -2061,7 +2072,8 @@ class BaseModel(nn.Module):
         DEVICE_MODULE.empty_cache()
         assert save_dtype in [torch.float8_e4m3fn, torch.bfloat16], f"save_dtype {save_dtype} is not supported"
 
-        param_gen = self._get_hf_param(self._load_spec_params(), dtype=save_dtype, distributed_save=True)
+        params, weight_map = self._prepare_hf_save_params(hf_dir, safetensors_prefix)
+        param_gen = self._get_hf_param(params, dtype=save_dtype, distributed_save=True)
 
         # Tell me why! why! old cao! @HIT-cwh
         # mp_context = multiprocessing.get_context("fork")
@@ -2074,7 +2086,6 @@ class BaseModel(nn.Module):
             save_rank = 0
 
         save_futures = []
-        weight_map = {}
         safetensor_index = 0
 
         for name_list, hf_tensor_list in param_gen:

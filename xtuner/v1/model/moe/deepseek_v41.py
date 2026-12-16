@@ -77,6 +77,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     load_token_map,
     shard_row_range,
 )
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram_save import save_engram_rows
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_collapse
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.module.mtp import MTPConfig
@@ -1094,6 +1095,29 @@ class DeepseekV41(MoE):
             return True
         mtp_match = re.match(r"^mtp\.(\d+)\.", key)
         return mtp_match is not None and int(mtp_match.group(1)) >= len(self.mtp)
+
+    @override
+    def _prepare_hf_save_params(
+        self, hf_dir: Path, safetensors_prefix: str
+    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
+        params, weight_map = super()._prepare_hf_save_params(hf_dir, safetensors_prefix)
+        if self.engram_mesh is None:
+            return params, weight_map
+
+        # A single released table occupies 183 GiB in BF16. Even a one-item save bucket would
+        # exceed an H200. Write the row shards in place before the ordinary HF snapshot is staged.
+        remaining = []
+        for param, spec in params:
+            if not spec.name.endswith(".engram.embed.weight"):
+                remaining.append((param, spec))
+                continue
+            (key,) = spec.global_hf_keys
+            filename = f"{safetensors_prefix}-engram-{spec.name.split('.')[1]}.safetensors"
+            dtype = self.precision.save_dtype(spec.name, param.dtype, is_buffer=False)
+            save_engram_rows(hf_dir / filename, key, param, dtype, self.config.hf_save_cfg.bucket_size)
+            if dist.get_rank() == 0:
+                weight_map[key] = filename
+        return remaining, weight_map
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
