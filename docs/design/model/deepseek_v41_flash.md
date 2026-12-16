@@ -511,6 +511,12 @@ each stage also keeps its released `mtp.*.ffn.gate.bias_vl` buffer in FP32
 through strict HF loading and export. Disabling the drafter accepts
 `mtp.*` in the input checkpoint and leaves it out of the export.
 
+A four-layer [training crop](../../../examples/v1/config/README.md#native-dspark-draft-training)
+can retain the three draft stages with `--mtp-target-layers 1 2 3`. The number of features
+must match the input projection. The tool appends the original uncompressed draft schedule
+to the shortened target schedule and drops references to removed KV, index and Engram layers.
+The default crop omits the drafter and clears the associated metadata.
+
 ## 4. Deferred — decisions
 
 - **A reference forward of more than the first layers.** With the released

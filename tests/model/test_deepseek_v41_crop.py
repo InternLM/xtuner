@@ -2,6 +2,12 @@
 """The crop tool of the DeepSeek-V4.1 release, ``make_deepseek_v41_crop.py``, on a release of
 three layers in miniature: a directory of links or one of its own, with and without the vision
 side.
+
+TestDSparkCrop:
+    test_keep_draft: Native stages, their scales and schedule in a copy or symlink crop.
+    test_invalid_draft: Incompatible stage metadata or feature mapping stops before writing.
+    test_target_only: Omit stale draft metadata when dropping the draft weights.
+    test_read_only_source: Protect the source even with an explicit overwrite.
 """
 
 import json
@@ -43,7 +49,9 @@ SHARDS = {
         "image_start",
         "image_end",
         "image_newline",
-        "mtp.layers.0.weight",
+        "mtp.0.main_proj.weight",
+        "mtp.0.main_proj.scale",
+        "mtp.1.ffn.gate.bias_vl",
     ),
 }
 TEXT_KEYS = {
@@ -219,3 +227,83 @@ class TestCrop:
         assert [path.name for path in save.iterdir()] == ["mine"]
         assert run(release, save, "--mode", "symlink", "--overwrite").returncode == 0
         assert not (save / "mine").exists()
+
+
+class TestDSparkCrop:
+    """The optional draft stages of a cropped checkpoint need an explicit feature mapping."""
+
+    @pytest.fixture
+    def draft(self, release: Path) -> Path:
+        path = release / "config.json"
+        config = json.loads(path.read_text())
+        config["text_config"].update(
+            num_nextn_predict_layers=2,
+            dspark_target_layer_ids=[1, 2],
+            dspark_block_size=5,
+            compress_ratios=[0, 0, 2, 0, 0],
+            kv_source_layer_ids=[2],
+            index_source_layer_ids=[2],
+            candidate_source_layer_id=2,
+            engram_layer_ids=[1, 2],
+            engram_num_embeddings=[11, 17],
+        )
+        path.write_text(json.dumps(config))
+        return release
+
+    @pytest.mark.parametrize(("mode", "vision"), [("copy", False), ("symlink", True)])
+    def test_keep_draft(self, draft: Path, tmp_path: Path, mode: str, vision: bool) -> None:
+        # 裁剪保留原生草稿和缩放张量，特征映射与压缩计划匹配新的主干层数。
+        source = (draft / "config.json").read_bytes()
+        save = tmp_path / "cropped"
+        args = ["--mode", mode, "--mtp-target-layers", "0", "1"]
+        if vision:
+            args.append("--vision")
+        result = run(draft, save, *args)
+        assert result.returncode == 0, result.stderr
+        original = tensors_of(draft)
+        stage_keys = {key for key in original if key.startswith("mtp.")}
+        assert set(json.loads((save / INDEX).read_text())["weight_map"]) == expected_keys(vision) | stage_keys
+        stored = tensors_of(save)
+        assert all(torch.equal(stored[key], original[key]) for key in stage_keys)
+        text = json.loads((save / "config.json").read_text())["text_config"]
+        assert text["num_hidden_layers"] == 2 and text["num_nextn_predict_layers"] == 2
+        assert text["dspark_target_layer_ids"] == [0, 1] and text["dspark_block_size"] == 5
+        assert text["compress_ratios"] == [0, 0, 0, 0]
+        assert text["kv_source_layer_ids"] == text["index_source_layer_ids"] == []
+        assert text["candidate_source_layer_id"] == -1
+        assert text["engram_layer_ids"] == [1] and text["engram_num_embeddings"] == [11]
+        assert (draft / "config.json").read_bytes() == source
+
+    @pytest.mark.parametrize("targets", [["0"], ["0", "2"], ["1", "1"], ["0", "1"]])
+    def test_invalid_draft(self, draft: Path, tmp_path: Path, targets: list[str]) -> None:
+        # 目标层数、顺序、范围或草稿分片不合法时，不写入输出目录。
+        if targets == ["0", "1"]:
+            index = json.loads((draft / INDEX).read_text())
+            del index["weight_map"]["mtp.1.ffn.gate.bias_vl"]
+            (draft / INDEX).write_text(json.dumps(index))
+        save = tmp_path / "invalid"
+        result = run(draft, save, "--mtp-target-layers", *targets)
+        assert result.returncode and "DSpark" in result.stderr
+        assert not save.exists()
+
+    def test_target_only(self, draft: Path, tmp_path: Path) -> None:
+        # 默认裁剪丢弃草稿权重时也清除对应的配置项。
+        save = tmp_path / "target"
+        result = run(draft, save, "--mode", "symlink")
+        assert result.returncode == 0, result.stderr
+        text = json.loads((save / "config.json").read_text())["text_config"]
+        assert text["num_nextn_predict_layers"] == 0
+        assert text["compress_ratios"] == [0, 0]
+        assert text["kv_source_layer_ids"] == text["index_source_layer_ids"] == []
+        assert text["candidate_source_layer_id"] == -1
+        assert text["engram_layer_ids"] == [1] and text["engram_num_embeddings"] == [11]
+        assert not any(key.startswith("dspark_") for key in text)
+        assert not any(k.startswith("mtp.") for k in json.loads((save / INDEX).read_text())["weight_map"])
+
+    def test_read_only_source(self, draft: Path) -> None:
+        # 显式覆盖也不能改写源模型或删除包含它的目录。
+        source = (draft / "config.json").read_bytes()
+        for output in (draft, draft.parent):
+            result = run(draft, output, "--overwrite", "--mtp-target-layers", "0", "1")
+            assert result.returncode and "source" in result.stderr
+            assert (draft / "config.json").read_bytes() == source

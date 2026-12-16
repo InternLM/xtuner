@@ -48,3 +48,16 @@ The examples freeze the Engram tables by default in the first two modes. The dra
 image-conditioned hidden states. It predicts supervised text within each document.
 An HF export made with the drafter off omits its weights. Use a checkpoint containing the
 draft layers to enable them again.
+
+To exercise both entries with the first four backbone layers and all three draft stages,
+run the converter from the repository root with a fresh destination.
+
+```bash
+python xtuner/tools/model_converters/make_deepseek_v41_crop.py \
+    --source "$RELEASE" --save "$CROP" --layers 4 --vision --mtp-target-layers 1 2 3
+export DEEPSEEK_V41_MODEL_PATH="$CROP" ENABLE_MTP=1
+```
+
+The release reads features from layers 37, 38 and 39. The crop uses layers 1, 2 and 3
+(zero-based) and preserves the original draft weights. This changes their inputs, so use
+the crop for training checks and the full checkpoint for quality measurements.
