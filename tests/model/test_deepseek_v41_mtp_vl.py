@@ -67,7 +67,7 @@ class TestDSparkVisionLanguage:
             assert out.loss.requires_grad == (not freeze_text or not freeze_vision)
             (out.loss + out.mtp_loss).backward()
         for module, trainable in (
-            (model.language_model.mtp, True),
+            *((stage, True) for stage in model.language_model.mtp),
             (model.language_model.layers, not freeze_text),
             (model.vision_tower, not freeze_vision),
             (model.multi_modal_projector, not freeze_vision),

@@ -1226,7 +1226,8 @@ class TestTheComparisonOnASmallModel(unittest.TestCase):
 
     def test_every_mode_runs_and_the_models_are_left_as_they_were(self):
         from nemo_automodel.components.models.common import BackendConfig
-        from test_deepseek_v41_reference_parity import load_automodel_deepseek_v41, pair
+
+        from .test_deepseek_v41_reference_parity import load_automodel_deepseek_v41, pair
 
         backend = BackendConfig(
             attn="eager", linear="torch", rms_norm="torch_fp32", experts="torch_mm", dispatcher="torch"

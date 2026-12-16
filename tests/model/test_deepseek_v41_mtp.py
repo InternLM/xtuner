@@ -1135,9 +1135,15 @@ def _ep_fsdp_muon_gpu_worker(rank: int, world_size: int, store_path: str, out_di
             total_0 = out_0.loss + out_0.mtp_loss
             total_0.backward()
             model.scale_and_reduce_grad()
+            # 目标特征全部分离后，重计算仍须保留三个草稿阶段的梯度。
+            for name, param in model.mtp.named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None, name
+            if freeze_backbone:
+                assert all(param.grad is None for param in model.layers.parameters())
             grads = [p.grad for _, p in model.trainable_parameters() if p.grad is not None]
             grad_norm, _ = model.cal_grad_norm(grads)
-            assert torch.isfinite(grad_norm), f"freeze_backbone={freeze_backbone} non-finite grad_norm"
+            assert torch.isfinite(grad_norm) and grad_norm > 0, f"freeze_backbone={freeze_backbone} {grad_norm=}"
             optimizer.step()
             optimizer.zero_grad()
 
