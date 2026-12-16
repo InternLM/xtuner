@@ -642,3 +642,30 @@ class TestTrainBatchTargets(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reward score"):
             batch.trajectory_data()
+
+
+class TestTeacherBuildMeshPrefix(unittest.TestCase):
+    def test_teacher_build_model_cfg_assigns_unique_mesh_prefix_per_build(self):
+        from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
+        from xtuner.v1.model.dense.qwen3 import Qwen3Dense4BConfig
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager
+
+        manager = TrainTeacherManager.__new__(TrainTeacherManager)
+        manager._teacher_mesh_generation = 0
+        dense_cfg = Qwen3Dense4BConfig()
+        compose_cfg = Glm53BaseConfig.model_construct(text_config=Qwen3Dense4BConfig())
+        manager._teacher_configs = [
+            SimpleNamespace(model_cfg=dense_cfg),
+            SimpleNamespace(model_cfg=compose_cfg),
+        ]
+
+        built_0a = manager._teacher_build_model_cfg(0)
+        built_1a = manager._teacher_build_model_cfg(1)
+        built_0b = manager._teacher_build_model_cfg(0)
+
+        prefixes = [built_0a.mesh_prefix, built_1a.text_config.mesh_prefix, built_0b.mesh_prefix]
+        self.assertEqual(len(set(prefixes)), 3)
+        self.assertNotIn("default", prefixes)
+        # Original configs remain unmodified.
+        self.assertEqual(dense_cfg.mesh_prefix, "default")
+        self.assertEqual(compose_cfg.text_config.mesh_prefix, "default")

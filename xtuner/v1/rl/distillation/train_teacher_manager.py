@@ -18,6 +18,7 @@ from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.loss import LogProbConfig, LogProbContext, TopKLogProbConfig, TopKLogProbContext
 from xtuner.v1.loss.utils import sp_gather, sp_split
 from xtuner.v1.model.base import BaseModel as XtunerBaseModel
+from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.rl.model_utils import (
     FrozenModel,
@@ -128,13 +129,14 @@ class TrainTeacherManager:
 
         self._teacher_configs = config.teachers
         self._prefetch_enabled = config.prefetch
+        self._teacher_mesh_generation = 0
         self._teachers: list[FrozenModel | None] = []
-        for teacher_config in config.teachers:
+        for teacher_index, teacher_config in enumerate(config.teachers):
             if teacher_config.residency == "disk":
                 self._teachers.append(None)
                 continue
             teacher = build_frozen_model(
-                teacher_config.model_cfg,
+                self._teacher_build_model_cfg(teacher_index),
                 teacher_config.model_path,
                 teacher_config.fsdp_cfg,
             )
@@ -200,6 +202,30 @@ class TrainTeacherManager:
         )
         return min(base_length, pack_max_length) if pack_max_length is not None else base_length
 
+    def _teacher_build_model_cfg(self, teacher_index: int) -> Any:
+        """Return a model_cfg copy with a unique mesh_prefix for this build.
+
+        PyTorch's global ``_mesh_resources`` indexes sub-meshes by ``mesh_dim_names``.
+        Giving each Teacher build its own ``mesh_prefix`` prevents concurrently-alive
+        Teachers (during prefetch) or the Student Actor from sharing ``_mesh_resources``
+        entries and binding FSDP parameters to another model's soon-to-be-destroyed
+        process groups.
+        """
+        model_cfg = self._teacher_configs[teacher_index].model_cfg
+        generation = getattr(self, "_teacher_mesh_generation", 0) + 1
+        self._teacher_mesh_generation = generation
+        prefix = f"teacher_{teacher_index}_g{generation}"
+        if isinstance(model_cfg, BaseComposeConfig):
+            text_cfg = model_cfg.text_config
+            if isinstance(text_cfg, TransformerConfig):
+                return model_cfg.model_copy(
+                    update={"text_config": text_cfg.model_copy(update={"mesh_prefix": prefix})}
+                )
+            return model_cfg
+        if isinstance(model_cfg, TransformerConfig):
+            return model_cfg.model_copy(update={"mesh_prefix": prefix})
+        return model_cfg
+
     def _build_disk_teacher(self, teacher_index: int, device: torch.device | str) -> FrozenModel:
         teacher_config = self._teacher_configs[teacher_index]
         fsdp_cfg = teacher_config.fsdp_cfg
@@ -208,7 +234,7 @@ class TrainTeacherManager:
         process_groups_before = self._snapshot_process_groups()
         try:
             teacher = build_frozen_model(
-                teacher_config.model_cfg,
+                self._teacher_build_model_cfg(teacher_index),
                 teacher_config.model_path,
                 fsdp_cfg,
                 target_device=device,
@@ -239,7 +265,7 @@ class TrainTeacherManager:
         fsdp_cfg = teacher_config.fsdp_cfg
         process_groups_before = self._snapshot_process_groups()
         try:
-            model = build_frozen_model_shell(teacher_config.model_cfg, fsdp_cfg)
+            model = build_frozen_model_shell(self._teacher_build_model_cfg(teacher_index), fsdp_cfg)
         except BaseException:
             self._destroy_process_groups(self._new_process_groups(process_groups_before))
             raise
@@ -866,7 +892,7 @@ class TrainTeacherManager:
                 teacher = self._build_disk_teacher(teacher_index, DEVICE)
         elif teacher is None:
             teacher = build_frozen_model(
-                teacher_config.model_cfg,
+                self._teacher_build_model_cfg(teacher_index),
                 teacher_config.model_path,
                 teacher_config.fsdp_cfg,
                 precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
