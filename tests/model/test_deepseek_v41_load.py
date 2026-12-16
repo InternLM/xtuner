@@ -11,6 +11,7 @@ reference is not installed, this one is not.
 """
 
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -19,6 +20,7 @@ from safetensors.torch import save_file
 
 from xtuner._testing.deepseek_v41_checkpoint import released_directory, released_from_xtuner
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.utils import Config
 
 
 # The tiny released configuration has a 9-token vocabulary with Engram on (see released_raw).
@@ -171,3 +173,42 @@ def test_unquantized_layout_loads_intact(tmp_path):
         assert torch.equal(
             parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
         ), name
+
+
+def test_sft_resume_keeps_source_for_frozen_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CHECKPOINT_INTERVAL", raising=False)
+    source = released_directory(tmp_path / "release", vocab_size=VOCAB, with_engram=True)
+    config = Path(__file__).resolve().parents[2] / "examples/v1/config/sft_deepseek_v41.py"
+    checkpoint = str(tmp_path / "snapshot-step-2")
+    env = {
+        "DEEPSEEK_V41_MODEL_PATH": str(source),
+        "ALPACA_PATH": str(tmp_path / "data.jsonl"),
+        "WORK_DIR": str(tmp_path),
+        "SNAPSHOT_INTERVAL": "2",
+        "AUTO_RESUME": "0",
+        "RESUME_FROM": "",
+        "ENABLE_MTP": "0",
+        "FREEZE_ENGRAM_TABLES": "1",
+        "OPTIMIZER": "muon",
+    }
+
+    with patch.dict("os.environ", {**env, "RESUME_FROM": checkpoint}):
+        trainer = Config.fromfile(config)["trainer"]
+    assert trainer.snapshot_interval == 2 and trainer.checkpoint_interval is None
+    assert not trainer.auto_resume and trainer.model_cfg.freeze_engram_tables
+    assert Path(trainer.load_from) == source and Path(trainer.tokenizer_path) == source
+    resume = trainer.load_checkpoint_cfg
+    assert resume.checkpoint_path == checkpoint
+    assert resume.load_optimizer_states and resume.load_optimizer_args
+    assert resume.load_scheduler and resume.load_dataset
+
+    with patch.dict("os.environ", {**env, "AUTO_RESUME": "1", "CHECKPOINT_INTERVAL": "4"}):
+        trainer = Config.fromfile(config)["trainer"]
+    assert trainer.auto_resume and trainer.load_checkpoint_cfg.checkpoint_path is None
+    assert trainer.snapshot_interval == 2 and trainer.checkpoint_interval == 4
+
+    with (
+        patch.dict("os.environ", {**env, "AUTO_RESUME": "1", "RESUME_FROM": checkpoint}),
+        pytest.raises(ValueError, match="RESUME_FROM or AUTO_RESUME"),
+    ):
+        Config.fromfile(config)

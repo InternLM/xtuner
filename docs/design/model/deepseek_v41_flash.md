@@ -284,6 +284,20 @@ repository's other examples and saves unless `DEBUG_SKIP_SAVE` is set. The
 release does not fit one node; the configuration was exercised on a crop of
 its first four layers, `ci/config/deepseek_v41_flash_4layers.py` below.
 
+To resume SFT, point `RESUME_FROM` at the directory containing `weights/`,
+`train_state.json`, `lr_scheduler` and `dataloader`. Alternatively, set
+`AUTO_RESUME=1` and reuse `WORK_DIR` to pick its latest training checkpoint.
+Use just one of these options. Keep `DEEPSEEK_V41_MODEL_PATH` pointing to
+the same HF source because DCP skips frozen parameters by default. Keep the
+input data, packing, optimizer and total step schedule consistent. A standalone
+HF export starts a new optimizer and data iterator.
+
+`SNAPSHOT_INTERVAL` requests a rolling training checkpoint. Set
+`CHECKPOINT_INTERVAL` as well to retain regular checkpoints. With saving
+enabled the trainer also exports HF weights on the last step, so budget disk
+space for both formats. `DEBUG_SKIP_SAVE=1` disables all writes of checkpoints
+and HF weights while allowing a checkpoint to be loaded.
+
 `ci/config/deepseek_v41_flash.py` is a smoke test for one node. The released
 model does not fit one, so it keeps the shapes that drive the kernels and the
 memory of a layer (64 heads of width 512, the compression schedule, the frozen
@@ -499,9 +513,9 @@ parallel drafter (`DeepseekV41MTPConfig` / `DeepseekV41MTPStage`), enabled via
   model move under rounding-level noise (§5.8) and a difference of the
   kernels cannot be told from that noise at the logits. The numbers and the
   runs are in the alignment notes, not in this repository.
-- **Full GPU checkpoint round trip.** Small split-table HF exports and a
-  training-state round trip are covered on CPUs (§5.7). Exporting and
-  resuming an entire released model on GPUs remain unverified.
+- **Full GPU checkpoint round trip.** The four-layer crop covers HF export
+  and recovery from a training snapshot on one node (§5.7). The corresponding
+  forty-layer run remains unverified.
 - **The whole release on more than one node.** The release does not fit one
   node; the forty layers were never loaded anywhere. Fifteen layers load and
   run a forward on eight H200 (§5.8), without an optimizer step.
@@ -714,6 +728,18 @@ The three-process CPU test with FSDP and AdamW also restores the
 trainable table and its optimizer state through DCP. Applying the same next
 gradient reproduced the next update bitwise. The default DCP policy skips
 frozen parameters, so restore those from the original weights.
+
+A separate single-node run used the first four released layers, eight H200s,
+EP8, SP1, a frozen Engram table, Muon with host swapping and a global batch
+of eight 512-token rows. The job took a rolling snapshot after step 2. A new
+process group resumed the snapshot and repeated step 3 with the same schedule.
+With `SPARSE_ATTN_BACKEND=torch` and `XTUNER_DETERMINISTIC=true`, both runs
+used the same next eight rows, with loss 15.14799690 and gradient norm
+52.78158569. Per-rank byte digests of all parameters and optimizer tensors
+matched both before and after that step. The fast `flash_mla_cudnn` backend
+also restored the snapshot exactly. Its backward can give slightly different
+updates (§3.9). Budget separate space for the DCP snapshot (about 426 GiB
+here), the HF export (about 289 GiB) and transient host copies on resume.
 
 Expert TP, CPU offload and compile together with split tables remain
 unverified. Reading rows requires safetensors. The loader rejects `.bin`
