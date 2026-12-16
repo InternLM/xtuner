@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -138,6 +139,30 @@ FLASH_ENGRAM: dict = {
 _UNBUILT_CHECKPOINT_KEY = re.compile(
     r"^(?:vision\.|aligner\.|image_(?:start|end|newline)$|(?:layers|mtp)\.\d+\.ffn\.gate\.bias_vl$)"
 )
+
+
+def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
+    text = raw.get("text_config", raw)
+    # Released FP8/FP4 weights have a sibling .scale, XTuner FP8 uses
+    # .weight_scale_inv. A decoded BF16 export carries neither.
+    quantized = any(
+        (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in weight_map)
+        or (key.endswith("_scale_inv") and key.removesuffix("_scale_inv") in weight_map)
+        for key in weight_map
+    )
+    if not quantized:
+        raw.pop("quantization_config", None)
+        text.pop("quantization_config", None)
+
+    stages = {int(match[1]) for key in weight_map if (match := re.match(r"^mtp\.(\d+)\.", key))}
+    if stages != set(range(len(stages))):
+        raise ValueError("Exported DSpark stages must be contiguous starting at mtp.0")
+    if stages or "num_nextn_predict_layers" in text:
+        text["num_nextn_predict_layers"] = len(stages)
+    if not stages:
+        for field in list(text):
+            if field.startswith("dspark_"):
+                del text[field]
 
 
 class DeepseekV41(MoE):
@@ -1097,6 +1122,18 @@ class DeepseekV41(MoE):
         return mtp_match is not None and int(mtp_match.group(1)) >= len(self.mtp)
 
     @override
+    def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
+        # Both sync and async exports have the global key set here. Async tensor
+        # files need not exist yet, so inspect names rather than opening shards.
+        path = hf_dir / "config.json"
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw.get("model_type") == "deepseek_v41":
+                _align_export_config(raw, weight_map)
+                path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        super()._write_hf_index(hf_dir, weight_map)
+
+    @override
     def _prepare_hf_save_params(
         self, hf_dir: Path, safetensors_prefix: str
     ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
@@ -1438,7 +1475,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The released configuration is copied verbatim when saving."""
+        """Start from the source config and align it with the exported
+        weights."""
         return None
 
 

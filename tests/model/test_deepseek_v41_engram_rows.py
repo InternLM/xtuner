@@ -39,7 +39,7 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
 from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model import DeepseekV41Config, DeepseekV41MTPConfig
 from xtuner.v1.model.base import DEVICE_MODULE
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41 import engram_save
@@ -198,6 +198,63 @@ def test_rows_cannot_be_read_from_a_bin_checkpoint(tmp_path):
     loader = HFCheckpointLoader(str(tmp_path))
     with pytest.raises(ValueError, match="cannot be read on their own"):
         loader.load_rows("table.weight", 0, 3)
+
+
+class TestHFExportConfig:
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("scale", [None, "embed.scale", "embed.weight_scale_inv"])
+    def test_match_saved_keys_without_modifying_source(self, tmp_path: Path, nested: bool, scale: str | None) -> None:
+        source, target = tmp_path / "source", tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+        text = {"num_nextn_predict_layers": 3, "dspark_target_layer_ids": [3, 4, 5], "keep": 42}
+        raw = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fp8"}}
+        if nested:
+            raw.update(text_config={**text, "quantization_config": raw["quantization_config"]})
+        else:
+            raw.update(text)
+        path = source / "config.json"
+        path.write_text(json.dumps(raw))
+        model = _build(_tiny_config())
+        model.set_hf(source)
+        files = {"embed.weight": "model.safetensors"}
+        if scale:
+            files[scale] = "model.safetensors"
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        config = out.get("text_config", out)
+        assert config["num_nextn_predict_layers"] == 0 and "dspark_target_layer_ids" not in config
+        assert config["keep"] == 42
+        with pytest.raises(ValueError, match="num_nextn_predict_layers"):
+            DeepseekV41MTPConfig.from_hf(target)
+        assert ("quantization_config" in out) == (scale is not None)
+        assert ("quantization_config" in config) == (scale is not None)
+
+        files.update({f"mtp.{i}.norm.weight": "model.safetensors" for i in range(3)})
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        config = out.get("text_config", out)
+        assert config["num_nextn_predict_layers"] == 3
+        assert config["dspark_target_layer_ids"] == [3, 4, 5]
+        mtp = DeepseekV41MTPConfig.from_hf(target)
+        assert mtp.num_layers == 3 and mtp.target_layer_ids == [3, 4, 5]
+        assert json.loads(path.read_text()) == raw
+
+    def test_orphan_scale_and_incomplete_draft(self, tmp_path: Path) -> None:
+        source, target = tmp_path / "source", tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+        raw = {"model_type": "deepseek_v41", "num_nextn_predict_layers": 3, "quantization_config": {}}
+        (source / "config.json").write_text(json.dumps(raw))
+        model = _build(_tiny_config())
+        model.set_hf(source)
+        files = {"layers.0.attn.scale": "model.safetensors", "mtp.0.norm.weight": "model.safetensors"}
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        assert out["num_nextn_predict_layers"] == 1 and "quantization_config" not in out
+        files["mtp.2.norm.weight"] = "model.safetensors"
+        with pytest.raises(ValueError, match="contiguous"):
+            model._write_hf_index_and_config(target, files)
 
 
 class TestEngramSave:
@@ -388,6 +445,10 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
         try:
             assert model.async_save_hf(async_target).result(timeout=60) == async_target
             assert (("root", "hf"), ("name", TABLE_KEY)) not in model._async_hf_tensor_cache
+            for saved in (target, async_target):
+                raw = json.loads((saved / "config.json").read_text())
+                assert "quantization_config" not in raw
+                assert raw["text_config"] == {"num_nextn_predict_layers": 0}
             loader = HFCheckpointLoader(str(async_target))
             assert torch.equal(loader.load_rows(TABLE_KEY, start, end), expected[start:end].bfloat16())
         finally:
@@ -511,6 +572,12 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
     weight, scale = _encode_table(torch.randn(113, 4))
     scale_key = TABLE_KEY.removesuffix(".weight") + ".scale"
     save_file({TABLE_KEY: weight, scale_key: scale}, str(released / "model.safetensors"))
+    config = {
+        "model_type": "deepseek_v41",
+        "quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4"},
+        "text_config": {"num_nextn_predict_layers": 3, "dspark_block_size": 5},
+    }
+    (released / "config.json").write_text(json.dumps(config))
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.

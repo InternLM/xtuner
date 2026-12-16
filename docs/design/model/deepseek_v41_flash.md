@@ -346,6 +346,10 @@ table stays where the other parameters are).
   The background writer handles the remaining weights. The release stores
   these tables in FP8 with scales. An HF export stores their decoded BF16
   values, about 183.1 GiB of disk per table, including when they are frozen.
+  The exported `config.json` follows the final weight index. Decoded weights
+  without paired scales lose the source FP8/FP4 `quantization_config`. The
+  number of prediction layers reflects the saved `mtp.*` stages. A backbone
+  export clears the source DSpark settings. The source files stay unchanged.
 - **Gradient norm and optimizer.** The gradient is a shard on the mesh of the
   tables; `cal_grad_norm` groups by mesh and reduces it there, and the
   optimizer sees a parameter like the others.
