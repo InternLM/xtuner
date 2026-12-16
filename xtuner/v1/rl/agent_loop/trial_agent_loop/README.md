@@ -30,7 +30,11 @@ result = await trial_cfg.build(ctx).run()
 
 训练任务设 `TrialAgentLoopConfig(audit_glm_tools=True, ...)`，蒸馏配置设 `DistillationLossConfig(tool_protocol_mode="audit", ...)`。两项默认分别为 `False` 和 `"off"`。仅支持直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。混训时只在目标任务开启导出。
 
-`export_session` 在共享前缀去重后导出有监督的回复区间与当轮工具要求。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。跳过思考内容、正文后的示例、不明确的工具声明及条件要求。仅处理独立 GLM 控制符。
+`export_session` 在共享前缀去重后导出有监督的回复区间与当轮工具声明。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。审计和屏蔽均保留原始标签、全局有效 token 分母及教师路由。
+
+检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。
+
+已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、重复字段及无变化编辑。仅对可确定顶层必填约束的声明检查缺参和禁止闭合，保留对带默认值字段的豁免。
 
 `audit` 保留原损失。`reduced_tool_audited_tokens` 统计有可用声明的回复监督位，`reduced_tool_student_error_tokens` 统计缺参、结构损坏、截断值、特定重复参数和无变化编辑的区间并集。`reduced_tool_forbidden_close_positions` 统计已识别工具仍缺必填键或参数对未完成的预测位。其间教师唯一最高概率为 `</tool_call>` 的位置计入 `reduced_tool_teacher_error_tokens`。计数单位均为 token。
 
