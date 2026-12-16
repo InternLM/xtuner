@@ -25,3 +25,9 @@ with matching `tool_call_id` values. The VL entry also accepts images in tool re
 The [chat example](../../../docs/design/model/deepseek_v41_flash.md) shows the full record.
 A length limit keeps complete supervised replies and their images. Rows without a complete
 training target are dropped.
+
+## Muon resume
+
+With `OPTIMIZER=muon` and `SWAP_OPTIMIZER=1`, DCP restores swapped moments into their
+pinned CPU buffers. Set `SWAP_OPTIMIZER_GIB` for partial offload. The current run selects
+which buffers stay on the host. The checkpoint format and the resume options above stay the same.

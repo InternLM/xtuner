@@ -54,3 +54,5 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 [文本和图文入口](examples/v1/config/README.md)共用训练快照与 HF 导出路径。修改行分片保存时，检查同步、异步、单个 rank 写入失败和严格重载，参见 `tests/model/test_deepseek_v41_engram_rows.py`。续训时保留冻结权重的原始来源。
 
 修改 Thinking、DSML 或截断时，同步验证文本与图文的监督标签、图片顺序、缓存长度和实际长度，参见 `tests/datasets/test_deepseek_v41_tools.py`。
+
+调整 Muon 续训路径时，核对卸载预算切换、重复加载以及恢复后下一次更新，参见 `tests/optim/test_muon.py`。
