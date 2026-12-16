@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Chat template of DeepSeek-V4.1-Flash in its standard chat mode.
+"""Chat template of DeepSeek-V4.1-Flash for chat, thinking and tool use.
 
 This is the layout the AutoModel recipes fine-tune with::
 
@@ -14,9 +14,8 @@ Only the content of an assistant message and its ``<｜end▁of▁sentence｜>``
 ``<｜Assistant｜></think>`` is what the model is given at inference and stays outside the supervised
 span.
 
-Thinking mode and tool calls have their own markup (a reasoning-effort budget in the first system
-message, ``<think>`` blocks, ``｜DSML｜`` calls) that this template does not render. They are rejected
-rather than dropped silently.
+In thinking mode the prompt ends with ``<think>``. The assistant generates its reasoning,
+``</think>``, answer, DSML calls and EOS. Tool definitions and results stay outside the loss.
 
 An image block of a user message renders as the image placeholder ``<｜deepseek_image｜>``, with the
 text blocks around it joined by blank lines as the official encoder does. The text backbone takes no
@@ -25,13 +24,15 @@ dataset pipeline gives each one its image span with :func:`tokenize_deepseek_v41
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
 
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.templates import HybridChatTemplate
 from xtuner.v1.utils import IGNORE_INDEX
+
+from .deepseek_v41_tools import iter_content_parts, merge_tool_results, render_tool_calls, render_tool_schemas
 
 
 BOS = "<｜begin▁of▁sentence｜>"
@@ -39,9 +40,10 @@ EOS = "<｜end▁of▁sentence｜>"
 SYSTEM = "<｜System｜>"
 USER = "<｜User｜>"
 ASSISTANT_TOKEN = "<｜Assistant｜>"
+THINK_START = "<think>"
 THINK_END = "</think>"
 ASSISTANT = ASSISTANT_TOKEN + THINK_END
-SPECIAL_TOKENS = (BOS, SYSTEM, USER, ASSISTANT_TOKEN, THINK_END, EOS)
+SPECIAL_TOKENS = (BOS, SYSTEM, USER, ASSISTANT_TOKEN, THINK_END, EOS, THINK_START)
 # One image block of the content, before it is expanded into its image span.
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
@@ -53,11 +55,11 @@ IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 TEXT = 0
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(1, 5)
 
-_ROLES = ("system", "user", "assistant")
+_ROLES = ("system", "user", "assistant", "tool", "latest_reminder")
 # Images travel in user messages, where the dataset's media collector looks for them.
 _IMAGE_TYPES = ("image", "image_url")
-# Fields whose markup this template does not render.
-_DROPPED_FIELDS = ("tool_calls", "thinking", "reasoning_content")
+_EFFORT = {"low": 50, "high": 75, "max": 100}
+ThinkingMode = Literal["chat", "thinking"]
 
 
 class Piece(NamedTuple):
@@ -86,89 +88,153 @@ def _reject_placeholder(text: str) -> None:
         )
 
 
-def _content_pieces(message: Dict[str, Any]) -> List[Piece]:
-    """The content of one message as pieces; text blocks are joined by blank
-    lines and an image block is the image placeholder.
-
-    The text between two images stays one piece, so that the special tokens and the placeholders split the conversation
-    and encoding piece by piece changes nothing.
-    """
-    content = message.get("content", "")
-    if isinstance(content, str):
-        _reject_placeholder(content)
-        return [Piece(content, False, False)]
-    pieces: List[Piece] = []
-    texts: List[str] = []
-    # The blank line that separates a part from the image before it.
-    leading = ""
-    for block in content or []:
-        if not isinstance(block, Mapping):
-            # Refused with the error the callers survive, as is any block this template does not render.
-            raise NotImplementedError(
-                f"DeepSeek-V4.1 chat template renders text and image blocks, got a {type(block).__name__}"
-            )
-        if block.get("type") in _IMAGE_TYPES:
-            if message.get("role") != "user":
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 chat template renders image blocks in user messages only, got a "
-                    f"{message.get('role')!r} message"
-                )
-            if texts:
-                pieces.append(Piece(leading + "\n\n".join(texts) + "\n\n", False, False))
-                texts = []
-            elif leading:
-                pieces.append(Piece("\n\n", False, False))
-            pieces.append(Piece(IMAGE_PLACEHOLDER, False, True, image=True))
-            leading = "\n\n"
+def _content_pieces(message: dict[str, Any]) -> list[Piece]:
+    # Keep adjacent text (including tool_result tags) together so that BPE sees every token boundary.
+    pieces = []
+    texts = []
+    for part in iter_content_parts(message):
+        if isinstance(part, str):
+            _reject_placeholder(part)
+            texts.append(part)
             continue
-        if block.get("type") != "text":
+        if part.get("type") not in _IMAGE_TYPES:
             raise NotImplementedError(
-                f"DeepSeek-V4.1 chat template renders text and image blocks, got a {block.get('type')!r} block"
+                f"DeepSeek-V4.1 chat template renders text and image blocks, got a {part.get('type')!r} block"
             )
-        text = block.get("text") or ""
-        _reject_placeholder(text)
-        texts.append(text)
+        if message.get("role") != "user":
+            raise NotImplementedError(
+                "DeepSeek-V4.1 chat template renders image blocks in user messages only, got a "
+                f"{message.get('role')!r} message"
+            )
+        if texts:
+            pieces.append(Piece("".join(texts), False, False))
+            texts.clear()
+        pieces.append(Piece(IMAGE_PLACEHOLDER, False, True, image=True))
     if texts:
-        pieces.append(Piece(leading + "\n\n".join(texts), False, False))
+        pieces.append(Piece("".join(texts), False, False))
     return pieces
 
 
-def render_deepseek_v41_chat(messages: List[Dict[str, Any]], *, add_generation_prompt: bool = False) -> List[Piece]:
-    """Render a conversation into pieces.
+def _reasoning(message: dict[str, Any]) -> str:
+    primary, alias = message.get("reasoning_content"), message.get("thinking")
+    if primary is not None and alias is not None and primary != alias:
+        raise ValueError("Conflicting reasoning_content and thinking")
+    value = primary if primary is not None else alias
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("DeepSeek-V4.1 reasoning_content must be a string")
+    _reject_placeholder(value)
+    return value
 
-    A role, a field or a content block this template does not render raises ``NotImplementedError``;
-    a text that spells the image placeholder raises ``ValueError``.
 
-    Args:
-        messages (List[Dict[str, Any]]): Chat messages with ``role`` and ``content``. An assistant
-            message may carry ``loss`` (default ``True``).
-        add_generation_prompt (bool): Append the assistant prompt after the last message.
+def _effort_prefix(effort: str | int | None) -> str:
+    if effort is None:
+        effort = "high"
+    budget = _EFFORT.get(effort) if isinstance(effort, str) else effort
+    if type(budget) is not int or not 1 <= budget <= 100:
+        raise ValueError("reasoning_effort must be low, high, max, or an integer from 1 to 100")
+    return f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 
-    Returns:
-        List[Piece]: The pieces of the conversation, beginning with ``<｜begin▁of▁sentence｜>``.
-    """
-    pieces = [Piece(BOS, False, True)]
+
+def _prepare_messages(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     for message in messages:
         role = message.get("role")
         if role not in _ROLES:
-            raise NotImplementedError(
-                f"DeepSeek-V4.1 chat template renders system, user and assistant messages, got {role!r}"
-            )
-        for field in _DROPPED_FIELDS:
-            if message.get(field):
-                raise NotImplementedError(
-                    f"DeepSeek-V4.1 chat template does not render {field}; pre-render it with the official encoder"
-                )
-        content = _content_pieces(message)
-        if role == "assistant":
-            supervised = bool(message.get("loss", True))
-            pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_END, False, True)]
-            pieces += [piece._replace(supervised=supervised) for piece in content]
-            pieces.append(Piece(EOS, supervised, True))
+            raise NotImplementedError(f"Unknown DeepSeek-V4.1 role: {role!r}")
+        if role != "assistant" and (message.get("tool_calls") or _reasoning(message)):
+            raise ValueError("Only an assistant may supply reasoning or tool calls")
+        if role != "system" and message.get("tools"):
+            raise ValueError("Put tool schemas on a system message or the sample")
+    if tools:
+        if not messages:
+            raise ValueError("A sample with tools must contain messages")
+        if messages[0]["role"] == "system":
+            if messages[0].get("tools") and messages[0]["tools"] != tools:
+                raise ValueError("Conflicting tools on the sample and first system message")
+            messages = [{**messages[0], "tools": tools}, *messages[1:]]
         else:
-            pieces += [Piece(SYSTEM if role == "system" else USER, False, True), *content]
+            messages = [{"role": "system", "content": "", "tools": tools}, *messages]
+    for message in messages:
+        if message["role"] == "tool" or message.get("tool_calls") or message.get("content_blocks"):
+            return merge_tool_results(messages)
+        # A result can also appear in user content without a standalone tool message.
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content
+        ):
+            return merge_tool_results(messages)
+    return messages
+
+
+def render_deepseek_v41_chat(
+    messages: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    thinking_mode: ThinkingMode | None = None,
+    reasoning_effort: str | int | None = None,
+    drop_thinking: bool = True,
+) -> list[Piece]:
+    """Render the prompt and its assistant supervision boundaries.
+
+    Args:
+        messages (list[dict[str, Any]]): OpenAI messages with optional assistant ``loss`` flags.
+        add_generation_prompt (bool): Append an unsupervised assistant header.
+        tools (list[dict[str, Any]] | None): Function schemas for the first system message.
+        thinking_mode (ThinkingMode | None): Infer thinking from reasoning or effort when omitted.
+        reasoning_effort (str | int | None): Budget from 1 to 100, low, high (default) or max.
+        drop_thinking (bool): Drop historical reasoning in conversations without tool schemas.
+
+    Returns:
+        list[Piece]: Rendered conversation, beginning with BOS.
+    """
+    if thinking_mode not in (None, "chat", "thinking"):
+        raise ValueError("thinking_mode must be chat or thinking")
+    messages = _prepare_messages(messages, tools)
+    thinking = thinking_mode == "thinking" or (
+        thinking_mode is None and (reasoning_effort is not None or any(_reasoning(m) for m in messages))
+    )
+    effort = _effort_prefix(reasoning_effort)
+    drop_history = drop_thinking and not any(m.get("tools") for m in messages)
+    last_user = max(
+        (i for i, m in enumerate(messages) if m["role"] == "user" or (i > 0 and m["role"] == "system")),
+        default=-1,
+    )
+    pieces = [Piece(BOS, False, True)]
+    if thinking and messages and messages[0]["role"] != "system":
+        pieces += [Piece(SYSTEM, False, True), Piece(effort, False, False)]
+    for i, message in enumerate(messages):
+        role = message["role"]
+        content = _content_pieces(message)
+        if role == "user":
+            pieces += [Piece(USER, False, True), *content]
+            continue
+        text = "".join(piece.text for piece in content)
+        if role == "system":
+            if thinking and i == 0:
+                text = effort + text
+            if message.get("tools"):
+                text += "\n\n" + render_tool_schemas(message["tools"])
+            _reject_placeholder(text)
+            pieces += [Piece(SYSTEM, False, True), Piece(text, False, False)]
+        elif role == "latest_reminder":
+            pieces.append(Piece(f"<｜latest_reminder｜>{text}", False, False))
+        else:
+            supervised = bool(message.get("loss", True))
+            reason = _reasoning(message)
+            keep = thinking and (not drop_history or i > last_user)
+            pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if keep else THINK_END, False, True)]
+            if keep:
+                pieces += [Piece(reason, supervised, False), Piece(THINK_END, supervised, True)]
+            # Encode the answer and calls together: the leading newlines may merge with the answer.
+            text += render_tool_calls(message.get("tool_calls") or [])
+            _reject_placeholder(text)
+            pieces.append(Piece(text, supervised, False))
+            if not message.get("wo_eos", False):
+                pieces.append(Piece(EOS, supervised, True))
     if add_generation_prompt:
-        pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_END, False, True)]
+        pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if thinking else THINK_END, False, True)]
     return pieces
 
 
@@ -291,39 +357,77 @@ def tokenize_deepseek_v41_pieces(
 
 
 def tokenize_deepseek_v41_chat(
-    tokenizer: PreTrainedTokenizer, messages: List[Dict[str, Any]], *, add_generation_prompt: bool = False
-) -> Tuple[List[int], List[int]]:
-    """Tokenize a conversation and mark the supervised tokens.
-
-    Each piece is encoded on its own. The pieces are separated by special tokens, which the tokenizer
-    splits out before anything else, so the result equals the tokenization of the whole conversation.
-    An image block raises ``NotImplementedError``: the text backbone takes no images.
+    tokenizer: PreTrainedTokenizer,
+    messages: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    thinking_mode: ThinkingMode | None = None,
+    reasoning_effort: str | int | None = None,
+    drop_thinking: bool = True,
+) -> tuple[list[int], list[int]]:
+    """Tokenize a text-only conversation.
 
     Args:
-        tokenizer (PreTrainedTokenizer): Tokenizer of a DeepSeek-V4.1 checkpoint.
-        messages (List[Dict[str, Any]]): Chat messages, see :func:`render_deepseek_v41_chat`.
-        add_generation_prompt (bool): Append the assistant prompt after the last message.
+        tokenizer (PreTrainedTokenizer): DeepSeek-V4.1 tokenizer.
+        messages (list[dict[str, Any]]): OpenAI messages.
+        add_generation_prompt (bool): Append an unsupervised assistant header.
+        tools (list[dict[str, Any]] | None): Function schemas.
+        thinking_mode (ThinkingMode | None): Chat or thinking mode, inferred if absent.
+        reasoning_effort (str | int | None): Reasoning budget.
+        drop_thinking (bool): Drop historical reasoning without tool schemas.
 
     Returns:
-        Tuple[List[int], List[int]]: The token IDs, and the labels: a token ID where the token is
-        supervised, ``IGNORE_INDEX`` elsewhere.
+        tuple[list[int], list[int]]: Input IDs and assistant-only labels.
     """
-    pieces = render_deepseek_v41_chat(messages, add_generation_prompt=add_generation_prompt)
+    pieces = render_deepseek_v41_chat(
+        messages,
+        add_generation_prompt=add_generation_prompt,
+        tools=tools,
+        thinking_mode=thinking_mode,
+        reasoning_effort=reasoning_effort,
+        drop_thinking=drop_thinking,
+    )
     input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
     return input_ids, labels
 
 
 class DeepseekV41ChatMessages(BaseModel):
-    """A conversation in the standard chat mode of DeepSeek-V4.1-Flash.
+    """A DeepSeek-V4.1-Flash chat or thinking conversation.
 
     Args:
         messages (List[Dict[str, Any]]): Chat messages, see :func:`render_deepseek_v41_chat`.
-        tools (Optional[List[Dict[str, Any]]]): Unused: tools are rejected.
+        tools (list[dict[str, Any]] | None): Function definitions for the system prompt.
+        thinking_mode (ThinkingMode | None): Infer the mode from the sample when omitted.
+        reasoning_effort (str | int | None): Numeric effort or low/high/max.
+        drop_thinking (bool): Drop earlier reasoning when no tools are defined.
     """
 
     model_config = ConfigDict(extra="forbid")
     messages: List[Dict[str, Any]]
     tools: Optional[List[Dict[str, Any]]] = None
+    thinking_mode: ThinkingMode | None = None
+    reasoning_effort: StrictInt | str | None = None
+    drop_thinking: StrictBool = True
+
+    @classmethod
+    def from_sample(cls, messages: list[dict[str, Any]], sample: dict[str, Any]) -> "DeepseekV41ChatMessages":
+        """Read the same per-sample options on the text and image paths.
+
+        Args:
+            messages (list[dict[str, Any]]): Messages after any dataset system prompt insertion.
+            sample (dict[str, Any]): The original JSONL row.
+
+        Returns:
+            DeepseekV41ChatMessages: The conversation with its rendering options.
+        """
+        return cls(
+            messages=messages,
+            tools=sample.get("tools"),
+            thinking_mode=sample.get("thinking_mode"),
+            reasoning_effort=sample.get("reasoning_effort"),
+            drop_thinking=sample.get("drop_thinking", True),
+        )
 
     def get_prompt(self, chat_template=None, add_generation_prompt: bool = False) -> str:
         """Render the conversation.
@@ -335,8 +439,7 @@ class DeepseekV41ChatMessages(BaseModel):
         Returns:
             str: The rendered conversation.
         """
-        self._reject_tools()
-        pieces = render_deepseek_v41_chat(self.messages, add_generation_prompt=add_generation_prompt)
+        pieces = self._render(chat_template, add_generation_prompt)
         return "".join(piece.text for piece in pieces)
 
     def tokenize(
@@ -353,11 +456,8 @@ class DeepseekV41ChatMessages(BaseModel):
         Returns:
             Dict[str, List[int]]: ``input_ids`` and ``labels`` of the conversation.
         """
-        self._reject_tools()
-        messages = self._loss_messages(chat_template)
-        input_ids, labels = tokenize_deepseek_v41_chat(
-            tokenizer, messages, add_generation_prompt=add_generation_prompt
-        )
+        pieces = self._render(chat_template, add_generation_prompt)
+        input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
         return {"input_ids": input_ids, "labels": labels}
 
     def tokenize_with_images(
@@ -380,10 +480,49 @@ class DeepseekV41ChatMessages(BaseModel):
             Dict[str, List[int]]: ``input_ids``, ``labels`` and ``mm_token_type_ids`` (the token
             types) of the conversation.
         """
-        self._reject_tools()
-        pieces = render_deepseek_v41_chat(self._loss_messages(chat_template))
+        pieces = self._render(chat_template)
         input_ids, labels, token_types = tokenize_deepseek_v41_pieces(tokenizer, pieces, image_spans)
         return {"input_ids": input_ids, "labels": labels, "mm_token_type_ids": token_types}
+
+    def sft_cutoff(self, labels: list[int], max_length: int) -> int:
+        """Find a safe prefix for an overlong SFT row.
+
+        Plain chat keeps its historical token limit. For thinking and tools, a
+        supervised run is a whole assistant response including its reasoning,
+        calls and optional EOS. Assistant headers always separate runs. Use the
+        mask so that literal special tokens cannot manufacture a cutoff.
+
+        Args:
+            labels (list[int]): Untruncated labels, after applying turn loss flags.
+            max_length (int): Token budget of this row.
+
+        Returns:
+            int: Prefix length, or zero if no supervised response fits.
+        """
+        if max_length < 0:
+            raise ValueError("max_length must be non-negative")
+        if len(labels) <= max_length:
+            return len(labels)
+        structured = (
+            self.tools
+            or self.thinking_mode == "thinking"
+            or self.reasoning_effort is not None
+            or any(
+                m.get("tools") or m.get("tool_calls") or m.get("role") == "tool" or _reasoning(m)
+                for m in self.messages
+            )
+        )
+        if not structured:
+            return max_length
+
+        # If the first omitted token is supervised, back up past its entire response.
+        end = max_length
+        while end and labels[end] != IGNORE_INDEX:
+            end -= 1
+        # Also remove any trailing prompts and results (including their image spans).
+        while end and labels[end - 1] == IGNORE_INDEX:
+            end -= 1
+        return end
 
     def _loss_messages(self, chat_template: Optional[HybridChatTemplate]) -> List[Dict[str, Any]]:
         """The messages, with the loss kept on the last assistant message only
@@ -399,8 +538,12 @@ class DeepseekV41ChatMessages(BaseModel):
                 message["loss"] = False
         return messages
 
-    def _reject_tools(self) -> None:
-        if self.tools:
-            raise NotImplementedError(
-                "DeepSeek-V4.1 chat template does not render tools; pre-render them with the official encoder"
-            )
+    def _render(self, chat_template: HybridChatTemplate | None, add_generation_prompt: bool = False) -> list[Piece]:
+        return render_deepseek_v41_chat(
+            self._loss_messages(chat_template),
+            add_generation_prompt=add_generation_prompt,
+            tools=self.tools,
+            thinking_mode=self.thinking_mode,
+            reasoning_effort=self.reasoning_effort,
+            drop_thinking=self.drop_thinking,
+        )

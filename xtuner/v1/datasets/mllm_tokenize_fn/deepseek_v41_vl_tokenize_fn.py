@@ -1,8 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block of a user message is rendered as the image placeholder and expanded into its image
-span. The length of the span follows from the pixel size of the image alone, so the cache path counts
+An image block in a user message or tool reply is rendered as a placeholder and expanded into its
+image span. The span length follows from the pixel size of the image alone, so the cache path counts
 the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
 runtime path reads the images and produces their patches. Both paths tokenize the conversation the
 same way.
@@ -26,6 +26,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     DeepseekV41ChatMessages,
     image_span,
 )
+from xtuner.v1.data_proto.messages.deepseek_v41_tools import iter_content_parts, merge_tool_results
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.utils import get_logger
 
@@ -114,7 +115,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_image_tokens}_"
             f"image_token_id:{self.image_token_id}_model_path:{model_path}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v1"
+            f"system_message:{system_message}_deepseek_v41_chat_v4"
         )
         super().__init__(
             tokenizer,
@@ -193,16 +194,11 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     # ---- shared by the cache and the runtime paths ----
 
     def _collect_media(self, item: dict) -> tuple[list[str], list[str], dict]:
-        # Refused before the base class dispatches on the media: neither path may reach a boundary
-        # it would report with an error the cache workers do not survive.
-        for message in item["messages"]:
-            if not isinstance(message, Mapping):
-                # The shared collector refuses it with an error the cache workers survive.
-                continue
-            content = message.get("content")
-            if not isinstance(content, list):
-                continue
-            for block in content:
+        # Collect images after ordering the results of parallel calls. An image returned by a tool
+        # must occupy the same slot in the patch sequence and the rendered conversation.
+        images = []
+        for message in merge_tool_results(item["messages"]):
+            for block in iter_content_parts(message):
                 if not isinstance(block, Mapping):
                     continue
                 kind = block.get("type")
@@ -217,7 +213,9 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                         f"{message.get('role')!r} message; data_name: {self.data_name}, "
                         f"data_id: {item.get('id', '')}"
                     )
-        return collect_image_video_paths_and_extra(item["messages"])
+                if kind in _IMAGE_TYPES:
+                    images.append(block)
+        return collect_image_video_paths_and_extra([{"role": "user", "content": images}])
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
         if is_data_uri(image_file):
@@ -233,7 +231,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         messages = list(data_item["messages"])
         if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
             messages = [{"role": "system", "content": self.system_message}, *messages]
-        chat = DeepseekV41ChatMessages(messages=messages, tools=data_item.get("tools"))
+        chat = DeepseekV41ChatMessages.from_sample(messages, data_item)
         tokenized = chat.tokenize_with_images(self.tokenizer, self.chat_template, image_spans=spans)
         input_ids, labels, token_types = (
             tokenized["input_ids"],
@@ -249,9 +247,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         kept = len(grids)
         max_length = self.max_length
         if max_length is not None and len(input_ids) > max_length:
-            logger.info(
-                f"WARNING: input_ids length {len(input_ids)} exceeds model_max_length {max_length}. truncated!"
-            )
+            max_length = chat.sft_cutoff(labels, max_length)
+            logger.info(f"Truncating {len(input_ids)} tokens to {max_length} (max_length={self.max_length})")
             # A span that began before the cut and did not end before it is cut in half. The images
             # behind the cut are dropped, with their patches.
             starts = token_types[:max_length].count(IMAGE_START)

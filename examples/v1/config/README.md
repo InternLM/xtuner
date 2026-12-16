@@ -16,3 +16,12 @@ for run commands and memory requirements.
   The trainer also exports HF weights at the last step when saving is enabled. Use a shared
   filesystem and allow about 183 GiB per released BF16 Engram table plus the other weights.
   Async export writes the split tables during staging.
+
+## Thinking and tool calls
+
+Give each JSONL record a `messages` list. Set `thinking_mode` to `"thinking"` and put reasoning
+in the assistant's `reasoning_content`. Use `tools`, assistant `tool_calls` and tool replies
+with matching `tool_call_id` values. The VL entry also accepts images in tool replies.
+The [chat example](../../../docs/design/model/deepseek_v41_flash.md) shows the full record.
+A length limit keeps complete supervised replies and their images. Rows without a complete
+training target are dropped.
