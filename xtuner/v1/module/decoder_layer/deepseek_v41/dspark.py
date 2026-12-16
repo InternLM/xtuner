@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Native DeepSeek-V4.1-Flash DSpark parallel draft module (``mtp.0`` .. ``mtp.2``).
+"""Native DeepSeek-V4.1-Flash DSpark parallel draft module (``mtp.0`` ..
+``mtp.2``).
 
 The released checkpoint stores a three-stage parallel five-token drafter under ``mtp.0`` through
 ``mtp.2``. Unlike the sequential autoregressive MTP block used by earlier DeepSeek models, DSpark
@@ -53,7 +54,8 @@ DEVICE = get_device()
 
 
 class DeepseekV41MTPConfig(BaseModel):
-    """Configuration of the DeepSeek-V4.1-Flash native DSpark drafter (``mtp.*``).
+    """Configuration of the DeepSeek-V4.1-Flash native DSpark drafter
+    (``mtp.*``).
 
     Defaults match the released ``DeepSeek-V4.1-Flash`` checkpoint ``text_config``.
     """
@@ -92,7 +94,8 @@ class DeepseekV41MTPConfig(BaseModel):
         ep_size: int,
         vocab_size: int,
     ) -> None:
-        """Validate draft schedule, target capture layers, and expert parallelism."""
+        """Validate draft schedule, target capture layers, and expert
+        parallelism."""
         validate_dspark_target_layer_ids(self.target_layer_ids, num_hidden_layers)
         if self.noise_token_id >= vocab_size:
             raise ValueError(f"dspark.noise_token_id ({self.noise_token_id}) must be < vocab_size ({vocab_size})")
@@ -157,7 +160,8 @@ class DeepseekV41DSparkBackboneOutput:
 
 
 class DeepseekV41MTPStageOutput(NamedTuple):
-    """Per-stage state kept PyTree-compatible across FSDP2 & activation checkpointing."""
+    """Per-stage state kept PyTree-compatible across FSDP2 & activation
+    checkpointing."""
 
     streams: torch.Tensor
     pre_mix: torch.Tensor
@@ -171,7 +175,8 @@ class DeepseekV41MTPStageOutput(NamedTuple):
 
 @dataclass
 class DeepseekV41DSparkForwardOutput:
-    """Aligned DSpark forward tensors consumed by :func:`compute_dspark_loss`."""
+    """Aligned DSpark forward tensors consumed by
+    :func:`compute_dspark_loss`."""
 
     draft_logits: torch.Tensor  # [batch, num_anchors, block_size, vocab_size]
     target_ids: torch.Tensor  # [batch, num_anchors, block_size]
@@ -182,7 +187,8 @@ class DeepseekV41DSparkForwardOutput:
 
 
 class _DSparkStageResidual(NamedTuple):
-    """Opaque residual payload carried from ``_pre_moe_forward`` to ``_post_moe_forward``."""
+    """Opaque residual payload carried from ``_pre_moe_forward`` to
+    ``_post_moe_forward``."""
 
     streams: torch.Tensor
     post: torch.Tensor
@@ -209,7 +215,8 @@ def validate_dspark_target_layer_ids(layer_ids: Sequence[int], num_target_layers
 
 
 def context_doc_ids(seq_lens: torch.Tensor, seq_len: int, device: torch.device) -> torch.Tensor:
-    """Per-token document ID ``[batch, seq_len]`` from packed ``seq_lens`` ``[batch, max_docs]``."""
+    """Per-token document ID ``[batch, seq_len]`` from packed ``seq_lens``
+    ``[batch, max_docs]``."""
     boundaries = seq_lens.to(device=device, dtype=torch.long).cumsum(dim=1)
     positions = torch.arange(seq_len, device=device, dtype=torch.long)
     return (boundaries.unsqueeze(1) <= positions.view(1, -1, 1)).sum(dim=2)
@@ -221,7 +228,8 @@ def build_anchor_candidate_mask(
     loss_mask: torch.Tensor,
     doc_remaining: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mask of valid anchor positions whose anchor token and first target are supervised."""
+    """Mask of valid anchor positions whose anchor token and first target are
+    supervised."""
     num_candidates = max(seq_len - 1, 0)
     if num_candidates == 0:
         return loss_mask[:, :0].bool()
@@ -242,7 +250,8 @@ def sample_anchor_positions(
     doc_remaining: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Uniformly sample up to ``num_anchors`` sorted anchor positions per row without replacement."""
+    """Uniformly sample up to ``num_anchors`` sorted anchor positions per row
+    without replacement."""
     valid = build_anchor_candidate_mask(
         seq_len=seq_len,
         loss_mask=loss_mask,
@@ -287,7 +296,8 @@ def build_eval_mask(
     doc_remaining: torch.Tensor | None = None,
     anchor_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Contiguous prefix mask ``[batch, num_anchors, block_size]`` stopping at document/supervision ends."""
+    """Contiguous prefix mask ``[batch, num_anchors, block_size]`` stopping at
+    document/supervision ends."""
     target_valid = label_indices < seq_len
     target_loss_mask = torch.gather(
         loss_mask.unsqueeze(1).expand(-1, label_indices.size(1), -1),
@@ -327,7 +337,8 @@ def build_dspark_position_ids(
     block_size: int,
     context_position_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Concatenated ``[context, draft]`` position IDs ``[batch, context_sequence + num_anchors * block_size]``."""
+    """Concatenated ``[context, draft]`` position IDs ``[batch,
+    context_sequence + num_anchors * block_size]``."""
     if anchor_positions.ndim != 2:
         raise ValueError("DSpark anchor_positions must have shape [batch, num_anchors]")
     if context_position_ids is None:
@@ -394,7 +405,8 @@ def create_noise_ids(
     mask_token_id: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Create ``[batch, num_anchors * block_size]`` draft input token IDs ``[anchor, noise, ...]``."""
+    """Create ``[batch, num_anchors * block_size]`` draft input token IDs
+    ``[anchor, noise, ...]``."""
     bsz = input_ids.shape[0]
     num_blocks = anchor_positions.shape[1]
     device = input_ids.device
@@ -425,7 +437,8 @@ def create_noise_embed(
     block_size: int,
     detach_embed: bool = False,
 ) -> torch.Tensor:
-    """Embed the parallel ``[anchor, noise, ...]`` blocks using ``embed_tokens``."""
+    """Embed the parallel ``[anchor, noise, ...]`` blocks using
+    ``embed_tokens``."""
     noise_ids = create_noise_ids(
         input_ids,
         anchor_positions,
@@ -444,7 +457,8 @@ def derive_packing_and_loss_mask(
     ignore_idx: int = IGNORE_INDEX,
     loss_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Derive unshifted per-token ``loss_mask`` and packed document metadata from XTuner's ``seq_ctx``.
+    """Derive unshifted per-token ``loss_mask`` and packed document metadata
+    from XTuner's ``seq_ctx``.
 
     In XTuner's SFT/RL collator, ``seq_ctx.input_ids`` is ``raw_input_ids[:, :-1]`` and
     ``shifted_labels`` is ``raw_labels[:, 1:]`` (with ``cu_seq_lens`` marking document spans and
@@ -514,7 +528,8 @@ def derive_packing_and_loss_mask(
 
 
 class _GatherSPSequence(torch.autograd.Function):
-    """Gather ``[batch, local_seq, ...]`` along ``dim=1`` across ``sp_mesh`` and slice ``:total_length``."""
+    """Gather ``[batch, local_seq, ...]`` along ``dim=1`` across ``sp_mesh``
+    and slice ``:total_length``."""
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -556,14 +571,16 @@ def gather_sp_sequence(
     sp_mesh: DeviceMesh | None,
     total_length: int,
 ) -> torch.Tensor:
-    """Gather sequence shards across ``sp_mesh`` back to ``[batch, total_length, ...]``."""
+    """Gather sequence shards across ``sp_mesh`` back to ``[batch,
+    total_length, ...]``."""
     if sp_mesh is None or sp_mesh.size() <= 1:
         return tensor[:, :total_length]
     return _GatherSPSequence.apply(tensor, sp_mesh.get_group(), sp_mesh.size(), total_length)
 
 
 class DeepseekV41DSparkAttention(CSA2Attention):
-    """Cache-free SWA-only MLA attention over concatenated ``[target_kv, draft_kv]``."""
+    """Cache-free SWA-only MLA attention over concatenated ``[target_kv,
+    draft_kv]``."""
 
     def __init__(
         self,
@@ -588,7 +605,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Attend draft queries ``[B, D, H]`` to target context ``[B, C, H]`` and their own draft block."""
+        """Attend draft queries ``[B, D, H]`` to target context ``[B, C, H]``
+        and their own draft block."""
         batch, draft_sequence, _ = hidden_states.shape
         context_sequence = target_hidden_states.shape[1]
         if target_hidden_states.shape[0] != batch:
@@ -661,7 +679,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
 
 
 class DeepseekV41MarkovHead(nn.Module):
-    """Rank-factorized first-order token-transition bias ``mtp.2.markov_head``."""
+    """Rank-factorized first-order token-transition bias
+    ``mtp.2.markov_head``."""
 
     def __init__(self, vocab_size: int, markov_rank: int, initializer_range: float = 0.02) -> None:
         super().__init__()
@@ -672,8 +691,9 @@ class DeepseekV41MarkovHead(nn.Module):
         self.head = build_linear(markov_rank, vocab_size, bias=False)
 
     def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
-        """Exclude token lookup and vocabulary output tables from Muon orthogonalization."""
-        return (self.embed.weight, cast(nn.Parameter, self.head.weight))
+        """Exclude token lookup and vocabulary output tables from Muon
+        orthogonalization."""
+        return (cast(nn.Parameter, self.embed.weight), cast(nn.Parameter, self.head.weight))
 
     def init_weights(self) -> None:
         init_params(self.embed.weight, lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range))
@@ -914,7 +934,10 @@ def run_dspark_stages(
     confidence_head_stop_gradient: bool = False,
     keep_router: bool = False,
 ) -> DeepseekV41DSparkBackboneOutput:
-    """Run ``mtp.0`` .. ``mtp.{N-1}`` sequentially on prepared draft & target tensors."""
+    """Run ``mtp.0`` ..
+
+    ``mtp.{N-1}`` sequentially on prepared draft & target tensors.
+    """
     streams = noise_embeddings.unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
     pre_mix = torch.zeros(
         *noise_embeddings.shape[:2],
@@ -988,7 +1011,8 @@ def compute_l1_dist_per_token(
     aligned_target_logits: torch.Tensor,
     chunk_size: int = 128,
 ) -> torch.Tensor:
-    """Compute exact FP32 probability L1 distances in chunks without full-vocab temporaries."""
+    """Compute exact FP32 probability L1 distances in chunks without full-vocab
+    temporaries."""
     output_shape = draft_logits.shape[:-1]
     vocab_size = draft_logits.shape[-1]
     flat_draft = draft_logits.reshape(-1, vocab_size)
@@ -1021,7 +1045,8 @@ def compute_dspark_loss_terms(
     global_denominator: torch.Tensor | None = None,
     probability_chunk_tokens: int = 128,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute local DSpark loss numerators, normalized scalar loss, and acceptance diagnostics."""
+    """Compute local DSpark loss numerators, normalized scalar loss, and
+    acceptance diagnostics."""
     draft_logits = outputs.draft_logits
     target_ids = outputs.target_ids
     eval_mask = outputs.eval_mask
@@ -1114,7 +1139,8 @@ class DeepseekV41DSparkHeadInputs(NamedTuple):
 
 
 class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
-    """Prepared per-microbatch anchor & supervision tensors on the full unsplit sequence."""
+    """Prepared per-microbatch anchor & supervision tensors on the full unsplit
+    sequence."""
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
@@ -1129,7 +1155,7 @@ class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
     global_denominator: torch.Tensor | None = None
     sp_mesh: DeviceMesh | None = None
 
-    def to(self, device: torch.device | str) -> "DeepseekV41DSparkLossKwargs":
+    def to(self, device: torch.device | str) -> DeepseekV41DSparkLossKwargs:
         for field_name in (
             "input_ids",
             "position_ids",
@@ -1149,16 +1175,17 @@ class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
 
 
 class DeepseekV41DSparkLossConfig(BaseLossConfig):
-    """Loss configuration building :class:`DeepseekV41DSparkLossContext` from unsplit microbatches."""
+    """Loss configuration building :class:`DeepseekV41DSparkLossContext` from
+    unsplit microbatches."""
 
     dspark: DeepseekV41MTPConfig
 
     @property
-    def loss_ctx_cls(self) -> type["DeepseekV41DSparkLossContext"]:
+    def loss_ctx_cls(self) -> type[DeepseekV41DSparkLossContext]:
         return DeepseekV41DSparkLossContext
 
     @property
-    def _loss_kwargs_cls(self) -> type["DeepseekV41DSparkLossKwargs"]:
+    def _loss_kwargs_cls(self) -> type[DeepseekV41DSparkLossKwargs]:
         return DeepseekV41DSparkLossKwargs
 
     def build(
@@ -1166,7 +1193,7 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
-    ) -> "DeepseekV41DSparkLossContext | None":
+    ) -> DeepseekV41DSparkLossContext | None:
         if "shifted_labels" not in data or "seq_ctx" not in data:
             return None
         if device is None:
@@ -1263,18 +1290,20 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
 
 
 class DeepseekV41DSparkLossContext(BaseLossContext):
-    """Loss context consumed via ``self.lm_head(dspark_head_inputs, dspark_loss_ctx)``."""
+    """Loss context consumed via ``self.lm_head(dspark_head_inputs,
+    dspark_loss_ctx)``."""
 
     loss_cfg: DeepseekV41DSparkLossConfig
     loss_kwargs: DeepseekV41DSparkLossKwargs
 
     @staticmethod
     def build_batches(  # type: ignore[override]
-        loss_ctx_list: list["DeepseekV41DSparkLossContext"],
+        loss_ctx_list: list[DeepseekV41DSparkLossContext],
         cu_seq_lens_list: Sequence[torch.IntTensor] | None = None,
         sp_mesh: DeviceMesh | None = None,
-    ) -> list["DeepseekV41DSparkLossContext"]:
-        """Calibrate global token denominator across all microbatches of one step and all ranks."""
+    ) -> list[DeepseekV41DSparkLossContext]:
+        """Calibrate global token denominator across all microbatches of one
+        step and all ranks."""
         del cu_seq_lens_list, sp_mesh
         assert len(loss_ctx_list) > 0, "loss_ctx_list cannot be empty"
         rank_den = sum(ctx.loss_kwargs.loss_weight_mask.sum() for ctx in loss_ctx_list)

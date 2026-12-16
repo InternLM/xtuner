@@ -140,7 +140,8 @@ _UNBUILT_CHECKPOINT_KEY = re.compile(
 
 
 class DeepseekV41(MoE):
-    """DeepSeek-V4.1-Flash text backbone with optional native DSpark drafter (``mtp.*``)."""
+    """DeepSeek-V4.1-Flash text backbone with optional native DSpark drafter
+    (``mtp.*``)."""
 
     # The layer constructor takes the mHC and Engram configurations on top of the generic MoE
     # decoder-layer arguments, so `build_layers` below is overridden rather than reused.
@@ -537,11 +538,11 @@ class DeepseekV41(MoE):
         model_device = next(self.parameters()).device
         first_ctx = dspark_loss_cfg.build(data=_data_batch[0], sp_mesh=sp_mesh, device=model_device)
         if first_ctx is not None:
-            dspark_ctx_list = [first_ctx] + [
+            raw_contexts = [first_ctx] + [
                 dspark_loss_cfg.build(data=d, sp_mesh=sp_mesh, device=model_device) for d in _data_batch[1:]
             ]
             dspark_ctx_list = DeepseekV41DSparkLossContext.build_batches(
-                cast(list[DeepseekV41DSparkLossContext], dspark_ctx_list),
+                cast(list[DeepseekV41DSparkLossContext], raw_contexts),
                 cu_seq_lens_list=cu_seq_lens_list,
                 sp_mesh=sp_mesh,
             )
@@ -564,7 +565,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the 3-stage cache-free DSpark backbone ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the 3-stage cache-free DSpark backbone ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -598,7 +602,8 @@ class DeepseekV41(MoE):
         anchor_positions: torch.Tensor | None = None,
         block_keep_mask: torch.Tensor | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -1095,9 +1100,9 @@ class DeepseekV41(MoE):
         """Let strict loading accept the checkpoint tensors that are read
         indirectly or not built.
 
-        The scale of a quantized weight is read together with that weight, so it is not a key of any load
-        spec. The vision tower, the aligner, the image tokens, any unbuilt draft stages, and the
-        image-token router bias have no counterpart in the text model.
+        The scale of a quantized weight is read together with that weight, so it is not a key of any load spec. The
+        vision tower, the aligner, the image tokens, any unbuilt draft stages, and the image-token router bias have no
+        counterpart in the text model.
         """
         head_load = super()._prepare_head_load(checkpoint_loader)
         expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
