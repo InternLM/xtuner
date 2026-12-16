@@ -31,3 +31,20 @@ training target are dropped.
 With `OPTIMIZER=muon` and `SWAP_OPTIMIZER=1`, DCP restores swapped moments into their
 pinned CPU buffers. Set `SWAP_OPTIMIZER_GIB` for partial offload. The current run selects
 which buffers stay on the host. The checkpoint format and the resume options above stay the same.
+
+## Native DSpark draft training
+
+Both examples leave DSpark off by default. Set `ENABLE_MTP=1` for a source checkpoint
+containing the native `mtp.*` stages, a compatible layer schedule and target layer IDs.
+`MTP_NUM_ANCHORS` controls the number of anchor positions per packed row and defaults to 16.
+
+| Mode | Environment | Trainable modules |
+| --- | --- | --- |
+| Target only | `ENABLE_MTP=0` | Text model and, in VL, the vision tower and aligner |
+| Joint | `ENABLE_MTP=1` | Target model plus the native drafter |
+| Draft only | `ENABLE_MTP=1 FREEZE_BACKBONE=1` | Only the drafter, including on image rows |
+
+The examples freeze the Engram tables by default in the first two modes. The drafter uses
+image-conditioned hidden states. It predicts supervised text within each document.
+An HF export made with the drafter off omits its weights. Use a checkpoint containing the
+draft layers to enable them again.

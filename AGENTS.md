@@ -56,3 +56,5 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 修改 Thinking、DSML 或截断时，同步验证文本与图文的监督标签、图片顺序、缓存长度和实际长度，参见 `tests/datasets/test_deepseek_v41_tools.py`。
 
 调整 Muon 续训路径时，核对卸载预算切换、重复加载以及恢复后下一次更新，参见 `tests/optim/test_muon.py`。
+
+验证 DSpark 时分别覆盖文本、带图输入和关闭草稿的加载路径。图像区段只提供上下文，草稿的预测目标应位于同一文档的受监督文本内。回归入口为 `tests/model/test_deepseek_v41_mtp.py` 和 `tests/model/test_deepseek_v41_mtp_vl.py`。

@@ -184,11 +184,12 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
         return DeepseekV41ForConditionalGeneration(config)
 
     @classmethod
-    def from_hf(cls, hf_path: str | Path) -> Self:
+    def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
         """Read the ``config.json`` of a DeepSeek-V4.1 checkpoint.
 
         Args:
             hf_path (str | Path): Directory of the checkpoint.
+            enable_mtp (bool): Load the parallel DSpark drafter together with the text backbone.
 
         Returns:
             Self: The config of the checkpoint's vision tower, aligner and text backbone.
@@ -196,7 +197,9 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
         return cls(
             vision_config=DeepseekV41VisionConfig.from_hf(hf_path),
             projector_config=DeepseekV41AlignerConfig.from_hf(hf_path),
-            text_config=DeepseekV41Config.from_hf(hf_path).model_copy(update={"vision_enabled": True}),
+            text_config=DeepseekV41Config.from_hf(hf_path, enable_mtp=enable_mtp).model_copy(
+                update={"vision_enabled": True}
+            ),
             image_token_id=_checkpoint_config(hf_path)["image_token_id"],
         )
 

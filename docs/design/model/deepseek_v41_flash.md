@@ -9,14 +9,12 @@ load strictly and run a forward that is checked layer by layer. The first
 layers agree with AutoModel in FP32 on the released weights, and in BF16 on
 eight GPUs at the first update and over twenty (the loss within 1.1e-4
 relative, the gradient norm within 1.2e-3; §4). Not done: the whole release,
-which does not fit one node; see §4. Sections 1 to 8 are the text backbone
-alone; the vision side, images in the backbone, is §9.
+which does not fit one node. See §4 for the remaining work.
 
 ## 1. What the model is
 
-Sections 1 to 8 are about the text backbone. The vision tower and the aligner
-are §9; the DSpark draft layers and the MTP module of the released checkpoint
-are out of scope.
+Sections 1 to 8 cover the text backbone and its optional parallel DSpark
+drafter (§3.14). Section 9 covers the vision tower and aligner.
 
 - 40 layers: 20 causal-encoder layers followed by 20 decoder layers, hidden 5120.
 - Attention (CSA²): 64 heads of width 512, one shared 512-wide K/V per token,
@@ -106,8 +104,8 @@ of two, so the result is exact.
   numbers.
 - `_prepare_head_load` lets strict loading accept the scale tensors and the
   tensors of the parts that are not built (vision tower, aligner, image
-  tokens, draft module; the image-token router bias unless `vision_enabled` is
-  on).
+  tokens and unbuilt draft stages). Image-token router biases are required
+  for the built stages when `vision_enabled` is on.
 
 Every rank reads the tensors of its own load plan, so a rank loads only its
 own experts under EP.
@@ -472,6 +470,46 @@ settled on measurement, in two revisions that §5.9 records: the loss within
 over the ranks within 1e-2 relative; a gradient tensor of norm 1e-3 or more
 within 2e-2 of its norm with a cosine above 0.9999, a smaller one within 5e-5.
 The results are in §5.9.
+
+### 3.14 Native DSpark parallel drafter (`mtp.0` .. `mtp.2`)
+
+`module/decoder_layer/deepseek_v41/dspark.py` implements the released three-stage
+parallel drafter (`DeepseekV41MTPConfig` / `DeepseekV41MTPStage`), enabled via
+`DeepseekV41Config(dspark=...)` or `DeepseekV41Config.from_hf(..., enable_mtp=True)`:
+
+- **Target feature capture.** Each configured `target_layer_ids` block (default
+  `[37, 38, 39]`, with `-1` selecting the embedding output) records the
+  4-stream residual mean immediately after optional Engram and before `attn_hc`
+  collapse, restored from the compression-aligned row back to caller positions.
+  `mtp.0` projects the concatenated features with `main_proj` + `main_norm`.
+- **Stage architecture.** Each stage subclasses `DeepseekV41DecoderLayer` with
+  cache-free SWA-128 MLA (`DeepseekV41DSparkAttention`) over concatenated
+  `[target_kv, draft_kv]` (FP8 block-32 STE quantization + FP32 `attn_sink`),
+  single-pass 4-stream mHC, 1 shared expert, and `dspark_n_routed_experts=128`
+  top-3 routed experts. `mtp.2` adds `norm`, rank-256 `markov_head`
+  (`embed` + `head`, excluded from Muon), and FP32 `confidence_head.proj`.
+- **Training objective & parallelism.** `DeepseekV41DSparkLossConfig` samples
+  document-local packed anchors on the unsplit row (synchronized across `sp_mesh`
+  when `SP_SIZE > 1`), gathers target features across `sp_mesh`, and computes
+  cross-entropy + chunked FP32 probability L1 distance + BCE confidence loss
+  calibrated across microbatches and ranks. `MuonConfig` groups MoE expert
+  weights by the expert count of each module (384 for the target, 128 for the drafter).
+
+Both SFT examples opt in with `ENABLE_MTP=1`. The source needs the native
+draft weights and the target layers named in `dspark_target_layer_ids`.
+`MTP_NUM_ANCHORS` selects a positive number of anchors per row (default 16).
+With `FREEZE_BACKBONE=1` the examples train the drafter alone. The VL example
+freezes both the tower and the aligner in that mode. When using the Python API
+to freeze only the text target, gradients from its language loss still reach
+trainable image features.
+
+The VL entry uses `DeepseekV41BaseConfig.from_hf(path, enable_mtp=True)`.
+The target sees the image embeddings before it captures features. Image
+patches and span delimiters are excluded from draft anchors and targets,
+even with dense labels. The draft stages process text tokens. On the VL path
+each stage also keeps its released `mtp.*.ffn.gate.bias_vl` buffer in FP32
+through strict HF loading and export. Disabling the drafter accepts
+`mtp.*` in the input checkpoint and leaves it out of the export.
 
 ## 4. Deferred — decisions
 
@@ -906,6 +944,20 @@ where NCCL cannot allocate: the peak is 116 GiB and the reserved memory 93 to
 swapping it does not change that moment. What holds the memory outside the
 allocator's account was not located.
 
+### 5.10 Native DSpark checks
+
+The small FP32 model compares single and packed rows with the AutoModel
+target and drafter. It checks draft logits, confidence scores, each loss
+term and draft gradients. The CPU sequence-parallel check compares the
+loss and gradients over two Gloo ranks with an unsharded run.
+
+With `XTUNER_TEST_AUTOMODEL_DIR` and `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`
+set, the checkpoint test reads six released FP8 and FP4 weights and
+compares their decoded values bitwise against AutoModel. The VL tests
+use a small local checkpoint with all three draft stages and two images.
+These checks cover training and checkpoint I/O. They do not measure
+end-to-end speculative decoding speed.
+
 ## 6. Tests
 
 - `tests/ops/test_kv_cache_quant.py`
@@ -970,6 +1022,16 @@ allocator's account was not located.
   declared blocks cover the rows of the fused projections exactly, the Engram
   table and its two gains take AdamW, and the experts keep their counts; with
   the example's settings the groups take AutoModel's conventions.
+- `tests/model/test_deepseek_v41_mtp.py` (§3.14, §5.10) checks quantized and
+  plain strict checkpoint round-trips, SWA-128 causal and packed cross-document
+  isolation, stop-gradient boundaries (`detach_target_features`,
+  `detach_embed_and_head`, `freeze_backbone`), activation checkpointing, CPU
+  `FSDP2 + SP=2`, AutoModel single and packed FP32 parity, released safetensors
+  dequantization, single-GPU BF16 production MoE + save/reload, and 2-GPU NCCL
+  `FSDP2 + EP=2 + Muon`.
+- `tests/model/test_deepseek_v41_mtp_vl.py` checks image-conditioned training,
+  text-only anchor selection, freezing, the VL entry point and an HF export
+  that reloads strictly with or without the draft stages.
 
 ## 7. Pitfalls found while integrating
 

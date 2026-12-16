@@ -1,5 +1,9 @@
 """Supervised fine-tuning of DeepSeek-V4.1-Flash with images: the vision tower,
-the aligner and the text backbone, all trained.
+the aligner and the text backbone.
+
+Set ``ENABLE_MTP=1`` to train the checkpoint's native DSpark drafter on assistant tokens.
+``MTP_NUM_ANCHORS`` sets the number of anchor positions sampled per row. For draft-only
+training, also set ``FREEZE_BACKBONE=1`` to freeze the text target, vision tower and aligner.
 
 Three things make this the vision-language counterpart of ``sft_deepseek_v41.py``.
 ``DeepseekV41BaseConfig.from_hf`` builds the vision tower, the aligner and the text backbone, where
@@ -124,12 +128,19 @@ loss_cfg = CELossConfig(
     chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
 )
 
-model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH)
+model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH, enable_mtp=_get_bool_env("ENABLE_MTP"))
 # The settings of the text backbone are those of the text configuration.
 text = model_cfg.text_config
 text.lm_loss_cfg = loss_cfg
 text.ep_size = EP_SIZE
 text.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+text.freeze_backbone = _get_bool_env("FREEZE_BACKBONE")
+if text.freeze_backbone:
+    if text.dspark is None:
+        raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
+    model_cfg.freeze_vision = model_cfg.freeze_projector = True
+if text.dspark is not None and "MTP_NUM_ANCHORS" in os.environ:
+    text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
 text.compile_cfg = False
 text.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
