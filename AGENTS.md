@@ -60,3 +60,5 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 验证 DSpark 时分别覆盖文本、带图输入和关闭草稿的加载路径。图像区段只提供上下文，草稿的预测目标应位于同一文档的受监督文本内。回归入口为 `tests/model/test_deepseek_v41_mtp.py` 和 `tests/model/test_deepseek_v41_mtp_vl.py`。
 
 减层保留 DSpark 需要显式指定特征层。用 `tests/model/test_deepseek_v41_crop.py` 核对裁剪后的层号、权重索引、量化缩放和源目录保护。
+
+修改 Muon 卸载更新时，先按完整专家切分本地正交化，再核对参数、动量、方差和额外显存峰值。对应 `tests/optim/test_muon.py` 的 `test_swapped_local_expert_step` 和 `test_large_adamw_swap_step`。

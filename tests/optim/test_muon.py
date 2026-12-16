@@ -6,6 +6,7 @@
     test_muonsplit_matches_independent_blocks MuonSplit 逐块独立正交化并按块缩放
 2. TestMuonSingleGPU   — Single-GPU correctness: production Muon must match the
                           reference within tight tolerances (fp32, no comms).
+    test_swapped_local_expert_step  分批更新完整专家，检查末批、动量和每步显存峰值
 3. TestMuonFSDP        — End-to-end correctness: one Muon step on a fully-sharded
                           model must match a single-process reference for every
                           parameter, covering all four communication strategies
@@ -14,6 +15,7 @@
     test_muon_nesterov_build                 默认开启或显式关闭 Nesterov 时，各参数组继承配置
 
 TestMuonHostLoad:
+    test_large_adamw_swap_step  分块更新与常驻状态逐值一致，额外显存低于两份完整状态
     test_prepare_swapped_state_without_a_step  准备 DCP 目标缓冲区时跳过冻结参数且不推进步数
     test_external_state_hooks_and_retry  普通状态字典保留加载钩子，失败后可以重试
     test_disabled_or_zero_budget_keeps_torch_loading  禁用或零预算时保留原有加载行为
@@ -508,6 +510,40 @@ def test_muon_remainder_strategy_defaults_to_pad_all2all():
 class TestMuonHostLoad:
     """Restore moments on the host while preserving optimizer state and hooks."""
 
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_large_adamw_swap_step(self) -> None:
+        # 大矩阵末块不满，连续两步核对更新、锁页状态、常驻小参数和显存峰值。
+        large = nn.Parameter(torch.randn(8193, 8192, device="cuda"))
+        small = nn.Parameter(torch.randn(13, device="cuda"))
+        params = [small, large]
+        reference = [nn.Parameter(p.detach().clone()) for p in params]
+        optimizer = Muon(
+            [{"params": params, "algorithm": "adamw"}],
+            swap_optimizer=True,
+            swap_optimizer_bytes=large.nbytes,
+        )
+        resident = Muon([{"params": reference, "algorithm": "adamw"}])
+        for _ in range(2):
+            for param, expected in zip(params, reference):
+                param.grad = torch.randn_like(param)
+                expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            peak = torch.cuda.max_memory_allocated() - baseline
+            assert peak < 2 * large.nbytes, (peak, large.nbytes)
+            for param, expected in zip(params, reference):
+                assert torch.equal(param, expected)
+                for key in ("momentum", "variance"):
+                    actual = optimizer.state[param][key]
+                    if param is large:
+                        assert actual.is_pinned()
+                    else:
+                        assert actual.is_cuda
+                    assert torch.equal(actual.to(expected.device), resident.state[expected][key])
+
     def test_prepare_swapped_state_without_a_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 准备 DCP 目标缓冲区时跳过冻结参数且不推进步数。
         monkeypatch.setattr("xtuner.v1.optim.muon._empty_host_moment", torch.empty_like)
@@ -611,6 +647,30 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
         return 1
+
+    def test_swapped_local_expert_step(self) -> None:
+        # 本卡独占的专家数无法均分，逐步检查参数和动量与常驻版本一致。
+        self.create_pg("cuda")
+        mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("fsdp",))
+        experts = 33
+        data = torch.randn(experts * 1024, 4096, device="cuda")
+        param = nn.Parameter(distribute_tensor(data, mesh, [Shard(0)]))
+        expected = nn.Parameter(param.detach().clone())
+        optimizer = Muon([{"params": [param], "num_experts": experts}], nesterov=True, swap_optimizer=True)
+        resident = Muon([{"params": [expected], "num_experts": experts}], nesterov=True)
+        for _ in range(2):
+            param.grad = torch.randn_like(param)
+            expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            extra = torch.cuda.max_memory_allocated() - baseline
+            assert extra < 2 * data.nbytes, (extra, data.nbytes)
+            assert torch.equal(param.to_local(), expected.to_local())
+            momentum = optimizer.state[param]["momentum"].to_local()
+            assert momentum.is_pinned()
+            assert torch.equal(momentum.cuda(), resident.state[expected]["momentum"].to_local())
 
     def test_triton_optimizer_step(self) -> None:
         """Compare three sharded updates from identical gradients with an

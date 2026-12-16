@@ -32,6 +32,13 @@ With `OPTIMIZER=muon` and `SWAP_OPTIMIZER=1`, DCP restores swapped moments into 
 pinned CPU buffers. Set `SWAP_OPTIMIZER_GIB` for partial offload. The current run selects
 which buffers stay on the host. The checkpoint format and the resume options above stay the same.
 
+For joint training, leave enough room to update the largest matrices. Swapped AdamW
+groups stage the two moments in matching row slices. Muon can split a local batch of
+complete experts along expert boundaries before staging momentum. A single expert stays
+intact, and batches that need communication keep the existing sharding plan. These
+limits apply to temporary buffers on the accelerator. `SWAP_OPTIMIZER_GIB` sets the
+host budget.
+
 ## Native DSpark draft training
 
 Both examples leave DSpark off by default. Set `ENABLE_MTP=1` for a source checkpoint
