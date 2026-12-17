@@ -1,4 +1,30 @@
-"""Public Trie writes and observed exports preserve real sampling provenance."""
+"""RolloutTraceStore 公开 Trie 写入、观测导出、回滚与截断掩码行为测试。
+
+覆盖的行为（一级为模块分组 / TestClass，二级为 test 函数）：
+
+- 基础 Trie 写入、provenance 校验、分支去重与回滚：
+  - test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal
+  - test_repeated_full_text_is_rejected_without_overwriting_the_original
+  - test_committed_errors_propagate_instead_of_becoming_incomplete_samples
+  - test_export_requires_real_routes_only_when_requested
+  - test_branch_export_claims_shared_ancestor_loss_once_and_trims_unobserved_leaf
+  - test_rollback_is_opt_in_and_does_not_add_format_masks_to_retained_branches
+  - test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_response
+  - test_rollback_preserves_ambiguous_siblings
+  - test_rollback_preserves_different_tools_or_history
+  - test_rollback_does_not_promote_an_original_internal_request_to_a_leaf
+  - test_zero_token_response_keeps_prompt_out_of_generated_counts
+  - test_rollback_can_leave_no_original_leaf_and_still_accounts_for_all_tokens
+  - test_legacy_strict_and_partial_exports_share_the_same_trie
+- TestMaskTruncatedTurns —— 默认截断轮标签掩码（mask_truncated_turns=True，可显式关闭）与四项账本不变量：
+  - test_default_masks_truncated_turns_and_opt_out_preserves_labels
+  - test_root_changed_retry_keeps_valid_leaf_and_zeros_truncated_leaf
+  - test_keeps_earlier_stop_turn_on_truncated_leaf
+  - test_does_not_double_count_rolled_back_truncated_leaf
+  - test_counts_shared_truncated_ancestor_once
+  - test_masked_truncated_turn_is_excluded_from_tool_turns
+  - test_malformed_labels_are_not_repaired_by_truncated_mask
+"""
 
 from uuid import uuid4
 
@@ -83,7 +109,7 @@ def test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal(s
     assert len(result) == 1
     trace = result[0]
     assert trace["input_ids"] == [11, 12, 21, 13, 22, 23]
-    assert trace["labels"] == [-100, -100, 21, -100, 22, 23]
+    assert trace["labels"] == [-100, -100, 21, -100, -100, -100]
     assert trace["logprobs"] == [0, 0, -0.3, 0, -0.4, -0.5]
     assert trace["prompt_ids"] == [11, 12]
     assert trace["response_ids"] == [21, 13, 22, 23]
@@ -98,10 +124,11 @@ def test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal(s
     assert with_stats == result
     assert stats == {
         "observed_generated_tokens": 3,
-        "supervised_tokens": 3,
-        "dropped_generated_tokens": 0,
+        "supervised_tokens": 1,
+        "dropped_generated_tokens": 2,
         "rollback_dropped_tokens": 0,
         "unpromoted_ancestor_tokens": 0,
+        "truncated_masked_tokens": 2,
         "rollback_dropped_request_ids": [],
         "unpromoted_ancestor_request_ids": [],
     }
@@ -250,7 +277,9 @@ def test_rollback_is_opt_in_and_does_not_add_format_masks_to_retained_branches(s
     assert sorted(label for trace in again for label in trace["labels"] if label != -100) == [21, 22]
 
 
-def test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_response(store):
+@pytest.mark.parametrize("finish, mask_truncated", [("stop", False), ("length", True)])
+def test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_response(store, finish, mask_truncated):
+    # 行为：被回滚请求的响应节点仍被保留叶覆盖时不计入 rollback_dropped_tokens；若该节点为 length 且开启截断掩码，则记入 truncated_masked_tokens。
     task = {"role": "user", "content": "task"}
     write_turn(
         store,
@@ -258,6 +287,7 @@ def test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_resp
         "",
         [segment("P", [11], "bad", 0), segment("A", [21], "bad", 0, assistant=True)],
         [task, {"role": "assistant", "content": "bad"}],
+        finish=finish,
     )
     # Message selection withdraws the old terminal while the rendered path reuses it.
     write_turn(
@@ -269,16 +299,30 @@ def test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_resp
     )
     observed = ["bad", "retry"]
     traces, stats = ray.get(
-        store.export_session.remote("s", observed, enable_last_assistant_rollback=True, return_stats=True)
+        store.export_session.remote(
+            "s",
+            observed,
+            enable_last_assistant_rollback=True,
+            mask_truncated_turns=mask_truncated,
+            return_stats=True,
+        )
     )
-    assert traces == ray.get(store.export_session.remote("s", observed, enable_last_assistant_rollback=True))
-    assert traces[0]["labels"] == [-100, 21, -100, 22]
+    assert traces == ray.get(
+        store.export_session.remote(
+            "s",
+            observed,
+            enable_last_assistant_rollback=True,
+            mask_truncated_turns=mask_truncated,
+        )
+    )
+    assert traces[0]["labels"] == [-100, -100 if mask_truncated else 21, -100, 22]
     assert stats == {
         "observed_generated_tokens": 2,
-        "supervised_tokens": 2,
-        "dropped_generated_tokens": 0,
+        "supervised_tokens": 1 if mask_truncated else 2,
+        "dropped_generated_tokens": 1 if mask_truncated else 0,
         "rollback_dropped_tokens": 0,
         "unpromoted_ancestor_tokens": 0,
+        "truncated_masked_tokens": 1 if mask_truncated else 0,
         "rollback_dropped_request_ids": ["bad"],
         "unpromoted_ancestor_request_ids": [],
     }
@@ -373,6 +417,7 @@ def test_rollback_does_not_promote_an_original_internal_request_to_a_leaf(store)
         "dropped_generated_tokens": 5,
         "rollback_dropped_tokens": 3,
         "unpromoted_ancestor_tokens": 2,
+        "truncated_masked_tokens": 0,
         "rollback_dropped_request_ids": ["child"],
         "unpromoted_ancestor_request_ids": ["root"],
     }
@@ -432,6 +477,7 @@ def test_rollback_can_leave_no_original_leaf_and_still_accounts_for_all_tokens(s
         "dropped_generated_tokens": 3,
         "rollback_dropped_tokens": 2,
         "unpromoted_ancestor_tokens": 1,
+        "truncated_masked_tokens": 0,
         "rollback_dropped_request_ids": ["bad"],
         "unpromoted_ancestor_request_ids": ["retry"],
     }
@@ -450,3 +496,305 @@ def test_legacy_strict_and_partial_exports_share_the_same_trie(store):
     assert second["request_ids"] == ["first", "second"]
     assert second["response_model_steps"] == [1]
     assert ray.get(store.keys.remote("s")) == ["P", "PA", "PB"]
+
+
+class TestMaskTruncatedTurns:
+    """截断轮标签掩码（mask_truncated_turns 默认 True，可显式关闭）与四项账本统计行为。"""
+
+    def test_default_masks_truncated_turns_and_opt_out_preserves_labels(self, store):
+        # 行为：mask_truncated_turns 默认开启将 length 轮掩码为 -100 且保留 finish_reason="length"；显式传 False 时保留 length 轮监督。
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "trunc", 0), segment("A", [21, 22], "trunc", 0, assistant=True)],
+            [{"role": "user", "content": "task"}, {"role": "assistant", "content": "cut"}],
+            finish="length",
+        )
+        default_traces, default_stats = ray.get(store.export_session.remote("s", ["trunc"], return_stats=True))
+        assert default_traces[0]["labels"] == [-100, -100, -100]
+        assert default_traces[0]["finish_reason"] == "length"
+        assert default_stats == {
+            "observed_generated_tokens": 2,
+            "supervised_tokens": 0,
+            "dropped_generated_tokens": 2,
+            "rollback_dropped_tokens": 0,
+            "unpromoted_ancestor_tokens": 0,
+            "truncated_masked_tokens": 2,
+            "rollback_dropped_request_ids": [],
+            "unpromoted_ancestor_request_ids": [],
+        }
+
+        unmasked_traces, unmasked_stats = ray.get(
+            store.export_session.remote("s", ["trunc"], mask_truncated_turns=False, return_stats=True)
+        )
+        assert unmasked_traces[0]["labels"] == [-100, 21, 22]
+        assert unmasked_traces[0]["finish_reason"] == "length"
+        assert unmasked_stats["supervised_tokens"] == 2
+        assert unmasked_stats["truncated_masked_tokens"] == 0
+        assert unmasked_stats["dropped_generated_tokens"] == 0
+
+    def test_root_changed_retry_keeps_valid_leaf_and_zeros_truncated_leaf(self, store):
+        # 行为：根 prompt 改写导致回滚无法撤回截断叶时，截断叶在导出与分段物化后 supervised_tokens 为 0，重试叶保留监督。
+        from xtuner.v1.data_proto.rl_data import RolloutState
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
+
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "trunc", 0), segment("A", [21, 22], "trunc", 0, assistant=True)],
+            [{"role": "user", "content": "task"}, {"role": "assistant", "content": "cut"}],
+            finish="length",
+        )
+        # Root prompt changed so rollback cannot retract `trunc`.
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("Q", [12], "retry", 1), segment("B", [23], "retry", 1, assistant=True)],
+            [{"role": "user", "content": "task v2"}, {"role": "assistant", "content": "ok"}],
+            finish="stop",
+        )
+        traces, stats = ray.get(
+            store.export_session.remote(
+                "s",
+                ["trunc", "retry"],
+                enable_last_assistant_rollback=True,
+                mask_truncated_turns=True,
+                return_stats=True,
+            )
+        )
+        assert len(traces) == 2
+        by_rid = {trace["request_ids"][-1]: trace for trace in traces}
+        assert by_rid["trunc"]["labels"] == [-100, -100, -100]
+        assert by_rid["retry"]["labels"] == [-100, 23]
+        assert stats == {
+            "observed_generated_tokens": 3,
+            "supervised_tokens": 1,
+            "dropped_generated_tokens": 2,
+            "rollback_dropped_tokens": 0,
+            "unpromoted_ancestor_tokens": 0,
+            "truncated_masked_tokens": 2,
+            "rollback_dropped_request_ids": [],
+            "unpromoted_ancestor_request_ids": [],
+        }
+
+        source = RolloutState(group_id=1, rollout_id=0, session_id=7, message=[])
+        segments = materialize_training_segments(source, traces, score=1.0, terminal="Complete", pack=64)
+        assert isinstance(segments, list) and len(segments) == 2
+        by_seg = {part.extra_fields["request_ids"][-1]: part for part in segments}
+        assert by_seg["trunc"].train_meta.supervised_tokens == 0
+        assert by_seg["retry"].train_meta.supervised_tokens == 1
+
+    def test_keeps_earlier_stop_turn_on_truncated_leaf(self, store):
+        # 行为：单条多轮叶中仅末轮为 length 时，早期 stop 轮监督保留、仅末轮掩码为 -100。
+        messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "step1"}]
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "t1", 0), segment("A", [21, 22], "t1", 0, assistant=True)],
+            messages,
+            finish="stop",
+        )
+        write_turn(
+            store,
+            "s",
+            "PA",
+            [segment("T", [12], "t2", 1), segment("B", [23, 24, 25], "t2", 1, assistant=True)],
+            [*messages, {"role": "tool", "content": "out"}, {"role": "assistant", "content": "cut"}],
+            finish="length",
+        )
+        traces, stats = ray.get(
+            store.export_session.remote("s", ["t1", "t2"], mask_truncated_turns=True, return_stats=True)
+        )
+        assert len(traces) == 1
+        assert traces[0]["labels"] == [-100, 21, 22, -100, -100, -100, -100]
+        assert stats == {
+            "observed_generated_tokens": 5,
+            "supervised_tokens": 2,
+            "dropped_generated_tokens": 3,
+            "rollback_dropped_tokens": 0,
+            "unpromoted_ancestor_tokens": 0,
+            "truncated_masked_tokens": 3,
+            "rollback_dropped_request_ids": [],
+            "unpromoted_ancestor_request_ids": [],
+        }
+
+    def test_does_not_double_count_rolled_back_truncated_leaf(self, store):
+        # 行为：被回滚撤回且未覆盖的 length 叶仅记入 rollback_dropped_tokens，不重复记入 truncated_masked_tokens。
+        task = {"role": "user", "content": "task"}
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "bad", 0), segment("A", [21, 22], "bad", 0, assistant=True)],
+            [task, {"role": "assistant", "content": "cut"}],
+            finish="length",
+        )
+        write_turn(
+            store,
+            "s",
+            "P",
+            [segment("F", [12], "retry", 1), segment("B", [23], "retry", 1, assistant=True)],
+            [task, {"role": "user", "content": "retry"}, {"role": "assistant", "content": "ok"}],
+            finish="stop",
+        )
+        traces, stats = ray.get(
+            store.export_session.remote(
+                "s",
+                ["bad", "retry"],
+                enable_last_assistant_rollback=True,
+                mask_truncated_turns=True,
+                return_stats=True,
+            )
+        )
+        assert len(traces) == 1
+        assert traces[0]["request_ids"] == ["bad", "retry"]
+        assert traces[0]["labels"] == [-100, -100, 23]
+        assert stats == {
+            "observed_generated_tokens": 3,
+            "supervised_tokens": 1,
+            "dropped_generated_tokens": 2,
+            "rollback_dropped_tokens": 2,
+            "unpromoted_ancestor_tokens": 0,
+            "truncated_masked_tokens": 0,
+            "rollback_dropped_request_ids": ["bad"],
+            "unpromoted_ancestor_request_ids": [],
+        }
+
+    def test_counts_shared_truncated_ancestor_once(self, store):
+        # 行为：多条保留叶共享同一个 length 截断祖先节点时，两条路径均掩码且 truncated_masked_tokens 只记一次。
+        messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "cut"}]
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "root", 0), segment("A", [21, 22], "root", 0, assistant=True)],
+            messages,
+            finish="length",
+        )
+        for rid, tail, tok in (("left", "L", 23), ("right", "R", 24)):
+            write_turn(
+                store,
+                "s",
+                "PA",
+                [segment(tail, [12], rid, 1), segment("B", [tok], rid, 1, assistant=True)],
+                [*messages, {"role": "user", "content": tail}, {"role": "assistant", "content": rid}],
+                finish="stop",
+            )
+        traces, stats = ray.get(
+            store.export_session.remote("s", ["root", "left", "right"], mask_truncated_turns=True, return_stats=True)
+        )
+        assert len(traces) == 2
+        assert all(trace["finish_reason"] == "stop" for trace in traces)
+        assert all(trace["labels"][:4] == [-100, -100, -100, -100] for trace in traces)
+        assert sorted(label for trace in traces for label in trace["labels"] if label != -100) == [23, 24]
+        assert stats == {
+            "observed_generated_tokens": 4,
+            "supervised_tokens": 2,
+            "dropped_generated_tokens": 2,
+            "rollback_dropped_tokens": 0,
+            "unpromoted_ancestor_tokens": 0,
+            "truncated_masked_tokens": 2,
+            "rollback_dropped_request_ids": [],
+            "unpromoted_ancestor_request_ids": [],
+        }
+
+    def test_masked_truncated_turn_is_excluded_from_tool_turns(self, store):
+        # 行为：include_tool_turns=True 时，被 mask_truncated_turns=True 屏蔽的 length 轮不导出 ToolTurn；
+        # 显式关闭 mask_truncated_turns=False 时，正常保留监督并导出 truncated=True 的 ToolTurn。
+        tools = [{"name": "Agent", "input_schema": {"required": ["prompt"]}}]
+        messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "ok"}]
+        write_turn(
+            store,
+            "s",
+            "",
+            [segment("P", [11], "r0", 0), segment("A", [21], "r0", 0, assistant=True)],
+            messages,
+            tools=tools,
+            finish="stop",
+        )
+        write_turn(
+            store,
+            "s",
+            "PA",
+            [segment("U", [12], "r1", 1), segment("B", [22, 23], "r1", 1, assistant=True)],
+            [*messages, {"role": "user", "content": "next"}, {"role": "assistant", "content": "cut"}],
+            tools=tools,
+            finish="length",
+        )
+
+        masked_traces, masked_stats = ray.get(
+            store.export_session.remote(
+                "s",
+                ["r0", "r1"],
+                mask_truncated_turns=True,
+                include_tool_turns=True,
+                return_stats=True,
+            )
+        )
+        assert len(masked_traces) == 1
+        assert masked_traces[0]["labels"] == [-100, 21, -100, -100, -100]
+        assert [(t.request_id, t.start, t.end, t.truncated) for t in masked_traces[0]["tool_turns"]] == [
+            ("r0", 1, 2, False),
+        ]
+        assert masked_stats["supervised_tokens"] == 1
+        assert masked_stats["truncated_masked_tokens"] == 2
+
+        unmasked_traces, unmasked_stats = ray.get(
+            store.export_session.remote(
+                "s",
+                ["r0", "r1"],
+                mask_truncated_turns=False,
+                include_tool_turns=True,
+                return_stats=True,
+            )
+        )
+        assert len(unmasked_traces) == 1
+        assert unmasked_traces[0]["labels"] == [-100, 21, -100, 22, 23]
+        assert [(t.request_id, t.start, t.end, t.truncated) for t in unmasked_traces[0]["tool_turns"]] == [
+            ("r0", 1, 2, False),
+            ("r1", 3, 5, True),
+        ]
+        assert unmasked_stats["supervised_tokens"] == 3
+        assert unmasked_stats["truncated_masked_tokens"] == 0
+
+    def test_malformed_labels_are_not_repaired_by_truncated_mask(self, store):
+        # 行为：早期节点 labels 长度损坏变短时，末轮截断掩码不得通过切片赋值静默补齐长度；须保留损坏 labels、stats=None 并由下游拒绝。
+        from xtuner.v1.data_proto.rl_data import RolloutState
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
+
+        tools = [{"name": "Agent", "input_schema": {"required": ["prompt"]}}]
+        messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "ok"}]
+        corrupted = segment("A", [21], "r0", 0, assistant=True).model_copy(update={"labels": []})
+        write_turn(store, "s_bad", "", [segment("P", [11], "r0", 0), corrupted], messages, tools=tools, finish="stop")
+        write_turn(
+            store,
+            "s_bad",
+            "PA",
+            [segment("U", [12], "r1", 1), segment("B", [22, 23], "r1", 1, assistant=True)],
+            [*messages, {"role": "user", "content": "next"}, {"role": "assistant", "content": "cut"}],
+            tools=tools,
+            finish="length",
+        )
+
+        traces, stats = ray.get(
+            store.export_session.remote(
+                "s_bad",
+                ["r0", "r1"],
+                mask_truncated_turns=True,
+                include_tool_turns=True,
+                return_stats=True,
+            )
+        )
+        assert stats is None
+        assert len(traces) == 1
+        assert traces[0]["input_ids"] == [11, 21, 12, 22, 23]
+        assert traces[0]["labels"] == [-100, -100, 22, 23]
+        assert traces[0]["tool_turns"] == []
+
+        source = RolloutState(group_id=1, rollout_id=0, session_id=10, message=[])
+        with pytest.raises(ValueError, match="labels length mismatch"):
+            materialize_training_segments(source, traces, score=1.0, terminal="Complete", pack=64)
