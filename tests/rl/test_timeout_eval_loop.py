@@ -136,7 +136,8 @@ def test_sandbox_oom_recovery_is_train_only_and_preserves_execution_failure(tmp_
             monkeypatch.setattr(web, "json_response", mixed_finish)
             parts = await loop.generate_sample(input_state(24, failure_code="SANDBOX_OOM"))
             assert {part.finish_reason for part in parts} == {"stop", "length"}
-            assert len(parts) == 2 and sum(part.train_meta.supervised_tokens for part in parts) == 3
+            # 默认 mask_truncated_turns=True 掩码 length 轮，仅保留共享根与正常叶共 2 个监督 token。
+            assert len(parts) == 2 and sum(part.train_meta.supervised_tokens for part in parts) == 2
             report = read_report(tmp_path)
             assert report["admission"]["sandbox_oom"]["reasons"] == {"sandbox_oom_zero": 1}
             assert not report["attempts"]["22"].get("admission")

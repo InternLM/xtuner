@@ -32,7 +32,7 @@ result = await trial_cfg.build(ctx).run()
 
 训练任务设 `TrialAgentLoopConfig(audit_glm_tools=True, ...)`，蒸馏配置设 `DistillationLossConfig(tool_protocol_mode="audit", ...)`。两项默认分别为 `False` 和 `"off"`。仅支持直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。混训时只在目标任务开启导出。
 
-`export_session` 在共享前缀去重后导出有监督的回复区间与当轮工具声明。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。审计和屏蔽均保留原始标签、全局有效 token 分母及教师路由。
+`export_session` 在共享前缀去重与截断轮掩码后导出有监督的回复区间与当轮工具声明（默认 `mask_truncated_turns=True` 屏蔽的 `length` 轮不导出 `ToolTurn`；如需审计 `truncated_argument`，须显式关闭 `mask_truncated_turns=False`）。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。工具审计与 `student_mask` 均不改写已导出的训练标签、全局有效 token 分母及教师路由。
 
 检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。
 
@@ -172,7 +172,7 @@ flowchart LR
 - **从日志判断超时预算是否不合理**（`observability/`、`attempts.jsonl`、训练日志）：停顿窗口前后集中出现 `MODEL_REQUEST_FAILED`（ReadTimeout/超时）说明 `model_request` 小于 `wait_timeout` 或流式空闲超时偏小；训练恢复前后大量 `AGENT_TIMEOUT` 且远未到 `max_turns` 说明 `agent`/`attempt` 未覆盖跨步停顿；长轨迹尾部或验分前出现 `SANDBOX_TERMINATED`/沙盒 `404` 提前消失说明 `sandbox_ttl` 短于实际 attempt 生命周期；频繁 `VERIFIER_TIMEOUT`/`JOB_TIMEOUT` 时检查 `attempt` 减去 `agent` 后留给 verify 的窗口是否不足，或 `command` 是否偏小杀掉了合法长编译/训练命令。结合超时/失败轨迹占比与 `queue_wait`，再判断是单纯放大预算还是需同步优化并发/推理速度。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
 - `run_agent` 成功返回前停止工具、调用 `TrialContext.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
-- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
+- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码；`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。

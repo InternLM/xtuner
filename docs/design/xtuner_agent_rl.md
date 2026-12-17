@@ -221,9 +221,9 @@ Claude Code 回传上一轮 `tool_use` 时可能补齐 schema 默认值。例如
 
 TITO（Token-In Token-Out）将实际输入、生成 token 和 logprob 交回训练。`SessionServer.on_request/on_response` 用同一有效模板渲染请求、响应前缀和完整对话，通过 Store 的 `search` 查已有 Trie 前缀，再用 `insert` 保存增量和真实生成段。每段保留原请求 ID 与租约 model step，回复侧保留 MoE 路由引用和终态，用 messages/tools 支持选段。训练标签读取已提交节点。
 
-`RolloutTraceStore.export_session(sid, observed_request_ids, ...)` 验证显式 ID 覆盖每条候选路径上的原 owner。`None` 走服务端已提交顺序。已观察到的原始叶子经 #2327 可选回退后导出，原内部祖先仍保留其角色。共享节点首次提供监督，后续路径把同一节点的标签设为 `-100`。训练消费实际 token、logprob、权重版本与路由。
+`RolloutTraceStore.export_session(sid, observed_request_ids, ...)` 验证显式 ID 覆盖每条候选路径上的原 owner。`None` 走服务端已提交顺序。已观察到的原始叶子经 #2327 可选回退后导出，原内部祖先仍保留其角色。共享节点首次提供监督，后续路径把同一节点的标签设为 `-100`。可选 `mask_truncated_turns`（默认 `True`；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`）开启时将 `finish_reason == "length"` 的单轮标签掩码为 `-100`，不改写终态 `finish_reason` 且保留早期正常轮监督；无任何监督 token 的叶分段在 Teacher 打分与训练准入前丢弃。训练消费实际 token、logprob、权重版本与路由。
 
-`return_stats=True` 可同时取 `TraceExportStats`。例如观测共生成 6 token，保留重试叶子 1，撤回旧回答 3，未提升祖先 2。恒等式为 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens`。此统计与训练分段共用相同节点和标签。例如零生成回复可能在全掩码输入边界留下终态，生成量为 0。[Trace Store](../../xtuner/v1/rl/rollout/trace_store.py) · [Trie 导出回归](../../tests/rl/test_trace_sessions_v3.py)
+`return_stats=True` 可同时取 `TraceExportStats`。例如观测共生成 6 token，保留重试叶子 1，撤回旧回答 3，未提升祖先 2。恒等式为 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`（共享截断节点只记一次 `truncated_masked_tokens`，已回滚的未覆盖节点不重复记入）。此统计与训练分段共用相同节点和标签。例如零生成回复可能在全掩码输入边界留下终态，生成量为 0。[Trace Store](../../xtuner/v1/rl/rollout/trace_store.py) · [Trie 导出回归](../../tests/rl/test_trace_sessions_v3.py)
 
 ### 实验模板与 KeepThink
 

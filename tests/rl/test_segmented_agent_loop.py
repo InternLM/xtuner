@@ -55,15 +55,31 @@ class ForkRunner(Trial):
             str(ctx.output_dir), task.instruction, HarnessSpec("mini_swe"), ctx.model, HarnessLimits(30, 5)
         )
         async with SessionBridge(request, "chat") as bridge:
-            for branch in ("left", "right"):
-                content = f"{task.instruction} {branch}"
-                if branch == "left" and task.data.get("silent"):
-                    content += " silent"
-                response = await bridge.generate({"messages": [{"role": "user", "content": content}]})
+            if task.data.get("two_turn_truncated"):
+                first = [{"role": "user", "content": f"{task.instruction} left"}]
+                response = await bridge.generate({"messages": first})
                 if isinstance(response, Failure):
                     return response
-                if task.instruction == "failure":
-                    return Failure("TASK_FAILED", "score", "fixture task failed after model settlement")
+                second = [
+                    *first,
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": f"{task.instruction} right truncated"},
+                ]
+                response = await bridge.generate({"messages": second})
+                if isinstance(response, Failure):
+                    return response
+            else:
+                for branch in ("left", "right"):
+                    content = f"{task.instruction} {branch}"
+                    if branch == "left" and task.data.get("silent"):
+                        content += " silent"
+                    if branch in task.data.get("truncated", ()):
+                        content += " truncated"
+                    response = await bridge.generate({"messages": [{"role": "user", "content": content}]})
+                    if isinstance(response, Failure):
+                        return response
+                    if task.instruction == "failure":
+                        return Failure("TASK_FAILED", "score", "fixture task failed after model settlement")
         fault = task.data.get("trace_fault")
         request_ids = bridge.observed_request_ids
         if fault == "limited":
@@ -150,7 +166,18 @@ def ship_test_runners():
 async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=False):
     tokenizer = Tokenizer(
         WordLevel(
-            {"<unk>": 0, "<eos>": 1, "ok": 2, "left": 3, "right": 4, "one": 5, "two": 6, "failure": 7, "silent": 8},
+            {
+                "<unk>": 0,
+                "<eos>": 1,
+                "ok": 2,
+                "left": 3,
+                "right": 4,
+                "one": 5,
+                "two": 6,
+                "failure": 7,
+                "silent": 8,
+                "truncated": 9,
+            },
             unk_token="<unk>",
         )
     )
@@ -168,6 +195,7 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
         model_calls.append(body)
         content = hf_tokenizer.decode(body["input_ids"])
         silent = "silent" in content
+        truncated = "truncated" in content
         return web.json_response(
             {
                 "id": "external-model",
@@ -176,7 +204,7 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                     {
                         "index": 0,
                         "message": {"role": "assistant", "content": "" if silent else "ok"},
-                        "finish_reason": "stop",
+                        "finish_reason": "length" if truncated else "stop",
                         "output_ids": [] if silent else [2],
                         "output_token_logprobs": [] if silent else [[-0.25, 2]],
                         **(
@@ -307,8 +335,17 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
         clear_cpu_resource_manager()
 
 
-def state(sid, instruction="one", *, score=1, source="test", silent=False):
-    task = TaskInput(("test", instruction), instruction, {"score": score, "silent": silent})
+def state(sid, instruction="one", *, score=1, source="test", silent=False, truncated=(), two_turn_truncated=False):
+    task = TaskInput(
+        ("test", instruction),
+        instruction,
+        {
+            "score": score,
+            "silent": silent,
+            "truncated": list(truncated),
+            "two_turn_truncated": two_turn_truncated,
+        },
+    )
     return RolloutState(
         session_id=sid,
         group_id=1,
@@ -489,6 +526,97 @@ def test_teacher_cancellation_or_exception_discards_all_unhanded_segments(tmp_pa
                 part.input_ids is None and part.train_meta is None and part.routed_experts is None
                 for part in loop.returned_parts
             )
+            assert not await get_store().list_sessions.remote()
+
+    asyncio.run(scenario())
+
+
+def test_mask_truncated_turns_end_to_end_masks_turns_and_skips_teacher(tmp_path):
+    # 行为：通过公开 TrialAgentLoopConfig 默认（mask_truncated_turns=True）与显式关闭（False）验证两轮 stop+length 截断掩码、finish_reason 保留、0 监督叶丢弃与 Teacher 跳过及观测统计。
+    import json
+
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build(scoring=True, recording=True)
+            assert loop.config.mask_truncated_turns is True
+
+            # 1) 两轮单叶：第一轮 stop 保留监督，第二轮 length 掩码为 -100，finish_reason 仍为 length。
+            two_turn = await loop.generate_sample(state(20, score=1, two_turn_truncated=True))
+            assert len(two_turn) == 1
+            sample = two_turn[0]
+            assert sample.status == Status.COMPLETED
+            assert sample.finish_reason == "length"
+            assert [label for label in sample.labels if label != -100] == [2]
+            assert [lp for lp, label in zip(sample.logprobs, sample.labels) if label != -100] == [-0.25]
+            assert sample.train_meta.supervised_tokens == 1
+            assert len(sample.extra_fields["request_ids"]) == 2
+            discard_rollout_state(sample)
+
+            # 2) 多叶组准入：截断归零叶在入训与 Teacher 打分前丢弃，全截断 SID 被拒绝。
+            loop.returned_parts.clear()
+            parts = await loop.generate_group(
+                [
+                    state(21, score=0, truncated=("left",)),
+                    state(22, "two", score=1),
+                    state(23, score=1, truncated=("left", "right")),
+                ]
+            )
+            assert Counter(part.session_id for part in parts) == {21: 1, 22: 2}
+            assert all(part.status == Status.COMPLETED and part.train_meta.supervised_tokens == 1 for part in parts)
+            assert all(part.teacher_targets.logprobs == [-0.5] for part in parts)
+            # 仅 3 条正监督叶调用 Teacher，sid=21 的截断左叶与 sid=23 的两条截断叶均跳过 Teacher。
+            assert len(rig.teacher_calls) == 3
+            assert all(9 not in request["input_ids"] for request in rig.teacher_calls)
+            discarded = [part for part in loop.returned_parts if part.train_meta is None]
+            assert len(discarded) == 3 and all(part.input_ids is None for part in discarded)
+            events = [
+                json.loads(line)
+                for path in (tmp_path / "observability").glob("events.*.jsonl")
+                for line in path.read_text().splitlines()
+            ]
+            exported_by_sid = {
+                event["session_id"]: event["data"] for event in events if event["event"] == "trace_exported"
+            }
+            assert exported_by_sid["20"]["observed_generated_tokens"] == 2
+            assert exported_by_sid["20"]["supervised_tokens"] == 1
+            assert exported_by_sid["20"]["truncated_masked_tokens"] == 1
+            assert exported_by_sid["20"]["dropped_generated_tokens"] == 1
+            assert exported_by_sid["20"]["rollback_dropped_tokens"] == 0
+            assert exported_by_sid["20"]["unpromoted_ancestor_tokens"] == 0
+            assert exported_by_sid["20"]["supervision_retention_ratio"] == 0.5
+            assert exported_by_sid["21"]["truncated_masked_tokens"] == 1
+            assert exported_by_sid["21"]["supervised_tokens"] == 1
+            assert exported_by_sid["22"]["truncated_masked_tokens"] == 0
+            assert exported_by_sid["23"]["truncated_masked_tokens"] == 2
+            assert exported_by_sid["23"]["supervised_tokens"] == 0
+            report = read_report(tmp_path)
+            assert report["admission"]["group"] == {
+                "accepted": 2,
+                "rejected": 1,
+                "reasons": {"accepted": 2, "no_supervised_tokens": 1},
+            }
+            assert not await get_store().list_sessions.remote()
+            for part in parts:
+                discard_rollout_state(part)
+
+            # 3) 全组所有叶均为截断 0 监督时，整组返回 FILTERED 占位且不调用 Teacher。
+            rig.teacher_calls.clear()
+            only_truncated = await loop.generate_group([state(24, score=1, truncated=("left", "right"))])
+            assert len(only_truncated) == 1
+            assert only_truncated[0].session_id == 24
+            assert only_truncated[0].status == Status.FILTERED
+            assert only_truncated[0].train_meta is None
+            assert not rig.teacher_calls
+            assert not await get_store().list_sessions.remote()
+
+            # 4) 显式 mask_truncated_turns=False 时保留 length 轮监督（如 OverlongRLOO 场景）。
+            unmasked_loop, _ = rig.build(scoring=True, recording=True, mask_truncated_turns=False)
+            unmasked = await unmasked_loop.generate_sample(state(25, score=1, two_turn_truncated=True))
+            assert len(unmasked) == 1
+            assert unmasked[0].finish_reason == "length"
+            assert [label for label in unmasked[0].labels if label != -100] == [2, 2]
+            assert unmasked[0].train_meta.supervised_tokens == 2
+            discard_rollout_state(unmasked[0])
             assert not await get_store().list_sessions.remote()
 
     asyncio.run(scenario())
