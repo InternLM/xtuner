@@ -26,22 +26,6 @@ result = await trial_cfg.build(ctx).run()
 # 由其保留总期限、原 Trial 取消与模型兜底结算。
 ```
 
-## GLM 工具调用审计
-
-要屏蔽学生实际生成的错误，设置 `tool_protocol_mode="student_mask"`。命中位置由 `reduced_tool_student_error_tokens` 计数，即使教师可以纠错也会屏蔽。其他位置的权重及全局有效 token 分母保持不变。`reduced_topk_opd_loss` 记录干预后的损失，KL 指标保留干预前的值。
-
-训练任务设 `TrialAgentLoopConfig(audit_glm_tools=True, ...)`，蒸馏配置设 `DistillationLossConfig(tool_protocol_mode="audit", ...)`。两项默认分别为 `False` 和 `"off"`。仅支持直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。混训时只在目标任务开启导出。
-
-`export_session` 在共享前缀去重与截断轮掩码后导出有监督的回复区间与当轮工具声明（默认 `mask_truncated_turns=True` 屏蔽的 `length` 轮不导出 `ToolTurn`；如需审计 `truncated_argument`，须显式关闭 `mask_truncated_turns=False`）。`glm_tool_audit` 保存原始序列的左闭右开区间，训练端把目标 `j` 对齐到预测行 `j-1`。工具审计与 `student_mask` 均不改写已导出的训练标签、全局有效 token 分母及教师路由。
-
-检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。
-
-已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、重复字段及无变化编辑。仅对可确定顶层必填约束的声明检查缺参和禁止闭合，保留对带默认值字段的豁免。
-
-`audit` 保留原损失。`reduced_tool_audited_tokens` 统计有可用声明的回复监督位，`reduced_tool_student_error_tokens` 统计缺参、结构损坏、截断值、特定重复参数和无变化编辑的区间并集。`reduced_tool_forbidden_close_positions` 统计已识别工具仍缺必填键或参数对未完成的预测位。其间教师唯一最高概率为 `</tool_call>` 的位置计入 `reduced_tool_teacher_error_tokens`。计数单位均为 token。
-
-训练日志 `distillation/reduced_tool_*` 累加各 mini-batch 已跨 rank 规约的计数。原有损失标量仍报告均值。
-
 ## 开发一个沙盒任务
 
 优先在任务包实现 `build_task(row) -> TaskInput` 与 `decode_grade(evidence, options) -> float | Failure`。默认线性流程先启动声明的服务，再运行 Agent，最后评分。具名资源的放置、文件交接与释放分别声明。缺少可复用的宿主能力时，小幅扩展字段或原语，并同时验证同箱、分箱；执行顺序由任务动态决定时，在任务包覆写 `run_task`。公共层不按数据集、镜像或题型选分支。

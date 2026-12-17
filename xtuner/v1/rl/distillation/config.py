@@ -301,18 +301,11 @@ class DistillationConfig(BaseModel):
 
         self.validate_student_model(trainer_cfg.train_worker_cfg.model_cfg)
 
-        if not self.loss_config.uses_sampled_token_targets and self.loss_config.tool_protocol_mode == "off":
+        if not self.loss_config.uses_sampled_token_targets:
             return
 
         tasks = trainer_cfg.agent_loop_manager_cfg.tasks
         task_configs = tasks if isinstance(tasks, list) else [tasks]
-        if self.loss_config.tool_protocol_mode != "off":
-            if not any(
-                getattr(task.agent_loop_config, "audit_glm_tools", False) and task.agent_loop_config.mode == "train"
-                for task in task_configs
-            ):
-                raise ValueError("Tool protocol modes require audit_glm_tools=True on at least one training task")
-            return
         for task in task_configs:
             sample_params = task.agent_loop_config.sample_params
             if sample_params is None:

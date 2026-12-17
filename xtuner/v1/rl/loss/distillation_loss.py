@@ -71,7 +71,6 @@ class DistillationLossConfig(BaseRLLossConfig):
     """Configuration shared by sampled-token PG-OPD and direct GKD losses."""
 
     loss_mode: DistillationLossMode = "k1"
-    tool_protocol_mode: Literal["off", "audit", "student_mask"] = "off"
     use_policy_gradient: bool = True
     task_adv_weight: float = Field(default=0.0, ge=0.0)
     distillation_loss_weight: float = Field(default=1.0, ge=0.0)
@@ -81,12 +80,6 @@ class DistillationLossConfig(BaseRLLossConfig):
 
     @model_validator(mode="after")
     def validate_loss_options(self) -> Self:
-        if self.tool_protocol_mode != "off" and (
-            self.loss_mode != "reverse" or self.use_policy_gradient or self.task_adv_weight or self.use_kl_loss
-        ):
-            raise ValueError("Tool protocol auditing requires pure direct reverse KL distillation")
-        if self.tool_protocol_mode != "off" and (self.top_k is None or self.top_k < 2):
-            raise ValueError("Tool protocol auditing requires top_k >= 2 to detect tied predictions")
         if self.loss_mode in ("forward", "reverse", "forward_kl_topk"):
             if self.use_policy_gradient:
                 raise ValueError(f"{self.loss_mode} only supports direct backpropagation")
@@ -152,7 +145,6 @@ class DistillationLossConfig(BaseRLLossConfig):
             teacher_logprobs=data.get("teacher_logprobs"),
             target_token_ids=data.get("target_token_ids"),
             teacher_indices=data.get("teacher_indices"),
-            tool_protocol=data.get("tool_protocol"),
         )
         # Rollout teacher targets can be large, so shard them before moving the
         # local slice to the accelerator.
@@ -166,13 +158,10 @@ class DistillationLossKwargs(BaseRLLossKwargs):
     teacher_logprobs: torch.Tensor | None = None
     target_token_ids: torch.Tensor | None = None
     teacher_indices: torch.Tensor | None = None
-    tool_protocol: torch.Tensor | None = None
     distillation_loss_weight: torch.Tensor | None = None
 
     def sp_split(self, sp_mesh: DeviceMesh) -> Self:
         super().sp_split(sp_mesh)
-        if self.tool_protocol is not None:
-            self.tool_protocol = sp_split(self.tool_protocol, sp_mesh=sp_mesh, split_dim=1, padding_value=-1)
         if self.teacher_logprobs is not None:
             self.teacher_logprobs = sp_split(
                 self.teacher_logprobs,
@@ -198,8 +187,6 @@ class DistillationLossKwargs(BaseRLLossKwargs):
 
     def to(self, device: torch.device | str) -> Self:
         super().to(device)
-        if self.tool_protocol is not None:
-            self.tool_protocol = self.tool_protocol.to(device)
         if self.teacher_logprobs is not None:
             self.teacher_logprobs = self.teacher_logprobs.to(device)
         if self.target_token_ids is not None:
@@ -329,36 +316,6 @@ class DistillationLossContext(BaseRLLossContext):
             current_logprobs = None
 
         topk_metrics: dict[str, torch.Tensor] = {}
-        protocol_metrics = {}
-        protocol_mask = None
-        if self.loss_cfg.tool_protocol_mode != "off":
-            protocol = loss_kwargs.tool_protocol
-            if protocol is None or protocol.shape != (*shifted_labels.shape, 2):
-                raise ValueError("Tool protocol rows must match the shifted labels")
-            teacher = loss_kwargs.teacher_logprobs
-            targets = loss_kwargs.target_token_ids
-            if (
-                teacher is None
-                or targets is None
-                or teacher.shape != targets.shape
-                or teacher.shape[:-1] != shifted_labels.shape
-            ):
-                raise ValueError("Tool protocol auditing requires aligned Top-K teacher targets")
-            observed, forbidden = protocol.unbind(dim=-1)
-            best, indices = teacher.max(dim=-1, keepdim=True)
-            preferred = targets.gather(-1, indices).squeeze(-1)
-            unique = teacher.eq(best).sum(dim=-1).eq(1) & torch.isfinite(best.squeeze(-1))
-            valid = shifted_labels.ne(self.loss_cfg.ignore_idx)
-            student_error = observed.eq(1) & valid
-            teacher_error = forbidden.ge(0) & preferred.eq(forbidden) & unique & valid
-            if self.loss_cfg.tool_protocol_mode == "student_mask":
-                protocol_mask = student_error
-            protocol_metrics = {
-                "reduced_tool_audited_tokens": (observed.ge(0) & valid).sum(),
-                "reduced_tool_student_error_tokens": student_error.sum(),
-                "reduced_tool_forbidden_close_positions": (forbidden.ge(0) & valid).sum(),
-                "reduced_tool_teacher_error_tokens": teacher_error.sum(),
-            }
         if self.loss_cfg.uses_sampled_token_targets:
             teacher_logprobs = cast(torch.Tensor, loss_kwargs.teacher_logprobs)
             assert old_logprobs is not None
@@ -394,8 +351,6 @@ class DistillationLossContext(BaseRLLossContext):
             )
         else:
             distillation_loss_weight = cast(torch.Tensor, loss_kwargs.distillation_loss_weight)
-            if protocol_mask is not None:
-                distillation_loss_weight = distillation_loss_weight.masked_fill(protocol_mask, 0.0)
             distillation_loss = (per_token_distillation_loss * distillation_loss_weight).sum()
             if self.loss_cfg.task_adv_weight > 0.0:
                 assert current_logprobs is not None and old_logprobs is not None
@@ -471,7 +426,6 @@ class DistillationLossContext(BaseRLLossContext):
                 self.loss_cfg.kl_loss_type,
             )
 
-        extra_info.update(protocol_metrics)
         return loss, (logits, extra_info)
 
 
@@ -490,19 +444,11 @@ def finalize_distillation_metrics(
         return dict(zip(keys, values.tolist()))
 
     if "reduced_distillation_valid_count" in extra_info_dict:
-        protocol_keys = (
-            "reduced_tool_audited_tokens",
-            "reduced_tool_student_error_tokens",
-            "reduced_tool_forbidden_close_positions",
-            "reduced_tool_teacher_error_tokens",
-        )
         distillation_keys = [
             "reduced_distillation_kl_sum",
             "reduced_distillation_abs_loss_sum",
             "reduced_distillation_valid_count",
         ]
-        if "reduced_tool_audited_tokens" in extra_info_dict:
-            distillation_keys.extend(protocol_keys)
         has_opd_metrics = "reduced_opd_reverse_kl_sum" in extra_info_dict
         if has_opd_metrics:
             distillation_keys.extend(
@@ -512,7 +458,6 @@ def finalize_distillation_metrics(
                 ]
             )
         values = reduce_values(tuple(distillation_keys))
-        extra_info_dict.update({key: values[key] for key in protocol_keys if key in values})
         valid_count = values["reduced_distillation_valid_count"]
         extra_info_dict["reduced_distillation_kl"] = (
             values["reduced_distillation_kl_sum"] / valid_count if valid_count > 0 else 0.0

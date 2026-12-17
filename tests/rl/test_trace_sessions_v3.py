@@ -22,7 +22,6 @@
   - test_keeps_earlier_stop_turn_on_truncated_leaf
   - test_does_not_double_count_rolled_back_truncated_leaf
   - test_counts_shared_truncated_ancestor_once
-  - test_masked_truncated_turn_is_excluded_from_tool_turns
   - test_malformed_labels_are_not_repaired_by_truncated_mask
 """
 
@@ -702,65 +701,6 @@ class TestMaskTruncatedTurns:
             "unpromoted_ancestor_request_ids": [],
         }
 
-    def test_masked_truncated_turn_is_excluded_from_tool_turns(self, store):
-        # 行为：include_tool_turns=True 时，被 mask_truncated_turns=True 屏蔽的 length 轮不导出 ToolTurn；
-        # 显式关闭 mask_truncated_turns=False 时，正常保留监督并导出 truncated=True 的 ToolTurn。
-        tools = [{"name": "Agent", "input_schema": {"required": ["prompt"]}}]
-        messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "ok"}]
-        write_turn(
-            store,
-            "s",
-            "",
-            [segment("P", [11], "r0", 0), segment("A", [21], "r0", 0, assistant=True)],
-            messages,
-            tools=tools,
-            finish="stop",
-        )
-        write_turn(
-            store,
-            "s",
-            "PA",
-            [segment("U", [12], "r1", 1), segment("B", [22, 23], "r1", 1, assistant=True)],
-            [*messages, {"role": "user", "content": "next"}, {"role": "assistant", "content": "cut"}],
-            tools=tools,
-            finish="length",
-        )
-
-        masked_traces, masked_stats = ray.get(
-            store.export_session.remote(
-                "s",
-                ["r0", "r1"],
-                mask_truncated_turns=True,
-                include_tool_turns=True,
-                return_stats=True,
-            )
-        )
-        assert len(masked_traces) == 1
-        assert masked_traces[0]["labels"] == [-100, 21, -100, -100, -100]
-        assert [(t.request_id, t.start, t.end, t.truncated) for t in masked_traces[0]["tool_turns"]] == [
-            ("r0", 1, 2, False),
-        ]
-        assert masked_stats["supervised_tokens"] == 1
-        assert masked_stats["truncated_masked_tokens"] == 2
-
-        unmasked_traces, unmasked_stats = ray.get(
-            store.export_session.remote(
-                "s",
-                ["r0", "r1"],
-                mask_truncated_turns=False,
-                include_tool_turns=True,
-                return_stats=True,
-            )
-        )
-        assert len(unmasked_traces) == 1
-        assert unmasked_traces[0]["labels"] == [-100, 21, -100, 22, 23]
-        assert [(t.request_id, t.start, t.end, t.truncated) for t in unmasked_traces[0]["tool_turns"]] == [
-            ("r0", 1, 2, False),
-            ("r1", 3, 5, True),
-        ]
-        assert unmasked_stats["supervised_tokens"] == 3
-        assert unmasked_stats["truncated_masked_tokens"] == 0
-
     def test_malformed_labels_are_not_repaired_by_truncated_mask(self, store):
         # 行为：早期节点 labels 长度损坏变短时，末轮截断掩码不得通过切片赋值静默补齐长度；须保留损坏 labels、stats=None 并由下游拒绝。
         from xtuner.v1.data_proto.rl_data import RolloutState
@@ -785,7 +725,6 @@ class TestMaskTruncatedTurns:
                 "s_bad",
                 ["r0", "r1"],
                 mask_truncated_turns=True,
-                include_tool_turns=True,
                 return_stats=True,
             )
         )
@@ -793,7 +732,6 @@ class TestMaskTruncatedTurns:
         assert len(traces) == 1
         assert traces[0]["input_ids"] == [11, 21, 12, 22, 23]
         assert traces[0]["labels"] == [-100, -100, 22, 23]
-        assert traces[0]["tool_turns"] == []
 
         source = RolloutState(group_id=1, rollout_id=0, session_id=10, message=[])
         with pytest.raises(ValueError, match="labels length mismatch"):

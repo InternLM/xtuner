@@ -45,7 +45,6 @@ from xtuner.v1.rl.observability import (
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
-from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
@@ -55,7 +54,6 @@ from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
-    tool_turns: NotRequired[list[ToolTurn]]
     image_data: NotRequired[list[str]]
     image_data_in_response: NotRequired[bool]
     input_ids: list[int]
@@ -99,7 +97,6 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     train_on_timeout: bool = False
     train_on_output_limit: bool = False
     train_on_sandbox_oom: bool = False
-    audit_glm_tools: bool = False
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -144,8 +141,6 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
 class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     """返回一次 Attempt 的全部分段，接管并发、总超时、会话结算及真实轨迹组装。"""
 
-    tool_detector: GLMToolDetector | None = None
-
     def __init__(
         self,
         config: TrialAgentLoopConfig,
@@ -162,9 +157,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             enable_batch_judge=config.enable_batch_judge,
         )
         self.config: TrialAgentLoopConfig = config
-        self.tool_detector = (
-            GLMToolDetector(self.tokenizer) if config.audit_glm_tools and config.mode == "train" else None
-        )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
         self._admission = config.trial_cfg.build_admission_gate(config.max_concurrent_samples)
         if self._admission is not None:
@@ -362,7 +354,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     mask_truncated_turns=self.config.mask_truncated_turns,
                     require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
-                    **({"include_tool_turns": True} if self.tool_detector is not None else {}),
                 )
                 if isinstance(result, tuple):
                     exported, session.stats = result
@@ -484,7 +475,6 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     pack=self.config.limits.pack,
                     recovery=recovery,
                     processor=self.processor,
-                    tool_detector=self.tool_detector,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -652,7 +642,6 @@ def materialize_training_segments(
     pack: int,
     recovery: _Recovery | None = None,
     processor: Any = None,
-    tool_detector: GLMToolDetector | None = None,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
@@ -702,9 +691,6 @@ def materialize_training_segments(
                         recovered_failure=asdict(recovery.failure),
                     )
             attach_trace_multimodal_inputs(part, item, processor)
-            if tool_detector is not None:
-                audit = tool_detector.inspect(item["input_ids"], item["tool_turns"])
-                part.extra_fields["glm_tool_audit"] = asdict(audit)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             supervised_tokens += part.train_meta.supervised_tokens
