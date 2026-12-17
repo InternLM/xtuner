@@ -439,6 +439,8 @@ class TrainBatch:
             return torch.zeros(1, padding_len, dtype=torch.float32)
         if key == "teacher_indices":
             return torch.full((1, padding_len), -1, dtype=torch.long)
+        if key == "tool_protocol":
+            return torch.full((1, padding_len, 2), -1, dtype=torch.int32)
         if key in ("teacher_logprobs", "target_token_ids"):
             distillation_config = self.distillation_config
             assert distillation_config is not None, f"Padding {key} requires distillation_config"

@@ -58,6 +58,8 @@ class DistillationTrainerAdapter:
             return {}
 
         fields: dict[str, torch.Tensor] = {}
+        if self._config.loss_config.tool_protocol_mode != "off":
+            fields["tool_protocol"] = self._protocol_rows(state, len(shifted_labels))
         if self._config.rollout_teachers:
             target_start = next(
                 (index for index, label in enumerate(shifted_labels) if label != self._config.loss_config.ignore_idx),
@@ -88,6 +90,32 @@ class DistillationTrainerAdapter:
             teacher_index = self._config.teacher_index_by_data_source[data_source]
             fields["teacher_indices"] = torch.full((1, len(shifted_labels)), teacher_index, dtype=torch.long)
         return fields
+
+    @staticmethod
+    def _protocol_rows(state: RolloutState, length: int) -> torch.Tensor:
+        """Map trace target j to prediction j-1.
+
+        Columns are error flag and forbidden close ID.
+        """
+        rows = torch.full((1, length, 2), -1, dtype=torch.int32)
+        audit = state.extra_fields.get("glm_tool_audit")
+        if audit is None:
+            return rows
+        if audit["length"] != length + 1 or audit["close_id"] < 0:
+            raise ValueError("GLM tool audit does not match the training sequence")
+        for start, end in audit["turns"]:
+            if not 1 <= start < end <= length + 1:
+                raise ValueError("Invalid GLM tool turn span")
+            rows[:, start - 1 : end - 1, 0] = 0
+        for start, end, *_ in audit["errors"]:
+            if not 1 <= start < end <= length + 1:
+                raise ValueError("Invalid GLM tool error span")
+            rows[:, start - 1 : end - 1, 0] = 1
+        for start, end in audit["forbidden"]:
+            if not 1 <= start < end <= length + 1:
+                raise ValueError("Invalid GLM tool decision span")
+            rows[:, start - 1 : end - 1, 1] = audit["close_id"]
+        return rows
 
     @staticmethod
     def _align_rollout_teacher_targets(
@@ -168,6 +196,9 @@ class DistillationTrainerAdapter:
 
         scalars: dict[str, float] = {}
         for key, values in metric_values.items():
+            if key.startswith("reduced_tool_"):
+                scalars[f"distillation/{key}"] = sum(values)
+                continue
             if "opd" not in key and "distillation" not in key:
                 continue
             value = sum(values) / len(values)
