@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from builtins import BaseExceptionGroup, ExceptionGroup
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -95,6 +96,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
 
     requires_rollout_proxy: bool = True
     mode: Literal["train", "eval"] = "train"
+    save_eval_trajectory: bool = False
     fail_fast: bool = False
     train_on_timeout: bool = False
     train_on_output_limit: bool = False
@@ -229,6 +231,11 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     # Execution owns model settlement (including route retirement).
                     # Record its original score before training conversion can fail.
                     record_execution_result(execution_outcome)
+                    if self.config.mode == "eval" and self.config.save_eval_trajectory:
+                        # 原始结果已记录。等诊断导出结束再释放会话，取消仍由外层处理。
+                        await await_owned_operation(
+                            self._save_eval_trajectory(rollout_state, execution_outcome, ctx, trace_session)
+                        )
                     exported = await self._export_trace_session(execution_outcome, ctx, trace_session)
                     if isinstance(exported, list) and any(item.get("image_data") for item in exported):
                         build_task: asyncio.Future[Any] = asyncio.create_task(
@@ -309,6 +316,75 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                         )
                         raise
                 raise
+
+    async def _save_eval_trajectory(
+        self,
+        state: RolloutState,
+        result: TrialResult | Failure,
+        ctx: TrialContext,
+        session: _TraceSession,
+    ) -> None:
+        """Persist diagnostic segments without admitting them for training."""
+        try:
+            exported: list[TraceData] | Failure
+            if isinstance(result, Failure) and result.code == "MODEL_UNSETTLED":
+                # 模型尚未结算，仍在写入的片段不能视为完整轨迹。
+                exported = result
+            else:
+                request_ids = result.observed_request_ids if isinstance(result, TrialResult) else None
+                exported = await self.trace_store.export_session.remote(
+                    ctx.session_id,
+                    request_ids,
+                    enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
+                )
+                session.confirmed_sid = isinstance(exported, list)
+            if isinstance(exported, Failure):
+                self.logger.warning("No eval trajectory for sid=%s (%s)", ctx.session_id, exported.code)
+            await asyncio.to_thread(self._write_eval_trajectory, state, result, ctx, exported)
+        except Exception as exc:
+            # 仅诊断产物失败，不能覆盖原始成绩或改变已有的释放责任。
+            self.logger.warning("Eval trajectory not saved for sid=%s (%s)", ctx.session_id, type(exc).__name__)
+
+    def _write_eval_trajectory(
+        self,
+        state: RolloutState,
+        result: TrialResult | Failure,
+        ctx: TrialContext,
+        exported: list[TraceData] | Failure,
+    ) -> None:
+        payload = {
+            "task_id": ctx.task.key[1],
+            "task_key": ctx.task.key,
+            "group_id": state.group_id,
+            "rollout_id": state.rollout_id,
+            "session_id": ctx.session_id,
+            "reward": result.score if isinstance(result, TrialResult) else None,
+            "terminal": result.terminal if isinstance(result, TrialResult) else None,
+            "failure": asdict(result) if isinstance(result, Failure) else None,
+            "export_failure": asdict(exported) if isinstance(exported, Failure) else None,
+            "segments": []
+            if isinstance(exported, Failure)
+            else [
+                {
+                    "input_ids": part["input_ids"],
+                    "prompt_len": len(part["prompt_ids"]),
+                    "response_ids": part["response_ids"],
+                    "text": self.tokenizer.decode(part["input_ids"], skip_special_tokens=False),
+                    "finish_reason": part["finish_reason"],
+                    "request_ids": part["request_ids"],
+                    "num_images": len(part.get("image_data", [])),
+                }
+                for part in exported
+            ],
+        }
+        dst = ctx.output_dir / "trajectory.json"
+        tmp = dst.with_suffix(".json.tmp")
+        try:
+            with tmp.open("x", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+            tmp.replace(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     async def _export_trace_session(
         self,

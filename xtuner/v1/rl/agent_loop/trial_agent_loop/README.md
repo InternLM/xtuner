@@ -264,6 +264,8 @@ flowchart LR
 
 `TrialAgentLoopConfig.mode`在构建时选择`train`（默认）或`eval`。两者共用执行、路由退休、请求排空及Store释放；评测在转换入口直接保留Trial的score和terminal，不调用训练导出，不持有训练字段或R3，不受训练pack、监督token及组准入影响。评测组在Teacher之前跳过训练处理，展平后直接交接；合法0分保持完成，Failure仍无分数。mini_crg评测入口复制配置并设置`mode="eval"`、`train_on_timeout=False`，保留原训练配置和采样参数。
 
+评测诊断可显式设置 `TrialAgentLoopConfig(mode="eval", save_eval_trajectory=True)`。默认关闭，训练忽略该选项。开启后在会话释放前将原始结果、任务和会话标识、各段真实 token ID、解码文本及请求 ID 写入 `work_dir/attempts/<session_id>/trajectory.json`。文本仅用于查看，图片只记录数量。未结算或无法导出时记录 `export_failure` 和空分段，诊断失败不改写分数，仍须完成会话释放。长轨迹会增加导出耗时和存储量，文件可能包含私有输入和工具输出，请限制访问。
+
 `MaxTurns` 与 `ContextLimit` 记录为 `finish_reason="length"`；`FormatError` 记录为 `finish_reason="parse_error"`（OverlongRLOO 的 `trainable_finish_reasons` 已包含 `parse_error`）；`Complete` 记录为 `"stop"`。训练端所有分段沿用该终态映射，评测仍返回真实成绩。
 
 默认 Trial 在 Agent 超时时跳过验分。设置 `SandboxTrialConfig.verify_on_agent_timeout=True` 后，`run_agent` 启用 `settle_on_timeout`。准备与上传仍受原 Agent 期限约束，宿主额外等待最多 `min(30 秒, budgets.request)` 收取 worker 回执。只有 worker 发布的 `AGENT_TIMEOUT/harness` 且工具停止、模型结算均确认时才返回 `AgentTimeoutResult` 并继续验分。宿主单方面超时不能放行。
