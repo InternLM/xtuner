@@ -40,13 +40,14 @@ class TestEvalTrajectory:
             async with services(tmp_path) as rig:
                 loop, _ = rig.build(mode="eval", dispatch_mode="ray_task", save_eval_trajectory=True)
                 sample = state(21, "one", score=0)
-                sample.extra_fields["id"] = "unrelated-index"
+                sample.extra_fields["task"]["data"]["truncated"] = ["right"]
                 result = await loop.generate_sample(sample)
                 assert result[0].reward == {"score": 0}
                 output = tmp_path / "attempts"
                 saved = json.loads((output / "21/trajectory.json").read_text())
                 assert saved["task_key"] == ["test", "one"] and saved["session_id"] == "21"
                 assert saved["reward"] == 0 and saved["failure"] is None and len(saved["segments"]) == 2
+                assert {part["finish_reason"] for part in saved["segments"]} == {"stop", "length"}
                 for part in saved["segments"]:
                     assert part["text"] and part["response_ids"] and part["request_ids"]
                     assert part["input_ids"][part["prompt_len"] :] == part["response_ids"]

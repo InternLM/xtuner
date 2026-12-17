@@ -337,6 +337,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     ctx.session_id,
                     request_ids,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
+                    mask_truncated_turns=self.config.mask_truncated_turns,
                 )
                 session.confirmed_sid = isinstance(exported, list)
             if isinstance(exported, Failure):
