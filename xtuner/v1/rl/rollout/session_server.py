@@ -58,6 +58,7 @@ from .trace_store import (
     TokenizedSegment,
     _matches_multimodal_prefix_contract,
     get_store,
+    slice_delta_after_prefix,
 )
 from .utils import routed_expert_row_count
 
@@ -341,36 +342,92 @@ def _normalize_tool_call_arguments(messages) -> None:
                 fn["arguments"] = _maybe_json_loads(fn["arguments"])
 
 
-def _strip_stop_word(content, stop_word: str):
-    """Remove ``stop_word`` from a message ``content`` field (any OpenAI
-    shape).
+def _resolve_stop_words(tokenizer_path: str, tokenizer: Any) -> tuple[str, ...]:
+    """Collect stop-word strings from ``tokenizer.eos_token`` and
+    ``generation_config.json`` ``eos_token_id`` (deduplicated, longest
+    first)."""
+    candidates: list[str] = []
+    eos_token = getattr(tokenizer, "eos_token", None)
+    if isinstance(eos_token, str) and eos_token.strip():
+        candidates.append(eos_token)
 
-    OpenAI ``content`` accepts both a plain string and a list of typed parts (``[{"type": "text", "text": "..."},
-    ...]``); the latter shows up after we pass anthropic messages through ``to_openai_messages`` — multiple anthropic
-    text blocks inside one assistant turn become multiple ``text`` parts. The stop_word can land in any of those
-    ``text`` fields, so we walk both shapes.
+    if tokenizer_path:
+        gen_cfg_path = Path(tokenizer_path) / "generation_config.json"
+        try:
+            raw = json.loads(gen_cfg_path.read_text(encoding="utf-8")) if gen_cfg_path.is_file() else None
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            eos_ids = raw.get("eos_token_id")
+            if isinstance(eos_ids, int) and not isinstance(eos_ids, bool):
+                eos_id_list = [eos_ids]
+            elif isinstance(eos_ids, list):
+                eos_id_list = [tid for tid in eos_ids if isinstance(tid, int) and not isinstance(tid, bool)]
+            else:
+                eos_id_list = []
+            if eos_id_list and hasattr(tokenizer, "decode"):
+                for tid in eos_id_list:
+                    try:
+                        decoded = tokenizer.decode([tid], skip_special_tokens=False)
+                    except Exception:
+                        continue
+                    if isinstance(decoded, str) and decoded.strip():
+                        candidates.append(decoded)
+
+    return tuple(sorted(set(candidates), key=lambda s: (-len(s), s)))
+
+
+def _strip_stop_words(content: Any, stop_words: tuple[str, ...]) -> tuple[Any, bool]:
+    """Strip trailing ``stop_words`` from a message ``content`` field (string
+    or list of typed parts).
+
+    Only trailing stop words are removed (never mid-text occurrences). For list
+    ``content`` (OpenAI multi-part or Anthropic content blocks), only the last
+    non-empty text block is trimmed so literal stop words in earlier blocks are
+    preserved.
 
     Returns ``(content, modified)`` without mutating the input containers.
     """
-    if not stop_word or content is None:
+    if not stop_words or content is None:
         return content, False
     if isinstance(content, str):
-        if stop_word in content:
-            return content.replace(stop_word, ""), True
+        cur = content
+        while cur:
+            for sw in stop_words:
+                if sw and cur.endswith(sw):
+                    cur = cur[: -len(sw)]
+                    break
+            else:
+                break
+        if cur != content:
+            return cur, True
         return content, False
     if isinstance(content, list):
-        new_parts = None
-        for idx, part in enumerate(content):
-            if isinstance(part, dict) and isinstance(part.get("text"), str) and stop_word in part["text"]:
-                if new_parts is None:
-                    new_parts = list(content[:idx])
-                new_parts.append({**part, "text": part["text"].replace(stop_word, "")})
-            elif new_parts is not None:
-                new_parts.append(part)
-        if new_parts is not None:
-            return new_parts, True
+        for idx in range(len(content) - 1, -1, -1):
+            part = content[idx]
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                stripped, changed = _strip_stop_words(part["text"], stop_words)
+                if changed:
+                    new_parts = list(content)
+                    new_parts[idx] = {**part, "text": stripped}
+                    return new_parts, True
+                return content, False
         return content, False
     return content, False
+
+
+def _strip_messages_stop_words(messages: list[dict], stop_words: tuple[str, ...]) -> list[dict]:
+    """Strip trailing ``stop_words`` from assistant message ``content`` fields
+    without mutating the input list or message dicts."""
+    if not stop_words:
+        return list(messages)
+    cleaned = list(messages)
+    for idx, msg in enumerate(cleaned):
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and "content" in msg:
+            stripped, changed = _strip_stop_words(msg["content"], stop_words)
+            if changed:
+                cleaned[idx] = {**msg, "content": stripped}
+    return cleaned
 
 
 def _anthropic_response_to_assistant_message(response: dict) -> dict:
@@ -493,6 +550,8 @@ class SessionServer:
     defer_forward_timeouts: bool = False
     observation_dir: str | None = None
     run_id: str | None = None
+    stop_word: str = ""
+    stop_words: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -537,11 +596,16 @@ class SessionServer:
         )
         self.store = get_store()
         self.stop_word = self.tokenizer.eos_token or ""
+        self.stop_words = _resolve_stop_words(tokenizer_path, self.tokenizer)
 
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
+
+    @property
+    def _active_stop_words(self) -> tuple[str, ...]:
+        return self.stop_words or ((self.stop_word,) if self.stop_word else ())
 
     @cached_property
     def _merge_anthropic_system(self) -> bool:
@@ -666,16 +730,13 @@ class SessionServer:
         if request_state is not None:
             request_state["is_multimodal"] = False
 
-        # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
+        # Defensive scrub: an earlier round may have leaked a stop word into
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
         # the client echoes that block back to us, the chat template would emit
-        # the stop_word twice and break tokenization.
-        openai_messages = canonicalize_messages_for_chat_template(openai_messages)
-        for idx, msg in enumerate(openai_messages):
-            if isinstance(msg, dict) and "content" in msg:
-                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
-                if changed:
-                    openai_messages[idx] = {**msg, "content": stripped}
+        # the stop word twice (or escape it) and break tokenization/prefix matching.
+        openai_messages = _strip_messages_stop_words(
+            canonicalize_messages_for_chat_template(openai_messages), self._active_stop_words
+        )
 
         # The backend receives raw input_ids, so template options must already
         # be applied here and at both response cache boundaries below.
@@ -696,7 +757,8 @@ class SessionServer:
         prefix, nodes = await self.store.search.remote(session_id, prompt_text, filter_none=True)
         if prefix:
             get_logger().debug(f"Hit prefix cache for session {session_id}")
-        delta = prompt_text[len(prefix) :]
+        shared_stop_text = nodes[-1].value.shared_stop_text if nodes else ""
+        delta = slice_delta_after_prefix(prompt_text, prefix, shared_stop_text)
         delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
         input_ids = reduce(add, [node.value.token_ids for node in nodes] + [delta_ids])
 
@@ -786,16 +848,12 @@ class SessionServer:
             messages = orig_req_body["messages"]
             tools = orig_req_body.get("tools", None)
 
+        stop_words = self._active_stop_words
         if isinstance(assistant_msg.get("content"), (str, list)):
-            stripped_content, changed = _strip_stop_word(assistant_msg["content"], self.stop_word)
+            stripped_content, changed = _strip_stop_words(assistant_msg["content"], stop_words)
             if changed:
                 assistant_msg = {**assistant_msg, "content": stripped_content}
-        messages = list(messages)
-        for idx, msg in enumerate(messages):
-            if isinstance(msg, dict) and "content" in msg:
-                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
-                if changed:
-                    messages[idx] = {**msg, "content": stripped}
+        messages = _strip_messages_stop_words(messages, stop_words)
 
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
@@ -803,11 +861,12 @@ class SessionServer:
             )
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
+        # Store the canonical (template-rendered) tool-result order on both paths so text and multimodal
+        # transcripts share one message-key contract; the template sorts anyway, so rendering is unchanged.
+        if self._reorders_parallel_tool_results:
+            messages = sort_tool_messages(messages)
         images = [] if is_multimodal is False else collect_image_data(messages)
         if images:
-            if self._reorders_parallel_tool_results:
-                messages = sort_tool_messages(messages)
-                images = collect_image_data(messages)
             image_token_id = self.multimodal_trace_image_token_id
             if lease is None or image_token_id is None:
                 raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
@@ -887,6 +946,7 @@ class SessionServer:
                 messages=transcript,
                 tools=tools,
                 finish_reason=turn_finish,
+                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, rendered_prompt),
             )
             edge = f"{lease.request_id.encode().hex()}:"
             base = prefix or _MULTIMODAL_PREFIX
@@ -919,7 +979,6 @@ class SessionServer:
         ).rstrip()
         # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.
         # Rendered text defines cache boundaries; raw output IDs define the training trace.
-        # TODO: 增加每个模型的 stop_word 列表，并用列表匹配endswith xxx
         if not new_prompt.startswith(old_prompt):
             raise RuntimeError("SessionServer response template does not preserve the generation prompt prefix.")
 
@@ -929,7 +988,8 @@ class SessionServer:
         # across (prefix, delta, response) using the same boundaries on_request
         # used to build ``input_ids``.
         matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        delta_text = old_prompt[len(matched_prefix) :]
+        shared_stop_text = prefix_nodes[-1].value.shared_stop_text if prefix_nodes else ""
+        delta_text = slice_delta_after_prefix(old_prompt, matched_prefix, shared_stop_text)
         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
         prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
         delta_len = len(delta_ids)
@@ -1021,6 +1081,7 @@ class SessionServer:
                 messages=full_messages if lease is not None else None,
                 tools=tools if lease is not None else None,
                 finish_reason=turn_finish if lease is not None else None,
+                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, new_prompt),
             ),
         )
 
@@ -1105,12 +1166,9 @@ class SessionServer:
     def _try_render_multimodal_prompt(
         self, transcript: list[dict], tools: Any, req_body: dict, fmt: str, *, add_generation_prompt: bool
     ) -> str | None:
-        canonical = canonicalize_messages_for_chat_template(transcript)
-        for idx, msg in enumerate(canonical):
-            if isinstance(msg, dict) and "content" in msg:
-                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
-                if changed:
-                    canonical[idx] = {**msg, "content": stripped}
+        canonical = _strip_messages_stop_words(
+            canonicalize_messages_for_chat_template(transcript), self._active_stop_words
+        )
         render_options = resolve_render_options(req_body, fmt)
         try:
             rendered = self.tokenizer.apply_chat_template(
@@ -1130,19 +1188,24 @@ class SessionServer:
             return None
         return rendered if add_generation_prompt else rendered.rstrip()
 
-    def _strip_duplicate_turn_boundary(self, delta_text: str, last_token_id: int, image_token_id: int) -> str:
-        if not delta_text or last_token_id == image_token_id or not hasattr(self.tokenizer, "decode"):
-            return delta_text
+    def _shared_stop_text(
+        self, output_token_ids: list[int], turn_finish: str | None, rendered_prompt: str | None
+    ) -> str:
+        if turn_finish != "stop" or not output_token_ids or not hasattr(self.tokenizer, "decode"):
+            return ""
+        last_token_id = output_token_ids[-1]
+        if last_token_id == getattr(self, "multimodal_trace_image_token_id", None):
+            return ""
         last_tok_str = self.tokenizer.decode([last_token_id], skip_special_tokens=False)
         if not isinstance(last_tok_str, str) or not last_tok_str.strip():
-            return delta_text
+            return ""
         special_ids = getattr(self.tokenizer, "all_special_ids", ()) or ()
         is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
-        if is_special:
-            stripped = delta_text.lstrip("\n")
-            if stripped.startswith(last_tok_str):
-                return stripped[len(last_tok_str) :]
-        return delta_text
+        if not is_special:
+            return ""
+        if rendered_prompt is not None and rendered_prompt.endswith(last_tok_str):
+            return ""
+        return last_tok_str
 
     async def _prepare_multimodal_request(
         self, session_id: str, req_body: dict, fmt: str, openai_messages: list[dict], openai_tools: Any
@@ -1169,12 +1232,7 @@ class SessionServer:
 
             def _prepare_prefix_lookup() -> tuple[list[str], str | None, list[str]]:
                 transcript, keys = image_trace_metadata(openai_messages)
-                cleaned_transcript = list(transcript)
-                for idx, msg in enumerate(cleaned_transcript):
-                    if isinstance(msg, dict) and "content" in msg:
-                        stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
-                        if changed:
-                            cleaned_transcript[idx] = {**msg, "content": stripped}
+                cleaned_transcript = _strip_messages_stop_words(transcript, self._active_stop_words)
                 msg_keys = [
                     _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in cleaned_transcript
                 ]
@@ -1190,6 +1248,7 @@ class SessionServer:
                     prefix_ids,
                     matched_images,
                     prefix_expert_ready,
+                    shared_stop_text,
                 ) = await self.store.find_multimodal_text_prefix.remote(
                     session_id, prompt_text, image_keys, message_keys, openai_tools
                 )
@@ -1200,9 +1259,7 @@ class SessionServer:
                             collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
                         except ValueError:
                             return None
-                        delta_text = self._strip_duplicate_turn_boundary(
-                            prompt_text[len(matched_text) :], prefix_ids[-1], image_token_id
-                        )
+                        delta_text = slice_delta_after_prefix(prompt_text, matched_text, shared_stop_text)
                         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
                         return collapsed + delta_ids
 
@@ -1795,6 +1852,7 @@ class SessionServer:
             "prompt_token_ids": not orig_return_token_ids,
             "routed_experts": not orig_return_routed_experts,
         }
+        stop_words = self._active_stop_words
 
         if fmt == FMT_ANTHROPIC:
 
@@ -1808,18 +1866,17 @@ class SessionServer:
                         data.pop(key)
                         modified = True
                 # Stop-word scrubbing for text deltas / text content blocks.
-                delta = data.get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("text"), str) and self.stop_word in delta["text"]:
-                    delta["text"] = delta["text"].replace(self.stop_word, "")
-                    modified = True
-                for block in data.get("content") or []:
-                    if (
-                        isinstance(block, dict)
-                        and isinstance(block.get("text"), str)
-                        and self.stop_word in block["text"]
-                    ):
-                        block["text"] = block["text"].replace(self.stop_word, "")
-                        modified = True
+                if stop_words:
+                    delta = data.get("delta")
+                    if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+                        delta["text"], changed = _strip_stop_words(delta["text"], stop_words)
+                        if changed:
+                            modified = True
+                    content = data.get("content")
+                    if isinstance(content, list):
+                        data["content"], changed = _strip_stop_words(content, stop_words)
+                        if changed:
+                            modified = True
                 return modified
 
             return clean
@@ -1842,17 +1899,18 @@ class SessionServer:
                     c.pop("logprobs")
                     modified = True
 
-            for c in data.get("choices", []):
-                msg = c.get("message")
-                if isinstance(msg, dict) and "content" in msg:
-                    msg["content"], changed = _strip_stop_word(msg["content"], self.stop_word)
-                    if changed:
-                        modified = True
-                delta = c.get("delta")
-                if isinstance(delta, dict) and "content" in delta:
-                    delta["content"], changed = _strip_stop_word(delta["content"], self.stop_word)
-                    if changed:
-                        modified = True
+            if stop_words:
+                for c in data.get("choices", []):
+                    msg = c.get("message")
+                    if isinstance(msg, dict) and "content" in msg:
+                        msg["content"], changed = _strip_stop_words(msg["content"], stop_words)
+                        if changed:
+                            modified = True
+                    delta = c.get("delta")
+                    if isinstance(delta, dict) and "content" in delta:
+                        delta["content"], changed = _strip_stop_words(delta["content"], stop_words)
+                        if changed:
+                            modified = True
 
             return modified
 
