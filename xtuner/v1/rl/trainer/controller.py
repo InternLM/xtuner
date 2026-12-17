@@ -5,6 +5,7 @@ import sys
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, TypedDict, cast
 
+import numpy as np
 import ray
 import torch
 
@@ -47,6 +48,24 @@ class _PreparedBatch(TypedDict):
 
 def _stat_tensor(values: list[float]) -> torch.Tensor:
     return torch.tensor(values).float() if values else torch.tensor([0.0]).float()
+
+
+def _count_mm_patches(state: RolloutState) -> int:
+    mm_info = state.mm_info
+    if not mm_info:
+        return 0
+    patches = 0
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is not None:
+            arr = np.asarray(grid)
+            if arr.size > 0:
+                patches += int(arr.prod(axis=-1).sum())
+    if patches == 0:
+        num_img_tokens = mm_info.get("num_img_tokens")
+        if num_img_tokens:
+            patches = int(sum(num_img_tokens))
+    return patches
 
 
 def _summarize_process_group_results(results: list[dict[str, Any]]) -> str:
@@ -415,7 +434,13 @@ class TrainingController:
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
-        return data_packer.plan(lengths)
+        teacher_ids = self.distillation.train_teacher_indices(rollout_items)
+        mm_patches = [_count_mm_patches(state) for state in rollout_items]
+        return data_packer.plan(
+            lengths,
+            teacher_ids=teacher_ids,
+            mm_patches=mm_patches if any(mm_patches) else None,
+        )
 
     def _prepare_ppo_targets(
         self,
