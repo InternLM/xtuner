@@ -1,5 +1,8 @@
 """RolloutTraceStore 的行为测试。
 
+TestTextPrefix
+- test_branch_and_routing: 验证只返回命中路径的真实 token 和路由完整性。
+- test_sibling_does_not_change_payload: 旁支增长不会增大跨进程传输的查询结果。
 TestRolloutTraceCleanup —— session 释放与 ObjectRef 清理行为
 TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放
 TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导出行为
@@ -26,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import ray
+from ray import cloudpickle
 
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.trace_store import (
@@ -36,6 +40,50 @@ from xtuner.v1.rl.rollout.trace_store import (
     release_and_discard_rollout_groups,
     release_existing_sessions,
 )
+
+
+class TestTextPrefix(unittest.TestCase):
+    """校验文本查询与原路径的等价性。"""
+
+    def test_sibling_does_not_change_payload(self):
+        # 查询路径保持不变，新增旁支不能通过父节点引用进入 Ray 的序列化结果。
+        trie = trace_store_module.Trie()
+        trie.insert("a", TokenizedSegment(text="a", token_ids=[1]))
+        trie.insert("ab", TokenizedSegment(text="b", token_ids=[2]))
+
+        def payloads():
+            return [cloudpickle.dumps(trie.search_text("ab", mode)) for mode in ("prepare", "trace", "trace_mm")]
+
+        before = payloads()
+        trie.insert("ac", TokenizedSegment(text="c", token_ids=[3] * 1024))
+        self.assertEqual(payloads(), before)
+
+    def test_branch_and_routing(self):
+        # 存在旁支和缺失路由时，保留当前路径的原始 token 及最近一次消息，跳过旁支。
+        trie = trace_store_module.Trie()
+        messages = [{"role": "assistant", "content": "b"}]
+        for key, ids, ref in [("题", [19, 20], "a"), ("题b", [31], "b"), ("题c", [41], None)]:
+            trie.insert(
+                key,
+                TokenizedSegment(
+                    text=key[-1],
+                    token_ids=ids,
+                    expert_key=ref,
+                    finish_reason="stop",
+                    messages=messages if key == "题b" else None,
+                    multimodal_prefix_eligible=True,
+                ),
+            )
+        for suffix, token, routed in [("b", 31, True), ("c", 41, False)]:
+            query = "题" + suffix + "后续"
+            for mode in ["prepare", "trace", "trace_mm"]:
+                match = trie.search_text(query, mode)
+                self.assertEqual((match.matched_chars, match.token_count, match.routed), (2, 3, routed))
+                self.assertEqual(match.token_ids, [] if mode == "trace" else [19, 20, token])
+                self.assertEqual(match.messages, messages if suffix == "b" and mode == "trace_mm" else None)
+        trie.release("题")
+        empty = trie.search_text("题新分支", "trace_mm")
+        self.assertEqual((empty.matched_chars, empty.segment_count, empty.token_count), (1, 0, 0))
 
 
 class TestRolloutTraceCleanup(unittest.TestCase):

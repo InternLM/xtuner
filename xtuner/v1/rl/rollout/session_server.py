@@ -3,9 +3,8 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
-from functools import cached_property, partial, reduce
+from functools import cached_property, partial
 from http import HTTPStatus
-from operator import add
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, Optional
@@ -55,6 +54,7 @@ from .session_routing import (
 from .trace_selection import _trace_message_key
 from .trace_store import (
     _MULTIMODAL_PREFIX,
+    TextPrefix,
     TokenizedSegment,
     _matches_multimodal_prefix_contract,
     get_store,
@@ -693,22 +693,13 @@ class SessionServer:
         #    must never keep. ``delta_ids`` is only needed locally to build
         #    ``input_ids``; ``on_response`` re-derives and persists the delta node
         #    once its routed experts are known (single-phase write).
-        prefix, nodes = await self.store.search.remote(session_id, prompt_text, filter_none=True)
-        if prefix:
+        prefix = await self.store.search_text.remote(session_id, prompt_text, "prepare")
+        if prefix.matched_chars:
             get_logger().debug(f"Hit prefix cache for session {session_id}")
-        delta = prompt_text[len(prefix) :]
+        delta = prompt_text[prefix.matched_chars :]
         delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
-        input_ids = reduce(add, [node.value.token_ids for node in nodes] + [delta_ids])
-
-        # 3. Inject extension fields on the forwarded request. The body still
-        #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
-        #    dropped because we always force ``return_logprob=True`` to drive
-        #    the trace_store; their original values would just shadow ours.
-        prefix_len = (
-            sum(len(node.value.token_ids) for node in nodes)
-            if nodes and all(node.value.expert_key is not None for node in nodes)
-            else 0
-        )
+        input_ids = prefix.token_ids + delta_ids
+        prefix_len = prefix.token_count if prefix.routed else 0
         return self._build_worker_request(
             req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
         )
@@ -928,10 +919,11 @@ class SessionServer:
         # so recompute it from the current prefix and split the routed experts
         # across (prefix, delta, response) using the same boundaries on_request
         # used to build ``input_ids``.
-        matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        delta_text = old_prompt[len(matched_prefix) :]
+        check_mm = lease is not None and self.multimodal_trace_image_token_id is not None
+        prefix = await self.store.search_text.remote(session_id, old_prompt, "trace_mm" if check_mm else "trace")
+        delta_text = old_prompt[prefix.matched_chars :]
         delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-        prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
+        prefix_len = prefix.token_count
         delta_len = len(delta_ids)
 
         delta_expert: Any = None
@@ -945,8 +937,7 @@ class SessionServer:
         )
         if routes is not None:
             if routed_experts_start_len and (
-                routed_experts_start_len != routed_expert_row_count(prefix_len)
-                or not all(node.value.expert_key is not None for node in prefix_nodes)
+                routed_experts_start_len != routed_expert_row_count(prefix_len) or not prefix.routed
             ):
                 raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
             route_base = 0 if routed_experts_start_len else prefix_len
@@ -969,7 +960,7 @@ class SessionServer:
             and (routes is None or text_expert_layout is not None)
             and self._is_text_turn_multimodal_eligible(
                 prompt_receipts=(worker_resp.get("prompt_token_ids"), forwarded_input_ids),
-                prefix_nodes=prefix_nodes,
+                prefix=prefix,
                 delta_ids=delta_ids,
                 output_token_ids=output_token_ids,
                 expert_layout=text_expert_layout,
@@ -1030,7 +1021,7 @@ class SessionServer:
         self,
         *,
         prompt_receipts: tuple[Any, ...],
-        prefix_nodes: list[Any],
+        prefix: TextPrefix,
         delta_ids: list[int],
         output_token_ids: list[int],
         expert_layout: tuple[int, int, str] | None,
@@ -1041,7 +1032,7 @@ class SessionServer:
         multimodal TITO prefix."""
         image_token_id = self.multimodal_trace_image_token_id
         receipts = [r for r in prompt_receipts if r is not None]
-        expected_ids = [token for node in prefix_nodes for token in node.value.token_ids] + delta_ids
+        expected_ids = prefix.token_ids + delta_ids
         if (
             not receipts
             or any(r != expected_ids for r in receipts)
@@ -1049,17 +1040,12 @@ class SessionServer:
             or image_token_id in output_token_ids
         ):
             return False
-        last_terminal: TokenizedSegment | None = None
-        for node in prefix_nodes:
-            seg = node.value
-            if not (seg.multimodal_prefix_eligible and seg.image_keys is None and seg.expert_layout == expert_layout):
-                return False
-            if seg.finish_reason is not None:
-                last_terminal = seg
-        if last_terminal is None:
+        if not prefix.multimodal_eligible or (prefix.segment_count and prefix.expert_layout != expert_layout):
+            return False
+        if not prefix.has_terminal:
             return True
         message_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in messages]
-        return _matches_multimodal_prefix_contract(last_terminal, message_keys, tools)
+        return _matches_multimodal_prefix_contract(prefix, message_keys, tools)
 
     def _build_worker_request(
         self,
