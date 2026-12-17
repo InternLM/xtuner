@@ -11,6 +11,9 @@ TestToolEvidence
     test_shared_turns
     test_partial_arguments
     test_duplicate_and_edit
+    test_duplicate_required_argument
+    test_mixed_duplicate_keys
+    test_uncertain_duplicate_argument
 TestToolDistillation
     test_training_alignment
     test_audit_only
@@ -37,6 +40,7 @@ from xtuner.v1.rl.trainer.train_batch import TrainBatch
 OPEN, CLOSE, KEY, END_KEY, VALUE, END_VALUE, THINK, END_THINK = range(8)
 AGENT, PROMPT, TEXT, WRITE, CONTENT, FREE = range(8, 14)
 EDIT, OLD, NEW = range(14, 17)
+SHELL, COMMAND, API, BODY = range(17, 21)
 TOOLS = [
     {"function": {"name": "Agent", "parameters": {"required": ["prompt"]}}},
     {"function": {"name": "Write", "parameters": {"required": ["content"]}}},
@@ -64,6 +68,10 @@ class Tokenizer:
         "Edit",
         "old_string",
         "new_string",
+        "shell",
+        "command",
+        "api_fetch",
+        "body",
     ]
 
     def convert_tokens_to_ids(self, tokens):
@@ -211,6 +219,45 @@ class TestToolEvidence:
         audit = inspect([OPEN, EDIT, *old, *new, CLOSE], tools=conditional)
         assert audit.errors == [(1, 16, "noop_edit", "request")]
         assert not audit.forbidden
+
+    @pytest.mark.parametrize("value", [[CONTENT], []])
+    def test_duplicate_required_argument(self, value):
+        """同一调用内的异值或空值覆盖只标记第二对键值，独立调用互不影响。"""
+        tools = [{"function": {"name": "shell", "parameters": {"required": ["command"]}}}]
+        first = [KEY, COMMAND, END_KEY, VALUE, TEXT, END_VALUE]
+        second = [KEY, COMMAND, END_KEY, VALUE, *value, END_VALUE]
+        tokens = [OPEN, SHELL, *first, *second, CLOSE]
+        assert inspect(tokens, tools=tools).errors == [(9, len(tokens), "duplicate_conflicting_value", "request")]
+        assert not inspect([OPEN, SHELL, *first, CLOSE, OPEN, SHELL, *second, CLOSE], tools=tools).errors
+
+    def test_mixed_duplicate_keys(self):
+        """必填键每次覆盖都与首值比较，缺少其他必填键时优先标记整块。"""
+        first = [KEY, BODY, END_KEY, VALUE, TEXT, END_VALUE]
+        second = [KEY, BODY, END_KEY, VALUE, CONTENT, END_VALUE]
+        tokens = [OPEN, API, *first, *second, *first, CLOSE]
+        tools = [{"name": "api_fetch", "input_schema": {"required": ["body"]}}]
+        assert inspect(tokens, tools=tools).errors == [
+            (9, 15, "duplicate_conflicting_value", "request"),
+            (15, 21, "duplicate_identical_value", "request"),
+        ]
+        tools[0]["input_schema"]["required"].append("url")
+        assert inspect(tokens, tools=tools).errors == [(1, 22, "missing_required", "request")]
+
+    def test_uncertain_duplicate_argument(self):
+        """可选、带默认值或声明有歧义的参数不扩大屏蔽范围。"""
+        first = [KEY, COMMAND, END_KEY, VALUE, TEXT, END_VALUE]
+        second = [KEY, COMMAND, END_KEY, VALUE, CONTENT, END_VALUE]
+        required = {"required": ["command"]}
+        for tools in (
+            [{"name": "shell", "parameters": {}}],
+            [{"name": "shell", "parameters": {**required, "properties": {"command": {"default": ""}}}}],
+            [{"name": "shell", "parameters": {**required, "oneOf": []}}],
+            [{"name": "shell", "parameters": required}] * 2,
+        ):
+            assert not inspect([OPEN, SHELL, *first, *second, *first, CLOSE], tools=tools).errors
+            assert inspect([OPEN, SHELL, *first, *first, CLOSE], tools=tools).errors == [
+                (9, 15, "duplicate_identical_value", "request")
+            ]
 
 
 def loss_config(mode, chunk=False):

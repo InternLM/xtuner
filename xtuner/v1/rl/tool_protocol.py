@@ -132,7 +132,7 @@ class GLMToolDetector:
                     elif missing:
                         audit.errors.append((start, pos + 1, "missing_required", turn.request_id))
                     else:
-                        self._check_fields(ids, start, pos + 1, name, fields, turn.request_id, audit)
+                        self._check_fields(ids, start, pos + 1, name, fields, turn, audit)
                 state = "outside"
             elif token == self.key and name and state in ("name", "between"):
                 key_start, state = pos, "key"
@@ -160,9 +160,10 @@ class GLMToolDetector:
         end: int,
         name: str,
         fields: dict[str, list[tuple[int, int, int]]],
-        request_id: str,
+        turn: ToolTurn,
         audit: ToolAudit,
     ) -> None:
+        request_id = turn.request_id
         if name == "Edit" and len(fields.get("old_string", [])) == len(fields.get("new_string", [])) == 1:
             old, new = fields["old_string"][0], fields["new_string"][0]
             if ids[old[1] : old[2]] == ids[new[1] : new[2]]:
@@ -172,13 +173,17 @@ class GLMToolDetector:
             if len(pairs) < 2:
                 continue
             first = ids[pairs[0][1] : pairs[0][2]]
-            if all(ids[left:right] == first for _, left, right in pairs[1:]):
-                for begin, _, right in pairs[1:]:
-                    audit.errors.append((begin, right + 1, "duplicate_identical_value", request_id))
-            elif (
+            if (
                 len(pairs) == 2
                 and (name, key) in (("Write", "content"), ("Edit", "old_string"))
                 and pairs[1][1] == pairs[1][2]
                 and self.tokenizer.decode(first, skip_special_tokens=False).strip()
             ):
                 audit.errors.append((pairs[1][0], pairs[1][2] + 1, "duplicate_empty_value", request_id))
+                continue
+            required = key in turn.required.get(name, ())
+            if not required and any(ids[left:right] != first for _, left, right in pairs[1:]):
+                continue
+            for begin, left, right in pairs[1:]:
+                kind = "duplicate_identical_value" if ids[left:right] == first else "duplicate_conflicting_value"
+                audit.errors.append((begin, right + 1, kind, request_id))

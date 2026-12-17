@@ -36,7 +36,9 @@ result = await trial_cfg.build(ctx).run()
 
 检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。
 
-已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、重复字段及无变化编辑。仅对可确定顶层必填约束的声明检查缺参和禁止闭合，保留对带默认值字段的豁免。
+已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、同值重复、特定尾空覆盖及无变化编辑。只有能从当轮声明确定的顶层必填键才检查缺参、禁止闭合和异值重复，带默认值的字段仍豁免。
+
+同一次调用中，若必填键 `shell.command` 先写入 `A` 再写入 `B` 或空值，检测器保留首对键值，将后续每对与首值的原始 token 比较。异值记为 `duplicate_conflicting_value`，同值记为 `duplicate_identical_value`。错误区间从该对的 `<arg_key>` 到 `</arg_value>`，包含两端。缺参或结构损坏时优先标记整块。不同调用之间的重试不触发此规则。
 
 `audit` 保留原损失。`reduced_tool_audited_tokens` 统计有可用声明的回复监督位，`reduced_tool_student_error_tokens` 统计缺参、结构损坏、截断值、特定重复参数和无变化编辑的区间并集。`reduced_tool_forbidden_close_positions` 统计已识别工具仍缺必填键或参数对未完成的预测位。其间教师唯一最高概率为 `</tool_call>` 的位置计入 `reduced_tool_teacher_error_tokens`。计数单位均为 token。
 
