@@ -19,7 +19,7 @@ _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
 def _matches_multimodal_prefix_contract(
-    seg: "TokenizedSegment", message_keys: list[str] | None, tools: Any = None
+    seg: "TokenizedSegment | TextPrefix", message_keys: list[str] | None, tools: Any = None
 ) -> bool:
     if message_keys is None:
         return True
@@ -271,6 +271,25 @@ class TokenizedSegment(BaseModel):
         assert len(self.token_ids) == len(self.labels) == len(self.logprobs)
 
 
+TextLookup = Literal["prepare", "trace", "trace_mm"]
+
+
+@dataclass
+class TextPrefix:
+    """只传当前路径所需的数据，避免 Ray 沿父子引用序列化整棵树。"""
+
+    matched_chars: int
+    segment_count: int
+    token_count: int
+    routed: bool
+    token_ids: list[int]
+    multimodal_eligible: bool = True
+    expert_layout: tuple[int, int, str] | None = None
+    has_terminal: bool = False
+    messages: list[dict[str, Any]] | None = None
+    tools: Any = None
+
+
 @dataclass
 class TreeNode:
     """A node in the prefix tree (Trie).
@@ -371,6 +390,36 @@ class Trie:
             matched_nodes = [n for n in matched_nodes if n.value is not None]
 
         return "".join(key_path), matched_nodes
+
+    def search_text(self, text: str, mode: TextLookup) -> TextPrefix:
+        """Return a text match without exposing the trie's parent and child links."""
+        prefix, nodes = self.search(text)
+        # 已释放的节点仍可匹配文本，但不再贡献 token 和路由。
+        segments: list[TokenizedSegment] = [node.value for node in nodes if node.value is not None]
+        result = TextPrefix(
+            matched_chars=len(prefix),
+            segment_count=len(segments),
+            token_count=sum(len(seg.token_ids) for seg in segments),
+            routed=all(seg.expert_key is not None for seg in segments),
+            token_ids=[],
+        )
+        if mode != "trace":
+            for seg in segments:
+                result.token_ids.extend(seg.token_ids)
+        if mode == "trace_mm" and segments:
+            # 文本轮次可能成为后续图文请求的前缀。只需最近一次提交的对话和工具。
+            result.expert_layout = segments[0].expert_layout
+            result.multimodal_eligible = all(
+                seg.multimodal_prefix_eligible and seg.image_keys is None and seg.expert_layout == result.expert_layout
+                for seg in segments
+            )
+            if result.multimodal_eligible:
+                for seg in reversed(segments):
+                    if seg.finish_reason is not None:
+                        result.has_terminal = True
+                        result.messages, result.tools = seg.messages, seg.tools
+                        break
+        return result
 
     def release(self, key: str | None = None):
         """Drop trace ownership; exported and sibling route references remain
@@ -782,6 +831,9 @@ class RolloutTraceStore:
             leaf
         )
         return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
+
+    def search_text(self, session_id: str, text: str, mode: TextLookup) -> TextPrefix:
+        return self.get_or_create(session_id).search_text(text, mode)
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.
