@@ -165,6 +165,39 @@ class TrainingController:
                 counts[target] = counts.get(target, 0) + 1
         return {key: sums[key] / counts[key] for key in sums}
 
+    @staticmethod
+    def _tool_protocol_scalars(rollout_items: Sequence[RolloutState]) -> dict[str, float]:
+        """Aggregate common-layer GLM tool protocol stats across rollout
+        items."""
+        audited_tokens = 0
+        student_error_tokens = 0
+        masked_error_tokens = 0
+        by_reason: dict[str, int] = {}
+        has_stats = False
+        for state in rollout_items:
+            stats = state.extra_fields.get("glm_tool_protocol_stats")
+            if not isinstance(stats, dict):
+                continue
+            has_stats = True
+            audited_tokens += int(stats.get("audited_tokens", 0))
+            student_error_tokens += int(stats.get("student_error_tokens", 0))
+            masked_error_tokens += int(stats.get("masked_error_tokens", 0))
+            for reason, count in (stats.get("error_tokens_by_reason") or {}).items():
+                if count > 0:
+                    by_reason[reason] = by_reason.get(reason, 0) + int(count)
+        if not has_stats:
+            return {}
+        scalars: dict[str, float] = {
+            "tool_protocol/audited_tokens": float(audited_tokens),
+            "tool_protocol/student_error_tokens": float(student_error_tokens),
+            "tool_protocol/student_error_ratio": student_error_tokens / audited_tokens if audited_tokens > 0 else 0.0,
+            "tool_protocol/masked_error_tokens": float(masked_error_tokens),
+            "tool_protocol/masked_error_ratio": masked_error_tokens / audited_tokens if audited_tokens > 0 else 0.0,
+        }
+        for reason, count in sorted(by_reason.items()):
+            scalars[f"tool_protocol/error_tokens/{reason}"] = float(count)
+        return scalars
+
     def _prepare_group_targets(self, prepared: _PreparedBatch, pack_plan: PackPlan) -> list[float]:
         """Estimate group-scalar advantages and install them per DP rank.
 
@@ -296,6 +329,7 @@ class TrainingController:
             "prompt_len/max": prompt_len_t.max().item(),
         }
         info_dict.update(self.distillation.reward_scalars(prepared["distillation_reward_observations"]))
+        info_dict.update(self._tool_protocol_scalars(prepared["rollout_items"]))
         if tool_calls_list:
             tool_calls_t = torch.tensor(tool_calls_list, dtype=torch.float32)
             info_dict["tool_calls/mean"] = tool_calls_t.mean().item()

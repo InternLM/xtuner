@@ -100,6 +100,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     train_on_output_limit: bool = False
     train_on_sandbox_oom: bool = False
     audit_glm_tools: bool = False
+    mask_glm_tool_errors: bool = False
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -163,7 +164,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         )
         self.config: TrialAgentLoopConfig = config
         self.tool_detector = (
-            GLMToolDetector(self.tokenizer) if config.audit_glm_tools and config.mode == "train" else None
+            GLMToolDetector(self.tokenizer)
+            if (config.audit_glm_tools or config.mask_glm_tool_errors) and config.mode == "train"
+            else None
         )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
         self._admission = config.trial_cfg.build_admission_gate(config.max_concurrent_samples)
@@ -485,6 +488,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     recovery=recovery,
                     processor=self.processor,
                     tool_detector=self.tool_detector,
+                    mask_glm_tool_errors=self.config.mask_glm_tool_errors,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -643,6 +647,45 @@ def _finish_reason_for(terminal: RolloutTerminal, *, trace_truncated: bool = Fal
     return "stop"
 
 
+def _apply_glm_tool_protocol(
+    part: RolloutState,
+    item: TraceData,
+    *,
+    tool_detector: GLMToolDetector,
+    mask_errors: bool,
+) -> None:
+    audit = tool_detector.inspect(item["input_ids"], item["tool_turns"])
+    part.extra_fields["glm_tool_audit"] = asdict(audit)
+    assert part.labels is not None and part.train_meta is not None
+    labels = part.labels
+    audited_tokens = sum(1 for start, end in audit.turns for pos in range(max(1, start), end) if labels[pos] != -100)
+    error_positions: set[int] = set()
+    reason_positions: dict[str, set[int]] = {}
+    for start, end, reason, _ in audit.errors:
+        for pos in range(max(1, start), end):
+            if labels[pos] != -100:
+                error_positions.add(pos)
+                reason_positions.setdefault(reason, set()).add(pos)
+    before_supervised = part.train_meta.supervised_tokens
+    if mask_errors and error_positions:
+        resp_len = len(item["response_ids"])
+        resp_offset = len(item["input_ids"]) - resp_len
+        keep = [True] * resp_len
+        for pos in error_positions:
+            idx = pos - resp_offset
+            if 0 <= idx < resp_len:
+                keep[idx] = False
+        part.apply_response_mask(keep)
+    part.extra_fields["glm_tool_protocol_stats"] = {
+        "audited_tokens": audited_tokens,
+        "student_error_tokens": len(error_positions),
+        "masked_error_tokens": before_supervised - part.train_meta.supervised_tokens,
+        "error_tokens_by_reason": {
+            reason: len(positions) for reason, positions in reason_positions.items() if positions
+        },
+    }
+
+
 def materialize_training_segments(
     source: RolloutState,
     exported: list[TraceData],
@@ -653,6 +696,7 @@ def materialize_training_segments(
     recovery: _Recovery | None = None,
     processor: Any = None,
     tool_detector: GLMToolDetector | None = None,
+    mask_glm_tool_errors: bool = False,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
@@ -702,12 +746,17 @@ def materialize_training_segments(
                         recovered_failure=asdict(recovery.failure),
                     )
             attach_trace_multimodal_inputs(part, item, processor)
-            if tool_detector is not None:
-                audit = tool_detector.inspect(item["input_ids"], item["tool_turns"])
-                part.extra_fields["glm_tool_audit"] = asdict(audit)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
+            # 在工具协议 mask 之前累计原始监督量，避免将全被工具 mask 清空的正常轨迹误判为 TRACE_INCOMPLETE。
             supervised_tokens += part.train_meta.supervised_tokens
+            if tool_detector is not None:
+                _apply_glm_tool_protocol(
+                    part,
+                    item,
+                    tool_detector=tool_detector,
+                    mask_errors=mask_glm_tool_errors,
+                )
         if recovery is not None and supervised_tokens == 0:
             return Failure("TRACE_INCOMPLETE", "trace", f"{recovery.stage} trace has no supervised tokens")
         handed_off = True

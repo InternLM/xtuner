@@ -1,36 +1,56 @@
-"""GLM 工具调用与蒸馏回归。
+"""GLM 工具调用协议、公共层屏蔽与蒸馏审计回归。
 
 TestToolEvidence
     test_prefix_and_observation
+    test_shared_turns
+    test_mask_truncated_turns_interaction
+    test_partial_arguments
     test_thinking_defaults_and_uncertainty
     test_mixed_text_and_calls
     test_incomplete_name
     test_missing_name
     test_uncertain_schema
     test_local_error_spans
-    test_shared_turns
-    test_partial_arguments
     test_duplicate_and_edit
-TestToolDistillation
-    test_training_alignment
-    test_audit_only
-    test_student_mask
-    test_reject_misalignment
+TestCommonLayerToolMasking
+    test_materialize_mask_alignment_staleness_and_controller_metrics
+    test_all_masked_segment_recovery_and_retention
+TestGRPOToolMasking
+    test_grpo_token_and_sample_mean_mask
+TestDistillationToolProtocol
+    test_opd_common_mask_unified_denominator_and_audit
+    test_opd_audit_only_preserves_loss_and_grad
+    test_opd_config_validation
+    test_rollout_teacher_targets_alignment_with_masked_first_response_token
 """
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 import torch
+from mini_agent import Failure
 
-from xtuner.v1.data_proto.rl_data import RolloutState
+from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets
 from xtuner.v1.model import Qwen3Dense4BConfig
-from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
-from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter, TrainTeacherConfig
-from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext
+from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (
+    TrialAgentLoop,
+    TrialAgentLoopConfig,
+    _Recovery,
+    materialize_training_segments,
+)
+from xtuner.v1.rl.distillation import (
+    DistillationConfig,
+    DistillationTrainerAdapter,
+    RolloutTeacherClient,
+    RolloutTeacherConfig,
+    TrainTeacherConfig,
+)
+from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext, GRPOLossConfig, GRPOLossContext
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
-from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.controller import TrainingController
+from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan
 from xtuner.v1.rl.trainer.train_batch import TrainBatch
 
 
@@ -78,11 +98,65 @@ def inspect(tokens, truncated=False, tools=TOOLS):
     return GLMToolDetector(Tokenizer()).inspect([TEXT, *tokens], [turn])
 
 
+def make_trace(response_tokens, *, prompt_tokens=None, tools=TOOLS, truncated=False, request_id="request"):
+    prompt = [TEXT] if prompt_tokens is None else list(prompt_tokens)
+    ids = [*prompt, *response_tokens]
+    return dict(
+        input_ids=ids,
+        labels=[-100] * len(prompt) + list(response_tokens),
+        logprobs=[0.0] * len(ids),
+        prompt_ids=prompt,
+        response_ids=list(response_tokens),
+        response_model_steps=[0] * len(response_tokens),
+        request_ids=[request_id],
+        routed_experts=None,
+        finish_reason="length" if truncated else "stop",
+        tool_turns=[ToolTurn.from_tools(len(prompt), len(ids), request_id, tools, truncated)],
+    )
+
+
+def dist_loss_config(mode="off", chunk=False):
+    return DistillationLossConfig(
+        policy_loss_cfg={"loss_type": "vanilla"},
+        loss_mode="reverse",
+        use_policy_gradient=False,
+        skip_unused_old_logprobs=True,
+        top_k=2,
+        tool_protocol_mode=mode,
+        mode="chunk" if chunk else "eager",
+        chunk_size=2 if chunk else None,
+    )
+
+
+def run_distillation_loss(mode, chunk=False):
+    config = dist_loss_config(mode, chunk)
+    context = config.build(
+        data={
+            "shifted_labels": torch.tensor([[CLOSE, KEY, KEY, -100, CLOSE, KEY]]),
+            "advantages": torch.zeros(1, 6),
+            "tool_protocol": torch.tensor([[[1, CLOSE], [0, CLOSE], [0, -1], [1, CLOSE], [1, CLOSE], [0, CLOSE]]]),
+            "teacher_logprobs": torch.tensor(
+                [[[0.1, 0.7], [0.1, 0.7], [0.1, 0.7], [0.7, 0.1], [0.7, 0.1], [0.4, 0.4]]]
+            ).log(),
+            "target_token_ids": torch.tensor(
+                [[[CLOSE, KEY], [KEY, CLOSE], [KEY, CLOSE], [CLOSE, KEY], [CLOSE, KEY], [CLOSE, KEY]]]
+            ),
+        },
+        device="cpu",
+    )
+    assert context is not None
+    DistillationLossContext.build_batches([context])
+    hidden = torch.zeros((1, 6, 4), requires_grad=True)
+    loss, (_, info) = context.forward(hidden, torch.eye(4, requires_grad=True))
+    loss.backward()
+    return loss.detach(), hidden.grad[0], config.finalize_metrics(info.get(), "cpu")
+
+
 class TestToolEvidence:
     """区分采样前已知的禁止动作与采样后观察到的错误。"""
 
     def test_prefix_and_observation(self):
-        """同一前缀的正确与错误续写有相同的禁止闭合位置。"""
+        # 同一前缀的正确与错误续写有相同的禁止闭合位置。
         bad = inspect([OPEN, AGENT, CLOSE])
         good = inspect([OPEN, AGENT, KEY, PROMPT, END_KEY, VALUE, TEXT, END_VALUE, CLOSE])
         assert bad.errors == [(1, 4, "missing_required", "request")]
@@ -91,7 +165,7 @@ class TestToolEvidence:
         assert good.forbidden == [(3, 9)]
 
     def test_shared_turns(self):
-        """同一真实前缀被两个叶子复用时，只处理有监督权的那一份。"""
+        # 同一真实前缀被两个叶子复用时，只处理有监督权的那一份。
         store = RolloutTraceStore.__ray_metadata__.modified_class()
         store.insert("sid", "P", TokenizedSegment(text="P", token_ids=[TEXT], request_id="r0", model_step=0))
         for path, request in [("PA", "r0"), ("PAB", "r1"), ("PAC", "r2")]:
@@ -122,15 +196,79 @@ class TestToolEvidence:
             (4, 7, "missing_required", "r2"),
         ]
 
+    def test_mask_truncated_turns_interaction(self):
+        # 默认 mask_truncated_turns=True 屏蔽 length 轮且不导出其 ToolTurn；显式 False 时保留监督并导出 truncated=True 的 ToolTurn。
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        stop_ids = [OPEN, AGENT, CLOSE]
+        trunc_ids = [OPEN, WRITE, KEY, CONTENT, END_KEY, VALUE, TEXT]
+        store.insert("sid", "P", TokenizedSegment(text="P", token_ids=[TEXT], request_id="r0", model_step=0))
+        store.insert(
+            "sid",
+            "PA",
+            TokenizedSegment(
+                text="A",
+                token_ids=stop_ids,
+                labels=stop_ids,
+                request_id="r0",
+                model_step=0,
+                tools=TOOLS,
+                messages=[{"role": "assistant", "content": "a"}],
+                finish_reason="stop",
+            ),
+        )
+        store.insert("sid", "PAU", TokenizedSegment(text="U", token_ids=[TEXT], request_id="r1", model_step=1))
+        store.insert(
+            "sid",
+            "PAUB",
+            TokenizedSegment(
+                text="B",
+                token_ids=trunc_ids,
+                labels=trunc_ids,
+                request_id="r1",
+                model_step=1,
+                tools=TOOLS,
+                messages=[{"role": "assistant", "content": "b"}],
+                finish_reason="length",
+            ),
+        )
+        detector = GLMToolDetector(Tokenizer())
+
+        masked_traces, masked_stats = store.export_session(
+            "sid", ["r0", "r1"], mask_truncated_turns=True, include_tool_turns=True, return_stats=True
+        )
+        assert len(masked_traces) == 1
+        assert masked_traces[0]["labels"] == [-100, *stop_ids, -100, *([-100] * len(trunc_ids))]
+        assert [(t.request_id, t.start, t.end, t.truncated) for t in masked_traces[0]["tool_turns"]] == [
+            ("r0", 1, 4, False),
+        ]
+        assert masked_stats["truncated_masked_tokens"] == len(trunc_ids)
+        assert detector.inspect(masked_traces[0]["input_ids"], masked_traces[0]["tool_turns"]).errors == [
+            (1, 4, "missing_required", "r0"),
+        ]
+
+        unmasked_traces, unmasked_stats = store.export_session(
+            "sid", ["r0", "r1"], mask_truncated_turns=False, include_tool_turns=True, return_stats=True
+        )
+        assert unmasked_traces[0]["labels"] == [-100, *stop_ids, -100, *trunc_ids]
+        assert [(t.request_id, t.start, t.end, t.truncated) for t in unmasked_traces[0]["tool_turns"]] == [
+            ("r0", 1, 4, False),
+            ("r1", 5, 12, True),
+        ]
+        assert unmasked_stats["truncated_masked_tokens"] == 0
+        assert detector.inspect(unmasked_traces[0]["input_ids"], unmasked_traces[0]["tool_turns"]).errors == [
+            (1, 4, "missing_required", "r0"),
+            (11, 12, "truncated_argument", "r1"),
+        ]
+
     def test_partial_arguments(self):
-        """已填写一项参数时，剩下的必填项仍禁止提前闭合。"""
+        # 已填写一项参数时，剩下的必填项仍禁止提前闭合。
         tools = [{"name": "Agent", "input_schema": {"required": ["prompt", "content"]}}]
         audit = inspect([OPEN, AGENT, KEY, PROMPT, END_KEY, VALUE, TEXT, END_VALUE, CLOSE], tools=tools)
         assert audit.errors == [(1, 10, "missing_required", "request")]
         assert audit.forbidden == [(3, 10)]
 
     def test_thinking_defaults_and_uncertainty(self):
-        """跳过思考示例、带默认值的参数和无法确认的工具定义。"""
+        # 跳过思考示例、带默认值的参数和无法确认的工具定义。
         assert not inspect([THINK, OPEN, AGENT, CLOSE, END_THINK]).forbidden
         assert not inspect([OPEN, AGENT, CLOSE], tools=TOOLS + [TOOLS[0]]).forbidden
         assert not inspect([OPEN, FREE, CLOSE]).errors
@@ -139,7 +277,7 @@ class TestToolEvidence:
         assert not inspect([OPEN, AGENT], truncated=True).errors
 
     def test_mixed_text_and_calls(self):
-        """跳过思考内的示例，正文和调用间的文本不打断后续检测。"""
+        # 跳过思考内的示例，正文和调用间的文本不打断后续检测。
         call = [OPEN, AGENT, CLOSE]
         single = inspect([TEXT, *call])
         assert single.errors == [(2, 5, "missing_required", "request")]
@@ -149,7 +287,7 @@ class TestToolEvidence:
         assert mixed.forbidden == [(9, 10), (12, 13), (16, 17)]
 
     def test_incomplete_name(self):
-        """轮末按完整名称判断学生错误，教师闭合判断仍只看当前位置之前的前缀。"""
+        # 轮末按完整名称判断学生错误，教师闭合判断仍只看当前位置之前的前缀。
         assert inspect([OPEN, AGENT]).errors == [(1, 3, "malformed_tool_call", "request")]
         unknown = inspect([OPEN, AGENT, TEXT])
         assert not unknown.errors
@@ -157,7 +295,7 @@ class TestToolEvidence:
         assert not inspect([OPEN, *([TEXT] * 65), CLOSE]).errors
 
     def test_missing_name(self):
-        """空工具名带参数仍属结构错误，遇到下一块时恢复扫描。"""
+        # 空工具名带参数仍属结构错误，遇到下一块时恢复扫描。
         pair = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
         audit = inspect([OPEN, *pair, CLOSE, OPEN, OPEN, AGENT, CLOSE])
         assert audit.errors == [
@@ -171,7 +309,7 @@ class TestToolEvidence:
 
     @pytest.mark.parametrize("tools", [[TOOLS[1], TOOLS[1]], [{"name": "Write", "input_schema": {"oneOf": [{}, {}]}}]])
     def test_uncertain_schema(self, tools):
-        """声明不唯一或约束有条件时跳过必填与禁止闭合判断，保留独立的结构和字段检查。"""
+        # 声明不唯一或约束有条件时跳过必填与禁止闭合判断，保留独立的结构和字段检查。
         pair = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
         audit = inspect(
             [OPEN, WRITE, *pair, *pair, CLOSE, OPEN, WRITE, CLOSE, OPEN, WRITE, END_KEY, CLOSE], tools=tools
@@ -186,7 +324,7 @@ class TestToolEvidence:
         assert truncated.errors == [(7, 8, "truncated_argument", "request")]
 
     def test_local_error_spans(self):
-        """相同重复只标记后续参数，截断只标记未闭合值，保留后续调用。"""
+        # 相同重复只标记后续参数，截断只标记未闭合值，保留后续调用。
         pair = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
         audit = inspect([OPEN, WRITE, *pair, *pair, CLOSE, OPEN, FREE, CLOSE])
         assert audit.errors == [(9, 15, "duplicate_identical_value", "request")]
@@ -196,7 +334,7 @@ class TestToolEvidence:
         assert malformed.errors == [(1, 5, "malformed_tool_call", "request")]
 
     def test_duplicate_and_edit(self):
-        """只标记特定空覆盖，区分相同和不同的编辑内容。"""
+        # 只标记特定空覆盖，区分相同和不同的编辑内容。
         first = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
         second = [KEY, CONTENT, END_KEY, VALUE, END_VALUE]
         assert inspect([OPEN, WRITE, *first, *second, CLOSE]).errors == [(9, 14, "duplicate_empty_value", "request")]
@@ -213,130 +351,459 @@ class TestToolEvidence:
         assert not audit.forbidden
 
 
-def loss_config(mode, chunk=False):
-    return DistillationLossConfig(
-        policy_loss_cfg={"loss_type": "vanilla"},
-        loss_mode="reverse",
-        use_policy_gradient=False,
-        skip_unused_old_logprobs=True,
-        top_k=2,
-        tool_protocol_mode=mode,
-        mode="chunk" if chunk else "eager",
-        chunk_size=2 if chunk else None,
-    )
+class TestCommonLayerToolMasking:
+    """验证 RL 公共层屏蔽坐标对齐、二次 staleness 掩码叠加、指标汇总与全坏片段边界。"""
 
+    def test_materialize_mask_alignment_staleness_and_controller_metrics(self):
+        # 公共层 mask 精确对齐 shifted_labels，可叠加二次 apply_response_mask，并在控制器汇总 tool_protocol/* 指标。
+        assert TrialAgentLoopConfig.model_fields["audit_glm_tools"].default is False
+        assert TrialAgentLoopConfig.model_fields["mask_glm_tool_errors"].default is False
 
-def run_loss(mode, chunk=False):
-    config = loss_config(mode, chunk)
-    context = config.build(
-        data={
-            "shifted_labels": torch.tensor([[CLOSE, KEY, KEY, -100, CLOSE, KEY]]),
-            "advantages": torch.zeros(1, 6),
-            "tool_protocol": torch.tensor([[[1, CLOSE], [0, CLOSE], [0, -1], [1, CLOSE], [1, CLOSE], [0, CLOSE]]]),
-            "teacher_logprobs": torch.tensor(
-                [[[0.1, 0.7], [0.1, 0.7], [0.1, 0.7], [0.7, 0.1], [0.7, 0.1], [0.4, 0.4]]]
-            ).log(),
-            "target_token_ids": torch.tensor(
-                [[[CLOSE, KEY], [KEY, CLOSE], [KEY, CLOSE], [CLOSE, KEY], [CLOSE, KEY], [CLOSE, KEY]]]
-            ),
-        },
-        device="cpu",
-    )
-    assert context is not None
-    DistillationLossContext.build_batches([context])
-    hidden = torch.zeros((1, 6, 4), requires_grad=True)
-    loss, (_, info) = context.forward(hidden, torch.eye(4, requires_grad=True))
-    loss.backward()
-    return loss.detach(), hidden.grad[0], config.finalize_metrics(info.get(), "cpu")
-
-
-class TestToolDistillation:
-    """覆盖转换、混合任务打包、填充、梯度及关闭开关。"""
-
-    def test_training_alignment(self):
-        """经过真实分段、移位及重排，未开启检测的样本与 padding 保持空标记。"""
-        ids = [TEXT, OPEN, AGENT, CLOSE]
-        trace = dict(
-            input_ids=ids,
-            labels=[-100, *ids[1:]],
-            logprobs=[0.0] * 4,
-            prompt_ids=ids[:1],
-            response_ids=ids[1:],
-            response_model_steps=[0] * 3,
-            request_ids=["request"],
-            routed_experts=None,
-            finish_reason="stop",
-            tool_turns=[ToolTurn.from_tools(1, 4, "request", TOOLS, False)],
-        )
-        source = RolloutState(message=[], session_id=1, extra_fields={"origin_data_source": "tb"})
+        response = [TEXT, OPEN, AGENT, CLOSE, OPEN, FREE, CLOSE]
+        trace = make_trace(response, prompt_tokens=[TEXT, TEXT])
+        source = RolloutState(message=[], session_id=1)
         segments = materialize_training_segments(
-            source, [trace], score=1.0, terminal="Complete", pack=8, tool_detector=GLMToolDetector(Tokenizer())
+            source,
+            [trace],
+            score=1.0,
+            terminal="Complete",
+            pack=16,
+            tool_detector=GLMToolDetector(Tokenizer()),
+            mask_glm_tool_errors=True,
         )
-        assert isinstance(segments, list)
-        other = segments[0].model_copy(update={"extra_fields": {"origin_data_source": "other"}})
+        assert isinstance(segments, list) and len(segments) == 1
+        part = segments[0]
+        assert part.train_meta is not None
+        assert part.train_meta.prompt_length == 2
+        assert part.train_meta.supervised_tokens == 4
+        assert part.labels == [-100, -100, TEXT, -100, -100, -100, OPEN, FREE, CLOSE]
+        assert part.extra_fields["glm_tool_protocol_stats"] == {
+            "audited_tokens": 7,
+            "student_error_tokens": 3,
+            "masked_error_tokens": 3,
+            "error_tokens_by_reason": {"missing_required": 3},
+        }
+        part.validate_training()
+
+        # 经 TrainBatch.materialize 验证 shifted_labels 坐标对齐：[3, 6) 映射为 shifted [2, 5)。
         model = Qwen3Dense4BConfig()
-        config = DistillationConfig(
-            loss_config=loss_config("audit"),
-            teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
-            data_source_teacher_map={"tb": "teacher", "other": "teacher"},
-        )
         batch = TrainBatch(
-            [segments[0], other],
-            RankPlan((0, 1), ()),
+            [part],
+            RankPlan((0,), ()),
             {"use_3d_position_ids": False, "has_routed_experts": False, "pack_loss_keys": []},
-            DistillationTrainerAdapter(config),
-            pack_max_length=8,
+            DistillationTrainerAdapter(None),
+            pack_max_length=10,
             model_cfg=model,
-            teacher_loss_keys=["teacher_indices", "tool_protocol"],
-            distillation_config=config,
+            teacher_loss_keys=[],
+            distillation_config=None,
         )
-        batch.set_advantages([0.0, 0.0])
-        data = batch.materialize((1, 0)).full_data
-        assert data["shifted_labels"].tolist() == [[OPEN, AGENT, CLOSE] * 2 + [-100, -100]]
-        assert data["tool_protocol"].tolist() == [[[-1, -1]] * 3 + [[1, -1], [1, -1], [1, CLOSE]] + [[-1, -1]] * 2]
-        assert batch.materialize(()).full_data["tool_protocol"].eq(-1).all()
-        task = SimpleNamespace(agent_loop_config=SimpleNamespace(mode="train", audit_glm_tools=False))
-        trainer = SimpleNamespace(
-            train_worker_cfg=SimpleNamespace(loss_cfg=config.loss_config, model_cfg=model),
-            agent_loop_manager_cfg=SimpleNamespace(tasks=[task]),
+        batch.set_advantages([1.0])
+        materialized = batch.materialize((0,)).full_data
+        assert materialized["shifted_labels"].tolist() == [[-100, TEXT, -100, -100, -100, OPEN, FREE, CLOSE, -100, -100]]
+
+        # 叠加二次 apply_response_mask（模拟 token_stale_threshold）保留原有工具错误空洞且不改变 prompt_length。
+        stale_keep = [True, True, True, True, False, True, True]
+        part.apply_response_mask(stale_keep)
+        assert part.labels == [-100, -100, TEXT, -100, -100, -100, -100, FREE, CLOSE]
+        assert part.train_meta.prompt_length == 2
+        assert part.train_meta.supervised_tokens == 3
+        part.validate_training()
+
+        # 控制器仅在存在统计时输出 tool_protocol/*，未开启时不输出新 key。
+        controller = TrainingController(workers=[])
+        pack_plan = PackPlan(ranks=(), metrics={})
+        prepared = {
+            "rollout_items": [part],
+            "reward_groups": [],
+            "batch_attr": {
+                "rollout_idx": 0,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": [],
+                "has_routed_experts": False,
+            },
+            "cluster_rewards": [1.0],
+            "distillation_reward_observations": [],
+        }
+        log_info = controller._build_trainer_log_info(prepared, pack_plan, [], [1.0])
+        assert log_info["tool_protocol/audited_tokens"] == 7.0
+        assert log_info["tool_protocol/student_error_tokens"] == 3.0
+        assert log_info["tool_protocol/student_error_ratio"] == pytest.approx(3.0 / 7.0)
+        assert log_info["tool_protocol/masked_error_tokens"] == 3.0
+        assert log_info["tool_protocol/masked_error_ratio"] == pytest.approx(3.0 / 7.0)
+        assert log_info["tool_protocol/error_tokens/missing_required"] == 3.0
+
+        plain = materialize_training_segments(
+            RolloutState(message=[], session_id=2), [trace], score=1.0, terminal="Complete", pack=16
         )
-        with pytest.raises(ValueError, match="audit_glm_tools"):
-            config.validate_trainer(trainer)
-        task.agent_loop_config.audit_glm_tools = True
-        config.validate_trainer(trainer)
-        adapter = DistillationTrainerAdapter(config)
-        _, _, metrics = run_loss("audit")
-        summary = adapter.metric_scalars([metrics, metrics])
-        assert summary["distillation/reduced_tool_audited_tokens"] == 10
-        assert summary["distillation/reduced_tool_teacher_error_tokens"] == 4
-        assert summary["distillation/reduced_topk_opd_loss"] == metrics["reduced_topk_opd_loss"]
-        with pytest.raises(ValueError, match="training sequence"):
-            adapter.rollout_teacher_targets(segments[0], shifted_labels=[OPEN, AGENT])
+        assert isinstance(plain, list)
+        assert "glm_tool_protocol_stats" not in plain[0].extra_fields
+        plain_log = controller._build_trainer_log_info({**prepared, "rollout_items": plain}, pack_plan, [], [1.0])
+        assert not any(key.startswith("tool_protocol/") for key in plain_log)
+
+    def test_all_masked_segment_recovery_and_retention(self):
+        # 全坏片段在 recovery 恢复路径不误报 TRACE_INCOMPLETE，由 _retain_trainable_trials 按无监督位剔除。
+        detector = GLMToolDetector(Tokenizer())
+        bad_trace = make_trace([OPEN, AGENT, CLOSE])
+        good_trace = make_trace([OPEN, FREE, CLOSE])
+        recovery = _Recovery(
+            failure=Failure("AGENT_TIMEOUT", "harness", "timed out"),
+            terminal="AgentTimeout",
+            score=0.0,
+            stage="timeout",
+            reason="agent_timeout_recovered",
+        )
+        bad_parts = materialize_training_segments(
+            RolloutState(message=[], session_id=10, rollout_id=10),
+            [bad_trace],
+            score=0.0,
+            terminal="AgentTimeout",
+            pack=16,
+            recovery=recovery,
+            tool_detector=detector,
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(bad_parts, list) and len(bad_parts) == 1
+        assert bad_parts[0].train_meta is not None
+        assert bad_parts[0].train_meta.supervised_tokens == 0
+        assert bad_parts[0].extra_fields["glm_tool_protocol_stats"]["masked_error_tokens"] == 3
+
+        good_parts = materialize_training_segments(
+            RolloutState(message=[], session_id=11, rollout_id=11),
+            [good_trace],
+            score=1.0,
+            terminal="Complete",
+            pack=16,
+            tool_detector=detector,
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(good_parts, list) and len(good_parts) == 1
+
+        loop = TrialAgentLoop.__new__(TrialAgentLoop)
+        retained = asyncio.run(loop._retain_trainable_trials([bad_parts[0], good_parts[0]]))
+        assert [item.session_id for item in retained] == [11]
+
+        only_bad = materialize_training_segments(
+            RolloutState(message=[], session_id=12, rollout_id=12),
+            [bad_trace],
+            score=0.0,
+            terminal="AgentTimeout",
+            pack=16,
+            recovery=recovery,
+            tool_detector=detector,
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(only_bad, list)
+        filtered = asyncio.run(loop._retain_trainable_trials(only_bad))
+        assert len(filtered) == 1 and filtered[0].status == Status.FILTERED
+
+
+class TestGRPOToolMasking:
+    """验证 GRPO 通过真实 TrainingController 与 TrainBatch 消费公共层 labels=-100。"""
+
+    @pytest.mark.parametrize("mode", ["eager", "chunk"])
+    def test_grpo_token_and_sample_mean_mask(self, mode):
+        # token-mean（含 chunk/eager 与 KL）与 sample-mean 均经真实 TrainBatch 剔除坏 token 并保持正确分母。
+        trace = make_trace([TEXT, OPEN, AGENT, CLOSE, FREE])
+        parts = materialize_training_segments(
+            RolloutState(message=[], session_id=1),
+            [trace],
+            score=1.0,
+            terminal="Complete",
+            pack=16,
+            tool_detector=GLMToolDetector(Tokenizer()),
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(parts, list)
+        part = parts[0]
+        rank_plan = RankPlan((0,), (((0,),),))
+        pack_plan = PackPlan(ranks=(rank_plan,), metrics={})
+        trial_tokens = TrainingController._trial_supervised_tokens([[part]], pack_plan)
+        assert trial_tokens == [2]
+
+        model = Qwen3Dense4BConfig()
+        batch = TrainBatch(
+            [part],
+            rank_plan,
+            {
+                "use_3d_position_ids": False,
+                "has_routed_experts": False,
+                "pack_loss_keys": [],
+                "trial_supervised_tokens": trial_tokens,
+            },
+            DistillationTrainerAdapter(None),
+            pack_max_length=5,
+            model_cfg=model,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([1.0])
+        data = batch.materialize((0,)).full_data
+        assert data["shifted_labels"].tolist() == [[TEXT, -100, -100, -100, FREE]]
+        assert data["trial_grad_tokens"].tolist() == [[2, 0, 0, 0, 2]]
+
+        vocab = 17
+        hidden_init = torch.arange(5 * vocab, dtype=torch.float32).reshape(1, 5, vocab) * 0.01
+        head = torch.eye(vocab)
+        common_data = {**data, "old_logprobs": torch.full((1, 5), -2.5), "ref_logprobs": torch.full((1, 5), -2.7)}
+
+        token_cfg = GRPOLossConfig(
+            policy_loss_cfg={"loss_type": "vanilla", "cliprange_low": 0.2, "cliprange_high": 0.2},
+            loss_reduction="token",
+            use_kl_loss=True,
+            kl_loss_coef=0.1,
+            kl_loss_type="k2",
+            mode=mode,
+            chunk_size=2 if mode == "chunk" else None,
+        )
+        ctx = token_cfg.build(common_data, device="cpu")
+        assert ctx is not None
+        GRPOLossContext.build_batches([ctx])
+        hidden = hidden_init.clone().requires_grad_(True)
+        loss, _ = ctx.forward(hidden, head)
+        loss.backward()
+        assert hidden.grad is not None
+        assert hidden.grad[0, [1, 2, 3]].eq(0).all()
+
+        clean_ctx = token_cfg.build(
+            {
+                k: common_data[k][:, [0, 4]]
+                for k in ("shifted_labels", "advantages", "old_logprobs", "ref_logprobs")
+            },
+            device="cpu",
+        )
+        assert clean_ctx is not None
+        GRPOLossContext.build_batches([clean_ctx])
+        clean_hidden = hidden_init[:, [0, 4]].clone().requires_grad_(True)
+        clean_loss, _ = clean_ctx.forward(clean_hidden, head)
+        clean_loss.backward()
+        assert clean_hidden.grad is not None
+        torch.testing.assert_close(loss, clean_loss)
+        torch.testing.assert_close(hidden.grad[:, [0, 4]], clean_hidden.grad)
+
+        if mode == "eager":
+            sample_cfg = GRPOLossConfig(
+                policy_loss_cfg={"loss_type": "vanilla", "cliprange_low": 0.2, "cliprange_high": 0.2},
+                loss_reduction="sample",
+            )
+            sample_ctx = sample_cfg.build(common_data, device="cpu")
+            assert sample_ctx is not None
+            GRPOLossContext.build_batches([sample_ctx])
+            assert sample_ctx.loss_kwargs.policy_loss_weight is not None
+            torch.testing.assert_close(
+                sample_ctx.loss_kwargs.policy_loss_weight, torch.tensor([[0.5, 0.0, 0.0, 0.0, 0.5]])
+            )
+            sample_hidden = hidden_init.clone().requires_grad_(True)
+            sample_loss, _ = sample_ctx.forward(sample_hidden, head)
+            sample_loss.backward()
+            assert sample_hidden.grad is not None
+            assert sample_hidden.grad[0, [1, 2, 3]].eq(0).all()
+            assert sample_hidden.grad[0, [0, 4]].abs().sum(dim=-1).gt(0).all()
+
+
+class TestDistillationToolProtocol:
+    """验证 OPD 统一分母、混排与空 pack 哨兵、教师 Top-K 审计及 rollout teacher 对齐。"""
 
     @pytest.mark.parametrize("chunk", [False, True])
-    def test_audit_only(self, chunk):
-        """仅审计时损失和梯度保持一致，忽略位与并列最高概率不会误报。"""
-        baseline, original, _ = run_loss("off", chunk)
-        loss, grad, metrics = run_loss("audit", chunk)
+    def test_opd_common_mask_unified_denominator_and_audit(self, chunk):
+        # 公共层 mask_glm_tool_errors=True 下 Direct Reverse KL 统一分母（KL 与 loss 一致），联用 audit 时教师审计正常且学生错位为 0。
+        response = [OPEN, AGENT, CLOSE, OPEN, AGENT, KEY, PROMPT, END_KEY, VALUE, TEXT, END_VALUE, CLOSE]
+        trace = make_trace(response)
+        parts = materialize_training_segments(
+            RolloutState(message=[], session_id=1, extra_fields={"origin_data_source": "tb"}),
+            [trace],
+            score=1.0,
+            terminal="Complete",
+            pack=16,
+            tool_detector=GLMToolDetector(Tokenizer()),
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(parts, list) and len(parts) == 1
+        part = parts[0]
+        seq_len = len(response)  # 12; positions 0,1,2 masked (-100), positions 3..11 valid (9 tokens)
+        assert part.labels is not None
+        assert part.labels[1:4] == [-100, -100, -100]
+
+        model = Qwen3Dense4BConfig()
+        teacher_lp = torch.tensor([[0.7, 0.1]] * seq_len).log().unsqueeze(0)
+        # 在有效合法调用的禁止闭合位（unshifted [6, 12) -> shifted [5, 11)）放 CLOSE 为教师唯一最高概率。
+        target_ids = torch.tensor([[CLOSE, KEY]] * seq_len, dtype=torch.long).unsqueeze(0)
+
+        def _run(mode):
+            cfg = DistillationConfig(
+                loss_config=dist_loss_config(mode, chunk),
+                teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
+                data_source_teacher_map={"tb": "teacher"},
+            )
+            keys = ["teacher_indices", "tool_protocol"] if mode == "audit" else ["teacher_indices"]
+            batch = TrainBatch(
+                [part],
+                RankPlan((0,), ()),
+                {"use_3d_position_ids": False, "has_routed_experts": False, "pack_loss_keys": []},
+                DistillationTrainerAdapter(cfg),
+                pack_max_length=seq_len,
+                model_cfg=model,
+                teacher_loss_keys=keys,
+                distillation_config=cfg,
+            )
+            batch.set_advantages([0.0])
+            data = batch.materialize((0,)).full_data
+            data["teacher_logprobs"] = teacher_lp
+            data["target_token_ids"] = target_ids
+            ctx = cfg.loss_config.build(data, device="cpu")
+            assert ctx is not None
+            DistillationLossContext.build_batches([ctx])
+            hidden = torch.zeros((1, seq_len, 17), requires_grad=True)
+            loss, (_, info) = ctx.forward(hidden, torch.eye(17))
+            loss.backward()
+            assert hidden.grad is not None
+            return loss.detach(), hidden.grad[0], cfg.loss_config.finalize_metrics(info.get(), "cpu")
+
+        loss_off, grad_off, metrics_off = _run("off")
+        loss_audit, grad_audit, metrics_audit = _run("audit")
+
+        assert grad_off[[0, 1, 2]].eq(0).all()
+        assert grad_off[3:].abs().sum(dim=-1).gt(0).all()
+        assert metrics_off["reduced_topk_opd_loss"] == pytest.approx(metrics_off["reduced_topk_opd_kl"])
+        assert metrics_off["reduced_topk_opd_loss"] == pytest.approx(loss_off.item())
+
+        assert torch.equal(loss_audit, loss_off) and torch.equal(grad_audit, grad_off)
+        assert metrics_audit["reduced_tool_student_error_tokens"] == 0
+        assert metrics_audit["reduced_tool_audited_tokens"] == 9
+        assert metrics_audit["reduced_tool_forbidden_close_positions"] == 6
+        assert metrics_audit["reduced_tool_teacher_error_tokens"] == 6
+
+        if not chunk:
+            other = part.model_copy(update={"extra_fields": {"origin_data_source": "other"}})
+            mixed_cfg = DistillationConfig(
+                loss_config=dist_loss_config("audit"),
+                teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
+                data_source_teacher_map={"tb": "teacher", "other": "teacher"},
+            )
+            mixed_batch = TrainBatch(
+                [part, other],
+                RankPlan((0, 1), ()),
+                {"use_3d_position_ids": False, "has_routed_experts": False, "pack_loss_keys": []},
+                DistillationTrainerAdapter(mixed_cfg),
+                pack_max_length=seq_len * 2 + 2,
+                model_cfg=model,
+                teacher_loss_keys=["teacher_indices", "tool_protocol"],
+                distillation_config=mixed_cfg,
+            )
+            mixed_batch.set_advantages([0.0, 0.0])
+            mixed_data = mixed_batch.materialize((1, 0)).full_data
+            assert mixed_data["tool_protocol"][:, :seq_len].eq(-1).all()
+            assert mixed_data["tool_protocol"][:, seq_len : seq_len + 3, 0].eq(1).all()
+            assert mixed_data["tool_protocol"][:, seq_len * 2 :].eq(-1).all()
+            assert mixed_batch.materialize(()).full_data["tool_protocol"].eq(-1).all()
+
+    @pytest.mark.parametrize("chunk", [False, True])
+    def test_opd_audit_only_preserves_loss_and_grad(self, chunk):
+        # 仅审计时损失和梯度与关闭一致，忽略位与并列最高概率不误报，adapter 累加工具计数。
+        baseline, original, _ = run_distillation_loss("off", chunk)
+        loss, grad, metrics = run_distillation_loss("audit", chunk)
         assert torch.equal(loss, baseline) and torch.equal(grad, original)
         assert metrics["reduced_tool_student_error_tokens"] == 2
         assert metrics["reduced_tool_teacher_error_tokens"] == 2
         assert metrics["reduced_tool_forbidden_close_positions"] == 4
         assert metrics["reduced_tool_audited_tokens"] == 5
 
-    @pytest.mark.parametrize("chunk", [False, True])
-    def test_student_mask(self, chunk):
-        """学生出错的区间清零，保留教师单独偏好非法动作的位置及原规约分母。"""
-        baseline, original, _ = run_loss("off", chunk)
-        loss, grad, metrics = run_loss("student_mask", chunk)
-        assert original[[0, 4]].abs().sum(dim=-1).gt(0).all()
-        assert grad[[0, 3, 4]].eq(0).all()
-        assert torch.equal(grad[[1, 2, 5]], original[[1, 2, 5]])
-        assert 0 < loss < baseline
-        assert metrics["reduced_topk_opd_loss"] == pytest.approx(loss.item())
-        assert metrics["reduced_tool_student_error_tokens"] == 2
+        model = Qwen3Dense4BConfig()
+        cfg = DistillationConfig(
+            loss_config=dist_loss_config("audit"),
+            teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
+            data_source_teacher_map={"tb": "teacher"},
+        )
+        summary = DistillationTrainerAdapter(cfg).metric_scalars([metrics, metrics])
+        assert summary["distillation/reduced_tool_audited_tokens"] == 10
+        assert summary["distillation/reduced_tool_teacher_error_tokens"] == 4
+        assert summary["distillation/reduced_topk_opd_loss"] == metrics["reduced_topk_opd_loss"]
 
-    def test_reject_misalignment(self):
-        """非直接蒸馏配方不能误开规则。"""
+    def test_opd_config_validation(self):
+        # tool_protocol_mode 仅接受 off/audit，非直接蒸馏被拒绝，validate_trainer 接受 audit 或 mask 开关。
+        with pytest.raises(ValueError):
+            DistillationLossConfig(
+                policy_loss_cfg={"loss_type": "vanilla"},
+                loss_mode="reverse",
+                use_policy_gradient=False,
+                top_k=2,
+                tool_protocol_mode="student_mask",  # type: ignore[arg-type]
+            )
         with pytest.raises(ValueError, match="pure direct"):
             DistillationLossConfig(policy_loss_cfg={}, tool_protocol_mode="audit")
+
+        model = Qwen3Dense4BConfig()
+        cfg = DistillationConfig(
+            loss_config=dist_loss_config("audit"),
+            teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
+            data_source_teacher_map={"tb": "teacher"},
+        )
+        task = SimpleNamespace(
+            agent_loop_config=SimpleNamespace(mode="train", audit_glm_tools=False, mask_glm_tool_errors=False)
+        )
+        trainer = SimpleNamespace(
+            train_worker_cfg=SimpleNamespace(loss_cfg=cfg.loss_config, model_cfg=model),
+            agent_loop_manager_cfg=SimpleNamespace(tasks=[task]),
+        )
+        with pytest.raises(ValueError, match="audit_glm_tools=True or mask_glm_tool_errors=True"):
+            cfg.validate_trainer(trainer)
+
+        task.agent_loop_config.audit_glm_tools = True
+        cfg.validate_trainer(trainer)
+
+        task.agent_loop_config.audit_glm_tools = False
+        task.agent_loop_config.mask_glm_tool_errors = True
+        cfg.validate_trainer(trainer)
+
+    def test_rollout_teacher_targets_alignment_with_masked_first_response_token(self):
+        # 联动 RolloutTeacherClient._prepare_scoring_input：首回复 token 被置 -100 后与 rollout_teacher_targets 精确对齐，错长目标被严格拒绝。
+        response = [OPEN, AGENT, CLOSE, TEXT, FREE]
+        trace = make_trace(response, prompt_tokens=[TEXT, TEXT])
+        parts = materialize_training_segments(
+            RolloutState(message=[], session_id=1, extra_fields={"origin_data_source": "tb"}),
+            [trace],
+            score=1.0,
+            terminal="Complete",
+            pack=16,
+            tool_detector=GLMToolDetector(Tokenizer()),
+            mask_glm_tool_errors=True,
+        )
+        assert isinstance(parts, list)
+        part = parts[0]
+        assert part.labels is not None
+        shifted_labels = part.labels[1:]
+        assert shifted_labels == [-100, -100, -100, -100, TEXT, FREE]
+
+        client = RolloutTeacherClient.__new__(RolloutTeacherClient)
+        client.name = "teacher"
+        scoring_input = client._prepare_scoring_input(part)
+        assert scoring_input == ([TEXT, TEXT, OPEN, AGENT, CLOSE], [TEXT, FREE])
+        _, scored_ids = scoring_input
+
+        cfg = DistillationConfig(
+            loss_config=dist_loss_config("audit"),
+            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://unused"])],
+            data_source_teacher_map={"tb": "teacher"},
+        )
+        adapter = DistillationTrainerAdapter(cfg)
+
+        part.teacher_targets = TeacherTargets(
+            kind="topk",
+            tokens=[[CLOSE, KEY] for _ in scored_ids],
+            logprobs=[[-0.4, -1.0], [-0.5, -1.0]],
+        )
+        fields = adapter.rollout_teacher_targets(part, shifted_labels=shifted_labels)
+        assert fields["teacher_logprobs"].shape == (1, 6, 2)
+        torch.testing.assert_close(fields["teacher_logprobs"][0, :4], torch.zeros(4, 2))
+        torch.testing.assert_close(fields["teacher_logprobs"][0, 4], torch.tensor([-0.4, -1.0]))
+        torch.testing.assert_close(fields["teacher_logprobs"][0, 5], torch.tensor([-0.5, -1.0]))
+
+        for bad_len in (len(scored_ids) - 1, len(scored_ids) + 1):
+            part.teacher_targets = TeacherTargets(
+                kind="topk",
+                tokens=[[CLOSE, KEY]] * bad_len,
+                logprobs=[[-0.4, -1.0]] * bad_len,
+            )
+            with pytest.raises(ValueError, match="align with the target suffix"):
+                adapter.rollout_teacher_targets(part, shifted_labels=shifted_labels)
+        with pytest.raises(ValueError, match="training sequence"):
+            adapter.rollout_teacher_targets(part, shifted_labels=[OPEN, AGENT])
