@@ -1,3 +1,4 @@
+import threading
 import time
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -41,6 +42,8 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         self._routed_proxy_admin_url = config.routed_proxy_admin_url
         self._registered_session_urls: set[str] = set()
         self._logger = get_logger(log_dir=config.worker_log_dir, tag="RolloutProxyManager")
+        # `session_settle` and `default` run on different OS threads; the lock makes the affinity handle swap atomic.
+        self._lock = threading.Lock()
         self._affinity = None
         if config.session_affinity:
             from .affinity_router import SessionAffinityRouter
@@ -50,9 +53,11 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
             )
 
     def replace_registered_session_urls(self, session_urls: Iterable[str]) -> None:
-        if self._affinity is not None:
-            self._affinity.replace_backends(list(session_urls))
-            session_urls = [self._affinity.url]
+        with self._lock:
+            affinity = self._affinity
+        if affinity is not None:
+            affinity.replace_backends(list(session_urls))
+            session_urls = [affinity.url]
         model_name = self._get_model_name()
         delete_from_routedapiproxy(self._routed_proxy_admin_url, model_name)
         self._registered_session_urls.clear()
@@ -74,35 +79,53 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
 
     def on_worker_group_inactive(self, group: "WorkerGroup") -> None:
         """Remove inactive request entrypoints from routed API proxy."""
+        with self._lock:
+            affinity = self._affinity
         for worker in group.workers:
             if worker.is_request_entrypoint:
-                if self._affinity is not None:
-                    self._affinity.set_backend(worker.session_url, False)
+                if affinity is not None:
+                    affinity.set_backend(worker.session_url, False)
                 else:
                     self._delete_session_url(worker.session_url)
 
     def on_worker_group_active(self, group: "WorkerGroup") -> None:
         """Register active request entrypoints to routed API proxy."""
+        with self._lock:
+            affinity = self._affinity
         for worker in group.workers:
             if worker.is_request_entrypoint:
-                if self._affinity is not None:
-                    self._affinity.set_backend(worker.session_url, True)
+                if affinity is not None:
+                    affinity.set_backend(worker.session_url, True)
                 else:
                     self._register_session_url(worker.session_url)
 
     def retire_sessions(self, session_ids: list[str]) -> None:
-        affinity = self._affinity
+        with self._lock:
+            affinity = self._affinity
         if affinity is not None:
             affinity.retire_sessions(session_ids)
+
+    async def retire_sessions_async(self, session_ids: list[str]) -> None:
+        """Retire sessions without blocking the caller's event loop.
+
+        Args:
+            session_ids (list[str]): Agent sessions to retire.
+        """
+        with self._lock:
+            affinity = self._affinity
+        if affinity is not None:
+            await affinity.retire_sessions_async(session_ids)
 
     def close(self) -> None:
         try:
             for session_url in list(self._registered_session_urls):
                 self._delete_session_url(session_url, raise_on_error=True)
         finally:
-            if self._affinity is not None:
-                self._affinity.close()
-                self._affinity = None
+            # 先原子摘除引用再停路由器，彻底消灭“已停循环但引用仍非空”的跨线程窗口。
+            with self._lock:
+                affinity, self._affinity = self._affinity, None
+            if affinity is not None:
+                affinity.close()
 
     def _register_session_url(
         self,

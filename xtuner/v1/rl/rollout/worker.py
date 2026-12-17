@@ -66,11 +66,19 @@ ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS = {
 
 @dataclass(frozen=True)
 class RolloutWorkerInitResult:
-    """Result returned by RolloutWorker.init() after its server starts."""
+    """Result returned by RolloutWorker.init() after its server starts.
+
+    Args:
+        rank (int): Rollout worker rank.
+        server_url (str): Backend rollout server URL.
+        session_url (str | None): Session server URL used by proxy/session routing.
+        session_server (Any | None): Live SessionServer actor handle for direct settlement RPCs.
+    """
 
     rank: int
     server_url: str
     session_url: str | None
+    session_server: Any | None = None
 
 
 def get_rollout_worker_base_cls(config: "RolloutConfig") -> type["RolloutWorker"]:
@@ -726,6 +734,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             rank=self.rank,
             server_url=self.server_url,
             session_url=self.session_server_url,
+            session_server=self.session_server_actor,
         )
 
     def set_skip_load_weights(self, skip_load_weights: bool) -> None:

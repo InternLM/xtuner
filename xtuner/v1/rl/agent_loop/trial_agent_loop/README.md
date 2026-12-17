@@ -150,8 +150,8 @@ flowchart LR
 
 - `SandboxTrialConfig` 适用于标准线性流程，任务配方提供 `decode_grade`；复杂任务可以覆盖 `run_task`。资源按字段合并：样本配置优先，其余来自任务集默认值。
 - `execute_trial(..., dispatch_mode="ray_task", trial_cpus=1)` 在模型 placement group 之外运行，不申请 GPU、不自动重放。Ray 排队计入父端 Attempt 总时长；重复取消仍等待原 task 终态。worker 需要能导入配方并访问共享输入和输出路径。业务开始前写入唯一启动交接标记；取消后的 worker 丢失也可能被 Ray 标成 C++ `TASK_CANCELLED`，已启动的此类模糊回执必须上抛。
-- `execute_trial`在提交前计算总期限，直接用剩余预算等待原任务；超时或外层中断后先请求取消，再完成执行和模型结算。local先发起模型结算，与Trial收尾并行；Ray先等待原远端Trial及其finally，再发起父端兜底结算。
-- 结果归并区分原执行异常、执行等待者取消、模型结算异常和模型等待者取消。仅在已记录总超时或外层中断时忽略原work的预期取消；其他真实异常按原顺序保留。公开`execute_trial`行为见`test_attempt_execution.py`，包括实际HTTP退休顺序、排队超时、重复取消、自行取消及同时失败；不只测试私有归并函数。
+- `execute_trial`在提交前计算总期限，直接用剩余预算等待原任务；超时或外层中断后先请求取消，再完成执行和模型结算。local先发起模型结算，与Trial收尾并行；Ray先等待原远端Trial及其finally，再发起父端兜底结算。若远端Trial已返回 `Failure("MODEL_UNSETTLED", "model/settle")`，说明 Worker 判分前闸门已走完整份结算预算，Driver 直接复用该回执，不再罚等第二个 `budgets.request`。
+- 结果归并区分原执行异常、执行等待者取消、模型结算异常和模型等待者取消。仅在已记录总超时或外层中断时忽略原work的预期取消；其他真实异常按原顺序保留，不再按结算异常子类降级。无异常时模型未结算回执优先于业务成绩与超时恢复。公开`execute_trial`行为见`test_attempt_execution.py`，包括实际HTTP退休顺序、排队超时、重复取消、自行取消及同时失败；不只测试私有归并函数。
 - `SandboxRuntimeConfig` 只描述平台连接、命令能力、卷/镜像源与 `HarnessSpec.install`。`reap_descendants`（默认 `True`）随 `WorkerRequest` 下发，决定 Harness 以状态码 0 退出后是否收干净整棵进程树；常驻服务题显式设 `False`，Verifier 前保留 `setsid`/`nohup` 守护进程，非零退出、超时/空闲超时、关桥确认前取消或 Bridge 崩溃仍完整收割全部后代。OpenSandbox 和 env-gateway 均支持窄 I/O；`command_mode="native"` 显式启用 OpenSandbox 命令 ID，不依赖 PID/rc 文件，失败后不切回另一种启动方式。默认 detached 路径复用 #2333 的独立有界观测。
 - `SandboxRuntimeConfig.pkg_mirror` 的脚本以 base64 经 stdin 注入目标容器的 `sh -s`，不落临时脚本：DinD 内层 `/tmp` 常是 tmpfs，`docker cp` 落盘对随后的 `docker compose exec` 不可见；单盒、HBox 与 Compose 目标容器共用同一条命令，`env` 挂在 `sh -s` 本身；缺 `base64` 时显式失败而非空流静默 rc=0。容器内文件上传/下载（`ArchiveInstall`、verify bundle、目录产物）统一经 `docker exec` 流式传输，穿透内层 tmpfs `/tmp`，不再受 `docker cp` 只写 overlayfs 的限制。
 - OpenSandbox明确创建429仍返回`RESOURCE_RATE_LIMITED`、无分数并沿用占槽退避，保留至多2048字符的服务端响应正文用于区分配额或限流原因；不重放创建、不把它误报为未知创建。正文缺失的历史429保留原因未知，不能用后来的配额快照反推具体维度。
@@ -171,7 +171,7 @@ flowchart LR
 - **跨权重更新停顿的预算 Sizing**：启用 `cross_weight_update_rollout` 时，训练期间推理引擎整体暂停（如 MOPD 双 Teacher 单步训练可达 40–60 分钟），而 `model_request`、`agent`、`attempt`、`sandbox_ttl` 仍在计时。配置 `Budgets` 必须把跨步训练间隔算进去：`model_request >= cross_weight_update_rollout.wait_timeout`（避免停顿期间客户端流式空闲超时被误判为 `MODEL_REQUEST_FAILED`）；`agent`/`attempt`/`sandbox_ttl` 覆盖「推理 + 停顿 + 验分」；单题 `agent.timeout_sec` 只向上抬高 agent 下限，不得压低全局 `Budgets.agent` 的停顿底线。
 - **从日志判断超时预算是否不合理**（`observability/`、`attempts.jsonl`、训练日志）：停顿窗口前后集中出现 `MODEL_REQUEST_FAILED`（ReadTimeout/超时）说明 `model_request` 小于 `wait_timeout` 或流式空闲超时偏小；训练恢复前后大量 `AGENT_TIMEOUT` 且远未到 `max_turns` 说明 `agent`/`attempt` 未覆盖跨步停顿；长轨迹尾部或验分前出现 `SANDBOX_TERMINATED`/沙盒 `404` 提前消失说明 `sandbox_ttl` 短于实际 attempt 生命周期；频繁 `VERIFIER_TIMEOUT`/`JOB_TIMEOUT` 时检查 `attempt` 减去 `agent` 后留给 verify 的窗口是否不足，或 `command` 是否偏小杀掉了合法长编译/训练命令。结合超时/失败轨迹占比与 `queue_wait`，再判断是单纯放大预算还是需同步优化并发/推理速度。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
-- `run_agent` 成功返回前停止工具、调用 `TrialContext.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
+- `run_agent` 成功返回前停止工具、调用 `TrialContext.settle_session()` 并快照产物，之后才投放验证器。结算回执为 `SettlementStatus`：`settled` 放行；`pending_offload`/`gate_closed`/`drain_timeout` 返回 `Failure("MODEL_UNSETTLED", "model/settle")` 阻止判分，不能用空实现绕过。兼容入口 `finish_session()` 会把所有未结清回执升级为硬异常（在 `execute_trial` 内会中断整批训练），仅适合明确需要停训的调用方；需要按分层容错返回 `Failure` 的 Trial 实现必须直接调用 `settle_session()`，跨仓适配由对应实验/MR 同步跟进。
 - 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码，末轮 `length` 原样返回。
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
@@ -187,6 +187,16 @@ flowchart LR
 ## 单次尝试失败与持续生产
 
 `TrialAgentLoopConfig.fail_fast` 默认关闭，通过 `TrialContext` 传到本地和 Ray Trial。关闭时，意外做题、轨迹导出或转换异常记录原堆栈和 SID，完成必要收尾后返回单次 Failure。开启时，完成同样的收尾并抛出原异常。明确的业务 Failure 保留原失败码。旧 `SandboxTrialConfig.fail_fast_on_worker_crash=True` 仅在已确认 worker 崩溃处停训，不扩大到评分、清理或转换异常。
+
+模型结算沿三层错误模型裁决；底层只报告 `SettlementStatus` 回执，`TrialContext.settle_session` 是唯一裁决点：
+
+| 层级                           | 代表场景                                                                                                            | `fail_fast=True`                         | `fail_fast=False`                         | 载体                       |
+| :----------------------------- | :------------------------------------------------------------------------------------------------------------------ | :--------------------------------------- | :---------------------------------------- | :------------------------- |
+| 第 1 层：预期业务未决          | `pending_offload`、`gate_closed`                                                                                    | 返回 `Failure`（不炸训）                 | 返回 `Failure`（不判分、不入训）          | 返回值                     |
+| 第 2 层：已确认隔离的异常      | 单条结算 `drain_timeout`（路由与门控已退休）                                                                        | `record_production_exception` 后抛出停训 | 留档后降级单条 `Failure` + `discard=True` | 回执 → 按 `fail_fast` 分流 |
+| 第 3 层：不可隔离硬故障 / 取消 | 门控投毒 `RequestGatePoisonedError`、控制面 RPC 卡死（外层 `budgets.request + rpc_grace` 先到期）、`CancelledError` | 必须上抛                                 | 必须上抛                                  | 异常                       |
+
+`TrialAgentLoop.generate_sample` 仅在执行结果缺失（异常/取消退出）或为 `MODEL_UNSETTLED` 时以 `discard=True` 释放 Store 会话，忽略该 SID 的晚到轨迹写入；成功与已结算的业务 Failure 正常释放。
 
 意外清理异常只有在原本地工作已结束、且每次登记的创建操作都有明确拒绝、确认删除或独立沙箱的有效 TTL 依据时，才可降级为 `TRIAL_CLEANUP_EXCEPTION`。日志保留原执行结果，父端仍须结算模型会话，Loop 仍须释放 Store。模型结算或训练引用去向无法确认时两种模式均抛错。重复取消等待原清理结束，与未解决的清理故障一并传播。
 

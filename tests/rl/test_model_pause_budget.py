@@ -90,7 +90,8 @@ def test_model_can_wait_for_publication_beyond_platform_rpc_budget(
                         rollout_topology=RolloutTopology((RolloutEngine((0,), "unused", (process,)),))
                     )
                     self.registry.register_started_servers(
-                        init_results=[RolloutWorkerInitResult(0, "external-model", url)], workers_by_rank=[worker]
+                        init_results=[RolloutWorkerInitResult(0, "external-model", url, session_server=server)],
+                        workers_by_rank=[worker],
                     )
                     self.proxy_manager = None
 

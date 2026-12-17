@@ -17,7 +17,6 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TrialConfig, TrialContext, TrialResult
 from xtuner.v1.rl.observability import Observation, current_observation, observe_phase, otel
-from xtuner.v1.rl.rollout.request_gate import ModelSettlementError, SessionSettlementTimeoutError
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.utils.async_utils import finish_owned, is_ray_task_canceled, run_ray_task_coroutine
 
@@ -168,16 +167,21 @@ async def settle_trial(work: asyncio.Task, ctx: TrialContext, dispatch_mode: Lit
     cancellation.
 
     Local model settlement runs concurrently to unblock pending requests. Ray must first finish the original remote
-    Trial and its finally before the parent performs fallback route retirement. Neither path drops true errors.
+    Trial and its finally before the parent performs fallback route retirement. An Attempt whose Worker gate already
+    returned MODEL_UNSETTLED has spent its one settlement budget, so the Driver reuses that failure instead of waiting
+    a second full budget. Neither path drops true errors.
     """
-    if dispatch_mode == "local":
-        model_close = asyncio.create_task(ctx.finish_session())
+    if dispatch_mode == "local" and not work.done():
+        model_close = asyncio.create_task(ctx.settle_session())
         work_result = await finish_owned(work)
-    else:  # start_trial has already validated ray_task dispatch.
-        work_result = await finish_owned(work)
-        model_close = asyncio.create_task(ctx.finish_session())
+        return work_result, await finish_owned(model_close)
 
-    model_result = await finish_owned(model_close)
+    work_result = await finish_owned(work)
+    work_value = work_result[0]
+    if isinstance(work_value, Failure) and work_value.code == "MODEL_UNSETTLED" and work_value.phase == "model/settle":
+        # Worker 判分前闸门已走完完整结算预算并确认未决（路由与门控已退休），Driver 直接复用，省掉第二个预算。
+        return work_result, (work_value, None)
+    model_result = await finish_owned(asyncio.create_task(ctx.settle_session()))
     return work_result, model_result
 
 
@@ -185,9 +189,7 @@ def resolve_trial_result(work_result, model_result, outer_error, timeout_result)
     """Keep deferred caller cancellation distinct from the original work
     outcome."""
     work_value, work_wait_cancel = work_result
-    # finish_session succeeds with None; its first result is otherwise an error.
-    model_error, model_wait_cancel = model_result
-
+    model_value, model_wait_cancel = model_result
     work_error = work_value if isinstance(work_value, BaseException) else None
     cancellation_expected = timeout_result is not None or outer_error is not None
     if cancellation_expected and isinstance(work_error, asyncio.CancelledError):
@@ -195,33 +197,17 @@ def resolve_trial_result(work_result, model_result, outer_error, timeout_result)
         # Deferred waiter cancellation and true cleanup errors remain distinct.
         work_error = None
 
+    # 只剩第 3 层硬故障、fail_fast=True 的第 2 层异常或外部取消；有异常一律原样上抛。
     errors = [
         error
-        for error in (outer_error, work_wait_cancel, model_error, model_wait_cancel, work_error)
+        for error in (outer_error, work_wait_cancel, model_value, model_wait_cancel, work_error)
         if isinstance(error, BaseException)
     ]
-    unsettled = next(
-        (
-            error
-            for error in errors
-            if isinstance(error, ModelSettlementError) and not isinstance(error, SessionSettlementTimeoutError)
-        ),
-        None,
-    )
-    if unsettled is not None:
-        # 已知待 offload 或关门未决只结束当前 Attempt，独立清理错误和取消仍须传播。
-        errors = [
-            error
-            for error in errors
-            if not (isinstance(error, ModelSettlementError) and not isinstance(error, SessionSettlementTimeoutError))
-        ]
-    if errors and all(isinstance(error, SessionSettlementTimeoutError) for error in errors):
-        # 仅结算超时且无其他清理错误或取消时，降级为单条 MODEL_UNSETTLED，不打崩同批任务。
-        return Failure("MODEL_UNSETTLED", "model/settle", str(errors[0]))
     if errors:
         raise errors[0] if len(errors) == 1 else BaseExceptionGroup("attempt cleanup failed", errors)
-    if unsettled is not None:
-        return Failure("MODEL_UNSETTLED", "model/settle", str(unsettled))
+    # 无硬故障时，模型未结算优先于任何业务成绩或超时恢复，绝不放行脏轨迹入训。
+    if isinstance(model_value, Failure):
+        return model_value
     return timeout_result if timeout_result is not None else cast(TrialResult | Failure, work_value)
 
 

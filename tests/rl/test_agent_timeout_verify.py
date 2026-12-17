@@ -14,7 +14,7 @@ from test_sandbox_runtime_v3 import context, named_task, platform_server
 from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import SandboxRuntimeConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import TaskInput, TrialResult
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.sandbox_trial import SandboxTrialConfig
-from xtuner.v1.rl.rollout.request_gate import PendingBackendError
+from xtuner.v1.rl.rollout.request_gate import SettlementStatus
 
 
 TIMEOUT = Failure("AGENT_TIMEOUT", "harness", "worker deadline")
@@ -49,8 +49,9 @@ class TimeoutPlatform(NamedSandboxPlatform):
 def run_trial(tmp_path, platform, *, shared=False, **options):
     async def finish(*_):
         if platform.fault == "unsettled":
-            raise PendingBackendError("in flight")
+            return SettlementStatus("pending_offload", "MODEL_UNSETTLED: request awaits offload")
         platform.settled = True
+        return SettlementStatus("settled")
 
     def decode(evidence, _):
         assert set(platform.files) == platform.deleted

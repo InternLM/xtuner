@@ -4,7 +4,7 @@ import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from xtuner.v1.utils import get_logger
 
@@ -50,6 +50,8 @@ class WorkerSnapshot:
     is_request_entrypoint: bool = True
     # Current lifecycle state observed by registry and health manager.
     lifecycle_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE
+    # Live SessionServer actor handle, refreshed on worker startup and restart.
+    session_server: Any | None = None
 
     def is_active(self) -> bool:
         return self.lifecycle_state is WorkerLifecycleState.ACTIVE
@@ -100,7 +102,46 @@ class RolloutWorkerRegistry:
                     session_url=init_result.session_url,
                     is_request_entrypoint=self._rollout_topology.is_request_entrypoint_rank(rank),
                     lifecycle_state=lifecycle_state,
+                    session_server=init_result.session_server,
                 )
+
+    def refresh_session_servers(self, init_results: Iterable[RolloutWorkerInitResult]) -> None:
+        """Refresh SessionServer handles after a worker restart.
+
+        Lifecycle state is owned by the health manager, so a restart only replaces the actor handle.
+
+        Args:
+            init_results (Iterable[RolloutWorkerInitResult]): Results returned by each restarted worker.
+        """
+        with self._lock:
+            for init_result in init_results:
+                worker = self._workers.get(init_result.rank)
+                if worker is not None:
+                    session_url = (
+                        init_result.session_url if init_result.session_url is not None else worker.session_url
+                    )
+                    self._workers[init_result.rank] = replace(
+                        worker, session_server=init_result.session_server, session_url=session_url
+                    )
+
+    def entrypoint_session_servers(self, *, active_only: bool = False) -> tuple[Any | None, ...]:
+        """Return request entrypoints' SessionServer handles in rank order.
+
+        Control and settlement paths use these direct handles so they never queue behind the worker's default
+        concurrency group.
+
+        Args:
+            active_only (bool): Restrict the snapshot to active request entrypoints.
+
+        Returns:
+            tuple[Any | None, ...]: SessionServer handles, or None for an entrypoint without one.
+        """
+        with self._lock:
+            return tuple(
+                self._workers[rank].session_server
+                for rank in sorted(self._workers)
+                if self._workers[rank].is_request_entrypoint and (not active_only or self._workers[rank].is_active())
+            )
 
     def all_workers(self) -> tuple[WorkerSnapshot, ...]:
         """Return a stable rank-ordered snapshot of all registered server-

@@ -17,7 +17,7 @@ from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
-from .request_gate import ModelSettlementError, SessionSettlementTimeoutError
+from .request_gate import RequestGatePoisonedError, SettlementStatus, merge_settlement_statuses
 from .rollout_topology import RolloutTopology
 from .utils import SessionRouter, routing_key_for
 from .worker import (
@@ -189,22 +189,27 @@ class RolloutController:
             ]
         )
 
-    def assert_request_gates_healthy(self) -> None:
+    @ray.method(concurrency_group=ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE)
+    async def assert_request_gates_healthy(self) -> None:
         """Fail fast if an admission gate or its settled-request ledger is
-        unhealthy."""
-        if self.config.cross_weight_update_rollout is None:
+        unhealthy.
+
+        Runs in the settlement concurrency group with cached SessionServer handles, so a saturated default group (for
+        example a long pause or weight-drain command) never delays gate health checks.
+        """
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
             raise RuntimeError("Cross-weight-update rollout request gates are not enabled")
-        workers = self.registry.active_entrypoints()
-        servers = ray.get(
-            [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
-            timeout=ROLLOUT_RAY_GET_TIMEOUT,
-        )
+        servers = self.registry.entrypoint_session_servers(active_only=True)
         if not servers or any(server is None for server in servers):
             raise RuntimeError("A fixed request entrypoint is missing")
-        states = ray.get([server.request_status.remote() for server in servers], timeout=ROLLOUT_RAY_GET_TIMEOUT)
+        async with asyncio.timeout(settings.freeze_timeout):
+            states = await asyncio.gather(
+                *(server.request_status.remote() for server in cast(tuple[Any, ...], servers))
+            )
         failures = [state for state in states if state["failures"]]
         if failures:
-            raise RuntimeError(f"Unsettled requests stop this run: {failures}")
+            raise RequestGatePoisonedError(f"Unsettled requests stop this run: {failures}")
 
     def abort_workers(self) -> None:
         """Repeat backend abort without re-entering the request barrier."""
@@ -229,15 +234,10 @@ class RolloutController:
             self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
             return
 
-        servers: list[Any] = []
+        servers = list(self.registry.entrypoint_session_servers())
         gate_error: Exception | None = None
-        entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
-        if entrypoints:
+        if servers:
             try:
-                servers = ray.get(
-                    [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
-                    timeout=settings.freeze_timeout,
-                )
                 close_refs = [server.close_requests.remote() for server in servers if server is not None]
                 if close_refs:
                     ray.get(close_refs, timeout=settings.freeze_timeout)
@@ -411,40 +411,24 @@ class RolloutController:
             raise RuntimeError(f"Backend {method} failed under request barrier")
 
     @ray.method(concurrency_group=ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE)
-    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
-        """Retire routing, then drain the original leases on every
-        SessionServer.
+    async def finish_agent_session(self, session_id: str, timeout: float) -> SettlementStatus:
+        """Retire routing, then collect every SessionServer's settlement
+        receipt.
 
-        A pending or timed-out session prevents grading and ends only the current Attempt; non-settlement errors
-        propagate immediately.
+        Expected unsettled outcomes are merged by severity; a poisoned gate or a dead actor propagates as an exception.
+        Only ``RequestGate.finish_agent_session`` may issue ``drain_timeout``: a hung router or SessionServer therefore
+        surfaces as a control-plane timeout at the caller instead of being misreported as an isolated drain.
         """
-
-        async def _finish_one(server: Any) -> ModelSettlementError | None:
-            try:
-                await server.finish_agent_session.remote(session_id, timeout)
-            except ModelSettlementError as exc:
-                return exc
-            return None
-
-        try:
-            async with asyncio.timeout(timeout) as scope:
-                self.retire_route_sessions([session_id])
-                entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
-                servers = await asyncio.gather(
-                    *(worker.actor.get_session_server.remote() for worker in entrypoints)  # type: ignore[attr-defined]
-                )
-                if not servers or any(server is None for server in servers):
-                    raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
-                # 仅收集 ModelSettlementError，非结算硬错误由 gather 立即中断上抛，避免被慢入口超时掩盖。
-                settlement_errors = [
-                    error for error in await asyncio.gather(*(_finish_one(server) for server in servers)) if error
-                ]
-                if settlement_errors:
-                    raise settlement_errors[0]
-        except TimeoutError:
-            if not scope.expired():
-                raise
-            raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
+        if self.proxy_manager is not None:
+            await self.proxy_manager.retire_sessions_async([session_id])
+        servers = self.registry.entrypoint_session_servers()
+        if not servers or any(server is None for server in servers):
+            raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
+        # 预期未决是返回值，硬故障由 gather 立即中断上抛；不再有异常搬运壳子。
+        statuses = await asyncio.gather(
+            *(server.finish_agent_session.remote(session_id, timeout) for server in cast(tuple[Any, ...], servers))
+        )
+        return merge_settlement_statuses(statuses)
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
@@ -477,16 +461,12 @@ class RolloutController:
         workers = self.registry.all_workers()
         if any(not worker.is_active() for worker in workers):
             raise RuntimeError("Every rollout worker must be active under a fixed request barrier")
-        entrypoints = [worker for worker in workers if worker.is_request_entrypoint]
-        servers = ray.get(
-            [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
-            timeout=settings.freeze_timeout,
-        )
+        servers = self.registry.entrypoint_session_servers()
         if not servers or any(server is None for server in servers):
             raise RuntimeError("Every fixed entrypoint must own a SessionServer")
         state = self._request_state
         state.epoch += 1
-        barrier = RequestBarrier(state.epoch, workers, tuple(servers))
+        barrier = RequestBarrier(state.epoch, workers, cast(tuple[Any, ...], servers))
         state.barrier = barrier
         # TODO(timeout-reconciliation): seal/drain ray.get timeouts abort the run even though the RPCs may still
         # complete, and a seal may already cover only part of the entrypoints. Record per-entrypoint stage state, keep

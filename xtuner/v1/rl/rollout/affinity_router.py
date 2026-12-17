@@ -14,6 +14,8 @@ import asyncio
 import json
 import threading
 from collections import Counter
+from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future
 from typing import Any, Coroutine
 
 import aiohttp
@@ -79,6 +81,12 @@ class SessionAffinityRouter:
         self.runner: web.AppRunner | None = None
         self.logger = get_logger()
 
+        # `session_settle` and `default` run on different OS threads; this lock serializes shutdown state with
+        # cross-thread submissions so a retire never waits on a loop that is already stopping.
+        self._state_lock = threading.Lock()
+        self._closing = False
+        # Futures of retires accepted by the router loop; finalized when the loop stops.
+        self._pending_retires: set[Future[None]] = set()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run, name="session-affinity", daemon=True)
         self._thread.start()
@@ -113,29 +121,100 @@ class SessionAffinityRouter:
     def retire_sessions(self, session_ids: list[str]) -> None:
         """Retire sessions so later requests get 410 instead of starting a
         second attempt."""
+        future = self._submit_retire(session_ids)
+        if future is None:
+            return
+        try:
+            future.result(timeout=5.0)
+        except (TimeoutError, RuntimeError, FutureCancelledError):
+            # 路由器正在关闭或已停止：不再接收新流量，退休视为已完成，绝不同步卡死整个结算线程。
+            if not self._closing and not self._loop.is_closed():
+                raise
 
-        async def update() -> None:
-            for session_id in map(str, session_ids):
-                url = self.bindings.pop(session_id, None)
-                if url is not None:
-                    self.assigned[url] -= 1
-                self.retired.add(session_id)
+    async def retire_sessions_async(self, session_ids: list[str], *, timeout: float = 5.0) -> None:
+        """Retire sessions without blocking the caller's event loop.
 
-        self._call(update())
+        Shutdown-safe: once the router starts closing, the route is already invalid and retirement returns
+        immediately instead of waiting on the stopped loop. External cancellation is never swallowed: only a
+        cancellation of the router-side future during shutdown may return normally.
+
+        Args:
+            session_ids (list[str]): Agent sessions to retire.
+            timeout (float): Maximum time to wait for the router loop to apply the update.
+        """
+        future = self._submit_retire(session_ids)
+        if future is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            # 仅“远端 future 随关停被取消且调用方未取消”可安全返回；外部取消/外层超时必须继续传播。
+            if (task is None or task.cancelling() == 0) and (self._closing or self._loop.is_closed()):
+                return
+            raise
+        except (RuntimeError, TimeoutError):
+            if self._closing or self._loop.is_closed():
+                return
+            raise
 
     def close(self) -> None:
         """Stop the HTTP listener and the dedicated event loop."""
+        with self._state_lock:
+            first_close = not self._closing
+            # 先置关闭态再停循环：并发 retire 立即感知关闭，不会排在 loop.stop() 后死等。
+            self._closing = True
+        if first_close:
+            try:
+                self._call(self._stop())
+            finally:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=60)
+        if self._thread.is_alive():
+            raise TimeoutError("Session affinity loop did not stop")
+
+    def _submit_retire(self, session_ids: list[str]) -> Future[None] | None:
+        with self._state_lock:
+            if self._closing or self._loop.is_closed():
+                return None
+            # 纯同步回调直接投递到路由器循环：不创建协程对象，避免 loop.stop() 抢先时
+            # “coroutine was never awaited” 告警和多一轮 Task 调度。
+            future: Future[None] = Future()
+            self._pending_retires.add(future)
+            try:
+                self._loop.call_soon_threadsafe(self._retire_callback, future, list(session_ids))
+            except RuntimeError:
+                self._pending_retires.discard(future)
+                if self._closing or self._loop.is_closed():
+                    return None
+                raise
+            return future
+
+    def _retire_callback(self, future: Future[None], session_ids: list[str]) -> None:
         try:
-            self._call(self._stop())
+            if not future.done():
+                for session_id in map(str, session_ids):
+                    url = self.bindings.pop(session_id, None)
+                    if url is not None:
+                        self.assigned[url] -= 1
+                    self.retired.add(session_id)
+                future.set_result(None)
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
         finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=60)
-            if self._thread.is_alive():
-                raise TimeoutError("Session affinity loop did not stop")
+            with self._state_lock:
+                self._pending_retires.discard(future)
 
     def _run(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
+        # 循环停止时尚未执行的回调不再有机会运行；统一完成其 Future，等待方立即返回而不是耗满超时。
+        with self._state_lock:
+            pending, self._pending_retires = self._pending_retires, set()
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
         self._loop.close()
 
     def _call(self, coroutine: Coroutine) -> Any:

@@ -1027,6 +1027,7 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
         worker.server_launch_spec = launch_spec
         worker.receive_abort_request = threading.Event()
         worker.server_url = "http://worker-0"
+        worker.session_server_actor = None
         worker.session_server_url = None
         worker._launch_server = MagicMock()
 
@@ -1670,10 +1671,12 @@ class TestRolloutHealthManager(unittest.TestCase):
         self.assertEqual(actor.check_health.calls, [])
 
     def test_restart_worker_group_uses_reinit(self):
+        restarted_server = SimpleNamespace(name="restarted-session-server")
         init_result = RolloutWorkerInitResult(
             rank=0,
             server_url="http://worker-0",
             session_url="http://session-0",
+            session_server=restarted_server,
         )
         actor = SimpleNamespace(
             set_skip_load_weights=_FakeAsyncRemoteMethod(None),
@@ -1710,6 +1713,8 @@ class TestRolloutHealthManager(unittest.TestCase):
         self.assertEqual(actor.check_health.calls, [()])
         self.assertEqual(actor.offload.calls, [()])
         self.assertEqual(actor.restore_skip_load_weights.calls, [()])
+        # 重启后的 SessionServer 句柄必须回写注册表，结算不再查询旧 actor。
+        self.assertEqual(registry.entrypoint_session_servers(), (restarted_server,))
 
 
 class TestPartialRolloutHandler(unittest.IsolatedAsyncioTestCase):

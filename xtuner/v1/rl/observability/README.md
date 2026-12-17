@@ -89,6 +89,7 @@ HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚�
 - 组阶段按运行与组编号计时。组检查和之后的缓冲区决定按原 SID 落盘，分段仍只计一次 Attempt。已结束的 Attempt 可从本地报告追溯后续准入。
 - worker 用标准库读取可选的 `trace_carrier`。工具停止计时写入可选 `observation` 字段与原生命令输出，三字段 `AgentReport` 继续作为核心契约。
 - 事件按 hostname/PID/writer ID 分文件、逐行刷新，不依赖 Ray 去重后的终端日志。进程崩溃可留下末行不完整，读取器会统计并跳过。
+- 第 2 层降级项（含 `fail_fast=False` 下单条会话结算的 `drain_timeout`）必须保留 `record_production_exception` 结构化记录（SID、阶段、隔离状态与异常详情；值为回执时没有原始堆栈），降级为单条 `Failure` 不丢失排障证据。
 
 创建明确返回 429 时，采样器在原 Trial 收尾后保留当前并发槽，等待 `rate_limit_backoff_s`（默认 5 秒）才允许补样，观测阶段为 `dispatch/rate_limit_backoff`。这防止失败组即时补样放大请求压力；原创建不重试，取消仍可打断等待。Retry-After 目前用于诊断，未改写该配置预算。
 

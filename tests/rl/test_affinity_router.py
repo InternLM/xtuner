@@ -9,8 +9,13 @@ Bad Tests:
 - 不 mock router 的 HTTP 处理路径。
 """
 
+import asyncio
+import gc
 import json
+import time
 import unittest
+import warnings
+from concurrent.futures import Future
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -132,6 +137,51 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
                 payload = await response.json()
         self.assertIn(payload["backend"], {"a", "b"})
         self.assertEqual(payload["path"], "/v1/models")
+
+    async def test_external_cancel_is_not_swallowed_while_closing(self):
+        # 关停态只允许“远端 future 随关停取消”安全返回；外部 task.cancel() 必须继续传播。
+        router = SessionAffinityRouter("127.0.0.1")
+        pending: Future[None] = Future()
+        router._submit_retire = lambda session_ids: pending
+        router._closing = True
+        try:
+            task = asyncio.create_task(router.retire_sessions_async(["session"]))
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            router._closing = False
+            router.close()
+
+    async def test_outer_timeout_still_fires_while_closing(self):
+        # 外层 asyncio.timeout 在关停态到期必须照常抛 TimeoutError，不能被 retire 吞掉。
+        router = SessionAffinityRouter("127.0.0.1")
+        pending: Future[None] = Future()
+        router._submit_retire = lambda session_ids: pending
+        router._closing = True
+        try:
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await router.retire_sessions_async(["session"])
+        finally:
+            router._closing = False
+            router.close()
+
+    async def test_retire_racing_loop_stop_returns_without_warning(self):
+        # loop.stop() 抢在 retire 回调之前生效时，等待方由 loop 收尾立即唤醒，且无未 await 协程告警。
+        router = SessionAffinityRouter("127.0.0.1")
+        router._loop.call_soon_threadsafe(time.sleep, 0.1)
+        router._loop.call_soon_threadsafe(router._loop.stop)
+        started = time.monotonic()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            await asyncio.wait_for(router.retire_sessions_async(["race"]), timeout=2.0)
+            gc.collect()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(any("was never awaited" in str(item.message) for item in caught))
+        self.assertFalse(router._thread.is_alive())
 
 
 if __name__ == "__main__":

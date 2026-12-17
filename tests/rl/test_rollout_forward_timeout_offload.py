@@ -67,7 +67,7 @@ class InProcessActor:
         )
 
 
-def make_controller(settings, workers, server_urls, backend_urls):
+def make_controller(settings, workers, server_urls, backend_urls, session_servers):
     controller = RolloutController.__new__(RolloutController)
     controller.config = SimpleNamespace(
         cross_weight_update_rollout=settings,
@@ -85,7 +85,7 @@ def make_controller(settings, workers, server_urls, backend_urls):
     )
     controller.registry.register_started_servers(
         init_results=tuple(
-            RolloutWorkerInitResult(rank, backend, server)
+            RolloutWorkerInitResult(rank, backend, server, session_server=session_servers[rank])
             for rank, (backend, server) in enumerate(zip(backend_urls, server_urls, strict=True))
         ),
         workers_by_rank=workers,
@@ -166,7 +166,7 @@ async def test_forward_timeout_waits_for_ordinary_offload(
         controller_module, "ray", SimpleNamespace(get=lambda refs, timeout: [ref.result(timeout) for ref in refs])
     )
     async with AsyncExitStack() as stack:
-        servers, workers, server_urls, backend_urls = [], [], [], []
+        servers, session_servers, workers, server_urls, backend_urls = [], [], [], [], []
         for rank in range(2):
             backend_app = web.Application()
             backend_app.router.add_post("/{path:.*}", handler(rank))
@@ -191,11 +191,12 @@ async def test_forward_timeout_waits_for_ordinary_offload(
             worker.api_keys = ""
             worker.endpoints = {"sleep": "sleep", "wake_up": "wakeup"}
             servers.append(server)
+            session_servers.append(worker.session_server_actor)
             workers.append(InProcessActor(worker))
             server_urls.append(server_url)
             backend_urls.append(backend_url)
 
-        controller = make_controller(settings, workers, server_urls, backend_urls)
+        controller = make_controller(settings, workers, server_urls, backend_urls, session_servers)
         client = await stack.enter_async_context(ClientSession())
 
         async def post(rank, sid, content, max_tokens=16):

@@ -269,17 +269,18 @@ def test_real_ray_rollout_otlp(cpu_ray_and_tokenizer, isolated_worker_python, tm
 
             @ray.remote(num_cpus=0, num_gpus=0, concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)
             class Controller(RolloutController):
-                def __init__(self, worker, url):
+                def __init__(self, worker, url, model_server):
                     process = RolloutServerProcess(0, (0,), (0,))
                     self.registry = RolloutWorkerRegistry(
                         rollout_topology=RolloutTopology((RolloutEngine((0,), "unused", (process,)),))
                     )
                     self.registry.register_started_servers(
-                        init_results=[RolloutWorkerInitResult(0, "external-model", url)], workers_by_rank=[worker]
+                        init_results=[RolloutWorkerInitResult(0, "external-model", url, session_server=model_server)],
+                        workers_by_rank=[worker],
                     )
                     self.proxy_manager = None
 
-            controller = Controller.remote(worker, model_url)
+            controller = Controller.remote(worker, model_url, model_server)
             loop = None
             try:
                 router.replace_backends([model_url])
