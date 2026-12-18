@@ -10,6 +10,7 @@ from xtuner.v1.data_proto.rl_data import SampleParams
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.rl.loss.distillation_loss import DistillationLossConfig
+from xtuner.v1.rl.model_utils import normalize_frozen_fsdp_cfg
 
 
 if TYPE_CHECKING:
@@ -97,9 +98,7 @@ class TrainTeacherConfig(BaseModel):
         # to force requires_grad=False and disable text/vision activation recompute
         # (FSDPConfig defaults both ratios to 1.0). Disk-resident Teachers also drop
         # cpu_offload so weights load straight to GPU.
-        from xtuner.v1.rl.model_utils import _normalize_frozen_fsdp_cfg
-
-        fsdp_cfg = _normalize_frozen_fsdp_cfg(self.fsdp_cfg)
+        fsdp_cfg = normalize_frozen_fsdp_cfg(self.fsdp_cfg)
         if self.residency == "disk" and fsdp_cfg.cpu_offload:
             fsdp_cfg = fsdp_cfg.model_copy(update={"cpu_offload": False})
         self.fsdp_cfg = fsdp_cfg

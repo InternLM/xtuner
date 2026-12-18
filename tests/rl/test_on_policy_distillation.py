@@ -13,8 +13,10 @@ Coverage map (one level per TestClass, one level per test):
   - test_rollout_teacher_scorer_config_is_projected_from_distillation_config
   - test_train_teacher_config_is_not_forwarded_to_agent_loop_manager
 - TestTrainTeacherConfig: TrainTeacherConfig FSDP constraints.
-  - test_train_teacher_config_forces_fsdp_requires_grad_false
+  - test_train_teacher_config_normalizes_frozen_fsdp_config
   - test_disk_teacher_ignores_fsdp_cpu_offload
+- TestFrozenModelFSDPConfig: frozen model builder FSDP normalization.
+  - test_build_frozen_model_entrypoints_disable_recompute_and_grad
 - TestTrainTeacherManagerLifecycle: Teacher build/prefetch/onload/drop lifecycle
   and the FP8 scale cache.
   - test_disk_teacher_is_not_built_during_manager_init
@@ -70,6 +72,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.model import Qwen3Dense4BConfig
 from xtuner.v1.model.compose.base import BaseComposeModel
+from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
     DistillationTrainerAdapter,
@@ -90,6 +93,7 @@ from xtuner.v1.rl.loss import (
     GRPOLossConfig,
     OrealLossConfig,
 )
+from xtuner.v1.rl.model_utils import build_frozen_model, build_frozen_model_shell
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling
 from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
 from xtuner.v1.rl.trainer import role_worker as role_worker_module
@@ -309,11 +313,9 @@ class TestDistillationConfigProjection(unittest.TestCase):
 class TestTrainTeacherConfig(unittest.TestCase):
     """TrainTeacherConfig 的 FSDP 冻结约束验证。"""
 
-    def test_train_teacher_config_forces_fsdp_requires_grad_false(self) -> None:
+    def test_train_teacher_config_normalizes_frozen_fsdp_config(self) -> None:
         # 行为:默认和显式 FSDPConfig 均强制关闭 requires_grad 与文本/视觉 recompute,
         # 保留显式 cpu_offload 且不原地修改调用方配置实例。
-        from xtuner.v1.rl.model_utils import _normalize_frozen_fsdp_cfg
-
         default_teacher = TrainTeacherConfig(
             name="teacher_default",
             model_path="/models/teacher",
@@ -328,12 +330,10 @@ class TestTrainTeacherConfig(unittest.TestCase):
             model_cfg=Qwen3Dense4BConfig(),
             fsdp_cfg=raw_fsdp_cfg,
         )
-        normalized = _normalize_frozen_fsdp_cfg(raw_fsdp_cfg)
 
         for cfg, expect_offload in (
             (default_teacher.fsdp_cfg, False),
             (explicit_teacher.fsdp_cfg, True),
-            (normalized, True),
         ):
             assert cfg is not None
             self.assertEqual(
@@ -341,8 +341,13 @@ class TestTrainTeacherConfig(unittest.TestCase):
                 (False, 0.0, 0.0, expect_offload),
             )
         self.assertEqual(
-            (raw_fsdp_cfg.requires_grad, raw_fsdp_cfg.recompute_ratio, raw_fsdp_cfg.vision_recompute_ratio),
-            (True, 0.5, 1.0),
+            (
+                raw_fsdp_cfg.requires_grad,
+                raw_fsdp_cfg.recompute_ratio,
+                raw_fsdp_cfg.vision_recompute_ratio,
+                raw_fsdp_cfg.cpu_offload,
+            ),
+            (True, 0.5, 1.0, True),
         )
 
     def test_disk_teacher_ignores_fsdp_cpu_offload(self) -> None:
@@ -374,6 +379,52 @@ class TestTrainTeacherConfig(unittest.TestCase):
         self.assertFalse(build.call_args.args[2].cpu_offload)
         self.assertEqual(
             build.call_args.kwargs, {"target_device": "cpu", "load_device": "cpu", "precompute_fp8_scales": True}
+        )
+
+
+class TestFrozenModelFSDPConfig(unittest.TestCase):
+    """build_frozen_model 与 build_frozen_model_shell 的 FSDP 冻结归一化验证。"""
+
+    def test_build_frozen_model_entrypoints_disable_recompute_and_grad(self) -> None:
+        # 行为:build_frozen_model 与 build_frozen_model_shell 在传给 fully_shard 前强制关闭 requires_grad 与文本/视觉 recompute,且不修改调用方配置。
+        recorded: list[FSDPConfig] = []
+
+        class _FakeModel:
+            float8_handler = None
+
+            def fully_shard(self, fsdp_cfg: FSDPConfig, *, materialize_device: Any = None) -> "_FakeModel":
+                recorded.append(fsdp_cfg)
+                return self
+
+            def from_hf(self, *, hf_path: Any, load_device: Any = None) -> None:
+                pass
+
+            def eval(self) -> "_FakeModel":
+                return self
+
+            def to_device(self, device: Any) -> None:
+                pass
+
+        class _FakeModelCfg:
+            def build(self) -> _FakeModel:
+                return _FakeModel()
+
+        raw_cfg = FSDPConfig(requires_grad=True, recompute_ratio=0.5, vision_recompute_ratio=1.0, cpu_offload=True)
+        with patch.object(model_utils_module.DEVICE_MODULE, "empty_cache", create=True):
+            build_frozen_model(_FakeModelCfg(), "/models/ref", fsdp_cfg=None, precompute_fp8_scales=False)  # type: ignore[arg-type]
+            build_frozen_model(_FakeModelCfg(), "/models/ref", fsdp_cfg=raw_cfg, precompute_fp8_scales=False)  # type: ignore[arg-type]
+            build_frozen_model_shell(_FakeModelCfg(), fsdp_cfg=None)  # type: ignore[arg-type]
+            build_frozen_model_shell(_FakeModelCfg(), fsdp_cfg=raw_cfg)  # type: ignore[arg-type]
+
+        self.assertEqual(len(recorded), 4)
+        for cfg, expect_offload in zip(recorded, (False, True, False, True)):
+            self.assertEqual(
+                (cfg.requires_grad, cfg.recompute_ratio, cfg.vision_recompute_ratio, cfg.cpu_offload),
+                (False, 0.0, 0.0, expect_offload),
+            )
+        self.assertEqual(
+            (raw_cfg.requires_grad, raw_cfg.recompute_ratio, raw_cfg.vision_recompute_ratio, raw_cfg.cpu_offload),
+            (True, 0.5, 1.0, True),
         )
 
 
@@ -2071,7 +2122,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         def fake_train_step(*, data_batches: list[Any]) -> dict[str, Any]:
             lm_ctx = data_batches[0]["loss_ctx"]["lm"]
             seen_loss_ctxs.append(lm_ctx)
-            loss, (_, extra_info) = lm_ctx.forward(hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True))
+            loss, (_, extra_info) = lm_ctx.forward(
+                hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+            )
             loss.backward()
             return {"logs_info": {"loss": loss.item()}, "extra_info": extra_info}
 
