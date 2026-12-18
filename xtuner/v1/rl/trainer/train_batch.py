@@ -573,15 +573,23 @@ def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | Non
     if not (dist.is_available() and dist.is_initialized()):
         return None
     group = sp_mesh.get_group()
-    return group if isinstance(group, dist.ProcessGroup) else None
+    if not isinstance(group, dist.ProcessGroup):
+        return None
+    # broadcast_batch 仅对 nccl 选 CUDA、其余落 CPU；HCCL 等不支持的后端一致回退各 rank ray.get。
+    backend = str(dist.get_backend(group)).lower()
+    if "hccl" in backend or (backend != "nccl" and "gloo" not in backend):
+        return None
+    return group
 
 
 def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
     """Materialize multimodal pixel-value object refs into one CPU tensor.
 
-    When ``sp_mesh`` has ``size() > 1`` and a live distributed process group,
-    only ``sp_rank == 0`` calls ``ray.get`` and broadcasts the concatenated CPU
-    tensor to the rest of the SP group via :func:`broadcast_batch`.
+    When ``sp_mesh`` has ``size() > 1`` and a supported distributed process
+    group (NCCL or Gloo), only ``sp_rank == 0`` calls ``ray.get`` and
+    broadcasts the concatenated CPU tensor to the rest of the SP group via
+    :func:`broadcast_batch`. Unsupported backends (e.g. HCCL) fall back to
+    per-rank ``ray.get``.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose pixel refs are resolved.
@@ -601,13 +609,18 @@ def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = 
         if sp_group is None:
             setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
             continue
-        # 仅 SP rank 0 从 Ray 拉取并拼接像素，其余 rank 通过 SP 广播接收。
-        local_tensor = (
-            torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
-            if dist.get_rank(sp_group) == 0
-            else None
-        )
-        resolved, _, _ = broadcast_batch(local_tensor, sp_group)
+        # 仅 SP rank 0 拉取并拼接；异常时广播错误文本（而非 tensor）唤醒 follower，防止通信死锁。
+        leader_exc: Exception | None = None
+        payload: torch.Tensor | str | None = None
+        if dist.get_rank(sp_group) == 0:
+            try:
+                payload = torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
+            except Exception as exc:
+                leader_exc = exc
+                payload = f"{type(exc).__name__}: {exc}"
+        resolved, _, _ = broadcast_batch(payload, sp_group)
+        if isinstance(resolved, str):
+            raise leader_exc or RuntimeError(f"SP rank 0 failed to resolve {name}: {resolved}")
         setattr(seq_ctx, name, resolved)
 
 

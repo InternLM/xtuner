@@ -118,27 +118,29 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
         ray.internal.free(valid_refs, local_only=False)
 
 
-def put_to_ray(data: RolloutState, *, pixel_dtype: torch.dtype | None = torch.bfloat16) -> RolloutState:
+def put_to_ray(data: RolloutState, *, media_dtype: torch.dtype | None = torch.bfloat16) -> RolloutState:
     """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object
     store.
 
-    Float32 pixel inputs are converted to a contiguous CPU ``pixel_dtype``
-    tensor before ``ray.put`` (default ``torch.bfloat16``) to halve Ray object
-    store footprint and transfer volume. Existing float16, bfloat16, or
-    non-float payloads are stored unchanged.
+    When ``media_dtype`` is set (default ``torch.bfloat16``, matching SFT's
+    ``glm53_vl_sft_collator``), floating-point pixel payloads are stored as
+    contiguous CPU tensors in ``media_dtype`` before ``ray.put`` to halve Ray
+    object store footprint and transfer volume. Non-floating payloads or calls
+    with ``media_dtype=None`` are stored unchanged.
     """
-    if data.mm_info is not None:
-        for name in MM_PIXEL_FIELDS:
-            value = data.mm_info.get(name, None)
-            if value is not None and not isinstance(value, ray.ObjectRef):
-                if pixel_dtype is not None:
-                    if isinstance(value, torch.Tensor) and value.dtype == torch.float32:
-                        value = value.detach().to(device="cpu", dtype=pixel_dtype).contiguous()
-                    elif isinstance(value, np.ndarray) and value.dtype == np.float32:
-                        if not value.flags.writeable:
-                            value = value.copy()
-                        value = torch.as_tensor(value).to(dtype=pixel_dtype).contiguous()
-                data.mm_info[name] = ray.put(value)
+    if data.mm_info is None:
+        return data
+    for name in MM_PIXEL_FIELDS:
+        value = data.mm_info.get(name, None)
+        if value is not None and not isinstance(value, ray.ObjectRef):
+            if media_dtype is not None:
+                if isinstance(value, torch.Tensor) and value.is_floating_point():
+                    value = value.detach().to(device="cpu", dtype=media_dtype).contiguous()
+                elif isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating):
+                    if not value.flags.writeable or any(stride < 0 for stride in value.strides):
+                        value = value.copy()
+                    value = torch.from_numpy(value).to(dtype=media_dtype).contiguous()
+            data.mm_info[name] = ray.put(value)
     return data
 
 

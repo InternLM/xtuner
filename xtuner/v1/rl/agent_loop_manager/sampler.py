@@ -32,6 +32,11 @@ class SamplerConfig(BaseModel):
             that yields ``RolloutState`` prompts.
         prompt_repeat_k (int): Number of rollout samples to create for each
             prompt. This is commonly the GRPO group size. Defaults to 1.
+        media_dtype (torch.dtype | None): Transport dtype applied to
+            floating-point image/video pixel payloads before ``ray.put``,
+            matching SFT's ``glm53_vl_sft_collator``. Defaults to
+            ``torch.bfloat16``; set ``torch.float32`` (or ``None``) when
+            training a vision tower in fp32, or ``torch.float16`` for fp16.
 
     **Examples:**
 
@@ -46,6 +51,7 @@ class SamplerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     dataloader_cfg: DataloaderConfig
     prompt_repeat_k: int = Field(default=1, ge=1)
+    media_dtype: torch.dtype | None = torch.bfloat16
 
     def build(
         self, tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast | str, replay_buffer: ReplayBuffer
@@ -57,7 +63,12 @@ class SamplerConfig(BaseModel):
         dataloader = self.dataloader_cfg.build(
             tokenizer=tokenizer_obj, dp_mesh=None, global_batch_size=1, micro_batch_size=1, seed=1
         )
-        return Sampler(dataloader=dataloader, prompt_repeat_k=self.prompt_repeat_k, replay_buffer=replay_buffer)
+        return Sampler(
+            dataloader=dataloader,
+            prompt_repeat_k=self.prompt_repeat_k,
+            replay_buffer=replay_buffer,
+            media_dtype=self.media_dtype,
+        )
 
 
 def _clone_rollout_state(data: RolloutState) -> RolloutState:
@@ -73,11 +84,18 @@ def _clone_rollout_state(data: RolloutState) -> RolloutState:
 
 
 class _DatasetSampler:
-    def __init__(self, dataloader: Dataloader, prompt_repeat_k: int):
+    def __init__(
+        self,
+        dataloader: Dataloader,
+        prompt_repeat_k: int,
+        *,
+        media_dtype: torch.dtype | None = torch.bfloat16,
+    ):
         self.dataloader = dataloader
         self.dataloader_iter: Optional[Iterator] = None
         self.cur_epoch = 0
         self.prompt_repeat_k = prompt_repeat_k
+        self.media_dtype = media_dtype
         self._consumed_samples: int = 0
         self._resume_epoch_ready = False
 
@@ -90,14 +108,14 @@ class _DatasetSampler:
         assert self.dataloader_iter is not None
         try:
             data = cast(RolloutState, next(self.dataloader_iter)[0])
-            data = put_to_ray(data)
+            data = put_to_ray(data, media_dtype=self.media_dtype)
 
         except StopIteration:
             self.cur_epoch += 1
             self.dataloader.set_epoch(self.cur_epoch)
             self.dataloader_iter = iter(self.dataloader)
             data = cast(RolloutState, next(self.dataloader_iter)[0])
-            data = put_to_ray(data)
+            data = put_to_ray(data, media_dtype=self.media_dtype)
 
         self._resume_epoch_ready = False
         group_id = self._consumed_samples
@@ -127,8 +145,10 @@ class Sampler(_DatasetSampler):
         dataloader: Dataloader,
         prompt_repeat_k: int,
         replay_buffer: ReplayBuffer,
+        *,
+        media_dtype: torch.dtype | None = torch.bfloat16,
     ):
-        super().__init__(dataloader, prompt_repeat_k)
+        super().__init__(dataloader, prompt_repeat_k, media_dtype=media_dtype)
         self.replay_buffer = replay_buffer
 
     async def sample(self, task_name: str, group_status: list[Status] | None = None) -> list[RolloutState]:
