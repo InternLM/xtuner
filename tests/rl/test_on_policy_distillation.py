@@ -2122,9 +2122,7 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         def fake_train_step(*, data_batches: list[Any]) -> dict[str, Any]:
             lm_ctx = data_batches[0]["loss_ctx"]["lm"]
             seen_loss_ctxs.append(lm_ctx)
-            loss, (_, extra_info) = lm_ctx.forward(
-                hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True)
-            )
+            loss, (_, extra_info) = lm_ctx.forward(hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True))
             loss.backward()
             return {"logs_info": {"loss": loss.item()}, "extra_info": extra_info}
 
