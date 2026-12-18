@@ -450,14 +450,15 @@ class TrainingController:
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
-        dp_size = len(self.workers) // data_replicate_size
-        if worker_cfg.pack_strategy == "lpt" and dp_size > 1:
-            group_ids = self.distillation.train_teacher_indices(rollout_items)
-            mm_patches = [count_mm_patches(state.mm_info) for state in rollout_items]
+        if (
+            worker_cfg.pack_strategy == "lpt"
+            and data_packer.dp_size > 1
+            and not (worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample")
+        ):
             return data_packer.plan(
                 lengths,
-                group_ids=group_ids,
-                aux_loads=mm_patches if any(mm_patches) else None,
+                group_ids=self.distillation.train_teacher_indices(rollout_items),
+                aux_loads=[count_mm_patches(state.mm_info) for state in rollout_items],
             )
         return data_packer.plan(lengths)
 
