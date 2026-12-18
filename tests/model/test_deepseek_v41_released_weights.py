@@ -393,9 +393,14 @@ class _Audit:
             original_post = layer.dispatcher.combine_postprocess
 
             def gate_forward(
-                self_gate, hidden_states, rollout_routed_experts=None, _index=index, _original=original_gate
+                self_gate,
+                hidden_states,
+                rollout_routed_experts=None,
+                image_mask=None,
+                _index=index,
+                _original=original_gate,
             ):
-                result = _original(hidden_states, rollout_routed_experts)
+                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask)
                 self.gate[_index] = (hidden_states, result)
                 return result
 
@@ -882,8 +887,8 @@ class _Comparison:
     def _xtuner_gate(self, layer):
         original = self._gate_forwards[layer]
 
-        def forward(gate, hidden_states, rollout_routed_experts=None):
-            result = original(hidden_states, rollout_routed_experts)
+        def forward(gate, hidden_states, rollout_routed_experts=None, image_mask=None):
+            result = original(hidden_states, rollout_routed_experts, image_mask=image_mask)
             self.selected["xtuner"].append((result["topk_ids"].clone(), result["topk_weights"].clone()))
             return result
 

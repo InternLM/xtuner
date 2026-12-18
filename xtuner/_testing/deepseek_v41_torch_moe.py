@@ -163,9 +163,14 @@ def routed_expert_records(model: torch.nn.Module) -> Iterator[dict[int, list]]:
             original_gate, original_post = layer.gate.forward, layer.dispatcher.combine_postprocess
 
             def gate_forward(
-                self_gate, hidden_states, rollout_routed_experts=None, _index=index, _original=original_gate
+                self_gate,
+                hidden_states,
+                rollout_routed_experts=None,
+                image_mask=None,
+                _index=index,
+                _original=original_gate,
             ):
-                result = _original(hidden_states, rollout_routed_experts)
+                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask)
                 records[_index] = [hidden_states, result, None]
                 return result
 

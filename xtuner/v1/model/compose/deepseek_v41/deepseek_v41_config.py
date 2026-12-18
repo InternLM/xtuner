@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Configs of the DeepSeek-V4.1 vision tower and aligner.
+"""Configs of the DeepSeek-V4.1 vision side: the vision tower, the aligner and
+the whole vision-language model.
 
 The release has no transformers implementation, so the fields are read from the checkpoint's
 ``config.json`` directly and keep the names of its ``vision_config``. The sizing fields of the same
@@ -15,6 +16,8 @@ from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
 
 from xtuner.v1.model.base import XTunerBaseModelConfig
+from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config
 
 
 class DeepseekV41VisionConfig(XTunerBaseModelConfig):
@@ -30,6 +33,9 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
         rms_norm_eps (float): Epsilon of the RMSNorms.
         attn_impl (str): Attention implementation of the blocks.
         fully_shard (bool): Shard the tower with FSDP in ``fully_shard``.
+        shard_images_over_sequence_parallel (bool): Under sequence parallelism every rank of a group
+            encodes one run of the images of a row and the ranks exchange what they made; off, every
+            rank encodes all the images of the row.
     """
 
     model_config = ConfigDict(title="DeepSeek-V4.1 vision config for xtuner", extra="forbid")
@@ -43,6 +49,7 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
     rms_norm_eps: float = 1e-6
     attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "flash_attention"
     fully_shard: bool = True
+    shard_images_over_sequence_parallel: bool = True
 
     @model_validator(mode="after")
     def _check_dimensions(self) -> Self:
@@ -144,6 +151,58 @@ class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
             downsample_ratio=config["vision_config"]["downsample_ratio"],
             out_hidden_size=config["text_config"]["hidden_size"],
         )
+
+
+class DeepseekV41BaseConfig(BaseComposeConfig):
+    """DeepSeek-V4.1-Flash with its vision side.
+
+    Args:
+        vision_config (DeepseekV41VisionConfig): The vision tower.
+        projector_config (DeepseekV41AlignerConfig): The aligner, which also carries the learned
+            embeddings of the delimiters of an image span.
+        text_config (DeepseekV41Config): The text backbone. ``build`` turns its ``vision_enabled``
+            on, so that the backbone reads the image spans of ``mm_token_type_ids``.
+        freeze_vision (bool): Leave the vision tower out of training.
+        freeze_projector (bool): Leave the aligner out of training.
+        freeze_language (bool): Leave the text backbone out of training.
+        image_token_id (int): Token every position of an image span carries. The collator of the
+            vision-language data checks it against the patch grids of a pack.
+    """
+
+    model_config = ConfigDict(title="DeepSeek-V4.1 VL config for xtuner", extra="forbid")
+
+    vision_config: DeepseekV41VisionConfig = DeepseekV41VisionConfig()
+    projector_config: DeepseekV41AlignerConfig = DeepseekV41AlignerConfig()
+    text_config: DeepseekV41Config = DeepseekV41Config(vision_enabled=True)
+    image_token_id: int = 129264
+
+    def build(self):
+        from .modeling_deepseek_v41 import DeepseekV41ForConditionalGeneration
+
+        # This model reads images whatever its text config says.
+        config = self.model_copy(update={"text_config": self.text_config.model_copy(update={"vision_enabled": True})})
+        return DeepseekV41ForConditionalGeneration(config)
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the ``config.json`` of a DeepSeek-V4.1 checkpoint.
+
+        Args:
+            hf_path (str | Path): Directory of the checkpoint.
+
+        Returns:
+            Self: The config of the checkpoint's vision tower, aligner and text backbone.
+        """
+        return cls(
+            vision_config=DeepseekV41VisionConfig.from_hf(hf_path),
+            projector_config=DeepseekV41AlignerConfig.from_hf(hf_path),
+            text_config=DeepseekV41Config.from_hf(hf_path).model_copy(update={"vision_enabled": True}),
+            image_token_id=_checkpoint_config(hf_path)["image_token_id"],
+        )
+
+    @property
+    def hf_config(self):
+        return None
 
 
 def _checkpoint_config(hf_path: str | Path) -> dict:
