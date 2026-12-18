@@ -1764,7 +1764,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
     def test_kda_fla_sp_floor_runtime_and_guards(self) -> None:
         # 行为:KDA FLA SP 下界按 ceil(pack_max_length/sp_size) >= conv_kernel_size-1 统一判定
-        # (SP=16,k=4 时 32 拒/47 过),inactive Teacher 不拦截当前 batch,直接传短包给 grouped fail-fast。
+        # (SP=16,k=4 时 32 拒/47 过),inactive Teacher 不拦截当前 batch,grouped 入口对本地无包但全局 active 的 Teacher 同步 fail-fast。
         from xtuner.v1.data_proto.sequence_context import SequenceContext
         from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
         from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
@@ -1797,15 +1797,16 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         t_names = ["fla_k4", "fla_k17_inactive", "ulysses_k4"]
         src_map = {"fla": "fla_k4", "inactive": "fla_k17_inactive", "uly": "ulysses_k4"}
 
-        with self.assertRaisesRegex(ValueError, "requires local SP length >= 3"):
-            manager.compute_teacher_outputs_for_batch(
-                batch=self._make_distill_batch(token_specs, t_names, src_map, 32),
-                pack_indices=[[0, 1, 2]],
-                loss_ctx_by_pack={},
-                build_loss_ctx=lambda _fp: self._make_loss_ctx_stub(2),
-                sp_mesh=sp_mesh,
-                pack_max_length=32,
-            )
+        with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 1], sp_size=sp_size):
+            with self.assertRaisesRegex(ValueError, "requires local SP length >= 3"):
+                manager.compute_teacher_outputs_for_batch(
+                    batch=self._make_distill_batch(token_specs, t_names, src_map, 32),
+                    pack_indices=[[0, 1, 2]],
+                    loss_ctx_by_pack={},
+                    build_loss_ctx=lambda _fp: self._make_loss_ctx_stub(2),
+                    sp_mesh=sp_mesh,
+                    pack_max_length=32,
+                )
         with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 1], sp_size=sp_size):
             manager.compute_teacher_outputs_for_batch(
                 batch=self._make_distill_batch(token_specs, t_names, src_map, 47),
@@ -1817,7 +1818,8 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             )
         self.assertEqual(seen, {"fla_k4": [(3, 3)], "fla_k17_inactive": [], "ulysses_k4": [(1, 1)]})
 
-        # Direct compute_teacher_outputs_grouped guard: short eager pack (32) fails fast, 33 -> shard 3 passes.
+        # Direct compute_teacher_outputs_grouped guard: empty local packs on a globally active Teacher
+        # fail fast synchronously before onload/forward; valid eager pack (33 -> shard 3) passes.
         def eager_pack(length: int) -> TrainTeacherPack:
             ids = torch.arange(length, dtype=torch.long).unsqueeze(0)
             return TrainTeacherPack(
@@ -1827,15 +1829,21 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 sample_lengths=(length,),
             )
 
-        with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 0], sp_size=sp_size):
-            with self.assertRaisesRegex(ValueError, "shorter than required_length=48"):
+        empty_loss_ctx = self._make_loss_ctx_stub(2)
+        with (
+            self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 0], sp_size=sp_size),
+            patch.object(manager, "_teacher_on_device") as mock_onload,
+        ):
+            with self.assertRaisesRegex(ValueError, "requires local SP length >= 3"):
                 manager.compute_teacher_outputs_grouped(
-                    teacher_packs={0: [eager_pack(32)]},
-                    loss_ctx_by_pack={(0,): self._make_loss_ctx_stub(4)},
-                    sample_locations={0: ((0,), 0, 32)},
+                    teacher_packs={0: []},
+                    loss_ctx_by_pack={(0,): empty_loss_ctx},
+                    sample_locations={},
                     sp_mesh=sp_mesh,
-                    pack_max_length=64,
+                    pack_max_length=32,
                 )
+        mock_onload.assert_not_called()
+        self.assertIsNone(empty_loss_ctx.loss_kwargs.teacher_logprobs)
         self.assertEqual(seen["fla_k4"], [(3, 3)])
         with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 0], sp_size=sp_size):
             manager.compute_teacher_outputs_grouped(
@@ -2367,7 +2375,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         def fake_train_step(*, data_batches: list[Any]) -> dict[str, Any]:
             lm_ctx = data_batches[0]["loss_ctx"]["lm"]
             seen_loss_ctxs.append(lm_ctx)
-            loss, (_, extra_info) = lm_ctx.forward(hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True))
+            loss, (_, extra_info) = lm_ctx.forward(
+                hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+            )
             loss.backward()
             return {"logs_info": {"loss": loss.item()}, "extra_info": extra_info}
 

@@ -52,13 +52,6 @@ _MIN_DUMMY_LENGTH = 128
 _DUMMY_TOKENS_PER_SP_RANK = 8
 
 
-def _dummy_pack_length(sp_size: int, required_length: int, pack_max_length: int | None) -> int:
-    dummy_length = max(required_length, sp_size * _DUMMY_TOKENS_PER_SP_RANK, _MIN_DUMMY_LENGTH)
-    if pack_max_length is not None:
-        dummy_length = min(dummy_length, pack_max_length)
-    return dummy_length
-
-
 def _registered_process_groups() -> tuple[Any, ...]:
     """Return PyTorch's registered process groups behind one guarded private
     seam."""
@@ -172,30 +165,40 @@ class TrainTeacherManager:
         """Return the number of configured training Teachers."""
         return len(self._teacher_configs)
 
-    def _teacher_text_cfg(self, teacher_index: int) -> Any:
+    def _resolve_teacher_pack_length(
+        self,
+        teacher_index: int,
+        *,
+        real_len: int | None,
+        sp_mesh: Any,
+        pack_max_length: int | None,
+    ) -> int | None:
         model_cfg = self._teacher_configs[teacher_index].model_cfg
-        return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
-
-    def _teacher_requires_fixed_pack_length(self, teacher_index: int) -> bool:
-        return getattr(self._teacher_text_cfg(teacher_index), "dispatcher", None) == "agrs"
-
-    def _required_sp_length(self, teacher_index: int, sp_mesh: Any, pack_max_length: int | None) -> int:
+        text_cfg = model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
         sp_size = sp_mesh.size() if sp_mesh is not None and sp_mesh.size() > 1 else 1
-        if sp_size == 1:
-            return 1
-        linear_attn = getattr(self._teacher_text_cfg(teacher_index), "linear_attention", None)
-        min_local_len = getattr(linear_attn, "min_sp_local_length", 1)
-        if type(min_local_len) is not int or min_local_len < 1:
-            raise ValueError(
-                f"Teacher {self._teacher_names[teacher_index]!r} has invalid min_sp_local_length={min_local_len!r}."
-            )
-        if pack_max_length is not None and math.ceil(pack_max_length / sp_size) < min_local_len:
-            raise ValueError(
-                f"Teacher {self._teacher_names[teacher_index]!r} requires local SP length >= {min_local_len} "
-                f"(sp_size={sp_size}), but pack_max_length={pack_max_length} yields "
-                f"{math.ceil(pack_max_length / sp_size)}."
-            )
-        return sp_size * min_local_len
+        required_length = 1
+        if sp_size > 1:
+            linear_attn = getattr(text_cfg, "linear_attention", None)
+            min_local_len = getattr(linear_attn, "min_sp_local_length", 1)
+            if type(min_local_len) is not int or min_local_len < 1:
+                raise ValueError(
+                    f"Teacher {self._teacher_names[teacher_index]!r} has invalid min_sp_local_length={min_local_len!r}."
+                )
+            if pack_max_length is not None and math.ceil(pack_max_length / sp_size) < min_local_len:
+                raise ValueError(
+                    f"Teacher {self._teacher_names[teacher_index]!r} requires local SP length >= {min_local_len} "
+                    f"(sp_size={sp_size}), but pack_max_length={pack_max_length} yields "
+                    f"{math.ceil(pack_max_length / sp_size)}."
+                )
+            required_length = sp_size * min_local_len
+        if getattr(text_cfg, "dispatcher", None) == "agrs":
+            return None if real_len is not None else (pack_max_length or required_length)
+        base_length = (
+            max(real_len, required_length)
+            if real_len is not None
+            else max(required_length, sp_size * _DUMMY_TOKENS_PER_SP_RANK, _MIN_DUMMY_LENGTH)
+        )
+        return min(base_length, pack_max_length) if pack_max_length is not None else base_length
 
     def _build_disk_teacher(self, teacher_index: int, device: torch.device | str) -> FrozenModel:
         teacher_config = self._teacher_configs[teacher_index]
@@ -353,16 +356,15 @@ class TrainTeacherManager:
         def _materialize_teacher_pack(
             chunk_indices: tuple[int, ...],
             *,
-            required_length: int,
-            use_fixed_pack_length: bool,
+            teacher_index: int,
         ) -> TrainTeacherPack:
-            if use_fixed_pack_length:
-                pad_to: int | None = None
-            else:
-                real_len = sum(sample_lengths[i] for i in chunk_indices)
-                pad_to = max(real_len, required_length)
-                if pack_max_length is not None:
-                    pad_to = min(pad_to, pack_max_length)
+            real_len = sum(sample_lengths[i] for i in chunk_indices)
+            pad_to = self._resolve_teacher_pack_length(
+                teacher_index,
+                real_len=real_len,
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
             full_pack = batch.materialize(chunk_indices, pad_to=pad_to)
             data = full_pack.full_data
             return TrainTeacherPack(
@@ -375,11 +377,6 @@ class TrainTeacherManager:
         teacher_packs: dict[int, list[Callable[[], TrainTeacherPack]]] = {}
         for teacher_index in range(self.teacher_count):
             indices = teacher_sample_indices.get(teacher_index, [])
-            if not indices:
-                teacher_packs[teacher_index] = []
-                continue
-            required_length = self._required_sp_length(teacher_index, sp_mesh, pack_max_length)
-            use_fixed_pack_length = self._teacher_requires_fixed_pack_length(teacher_index)
             lengths = [sample_lengths[index] for index in indices]
             logical_chunks = get_lpt_pack_infos(
                 indices,
@@ -389,12 +386,7 @@ class TrainTeacherManager:
                 dp_size=1,
             )
             teacher_packs[teacher_index] = [
-                partial(
-                    _materialize_teacher_pack,
-                    tuple(chunk_indices),
-                    required_length=required_length,
-                    use_fixed_pack_length=use_fixed_pack_length,
-                )
+                partial(_materialize_teacher_pack, tuple(chunk_indices), teacher_index=teacher_index)
                 for chunk_indices in logical_chunks
                 if chunk_indices
             ]
@@ -477,6 +469,17 @@ class TrainTeacherManager:
                 active_teacher_indices.append(teacher_index)
                 active_pack_counts[teacher_index] = global_pack_count
 
+        active_dummy_lengths: dict[int, int] = {}
+        for teacher_index in active_teacher_indices:
+            dummy_length = self._resolve_teacher_pack_length(
+                teacher_index,
+                real_len=None,
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
+            assert dummy_length is not None
+            active_dummy_lengths[teacher_index] = dummy_length
+
         timings = TrainTeacherTimings()
         try:
             if (
@@ -498,8 +501,6 @@ class TrainTeacherManager:
                 teacher_local_packs = teacher_packs.get(teacher_index, [])
                 num_local_packs = active_pack_counts[teacher_index]
                 is_composed = self._teacher_is_composed[teacher_index]
-                required_length = self._required_sp_length(teacher_index, sp_mesh, pack_max_length)
-                use_fixed_pack_length = self._teacher_requires_fixed_pack_length(teacher_index)
                 teacher: FrozenModel | None = None
                 try:
                     with self._teacher_on_device(
@@ -522,9 +523,7 @@ class TrainTeacherManager:
                                 uses_topk=uses_topk,
                                 sp_mesh=sp_mesh,
                                 sp_enabled=sp_enabled,
-                                pack_max_length=pack_max_length,
-                                required_length=required_length,
-                                use_fixed_pack_length=use_fixed_pack_length,
+                                dummy_length=active_dummy_lengths[teacher_index],
                                 output_buffers=output_buffers,
                                 sample_locations=sample_locations,
                             )
@@ -576,11 +575,9 @@ class TrainTeacherManager:
         uses_topk: bool,
         sp_mesh: Any,
         sp_enabled: bool,
-        pack_max_length: int | None,
+        dummy_length: int,
         output_buffers: dict[tuple[int, ...], dict[str, torch.Tensor | None]],
         sample_locations: dict[int, tuple[tuple[int, ...], int, int]],
-        required_length: int = 1,
-        use_fixed_pack_length: bool = False,
     ) -> None:
         from xtuner.v1.rl.trainer.train_batch import resolve_mm_inputs
 
@@ -612,21 +609,9 @@ class TrainTeacherManager:
                 resolve_mm_inputs(seq_ctx)
             seq_ctx = seq_ctx.to(DEVICE)
             if sp_enabled:
-                sp_size = sp_mesh.size()
-                padded_global_len = ((global_length + sp_size - 1) // sp_size) * sp_size
-                if padded_global_len < required_length:
-                    raise ValueError(
-                        f"Teacher {teacher_name!r} pack length {global_length} (SP-aligned {padded_global_len}) "
-                        f"is shorter than required_length={required_length}."
-                    )
                 seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
             shifted_labels = local_pack.shifted_labels
         else:
-            if use_fixed_pack_length:
-                dummy_length = pack_max_length or 1
-            else:
-                sp_size = sp_mesh.size() if sp_enabled else 1
-                dummy_length = _dummy_pack_length(sp_size, required_length, pack_max_length)
             dummy_input_ids = cast(
                 torch.LongTensor,
                 torch.zeros((1, dummy_length), dtype=torch.long, device=DEVICE),
