@@ -74,6 +74,67 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
+def _is_array_like(value: Any) -> bool:
+    return isinstance(value, np.ndarray) or (
+        hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy")
+    )
+
+
+def _to_cpu_numpy(value: Any) -> np.ndarray:
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+        return np.asarray(value.detach().cpu().numpy())
+    return np.asarray(value)
+
+
+def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
+    """Count visual patches from ``mm_info`` metadata without resolving pixel
+    payloads.
+
+    Sums ``T * H * W`` across ``image_grid_thw`` and ``video_grid_thw`` when any
+    non-empty grid is present, otherwise falls back to ``num_img_tokens``.
+    Negative fallback totals are clamped to zero.
+    """
+    if not mm_info:
+        return 0
+    patches = 0
+    has_grid = False
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is None:
+            continue
+        arr = _to_cpu_numpy(grid)
+        if arr.size == 0:
+            continue
+        if arr.ndim == 0 or arr.shape[-1] != 3:
+            raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
+        arr_i64 = arr.astype(np.int64, copy=False)
+        if np.any(arr_i64 < 0):
+            raise ValueError(f"{key} dimensions must be non-negative")
+        has_grid = True
+        patches += int(arr_i64.prod(axis=-1, dtype=np.int64).sum())
+    if has_grid:
+        return max(0, patches)
+
+    num_img_tokens = mm_info.get("num_img_tokens")
+    if num_img_tokens is None:
+        return 0
+    total = 0
+    stack: list[Any] = [num_img_tokens]
+    while stack:
+        item = stack.pop()
+        if item is None:
+            continue
+        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            total += int(item)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif _is_array_like(item):
+            arr = _to_cpu_numpy(item)
+            if arr.size > 0:
+                total += int(arr.astype(np.int64, copy=False).sum())
+    return max(0, total)
+
+
 class RolloutFunctionCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
