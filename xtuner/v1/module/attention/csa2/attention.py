@@ -14,6 +14,7 @@ from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer
 from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
 from xtuner.v1.module.attention.csa2.sequence import initial_state
+from xtuner.v1.module.attention.csa2.sequence_parallel import gather_stretch
 from xtuner.v1.module.attention.csa2.sparse import plan_sparse_slots, sparse_attention
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
@@ -145,7 +146,10 @@ class CSA2Attention(nn.Module):
 
         Returns:
             dict[str, Any]: ``projected_output`` of shape ``[batch, sequence, hidden_size]`` with
-            padded queries zeroed, and ``csa2_state``, the state the following layers consume.
+            padded queries zeroed, and ``csa2_state``, the state the following layers consume. Under
+            sequence parallelism ``hidden_states`` is the rank's stretch of the row, the state carries
+            the whole row's validity and the maps of the stretches, and the window K/V is gathered
+            over the ranks; the main KV is the same on every rank.
         """
         batch, sequence, _ = hidden_states.shape
         if csa2_state is None:
@@ -156,7 +160,11 @@ class CSA2Attention(nn.Module):
         seq_ids = csa2_state.seq_ids
         offsets = csa2_state.doc_offsets
         assert token_valid is not None and seq_ids is not None and offsets is not None
-        positions = torch.arange(sequence, device=hidden_states.device)
+        # Under sequence parallelism the rank holds a stretch of the row: its queries are the tokens
+        # of the stretch, at their positions on the row, and the K/V they attend to is the row's.
+        shard = csa2_state.shard
+        parallel = shard is not None and shard.sp_mesh.size() > 1
+        positions = torch.arange(sequence, device=hidden_states.device) + csa2_state.query_start
         position_ids = seq_ctx.position_ids
         assert position_ids is not None, "DeepSeek-V4.1 attention requires position_ids"
         angles = rope_angles(
@@ -168,21 +176,43 @@ class CSA2Attention(nn.Module):
         window_kv = quantize_cache(
             apply_tail_rope(self.kv_norm(self.wkv(hidden_states)), angles), format="fp8", block_size=32
         )
+        if parallel:
+            assert shard is not None
+            window_kv = gather_stretch(window_kv, shard)
         kv = window_kv
         if self.compress_ratio:
             # Tokens of an incomplete trailing group keep their window slot but get no main-KV slot.
-            main_width = sequence // self.compress_ratio
+            row_length = window_kv.shape[1]
+            main_width = row_length // self.compress_ratio
             # The main KV rotates at the first token of every compression group.
+            row_position_ids: torch.Tensor = position_ids
+            if parallel:
+                assert shard is not None
+                row_position_ids = gather_stretch(position_ids, shard)
             compressed_angles = rope_angles(
-                position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
+                row_position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
                 dim=self.config.qk_rope_head_dim,
                 theta=self.rope_theta,
                 scaling=self.rope_scaling,
             )
             latent = None
             if self.compressor is not None:
-                latent = self.compressor(hidden_states)
-                complete_groups = token_valid[:, : main_width * self.compress_ratio]
+                if parallel:
+                    # The projections are per token and stay local; the pooling sees the whole row on
+                    # every rank and gives every rank the same main KV.
+                    assert shard is not None
+                    values, scores = self.compressor.project(hidden_states)
+                    latent = self.compressor.pool(
+                        gather_stretch(values, shard),
+                        gather_stretch(scores, shard) if scores is not None else None,
+                        length=main_width * self.compress_ratio,
+                        dtype=hidden_states.dtype,
+                    )
+                else:
+                    latent = self.compressor(hidden_states)
+                row_valid = csa2_state.row_token_valid if parallel else token_valid
+                assert row_valid is not None
+                complete_groups = row_valid[:, : main_width * self.compress_ratio]
                 complete_groups = complete_groups.unflatten(1, (main_width, self.compress_ratio)).all(dim=-1)
                 csa2_state = replace(
                     csa2_state,
@@ -207,6 +237,7 @@ class CSA2Attention(nn.Module):
                     state=csa2_state,
                     positions=positions,
                     offsets=offsets,
+                    query_start=csa2_state.query_start,
                 )
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
@@ -217,10 +248,12 @@ class CSA2Attention(nn.Module):
             position_ids=position_ids,
             positions=positions,
             window_size=self.window_size,
-            window_length=sequence,
+            window_length=window_kv.shape[1],
             kv_length=kv.shape[1],
-            main_width=kv.shape[1] - sequence,
+            main_width=kv.shape[1] - window_kv.shape[1],
             topk_indices=csa2_state.topk_indices,
+            kv_token_valid=csa2_state.row_token_valid,
+            kv_seq_ids=csa2_state.row_seq_ids,
         )
         attended, log_sum = sparse_attention(
             query,
