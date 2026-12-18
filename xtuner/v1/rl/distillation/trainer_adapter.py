@@ -51,7 +51,10 @@ class DistillationTrainerAdapter:
         data_source = state.extra_fields.get("origin_data_source")
         if not isinstance(data_source, str):
             raise ValueError(f"Missing origin_data_source for rollout_id={state.rollout_id}")
-        return self._config.teacher_index_by_data_source[data_source]
+        teacher_index = self._config.teacher_index_by_data_source.get(data_source)
+        if teacher_index is None:
+            raise KeyError(f"Unknown origin_data_source={data_source!r} for rollout_id={state.rollout_id}")
+        return teacher_index
 
     def train_teacher_indices(self, states: Sequence[RolloutState]) -> list[int] | None:
         """Return per-sample training Teacher indices when multiple train

@@ -278,17 +278,21 @@ class RLDataPacker:
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
         self.split_size = 1024
-        strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
+        self._non_lpt_impls: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
             "greedy": self._greedy_pack,
             "balance": self._balance_pack,
             "native": self._native_pack,
-            "lpt": self._lpt_pack,
         }
-        if pack_strategy not in strategy_map:
+        if pack_strategy != "lpt" and pack_strategy not in self._non_lpt_impls:
             raise ValueError(f"Unknown packing strategy: {pack_strategy}")
         self.pack_strategy = pack_strategy
-        self._impl = strategy_map[pack_strategy]
+
+    @property
+    def supports_load_balance(self) -> bool:
+        """Whether this packer consumes ``group_ids`` / ``aux_loads`` for
+        cross-DP load balancing."""
+        return self.pack_strategy == "lpt" and self.dp_size > 1
 
     def pack(
         self,
@@ -342,7 +346,7 @@ class RLDataPacker:
                 aux_loads=aux_loads,
             )
         else:
-            packed_data_indices = self._impl(data_indices, data_lengths)
+            packed_data_indices = self._non_lpt_impls[self.pack_strategy](data_indices, data_lengths)
         padding_tokens = self._count_padding_tokens(packed_data_indices, data_lengths)
         return packed_data_indices, padding_tokens
 
@@ -530,13 +534,47 @@ class RLDataPacker:
         )
         has_multi_group = group_ids is not None and len(set(group_ids)) > 1
         has_aux_loads = aux_loads is not None and any(load > 0 for load in aux_loads)
+        loads = aux_loads if aux_loads is not None else [0] * len(data_lengths)
+
+        def pack_load_key(pack: PackIndices) -> tuple[int, int]:
+            return (sum(loads[index] for index in pack), sum(data_lengths[index] for index in pack))
 
         def run_global_lpt() -> list[PackIndices]:
             return get_lpt_pack_infos(
                 data_indices, num_tokens, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
             )
 
-        def schedule_baseline_packs(packs: list[PackIndices]) -> PackedDataIndices:
+        # 1. Multi-group heuristic: assign per-group samples across DP ranks and pack each rank
+        # locally with LPT; keep it whenever it fits within global LPT's Student pack budget.
+        global_packs: list[PackIndices] | None = None
+        if self.dp_size > 1 and has_multi_group:
+            assert group_ids is not None
+            dp_samples = self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, loads)
+            per_dp = [
+                get_lpt_pack_infos(
+                    samples,
+                    [data_lengths[index] for index in samples],
+                    self.pack_max_length,
+                    max(
+                        self.optimizer_steps,
+                        math.ceil(sum(data_lengths[index] for index in samples) / self.pack_max_length),
+                    ),
+                    dp_size=1,
+                )
+                for samples in dp_samples
+            ]
+            target_packs = max(len(packs) for packs in per_dp)
+            if target_packs > min_per_dp:
+                global_packs = run_global_lpt()
+            if global_packs is None or target_packs <= len(global_packs) // self.dp_size:
+                for packs in per_dp:
+                    packs.sort(key=pack_load_key, reverse=True)
+                    packs.extend([] for _ in range(target_packs - len(packs)))
+                return self._schedule_balanced_packs(per_dp)
+
+        # 2. Global LPT path (baseline or over-budget fallback).
+        packs = global_packs if global_packs is not None else run_global_lpt()
+        if self.dp_size <= 1 or not has_aux_loads:
             # Length-sorted assignment correlates pack order with sequence length. Shuffle finished
             # packs so optimizer steps are not length-stratified.
             if not XTUNER_DETERMINISTIC:
@@ -546,45 +584,14 @@ class RLDataPacker:
                 for dp_rank in range(self.dp_size)
             ]
 
-        if self.dp_size <= 1 or (not has_multi_group and not has_aux_loads):
-            return schedule_baseline_packs(run_global_lpt())
-
-        loads = aux_loads if aux_loads is not None else [0] * len(data_lengths)
-
-        def pack_load_key(pack: PackIndices) -> tuple[int, int]:
-            return (sum(loads[index] for index in pack), sum(data_lengths[index] for index in pack))
-
-        def schedule_global_packs(packs: list[PackIndices]) -> PackedDataIndices:
-            # Preserve global LPT pack count (zero Student pack inflation), then pair heavy and
-            # light packs across DP ranks via row-wise snake assignment (each rank stays sorted).
-            packs.sort(key=pack_load_key, reverse=True)
-            per_dp: list[list[PackIndices]] = [[] for _ in range(self.dp_size)]
-            for row_idx in range(0, len(packs), self.dp_size):
-                row = packs[row_idx : row_idx + self.dp_size]
-                reverse_row = (row_idx // self.dp_size) % 2 == 1
-                for col, pack in enumerate(row):
-                    per_dp[self.dp_size - 1 - col if reverse_row else col].append(pack)
-            return self._schedule_balanced_packs(per_dp)
-
-        if not has_multi_group:
-            return schedule_global_packs(run_global_lpt())
-
-        assert group_ids is not None
-        dp_samples = self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, loads)
-        per_dp = []
-        for samples in dp_samples:
-            s_lens = [data_lengths[index] for index in samples]
-            init_bins = max(self.optimizer_steps, math.ceil(sum(s_lens) / self.pack_max_length))
-            per_dp.append(get_lpt_pack_infos(samples, s_lens, self.pack_max_length, init_bins, dp_size=1))
-        target_packs = max(len(packs) for packs in per_dp)
-        if target_packs > min_per_dp:
-            global_packs = run_global_lpt()
-            if target_packs > len(global_packs) // self.dp_size:
-                return schedule_global_packs(global_packs) if has_aux_loads else schedule_baseline_packs(global_packs)
-        for packs in per_dp:
-            packs.sort(key=pack_load_key, reverse=True)
-            packs.extend([] for _ in range(target_packs - len(packs)))
-        return self._schedule_balanced_packs(per_dp)
+        # 3. Auxiliary-load balanced global path: row-wise snake assignment preserves global pack
+        # count (zero Student pack inflation) and aligns per-micro-step visual loads across DP.
+        packs.sort(key=pack_load_key, reverse=True)
+        rows = [
+            packs[i : i + self.dp_size][::-1] if (i // self.dp_size) % 2 else packs[i : i + self.dp_size]
+            for i in range(0, len(packs), self.dp_size)
+        ]
+        return self._schedule_balanced_packs([list(col) for col in zip(*rows)])
 
     def _assign_grouped_samples_to_dp(
         self,
@@ -642,10 +649,15 @@ class RLDataPacker:
         return dp_samples
 
     def _schedule_balanced_packs(self, per_dp: list[list[PackIndices]]) -> PackedDataIndices:
+        """Schedule per-DP sorted packs across optimizer steps.
+
+        Slots are interleaved by ``slot % num_steps`` so multi-pack steps mix heavy and light
+        packs while keeping each micro-batch slot aligned across DP ranks. Note that when
+        ``width == optimizer_steps`` (one pack per DP per step), cross-DP micro-step alignment
+        takes precedence over intra-step modality mixing.
+        """
         width = len(per_dp[0])
         num_steps = min(width, self.optimizer_steps)
-        # Interleave slots across optimizer steps so every step gets a balanced mix of heavy and
-        # light packs while the same micro-batch slot stays aligned across DP ranks.
         slots = [list(range(step, width, num_steps)) for step in range(num_steps)]
         if not XTUNER_DETERMINISTIC:
             random.shuffle(slots)
