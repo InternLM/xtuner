@@ -28,13 +28,27 @@ result = await trial_cfg.build(ctx).run()
 
 ## GLM 工具调用协议与审计
 
-目前由 `TrialAgentLoop` 接入 `GLMToolDetector` 和逐轮工具声明 `ToolTurn`。`TrialAgentLoopConfig` 提供 `audit_glm_tools` 和 `mask_glm_tool_errors` 两个 opt-in 开关（默认均为 `False`）。开启 `audit_glm_tools=True` 仅导出审计结果并上报指标，不改写 `labels`；开启 `mask_glm_tool_errors=True` 会自动启用检测，复用 RL 公共原语 `RolloutState.apply_response_mask` 将学生侧工具错误区间写为 `labels = -100` 并同步更新 `train_meta.supervised_tokens`。各算法沿用自身原有归约语义：`token` 归约（含 GRPO `token` 模式、`use_kl_loss`、`rollout_is` 及直接 Reverse KL OPD 的 KL 与 loss）按剩余有效 token 计数；GRPO `sample` 归约按单 Trial 在 rollout IS 前的剩余监督 token 数归一化。
+训练任务通过 `TrialAgentLoopConfig.glm_tool_protocol_mode` 控制学生侧工具检查。评测任务不启用检测。混训时只在目标任务开启导出。
 
-`export_session` 在共享前缀去重与截断轮掩码之后导出有监督的回复区间与当轮工具声明（默认 `mask_truncated_turns=True` 屏蔽的 `length` 轮不导出 `ToolTurn`；如需审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`）。`materialize_training_segments` 先按 mask 前监督量累计 `recovery` 判定，避免把全被工具 mask 清空的正常轨迹误判为 `TRACE_INCOMPLETE`；全 0 监督分段由 `_retain_trainable_trials` 按 `no_supervised_tokens` 正常剔除，并自动跳过 rollout teacher 打分。
+- `"off"`（默认）关闭检测，不导出审计结果或上报工具指标。
+- `"audit"` 按当轮工具声明检测并上报错误，保留原始训练标签。
+- `"mask"` 在审计基础上将错误区间内仍有监督的标签设为 `-100`，同步更新 `train_meta.supervised_tokens`。GRPO 的 `token` 归约（含 `use_kl_loss` 和 `rollout_is`）和直接 Reverse KL OPD 的 KL 与 loss 均按剩余有效 token 计数。GRPO 的 `sample` 归约按同一 Trial 各分段在 rollout IS 前的剩余监督 token 总数归一化。
 
-开启检测时，公共层 `TrainingController._build_trainer_log_info` 按批次汇总 `tool_protocol/*` 指标，`RLTrainer`（`BaseRLTrainer`）在 `response/tool_protocol/*` 下记录 `audited_tokens`、`student_error_tokens`、`student_error_ratio`、`masked_error_tokens`、`masked_error_ratio` 与正计数的 `error_tokens/<reason>`，仅统计最终留存训练分段的掩码前快照（被 `_retain_trainable_trials` 剪掉的全坏分段/样本不入账）；未开启时不输出新 key。
+共享前缀去重、截断轮掩码完成后，只导出有监督的回复区间与当轮工具声明。默认 `mask_truncated_turns=True`，`length` 轮不导出 `ToolTurn`。要审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。零监督分段跳过 rollout teacher 打分，并在训练准入时剔除。
 
-OPD 蒸馏层仅保留教师侧 Top-K 审计：配置 `DistillationLossConfig(tool_protocol_mode="audit", ...)`（默认 `"off"`），仅支持纯直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方，且要求至少一个训练任务开启 `audit_glm_tools=True` 或 `mask_glm_tool_errors=True`。`audit` 不改写损失与梯度，仅在监督位上统计 `distillation/reduced_tool_*`（跨 mini-batch 累加，其余损失标量仍报告均值），用于识别教师唯一最高概率偏好非法 `</tool_call>` 的位置；学生侧屏蔽由 `TrialAgentLoopConfig.mask_glm_tool_errors` 控制。
+### 训练指标
+
+`response/tool_protocol/*` 只统计最终留存的训练分段，按批次汇总工具掩码前的监督位数 `audited_tokens`、学生错误位数 `student_error_tokens`、分原因计数 `error_tokens/<reason>` 和实际新增屏蔽位数 `masked_error_tokens`。两个比例 `student_error_ratio` 和 `masked_error_ratio` 均以 `audited_tokens` 为分母。
+
+从 `"audit"` 切换到 `"mask"` 后，全被屏蔽的样本不再计入汇总，可能使 `student_error_ratio` 降低。判断错误率变化时，请同时查看 `async/filtered_samples` 和 `admission(reason="no_supervised_tokens")`，留意幸存者偏差。
+
+### OPD 教师审计
+
+设置 `DistillationLossConfig(tool_protocol_mode="audit", ...)`（默认 `"off"`），并在至少一个训练任务上将 `glm_tool_protocol_mode` 设为 `"audit"` 或 `"mask"`。仅支持纯直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方。需确保师生共用词表和控制符 ID。
+
+OPD 审计不改变损失和梯度。`distillation/reduced_tool_*` 跨 mini-batch 累加监督位计数，其余损失标量仍报告均值。禁止闭合的位置上，若教师唯一最高概率的 token 为 `</tool_call>`，则计为教师错误。联用 `glm_tool_protocol_mode="mask"` 和 `tool_protocol_mode="audit"` 时，学生错误位已被屏蔽，`distillation/reduced_tool_student_error_tokens` 恒为 0，`distillation/reduced_tool_audited_tokens` 统计屏蔽后剩余的审计监督位，教师闭合审计也仅覆盖这些位置。
+
+### 检测规则
 
 检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、重复字段及无变化编辑；仅对可确定顶层必填约束的声明检查缺参和禁止闭合，并保留对带默认值字段的豁免。
 
@@ -172,7 +186,7 @@ flowchart LR
 - **从日志判断超时预算是否不合理**（`observability/`、`attempts.jsonl`、训练日志）：停顿窗口前后集中出现 `MODEL_REQUEST_FAILED`（ReadTimeout/超时）说明 `model_request` 小于 `wait_timeout` 或流式空闲超时偏小；训练恢复前后大量 `AGENT_TIMEOUT` 且远未到 `max_turns` 说明 `agent`/`attempt` 未覆盖跨步停顿；长轨迹尾部或验分前出现 `SANDBOX_TERMINATED`/沙盒 `404` 提前消失说明 `sandbox_ttl` 短于实际 attempt 生命周期；频繁 `VERIFIER_TIMEOUT`/`JOB_TIMEOUT` 时检查 `attempt` 减去 `agent` 后留给 verify 的窗口是否不足，或 `command` 是否偏小杀掉了合法长编译/训练命令。结合超时/失败轨迹占比与 `queue_wait`，再判断是单纯放大预算还是需同步优化并发/推理速度。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
 - `run_agent` 成功返回前停止工具、调用 `TrialContext.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
-- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支不追加格式掩码；`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
+- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支默认不追加格式掩码，可设 `glm_tool_protocol_mode="mask"` 屏蔽学生侧工具调用错误。`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。

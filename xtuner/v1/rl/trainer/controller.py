@@ -176,15 +176,16 @@ class TrainingController:
         has_stats = False
         for state in rollout_items:
             stats = state.extra_fields.get("glm_tool_protocol_stats")
-            if not isinstance(stats, dict):
+            if stats is None:
                 continue
+            if not isinstance(stats, dict):
+                raise TypeError(f"Expected dict for glm_tool_protocol_stats, got {type(stats).__name__}")
             has_stats = True
-            audited_tokens += int(stats.get("audited_tokens", 0))
-            student_error_tokens += int(stats.get("student_error_tokens", 0))
-            masked_error_tokens += int(stats.get("masked_error_tokens", 0))
-            for reason, count in (stats.get("error_tokens_by_reason") or {}).items():
-                if count > 0:
-                    by_reason[reason] = by_reason.get(reason, 0) + int(count)
+            audited_tokens += int(stats["audited_tokens"])
+            student_error_tokens += int(stats["student_error_tokens"])
+            masked_error_tokens += int(stats["masked_error_tokens"])
+            for reason, count in stats["error_tokens_by_reason"].items():
+                by_reason[reason] = by_reason.get(reason, 0) + int(count)
         if not has_stats:
             return {}
         scalars: dict[str, float] = {

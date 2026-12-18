@@ -308,15 +308,12 @@ class DistillationConfig(BaseModel):
         task_configs = tasks if isinstance(tasks, list) else [tasks]
         if self.loss_config.tool_protocol_mode != "off":
             if not any(
-                (
-                    getattr(task.agent_loop_config, "audit_glm_tools", False)
-                    or getattr(task.agent_loop_config, "mask_glm_tool_errors", False)
-                )
+                getattr(task.agent_loop_config, "glm_tool_protocol_mode", "off") != "off"
                 and task.agent_loop_config.mode == "train"
                 for task in task_configs
             ):
                 raise ValueError(
-                    "Tool protocol auditing requires audit_glm_tools=True or mask_glm_tool_errors=True "
+                    "Tool protocol auditing requires glm_tool_protocol_mode in ('audit', 'mask') "
                     "on at least one training task"
                 )
             return

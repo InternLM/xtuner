@@ -99,8 +99,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     train_on_timeout: bool = False
     train_on_output_limit: bool = False
     train_on_sandbox_oom: bool = False
-    audit_glm_tools: bool = False
-    mask_glm_tool_errors: bool = False
+    glm_tool_protocol_mode: Literal["off", "audit", "mask"] = "off"
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -165,7 +164,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         self.config: TrialAgentLoopConfig = config
         self.tool_detector = (
             GLMToolDetector(self.tokenizer)
-            if (config.audit_glm_tools or config.mask_glm_tool_errors) and config.mode == "train"
+            if config.glm_tool_protocol_mode != "off" and config.mode == "train"
             else None
         )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
@@ -488,7 +487,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     recovery=recovery,
                     processor=self.processor,
                     tool_detector=self.tool_detector,
-                    mask_glm_tool_errors=self.config.mask_glm_tool_errors,
+                    mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -659,36 +658,48 @@ def _apply_glm_tool_protocol(
     audit = tool_detector.inspect(part.input_ids, tool_turns)
     if audit.length != len(part.labels):
         raise ValueError("GLM tool audit length does not match training labels")
-    part.extra_fields["glm_tool_audit"] = asdict(audit)
     labels = part.labels
-    audited_tokens = sum(1 for start, end in audit.turns for pos in range(max(1, start), end) if labels[pos] != -100)
+    seq_len = len(labels)
+    for start, end in audit.turns:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool turn span: ({start}, {end}) for length {seq_len}")
+    audited_tokens = sum(1 for start, end in audit.turns for pos in range(start, end) if labels[pos] != -100)
     error_positions: set[int] = set()
     reason_positions: dict[str, set[int]] = {}
     for start, end, reason, _ in audit.errors:
-        for pos in range(max(1, start), end):
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool error span: ({start}, {end}) for length {seq_len}")
+        for pos in range(start, end):
             if labels[pos] != -100:
                 error_positions.add(pos)
                 reason_positions.setdefault(reason, set()).add(pos)
-    before_supervised = part.train_meta.supervised_tokens
+
+    # 所有错误位都能映射到回复后缀后，才改写标签并发布审计结果。
+    keep: list[bool] | None = None
     if mask_errors and error_positions:
         resp_len = len(part.response_ids)
-        resp_offset = len(part.labels) - resp_len
+        resp_offset = seq_len - resp_len
         keep = [True] * resp_len
         for pos in error_positions:
             idx = pos - resp_offset
             if not 0 <= idx < resp_len:
                 raise ValueError(
-                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {len(part.labels)})"
+                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {seq_len})"
                 )
             keep[idx] = False
+
+    before_supervised = part.train_meta.supervised_tokens
+    if keep is not None:
         part.apply_response_mask(keep)
+    masked_error_tokens = before_supervised - part.train_meta.supervised_tokens
+    if mask_errors:
+        assert masked_error_tokens == len(error_positions)
+    part.extra_fields["glm_tool_audit"] = asdict(audit)
     part.extra_fields["glm_tool_protocol_stats"] = {
         "audited_tokens": audited_tokens,
         "student_error_tokens": len(error_positions),
-        "masked_error_tokens": before_supervised - part.train_meta.supervised_tokens,
-        "error_tokens_by_reason": {
-            reason: len(positions) for reason, positions in reason_positions.items() if positions
-        },
+        "masked_error_tokens": masked_error_tokens,
+        "error_tokens_by_reason": {reason: len(positions) for reason, positions in reason_positions.items()},
     }
 
 
@@ -706,6 +717,8 @@ def materialize_training_segments(
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
+    if mask_glm_tool_errors and tool_detector is None:
+        raise ValueError("mask_glm_tool_errors=True requires tool_detector")
     if not exported:
         return Failure("TRACE_INCOMPLETE", "trace", "no committed training segments")
     if any(len(item["input_ids"]) > pack for item in exported):
