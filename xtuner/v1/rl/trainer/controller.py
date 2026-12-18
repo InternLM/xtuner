@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, TypedDict, c
 import ray
 import torch
 
-from xtuner.v1.data_proto.rl_data import RolloutState
+from xtuner.v1.data_proto.rl_data import RolloutState, count_mm_patches
 from xtuner.v1.rl.advantage.base import AdvantageEstimator, TokenAdvantageEstimator
 from xtuner.v1.rl.advantage.gae import session_token_targets
 from xtuner.v1.rl.advantage.stats import TokenStats
@@ -415,6 +415,15 @@ class TrainingController:
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
+        dp_size = len(self.workers) // data_replicate_size
+        if worker_cfg.pack_strategy == "lpt" and dp_size > 1:
+            group_ids = self.distillation.train_teacher_indices(rollout_items)
+            mm_patches = [count_mm_patches(state.mm_info) for state in rollout_items]
+            return data_packer.plan(
+                lengths,
+                group_ids=group_ids,
+                aux_loads=mm_patches if any(mm_patches) else None,
+            )
         return data_packer.plan(lengths)
 
     def _prepare_ppo_targets(
