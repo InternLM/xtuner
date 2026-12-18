@@ -13,6 +13,7 @@ from test_rollout_forward_timeout_offload import trace_store_and_tokenizer  # no
 from xtuner.v1.rl.rollout import session_server as session_module
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.session_server import SessionServerActor
+from xtuner.v1.rl.rollout.trace_store import Trie
 from xtuner.v1.utils import get_logger
 
 
@@ -85,15 +86,15 @@ class _BlockingSearch:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def remote(self, session_id, prompt_text, *, filter_none):
+    async def remote(self, session_id, prompt_text, mode):
         self.entered.set()
         await self.release.wait()
-        return "", []
+        return Trie().search_text(prompt_text, mode)
 
 
 class _BlockingTraceStore:
     def __init__(self) -> None:
-        self.search = _BlockingSearch()
+        self.search_text = _BlockingSearch()
 
 
 class TestClosedGateShortCircuit:
@@ -125,9 +126,9 @@ class TestClosedGateShortCircuit:
                         return response.status, await response.json()
 
                 request_task = asyncio.create_task(post())
-                await asyncio.wait_for(store.search.entered.wait(), 5)
+                await asyncio.wait_for(store.search_text.entered.wait(), 5)
                 await server.close_requests()
-                store.search.release.set()
+                store.search_text.release.set()
 
                 status, payload = await asyncio.wait_for(request_task, 5)
                 assert status == 410
