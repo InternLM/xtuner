@@ -85,15 +85,13 @@ def _contains_bool(value: Any) -> bool:
 
 
 def _as_int_array(value: Any, name: str) -> np.ndarray:
-    if isinstance(value, np.ndarray):
-        arr = value
-    elif hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
         arr = np.asarray(value.detach().cpu().numpy())
     else:
-        if _contains_bool(value):
+        if not isinstance(value, np.ndarray) and _contains_bool(value):
             raise ValueError(f"{name} must contain integer values, got bool")
         arr = np.asarray(value)
-    if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
+    if arr.size > 0 and arr.dtype.kind not in "iu":
         raise ValueError(f"{name} must contain integer values, got dtype {arr.dtype}")
     return arr
 
@@ -115,29 +113,26 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
         if grid is None:
             continue
         arr = _as_int_array(grid, key)
-        if arr.ndim == 0 or (arr.size > 0 and arr.shape[-1] != 3) or (arr.ndim >= 2 and arr.shape[-1] != 3):
+        if arr.shape != (0,) and arr.shape[-1:] != (3,):
             raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
         if arr.size == 0:
             continue
         if np.any(arr < 0):
             raise ValueError(f"{key} dimensions must be non-negative")
         has_grid = True
-        patches += sum(int(t) * int(h) * int(w) for t, h, w in arr.reshape(-1, 3).tolist())
+        patches += sum(t * h * w for t, h, w in arr.reshape(-1, 3).tolist())
     if has_grid:
         return patches
-
-    num_img_tokens = mm_info.get("num_img_tokens")
-    if num_img_tokens is None:
-        return 0
 
     def _sum_tokens(value: Any) -> int:
         if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
             return int(value)
         if isinstance(value, (list, tuple)):
             return sum(_sum_tokens(item) for item in value)
-        return sum(int(item) for item in _as_int_array(value, "num_img_tokens").reshape(-1).tolist())
+        return sum(_as_int_array(value, "num_img_tokens").reshape(-1).tolist())
 
-    return max(0, _sum_tokens(num_img_tokens))
+    num_img_tokens = mm_info.get("num_img_tokens")
+    return 0 if num_img_tokens is None else max(0, _sum_tokens(num_img_tokens))
 
 
 class RolloutFunctionCall(BaseModel):

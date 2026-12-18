@@ -46,6 +46,13 @@ class DistillationTrainerAdapter:
             return 1.0
         return self._config.loss_config.task_adv_weight
 
+    def train_teacher_indices(self, states: Sequence[RolloutState]) -> list[int] | None:
+        """Return per-sample training Teacher indices when multiple train
+        Teachers are active, otherwise ``None``."""
+        if self._config is None or len(self._config.train_teachers) <= 1:
+            return None
+        return [self._train_teacher_index(state) for state in states]
+
     def _train_teacher_index(self, state: RolloutState) -> int:
         assert self._config is not None
         data_source = state.extra_fields.get("origin_data_source")
@@ -55,13 +62,6 @@ class DistillationTrainerAdapter:
         if teacher_index is None:
             raise KeyError(f"Unknown origin_data_source={data_source!r} for rollout_id={state.rollout_id}")
         return teacher_index
-
-    def train_teacher_indices(self, states: Sequence[RolloutState]) -> list[int] | None:
-        """Return per-sample training Teacher indices when multiple train
-        Teachers are active, otherwise ``None``."""
-        if self._config is None or len(self._config.train_teachers) <= 1:
-            return None
-        return [self._train_teacher_index(state) for state in states]
 
     def rollout_teacher_targets(
         self,
