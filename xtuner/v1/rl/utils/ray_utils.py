@@ -5,7 +5,9 @@ import subprocess
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional, cast
 
+import numpy as np
 import ray
+import torch
 from ray import ObjectRef
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
@@ -116,14 +118,29 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
         ray.internal.free(valid_refs, local_only=False)
 
 
-def put_to_ray(data: RolloutState) -> RolloutState:
+def put_to_ray(data: RolloutState, *, media_dtype: torch.dtype | None = torch.bfloat16) -> RolloutState:
     """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object
-    store."""
-    if data.mm_info is not None:
-        for name in MM_PIXEL_FIELDS:
-            value = data.mm_info.get(name, None)
-            if value is not None and not isinstance(value, ray.ObjectRef):
-                data.mm_info[name] = ray.put(value)
+    store.
+
+    When ``media_dtype`` is set (default ``torch.bfloat16``, matching SFT's
+    ``glm53_vl_sft_collator``), floating-point pixel payloads are stored as
+    contiguous CPU tensors in ``media_dtype`` before ``ray.put`` to halve Ray
+    object store footprint and transfer volume. Non-floating payloads or calls
+    with ``media_dtype=None`` are stored unchanged.
+    """
+    if data.mm_info is None:
+        return data
+    for name in MM_PIXEL_FIELDS:
+        value = data.mm_info.get(name, None)
+        if value is not None and not isinstance(value, ray.ObjectRef):
+            if media_dtype is not None:
+                if isinstance(value, torch.Tensor) and value.is_floating_point():
+                    value = value.detach().to(device="cpu", dtype=media_dtype).contiguous()
+                elif isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating):
+                    if not value.flags.writeable or any(stride < 0 for stride in value.strides):
+                        value = value.copy()
+                    value = torch.from_numpy(value).to(dtype=media_dtype).contiguous()
+            data.mm_info[name] = ray.put(value)
     return data
 
 

@@ -545,7 +545,7 @@ class TrainTeacherManager:
                 is_composed=is_composed,
             )
             if is_composed:
-                resolve_mm_inputs(seq_ctx)
+                resolve_mm_inputs(seq_ctx, sp_mesh=sp_mesh if sp_enabled else None)
             seq_ctx = seq_ctx.to(DEVICE)
             if sp_enabled:
                 seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)

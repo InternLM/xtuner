@@ -4451,7 +4451,8 @@ class TestMultimodalTrainingEndToEnd:
             else:
                 assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
             resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=12)
-            torch.testing.assert_close(seq_ctx.pixel_values, torch.from_numpy(store[pixel_ref]).repeat(2, 1))
+            assert isinstance(store[pixel_ref], torch.Tensor) and store[pixel_ref].dtype == torch.bfloat16
+            torch.testing.assert_close(seq_ctx.pixel_values, torch.as_tensor(store[pixel_ref]).repeat(2, 1))
             assert seq_ctx.rollout_routed_experts.shape == (12, 1, 1)
             assert seq_ctx.rollout_routed_experts[:10, 0, 0].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
             if use_3d:
@@ -4526,7 +4527,8 @@ class TestMultimodalTrainingEndToEnd:
         assert proto is not None
         assert len(critic.seen_contexts) == 1
         seen_seq = critic.seen_contexts[0]
-        torch.testing.assert_close(seen_seq.pixel_values, torch.from_numpy(store[pixel_ref]))
+        assert isinstance(store[pixel_ref], torch.Tensor) and store[pixel_ref].dtype == torch.bfloat16
+        torch.testing.assert_close(seen_seq.pixel_values, torch.as_tensor(store[pixel_ref]))
         if use_3d:
             assert seen_seq.mm_token_type_ids is None
             assert seen_seq.position_ids.shape == (3, 1, 6)

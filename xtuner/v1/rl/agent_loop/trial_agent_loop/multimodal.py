@@ -211,7 +211,13 @@ def image_training_info(
     return info, position_ids
 
 
-def attach_trace_multimodal_inputs(part: RolloutState, item: Mapping[str, Any], processor: Any = None) -> None:
+def attach_trace_multimodal_inputs(
+    part: RolloutState,
+    item: Mapping[str, Any],
+    processor: Any = None,
+    *,
+    media_dtype: torch.dtype | None = torch.bfloat16,
+) -> None:
     """Clear source prompt media metadata and rebuild training media inputs
     from a settled trace."""
     part.mm_info = None
@@ -229,4 +235,4 @@ def attach_trace_multimodal_inputs(part: RolloutState, item: Mapping[str, Any], 
     image_input_ids = item["input_ids"][:-1] if item.get("image_data_in_response") else item["prompt_ids"]
     part.mm_info, part.position_ids = image_training_info(processor, images, image_input_ids)
     part.extra_fields["image_token_id"] = processor.image_token_id
-    put_to_ray(part)
+    put_to_ray(part, media_dtype=media_dtype)

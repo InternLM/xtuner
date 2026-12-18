@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
 import numpy as np
 import ray
 import torch
+import torch.distributed as dist
 
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 from .pack import RankPlan, TokenBatchProto
 
@@ -565,15 +567,38 @@ def get_train_seq_ctx(
     return seq_ctx
 
 
-def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
+def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
+    if sp_mesh is None or sp_mesh.size() <= 1:
+        return None
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    group = sp_mesh.get_group()
+    if not isinstance(group, dist.ProcessGroup):
+        return None
+    # broadcast_batch 仅对 nccl 选 CUDA、其余落 CPU；HCCL 等不支持的后端一致回退各 rank ray.get。
+    backend = str(dist.get_backend(group)).lower()
+    if "hccl" in backend or (backend != "nccl" and "gloo" not in backend):
+        return None
+    return group
+
+
+def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
     """Materialize multimodal pixel-value object refs into one CPU tensor.
+
+    When ``sp_mesh`` has ``size() > 1`` and a supported distributed process
+    group (NCCL or Gloo), only ``sp_rank == 0`` calls ``ray.get`` and
+    broadcasts the concatenated CPU tensor to the rest of the SP group via
+    :func:`broadcast_batch`. Unsupported backends (e.g. HCCL) fall back to
+    per-rank ``ray.get``.
 
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose pixel refs are resolved.
+        sp_mesh (DeviceMesh | None): Optional sequence-parallel mesh.
 
     Returns:
         None
     """
+    sp_group = _get_sp_process_group(sp_mesh)
     for name in MM_PIXEL_FIELDS:
         value = getattr(seq_ctx, name, None)
         if value is None or isinstance(value, torch.Tensor):
@@ -581,7 +606,22 @@ def resolve_mm_inputs(seq_ctx: SequenceContext) -> None:
         assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
             f"{name} must be a list of Ray ObjectRef, got {type(value)}"
         )
-        setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+        if sp_group is None:
+            setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+            continue
+        # 仅 SP rank 0 拉取并拼接；异常时广播错误文本（而非 tensor）唤醒 follower，防止通信死锁。
+        leader_exc: Exception | None = None
+        payload: torch.Tensor | str | None = None
+        if dist.get_rank(sp_group) == 0:
+            try:
+                payload = torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
+            except Exception as exc:
+                leader_exc = exc
+                payload = f"{type(exc).__name__}: {exc}"
+        resolved, _, _ = broadcast_batch(payload, sp_group)
+        if isinstance(resolved, str):
+            raise leader_exc or RuntimeError(f"SP rank 0 failed to resolve {name}: {resolved}")
+        setattr(seq_ctx, name, resolved)
 
 
 def resolve_pack_refs(
@@ -612,7 +652,7 @@ def resolve_pack_refs(
     Returns:
         None
     """
-    resolve_mm_inputs(seq_ctx)
+    resolve_mm_inputs(seq_ctx, sp_mesh=sp_mesh)
 
     rollout_routed_experts = seq_ctx.rollout_routed_experts
     if rollout_routed_experts is None:

@@ -12,6 +12,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, cast
 
+import torch
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from mini_agent.protocol import SamplingParams
 from pydantic import Field, model_validator
@@ -122,6 +123,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     require_reward_variation: bool = True
     observability: bool = True
     rate_limit_backoff_s: float = Field(default=5.0, gt=0)
+    media_dtype: torch.dtype | None = torch.bfloat16
 
     @model_validator(mode="after")
     def validate_single_admission_owner(self):
@@ -565,6 +567,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     processor=self.processor,
                     tool_detector=self.tool_detector,
                     mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
+                    media_dtype=self.config.media_dtype,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -791,6 +794,7 @@ def materialize_training_segments(
     processor: Any = None,
     tool_detector: GLMToolDetector | None = None,
     mask_glm_tool_errors: bool = False,
+    media_dtype: torch.dtype | None = torch.bfloat16,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
@@ -841,7 +845,7 @@ def materialize_training_segments(
                         verifier_present=False,
                         recovered_failure=asdict(recovery.failure),
                     )
-            attach_trace_multimodal_inputs(part, item, processor)
+            attach_trace_multimodal_inputs(part, item, processor, media_dtype=media_dtype)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
             # 在工具协议 mask 之前累计原始监督量，避免将全被工具 mask 清空的正常轨迹误判为 TRACE_INCOMPLETE。
