@@ -1990,7 +1990,8 @@ class TestMultimodalTITO:
             req1 = _make_tito_turn1_request(fmt, sid, "open gdp.pdf", None)
             state1: dict = {}
             worker_req1 = await server.on_request(req1, fmt, request_state=state1)
-            assert state1 == {"is_multimodal": False}
+            assert {key: value for key, value in state1.items() if key != "prepared"} == {"is_multimodal": False}
+            assert "prepared" in state1
             turn1_prompt = worker_req1["input_ids"]
             assert worker_req1["messages"] == []
             assert tok.IMAGE_TOKEN_ID not in turn1_prompt
@@ -2160,7 +2161,7 @@ class TestMultimodalTITO:
             req = _make_tito_turn1_request(FMT_OPENAI, sid, "hello", None)
             state: dict = {}
             worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
-            assert state == {"is_multimodal": False}
+            assert state["is_multimodal"] is False and set(state) == {"is_multimodal", "prepared"}
             prompt_ids = worker_req["input_ids"]
             output_ids = tok.encode("done")
             resp = _make_tito_backend_response(
@@ -2260,7 +2261,8 @@ class TestMultimodalTITO:
                 req = {"session_id": sid, "model": "test", "tools": tools, "messages": messages}
                 state: dict = {}
                 worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
-                assert state == {"is_multimodal": is_mm}
+                assert state["is_multimodal"] is is_mm
+                assert set(state) == ({"is_multimodal"} if is_mm else {"is_multimodal", "prepared"})
                 assert "input_ids" in worker_req
                 prompt_ids = _expand_image_tokens(worker_req["input_ids"], int(is_mm))
                 await server.on_response(

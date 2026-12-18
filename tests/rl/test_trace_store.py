@@ -1,7 +1,15 @@
 """RolloutTraceStore 的行为测试。
 
+TestTextPrefix —— search_text 文本查询与原路径的等价性（PR #2484 融合）
+- test_branch_and_routing:
+    存在旁支和缺失路由时，保留当前路径的原始 token、路由完整性与最近一次提交的消息，
+    四种 mode（prepare / prepare_mm / trace / trace_mm）行为精确一致。
+- test_sibling_does_not_change_payload:
+    旁支增长不会通过父节点引用进入跨进程序列化结果（四模式字节完全不变）。
+- test_shared_stop_text_survives_lookup_and_slices_delta:
+    TextPrefix 保留最近一段的 shared_stop_text，并与 slice_delta_after_prefix 联动切分 delta。
 TestRolloutTraceCleanup —— session 释放与 ObjectRef 清理行为
-TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放
+TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放、commit_turn 原子写守卫
 TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导出行为
 - test_exports_committed_segments_in_order:
     同一 session 的多个 segment 按写入顺序拼接导出,无 MoE 时 routed_experts 为 None。
@@ -26,16 +34,99 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import ray
+from ray import cloudpickle
 
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.trace_store import (
     RolloutTraceStore,
+    TextPrefix,
     TokenizedSegment,
     _free_ray_refs,
     get_existing_store,
     release_and_discard_rollout_groups,
     release_existing_sessions,
+    slice_delta_after_prefix,
+    unpack_token_ids,
 )
+
+
+class TestTextPrefix(unittest.TestCase):
+    """校验 search_text 与原路径的等价性（PR #2484 TextPrefix 融合）。"""
+
+    def test_sibling_does_not_change_payload(self):
+        # 查询路径保持不变，新增旁支不能通过父节点引用进入 Ray 的序列化结果。
+        trie = trace_store_module.Trie()
+        trie.insert("a", TokenizedSegment(text="a", token_ids=[1]))
+        trie.insert("ab", TokenizedSegment(text="b", token_ids=[2]))
+
+        def payloads():
+            return [
+                cloudpickle.dumps(trie.search_text("ab", mode), protocol=5)
+                for mode in ("prepare", "prepare_mm", "trace", "trace_mm")
+            ]
+
+        before = payloads()
+        trie.insert("ac", TokenizedSegment(text="c", token_ids=[3] * 1024))
+        self.assertEqual(payloads(), before)
+
+    def test_branch_and_routing(self):
+        # 存在旁支和缺失路由时，保留当前路径的原始 token 及最近一次消息，跳过旁支。
+        trie = trace_store_module.Trie()
+        messages = [{"role": "assistant", "content": "b"}]
+        for key, ids, ref in [("题", [19, 20], "a"), ("题b", [31], "b"), ("题c", [41], None)]:
+            trie.insert(
+                key,
+                TokenizedSegment(
+                    text=key[-1],
+                    token_ids=ids,
+                    expert_key=ref,
+                    finish_reason="stop",
+                    messages=messages if key == "题b" else None,
+                    multimodal_prefix_eligible=True,
+                ),
+            )
+        for suffix, token, routed in [("b", 31, True), ("c", 41, False)]:
+            query = "题" + suffix + "后续"
+            for mode in ("prepare", "prepare_mm", "trace", "trace_mm"):
+                match = trie.search_text(query, mode)
+                self.assertEqual(
+                    (match.matched_chars, match.segment_count, match.token_count, match.routed),
+                    (2, 2, 3, routed),
+                )
+                self.assertEqual(
+                    unpack_token_ids(match.token_ids_bytes),
+                    [] if mode == "trace" else [19, 20, token],
+                )
+                self.assertEqual(
+                    match.messages,
+                    messages if suffix == "b" and mode in ("prepare_mm", "trace_mm") else None,
+                )
+        trie.release("题")
+        empty = trie.search_text("题新分支", "trace_mm")
+        self.assertIsInstance(empty, TextPrefix)
+        self.assertEqual((empty.matched_chars, empty.segment_count, empty.token_count), (1, 0, 0))
+        self.assertEqual(empty.shared_stop_text, "")
+
+    def test_shared_stop_text_survives_lookup_and_slices_delta(self):
+        # TextPrefix 保留匹配路径最深一段的 shared_stop_text，供四类调用方切分 delta。
+        trie = trace_store_module.Trie()
+        trie.insert(
+            "prompt",
+            TokenizedSegment(text="prompt", token_ids=[1, 2], shared_stop_text="<|user|>"),
+        )
+        trie.insert(
+            "promptreply",
+            TokenizedSegment(text="reply", token_ids=[3], shared_stop_text="<|observation|>"),
+        )
+        prompt = "promptreply\n<|observation|>next"
+        for mode in ("prepare", "prepare_mm", "trace", "trace_mm"):
+            match = trie.search_text(prompt, mode)
+            self.assertEqual(match.matched_chars, len("promptreply"))
+            self.assertEqual(match.shared_stop_text, "<|observation|>")
+            # int matched length (new callers) and str matched prefix (legacy callers) agree.
+            self.assertEqual(slice_delta_after_prefix(prompt, match.matched_chars, match.shared_stop_text), "next")
+            self.assertEqual(slice_delta_after_prefix(prompt, "promptreply", match.shared_stop_text), "next")
+            self.assertEqual(slice_delta_after_prefix(prompt, "promptreply"), "\n<|observation|>next")
 
 
 class TestRolloutTraceCleanup(unittest.TestCase):
@@ -134,6 +225,146 @@ class TestRolloutTraceStore(unittest.TestCase):
             _free_ray_refs({"outer": [({"inner": object_ref},)]})
 
         free.assert_called_once_with([object_ref], local_only=False)
+
+    @staticmethod
+    def _prompt(token_ids, *, request_id=None, expert_key=None):
+        return TokenizedSegment(
+            text="P",
+            token_ids=token_ids,
+            labels=[-100] * len(token_ids),
+            logprobs=[0.0] * len(token_ids),
+            request_id=request_id,
+            expert_key=expert_key,
+        )
+
+    def test_search_text_contract_matches_search(self):
+        store = RolloutTraceStore.remote()
+        sid = "text-prefix-rpc"
+        try:
+            ray.get(store.insert.remote(sid, "hello ", self._prompt([1, 2], expert_key="ref")))
+            ray.get(
+                store.insert.remote(
+                    sid,
+                    "hello world",
+                    TokenizedSegment(text="world", token_ids=[3, 4], shared_stop_text="<|observation|>"),
+                )
+            )
+            match = ray.get(store.search_text.remote(sid, "hello world!", "prepare"))
+            self.assertEqual(
+                (match.matched_chars, match.segment_count, match.token_count, match.routed),
+                (len("hello world"), 2, 4, False),
+            )
+            self.assertEqual(unpack_token_ids(match.token_ids_bytes), [1, 2, 3, 4])
+            self.assertEqual(match.shared_stop_text, "<|observation|>")
+            prefix, nodes = ray.get(store.search.remote(sid, "hello world!", filter_none=True))
+            self.assertEqual(match.matched_chars, len(prefix))
+            self.assertEqual(match.token_count, sum(len(node.value.token_ids) for node in nodes))
+            trace_prefix = ray.get(store.search_text.remote(sid, "hello world!", "trace"))
+            self.assertEqual(trace_prefix.token_ids_bytes, b"")
+            self.assertEqual(trace_prefix.shared_stop_text, "<|observation|>")
+            empty = ray.get(store.search_text.remote("missing", "abc", "prepare"))
+            self.assertEqual(
+                (
+                    empty.matched_chars,
+                    empty.segment_count,
+                    empty.token_count,
+                    empty.routed,
+                    empty.token_ids_bytes,
+                    empty.shared_stop_text,
+                ),
+                (0, 0, 0, False, b"", ""),
+            )
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_writes_atomically_and_fails_closed(self):
+        store = RolloutTraceStore.remote()
+        sid = "commit-rpc"
+        try:
+            delta = self._prompt([1, 2])
+            response = TokenizedSegment(text="world", token_ids=[3], labels=[3], logprobs=[-0.1], tool_call_count=1)
+            ray.get(store.commit_turn.remote(sid, "hello ", delta, "world", response))
+            trace = ray.get(store.export_partial_training_trace.remote(sid))
+            self.assertEqual(trace["input_ids"], [1, 2, 3])
+            self.assertEqual(trace["response_ids"], [3])
+            with self.assertRaisesRegex(ValueError, "expected matched_len"):
+                ray.get(
+                    store.commit_turn.remote(sid, "hello world", self._prompt([9]), "", None, expected_matched_len=99)
+                )
+            self.assertEqual(set(ray.get(store.keys.remote(sid))), {"hello ", "hello world"})
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(store.commit_turn.remote(sid, "hello ", self._prompt([9], request_id="r1"), "world", None))
+            ray.get(store.insert.remote("commit-r3", "P", self._prompt([1, 2])))
+            with self.assertRaisesRegex(ValueError, "Incremental R3 requires an unchanged"):
+                ray.get(
+                    store.commit_turn.remote(
+                        "commit-r3",
+                        "P",
+                        self._prompt([9]),
+                        "",
+                        None,
+                        expected_prefix_len=2,
+                        require_complete_experts=True,
+                    )
+                )
+            with self.assertRaises(ValueError):
+                unpack_token_ids(b"\x01\x02\x03")
+
+            # Overlapping prefix edge crossing: leased (abc, X), (a, Y), then (ab, cX)
+            # must be rejected before mutating the Trie (no duplicate abcX or orphan ab).
+            sid_overlap = "commit-overlap"
+            ray.get(
+                store.commit_turn.remote(
+                    sid_overlap,
+                    "abc",
+                    self._prompt([1, 2, 3], request_id="r1"),
+                    "X",
+                    TokenizedSegment(text="X", token_ids=[4], labels=[4], logprobs=[-0.1], request_id="r1"),
+                )
+            )
+            ray.get(
+                store.commit_turn.remote(
+                    sid_overlap,
+                    "a",
+                    self._prompt([1], request_id="r2"),
+                    "Y",
+                    TokenizedSegment(text="Y", token_ids=[5], labels=[5], logprobs=[-0.1], request_id="r2"),
+                )
+            )
+            keys_before = set(ray.get(store.keys.remote(sid_overlap)))
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(
+                    store.commit_turn.remote(
+                        sid_overlap,
+                        "ab",
+                        self._prompt([2], request_id="r3"),
+                        "cX",
+                        TokenizedSegment(
+                            text="cX", token_ids=[3, 4], labels=[3, 4], logprobs=[-0.1, -0.1], request_id="r3"
+                        ),
+                    )
+                )
+            self.assertEqual(set(ray.get(store.keys.remote(sid_overlap))), keys_before)
+
+            # Pre-check cursor reuse: a partial response path over an existing
+            # prefix extends the same node the pre-check located.
+            sid_reuse = "commit-reuse"
+            ray.get(store.insert.remote(sid_reuse, "a", self._prompt([1])))
+            ray.get(
+                store.commit_turn.remote(
+                    sid_reuse,
+                    "abc",
+                    self._prompt([2], request_id="r1"),
+                    "d",
+                    TokenizedSegment(text="d", token_ids=[3], labels=[3], logprobs=[-0.1], request_id="r1"),
+                )
+            )
+            self.assertEqual(set(ray.get(store.keys.remote(sid_reuse))), {"a", "abc", "abcd"})
+            reuse_trace = ray.get(store.export_partial_training_trace.remote(sid_reuse))
+            self.assertEqual(reuse_trace["input_ids"], [1, 2, 3])
+            self.assertEqual(reuse_trace["labels"], [-100, -100, 3])
+        finally:
+            ray.kill(store)
 
 
 class TestExportPartialTrainingTrace(unittest.TestCase):
