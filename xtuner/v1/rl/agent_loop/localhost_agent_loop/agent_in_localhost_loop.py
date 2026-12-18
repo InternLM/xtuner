@@ -18,9 +18,14 @@ from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
+from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
-from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from ..agent_loop import (
+    AgentLoop,
+    AgentLoopConfig,
+    GLMToolProtocolMode,
+)
 
 
 def _import_from_path(path: str) -> Any:
@@ -37,13 +42,6 @@ def _resolve_runner(pipeline: Any) -> Any:
     if isinstance(pipeline, dict):
         return create_object(copy.deepcopy(pipeline))
     return pipeline
-
-
-def _drop_failed_train_samples(samples: list[RolloutState], mode: Literal["train", "eval"]) -> list[RolloutState]:
-    if mode != "train":
-        return samples
-    filtered = [sample for sample in samples if sample.status != Status.FAILED]
-    return filtered or samples
 
 
 def _is_trace_key_mismatch(exc: Exception) -> bool:
@@ -94,6 +92,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     max_concurrent_samples: int | None = None
     sample_timeout_s: float | None = None
     mode: Literal["train", "eval"] = "train"
+    glm_tool_protocol_mode: GLMToolProtocolMode = "off"
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
@@ -113,6 +112,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             max_concurrent_samples=self.max_concurrent_samples,
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
+            glm_tool_protocol_mode=self.glm_tool_protocol_mode,
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
         )
@@ -136,6 +136,7 @@ class AgentInLocalhostLoop(AgentLoop):
         mode: Literal["train", "eval"] = "train",
         require_turn_provenance: bool = False,
         retire_route_on_completion: bool = False,
+        glm_tool_protocol_mode: GLMToolProtocolMode = "off",
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
@@ -146,6 +147,10 @@ class AgentInLocalhostLoop(AgentLoop):
         self.sample_timeout_s = sample_timeout_s
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
+        self.glm_tool_protocol_mode = glm_tool_protocol_mode
+        self.tool_detector = (
+            GLMToolDetector(self.tokenizer) if glm_tool_protocol_mode != "off" and mode == "train" else None
+        )
         self.require_turn_provenance = require_turn_provenance
         self.retire_route_on_completion = retire_route_on_completion
 
@@ -156,17 +161,13 @@ class AgentInLocalhostLoop(AgentLoop):
             else:
                 async with self._sample_semaphore:
                     state = await self.generate_sample(state, **kwargs)
-            state = await self._teacher_scorer.on_sample_ready(state)
-            return state
+            return await self._score_trace_sample(state)
 
         for state in rollout_state:
             state.sample_params = self.sample_params
         # Wait for every Runner cleanup before completing group cancellation or failure.
         samples = await await_cancellable_tasks(generate_one(state) for state in rollout_state)
-        samples = _drop_failed_train_samples(samples, self.mode)
-        samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
-        samples = await self._teacher_scorer.on_group_ready(samples)
-        return self.canonicalize_train_fields(samples)
+        return await self._finish_trace_group(samples, self.mode)
 
     def canonicalize_train_fields(self, group: list[RolloutState]) -> list[RolloutState]:
         """Validate trace-backed full sequences and skip eval-only states."""
@@ -308,6 +309,7 @@ class AgentInLocalhostLoop(AgentLoop):
             prompt_text,
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
+            **({"include_tool_turns": True} if self.tool_detector is not None else {}),
         )
 
         rollout_state.input_ids = data["input_ids"]
@@ -322,6 +324,7 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data["routed_experts_shared"]
+        self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 

@@ -138,13 +138,44 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
     )
 
 
-def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
+def _tool_turn_for_segment(seg: "TokenizedSegment", offset: int, size: int) -> ToolTurn | None:
+    if (
+        seg.labels is not None
+        and len(seg.labels) == size
+        and seg.finish_reason is not None
+        and isinstance(seg.tools, list)
+        and seg.tools
+        and any(label != -100 for label in seg.labels)
+    ):
+        return ToolTurn.from_tools(
+            offset, offset + size, seg.request_id or "", seg.tools, seg.finish_reason == "length"
+        )
+    return None
+
+
+def _collect_tool_turns(nodes: Sequence["TreeNode"]) -> list[ToolTurn]:
+    """Collect supervised tool turns in full, unshifted trace coordinates."""
+    turns = []
+    offset = 0
+    for node in nodes:
+        seg = node.value
+        assert seg is not None
+        size = len(seg.token_ids)
+        turn = _tool_turn_for_segment(seg, offset, size)
+        if turn is not None:
+            turns.append(turn)
+        offset += size
+    return turns
+
+
+def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, include_tool_turns: bool = False) -> dict:
     """Assemble an exportable trace dict from trie nodes in path order.
 
     Args:
         nodes (List["TreeNode"]): Trace nodes whose values are
             ``TokenizedSegment`` instances, in chronological order.
         session_id (str): The session identifier, used for error messages.
+        include_tool_turns (bool): Include supervised tool spans and per-turn declarations.
 
     Returns:
         dict: The trace dictionary containing `input_ids`, `labels`,
@@ -202,6 +233,8 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         prompt_token_count = 0
         trace["prompt_ids"] = []
     trace["response_ids"] = list(trace["input_ids"][prompt_token_count:])
+    if include_tool_turns:
+        trace["tool_turns"] = _collect_tool_turns(nodes)
     return trace
 
 
@@ -575,22 +608,10 @@ class RolloutTraceStore:
                     elif mask_truncated_turns and node.value.finish_reason == "length":
                         trace["labels"][offset : offset + size] = [-100] * size
                         truncated_masked_node_ids.add(id(node))
-                    elif (
-                        include_tool_turns
-                        and node.value.finish_reason is not None
-                        and isinstance(node.value.tools, list)
-                        and node.value.tools
-                        and any(label != -100 for label in node.value.labels or ())
-                    ):
-                        turns.append(
-                            ToolTurn.from_tools(
-                                offset,
-                                offset + size,
-                                node.value.request_id,
-                                node.value.tools,
-                                node.value.finish_reason == "length",
-                            )
-                        )
+                    elif include_tool_turns:
+                        turn = _tool_turn_for_segment(node.value, offset, size)
+                        if turn is not None:
+                            turns.append(turn)
                     offset += size
             if include_tool_turns:
                 trace["tool_turns"] = turns
@@ -898,7 +919,7 @@ class RolloutTraceStore:
         self.objects.clear()
         self.updated_at.clear()
 
-    def export_partial_training_trace(self, session_id: str) -> dict:
+    def export_partial_training_trace(self, session_id: str, *, include_tool_turns: bool = False) -> dict:
         """Export the whole session trace without requiring a prompt text.
 
         Only fully finished turns are stored, so the export ends exactly at
@@ -915,15 +936,15 @@ class RolloutTraceStore:
 
         Args:
             session_id (str): The session identifier.
+            include_tool_turns (bool): Include tool turns from the finished chain, empty if none.
 
         Returns:
             dict: The trace dictionary with the same contract as
             ``export_training_trace``.
         """
         trie = self.sessions.get(session_id)
-        if trie is None:
-            return _assemble_trace([], session_id)
-        return _assemble_trace(_latest_chain(trie), session_id)
+        nodes = _latest_chain(trie) if trie is not None else []
+        return _assemble_trace(nodes, session_id, include_tool_turns=include_tool_turns)
 
     def export_training_trace(
         self,
@@ -932,6 +953,7 @@ class RolloutTraceStore:
         *,
         expected_request_ids: list[str] | None = None,
         require_routed_experts: bool = False,
+        include_tool_turns: bool = False,
     ) -> dict:
         """Export the stored training trace given a complete prompt text.
 
@@ -941,6 +963,7 @@ class RolloutTraceStore:
             expected_request_ids (list[str] | None): Request ids carried by the Agent transcript. When given,
                 the export validates cross-request provenance and returns the strict suffix fields.
             require_routed_experts (bool): Require routed experts on every node (MoE training).
+            include_tool_turns (bool): Include supervised tool turns without masking truncated turns.
 
         Returns:
             dict: The trace dictionary containing `input_ids`, `labels`, `logprobs`, `routed_experts`,
@@ -952,7 +975,7 @@ class RolloutTraceStore:
                 requested provenance contract does not hold.
         """
         nodes = self._match_nodes(session_id, prompt_text)
-        trace = _assemble_trace(nodes, session_id)
+        trace = _assemble_trace(nodes, session_id, include_tool_turns=include_tool_turns)
         input_ids: list[int] = trace["input_ids"]
         versions: list[int | None] = []
         path_ids: list[str] = []
@@ -1011,6 +1034,7 @@ class RolloutTraceStore:
             "request_ids": path_ids,
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
+            **({"tool_turns": trace["tool_turns"]} if include_tool_turns else {}),
             **({"image_data": trace["image_data"]} if "image_data" in trace else {}),
             **({"image_data_in_response": True} if trace.get("image_data_in_response") else {}),
         }

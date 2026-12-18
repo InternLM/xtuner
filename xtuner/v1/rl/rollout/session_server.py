@@ -1057,8 +1057,8 @@ class SessionServer:
                 # second value at the same key. Cached nodes stay immutable.
                 delta_segment.tool_call_count = len(assistant_msg.get("tool_calls") or [])
                 delta_segment.messages = full_messages if lease is not None else None
-                delta_segment.tools = tools if lease is not None else None
-                delta_segment.finish_reason = turn_finish if lease is not None else None
+                delta_segment.tools = tools
+                delta_segment.finish_reason = turn_finish
             await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
             if empty_turn:
                 return worker_resp
@@ -1079,8 +1079,8 @@ class SessionServer:
                 routed_experts_shared=lease is not None,
                 length=len(output_token_ids),
                 messages=full_messages if lease is not None else None,
-                tools=tools if lease is not None else None,
-                finish_reason=turn_finish if lease is not None else None,
+                tools=tools,
+                finish_reason=turn_finish,
                 shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, new_prompt),
             ),
         )

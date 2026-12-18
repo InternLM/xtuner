@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast, overload
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast, overload
 
 import ray
 import torch
@@ -16,11 +17,14 @@ from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     SampleParams,
     Status,
+    discard_rollout_state,
     get_group_status,
 )
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.constants import AGENT_LOOP_RAY_GENERATE_MAX_CONCURRENCY
+from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
+from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trace.rollout_api import (
     trace_rollout_endpoint,
@@ -43,8 +47,66 @@ if TYPE_CHECKING:
     from xtuner.v1.rl.distillation import RolloutTeacherScorer, RolloutTeacherScorerConfig
 
 AGENT_LOOP_CONCURRENCY_GROUP_GENERATE = "generate"
+GLMToolProtocolMode: TypeAlias = Literal["off", "audit", "mask"]
 IsValidSampleFn: TypeAlias = Callable[[list[RolloutState]], bool]
 SampleT = TypeVar("SampleT", RolloutState, list[RolloutState], default=RolloutState)
+
+
+def apply_glm_tool_protocol(
+    part: RolloutState,
+    *,
+    tool_turns: list[ToolTurn],
+    tool_detector: GLMToolDetector,
+    mask_errors: bool,
+) -> None:
+    if part.input_ids is None or part.labels is None or part.response_ids is None or part.train_meta is None:
+        raise ValueError("GLM tool auditing requires training fields and response_ids")
+    audit = tool_detector.inspect(part.input_ids, tool_turns)
+    if audit.length != len(part.labels):
+        raise ValueError("GLM tool audit length does not match training labels")
+    labels = part.labels
+    seq_len = len(labels)
+    for start, end in audit.turns:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool turn span: ({start}, {end}) for length {seq_len}")
+    audited_tokens = sum(1 for start, end in audit.turns for pos in range(start, end) if labels[pos] != -100)
+    error_positions: set[int] = set()
+    reason_positions: dict[str, set[int]] = {}
+    for start, end, reason, _ in audit.errors:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool error span: ({start}, {end}) for length {seq_len}")
+        for pos in range(start, end):
+            if labels[pos] != -100:
+                error_positions.add(pos)
+                reason_positions.setdefault(reason, set()).add(pos)
+
+    # 所有错误位都能映射到回复后缀后，才改写标签并发布审计结果。
+    keep: list[bool] | None = None
+    if mask_errors and error_positions:
+        resp_len = len(part.response_ids)
+        resp_offset = seq_len - resp_len
+        keep = [True] * resp_len
+        for pos in error_positions:
+            idx = pos - resp_offset
+            if not 0 <= idx < resp_len:
+                raise ValueError(
+                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {seq_len})"
+                )
+            keep[idx] = False
+
+    before_supervised = part.train_meta.supervised_tokens
+    if keep is not None:
+        part.apply_response_mask(keep)
+    masked_error_tokens = before_supervised - part.train_meta.supervised_tokens
+    if mask_errors:
+        assert masked_error_tokens == len(error_positions)
+    part.extra_fields["glm_tool_audit"] = asdict(audit)
+    part.extra_fields["glm_tool_protocol_stats"] = {
+        "audited_tokens": audited_tokens,
+        "student_error_tokens": len(error_positions),
+        "masked_error_tokens": masked_error_tokens,
+        "error_tokens_by_reason": {reason: len(positions) for reason, positions in reason_positions.items()},
+    }
 
 
 def maybe_filter_invalid_sample(
@@ -253,6 +315,8 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
     """
 
     require_routed_experts: bool = False
+    glm_tool_protocol_mode: GLMToolProtocolMode = "off"
+    tool_detector: GLMToolDetector | None = None
 
     def __init__(
         self,
@@ -283,6 +347,19 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
 
     def _set_teacher_scorer(self, teacher_scorer: RolloutTeacherScorer) -> None:
         self._teacher_scorer = teacher_scorer
+
+    def apply_trace_glm_tool_protocol(self, state: RolloutState, tool_turns: list[ToolTurn]) -> None:
+        if state.input_ids is None or state.labels is None:
+            raise ValueError("GLM tool auditing requires trace input_ids and labels")
+        state.set_training_fields(input_ids=state.input_ids, labels=state.labels, logprobs=state.logprobs)
+        if self.tool_detector is None:
+            return
+        apply_glm_tool_protocol(
+            state,
+            tool_turns=tool_turns,
+            tool_detector=self.tool_detector,
+            mask_errors=self.glm_tool_protocol_mode == "mask",
+        )
 
     @abstractmethod
     async def generate_sample(
@@ -427,6 +504,76 @@ class AgentLoop(BaseAgentLoop[RolloutState]):
         group = maybe_filter_invalid_sample(group, self.is_valid_sample_fn, self.logger)
         group = await self._teacher_scorer.on_group_ready(group)
         return self.canonicalize_train_fields(group)
+
+    async def _score_trace_sample(self, state: RolloutState) -> RolloutState:
+        if state.train_meta is None or state.train_meta.supervised_tokens > 0:
+            return await self._teacher_scorer.on_sample_ready(state)
+        return state
+
+    async def _finish_trace_group(
+        self, samples: list[RolloutState], mode: Literal["train", "eval"], min_valid_attempts: int | None = None
+    ) -> list[RolloutState]:
+        """Admit trace samples before task validation and deferred Teacher
+        scoring."""
+        if mode == "train":
+            kept, dropped = [], []
+            failed = 0
+            for sample in samples:
+                if sample.status == Status.FAILED:
+                    failed += 1
+                    dropped.append(sample)
+                elif (
+                    sample.status == Status.COMPLETED
+                    and sample.train_meta is not None
+                    and sample.train_meta.supervised_tokens == 0
+                ):
+                    dropped.append(sample)
+                else:
+                    kept.append(sample)
+
+            reason = None
+            if not kept:
+                # 仅执行失败时保留原始失败回执，已完成但无监督的组按过滤处理。
+                if failed == len(samples):
+                    return samples
+                reason = "no_supervised_tokens"
+            elif min_valid_attempts is not None:
+                attempts = {sample.extra_fields.get("agent_session_id") for sample in kept}
+                if len(attempts) < min_valid_attempts:
+                    reason = (
+                        f"valid_independent_attempts<{min_valid_attempts} "
+                        f"(valid={len(attempts)}, dropped_failed={failed})"
+                    )
+            if reason is not None:
+                for sample in samples:
+                    sample.status = Status.FILTERED
+                    sample.extra_fields["filter_reason"] = reason
+                return samples
+
+            if dropped:
+                kept_by_session: dict[int, RolloutState] = {}
+                for sample in kept:
+                    if sample.session_id is not None and sample.session_id not in kept_by_session:
+                        kept_by_session[sample.session_id] = sample
+                to_release = []
+                for sample in dropped:
+                    survivor = kept_by_session.get(sample.session_id) if sample.session_id is not None else None
+                    if survivor is not None:
+                        # 同一会话仍有留存分段，先移交会话级日志产物，再解除被剔除分段的引用。
+                        for key in ("agent_artifacts", "agent_trace_selection"):
+                            if key in sample.extra_fields:
+                                survivor.extra_fields.setdefault(key, sample.extra_fields[key])
+                        sample.routed_experts = None
+                        discard_rollout_state(sample)
+                    else:
+                        to_release.append(sample)
+                if to_release:
+                    await await_owned_operation(release_and_discard_rollout_groups([to_release]))
+            samples = kept
+
+        samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
+        samples = await self._teacher_scorer.on_group_ready(samples)
+        return self.canonicalize_train_fields(samples)
 
 
 class RouterAgentLoop(Generic[SampleT]):
