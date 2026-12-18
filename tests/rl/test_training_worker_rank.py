@@ -11,9 +11,13 @@ Covered behavior:
 - template keys materialize on empty packs; mixed presence fails fast.
 """
 
+import contextlib
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -642,6 +646,391 @@ class TestTrainBatchTargets(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reward score"):
             batch.trajectory_data()
+
+
+class TestTeacherStageTraceProfiling(unittest.TestCase):
+    @staticmethod
+    def _make_teacher_manager(
+        teacher_specs: list[tuple[str, str, bool]],
+        fake_teacher_factory,
+    ):
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager
+
+        manager = TrainTeacherManager.__new__(TrainTeacherManager)
+        manager.target_config = SimpleNamespace(uses_topk_targets=False)
+        manager.logprob_config = SimpleNamespace(build=lambda **kw: MagicMock())
+        manager.topk_logprob_config = None
+        manager._teacher_configs = [
+            SimpleNamespace(name=name, residency=residency, model_cfg=SimpleNamespace()) for name, residency, _ in teacher_specs
+        ]
+        manager._teacher_names = [name for name, _, _ in teacher_specs]
+        manager._teacher_is_composed = [is_composed for _, _, is_composed in teacher_specs]
+        manager._prefetch_enabled = False
+        manager._prefetch_executor = None
+        manager._prefetch_future = None
+        manager._prefetch_teacher_index = None
+        manager._teachers = [
+            None if residency == "disk" else fake_teacher_factory(name) for name, residency, _ in teacher_specs
+        ]
+        manager._fp8_scale_cache = [None for _ in teacher_specs]
+        manager._teacher_process_groups = [[] for _ in teacher_specs]
+        return manager
+
+    @staticmethod
+    def _make_teacher_pack(first_token: int = 1, pixel_values: torch.Tensor | None = None):
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherPack
+
+        input_ids = torch.tensor([[first_token, 2, 3, 4]], dtype=torch.long)
+        shifted_labels = torch.tensor([[2, 3, 4, -100]], dtype=torch.long)
+        seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
+        if pixel_values is not None:
+            seq_ctx.pixel_values = pixel_values
+        return TrainTeacherPack(
+            seq_ctx=seq_ctx,
+            shifted_labels=shifted_labels,
+            sample_indices=(0,),
+            sample_lengths=(3,),
+        )
+
+    def test_time_profiler_cuda_only_default_and_env_overrides(self):
+        from xtuner.v1.profiler import cuda_profile
+
+        captured_kwargs: list[dict] = []
+        exported_paths: list[str] = []
+
+        class _FakeProfiler:
+            def __init__(self, **kwargs):
+                captured_kwargs.append(kwargs)
+                self._handler = kwargs["on_trace_ready"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self._handler(self)
+
+            def key_averages(self):
+                raise AssertionError("key_averages() must not be called")
+
+            def export_chrome_trace(self, path: str):
+                exported_paths.append(path)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile_dir = Path(tmpdir) / "trace"
+            with (
+                patch.object(cuda_profile.dist, "is_initialized", return_value=False),
+                patch.object(cuda_profile.torch.profiler, "profile", side_effect=_FakeProfiler),
+            ):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("PROFILE_RECORD_SHAPES", None)
+                    os.environ.pop("PROFILE_CPU_ACTIVITIES", None)
+                    with cuda_profile.TimeProfiler(profile_dir):
+                        pass
+                with patch.dict(
+                    os.environ,
+                    {"PROFILE_RECORD_SHAPES": "1", "PROFILE_CPU_ACTIVITIES": "1"},
+                    clear=False,
+                ):
+                    with cuda_profile.TimeProfiler(profile_dir):
+                        pass
+                with patch.dict(
+                    os.environ,
+                    {"PROFILE_RECORD_SHAPES": "0", "PROFILE_CPU_ACTIVITIES": "true"},
+                    clear=False,
+                ):
+                    with cuda_profile.TimeProfiler(profile_dir):
+                        pass
+
+        cpu_act = torch.profiler.ProfilerActivity.CPU
+        cuda_act = torch.profiler.ProfilerActivity.CUDA
+        self.assertEqual(
+            [kw["activities"] for kw in captured_kwargs], [[cuda_act], [cpu_act, cuda_act], [cpu_act, cuda_act]]
+        )
+        self.assertEqual([kw["record_shapes"] for kw in captured_kwargs], [False, True, False])
+        self.assertEqual(exported_paths, [f"{profile_dir}/rank0_trace.json"] * 3)
+
+    def test_teacher_profile_dir_decoupled_from_student_profile_step(self):
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager, TrainTeacherTimings
+        from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
+
+        # 1. resolve_profile_dir honors PROFILE_TEACHER_STEPS and optional PROFILE_TEACHER_DIR.
+        home = Path("/tmp/exp")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PROFILE_TEACHER_STEPS", None)
+            os.environ.pop("PROFILE_TEACHER_DIR", None)
+            self.assertIsNone(TrainTeacherManager.resolve_profile_dir(1, home))
+
+        with patch.dict(os.environ, {"PROFILE_TEACHER_STEPS": "1, 3"}, clear=False):
+            os.environ.pop("PROFILE_TEACHER_DIR", None)
+            self.assertEqual(
+                TrainTeacherManager.resolve_profile_dir(1, home),
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1"),
+            )
+            self.assertIsNone(TrainTeacherManager.resolve_profile_dir(2, home))
+            self.assertEqual(
+                TrainTeacherManager.resolve_profile_dir(3, home),
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-3"),
+            )
+
+        with patch.dict(
+            os.environ,
+            {"PROFILE_TEACHER_STEPS": "2", "PROFILE_TEACHER_DIR": "/tmp/custom_teacher"},
+            clear=False,
+        ):
+            self.assertEqual(
+                TrainTeacherManager.resolve_profile_dir(2, home),
+                Path("/tmp/custom_teacher/rollout-step-2"),
+            )
+
+        # 2. ActorWorker._stage_teacher_outputs must not be triggered by Student self._profile_step / self._profile_time.
+        seen_kwargs: list[dict] = []
+
+        class _StubManager:
+            def compute_teacher_outputs_for_batch(self, **kwargs):
+                seen_kwargs.append(kwargs)
+                return TrainTeacherTimings()
+
+        worker = ActorWorker.__new__(ActorWorker)
+        worker.log_dir = Path("/tmp/exp/logs")
+        worker._profile_step = {1}
+        worker._profile_time = True
+        worker._rollout_step = 0
+        worker._train_teacher_manager = _StubManager()  # type: ignore[assignment]
+        worker.sp_mesh = None
+        worker.config = SimpleNamespace(pack_max_length=4)
+        worker.offload_optimizer = MagicMock()
+        worker.offload_model = MagicMock()
+        worker.onload_model = MagicMock()
+        worker.onload_optimizer = MagicMock()
+        batch = SimpleNamespace(plan=SimpleNamespace(steps=()))
+
+        with patch.object(actor_worker_module.DEVICE_MODULE, "empty_cache"):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PROFILE_TEACHER_STEPS", None)
+                worker._stage_teacher_outputs(batch, {})  # type: ignore[arg-type]
+            self.assertNotIn("profile_dir", seen_kwargs[-1])
+
+            worker._profile_step = set()
+            worker._profile_time = False
+            with patch.dict(os.environ, {"PROFILE_TEACHER_STEPS": "1"}, clear=False):
+                os.environ.pop("PROFILE_TEACHER_DIR", None)
+                worker._stage_teacher_outputs(batch, {})  # type: ignore[arg-type]
+            self.assertEqual(
+                seen_kwargs[-1]["profile_dir"],
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1"),
+            )
+
+    def test_teacher_profile_names_max_packs_and_disk_build_outside_profiler(self):
+        from xtuner.v1.rl.distillation import train_teacher_manager as ttm_module
+
+        events: list[str] = []
+        recorded_dirs: list[Path] = []
+
+        @contextlib.contextmanager
+        def fake_profiling_time(target_dir: Path):
+            recorded_dirs.append(target_dir)
+            events.append(f"profile_enter:{target_dir.name}")
+            try:
+                yield
+            finally:
+                events.append(f"profile_exit:{target_dir.name}")
+
+        class _FakeDiskTeacher:
+            def __init__(self, name: str):
+                self._name = name
+
+            def to_device(self, device):
+                return self
+
+            def __call__(self, *, seq_ctx, loss_ctx):
+                events.append(f"forward:{self._name}:{int(seq_ctx.input_ids[0, 0].item())}")
+                return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32))
+
+        def _run_with_env(env_overrides: dict[str, str]):
+            events.clear()
+            recorded_dirs.clear()
+            manager = self._make_teacher_manager(
+                [("science_teacher", "disk", False), ("mm_teacher", "disk", False)],
+                _FakeDiskTeacher,
+            )
+
+            def fake_build_disk(teacher_index: int, device):
+                name = manager._teacher_names[teacher_index]
+                events.append(f"build_disk:{name}")
+                return _FakeDiskTeacher(name)
+
+            pack_s0 = self._make_teacher_pack(10)
+            pack_s1 = self._make_teacher_pack(11)
+            pack_m0 = self._make_teacher_pack(20)
+            pack_m1 = self._make_teacher_pack(21)
+            pack_s1.sample_indices = (1,)
+            pack_m0.sample_indices = (2,)
+            pack_m1.sample_indices = (3,)
+            shifted_labels = pack_s0.shifted_labels
+            loss_ctxs = {
+                (i,): SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels)) for i in range(4)
+            }
+            locations = {i: ((i,), 0, 3) for i in range(4)}
+
+            with (
+                patch.dict(os.environ, env_overrides, clear=False),
+                patch.object(ttm_module, "DEVICE", "cpu"),
+                patch.object(ttm_module, "profiling_time", side_effect=fake_profiling_time),
+                patch.object(ttm_module.dist, "is_initialized", return_value=False),
+                patch.object(manager, "_global_max_count", return_value=2),
+                patch.object(manager, "_build_disk_teacher", side_effect=fake_build_disk),
+                patch.object(manager, "_collect_and_log_release"),
+            ):
+                if "PROFILE_TEACHER_MAX_PACKS" not in env_overrides:
+                    os.environ.pop("PROFILE_TEACHER_MAX_PACKS", None)
+                if "PROFILE_TEACHER_NAMES" not in env_overrides:
+                    os.environ.pop("PROFILE_TEACHER_NAMES", None)
+                manager.compute_teacher_outputs_grouped(
+                    {0: [pack_s0, pack_s1], 1: [pack_m0, pack_m1]},
+                    loss_ctxs,
+                    locations,
+                    sp_mesh=None,
+                    pack_max_length=4,
+                    profile_dir=Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1"),
+                )
+
+        # Case 1: Filter to single teacher; default PROFILE_TEACHER_MAX_PACKS=1 profiles only first pack,
+        # and _build_disk_teacher stays strictly outside profiling_time.
+        _run_with_env({"PROFILE_TEACHER_NAMES": "mm_teacher"})
+        self.assertEqual(
+            recorded_dirs,
+            [Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1/mm_teacher")],
+        )
+        self.assertEqual(
+            events,
+            [
+                "build_disk:science_teacher",
+                "forward:science_teacher:10",
+                "forward:science_teacher:11",
+                "build_disk:mm_teacher",
+                "profile_enter:mm_teacher",
+                "forward:mm_teacher:20",
+                "profile_exit:mm_teacher",
+                "forward:mm_teacher:21",
+            ],
+        )
+
+        # Case 2: Empty PROFILE_TEACHER_NAMES + PROFILE_TEACHER_MAX_PACKS=0 profiles all teachers and all packs.
+        _run_with_env({"PROFILE_TEACHER_NAMES": "", "PROFILE_TEACHER_MAX_PACKS": "0"})
+        self.assertEqual(
+            recorded_dirs,
+            [
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1/science_teacher"),
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1/mm_teacher"),
+            ],
+        )
+        self.assertEqual(
+            events,
+            [
+                "build_disk:science_teacher",
+                "profile_enter:science_teacher",
+                "forward:science_teacher:10",
+                "forward:science_teacher:11",
+                "profile_exit:science_teacher",
+                "build_disk:mm_teacher",
+                "profile_enter:mm_teacher",
+                "forward:mm_teacher:20",
+                "forward:mm_teacher:21",
+                "profile_exit:mm_teacher",
+            ],
+        )
+
+    def test_train_teacher_trace_log_metrics_and_sp_rank_gating(self):
+        from xtuner.v1.rl.distillation import train_teacher_manager as ttm_module
+
+        class _FakeTeacher:
+            def __init__(self, name: str):
+                self._name = name
+
+            def to_device(self, device):
+                return self
+
+            def __call__(self, *, seq_ctx, loss_ctx):
+                return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32))
+
+        def _run_case(*, sp_mesh, global_max_packs: int, is_composed: bool = False, pixel_values=None):
+            manager = self._make_teacher_manager([("t0", "cpu", is_composed)], _FakeTeacher)
+            pack = self._make_teacher_pack(pixel_values=pixel_values)
+            loss_ctx = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=pack.shifted_labels))
+            info_messages: list[str] = []
+            fake_logger = MagicMock()
+            fake_logger.info.side_effect = lambda msg: info_messages.append(msg)
+
+            def fake_split_for_sp(tensor: torch.Tensor, dim: int, sp_mesh, split_size=None) -> torch.Tensor:
+                chunk = tensor.shape[dim] // sp_mesh.size()
+                return tensor.narrow(dim, sp_mesh.get_local_rank() * chunk, chunk).clone()
+
+            def fake_sp_split(tensor: torch.Tensor, sp_mesh, split_dim: int = 1, padding_value: float = 0.0):
+                chunk = tensor.shape[split_dim] // sp_mesh.size()
+                return tensor.narrow(split_dim, sp_mesh.get_local_rank() * chunk, chunk).clone()
+
+            with (
+                patch.object(ttm_module, "DEVICE", "cpu"),
+                patch.object(ttm_module, "logger", fake_logger),
+                patch.object(manager, "_global_max_count", return_value=global_max_packs),
+                patch(
+                    "xtuner.v1.data_proto.sequence_context.split_for_sequence_parallel",
+                    side_effect=fake_split_for_sp,
+                ),
+                patch.object(
+                    ttm_module,
+                    "sp_gather",
+                    side_effect=lambda tensor, mesh, dim=1: torch.cat([tensor, tensor], dim=dim),
+                ),
+                patch.object(ttm_module, "sp_split", side_effect=fake_sp_split),
+            ):
+                manager.compute_teacher_outputs_grouped(
+                    {0: [pack]},
+                    {(0,): loss_ctx},
+                    {0: ((0,), 0, 3)},
+                    sp_mesh=sp_mesh,
+                    pack_max_length=4,
+                )
+            return [m for m in info_messages if m.startswith("[TrainTeacherTrace]")]
+
+        # 1. Non-distributed + composed VLM: logs real/dummy packs, real_tokens, mm_patches, and all timing fields.
+        with patch.object(ttm_module.dist, "is_initialized", return_value=False):
+            traces = _run_case(
+                sp_mesh=None,
+                global_max_packs=2,
+                is_composed=True,
+                pixel_values=torch.zeros((6, 16), dtype=torch.float32),
+            )
+        self.assertEqual(len(traces), 1)
+        self.assertIn("rank=0 teacher=t0 real_packs=1 dummy_packs=1 real_tokens=3", traces[0])
+        self.assertIn("real_lens=[3] target_lens=[4] dummy_len=4 mm_patches=6", traces[0])
+        for field in (
+            "load_s=",
+            "materialize_s=",
+            "resolve_mm_s=",
+            "h2d_split_s=",
+            "real_fwd_s=",
+            "dummy_fwd_s=",
+            "gather_s=",
+        ):
+            self.assertIn(field, traces[0])
+
+        # 2. Distributed + SP: prints only on sp_rank == 0, suppressed on sp_rank == 1.
+        with (
+            patch.object(ttm_module.dist, "is_available", return_value=True),
+            patch.object(ttm_module.dist, "is_initialized", return_value=True),
+            patch.object(ttm_module.dist, "get_rank", return_value=16),
+        ):
+            sp0_traces = _run_case(
+                sp_mesh=SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0), global_max_packs=1
+            )
+            sp1_traces = _run_case(
+                sp_mesh=SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 1), global_max_packs=1
+            )
+        self.assertEqual(len(sp0_traces), 1)
+        self.assertIn("rank=16 teacher=t0 real_packs=1 dummy_packs=0 real_tokens=3", sp0_traces[0])
+        self.assertEqual(sp1_traces, [])
 
 
 class TestTeacherBuildMeshPrefix(unittest.TestCase):

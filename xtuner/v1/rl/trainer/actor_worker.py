@@ -243,14 +243,17 @@ class ActorWorker(RoleWorker):
             self.logger.info(f"Sft Dataloader len: {len(self._sft_dataloader)}")
             self._sft_loss_cfg = worker_cfg.sft_loss_cfg or CELossConfig()
 
+    def _profile_home(self) -> Path:
+        log_dir = getattr(self, "log_dir", None)
+        if log_dir is not None:
+            return log_dir.parent
+        return Path(os.environ.get("WORK_DIR", "."))
+
     def _maybe_profiling(self, global_train_step: int) -> AbstractContextManager[Any]:
         if global_train_step not in self._profile_step:
             return contextlib.nullcontext()
 
-        if self.log_dir is not None:
-            profile_home = self.log_dir.parent
-        else:
-            profile_home = Path(os.environ.get("WORK_DIR", "."))
+        profile_home = self._profile_home()
 
         with contextlib.ExitStack() as stack:
             if self._profile_time:
@@ -424,6 +427,7 @@ class ActorWorker(RoleWorker):
                         ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
                     return ctx
 
+                profile_dir = TrainTeacherManager.resolve_profile_dir(self._rollout_step + 1, self._profile_home())
                 timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
                     batch=batch,
                     pack_indices=pack_indices,
@@ -431,6 +435,7 @@ class ActorWorker(RoleWorker):
                     build_loss_ctx=_build_loss_ctx,
                     sp_mesh=self.sp_mesh,
                     pack_max_length=self.config.pack_max_length,
+                    **({"profile_dir": profile_dir} if profile_dir is not None else {}),
                 )
 
             # The grouped Teacher packs are temporary.  Persist their outputs
