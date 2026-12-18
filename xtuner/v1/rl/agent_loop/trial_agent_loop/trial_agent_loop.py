@@ -99,7 +99,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     train_on_timeout: bool = False
     train_on_output_limit: bool = False
     train_on_sandbox_oom: bool = False
-    audit_glm_tools: bool = False
+    glm_tool_protocol_mode: Literal["off", "audit", "mask"] = "off"
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
@@ -163,7 +163,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         )
         self.config: TrialAgentLoopConfig = config
         self.tool_detector = (
-            GLMToolDetector(self.tokenizer) if config.audit_glm_tools and config.mode == "train" else None
+            GLMToolDetector(self.tokenizer)
+            if config.glm_tool_protocol_mode != "off" and config.mode == "train"
+            else None
         )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
         self._admission = config.trial_cfg.build_admission_gate(config.max_concurrent_samples)
@@ -485,6 +487,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     recovery=recovery,
                     processor=self.processor,
                     tool_detector=self.tool_detector,
+                    mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -643,6 +646,63 @@ def _finish_reason_for(terminal: RolloutTerminal, *, trace_truncated: bool = Fal
     return "stop"
 
 
+def _apply_glm_tool_protocol(
+    part: RolloutState,
+    *,
+    tool_turns: list[ToolTurn],
+    tool_detector: GLMToolDetector,
+    mask_errors: bool,
+) -> None:
+    if part.input_ids is None or part.labels is None or part.response_ids is None or part.train_meta is None:
+        raise ValueError("GLM tool auditing requires training fields and response_ids")
+    audit = tool_detector.inspect(part.input_ids, tool_turns)
+    if audit.length != len(part.labels):
+        raise ValueError("GLM tool audit length does not match training labels")
+    labels = part.labels
+    seq_len = len(labels)
+    for start, end in audit.turns:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool turn span: ({start}, {end}) for length {seq_len}")
+    audited_tokens = sum(1 for start, end in audit.turns for pos in range(start, end) if labels[pos] != -100)
+    error_positions: set[int] = set()
+    reason_positions: dict[str, set[int]] = {}
+    for start, end, reason, _ in audit.errors:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool error span: ({start}, {end}) for length {seq_len}")
+        for pos in range(start, end):
+            if labels[pos] != -100:
+                error_positions.add(pos)
+                reason_positions.setdefault(reason, set()).add(pos)
+
+    # 所有错误位都能映射到回复后缀后，才改写标签并发布审计结果。
+    keep: list[bool] | None = None
+    if mask_errors and error_positions:
+        resp_len = len(part.response_ids)
+        resp_offset = seq_len - resp_len
+        keep = [True] * resp_len
+        for pos in error_positions:
+            idx = pos - resp_offset
+            if not 0 <= idx < resp_len:
+                raise ValueError(
+                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {seq_len})"
+                )
+            keep[idx] = False
+
+    before_supervised = part.train_meta.supervised_tokens
+    if keep is not None:
+        part.apply_response_mask(keep)
+    masked_error_tokens = before_supervised - part.train_meta.supervised_tokens
+    if mask_errors:
+        assert masked_error_tokens == len(error_positions)
+    part.extra_fields["glm_tool_audit"] = asdict(audit)
+    part.extra_fields["glm_tool_protocol_stats"] = {
+        "audited_tokens": audited_tokens,
+        "student_error_tokens": len(error_positions),
+        "masked_error_tokens": masked_error_tokens,
+        "error_tokens_by_reason": {reason: len(positions) for reason, positions in reason_positions.items()},
+    }
+
+
 def materialize_training_segments(
     source: RolloutState,
     exported: list[TraceData],
@@ -653,9 +713,12 @@ def materialize_training_segments(
     recovery: _Recovery | None = None,
     processor: Any = None,
     tool_detector: GLMToolDetector | None = None,
+    mask_glm_tool_errors: bool = False,
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
+    if mask_glm_tool_errors and tool_detector is None:
+        raise ValueError("mask_glm_tool_errors=True requires tool_detector")
     if not exported:
         return Failure("TRACE_INCOMPLETE", "trace", "no committed training segments")
     if any(len(item["input_ids"]) > pack for item in exported):
@@ -702,12 +765,17 @@ def materialize_training_segments(
                         recovered_failure=asdict(recovery.failure),
                     )
             attach_trace_multimodal_inputs(part, item, processor)
-            if tool_detector is not None:
-                audit = tool_detector.inspect(item["input_ids"], item["tool_turns"])
-                part.extra_fields["glm_tool_audit"] = asdict(audit)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
+            # 在工具协议 mask 之前累计原始监督量，避免将全被工具 mask 清空的正常轨迹误判为 TRACE_INCOMPLETE。
             supervised_tokens += part.train_meta.supervised_tokens
+            if tool_detector is not None:
+                _apply_glm_tool_protocol(
+                    part,
+                    tool_turns=item["tool_turns"],
+                    tool_detector=tool_detector,
+                    mask_errors=mask_glm_tool_errors,
+                )
         if recovery is not None and supervised_tokens == 0:
             return Failure("TRACE_INCOMPLETE", "trace", f"{recovery.stage} trace has no supervised tokens")
         handed_off = True
