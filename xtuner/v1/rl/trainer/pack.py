@@ -4,7 +4,7 @@ import heapq
 import math
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, TypeAlias, cast
 
@@ -278,7 +278,7 @@ class RLDataPacker:
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
         self.split_size = 1024
-        strategy_map = {
+        strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
             "greedy": self._greedy_pack,
             "balance": self._balance_pack,
@@ -536,8 +536,7 @@ class RLDataPacker:
                 data_indices, num_tokens, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
             )
 
-        if self.dp_size <= 1 or (not has_multi_group and not has_aux_loads):
-            packs = run_global_lpt()
+        def schedule_baseline_packs(packs: list[PackIndices]) -> PackedDataIndices:
             # Length-sorted assignment correlates pack order with sequence length. Shuffle finished
             # packs so optimizer steps are not length-stratified.
             if not XTUNER_DETERMINISTIC:
@@ -546,6 +545,9 @@ class RLDataPacker:
                 _partition_packs(packs[dp_rank :: self.dp_size], self.optimizer_steps)
                 for dp_rank in range(self.dp_size)
             ]
+
+        if self.dp_size <= 1 or (not has_multi_group and not has_aux_loads):
+            return schedule_baseline_packs(run_global_lpt())
 
         loads = aux_loads if aux_loads is not None else [0] * len(data_lengths)
 
@@ -578,7 +580,7 @@ class RLDataPacker:
         if target_packs > min_per_dp:
             global_packs = run_global_lpt()
             if target_packs > len(global_packs) // self.dp_size:
-                return schedule_global_packs(global_packs)
+                return schedule_global_packs(global_packs) if has_aux_loads else schedule_baseline_packs(global_packs)
         for packs in per_dp:
             packs.sort(key=pack_load_key, reverse=True)
             packs.extend([] for _ in range(target_packs - len(packs)))
@@ -668,7 +670,8 @@ class RLDataPacker:
                 partitioned[dp][empty_step][0],
             )
             entries.append((dp, 0))
-        return partitioned
+        valid_steps = [step for step, entries in enumerate(step_non_empty) if entries]
+        return [[rank[step] for step in valid_steps] for rank in partitioned]
 
     def _pack_indices(self, data_indices: Sequence[int], data_lengths: Sequence[int]) -> OptimizerStepPackIndices:
         scheduled_lengths = [self._get_scheduled_length(data_index, data_lengths) for data_index in data_indices]

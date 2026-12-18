@@ -74,10 +74,24 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
+def _contains_bool(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype == np.bool_
+    if isinstance(value, (list, tuple)):
+        return any(_contains_bool(item) for item in value)
+    return False
+
+
 def _as_int_array(value: Any, name: str) -> np.ndarray:
-    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+    if isinstance(value, np.ndarray):
+        arr = value
+    elif hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
         arr = np.asarray(value.detach().cpu().numpy())
     else:
+        if _contains_bool(value):
+            raise ValueError(f"{name} must contain integer values, got bool")
         arr = np.asarray(value)
     if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
         raise ValueError(f"{name} must contain integer values, got dtype {arr.dtype}")
