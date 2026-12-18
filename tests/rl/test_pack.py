@@ -383,26 +383,23 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
     @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
     def test_zero_student_pack_inflation_and_aux_balance(self):
-        # 多 Teacher 视觉优先超预算回退全局 LPT，纯多模态路径蛇形均衡跨 DP 副负载，两者均零 Student 包数膨胀。
-        # 1) 多 Teacher 预算保护（Codex 反例：无保护会翻倍为 8 包，加保护保持与全局 LPT 相同的 4 包）
+        # 多 Teacher 超预算回退全局 LPT（含/不含视觉负载），纯多模态路径蛇形均衡跨 DP 副负载，均零包数膨胀。
         lengths = [5120] * 4 + [3072] * 4
         packer = RLDataPacker(8192, 4, 1, 1, pack_strategy="lpt")
-        base_plan, base_pad = packer.pack(lengths)
-        new_plan, new_pad = packer.pack(lengths, group_ids=[0] * 4 + [1] * 4, aux_loads=[4096, 4096, 0, 0] + [256] * 4)
-        _assert_plan_invariants(self, new_plan, lengths, 8192, 1, padding=new_pad, check_non_empty_steps=True)
-        self.assertEqual(
-            (sum(len(s) for r in new_plan for s in r), new_pad), (sum(len(s) for r in base_plan for s in r), base_pad)
-        )
+        _, base_pad = packer.pack(lengths)
+        for aux in ([4096, 4096, 0, 0] + [256] * 4, None):
+            with self.subTest(has_aux=aux is not None):
+                new_plan, new_pad = packer.pack(lengths, group_ids=[0] * 4 + [1] * 4, aux_loads=aux)
+                _assert_plan_invariants(self, new_plan, lengths, 8192, 1, padding=new_pad, check_non_empty_steps=True)
+                self.assertEqual(new_pad, base_pad)
 
-        # 2) 纯多模态旁路：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
+        # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
         mm_lengths, aux = [10] * 8, [400, 350, 300, 250, 100, 50, 0, 0]
         mm_packer = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt")
-        base_mm, base_mm_pad = mm_packer.pack(mm_lengths)
+        _, base_mm_pad = mm_packer.pack(mm_lengths)
         mm_plan, mm_pad = mm_packer.pack(mm_lengths, aux_loads=aux)
         _assert_plan_invariants(self, mm_plan, mm_lengths, 10, 2, padding=mm_pad, check_non_empty_steps=True)
-        self.assertEqual(
-            (sum(len(s) for r in mm_plan for s in r), mm_pad), (sum(len(s) for r in base_mm for s in r), base_mm_pad)
-        )
+        self.assertEqual(mm_pad, base_mm_pad)
         dp_aux = [sum(aux[i] for s in r for p in s for i in p) for r in mm_plan]
         self.assertLessEqual(max(dp_aux) - min(dp_aux), 50)
 
@@ -444,13 +441,33 @@ class TestBalancedLPTPacker(unittest.TestCase):
             self.assertLessEqual(pad, baseline_padding)
 
     def test_interleaved_steps_and_nondeterministic_alignment(self):
-        # 多 optimizer_steps 交错消灭步级模态分层，且非确定性打乱保持同微批槽位跨 DP 同步对齐。
+        # 多槽位交错混排重/轻视觉包，width==optimizer_steps 时优先跨 DP 微步对齐，非确定性共享洗牌保同步。
         lengths, aux = [10] * 16, [100] * 8 + [0] * 8
         packer = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt")
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
             det_plan, det_pad = packer.pack(lengths, aux_loads=aux)
         _assert_plan_invariants(self, det_plan, lengths, 10, 2, padding=det_pad, check_non_empty_steps=True)
-        self.assertTrue(all([sum(aux[i] for i in p) for p in r[s]] == [100, 0] for r in det_plan for s in range(2)))
+        for s in range(2):
+            for r in det_plan:
+                self.assertEqual(sorted(sum(aux[i] for i in p) for p in r[s]), [0, 100])
+            for slot in range(2):
+                self.assertEqual(len({sum(aux[i] for i in det_plan[dp][s][slot]) for dp in range(4)}), 1)
+
+        # width == optimizer_steps（每步单槽位）与 width 不可整除（width=3, S=2）边界：微步跨 DP 对齐。
+        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
+            eq_plan, eq_pad = RLDataPacker(128, 2, 1, 2, pack_strategy="lpt").pack(
+                [128] * 4, aux_loads=[100, 0, 100, 0]
+            )
+            _assert_plan_invariants(self, eq_plan, [128] * 4, 128, 2, padding=eq_pad, check_non_empty_steps=True)
+            self.assertEqual(
+                [{sum([100, 0, 100, 0][i] for i in eq_plan[dp][s][0]) for dp in range(2)} for s in range(2)],
+                [{100}, {0}],
+            )
+            odd_plan, odd_pad = RLDataPacker(10, 2, 1, 2, pack_strategy="lpt").pack(
+                [10] * 6, aux_loads=[100, 100, 50, 50, 0, 0]
+            )
+            _assert_plan_invariants(self, odd_plan, [10] * 6, 10, 2, padding=odd_pad, check_non_empty_steps=True)
+            self.assertEqual([len(odd_plan[0][s]) for s in range(2)], [2, 1])
 
         rng_state = random.getstate()
         try:
@@ -524,6 +541,8 @@ class TestMultimodalPatchCount(unittest.TestCase):
             ),
             ({"image_grid_thw": torch.tensor([[1, 6, 8], [2, 4, 4]])}, 80),
             ({"image_grid_thw": [[1, 4, 5]]}, 20),
+            ({"image_grid_thw": [[1, 2**32, 2**32]]}, 2**64),
+            ({"image_grid_thw": [], "num_img_tokens": [12]}, 12),
             ({"image_grid_thw": np.empty((0, 3), dtype=np.int64), "num_img_tokens": [32, 64]}, 96),
             ({"num_img_tokens": np.array([12, 34])}, 46),
             ({"num_img_tokens": torch.tensor([10, 20])}, 30),
@@ -535,6 +554,8 @@ class TestMultimodalPatchCount(unittest.TestCase):
 
         invalid_cases = [
             ({"image_grid_thw": np.array([[1, 4]])}, "image_grid_thw"),
+            ({"image_grid_thw": np.empty((0, 2), dtype=np.int64)}, "image_grid_thw"),
+            ({"image_grid_thw": np.array(3, dtype=np.int64)}, "image_grid_thw"),
             ({"image_grid_thw": np.array([[1, -4, 4]])}, "non-negative"),
             ({"image_grid_thw": np.array([[1.5, 4.0, 4.0]])}, "integer"),
             ({"image_grid_thw": [[True, 4, 5]]}, "integer"),
@@ -619,7 +640,10 @@ class TestDistillationPackingIntegration(unittest.TestCase):
         self.assertIsNone(self._adapter(["t0", "t1"], train=False).train_teacher_indices(missing))
         self.assertIsNone(self._adapter(["t0"]).train_teacher_indices(missing))
         states = [self._state(8, src, rid=i) for i, src in enumerate(["src_t1", "src_t0", "src_t1"])]
-        self.assertEqual(self._adapter(["t0", "t1"]).train_teacher_indices(states), [1, 0, 1])
+        multi = self._adapter(["t0", "t1"])
+        self.assertEqual(multi.train_teacher_indices(states), [1, 0, 1])
+        with self.assertRaisesRegex(KeyError, "unknown_src.*rollout_id=7"):
+            multi.train_teacher_indices([self._state(8, "unknown_src", rid=7)])
 
     def test_controller_fit_balances_and_gates_bypass(self):
         # 经公开 TrainingController.fit() 验证多 Teacher+视觉均衡、非 LPT/单 DP 旁路，以及 sample 多步保护不拆散 Trial。
