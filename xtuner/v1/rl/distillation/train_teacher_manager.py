@@ -47,6 +47,42 @@ DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 logger = get_logger()
 
+_MIN_DUMMY_LENGTH = 128
+_DUMMY_TOKENS_PER_SP_RANK = 8
+_TEACHER_BUCKET_THRESHOLD = 128
+
+
+def _align_teacher_pack_length(
+    real_len: int,
+    required_length: int,
+    pack_max_length: int | None,
+    sp_size: int,
+) -> int:
+    """Round a Teacher pack length up to a deterministic geometric bucket.
+
+    Short packs (``<= 128``) stay exact to avoid extra padding on small chunks;
+    longer packs round up on a 4-step-per-doubling grid (<=25% extra padding)
+    aligned to ``sp_size`` to bound FP8 Triton / ``torch.compile`` shape churn.
+    """
+    floor_len = max(real_len, required_length)
+    target = floor_len
+    if target > _TEACHER_BUCKET_THRESHOLD:
+        # For target in (2^k, 2^(k+1)], step = 2^(k-2) gives 4 buckets per doubling.
+        step = 1 << max(0, (target - 1).bit_length() - 3)
+        target = ((target + step - 1) // step) * step
+        if sp_size > 1:
+            target = ((target + sp_size - 1) // sp_size) * sp_size
+    if pack_max_length is not None:
+        target = max(floor_len, min(target, pack_max_length))
+    return target
+
+
+def _dummy_pack_length(sp_size: int, required_length: int, pack_max_length: int | None) -> int:
+    dummy_length = max(required_length, sp_size * _DUMMY_TOKENS_PER_SP_RANK, _MIN_DUMMY_LENGTH)
+    if pack_max_length is not None:
+        dummy_length = min(dummy_length, pack_max_length)
+    return dummy_length
+
 
 def _registered_process_groups() -> tuple[Any, ...]:
     """Return PyTorch's registered process groups behind one guarded private
@@ -166,9 +202,7 @@ class TrainTeacherManager:
         if sp_size == 1:
             return 1
         model_cfg = self._teacher_configs[teacher_index].model_cfg
-        text_cfg = model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
-        linear_attn = getattr(text_cfg, "linear_attention", None)
-        min_local_len = 1 if linear_attn is None else getattr(linear_attn, "min_sp_local_length", 1)
+        min_local_len = getattr(model_cfg, "min_sp_local_length", 1)
         if type(min_local_len) is not int or min_local_len < 1:
             raise ValueError(
                 f"Teacher {self._teacher_names[teacher_index]!r} has invalid min_sp_local_length={min_local_len!r}."
@@ -335,9 +369,12 @@ class TrainTeacherManager:
         # Step 2: 按 Teacher 分组,把各 Teacher 的样本用 LPT 重新装箱成轻量逻辑
         # pack 构造器;延迟到 Step 3 逐 chunk 物化并按需解析视觉 ref,避免整批 CPU
         # 像素张量同时常驻。
+        sp_size = sp_mesh.size() if sp_mesh is not None and sp_mesh.size() > 1 else 1
+
         def _materialize_teacher_pack(chunk_indices: tuple[int, ...], *, required_length: int) -> TrainTeacherPack:
             real_len = sum(sample_lengths[i] for i in chunk_indices)
-            full_pack = batch.materialize(chunk_indices, pad_to=max(real_len, required_length))
+            pad_to = _align_teacher_pack_length(real_len, required_length, pack_max_length, sp_size)
+            full_pack = batch.materialize(chunk_indices, pad_to=pad_to)
             data = full_pack.full_data
             return TrainTeacherPack(
                 seq_ctx=data["seq_ctx"],
@@ -574,13 +611,18 @@ class TrainTeacherManager:
                 resolve_mm_inputs(seq_ctx)
             seq_ctx = seq_ctx.to(DEVICE)
             if sp_enabled:
+                sp_size = sp_mesh.size()
+                padded_global_len = ((global_length + sp_size - 1) // sp_size) * sp_size
+                if padded_global_len < required_length:
+                    raise ValueError(
+                        f"Teacher {teacher_name!r} pack length {global_length} (SP-aligned {padded_global_len}) "
+                        f"is shorter than required_length={required_length}."
+                    )
                 seq_ctx = seq_ctx.split(sequence_parallel_mesh=sp_mesh)
             shifted_labels = local_pack.shifted_labels
         else:
             sp_size = sp_mesh.size() if sp_enabled else 1
-            dummy_length = max(required_length, sp_size * 8, 128)
-            if pack_max_length is not None:
-                dummy_length = min(dummy_length, pack_max_length)
+            dummy_length = _dummy_pack_length(sp_size, required_length, pack_max_length)
             dummy_input_ids = cast(
                 torch.LongTensor,
                 torch.zeros((1, dummy_length), dtype=torch.long, device=DEVICE),

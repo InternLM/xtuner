@@ -1,14 +1,40 @@
 """TrainBatch materialization contract tests.
 
-Covered behavior:
-- shift layout and per-sample advantage alignment (regression: a one-token
-  advantage mismatch used to shift the whole pack).
-- mixed-batch 3D MRoPE axes; VLM multimodal fields and 3D positions preserved.
-- top-k / sampled teacher targets aligned to the shifted layout.
-- pack concatenation along the sequence dimension and the padding value table
-  (labels=-100, advantages/rollout_logprobs=0, teacher_indices=-1, top-k
-  teacher tensors zero-padded, 3D positions arange, routed experts dummy ids).
-- template keys materialize on empty packs; mixed presence fails fast.
+Coverage map (one level per TestClass, one level per test):
+
+- TestTrainBatchMaterialize: single-sample shift layout, 3D MRoPE, VLM fields, and teacher targets.
+  - test_text_path_shifts_and_aligns_loss_inputs
+  - test_mixed_batch_extends_text_positions_to_3d
+  - test_vlm_keeps_mm_fields_and_3d_positions
+  - test_get_train_seq_ctx_mrope_continues_from_global_amax
+  - test_topk_teacher_targets_align_shifted_layout
+  - test_topk_targets_include_masked_response_rows
+  - test_sampled_targets_have_no_token_ids
+- TestTrainBatchPack: pack concatenation, padding value table, empty packs, dynamic pad_to, and unpack round-trip.
+  - test_packs_concatenate_along_sequence_and_pad
+  - test_pack_fields_round_trip_to_original_samples
+  - test_single_item_without_padding_preserves_fields
+  - test_empty_pack_materializes_all_padding
+  - test_empty_pack_skips_unused_critic_targets
+  - test_empty_pack_builds_critic_loss_with_required_targets
+  - test_rollout_logprobs_template_key_on_empty_pack
+  - test_teacher_template_keys_padded_on_empty_pack
+  - test_mixed_presence_within_pack_raises
+  - test_oversize_pack_raises
+  - test_padding_seq_ctx_uses_3d_positions_when_configured
+  - test_padding_seq_ctx_gets_dummy_routed_experts
+  - test_short_pack_pads_training_teacher_indices
+  - test_unpack_rows_restores_sample_major_order
+  - test_materialize_pad_to_targets_validation_and_empty_pack
+  - test_materialize_pad_to_multimodal_and_routed_experts
+- TestConfiguredTeacherLossKeys: ActorWorker teacher loss key projection.
+  - test_configured_teacher_loss_keys
+- TestTrainBatchTargets: target installation and trajectory export on CPU batches.
+  - test_set_old_values_and_ppo_targets_round_trip
+  - test_require_targets_rejects_incomplete_critic_targets
+  - test_set_ppo_targets_validates_lengths_before_writing
+  - test_trajectory_data_exports_complete_rows_and_boundaries
+  - test_trajectory_data_requires_reward_score
 """
 
 import unittest
@@ -163,6 +189,8 @@ def _make_state(
 
 
 class TestTrainBatchMaterialize(unittest.TestCase):
+    """Single-sample next-token shift, 3D MRoPE, multimodal fields, and teacher target alignment."""
+
     def test_text_path_shifts_and_aligns_loss_inputs(self):
         state = _make_state(
             response_ids=[20, 21, 22],
@@ -301,6 +329,8 @@ class TestTrainBatchMaterialize(unittest.TestCase):
 
 
 class TestTrainBatchPack(unittest.TestCase):
+    """Pack concatenation, tail padding, dynamic pad_to contracts, empty slots, and unpack round-trips."""
+
     def test_packs_concatenate_along_sequence_and_pad(self):
         first = _make_state(uid=1, response_ids=[20, 21], logprobs=[0.1, 0.2])
         second = _make_state(uid=2, prompt_ids=[30, 31], response_ids=[40], logprobs=[-0.3])
@@ -505,6 +535,13 @@ class TestTrainBatchPack(unittest.TestCase):
         torch.testing.assert_close(rows[1][1], torch.tensor([[4.0, 5.0, 6.0, 7.0, 8.0]]))
 
     def test_materialize_pad_to_targets_validation_and_empty_pack(self):
+        # 行为:验证 TrainBatch.materialize 的 pad_to 目标长度、trial_grad_tokens 对齐、
+        # 非法参数与 pack_max_length<=0 fail-fast、以及空 pack (pad_to=0 钳制为 1 / 正数 pad_to) 行为。
+        for bad_cap in (0, -4, False):
+            with self.subTest(bad_pack_max_length=bad_cap):
+                with self.assertRaisesRegex(ValueError, "pack_max_length"):
+                    _make_batch([], pack_max_length=bad_cap)  # type: ignore[arg-type]
+
         # Two samples with non-SP-divisible combined shifted length 7 (3 + 4), capacity 16.
         batch = _make_batch(
             [
@@ -536,8 +573,49 @@ class TestTrainBatchPack(unittest.TestCase):
         self.assertEqual(empty_zero.full_data["seq_ctx"].num_padding, 1)
         self.assertEqual(empty_zero.full_data["trial_grad_tokens"].shape, (1, 1))
 
+        empty_pos = batch.materialize((), pad_to=4)
+        self.assertEqual(empty_pos.full_data["seq_ctx"].input_ids.shape[1], 4)
+        self.assertEqual(empty_pos.full_data["seq_ctx"].num_padding, 4)
+        self.assertEqual(empty_pos.full_data["shifted_labels"].shape, (1, 4))
+        self.assertEqual(empty_pos.full_data["trial_grad_tokens"].shape, (1, 4))
+
+    def test_materialize_pad_to_multimodal_and_routed_experts(self):
+        # 行为:多模态(3D position_ids + mm_token_type_ids)且 has_routed_experts=True 下,
+        # pad_to 零 padding 与部分 padding 均保持 position_ids / mm_token_type_ids / routed_experts 长度一致。
+        pixel_values = np.ones((1, 2, 3), dtype=np.float32)
+        image_grid_thw = np.array([[1, 2, 3]], dtype=np.int32)
+        mm_token_type_ids = np.array([[1, 1, 0]], dtype=np.int64)
+        routed_experts = np.zeros((4, 1, 1), dtype=np.int64)
+        state = _make_state(
+            prompt_ids=[100, 101, 102],
+            response_ids=[103, 104],
+            position_ids=np.array([[[0, 1, 2]], [[0, 1, 2]], [[0, 1, 2]]], dtype=np.int64),
+            mm_info={
+                "pixel_values": pixel_values,
+                "image_grid_thw": image_grid_thw,
+                "mm_token_type_ids": mm_token_type_ids,
+            },
+            routed_experts=routed_experts,
+        )
+        batch = _make_batch([state], [1.0], pack_max_length=16, use_3d=True, has_routed_experts=True)
+
+        for pad_to, expected_len, expected_padding in ((4, 4, 0), (7, 7, 3)):
+            with self.subTest(pad_to=pad_to):
+                pack = batch.materialize((0,), pad_to=pad_to)
+                seq_ctx = pack.full_data["seq_ctx"]
+                self.assertEqual(seq_ctx.input_ids.shape, (1, expected_len))
+                self.assertEqual(seq_ctx.num_padding, expected_padding)
+                self.assertEqual(tuple(seq_ctx.position_ids.shape), (3, 1, expected_len))
+                self.assertEqual(tuple(seq_ctx.mm_token_type_ids.shape), (1, expected_len))
+                self.assertEqual(seq_ctx.mm_token_type_ids[0, :4].tolist(), [1, 1, 0, 0])
+                self.assertTrue(torch.all(seq_ctx.mm_token_type_ids[0, 4:] == 0))
+                expert_rows = sum(entry.shape[0] for entry in seq_ctx.rollout_routed_experts)
+                self.assertEqual(expert_rows, expected_len)
+
 
 class TestConfiguredTeacherLossKeys(unittest.TestCase):
+    """ActorWorker teacher_loss_keys projection for rollout and training teachers."""
+
     def test_configured_teacher_loss_keys(self):
         topk = _rollout_distillation_config(
             DistillationLossConfig(
@@ -569,10 +647,6 @@ class TestConfiguredTeacherLossKeys(unittest.TestCase):
             with self.subTest(config=config):
                 worker.config = SimpleNamespace(distillation_config=config)
                 self.assertEqual(worker.teacher_loss_keys(), expected)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestTrainBatchTargets(unittest.TestCase):
@@ -635,3 +709,7 @@ class TestTrainBatchTargets(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reward score"):
             batch.trajectory_data()
+
+
+if __name__ == "__main__":
+    unittest.main()

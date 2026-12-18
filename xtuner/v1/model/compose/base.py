@@ -53,6 +53,10 @@ class BaseComposeConfig(XTunerBaseModelConfig):
     freeze_projector: bool = False
     freeze_language: bool = False
 
+    @property
+    def min_sp_local_length(self) -> int:
+        return self.text_config.min_sp_local_length
+
 
 def init_world_mesh():
     device = DEVICE

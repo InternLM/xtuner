@@ -148,6 +148,10 @@ class XTunerBaseModelConfig(PydanticBaseModel):
     def hf_config(self) -> PretrainedConfig | None:
         return None
 
+    @property
+    def min_sp_local_length(self) -> int:
+        return 1
+
     def save_hf(self, hf_path: str | Path):
         if self.hf_config is None:
             raise NotImplementedError("The `hf_config` property must be implemented to save in HuggingFace format.")
@@ -364,6 +368,10 @@ class TransformerConfig(XTunerBaseModelConfig):
         data["rope_parameters_cfg"] = RopeParametersConfig(**default_params_data)
 
         return data
+
+    @property
+    def min_sp_local_length(self) -> int:
+        return getattr(getattr(self, "linear_attention", None), "min_sp_local_length", 1)
 
     @property
     def rope_theta(self) -> float | None:

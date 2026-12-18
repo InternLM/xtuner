@@ -91,6 +91,8 @@ class TrainBatch:
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
     ) -> None:
+        if type(pack_max_length) is not int or pack_max_length <= 0:
+            raise ValueError(f"pack_max_length must be positive, got {pack_max_length!r}")
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
@@ -110,20 +112,7 @@ class TrainBatch:
                 if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
                     raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
 
-    def materialize(self, indices: tuple[int, ...], *, pad_to: int | None = None) -> FullPack:
-        """Concatenate one pack's CPU samples and tail-pad it to capacity.
-
-        Args:
-            indices (tuple[int, ...]): Local sample indices of the pack.
-            pad_to (int | None): Optional packed length target within
-                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
-
-        Returns:
-            FullPack: The packed CPU sequence context and loss fields.
-        """
-        samples = [self._samples[index] for index in indices]
-        lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
-        total_tokens = sum(lengths)
+    def _resolve_target_length(self, total_tokens: int, *, has_samples: bool, pad_to: int | None) -> int:
         if total_tokens > self.pack_max_length:
             raise ValueError(f"Pack tokens {total_tokens} exceed pack_max_length {self.pack_max_length}")
         target_length = self.pack_max_length if pad_to is None else pad_to
@@ -131,9 +120,28 @@ class TrainBatch:
             raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
         if target_length < total_tokens or target_length > self.pack_max_length:
             raise ValueError(f"pad_to ({target_length}) must be in [{total_tokens}, {self.pack_max_length}]")
-        if not samples and target_length == 0:
+        if not has_samples and target_length == 0:
             # Guard empty scheduling-only slots when pad_to=0 so SequenceContext.cat never gets [].
-            target_length = min(1, self.pack_max_length)
+            return 1
+        return target_length
+
+    def materialize(self, indices: tuple[int, ...], *, pad_to: int | None = None) -> FullPack:
+        """Concatenate one pack's CPU samples and tail-pad it to capacity.
+
+        Args:
+            indices (tuple[int, ...]): Local sample indices of the pack.
+            pad_to (int | None): Optional packed length target within
+                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
+                For an empty pack, ``pad_to=0`` is clamped to ``1`` so the materialized
+                ``SequenceContext`` remains non-empty.
+
+        Returns:
+            FullPack: The packed CPU sequence context and loss fields.
+        """
+        samples = [self._samples[index] for index in indices]
+        lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
+        total_tokens = sum(lengths)
+        target_length = self._resolve_target_length(total_tokens, has_samples=bool(samples), pad_to=pad_to)
         padding_len = target_length - total_tokens
 
         fields: dict[str, torch.Tensor | None] = {}
