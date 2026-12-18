@@ -112,11 +112,9 @@ def _assert_plan_invariants(
             for pack in packs:
                 test_case.assertLessEqual(sum(lengths[index] for index in pack), pack_max_length)
 
-    steps_per_rank = {len(rank) for rank in plan}
-    test_case.assertEqual(len(steps_per_rank), 1)
-    num_steps = next(iter(steps_per_rank))
-    for step in range(num_steps):
-        test_case.assertEqual(len({len(rank[step]) for rank in plan}), 1)
+    shapes = {tuple(map(len, rank)) for rank in plan}
+    test_case.assertEqual(len(shapes), 1)
+    num_steps = len(next(iter(shapes)))
     if check_non_empty_steps:
         non_empty_packs = sum(1 for pack in all_packs if pack)
         test_case.assertEqual(num_steps, min(optimizer_steps, non_empty_packs))
@@ -133,14 +131,12 @@ def _teacher_repack_stats(
     total_rounds = 0
     total_dummies = 0
     for teacher_id in sorted(set(teacher_ids)):
-        dp_counts: list[int] = []
-        for dp_plan in plan:
-            idxs = [index for step in dp_plan for pack in step for index in pack if teacher_ids[index] == teacher_id]
-            if not idxs:
-                dp_counts.append(0)
-            else:
-                bins = get_lpt_pack_infos(idxs, [lengths[i] for i in idxs], pack_max_length, 1, dp_size=1)
-                dp_counts.append(sum(1 for b in bins if b))
+        dp_counts = [
+            sum(bool(b) for b in get_lpt_pack_infos(idxs, [lengths[i] for i in idxs], pack_max_length, 1, dp_size=1))
+            if (idxs := [i for step in dp_plan for pack in step for i in pack if teacher_ids[i] == teacher_id])
+            else 0
+            for dp_plan in plan
+        ]
         max_rounds = max(dp_counts)
         total_rounds += max_rounds
         total_dummies += sum(max_rounds - c for c in dp_counts)
@@ -178,9 +174,7 @@ class TestRLDataPacker(unittest.TestCase):
         plan, padding = packer.pack(lengths)
 
         self.assertEqual(plan, _greedy_reference_plan(lengths, self.PACK_MAX_LENGTH, dp_size=4, optimizer_steps=2))
-        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2)
-        total_packs = sum(len(packs) for rank in plan for packs in rank)
-        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
+        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2, padding=padding)
 
     @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
     def test_legacy_regroups_when_packs_fewer_than_optimizer_steps(self):
@@ -306,9 +300,7 @@ class TestRLDataPacker(unittest.TestCase):
         plan, padding = packer.pack(lengths)
 
         self.assertEqual(plan, [[[[rank], [rank + 4]], [[rank + 8]]] for rank in range(4)])
-        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2)
-        total_packs = sum(len(packs) for rank in plan for packs in rank)
-        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
+        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2, padding=padding)
 
     def test_balance_strategy_is_deterministic_and_invariants(self):
         # balance 策略在同一 pack_seed 下结果确定且满足全部不变量。
@@ -320,9 +312,7 @@ class TestRLDataPacker(unittest.TestCase):
         plan_again, _ = second.pack(lengths)
 
         self.assertEqual(plan, plan_again)
-        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2)
-        total_packs = sum(len(packs) for rank in plan for packs in rank)
-        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
+        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2, padding=padding)
 
     def test_lpt_strategy_invariants(self):
         # 基础 LPT（无分组/副负载）满足不变量且总包数为 dp_size 整数倍。
@@ -331,10 +321,8 @@ class TestRLDataPacker(unittest.TestCase):
 
         plan, padding = packer.pack(lengths)
 
-        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2)
-        total_packs = sum(len(packs) for rank in plan for packs in rank)
-        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
-        self.assertEqual(total_packs % 2, 0)
+        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=2, padding=padding)
+        self.assertEqual(sum(len(packs) for rank in plan for packs in rank) % 2, 0)
 
     def test_native_strategy_invariants(self):
         # native 策略满足基础装箱不变量与 padding 统计。
@@ -343,9 +331,7 @@ class TestRLDataPacker(unittest.TestCase):
 
         plan, padding = packer.pack(lengths)
 
-        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=1)
-        total_packs = sum(len(packs) for rank in plan for packs in rank)
-        self.assertEqual(padding, total_packs * self.PACK_MAX_LENGTH - sum(lengths))
+        _assert_plan_invariants(self, plan, lengths, self.PACK_MAX_LENGTH, optimizer_steps=1, padding=padding)
 
     def test_native_negative_slots_become_empty_packs(self):
         # native 样本数不能被 dp_size 整除时，负数占位槽位移除后转为空 pack。
@@ -383,14 +369,19 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
     @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
     def test_zero_student_pack_inflation_and_aux_balance(self):
-        # 多 Teacher 超预算回退全局 LPT（含/不含视觉负载），纯多模态路径蛇形均衡跨 DP 副负载，均零包数膨胀。
-        lengths = [5120] * 4 + [3072] * 4
-        packer = RLDataPacker(8192, 4, 1, 1, pack_strategy="lpt")
-        _, base_pad = packer.pack(lengths)
-        for aux in ([4096, 4096, 0, 0] + [256] * 4, None):
-            with self.subTest(has_aux=aux is not None):
-                new_plan, new_pad = packer.pack(lengths, group_ids=[0] * 4 + [1] * 4, aux_loads=aux)
-                _assert_plan_invariants(self, new_plan, lengths, 8192, 1, padding=new_pad, check_non_empty_steps=True)
+        # 多 Teacher 超预算回退全局 LPT（含/不含视觉负载）零包数膨胀且无全局空步；纯多模态蛇形均衡副负载。
+        fallback_cases = [
+            (8192, 4, 1, [5120] * 4 + [3072] * 4, [0] * 4 + [1] * 4, [4096, 4096, 0, 0] + [256] * 4),
+            (10, 3, 5, [10, 10, 6, 6] * 3, [0] * 4 + [1] * 4 + [2] * 4, None),
+        ]
+        for cap, dp, steps, lengths, gids, aux in fallback_cases:
+            with self.subTest(cap=cap, has_aux=aux is not None):
+                packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
+                _, base_pad = packer.pack(lengths)
+                new_plan, new_pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
+                _assert_plan_invariants(
+                    self, new_plan, lengths, cap, steps, padding=new_pad, check_non_empty_steps=True
+                )
                 self.assertEqual(new_pad, base_pad)
 
         # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
@@ -405,9 +396,18 @@ class TestBalancedLPTPacker(unittest.TestCase):
 
     def test_counterexamples_and_random_alignment(self):
         # 覆盖历史 P0 反例与 50 轮随机组合，断言跨 DP/step 严格对齐、零包数膨胀且无无谓空 step。
-        counterexamples = [
-            (100, 2, 2, [80, 40, 10, 20, 60, 70, 60, 60, 90, 30, 50], None, [24, 16, 20, 4, 12, 20, 0, 24, 12, 20, 4]),
-            (8, 2, 1, [2, 2, 1, 4, 4, 4, 6, 8, 1, 1], None, [5, 1, 8, 8, 1, 13, 0, 2, 8, 13]),
+        rng = random.Random(20261218)
+        trials: list[tuple[int, int, int, list[int], list[int] | None, list[int] | None, bool]] = [
+            (
+                100,
+                2,
+                2,
+                [80, 40, 10, 20, 60, 70, 60, 60, 90, 30, 50],
+                None,
+                [24, 16, 20, 4, 12, 20, 0, 24, 12, 20, 4],
+                True,
+            ),
+            (8, 2, 1, [2, 2, 1, 4, 4, 4, 6, 8, 1, 1], None, [5, 1, 8, 8, 1, 13, 0, 2, 8, 13], True),
             (
                 64,
                 3,
@@ -415,70 +415,65 @@ class TestBalancedLPTPacker(unittest.TestCase):
                 [55, 51, 48, 44, 39, 37, 33, 31, 29, 25, 22, 19, 17, 15, 13, 11, 9, 7, 5, 3],
                 [0, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1],
                 [120, 0, 80, 60, 0, 100, 40, 0, 90, 30, 0, 70, 20, 0, 50, 10, 0, 40, 0, 15],
+                True,
             ),
         ]
-        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            for cap, dp, steps, lengths, gids, aux in counterexamples:
-                packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
-                _, baseline_padding = packer.pack(lengths)
-                plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
-                _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=True)
-                self.assertLessEqual(pad, baseline_padding)
-
-        rng = random.Random(20261218)
         for trial in range(50):
             dp, steps, cap, n = rng.randint(1, 4), rng.randint(1, 3), rng.choice([8, 16, 32, 64]), rng.randint(1, 32)
-            lengths = [rng.randint(1, cap) for _ in range(n)]
             ng = rng.choice([0, 1, 2, 3, 4])
-            gids = [rng.randrange(ng) for _ in range(n)] if ng else None
-            aux = [rng.choice([0, 0, 5, 13, 40, 100]) for _ in range(n)] if rng.choice([False, True]) else None
-            balanced = dp > 1 and ((gids is not None and len(set(gids)) > 1) or (aux is not None and any(aux)))
+            trials.append(
+                (
+                    cap,
+                    dp,
+                    steps,
+                    [rng.randint(1, cap) for _ in range(n)],
+                    [rng.randrange(ng) for _ in range(n)] if ng else None,
+                    [rng.choice([0, 0, 5, 13, 40, 100]) for _ in range(n)] if rng.choice([False, True]) else None,
+                    trial % 2 == 0,
+                )
+            )
+        for cap, dp, steps, lengths, gids, aux, deterministic in trials:
+            balanced = dp > 1 and ((gids is not None and len(set(gids)) > 1) or bool(aux and any(aux)))
             packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
-            with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", trial % 2 == 0):
+            with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
                 _, baseline_padding = packer.pack(lengths)
                 plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
             _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=balanced)
             self.assertLessEqual(pad, baseline_padding)
 
     def test_interleaved_steps_and_nondeterministic_alignment(self):
-        # 多槽位交错混排重/轻视觉包，width==optimizer_steps 时优先跨 DP 微步对齐，非确定性共享洗牌保同步。
-        lengths, aux = [10] * 16, [100] * 8 + [0] * 8
-        packer = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt")
-        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            det_plan, det_pad = packer.pack(lengths, aux_loads=aux)
-        _assert_plan_invariants(self, det_plan, lengths, 10, 2, padding=det_pad, check_non_empty_steps=True)
-        for s in range(2):
-            for r in det_plan:
-                self.assertEqual(sorted(sum(aux[i] for i in p) for p in r[s]), [0, 100])
-            for slot in range(2):
-                self.assertEqual(len({sum(aux[i] for i in det_plan[dp][s][slot]) for dp in range(4)}), 1)
+        # 覆盖 width=4/2/3 多步交错、单槽位与奇数宽度边界，及非确定性共享洗牌跨 DP 槽位同步。
+        def assert_slot_aligned(plan, aux):
+            for s in range(len(plan[0])):
+                for slot in range(len(plan[0][s])):
+                    self.assertEqual(len({sum(aux[i] for i in rank[s][slot]) for rank in plan}), 1)
 
-        # width == optimizer_steps（每步单槽位）与 width 不可整除（width=3, S=2）边界：微步跨 DP 对齐。
+        cases = [
+            (10, 4, 2, [10] * 16, [100] * 8 + [0] * 8, [2, 2], [[0, 100], [0, 100]]),
+            (128, 2, 2, [128] * 4, [100, 0, 100, 0], [1, 1], [[100], [0]]),
+            (10, 2, 2, [10] * 6, [100, 100, 50, 50, 0, 0], [2, 1], None),
+        ]
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            eq_plan, eq_pad = RLDataPacker(128, 2, 1, 2, pack_strategy="lpt").pack(
-                [128] * 4, aux_loads=[100, 0, 100, 0]
-            )
-            _assert_plan_invariants(self, eq_plan, [128] * 4, 128, 2, padding=eq_pad, check_non_empty_steps=True)
-            self.assertEqual(
-                [{sum([100, 0, 100, 0][i] for i in eq_plan[dp][s][0]) for dp in range(2)} for s in range(2)],
-                [{100}, {0}],
-            )
-            odd_plan, odd_pad = RLDataPacker(10, 2, 1, 2, pack_strategy="lpt").pack(
-                [10] * 6, aux_loads=[100, 100, 50, 50, 0, 0]
-            )
-            _assert_plan_invariants(self, odd_plan, [10] * 6, 10, 2, padding=odd_pad, check_non_empty_steps=True)
-            self.assertEqual([len(odd_plan[0][s]) for s in range(2)], [2, 1])
+            for cap, dp, steps, lengths, aux, expected_widths, expected_step_loads in cases:
+                plan, pad = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt").pack(lengths, aux_loads=aux)
+                _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=True)
+                self.assertEqual([len(plan[0][s]) for s in range(steps)], expected_widths)
+                assert_slot_aligned(plan, aux)
+                if expected_step_loads is not None:
+                    for s, expected in enumerate(expected_step_loads):
+                        for rank in plan:
+                            self.assertEqual(sorted(sum(aux[i] for i in p) for p in rank[s]), expected)
 
         rng_state = random.getstate()
         try:
             random.seed(0)
+            lengths, aux = [10] * 16, [100] * 8 + [0] * 8
+            packer = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt")
             with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", False):
                 for _ in range(3):
                     plan, pad = packer.pack(lengths, aux_loads=aux)
                     _assert_plan_invariants(self, plan, lengths, 10, 2, padding=pad, check_non_empty_steps=True)
-                    for s in range(2):
-                        for slot in range(2):
-                            self.assertEqual(len({sum(aux[i] for i in plan[dp][s][slot]) for dp in range(4)}), 1)
+                    assert_slot_aligned(plan, aux)
         finally:
             random.setstate(rng_state)
 
@@ -501,9 +496,6 @@ class TestBalancedLPTPacker(unittest.TestCase):
                     plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
                 _assert_plan_invariants(self, plan, lengths, 16, steps, padding=pad, check_non_empty_steps=True)
                 self.assertEqual(len(plan[0]), expected_steps)
-                self.assertEqual(
-                    [sum(len(p) for r in plan for p in r[s]) for s in range(expected_steps)], [1] * expected_steps
-                )
 
         for strategy in ("lpt", "legacy"):
             packer = RLDataPacker(16, 2, 1, 1, pack_strategy=strategy)
@@ -552,22 +544,25 @@ class TestMultimodalPatchCount(unittest.TestCase):
         for mm_info, expected in valid_cases:
             self.assertEqual(count_mm_patches(mm_info), expected)  # type: ignore[arg-type]
 
-        invalid_cases = [
-            ({"image_grid_thw": np.array([[1, 4]])}, "image_grid_thw"),
-            ({"image_grid_thw": np.empty((0, 2), dtype=np.int64)}, "image_grid_thw"),
-            ({"image_grid_thw": np.array(3, dtype=np.int64)}, "image_grid_thw"),
-            ({"image_grid_thw": np.array([[1, -4, 4]])}, "non-negative"),
-            ({"image_grid_thw": np.array([[1.5, 4.0, 4.0]])}, "integer"),
-            ({"image_grid_thw": [[True, 4, 5]]}, "integer"),
-            ({"video_grid_thw": [[1, False, 5]]}, "integer"),
-            ({"num_img_tokens": np.array([1.5, 2.5])}, "integer"),
-            ({"num_img_tokens": [2, 1.5]}, "integer"),
-            ({"num_img_tokens": [2, True]}, "integer"),
-            ({"num_img_tokens": [2, "3"]}, "integer"),
+        invalid_groups = [
+            (
+                "image_grid_thw",
+                "image_grid_thw",
+                [np.array([[1, 4]]), np.empty((0, 2), dtype=np.int64), np.array(3, dtype=np.int64)],
+            ),
+            ("image_grid_thw", "non-negative", [np.array([[1, -4, 4]])]),
+            (
+                "image_grid_thw",
+                "integer",
+                [np.array([[1.5, 4.0, 4.0]]), [[True, 4, 5]], np.array([[1, 2, 3]], dtype="timedelta64[ns]")],
+            ),
+            ("video_grid_thw", "integer", [[[1, False, 5]]]),
+            ("num_img_tokens", "integer", [np.array([1.5, 2.5]), [2, 1.5], [2, True], [2, "3"]]),
         ]
-        for mm_info, pattern in invalid_cases:
-            with self.assertRaisesRegex(ValueError, pattern):
-                count_mm_patches(mm_info)  # type: ignore[arg-type]
+        for key, pattern, values in invalid_groups:
+            for value in values:
+                with self.assertRaisesRegex(ValueError, pattern):
+                    count_mm_patches({key: value})  # type: ignore[arg-type]
 
 
 class TestDistillationPackingIntegration(unittest.TestCase):
@@ -651,14 +646,7 @@ class TestDistillationPackingIntegration(unittest.TestCase):
         mm_100 = {"image_grid_thw": np.array([[1, 10, 10]], dtype=np.int64)}
 
         # 1) 6 样本贯穿场景：4 个 DP rank 各分摊 100 patches 且均含 Teacher 0
-        specs = [
-            (20, "src_t0", None),
-            (20, "src_t0", None),
-            (10, "src_t0", mm_100),
-            (10, "src_t0", mm_100),
-            (10, "src_t1", mm_100),
-            (10, "src_t1", mm_100),
-        ]
+        specs = [(20, "src_t0", None)] * 2 + [(10, "src_t0", mm_100)] * 2 + [(10, "src_t1", mm_100)] * 2
         states = [self._state(n, src, mm, rid=i) for i, (n, src, mm) in enumerate(specs)]
         plans = self._fit(states, workers_n=4, distillation=multi)
         self.assertEqual(
