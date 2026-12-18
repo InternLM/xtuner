@@ -74,16 +74,14 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
-def _is_array_like(value: Any) -> bool:
-    return isinstance(value, np.ndarray) or (
-        hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy")
-    )
-
-
-def _to_cpu_numpy(value: Any) -> np.ndarray:
+def _as_int_array(value: Any, name: str) -> np.ndarray:
     if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
-        return np.asarray(value.detach().cpu().numpy())
-    return np.asarray(value)
+        arr = np.asarray(value.detach().cpu().numpy())
+    else:
+        arr = np.asarray(value)
+    if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"{name} must contain integer values, got dtype {arr.dtype}")
+    return arr.astype(np.int64, copy=False)
 
 
 def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
@@ -102,41 +100,30 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
         grid = mm_info.get(key)
         if grid is None:
             continue
-        arr = _to_cpu_numpy(grid)
+        arr = _as_int_array(grid, key)
         if arr.size == 0:
             continue
         if arr.ndim == 0 or arr.shape[-1] != 3:
             raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
-        if not np.issubdtype(arr.dtype, np.integer):
-            raise ValueError(f"{key} must contain integer dimensions, got dtype {arr.dtype}")
-        arr_i64 = arr.astype(np.int64, copy=False)
-        if np.any(arr_i64 < 0):
+        if np.any(arr < 0):
             raise ValueError(f"{key} dimensions must be non-negative")
         has_grid = True
-        patches += int(arr_i64.prod(axis=-1, dtype=np.int64).sum())
+        patches += int(arr.prod(axis=-1, dtype=np.int64).sum())
     if has_grid:
-        return max(0, patches)
+        return patches
 
     num_img_tokens = mm_info.get("num_img_tokens")
     if num_img_tokens is None:
         return 0
-    total = 0
-    stack: list[Any] = [num_img_tokens]
-    while stack:
-        item = stack.pop()
-        if item is None:
-            continue
-        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
-            total += int(item)
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
-        elif _is_array_like(item):
-            arr = _to_cpu_numpy(item)
-            if arr.size > 0:
-                if not np.issubdtype(arr.dtype, np.integer):
-                    raise ValueError(f"num_img_tokens must contain integer values, got dtype {arr.dtype}")
-                total += int(arr.astype(np.int64, copy=False).sum())
-    return max(0, total)
+
+    def _sum_tokens(value: Any) -> int:
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (list, tuple)):
+            return sum(_sum_tokens(item) for item in value)
+        return int(_as_int_array(value, "num_img_tokens").sum())
+
+    return max(0, _sum_tokens(num_img_tokens))
 
 
 class RolloutFunctionCall(BaseModel):
