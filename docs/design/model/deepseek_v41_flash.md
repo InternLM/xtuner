@@ -188,11 +188,55 @@ anything else, so this equals the tokenization of the whole conversation; the
 tests assert it on the released tokenizer. A tokenizer that lacks one of the
 special tokens is rejected before any token is produced.
 
-Thinking mode and tool calls have their own markup, which this template does
-not render: they are rejected, also as fields of a message (`thinking`,
-`reasoning_content`, `tool_calls`), rather than dropped silently. So is every
-role but system, user and assistant. The text-only entry takes no images; the
-vision-language one renders them (§9.1).
+Both text and image SFT accept the following optional JSONL fields on each sample.
+
+| Field | Meaning |
+| --- | --- |
+| `thinking_mode` | `"chat"` or `"thinking"`. If absent, a nonempty assistant `reasoning_content` (alias `thinking`) or an explicit effort enables thinking. |
+| `reasoning_effort` | Integer 1–100 or `"low"` (50), `"high"` (75, default), `"max"` (100). The prefix appears once in thinking mode. |
+| `drop_thinking` | Defaults to true. As in the released encoder, history before the last user or mid-conversation system message loses its reasoning. Tool schemas keep history. Use false to train every reasoning turn. |
+| `tools` | OpenAI function definitions. These go on the first system message, inserting one if needed. Definitions can also be supplied directly on a system message. |
+
+For example, one training row (shown formatted for readability) can contain
+a complete tool exchange.
+
+```json
+{
+  "thinking_mode": "thinking",
+  "reasoning_effort": 50,
+  "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}}}],
+  "messages": [
+    {"role": "user", "content": "Look up record 7."},
+    {"role": "assistant", "reasoning_content": "Use the record ID.", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "lookup", "arguments": {"id": 7}}}]},
+    {"role": "tool", "tool_call_id": "c", "content": "Blue"},
+    {"role": "assistant", "reasoning_content": "The lookup succeeded.", "content": "Blue"}
+  ]
+}
+```
+
+The assistant header including the opening `<think>` is masked. The generated
+reasoning, closing `</think>`, answer, DSML calls and EOS are supervised together.
+In chat mode the header includes `</think>`, which is masked. A per-message
+`loss: false` or `only_last_assistant_loss` applies to the entire assistant turn.
+Tool results can contain text or, for VL, a list of text and image blocks.
+They are rendered inside user messages and masked. Parallel results are matched
+by call ID and placed in the assistant's call order. The image grids, pixels
+and placeholder spans follow the same order, even if replies arrive out of order.
+The text and VL tokenizer hashes include the format revision. Rebuild explicitly
+pinned caches when switching formats.
+
+Parallel calls need unique, nonempty string IDs within the turn. Results must
+cover all calls in that turn. One missing result ID is allowed if exactly one
+call remains after matching the named results. A single unnamed call may use
+a generated result ID. An assistant call can end a training example before
+any results arrive.
+
+For overlong thinking or tool-use examples, `SAMPLE_MAX_LENGTH` keeps the
+prefix through the last complete supervised assistant turn that fits. This
+includes EOS unless `wo_eos` is set. If no such turn fits, the tokenizer
+reports zero tokens so the dataset drops the example. The turn loss masks
+are applied before choosing the cutoff. Plain chat keeps its token limit.
+The VL tokenizer drops any images and grids beyond the retained prefix.
 
 Registered as `deepseek-v4.1` in four places: the messages module, its package
 `__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
@@ -876,6 +920,10 @@ allocator's account was not located.
   and `tests/module/attention/test_csa2_attention.py`: the kernel backend of
   the model against its torch backend.
 - `tests/datasets/test_deepseek_v41_chat.py`: the chat template, including §5.3.
+- `tests/datasets/test_deepseek_v41_tools.py` covers reasoning, tool schemas,
+  DSML, supervision and image replies. Set `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`
+  to a release with `encoding/encoding.py` to compare prompts and tokens, then
+  parse the supervised tokens with the released completion parser.
 - `tests/model/test_deepseek_v41_reference_parity.py`: the comparison of §5;
   it skips when AutoModel is not importable (`XTUNER_TEST_AUTOMODEL_DIR`).
 - `tests/model/test_deepseek_v41_load.py`, added: the strict loading of the released layouts on
@@ -1070,7 +1118,7 @@ updates (§9.5). What is left is in §9.7.
 
 ### 9.1 What an image is, in the data
 
-The chat layout of §3.8 renders an image block of a user message as one image
+The chat layout of §3.8 renders an image block in a user message or a tool result as one image
 span, every position of which carries the image token (`image_token_id`, 129264
 in the release):
 
