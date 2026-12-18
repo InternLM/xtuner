@@ -18,6 +18,7 @@ TestGlm53VisionForwardParity
 TestGlm53VisionProductionAttention
     test_flash_attention_matches_eager             flash kernel 与 eager 基准一致
     test_cpu_pixel_values_are_moved_to_device      CPU 上的 pixel_values 由塔自己搬设备
+    test_cuda_patch_embed_matches_conv3d           CUDA 上 F.linear 路径与 Conv3d 数值一致且梯度正常
 TestGlm53Bf16CastParity
     test_cpu_cast_matches_gpu_cast_bitwise         CPU/GPU fp32->bf16 同为 RNE，逐位一致
 TestGlm53VisionSequenceParallel
@@ -339,6 +340,30 @@ class TestGlm53VisionProductionAttention:
         # grid_thw 走 SequenceContext.to()，生产里已在 device 上；只有 pixel_values 留在 CPU。
         out = xt_vision(cpu_pixel_values, torch.tensor([[1, 4, 4]], device="cuda"))
         assert out.device.type == "cuda"
+
+    @pytest.mark.gpu
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_cuda_patch_embed_matches_conv3d(self, dtype):
+        # CUDA 上 patch_embed 走单次 F.linear，结果必须与原 Conv3d 路径一致且梯度可反传。
+        if not torch.cuda.is_available():
+            pytest.skip("needs a GPU")
+        torch.manual_seed(0)
+        _, xt_vision, _ = _build_models(dtype)
+        patch_embed = xt_vision.patch_embed.to("cuda", dtype)
+        patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
+        x = torch.randn(32, patch_dim, device="cuda", dtype=dtype, requires_grad=True)
+
+        out = patch_embed(x)
+        with torch.no_grad():
+            ref = patch_embed.proj(
+                x.detach().view(-1, IN_CHANNELS, TEMPORAL_PATCH_SIZE, PATCH_SIZE, PATCH_SIZE)
+            ).view(-1, HIDDEN)
+        tol = 1e-2 if dtype is torch.bfloat16 else 1e-5
+        torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
+
+        out.sum().backward()
+        assert x.grad is not None and x.grad.abs().sum() > 0
+        assert patch_embed.proj.weight.grad is not None and patch_embed.proj.weight.grad.abs().sum() > 0
 
 
 class TestGlm53Bf16CastParity:

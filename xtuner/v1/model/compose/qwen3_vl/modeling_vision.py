@@ -70,11 +70,21 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        hidden_states = hidden_states.to(dtype=target_dtype)
+        if self.proj.weight.is_cuda:
+            # Conv3d with kernel_size == stride == spatial dims is a single per-patch linear projection.
+            # PyTorch's CUDA slow_conv3d fallback emits N * embed_dim 2-byte DtoD memcpys for bias,
+            # stalling multi-image packs for tens of seconds; F.linear runs one cuBLAS GEMM instead.
+            patch_dim = self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+            return F.linear(
+                hidden_states.reshape(-1, patch_dim),
+                self.proj.weight.reshape(self.embed_dim, patch_dim),
+                self.proj.bias,
+            )
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+        return self.proj(hidden_states).view(-1, self.embed_dim)
 
 
 class Qwen3VLVisionRotaryEmbedding(nn.Module):
