@@ -74,6 +74,67 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
+def _contains_bool(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype == np.bool_
+    if isinstance(value, (list, tuple)):
+        return any(_contains_bool(item) for item in value)
+    return False
+
+
+def _as_int_array(value: Any, name: str) -> np.ndarray:
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+        arr = np.asarray(value.detach().cpu().numpy())
+    else:
+        if not isinstance(value, np.ndarray) and _contains_bool(value):
+            raise ValueError(f"{name} must contain integer values, got bool")
+        arr = np.asarray(value)
+    if arr.size > 0 and arr.dtype.kind not in "iu":
+        raise ValueError(f"{name} must contain integer values, got dtype {arr.dtype}")
+    return arr
+
+
+def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
+    """Count visual patches from ``mm_info`` metadata without resolving pixel
+    payloads.
+
+    Sums ``T * H * W`` across ``image_grid_thw`` and ``video_grid_thw`` when any
+    non-empty grid is present, otherwise falls back to ``num_img_tokens``.
+    Negative fallback totals are clamped to zero.
+    """
+    if not mm_info:
+        return 0
+    patches = 0
+    has_grid = False
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is None:
+            continue
+        arr = _as_int_array(grid, key)
+        if arr.shape != (0,) and arr.shape[-1:] != (3,):
+            raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
+        if arr.size == 0:
+            continue
+        if np.any(arr < 0):
+            raise ValueError(f"{key} dimensions must be non-negative")
+        has_grid = True
+        patches += sum(t * h * w for t, h, w in arr.reshape(-1, 3).tolist())
+    if has_grid:
+        return patches
+
+    def _sum_tokens(value: Any) -> int:
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (list, tuple)):
+            return sum(_sum_tokens(item) for item in value)
+        return sum(_as_int_array(value, "num_img_tokens").reshape(-1).tolist())
+
+    num_img_tokens = mm_info.get("num_img_tokens")
+    return 0 if num_img_tokens is None else max(0, _sum_tokens(num_img_tokens))
+
+
 class RolloutFunctionCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
