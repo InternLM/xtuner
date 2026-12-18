@@ -132,7 +132,7 @@ class GLMToolDetector:
                     elif missing:
                         audit.errors.append((start, pos + 1, "missing_required", turn.request_id))
                     else:
-                        self._check_fields(ids, start, pos + 1, name, fields, turn.request_id, audit)
+                        self._check_fields(ids, start, pos + 1, name, fields, turn, audit)
                 state = "outside"
             elif token == self.key and name and state in ("name", "between"):
                 key_start, state = pos, "key"
@@ -160,9 +160,10 @@ class GLMToolDetector:
         end: int,
         name: str,
         fields: dict[str, list[tuple[int, int, int]]],
-        request_id: str,
+        turn: ToolTurn,
         audit: ToolAudit,
     ) -> None:
+        request_id = turn.request_id
         if name == "Edit" and len(fields.get("old_string", [])) == len(fields.get("new_string", [])) == 1:
             old, new = fields["old_string"][0], fields["new_string"][0]
             if ids[old[1] : old[2]] == ids[new[1] : new[2]]:
@@ -175,6 +176,10 @@ class GLMToolDetector:
             if all(ids[left:right] == first for _, left, right in pairs[1:]):
                 for begin, _, right in pairs[1:]:
                     audit.errors.append((begin, right + 1, "duplicate_identical_value", request_id))
+            elif key in turn.required.get(name, ()):
+                # 同一必填键的异值可能被末值覆盖，不能将执行结果归给首对。
+                for begin, _, right in pairs:
+                    audit.errors.append((begin, right + 1, "duplicate_conflicting_value", request_id))
             elif (
                 len(pairs) == 2
                 and (name, key) in (("Write", "content"), ("Edit", "old_string"))

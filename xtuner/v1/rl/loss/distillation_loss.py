@@ -71,7 +71,7 @@ class DistillationLossConfig(BaseRLLossConfig):
     """Configuration shared by sampled-token PG-OPD and direct GKD losses."""
 
     loss_mode: DistillationLossMode = "k1"
-    tool_protocol_mode: Literal["off", "audit", "student_mask"] = "off"
+    tool_protocol_mode: Literal["off", "audit"] = "off"
     use_policy_gradient: bool = True
     task_adv_weight: float = Field(default=0.0, ge=0.0)
     distillation_loss_weight: float = Field(default=1.0, ge=0.0)
@@ -329,8 +329,7 @@ class DistillationLossContext(BaseRLLossContext):
             current_logprobs = None
 
         topk_metrics: dict[str, torch.Tensor] = {}
-        protocol_metrics = {}
-        protocol_mask = None
+        protocol_metrics: dict[str, torch.Tensor] = {}
         if self.loss_cfg.tool_protocol_mode != "off":
             protocol = loss_kwargs.tool_protocol
             if protocol is None or protocol.shape != (*shifted_labels.shape, 2):
@@ -351,8 +350,6 @@ class DistillationLossContext(BaseRLLossContext):
             valid = shifted_labels.ne(self.loss_cfg.ignore_idx)
             student_error = observed.eq(1) & valid
             teacher_error = forbidden.ge(0) & preferred.eq(forbidden) & unique & valid
-            if self.loss_cfg.tool_protocol_mode == "student_mask":
-                protocol_mask = student_error
             protocol_metrics = {
                 "reduced_tool_audited_tokens": (observed.ge(0) & valid).sum(),
                 "reduced_tool_student_error_tokens": student_error.sum(),
@@ -394,8 +391,6 @@ class DistillationLossContext(BaseRLLossContext):
             )
         else:
             distillation_loss_weight = cast(torch.Tensor, loss_kwargs.distillation_loss_weight)
-            if protocol_mask is not None:
-                distillation_loss_weight = distillation_loss_weight.masked_fill(protocol_mask, 0.0)
             distillation_loss = (per_token_distillation_loss * distillation_loss_weight).sum()
             if self.loss_cfg.task_adv_weight > 0.0:
                 assert current_logprobs is not None and old_logprobs is not None
