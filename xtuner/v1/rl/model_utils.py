@@ -26,12 +26,15 @@ def _precompute_float8_dynamic_scale(model: FrozenModel) -> None:
         float8_handler.precompute_float8_dynamic_scale_for_fsdp(target)
 
 
-def _normalize_frozen_fsdp_cfg(fsdp_cfg: FSDPConfig | None) -> FSDPConfig:
-    if fsdp_cfg is None:
-        return FSDPConfig(recompute_ratio=0, cpu_offload=False, requires_grad=False)
-    if fsdp_cfg.requires_grad:
-        return fsdp_cfg.model_copy(update={"requires_grad": False})
-    return fsdp_cfg
+def normalize_frozen_fsdp_cfg(fsdp_cfg: FSDPConfig | None) -> FSDPConfig:
+    base_cfg = FSDPConfig(cpu_offload=False) if fsdp_cfg is None else fsdp_cfg
+    return base_cfg.model_copy(
+        update={
+            "requires_grad": False,
+            "recompute_ratio": 0.0,
+            "vision_recompute_ratio": 0.0,
+        }
+    )
 
 
 def build_frozen_model(
@@ -60,7 +63,7 @@ def build_frozen_model(
     if materialize_device is not None and materialize_device.type == "cpu" and enable_fp8:
         # FP8 checkpoint tensors cannot be dequantized on CPU.
         raise NotImplementedError("CPU materialization is not supported for Float8 Teachers")
-    fsdp_cfg = _normalize_frozen_fsdp_cfg(fsdp_cfg)
+    fsdp_cfg = normalize_frozen_fsdp_cfg(fsdp_cfg)
     with torch.device("meta"):
         model = model_cfg.build()
 
@@ -83,7 +86,7 @@ def build_frozen_model_shell(
 ) -> FrozenModel:
     """Build an FSDP-wrapped model on meta without allocating empty tensor and
     loading checkpoint weights."""
-    fsdp_cfg = _normalize_frozen_fsdp_cfg(fsdp_cfg)
+    fsdp_cfg = normalize_frozen_fsdp_cfg(fsdp_cfg)
     with torch.device("meta"):
         model = model_cfg.build()
     return model.fully_shard(fsdp_cfg, materialize_device="meta")  # type: ignore[return-value]
