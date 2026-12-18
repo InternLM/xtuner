@@ -138,7 +138,7 @@ def _teacher_repack_stats(
                     idxs,
                     t_lens,
                     pack_max_length,
-                    max(1, math.ceil(sum(t_lens) / pack_max_length)),
+                    1,
                     dp_size=1,
                 )
                 dp_counts.append(sum(1 for b in bins if b))
@@ -582,11 +582,15 @@ class TestMultimodalPatchCount(unittest.TestCase):
         self.assertEqual(count_mm_patches({"num_img_tokens": [[10, 20], [5]]}), 35)
         self.assertEqual(count_mm_patches({"num_img_tokens": [-10, 3]}), 0)
 
-        # 非法 grid 末维或负维度报错
+        # 非法 grid 末维、负维度或非整数 dtype 报错
         with self.assertRaisesRegex(ValueError, "image_grid_thw"):
             count_mm_patches({"image_grid_thw": np.array([[1, 4]])})
         with self.assertRaisesRegex(ValueError, "non-negative"):
             count_mm_patches({"image_grid_thw": np.array([[1, -4, 4]])})
+        with self.assertRaisesRegex(ValueError, "integer"):
+            count_mm_patches({"image_grid_thw": np.array([[1.5, 4.0, 4.0]])})
+        with self.assertRaisesRegex(ValueError, "integer"):
+            count_mm_patches({"num_img_tokens": np.array([1.5, 2.5])})
 
 
 class TestDistillationPackingIntegration(unittest.TestCase):

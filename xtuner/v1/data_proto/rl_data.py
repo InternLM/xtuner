@@ -107,6 +107,8 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
             continue
         if arr.ndim == 0 or arr.shape[-1] != 3:
             raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{key} must contain integer dimensions, got dtype {arr.dtype}")
         arr_i64 = arr.astype(np.int64, copy=False)
         if np.any(arr_i64 < 0):
             raise ValueError(f"{key} dimensions must be non-negative")
@@ -131,6 +133,8 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
         elif _is_array_like(item):
             arr = _to_cpu_numpy(item)
             if arr.size > 0:
+                if not np.issubdtype(arr.dtype, np.integer):
+                    raise ValueError(f"num_img_tokens must contain integer values, got dtype {arr.dtype}")
                 total += int(arr.astype(np.int64, copy=False).sum())
     return max(0, total)
 
