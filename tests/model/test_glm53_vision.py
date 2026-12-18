@@ -163,11 +163,10 @@ PROJ_INTERMEDIATE = 40
 IN_CHANNELS = 3
 
 
-def _build_xt_vision(
+def _vision_config(
     attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "eager_attention",
-    dtype: torch.dtype = torch.float32,
-):
-    xt_vis_cfg = Glm53VisionConfig(
+) -> Glm53VisionConfig:
+    return Glm53VisionConfig(
         in_channels=IN_CHANNELS,
         depth=DEPTH,
         hidden_size=HIDDEN,
@@ -180,11 +179,15 @@ def _build_xt_vision(
         attn_impl=attn_impl,
         fully_shard=False,
     )
-    xt_vision = xt_vis_cfg.build()
+
+
+def _build_xt_vision(
+    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "eager_attention",
+):
+    xt_vision = _vision_config(attn_impl).build()
     torch.manual_seed(0)
-    for p in xt_vision.parameters():
-        p.data.normal_(mean=0.0, std=0.02)
-    return xt_vision.to(dtype).eval()
+    xt_vision.init_weights()
+    return xt_vision.eval()
 
 
 def _build_models(dtype: torch.dtype = torch.float32):
@@ -195,6 +198,7 @@ def _build_models(dtype: torch.dtype = torch.float32):
         projection_intermediate_size=PROJ_INTERMEDIATE,
         fully_shard=False,
     )
+    xt_vision = _vision_config().build()
     xt_projector = xt_proj_cfg.build()
 
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
@@ -220,7 +224,6 @@ def _build_models(dtype: torch.dtype = torch.float32):
     )
     hf_model = Glm5NextVisionModel(hf_cfg)
 
-    xt_vision = _build_xt_vision()
     for p in xt_projector.parameters():
         p.data.normal_(mean=0.0, std=0.02)
     _copy_weights(hf_model, xt_vision, xt_projector, DEPTH)
@@ -312,12 +315,16 @@ class TestGlm53VisionForwardParity:
 
 
 class TestGlm53VisionProductionAttention:
+    """生产路径下的视觉塔注意力与输入设备契约：flash 与 eager 数值对齐、
+    `max_seqlen` 驻留 CPU 且兼容 CUDA/CPU `grid_thw`，以及 CPU `pixel_values` 自动搬运。"""
+
     @pytest.mark.gpu
-    def test_flash_attention_matches_eager(self):
+    def test_flash_attention_matches_eager(self, monkeypatch):
         """生产 attention kernel（flash）与已对齐 HF 的 eager 路径必须一致，否则
         `attn_impl="flash_attention"` 一开就换掉了数值基准（F2 §11.7 容差矩阵）。"""
         if not torch.cuda.is_available():
             pytest.skip("needs a GPU")
+        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
         eager_vision = _build_xt_vision(attn_impl="eager_attention")
         flash_vision = _build_xt_vision(attn_impl="flash_attention")
         flash_vision.load_state_dict(eager_vision.state_dict())
@@ -338,56 +345,55 @@ class TestGlm53VisionProductionAttention:
     def test_flash_attention_keeps_max_seqlen_on_cpu_for_cuda_and_cpu_grid(self, monkeypatch):
         """无论 grid_thw 来自 CUDA 还是 CPU，flash 核收到的 max_seqlen_{q,k} 均为 CPU int32、
         cu_seqlens_{q,k} 留在输入设备上，且前反向结果一致。"""
+        # 最长段放在第二行，防止仅取首段长度误过，并校验 CUDA/CPU grid_thw 前反向等价。
         if not torch.cuda.is_available():
             pytest.skip("needs a GPU")
+        monkeypatch.delenv("XTUNER_HF_IMPL", raising=False)
         import xtuner.v1.ops.attn_imp as attn_imp_mod
 
         flash_vision = _build_xt_vision(attn_impl="flash_attention").to("cuda", torch.bfloat16)
         torch.manual_seed(0)
         patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
         pixel_values = torch.randn(20, patch_dim, device="cuda", dtype=torch.bfloat16)
-        cpu_grid = torch.tensor([[1, 4, 4], [1, 2, 2]])
+        cpu_grid = torch.tensor([[1, 2, 2], [1, 4, 4]], device="cpu")
         cuda_grid = cpu_grid.cuda()
+        expected_cu = torch.tensor([0, 4, 20], dtype=torch.int32, device=pixel_values.device)
 
-        observed: list[
-            tuple[tuple[str, torch.dtype, int], tuple[str, torch.dtype, int], torch.device, torch.device]
-        ] = []
+        seen = False
         orig_fn = attn_imp_mod.flash_attn_varlen_func
 
         def _spy(*args, **kwargs):
-            max_q = kwargs["max_seqlen_q"]
-            max_k = kwargs["max_seqlen_k"]
-            cu_q = kwargs["cu_seqlens_q"]
-            cu_k = kwargs["cu_seqlens_k"]
-            observed.append(
-                (
-                    (max_q.device.type, max_q.dtype, int(max_q.item())),
-                    (max_k.device.type, max_k.dtype, int(max_k.item())),
-                    cu_q.device,
-                    cu_k.device,
-                )
-            )
+            nonlocal seen
+            seen = True
+            for max_len in (kwargs["max_seqlen_q"], kwargs["max_seqlen_k"]):
+                assert max_len.device.type == "cpu"
+                assert max_len.dtype == torch.int32
+                assert max_len.ndim == 0
+                assert max_len.item() == 16
+            for cu in (kwargs["cu_seqlens_q"], kwargs["cu_seqlens_k"]):
+                assert cu.device == pixel_values.device
+                assert cu.dtype == torch.int32
+                torch.testing.assert_close(cu, expected_cu)
             return orig_fn(*args, **kwargs)
 
         monkeypatch.setattr(attn_imp_mod, "flash_attn_varlen_func", _spy)
 
-        flash_vision.zero_grad()
-        out_cuda = flash_vision(pixel_values, cuda_grid)
-        out_cuda.sum().backward()
-        assert flash_vision.patch_embed.proj.weight.grad is not None
-        grad_cuda = flash_vision.patch_embed.proj.weight.grad.detach().clone()
+        def forward_backward(grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal seen
+            seen = False
+            flash_vision.zero_grad()
+            out = flash_vision(pixel_values, grid)
+            out.sum().backward()
+            assert seen
+            assert flash_vision.patch_embed.proj.weight.grad is not None
+            return out, flash_vision.patch_embed.proj.weight.grad.detach().clone()
 
-        flash_vision.zero_grad()
-        out_cpu = flash_vision(pixel_values, cpu_grid)
-        out_cpu.sum().backward()
-        assert flash_vision.patch_embed.proj.weight.grad is not None
-        grad_cpu = flash_vision.patch_embed.proj.weight.grad.detach().clone()
+        out_cuda, grad_cuda = forward_backward(cuda_grid)
+        out_cpu, grad_cpu = forward_backward(cpu_grid)
 
         assert torch.equal(out_cuda, out_cpu)
         assert grad_cuda.abs().sum() > 0
         torch.testing.assert_close(grad_cuda, grad_cpu)
-        expected_max = ("cpu", torch.int32, 16)
-        assert observed == [(expected_max, expected_max, pixel_values.device, pixel_values.device)] * (2 * DEPTH)
 
     @pytest.mark.gpu
     def test_cpu_pixel_values_are_moved_to_device(self):
