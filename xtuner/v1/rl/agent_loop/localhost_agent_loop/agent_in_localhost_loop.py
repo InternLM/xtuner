@@ -25,8 +25,6 @@ from ..agent_loop import (
     AgentLoop,
     AgentLoopConfig,
     GLMToolProtocolMode,
-    apply_glm_tool_protocol,
-    maybe_filter_invalid_sample,
 )
 
 
@@ -44,13 +42,6 @@ def _resolve_runner(pipeline: Any) -> Any:
     if isinstance(pipeline, dict):
         return create_object(copy.deepcopy(pipeline))
     return pipeline
-
-
-def _drop_failed_train_samples(samples: list[RolloutState], mode: Literal["train", "eval"]) -> list[RolloutState]:
-    if mode != "train":
-        return samples
-    filtered = [sample for sample in samples if sample.status != Status.FAILED]
-    return filtered or samples
 
 
 def _is_trace_key_mismatch(exc: Exception) -> bool:
@@ -132,7 +123,6 @@ class AgentInLocalhostLoop(AgentLoop):
 
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
-    tool_detector: GLMToolDetector | None = None
 
     def __init__(
         self,
@@ -157,7 +147,7 @@ class AgentInLocalhostLoop(AgentLoop):
         self.sample_timeout_s = sample_timeout_s
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
-        self.glm_tool_protocol_mode: GLMToolProtocolMode = glm_tool_protocol_mode
+        self.glm_tool_protocol_mode = glm_tool_protocol_mode
         self.tool_detector = (
             GLMToolDetector(self.tokenizer) if glm_tool_protocol_mode != "off" and mode == "train" else None
         )
@@ -171,17 +161,13 @@ class AgentInLocalhostLoop(AgentLoop):
             else:
                 async with self._sample_semaphore:
                     state = await self.generate_sample(state, **kwargs)
-            state = await self._teacher_scorer.on_sample_ready(state)
-            return state
+            return await self._score_trace_sample(state)
 
         for state in rollout_state:
             state.sample_params = self.sample_params
         # Wait for every Runner cleanup before completing group cancellation or failure.
         samples = await await_cancellable_tasks(generate_one(state) for state in rollout_state)
-        samples = _drop_failed_train_samples(samples, self.mode)
-        samples = maybe_filter_invalid_sample(samples, self.is_valid_sample_fn, self.logger)
-        samples = await self._teacher_scorer.on_group_ready(samples)
-        return self.canonicalize_train_fields(samples)
+        return await self._finish_trace_group(samples, self.mode)
 
     def canonicalize_train_fields(self, group: list[RolloutState]) -> list[RolloutState]:
         """Validate trace-backed full sequences and skip eval-only states."""
@@ -323,7 +309,7 @@ class AgentInLocalhostLoop(AgentLoop):
             prompt_text,
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
-            include_tool_turns=self.tool_detector is not None,
+            **({"include_tool_turns": True} if self.tool_detector is not None else {}),
         )
 
         rollout_state.input_ids = data["input_ids"]
@@ -338,16 +324,7 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data["routed_experts_shared"]
-        if self.tool_detector is not None:
-            rollout_state.set_training_fields(
-                input_ids=rollout_state.input_ids, labels=rollout_state.labels, logprobs=rollout_state.logprobs
-            )
-            apply_glm_tool_protocol(
-                rollout_state,
-                tool_turns=data["tool_turns"],
-                tool_detector=self.tool_detector,
-                mask_errors=self.glm_tool_protocol_mode == "mask",
-            )
+        self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 

@@ -138,6 +138,21 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
     )
 
 
+def _tool_turn_for_segment(seg: "TokenizedSegment", offset: int, size: int) -> ToolTurn | None:
+    if (
+        seg.labels is not None
+        and len(seg.labels) == size
+        and seg.finish_reason is not None
+        and isinstance(seg.tools, list)
+        and seg.tools
+        and any(label != -100 for label in seg.labels)
+    ):
+        return ToolTurn.from_tools(
+            offset, offset + size, seg.request_id or "", seg.tools, seg.finish_reason == "length"
+        )
+    return None
+
+
 def _collect_tool_turns(nodes: Sequence["TreeNode"]) -> list[ToolTurn]:
     """Collect supervised tool turns in full, unshifted trace coordinates."""
     turns = []
@@ -146,17 +161,9 @@ def _collect_tool_turns(nodes: Sequence["TreeNode"]) -> list[ToolTurn]:
         seg = node.value
         assert seg is not None
         size = len(seg.token_ids)
-        if (
-            seg.labels is not None
-            and len(seg.labels) == size
-            and seg.finish_reason is not None
-            and isinstance(seg.tools, list)
-            and seg.tools
-            and any(label != -100 for label in seg.labels)
-        ):
-            turns.append(
-                ToolTurn.from_tools(offset, offset + size, seg.request_id, seg.tools, seg.finish_reason == "length")
-            )
+        turn = _tool_turn_for_segment(seg, offset, size)
+        if turn is not None:
+            turns.append(turn)
         offset += size
     return turns
 
@@ -601,22 +608,10 @@ class RolloutTraceStore:
                     elif mask_truncated_turns and node.value.finish_reason == "length":
                         trace["labels"][offset : offset + size] = [-100] * size
                         truncated_masked_node_ids.add(id(node))
-                    elif (
-                        include_tool_turns
-                        and node.value.finish_reason is not None
-                        and isinstance(node.value.tools, list)
-                        and node.value.tools
-                        and any(label != -100 for label in node.value.labels or ())
-                    ):
-                        turns.append(
-                            ToolTurn.from_tools(
-                                offset,
-                                offset + size,
-                                node.value.request_id,
-                                node.value.tools,
-                                node.value.finish_reason == "length",
-                            )
-                        )
+                    elif include_tool_turns:
+                        turn = _tool_turn_for_segment(node.value, offset, size)
+                        if turn is not None:
+                            turns.append(turn)
                     offset += size
             if include_tool_turns:
                 trace["tool_turns"] = turns

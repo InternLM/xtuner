@@ -12,20 +12,18 @@ from typing import Any, Literal, TypedDict, cast
 from lagent.utils import create_object
 from pydantic import Field
 
-from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state
+from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.tool_protocol import GLMToolDetector
-from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
+from xtuner.v1.rl.utils import await_cancellable_tasks
 
 from ...rollout.chat_template import canonicalize_messages_for_chat_template
-from ...rollout.trace_store import get_store, release_and_discard_rollout_groups
+from ...rollout.trace_store import get_store
 from ..agent_loop import (
     AgentLoop,
     AgentLoopConfig,
     GLMToolProtocolMode,
-    apply_glm_tool_protocol,
-    maybe_filter_invalid_sample,
 )
 from .schemas import AgentRolloutItem, RolloutStatus
 from .trial_ray import build_trial_executor
@@ -57,39 +55,6 @@ def _resolve_runner(pipeline: Any, session_id: str) -> Any:
         _inject_session_id(runner_cfg, session_id)
         return create_object(runner_cfg)
     return pipeline
-
-
-def _drop_failed_train_samples(
-    samples: list[RolloutState], mode: Literal["train", "eval"], min_valid_attempts: int | None = None
-) -> list[RolloutState]:
-    """Drop failed training attempts; optionally require independent survivors.
-
-    - mixed group: failed attempts dropped; remaining valid attempts train.
-    - fewer than min_valid_attempts valid independent attempts (distinct
-      agent_session_id): whole group marked FILTERED with a recorded reason,
-      so it never reaches replay/advantage/policy loss.
-    - all attempts failed: statuses kept as FAILED so the group is counted
-      and discarded as failed, not silently re-labelled.
-    """
-    if mode != "train":
-        return samples
-    filtered = [sample for sample in samples if sample.status != Status.FAILED]
-    if len(filtered) == len(samples):
-        return samples
-    if not filtered:
-        return samples
-    if min_valid_attempts is None:
-        return filtered
-    valid_attempts = {sample.extra_fields.get("agent_session_id") for sample in filtered}
-    if len(valid_attempts) < min_valid_attempts:
-        for sample in samples:
-            sample.status = Status.FILTERED
-            sample.extra_fields["filter_reason"] = (
-                f"valid_independent_attempts<{min_valid_attempts} "
-                f"(valid={len(valid_attempts)}, dropped_failed={len(samples) - len(filtered)})"
-            )
-        return samples
-    return filtered
 
 
 def _validate_trace_segment(
@@ -445,7 +410,6 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
 class AgentInSandboxLoop(AgentLoop):
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
-    tool_detector: GLMToolDetector | None = None
 
     def __init__(
         self,
@@ -474,7 +438,7 @@ class AgentInSandboxLoop(AgentLoop):
         self.timeout_reward = timeout_reward
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
-        self.glm_tool_protocol_mode: GLMToolProtocolMode = glm_tool_protocol_mode
+        self.glm_tool_protocol_mode = glm_tool_protocol_mode
         self.tool_detector = (
             GLMToolDetector(self.tokenizer) if glm_tool_protocol_mode != "off" and mode == "train" else None
         )
@@ -493,32 +457,14 @@ class AgentInSandboxLoop(AgentLoop):
             else:
                 async with self._sample_semaphore:
                     samples = await self.generate_sample(state)
-            return [await self._teacher_scorer.on_sample_ready(sample) for sample in samples]
+            return [await self._score_trace_sample(sample) for sample in samples]
 
         for state in rollout_state:
             state.sample_params = self.sample_params
         # Cancellation must reach every sample and wait for all Runner.finally cleanups before this group ends.
         sample_groups = await await_cancellable_tasks(generate_one(state) for state in rollout_state)
         samples = [sample for sample_group in sample_groups for sample in sample_group]
-        kept = _drop_failed_train_samples(samples, self.mode, self.min_valid_attempts)
-        if kept is not samples:
-            kept_sessions = {sample.session_id for sample in kept if sample.session_id is not None}
-            dropped = []
-            for sample in samples:
-                if sample.status != Status.FAILED:
-                    continue
-                if sample.session_id in kept_sessions:
-                    # 该 SID 的 trace 仍有持有者，只解除失败样本的 routed-expert 引用。
-                    sample.routed_experts = None
-                    discard_rollout_state(sample)
-                else:
-                    dropped.append(sample)
-            # Only sessions with no surviving owner can leave the trace store here.
-            if dropped:
-                await await_owned_operation(release_and_discard_rollout_groups([dropped]))
-        samples = maybe_filter_invalid_sample(kept, self.is_valid_sample_fn, self.logger)
-        samples = await self._teacher_scorer.on_group_ready(samples)
-        return self.canonicalize_train_fields(samples)
+        return await self._finish_trace_group(samples, self.mode, self.min_valid_attempts)
 
     def canonicalize_train_fields(self, group: list[RolloutState]) -> list[RolloutState]:
         """Validate trace-backed full sequences and skip eval-only states."""
@@ -633,7 +579,7 @@ class AgentInSandboxLoop(AgentLoop):
                 prompt_text,
                 expected_request_ids=record["request_ids"] if self.require_turn_provenance else None,
                 require_routed_experts=self.require_routed_experts,
-                include_tool_turns=self.tool_detector is not None,
+                **({"include_tool_turns": True} if self.tool_detector is not None else {}),
             )
             segment_state.input_ids = data["input_ids"]
             segment_state.labels = data["labels"]
@@ -657,16 +603,7 @@ class AgentInSandboxLoop(AgentLoop):
             # (session_server gates on ``enable_return_routed_experts``).
             segment_state.routed_experts = data["routed_experts"]
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
-            if self.tool_detector is not None:
-                segment_state.set_training_fields(
-                    input_ids=segment_state.input_ids, labels=segment_state.labels, logprobs=segment_state.logprobs
-                )
-                apply_glm_tool_protocol(
-                    segment_state,
-                    tool_turns=data["tool_turns"],
-                    tool_detector=self.tool_detector,
-                    mask_errors=self.glm_tool_protocol_mode == "mask",
-                )
+            self.apply_trace_glm_tool_protocol(segment_state, data["tool_turns"] if self.tool_detector else [])
             if segment_state.response_ids:
                 segment_state.response = self.tokenizer.decode(segment_state.response_ids)
             else:
@@ -693,7 +630,8 @@ class AgentInSandboxLoop(AgentLoop):
         if rollout_state.session_id is None:
             raise ValueError("session_id is missing on the timed-out sample")
         data = await get_store().export_partial_training_trace.remote(
-            str(rollout_state.session_id), include_tool_turns=self.tool_detector is not None
+            str(rollout_state.session_id),
+            **({"include_tool_turns": True} if self.tool_detector is not None else {}),
         )
         input_ids = data["input_ids"]
         labels = data["labels"]
@@ -709,16 +647,7 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
-        if self.tool_detector is not None:
-            rollout_state.set_training_fields(
-                input_ids=rollout_state.input_ids, labels=rollout_state.labels, logprobs=rollout_state.logprobs
-            )
-            apply_glm_tool_protocol(
-                rollout_state,
-                tool_turns=data["tool_turns"],
-                tool_detector=self.tool_detector,
-                mask_errors=self.glm_tool_protocol_mode == "mask",
-            )
+        self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         rollout_state.response = (
             self.tokenizer.decode(rollout_state.response_ids) if rollout_state.response_ids else ""
         )

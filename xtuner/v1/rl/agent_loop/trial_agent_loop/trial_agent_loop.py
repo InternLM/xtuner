@@ -150,8 +150,6 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
 class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     """返回一次 Attempt 的全部分段，接管并发、总超时、会话结算及真实轨迹组装。"""
 
-    tool_detector: GLMToolDetector | None = None
-
     def __init__(
         self,
         config: TrialAgentLoopConfig,
@@ -650,9 +648,6 @@ def _finish_reason_for(terminal: RolloutTerminal, *, trace_truncated: bool = Fal
     if terminal in _OVERLONG_ATTEMPT_TERMINALS or trace_truncated:
         return "length"
     return "stop"
-
-
-_apply_glm_tool_protocol = apply_glm_tool_protocol
 
 
 def materialize_training_segments(

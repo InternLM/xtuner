@@ -38,13 +38,15 @@ Trial 的 `export_session` 完成共享前缀去重和截断轮掩码后，只�
 
 Localhost 和 Sandbox 开启检测后调用 `export_training_trace(..., include_tool_turns=True)`，Sandbox 超时恢复调用 `export_partial_training_trace(..., include_tool_turns=True)`。两种导出均不应用 `mask_truncated_turns`，有监督且声明了工具的 `length` 轮直接以 `truncated=True` 参与审计。
 
-三个循环都在教师打分前调用 `agent_loop.py` 中的 `apply_glm_tool_protocol(...)`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。Trial 在训练准入时剔除零监督分段。Localhost 和 Sandbox 启用 rollout teacher 时，零监督样本在发出 HTTP 请求前标记为 `FAILED`。
+三个循环都在教师打分前调用 `agent_loop.py` 中的 `apply_glm_tool_protocol(...)`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。三个循环均跳过零监督分段的教师打分。Localhost 和 Sandbox 在任务校验和组级打分前剔除失败及零监督样本，释放没有留存分段的会话。Sandbox 按留存会话数检查 `min_valid_attempts`。
+
+若 Localhost 或 Sandbox 组内没有可训练样本，且至少一条已完成样本的监督量为零，整组返回 `Status.FILTERED` 并记录 `filter_reason="no_supervised_tokens"`，由上层回收整组资源。只有全部执行失败时才保留 `Status.FAILED`。
 
 ### 训练指标
 
 `response/tool_protocol/*` 只统计最终留存的训练分段，按批次汇总工具掩码前的监督位数 `audited_tokens`、学生错误位数 `student_error_tokens`、分原因计数 `error_tokens/<reason>` 和实际新增屏蔽位数 `masked_error_tokens`。两个比例 `student_error_ratio` 和 `masked_error_ratio` 均以 `audited_tokens` 为分母。
 
-从 `"audit"` 切换到 `"mask"` 后，全被屏蔽的样本不再计入汇总，可能使 `student_error_ratio` 降低。判断错误率变化时，请同时查看 `async/filtered_samples` 和 `admission(reason="no_supervised_tokens")`，留意幸存者偏差。
+从 `"audit"` 切换到 `"mask"` 后，混合组中被剔除的零监督样本和整组被过滤的样本都不计入 `response/tool_protocol/*`，可能使 `student_error_ratio` 降低。判断错误率变化时，请同时查看 `async/filtered_samples`，结合 Trial 的 `admission(reason="no_supervised_tokens")` 或 Localhost、Sandbox 的 `filter_reason` 区分过滤原因。
 
 ### OPD 教师审计
 
