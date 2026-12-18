@@ -35,6 +35,7 @@ import math
 import random
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -118,8 +119,8 @@ def _assert_plan_invariants(
         test_case.assertEqual(len({len(rank[step]) for rank in plan}), 1)
     if check_non_empty_steps:
         non_empty_packs = sum(1 for pack in all_packs if pack)
-        non_empty_steps = sum(1 for step in range(num_steps) if any(pack for rank in plan for pack in rank[step]))
-        test_case.assertEqual(non_empty_steps, min(num_steps, non_empty_packs))
+        test_case.assertEqual(num_steps, min(optimizer_steps, non_empty_packs))
+        test_case.assertTrue(all(any(pack for rank in plan for pack in rank[step]) for step in range(num_steps)))
 
 
 def _teacher_repack_stats(
@@ -421,10 +422,11 @@ class TestBalancedLPTPacker(unittest.TestCase):
         ]
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
             for cap, dp, steps, lengths, gids, aux in counterexamples:
-                plan, pad = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt").pack(
-                    lengths, group_ids=gids, aux_loads=aux
-                )
+                packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
+                _, baseline_padding = packer.pack(lengths)
+                plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
                 _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=True)
+                self.assertLessEqual(pad, baseline_padding)
 
         rng = random.Random(20261218)
         for trial in range(50):
@@ -434,11 +436,12 @@ class TestBalancedLPTPacker(unittest.TestCase):
             gids = [rng.randrange(ng) for _ in range(n)] if ng else None
             aux = [rng.choice([0, 0, 5, 13, 40, 100]) for _ in range(n)] if rng.choice([False, True]) else None
             balanced = dp > 1 and ((gids is not None and len(set(gids)) > 1) or (aux is not None and any(aux)))
+            packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
             with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", trial % 2 == 0):
-                plan, pad = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt").pack(
-                    lengths, group_ids=gids, aux_loads=aux
-                )
+                _, baseline_padding = packer.pack(lengths)
+                plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
             _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=balanced)
+            self.assertLessEqual(pad, baseline_padding)
 
     def test_interleaved_steps_and_nondeterministic_alignment(self):
         # 多 optimizer_steps 交错消灭步级模态分层，且非确定性打乱保持同微批槽位跨 DP 同步对齐。
@@ -470,12 +473,20 @@ class TestBalancedLPTPacker(unittest.TestCase):
                 p1.pack([10, 8, 6, 4], group_ids=[0, 1, 0, 1], aux_loads=[100, 0, 50, 0]), p1.pack([10, 8, 6, 4])
             )
 
-        p4 = RLDataPacker(16, 4, 1, 2, pack_strategy="lpt")
-        for deterministic in (True, False):
-            with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
-                plan, pad = p4.pack([8, 6], group_ids=[0, 1], aux_loads=[32, 0])
-            _assert_plan_invariants(self, plan, [8, 6], 16, 2, padding=pad, check_non_empty_steps=True)
-            self.assertEqual([sum(len(p) for r in plan for p in r[s]) for s in range(2)], [1, 1])
+        for dp, steps, lengths, gids, aux, expected_steps in (
+            (4, 2, [8, 6], [0, 1], [32, 0], 2),
+            (2, 2, [8], None, [1], 1),
+            (4, 3, [8, 8], [0, 1], None, 2),
+        ):
+            packer = RLDataPacker(16, dp, 1, steps, pack_strategy="lpt")
+            for deterministic in (True, False):
+                with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
+                    plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
+                _assert_plan_invariants(self, plan, lengths, 16, steps, padding=pad, check_non_empty_steps=True)
+                self.assertEqual(len(plan[0]), expected_steps)
+                self.assertEqual(
+                    [sum(len(p) for r in plan for p in r[s]) for s in range(expected_steps)], [1] * expected_steps
+                )
 
         for strategy in ("lpt", "legacy"):
             packer = RLDataPacker(16, 2, 1, 1, pack_strategy=strategy)
@@ -526,6 +537,8 @@ class TestMultimodalPatchCount(unittest.TestCase):
             ({"image_grid_thw": np.array([[1, 4]])}, "image_grid_thw"),
             ({"image_grid_thw": np.array([[1, -4, 4]])}, "non-negative"),
             ({"image_grid_thw": np.array([[1.5, 4.0, 4.0]])}, "integer"),
+            ({"image_grid_thw": [[True, 4, 5]]}, "integer"),
+            ({"video_grid_thw": [[1, False, 5]]}, "integer"),
             ({"num_img_tokens": np.array([1.5, 2.5])}, "integer"),
             ({"num_img_tokens": [2, 1.5]}, "integer"),
             ({"num_img_tokens": [2, True]}, "integer"),
@@ -555,7 +568,7 @@ class TestDistillationPackingIntegration(unittest.TestCase):
 
     @staticmethod
     def _adapter(names: list[str], *, train: bool = True) -> DistillationTrainerAdapter:
-        teachers = (
+        teachers: list[RolloutTeacherConfig | TrainTeacherConfig] = (
             [TrainTeacherConfig(name=n, model_path=f"/tmp/{n}", model_cfg=Qwen3Dense4BConfig()) for n in names]
             if train
             else [RolloutTeacherConfig(name=n, endpoints=[f"http://127.0.0.1:800{i}"]) for i, n in enumerate(names)]
@@ -580,7 +593,7 @@ class TestDistillationPackingIntegration(unittest.TestCase):
         reduction: str = "token",
         distillation: DistillationTrainerAdapter | None = None,
     ):
-        workers = [MagicMock() for _ in range(workers_n)]
+        workers: list[Any] = [MagicMock() for _ in range(workers_n)]
         workers[0].get_worker_cfg.remote.return_value = SimpleNamespace(
             optimizer_steps=steps,
             pack_strategy=strategy,
