@@ -511,6 +511,27 @@ def test_full_transfer_passes_through_and_releases_old_history():
         free.assert_called_once_with([old])
 
 
+@pytest.mark.parametrize("finish", ["stop", "error"])
+def test_failed_response_releases_only_new_routes(finish):
+    worker = _worker()
+    state = _state()
+    history = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
+    current = _ObjectRef(np.zeros((1, 2, 2), dtype=np.uint16))
+    state.routed_experts = history
+    worker._decode_routed_experts.return_value = current
+    with (
+        patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
+        patch("xtuner.v1.rl.rollout.worker.free_object_refs") as free,
+        patch("xtuner.v1.rl.utils.ray_utils.free_object_refs") as reset,
+    ):
+        result = asyncio.run(worker._safe_handle_response(state, _response(4, [], finish=finish)))
+        assert result.status == Status.FAILED
+        assert result.routed_experts is history
+        free.assert_called_once_with([current])
+        result.reset_response()
+        reset.assert_called_once_with(history)
+
+
 def test_nonpartial_invalid_suffix_fails_only_the_sample():
     async def run():
         worker = _worker(partial=False)
@@ -519,8 +540,11 @@ def test_nonpartial_invalid_suffix_fails_only_the_sample():
         state.extra_fields["_r3_retained_num_rows"] = 3
         state.routed_experts = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
         worker._decode_routed_experts.return_value = _ObjectRef(np.zeros((4, 2, 2), dtype=np.uint16))
+        history = state.routed_experts
         failed = await worker._safe_handle_response(state, _response(4, [5], finish="length"))
         assert failed.status == Status.FAILED
+        assert failed.routed_experts is history
+        free.assert_called_once_with([worker._decode_routed_experts.return_value])
         assert "Incremental R3 length mismatch" in failed.error_msg
         # A sibling sample still completes on the same worker.
         worker._decode_routed_experts.return_value = _ObjectRef(np.zeros((2, 2, 2), dtype=np.uint16))
@@ -530,7 +554,7 @@ def test_nonpartial_invalid_suffix_fails_only_the_sample():
     with (
         patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
         patch("xtuner.v1.rl.rollout.utils.RayObjectRef", _ObjectRef),
-        patch("xtuner.v1.rl.rollout.utils.free_object_refs"),
+        patch("xtuner.v1.rl.rollout.utils.free_object_refs") as free,
     ):
         asyncio.run(run())
 
@@ -571,9 +595,11 @@ class TestLMDeploySharedStore:
     def test_legacy_store(self):
         client = LMDeployWorker.__new__(LMDeployWorker)
         routes = np.arange(8, dtype=np.uint16).reshape(2, 2, 2)
-        get = AsyncMock(return_value=routes)
+        get = AsyncMock(return_value=routes.tolist())
         client._lmdeploy_actor = SimpleNamespace(get=SimpleNamespace(remote=get))
-        np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("key")), routes)
+        actual = asyncio.run(client._decode_routed_experts("key"))
+        assert isinstance(actual, np.ndarray)
+        np.testing.assert_array_equal(actual, routes)
         get.assert_awaited_once_with("key")
 
     @pytest.mark.parametrize("rows", [0, 2, -1, 5])
@@ -589,8 +615,10 @@ class TestLMDeploySharedStore:
         if 0 <= rows <= len(routes):
             np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("key")), routes[:rows])
         else:
-            with pytest.raises(ValueError, match="row count") as exc:
-                asyncio.run(client._decode_routed_experts("key"))
+            with patch("xtuner.v1.rl.rollout.utils.free_object_refs") as free:
+                with pytest.raises(ValueError, match="row count") as exc:
+                    asyncio.run(client._decode_routed_experts("key"))
+                free.assert_called_once_with([ref])
             assert f"rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}" in str(exc.value)
         claim.assert_awaited_once_with("key")
 
