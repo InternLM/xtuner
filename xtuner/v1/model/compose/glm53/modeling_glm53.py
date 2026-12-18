@@ -161,7 +161,7 @@ class Glm53ForConditionalGeneration(BaseComposeModel):
                     merge * merge, patch_dim, device=inputs_embeds.device, dtype=inputs_embeds.dtype
                 )
                 # Keep on CPU; vision_tower consumes grid_thw metadata on CPU.
-                dummy_grid_thw = torch.tensor([[1, merge, merge]])
+                dummy_grid_thw = torch.tensor([[1, merge, merge]], device="cpu")
                 dummy_feats = self.get_visual_features(dummy_pixel_values, dummy_grid_thw)
                 inputs_embeds = inputs_embeds + dummy_feats.sum() * 0.0
             return inputs_embeds

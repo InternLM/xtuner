@@ -76,17 +76,12 @@ def _get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) ->
 
 
 def _get_vision_seqlens(grid_thw_cpu: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-tubelet attention boundaries (`merge_temporal=False`): each temporal
-    slice of each image/video row is an independent ViT attention sequence
-    (§2.2/§4).
+    """Per-tubelet attention boundaries (`merge_temporal=False`, §2.2/§4).
 
     Returns `(cu_seqlens, max_seqlen)` with `cu_seqlens` on `device` and
-    `max_seqlen` kept as a 0-d CPU int32 tensor. Both FA2 and FA3 custom ops
-    require Tensor args and call `max_seqlen_{q,k}.item()` per layer in both
-    forward and backward, so keeping `max_seqlen` on CPU mirrors
-    `SequenceContext.max_length_q` and avoids repeated GPU->CPU syncs.
+    `max_seqlen` as a 0-d CPU int32 tensor (matching `SequenceContext.max_length_q`
+    so FA2/FA3 `max_seqlen_{q,k}.item()` avoids per-layer GPU->CPU syncs).
     """
-    grid_thw_cpu = grid_thw_cpu.cpu()
     seqlens = torch.repeat_interleave(grid_thw_cpu[:, 1] * grid_thw_cpu[:, 2], grid_thw_cpu[:, 0])
     max_seqlen = seqlens.max().to(torch.int32)
     cu_seqlens = F.pad(seqlens.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0).to(device)
