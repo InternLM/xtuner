@@ -95,7 +95,7 @@ def _as_int_array(value: Any, name: str) -> np.ndarray:
         arr = np.asarray(value)
     if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
         raise ValueError(f"{name} must contain integer values, got dtype {arr.dtype}")
-    return arr.astype(np.int64, copy=False)
+    return arr
 
 
 def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
@@ -115,14 +115,14 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
         if grid is None:
             continue
         arr = _as_int_array(grid, key)
+        if arr.ndim == 0 or (arr.size > 0 and arr.shape[-1] != 3) or (arr.ndim >= 2 and arr.shape[-1] != 3):
+            raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
         if arr.size == 0:
             continue
-        if arr.ndim == 0 or arr.shape[-1] != 3:
-            raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
         if np.any(arr < 0):
             raise ValueError(f"{key} dimensions must be non-negative")
         has_grid = True
-        patches += int(arr.prod(axis=-1, dtype=np.int64).sum())
+        patches += sum(int(t) * int(h) * int(w) for t, h, w in arr.reshape(-1, 3).tolist())
     if has_grid:
         return patches
 
@@ -135,7 +135,7 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
             return int(value)
         if isinstance(value, (list, tuple)):
             return sum(_sum_tokens(item) for item in value)
-        return int(_as_int_array(value, "num_img_tokens").sum())
+        return sum(int(item) for item in _as_int_array(value, "num_img_tokens").reshape(-1).tolist())
 
     return max(0, _sum_tokens(num_img_tokens))
 

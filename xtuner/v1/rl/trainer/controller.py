@@ -415,17 +415,16 @@ class TrainingController:
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
-        if (
-            worker_cfg.pack_strategy == "lpt"
-            and data_packer.dp_size > 1
-            and not (worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample")
+        group_ids: list[int] | None = None
+        aux_loads: list[int] | None = None
+        if data_packer.supports_load_balance and not (
+            worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample"
         ):
-            return data_packer.plan(
-                lengths,
-                group_ids=self.distillation.train_teacher_indices(rollout_items),
-                aux_loads=[count_mm_patches(state.mm_info) for state in rollout_items],
-            )
-        return data_packer.plan(lengths)
+            group_ids = self.distillation.train_teacher_indices(rollout_items)
+            raw_loads = [count_mm_patches(state.mm_info) for state in rollout_items]
+            if any(raw_loads):
+                aux_loads = raw_loads
+        return data_packer.plan(lengths, group_ids=group_ids, aux_loads=aux_loads)
 
     def _prepare_ppo_targets(
         self,
