@@ -649,14 +649,17 @@ def _finish_reason_for(terminal: RolloutTerminal, *, trace_truncated: bool = Fal
 
 def _apply_glm_tool_protocol(
     part: RolloutState,
-    item: TraceData,
     *,
+    tool_turns: list[ToolTurn],
     tool_detector: GLMToolDetector,
     mask_errors: bool,
 ) -> None:
-    audit = tool_detector.inspect(item["input_ids"], item["tool_turns"])
+    if part.input_ids is None or part.labels is None or part.response_ids is None or part.train_meta is None:
+        raise ValueError("GLM tool auditing requires training fields and response_ids")
+    audit = tool_detector.inspect(part.input_ids, tool_turns)
+    if audit.length != len(part.labels):
+        raise ValueError("GLM tool audit length does not match training labels")
     part.extra_fields["glm_tool_audit"] = asdict(audit)
-    assert part.labels is not None and part.train_meta is not None
     labels = part.labels
     audited_tokens = sum(1 for start, end in audit.turns for pos in range(max(1, start), end) if labels[pos] != -100)
     error_positions: set[int] = set()
@@ -668,13 +671,16 @@ def _apply_glm_tool_protocol(
                 reason_positions.setdefault(reason, set()).add(pos)
     before_supervised = part.train_meta.supervised_tokens
     if mask_errors and error_positions:
-        resp_len = len(item["response_ids"])
-        resp_offset = len(item["input_ids"]) - resp_len
+        resp_len = len(part.response_ids)
+        resp_offset = len(part.labels) - resp_len
         keep = [True] * resp_len
         for pos in error_positions:
             idx = pos - resp_offset
-            if 0 <= idx < resp_len:
-                keep[idx] = False
+            if not 0 <= idx < resp_len:
+                raise ValueError(
+                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {len(part.labels)})"
+                )
+            keep[idx] = False
         part.apply_response_mask(keep)
     part.extra_fields["glm_tool_protocol_stats"] = {
         "audited_tokens": audited_tokens,
@@ -753,7 +759,7 @@ def materialize_training_segments(
             if tool_detector is not None:
                 _apply_glm_tool_protocol(
                     part,
-                    item,
+                    tool_turns=item["tool_turns"],
                     tool_detector=tool_detector,
                     mask_errors=mask_glm_tool_errors,
                 )

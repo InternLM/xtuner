@@ -12,7 +12,10 @@ TestToolEvidence
     test_uncertain_schema
     test_local_error_spans
     test_duplicate_and_edit
+    test_duplicate_conflicting_required_argument
+    test_uncertain_duplicate_argument
 TestCommonLayerToolMasking
+    test_error_outside_response_suffix
     test_materialize_mask_alignment_staleness_and_controller_metrics
     test_all_masked_segment_recovery_and_retention
 TestGRPOToolMasking
@@ -57,6 +60,7 @@ from xtuner.v1.rl.trainer.train_batch import TrainBatch
 OPEN, CLOSE, KEY, END_KEY, VALUE, END_VALUE, THINK, END_THINK = range(8)
 AGENT, PROMPT, TEXT, WRITE, CONTENT, FREE = range(8, 14)
 EDIT, OLD, NEW = range(14, 17)
+SHELL, COMMAND, LS, PWD, API, BODY, A, B = range(17, 25)
 TOOLS = [
     {"function": {"name": "Agent", "parameters": {"required": ["prompt"]}}},
     {"function": {"name": "Write", "parameters": {"required": ["content"]}}},
@@ -84,6 +88,14 @@ class Tokenizer:
         "Edit",
         "old_string",
         "new_string",
+        "shell",
+        "command",
+        "ls",
+        "pwd",
+        "api_fetch",
+        "body",
+        "A",
+        "B",
     ]
 
     def convert_tokens_to_ids(self, tokens):
@@ -334,10 +346,15 @@ class TestToolEvidence:
         assert malformed.errors == [(1, 5, "malformed_tool_call", "request")]
 
     def test_duplicate_and_edit(self):
-        # 只标记特定空覆盖，区分相同和不同的编辑内容。
-        first = [KEY, CONTENT, END_KEY, VALUE, TEXT, END_VALUE]
+        # 必填键冲突优先于尾空覆盖，声明有歧义时保留尾空与无变化编辑检查。
+        first = [KEY, CONTENT, END_KEY, VALUE, A, END_VALUE]
         second = [KEY, CONTENT, END_KEY, VALUE, END_VALUE]
-        assert inspect([OPEN, WRITE, *first, *second, CLOSE]).errors == [(9, 14, "duplicate_empty_value", "request")]
+        tokens = [OPEN, WRITE, *first, *second, CLOSE]
+        assert inspect(tokens).errors == [
+            (3, 9, "duplicate_conflicting_value", "request"),
+            (9, 14, "duplicate_conflicting_value", "request"),
+        ]
+        assert inspect(tokens, tools=[TOOLS[1]] * 2).errors == [(9, 14, "duplicate_empty_value", "request")]
         tools = [{"name": "Edit", "input_schema": {"required": ["old_string", "new_string"]}}]
         old = [KEY, OLD, END_KEY, VALUE, TEXT, END_VALUE]
         new = [KEY, NEW, END_KEY, VALUE, TEXT, END_VALUE]
@@ -350,9 +367,67 @@ class TestToolEvidence:
         assert audit.errors == [(1, 16, "noop_edit", "request")]
         assert not audit.forbidden
 
+    def test_duplicate_conflicting_required_argument(self):
+        # 单次调用内必填键有异值就标记全部参数对，缺其他必填键时优先标记整块。
+        tools = [{"name": "shell", "parameters": {"required": ["command"]}}]
+        empty = [KEY, COMMAND, END_KEY, VALUE, END_VALUE]
+        ls = [KEY, COMMAND, END_KEY, VALUE, LS, END_VALUE]
+        pwd = [KEY, COMMAND, END_KEY, VALUE, PWD, END_VALUE]
+        for first, second in ((empty, ls), (ls, empty), (ls, pwd)):
+            tokens = [OPEN, SHELL, *first, *second, CLOSE]
+            assert inspect(tokens, tools=tools).errors == [
+                (3, 3 + len(first), "duplicate_conflicting_value", "request"),
+                (3 + len(first), len(tokens), "duplicate_conflicting_value", "request"),
+            ]
+            assert not inspect([OPEN, SHELL, *first, CLOSE, OPEN, SHELL, *second, CLOSE], tools=tools).errors
+
+        body_a = [KEY, BODY, END_KEY, VALUE, A, END_VALUE]
+        body_b = [KEY, BODY, END_KEY, VALUE, B, END_VALUE]
+        tokens = [OPEN, API, *body_a, *body_b, *body_a, CLOSE]
+        tools = [{"name": "api_fetch", "input_schema": {"required": ["body"]}}]
+        assert inspect(tokens, tools=tools).errors == [
+            (3, 9, "duplicate_conflicting_value", "request"),
+            (9, 15, "duplicate_conflicting_value", "request"),
+            (15, 21, "duplicate_conflicting_value", "request"),
+        ]
+        tools[0]["input_schema"]["required"].append("url")
+        assert inspect(tokens, tools=tools).errors == [(1, 22, "missing_required", "request")]
+
+    def test_uncertain_duplicate_argument(self):
+        # 可选、带默认值或声明有歧义时，异值不扩大屏蔽，同值仍只标记后续对。
+        first = [KEY, COMMAND, END_KEY, VALUE, LS, END_VALUE]
+        second = [KEY, COMMAND, END_KEY, VALUE, PWD, END_VALUE]
+        required = {"required": ["command"]}
+        for tools in (
+            [{"name": "shell", "parameters": {}}],
+            [{"name": "shell", "parameters": {**required, "properties": {"command": {"default": ""}}}}],
+            [{"name": "shell", "parameters": {**required, "oneOf": []}}],
+            [{"name": "shell", "parameters": required}] * 2,
+        ):
+            assert not inspect([OPEN, SHELL, *first, *second, *first, CLOSE], tools=tools).errors
+            assert inspect([OPEN, SHELL, *first, *first, CLOSE], tools=tools).errors == [
+                (9, 15, "duplicate_identical_value", "request")
+            ]
+
 
 class TestCommonLayerToolMasking:
     """验证 RL 公共层屏蔽坐标对齐、二次 staleness 掩码叠加、指标汇总与全坏片段边界。"""
+
+    def test_error_outside_response_suffix(self):
+        # 缩短回复后缀使调用起点落在后缀外，不能静默漏掉该监督位。
+        trace = make_trace([OPEN, AGENT, CLOSE])
+        trace["response_ids"] = [AGENT, CLOSE]
+        trace["response_model_steps"] = [0, 0]
+        with pytest.raises(ValueError, match="GLM tool error position 1 falls outside response suffix"):
+            materialize_training_segments(
+                RolloutState(message=[], session_id=1),
+                [trace],
+                score=1.0,
+                terminal="Complete",
+                pack=16,
+                tool_detector=GLMToolDetector(Tokenizer()),
+                mask_glm_tool_errors=True,
+            )
 
     def test_materialize_mask_alignment_staleness_and_controller_metrics(self):
         # 公共层 mask 精确对齐 shifted_labels，可叠加二次 apply_response_mask，并在控制器汇总 tool_protocol/* 指标。

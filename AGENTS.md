@@ -38,7 +38,7 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 ## GLM 工具调用审计
 
-遵守 [Trial 审计与蒸馏约定](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#glm-工具调用审计)，改动后运行 `pytest tests/rl/test_opd_tool_protocol.py --durations=0`。
+遵守 [Trial 审计与蒸馏约定](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#glm-工具调用协议与审计)。同一调用内，当轮可确定的顶层必填键异值重复屏蔽该键全部参数对，同值重复仍保留首对。改动后运行 `pytest tests/rl/test_opd_tool_protocol.py --durations=0`。
 
 ## GRPO 损失归约
 

@@ -28,13 +28,19 @@ result = await trial_cfg.build(ctx).run()
 
 ## GLM 工具调用协议与审计
 
-学生侧 GLM 工具调用屏蔽与审计统一收口在 RL 公共层：`TrialAgentLoopConfig` 提供 `audit_glm_tools` 和 `mask_glm_tool_errors` 两个 opt-in 开关（默认均为 `False`）。开启 `audit_glm_tools=True` 仅导出审计结果并上报指标，不改写 `labels`；开启 `mask_glm_tool_errors=True` 会自动启用 `GLMToolDetector`，通过 `RolloutState.apply_response_mask` 将学生侧工具错误区间写为 `labels = -100` 并同步更新 `train_meta.supervised_tokens`。各算法沿用自身原有归约语义：`token` 归约（含 GRPO `token` 模式、`use_kl_loss`、`rollout_is` 及直接 Reverse KL OPD 的 KL 与 loss）按剩余有效 token 计数；GRPO `sample` 归约按单 Trial 在 rollout IS 前的剩余监督 token 数归一化。
+目前由 `TrialAgentLoop` 接入 `GLMToolDetector` 和逐轮工具声明 `ToolTurn`。`TrialAgentLoopConfig` 提供 `audit_glm_tools` 和 `mask_glm_tool_errors` 两个 opt-in 开关（默认均为 `False`）。开启 `audit_glm_tools=True` 仅导出审计结果并上报指标，不改写 `labels`；开启 `mask_glm_tool_errors=True` 会自动启用检测，复用 RL 公共原语 `RolloutState.apply_response_mask` 将学生侧工具错误区间写为 `labels = -100` 并同步更新 `train_meta.supervised_tokens`。各算法沿用自身原有归约语义：`token` 归约（含 GRPO `token` 模式、`use_kl_loss`、`rollout_is` 及直接 Reverse KL OPD 的 KL 与 loss）按剩余有效 token 计数；GRPO `sample` 归约按单 Trial 在 rollout IS 前的剩余监督 token 数归一化。
 
-`export_session` 在共享前缀去重与截断轮掩码之后导出有监督的回复区间与当轮工具声明（默认 `mask_truncated_turns=True` 屏蔽的 `length` 轮不导出 `ToolTurn`；如需审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`）。`materialize_training_segments` 先按 mask 前监督量累计 `recovery` 判定，避免把全被工具 mask 清空的正常轨迹误判为 `TRACE_INCOMPLETE`；全 0 监督分段由 `_retain_trainable_trials` 按 `no_supervised_tokens` 正常剔除，并自动跳过 rollout teacher 打分。开启检测时，`TrainingController._build_trainer_log_info` 返回 `tool_protocol/*` 并在 `RLTrainer` 日志中记录为 `response/tool_protocol/audited_tokens`、`student_error_tokens`、`student_error_ratio`、`masked_error_tokens`、`masked_error_ratio` 与正计数的 `response/tool_protocol/error_tokens/<reason>`，仅统计最终留存训练分段的掩码前快照（被 `_retain_trainable_trials` 剪掉的全坏分段/样本不入账）；未开启时不输出新 key。
+`export_session` 在共享前缀去重与截断轮掩码之后导出有监督的回复区间与当轮工具声明（默认 `mask_truncated_turns=True` 屏蔽的 `length` 轮不导出 `ToolTurn`；如需审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`）。`materialize_training_segments` 先按 mask 前监督量累计 `recovery` 判定，避免把全被工具 mask 清空的正常轨迹误判为 `TRACE_INCOMPLETE`；全 0 监督分段由 `_retain_trainable_trials` 按 `no_supervised_tokens` 正常剔除，并自动跳过 rollout teacher 打分。
 
-OPD 蒸馏层仅保留教师侧 Top-K 审计：配置 `DistillationLossConfig(tool_protocol_mode="audit", ...)`（默认 `"off"`），仅支持纯直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方，且要求至少一个训练任务开启 `audit_glm_tools=True` 或 `mask_glm_tool_errors=True`。`audit` 不改写损失与梯度，仅在监督位上统计 `distillation/reduced_tool_*`（跨 mini-batch 累加，其余损失标量仍报告均值），用于识别教师唯一最高概率偏好非法 `</tool_call>` 的位置；学生侧屏蔽统一由公共层 `mask_glm_tool_errors=True` 控制。
+开启检测时，公共层 `TrainingController._build_trainer_log_info` 按批次汇总 `tool_protocol/*` 指标，`RLTrainer`（`BaseRLTrainer`）在 `response/tool_protocol/*` 下记录 `audited_tokens`、`student_error_tokens`、`student_error_ratio`、`masked_error_tokens`、`masked_error_ratio` 与正计数的 `error_tokens/<reason>`，仅统计最终留存训练分段的掩码前快照（被 `_retain_trainable_trials` 剪掉的全坏分段/样本不入账）；未开启时不输出新 key。
+
+OPD 蒸馏层仅保留教师侧 Top-K 审计：配置 `DistillationLossConfig(tool_protocol_mode="audit", ...)`（默认 `"off"`），仅支持纯直接 Reverse KL、`top_k >= 2`、无任务策略梯度或额外 KL 的配方，且要求至少一个训练任务开启 `audit_glm_tools=True` 或 `mask_glm_tool_errors=True`。`audit` 不改写损失与梯度，仅在监督位上统计 `distillation/reduced_tool_*`（跨 mini-batch 累加，其余损失标量仍报告均值），用于识别教师唯一最高概率偏好非法 `</tool_call>` 的位置；学生侧屏蔽由 `TrialAgentLoopConfig.mask_glm_tool_errors` 控制。
 
 检测器按独立 GLM 控制符逐块扫描，跳过思考区间，允许调用前后和调用之间出现正文。空工具名按结构错误处理，未声明的非空名称跳过。非截断轮末按完整名称检查未闭合调用，教师闭合判断只使用当前预测位置之前的前缀。已声明工具即使重名或使用条件 schema，仍检查结构、截断参数、重复字段及无变化编辑；仅对可确定顶层必填约束的声明检查缺参和禁止闭合，并保留对带默认值字段的豁免。
+
+同一次调用内，按原始 token 比较同一键的值。若值全部相同，保留首对，仅标记后续参数对（`duplicate_identical_value`）。若当轮声明能确定该键为顶层必填键且值有冲突（如首空次非空、先填后清空或 `A → B → A`），则将该键全部参数对（含首对）标为 `duplicate_conflicting_value`。开启屏蔽后，每对从 `<arg_key>` 到 `</arg_value>` 的 token 均不参与监督，避免重复键按序序列化为 JSON 后仅末值生效，导致 GRPO 将执行结果归给已被覆盖的值。若还缺其他必填键，优先将整块标为 `missing_required`。不同调用独立判断。
+
+可选键、带默认值的键以及重名工具或条件 schema 下无法确定为必填的键，异值重复不扩大屏蔽范围。保留原有兜底规则，`Write.content` 或 `Edit.old_string` 恰好出现两对、首值非空白且次值为空 token 序列时，仅将第二对标为 `duplicate_empty_value`。
 
 ## 开发一个沙盒任务
 
