@@ -305,8 +305,8 @@ class TestToolEvidence:
         server.stop_word = None
         server.enable_return_routed_experts = False
         server.store = SimpleNamespace(
-            search=SimpleNamespace(remote=AsyncMock(side_effect=store.search)),
-            insert=SimpleNamespace(remote=AsyncMock(side_effect=store.insert)),
+            search_text=SimpleNamespace(remote=AsyncMock(side_effect=store.search_text)),
+            commit_turn=SimpleNamespace(remote=AsyncMock(side_effect=store.commit_turn)),
         )
         request = {"session_id": "sid", "messages": [{"role": "user", "content": "P"}], "tools": SHELL_TOOLS}
         content = server.tokenizer.decode(response)
@@ -322,6 +322,7 @@ class TestToolEvidence:
         terminal = nodes[-1].value
         assert terminal.tools == SHELL_TOOLS and terminal.finish_reason == "stop"
         assert terminal.messages is None and terminal.request_id is None
+        assert not store.search_text("sid", key, "prepare_mm").multimodal_eligible
         trace = store.export_training_trace("sid", key, include_tool_turns=True)
         if not response:
             assert trace["tool_turns"] == []
