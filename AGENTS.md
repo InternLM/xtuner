@@ -23,6 +23,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 分箱交接遵循 [Trial 契约](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)。先执行 `run_agent.collect` 再快照，释放前确定实际产物类型，评分前还原。可选源缺失与暂存传输失败须区分，见 `tests/rl/test_sandbox_compose.py`。
 
+评测诊断 `save_eval_trajectory` 默认关闭。变更后用 `tests/rl/test_eval_trajectory.py` 验证原始分数和会话释放。
+
 ## 错误处理与中文注释
 
 沿原任务的所有权组织错误处理：`find_error_<内容>` 读取已有结果和原异常，`cleanup_<对象>` 收回原 Task、进程树、沙箱或 SID 并交回等待期间的取消，`resolve_result_<对象>` 依据本层回执返回结果、已知 Failure 或上抛。简单判断直接写在原流程，不为三段命名拆浅层函数。
