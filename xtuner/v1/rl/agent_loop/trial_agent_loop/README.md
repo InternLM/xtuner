@@ -188,6 +188,14 @@ flowchart LR
 
 `TrialAgentLoopConfig.fail_fast` 默认关闭，通过 `TrialContext` 传到本地和 Ray Trial。关闭时，意外做题、轨迹导出或转换异常记录原堆栈和 SID，完成必要收尾后返回单次 Failure。开启时，完成同样的收尾并抛出原异常。明确的业务 Failure 保留原失败码。旧 `SandboxTrialConfig.fail_fast_on_worker_crash=True` 仅在已确认 worker 崩溃处停训，不扩大到评分、清理或转换异常。
 
+本模块贯彻分层容错与一致的错误处理：预期错误走返回值 `Failure`，不可恢复的崩溃走异常；底层 Seam 只如实报告事实，业务裁决层按 `ctx.fail_fast` 统一分流：
+
+| 层级                          | 典型主干场景                                                                                      | `fail_fast=True`（调试）                    | `fail_fast=False`（长训）                           | 传输载体                           |
+| :---------------------------- | :------------------------------------------------------------------------------------------------ | :------------------------------------------ | :-------------------------------------------------- | :--------------------------------- |
+| 第 1 层：预期业务失败         | 沙箱 429、`AGENT_TIMEOUT`、`TRACE_INCOMPLETE`、预生成 HTTP 400、待 offload 的 `MODEL_UNSETTLED`   | 返回 `Failure`                              | 返回 `Failure`（不判分、不入训）                    | 返回值                             |
+| 第 2 层：已确认隔离异常       | 做题/worker 崩溃、已证删箱或 TTL 的清理异常、轨迹导出/转换异常                                    | 先 `record_production_exception` 再抛出停训 | 先 `record_production_exception` 再转单条 `Failure` | 底层事实 → 按 `ctx.fail_fast` 分流 |
+| 第 3 层：不可隔离硬故障与取消 | 门控 `_failures` 投毒、结算未确认与控制面失联、清理或 Store 未确认、R3 回收失败、`CancelledError` | 一律上抛                                    | 一律上抛（绝不带病长跑）                            | 异常                               |
+
 意外清理异常只有在原本地工作已结束、且每次登记的创建操作都有明确拒绝、确认删除或独立沙箱的有效 TTL 依据时，才可降级为 `TRIAL_CLEANUP_EXCEPTION`。日志保留原执行结果，父端仍须结算模型会话，Loop 仍须释放 Store。模型结算或训练引用去向无法确认时两种模式均抛错。重复取消等待原清理结束，与未解决的清理故障一并传播。
 
 Runtime 的重复或并发退出共享同一个关闭任务，每位等待者保留自己的取消。每个资源独立收回原创建，再按远端 ID 认领一次删除，共用绝对截止时间；A 已 ready 时不等待慢 B。资源去向统一记录为 `REJECTED / UNKNOWN / DELETED / TTL / UNCONTAINED`。有效 TTL 使用 adapter 实际下发的正整秒或向上取整的正分钟。已知 ID 既无删除确认又无有效 TTL，以及 Job 或 client 关闭未确认时，两种模式均抛错。client 关闭有独立 2 秒时限。
@@ -195,6 +203,8 @@ Runtime 的重复或并发退出共享同一个关闭任务，每位等待者保
 显式 `release(name)` 与根清理共用原创建、按远端 ID 登记的删除任务和确认回执；等待者取消不会中断释放，已确认删除不重发 DELETE。`cleanup.json.released_resources` 保留每个具名资源的显式或关闭释放来源。`require_clean_exit=True` 时，已隔离但清理超时、仅有 TTL 或缺失清理报告会返回 `SANDBOX_CLEANUP_UNCONFIRMED`，不能放行原分；无法证明隔离或本地关闭未确认仍须抛错。已隔离的意外异常继续按 `ctx.fail_fast` 裁决。
 
 评测沿用每 SID 一条结果。
+
+预生成 HTTP 400（超长上下文、不支持多模态、请求预处理失败与参数 schema 校验）按 `backend_ended=True` 结算为单次尝试失败，不毒化网关；未知、后生成 400 与非多模 500 保持 fail-closed 投毒。真正发生门控投毒时，路由器通过内部故障头 0ms 隔离该后端，共卡 `AgentLoopManager` 秒级 fail-fast 停训，并经 `abort_for_close` 与 `close` 全量核销沙盒。
 
 ## 维护接缝与验证
 

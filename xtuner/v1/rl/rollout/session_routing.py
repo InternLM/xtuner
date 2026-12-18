@@ -4,6 +4,9 @@ from __future__ import annotations
 
 
 DEFAULT_SESSION_HTTP_MAX_BODY_BYTES = 16 * 1024**2
+# Internal fault header emitted by SessionServer and stripped by SessionAffinityRouter.
+BACKEND_FAULT_HEADER = "X-Xtuner-Backend-Fault"
+BACKEND_FAULT_GATE_POISONED = "gate_poisoned"
 
 
 def validate_client_max_size(value: int) -> int:

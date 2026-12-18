@@ -35,6 +35,11 @@ class SessionRetiredError(RuntimeError):
     """A late or queued request belongs to an already retired Attempt."""
 
 
+class RequestGatePoisonedError(RuntimeError):
+    """An unsettled request has permanently poisoned this server's request
+    gate."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
     """Evidence of local completion and the observed backend outcome.
@@ -97,6 +102,11 @@ class RequestGate:
         """Whether admission is permanently retired for this server."""
         return self._closed
 
+    @property
+    def is_poisoned(self) -> bool:
+        """Whether an unsettled failure has permanently poisoned this gate."""
+        return bool(self._failures)
+
     def snapshot(self) -> dict[str, Any]:
         return dict(
             open=self._open,
@@ -135,10 +145,10 @@ class RequestGate:
             if self._closed or session_id in self._retired_sessions:
                 raise SessionRetiredError(f"Agent session is retired: {session_id}")
             if self._failures:
-                raise RuntimeError(f"Request barrier failed: {self._failures}")
+                raise RequestGatePoisonedError(f"Request barrier failed: {self._failures}")
             if session_id in self._pending_backend:
                 raise PendingBackendError(f"Session {session_id} has a request awaiting backend offload")
-            if any(lease.session_id == session_id for lease in self._active.values()):
+            if self._has_active(session_id):
                 raise RuntimeError("Concurrent generation in the same session is unsupported")
             lease = RequestLease("chatcmpl-" + uuid4().hex, session_id, self._epoch, self._model_step)
             self._active[lease.request_id] = lease
@@ -173,6 +183,9 @@ class RequestGate:
             self._pending_backend.clear()
             self._condition.notify_all()
 
+    def _has_active(self, session_id: str) -> bool:
+        return any(lease.session_id == session_id for lease in self._active.values())
+
     def _failed_request_for(self, session_id: str) -> tuple[str, str] | None:
         for lease in self._active.values():
             if lease.session_id == session_id and (reason := self._failures.get(lease.request_id)) is not None:
@@ -188,26 +201,24 @@ class RequestGate:
                     self._retired_sessions.add(session_id)
                     self._condition.notify_all()
                     await self._condition.wait_for(
-                        lambda: self._closed
+                        lambda: self._failed_request_for(session_id) is not None
+                        or self._closed
                         or session_id in self._pending_backend
-                        or self._failed_request_for(session_id) is not None
-                        or not any(lease.session_id == session_id for lease in self._active.values())
+                        or not self._has_active(session_id)
                     )
+                    # 已拿到本会话未结清投毒回执（第 3 层硬故障），优先于关门态立即上抛，不死等预算且绝不放行验分。
+                    if failed := self._failed_request_for(session_id):
+                        failed_request_id, reason = failed
+                        raise RequestGatePoisonedError(
+                            f"MODEL_UNSETTLED: session {session_id}, request {failed_request_id} failed: {reason}"
+                        )
                     if self._closed:
-                        if session_id in self._pending_backend or any(
-                            lease.session_id == session_id for lease in self._active.values()
-                        ):
+                        if session_id in self._pending_backend or self._has_active(session_id):
                             # 关门中止不等待在途或待确认请求结清，必须阻止放行快照与私有验分。
                             raise ModelSettlementError(
                                 f"MODEL_UNSETTLED: session {session_id} gate closed before settlement"
                             )
                         return
-                    if failed := self._failed_request_for(session_id):
-                        request_id, reason = failed
-                        # 未知后端或 trace 故障已投毒门控，不可降级为单条结算超时。
-                        raise RuntimeError(
-                            f"MODEL_UNSETTLED: session {session_id}, request {request_id} failed: {reason}"
-                        )
                     if pending_request_id := self._pending_backend.get(session_id):
                         # 本地转发已结束，后端尚未获证。共卡 offload 需要本批先返回，因此立即阻止判分。
                         raise PendingBackendError(

@@ -16,6 +16,7 @@ from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.utils import await_cancellable_tasks
+from xtuner.v1.rl.utils.async_utils import finish_owned
 from xtuner.v1.utils import get_logger
 
 from .produce_utils import (
@@ -199,6 +200,8 @@ class AgentLoopManager:
     _TASK_CHECKPOINT_DIR = _TASK_CHECKPOINT_DIR
     _MANAGER_STATE_PATH = _MANAGER_STATE_PATH
     _STATUS_POLL_INTERVAL_S = _STATUS_POLL_INTERVAL_S
+    _GATE_HEALTH_POLL_INTERVAL_S = 5.0
+    _GATE_HEALTH_RPC_GRACE_S = 15.0
     task_runners: list[_TaskRunner]
     replay_buffer: ReplayBuffer
     _rollout_controller: RolloutController
@@ -294,10 +297,7 @@ class AgentLoopManager:
             for task in self.task_runners
         }
         produce_start = time.perf_counter()
-        await await_cancellable_tasks(
-            cast(ProduceStrategy, task.produce_strategy).produce_batch(contexts[task.task_name])
-            for task in active_tasks
-        )
+        await self._run_production_with_gate_watch(active_tasks, contexts)
         progress.add_produce_time(time.perf_counter() - produce_start)
 
         pause_time_s = 0.0
@@ -341,6 +341,69 @@ class AgentLoopManager:
             f"elapsed={time.perf_counter() - start:.3f}, completed_groups={len(result.rollout_states)}"
         )
         return result
+
+    async def _run_production_with_gate_watch(
+        self,
+        active_tasks: list[_TaskRunner],
+        contexts: dict[str, ProduceContext],
+    ) -> None:
+        """Run rollout production while polling cross-weight request gates for
+        Tier-3 poisoning."""
+        produce_coro = await_cancellable_tasks(
+            cast(ProduceStrategy, task.produce_strategy).produce_batch(contexts[task.task_name])
+            for task in active_tasks
+        )
+        if self.cross_weight_update_rollout is None:
+            await produce_coro
+            return
+
+        # 与 trial/execution.py 一致：`finish_owned` 的返回值与 Task 泛型解耦，避免误注 Task 结果参数。
+        produce_task: asyncio.Task = asyncio.create_task(produce_coro)
+        watch_task: asyncio.Task = asyncio.create_task(self._watch_request_gates())
+        outer_cancel: asyncio.CancelledError | None = None
+        try:
+            done, _ = await asyncio.wait({produce_task, watch_task}, return_when=asyncio.FIRST_COMPLETED)
+            if watch_task in done:
+                # 门控巡检已触发第 3 层故障：立刻中断调度循环，交由外层 abort_for_close + close 核销沙盒。
+                produce_task.cancel()
+        except asyncio.CancelledError as exc:
+            outer_cancel = exc
+            produce_task.cancel()
+
+        # Task.cancel() 对已完成任务幂等；收齐双任务真实终态后再统一裁决异常与延后取消。
+        watch_task.cancel()
+        watch_outcome, watch_deferred = await finish_owned(watch_task)
+        produce_outcome, produce_deferred = await finish_owned(produce_task)
+
+        cancel = outer_cancel or watch_deferred or produce_deferred
+        gate_error = (
+            watch_outcome
+            if isinstance(watch_outcome, BaseException) and not isinstance(watch_outcome, asyncio.CancelledError)
+            else None
+        )
+        produce_error = produce_outcome if isinstance(produce_outcome, BaseException) else None
+        if (gate_error is not None or cancel is not None) and isinstance(produce_error, asyncio.CancelledError):
+            produce_error = None
+        if gate_error is not None and produce_error is not None:
+            self.logger.error(
+                "Production task also failed after request gate poisoning; preserving gate failure.",
+                exc_info=(type(produce_error), produce_error, produce_error.__traceback__),
+            )
+            produce_error = None
+
+        errors = [err for err in (cancel, gate_error, produce_error) if err is not None]
+        if errors:
+            raise errors[0] if len(errors) == 1 else BaseExceptionGroup("rollout production failed", errors)
+
+    async def _watch_request_gates(self) -> None:
+        settings = cast(CrossWeightUpdateRolloutConfig, self.cross_weight_update_rollout)
+        # 外层超时宽于控制器内部 freeze_timeout，捕获 RolloutController 自身失联/假死（第 3 层硬故障）。
+        rpc_timeout = settings.freeze_timeout + self._GATE_HEALTH_RPC_GRACE_S
+        while True:
+            # t=0 的健康检查已在 produce_batch 入口完成，这里从首个轮询间隔后才开始复查。
+            await asyncio.sleep(self._GATE_HEALTH_POLL_INTERVAL_S)
+            async with asyncio.timeout(rpc_timeout):
+                await self._rollout_controller.assert_request_gates_healthy.remote()  # type: ignore[attr-defined]
 
     async def close(self) -> None:
         """Cancel retained Agents and wait for their original Runner cleanup.
