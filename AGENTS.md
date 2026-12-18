@@ -40,6 +40,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 遵守 [Trial 审计与蒸馏约定](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#glm-工具调用协议与审计)。同一调用内，当轮可确定的顶层必填键异值重复屏蔽该键全部参数对，同值重复仍保留首对。改动后运行 `pytest tests/rl/test_opd_tool_protocol.py --durations=0`。
 
+`AgentInLocalhostLoopConfig` 和 `AgentInSandboxLoopConfig` 同样支持 `glm_tool_protocol_mode: Literal["off", "audit", "mask"] = "off"`。训练启用后，普通轨迹走 `export_training_trace(..., include_tool_turns=True)`，沙箱超时恢复走 `export_partial_training_trace(..., include_tool_turns=True)`，均在教师打分前复用 `agent_loop.py` 的 `apply_glm_tool_protocol(...)`。这两条路径不应用 `mask_truncated_turns`，截断工具轮以 `truncated=True` 直接审计。
+
 ## GRPO 损失归约
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。

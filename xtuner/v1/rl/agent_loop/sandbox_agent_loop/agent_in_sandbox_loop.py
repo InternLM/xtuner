@@ -15,11 +15,18 @@ from pydantic import Field
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status, discard_rollout_state
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
+from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
 from ...rollout.chat_template import canonicalize_messages_for_chat_template
 from ...rollout.trace_store import get_store, release_and_discard_rollout_groups
-from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from ..agent_loop import (
+    AgentLoop,
+    AgentLoopConfig,
+    GLMToolProtocolMode,
+    apply_glm_tool_protocol,
+    maybe_filter_invalid_sample,
+)
 from .schemas import AgentRolloutItem, RolloutStatus
 from .trial_ray import build_trial_executor
 
@@ -404,6 +411,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
     train_on_timeout: bool = False
     timeout_reward: float = -1.0
     mode: Literal["train", "eval"] = "train"
+    glm_tool_protocol_mode: GLMToolProtocolMode = "off"
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
@@ -424,6 +432,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
             train_on_timeout=self.train_on_timeout,
             timeout_reward=self.timeout_reward,
             mode=self.mode,
+            glm_tool_protocol_mode=self.glm_tool_protocol_mode,
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
             min_valid_attempts=self.min_valid_attempts,
@@ -436,6 +445,7 @@ class AgentInSandboxLoopConfig(AgentLoopConfig):
 class AgentInSandboxLoop(AgentLoop):
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
+    tool_detector: GLMToolDetector | None = None
 
     def __init__(
         self,
@@ -454,6 +464,7 @@ class AgentInSandboxLoop(AgentLoop):
         dispatch_mode: Literal["local", "ray_task"] = "local",
         trial_cpus: float = 1,
         enable_last_assistant_rollback: bool = False,
+        glm_tool_protocol_mode: GLMToolProtocolMode = "off",
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInSandboxLoop.")
@@ -463,6 +474,10 @@ class AgentInSandboxLoop(AgentLoop):
         self.timeout_reward = timeout_reward
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
+        self.glm_tool_protocol_mode: GLMToolProtocolMode = glm_tool_protocol_mode
+        self.tool_detector = (
+            GLMToolDetector(self.tokenizer) if glm_tool_protocol_mode != "off" and mode == "train" else None
+        )
         self.require_turn_provenance = require_turn_provenance
         self.retire_route_on_completion = retire_route_on_completion
         if min_valid_attempts is not None and min_valid_attempts < 1:
@@ -618,6 +633,7 @@ class AgentInSandboxLoop(AgentLoop):
                 prompt_text,
                 expected_request_ids=record["request_ids"] if self.require_turn_provenance else None,
                 require_routed_experts=self.require_routed_experts,
+                include_tool_turns=self.tool_detector is not None,
             )
             segment_state.input_ids = data["input_ids"]
             segment_state.labels = data["labels"]
@@ -641,6 +657,16 @@ class AgentInSandboxLoop(AgentLoop):
             # (session_server gates on ``enable_return_routed_experts``).
             segment_state.routed_experts = data["routed_experts"]
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
+            if self.tool_detector is not None:
+                segment_state.set_training_fields(
+                    input_ids=segment_state.input_ids, labels=segment_state.labels, logprobs=segment_state.logprobs
+                )
+                apply_glm_tool_protocol(
+                    segment_state,
+                    tool_turns=data["tool_turns"],
+                    tool_detector=self.tool_detector,
+                    mask_errors=self.glm_tool_protocol_mode == "mask",
+                )
             if segment_state.response_ids:
                 segment_state.response = self.tokenizer.decode(segment_state.response_ids)
             else:
@@ -666,7 +692,9 @@ class AgentInSandboxLoop(AgentLoop):
         """
         if rollout_state.session_id is None:
             raise ValueError("session_id is missing on the timed-out sample")
-        data = await get_store().export_partial_training_trace.remote(str(rollout_state.session_id))
+        data = await get_store().export_partial_training_trace.remote(
+            str(rollout_state.session_id), include_tool_turns=self.tool_detector is not None
+        )
         input_ids = data["input_ids"]
         labels = data["labels"]
         if len(input_ids) < 2 or all(label == -100 for label in labels):
@@ -681,6 +709,16 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
+        if self.tool_detector is not None:
+            rollout_state.set_training_fields(
+                input_ids=rollout_state.input_ids, labels=rollout_state.labels, logprobs=rollout_state.logprobs
+            )
+            apply_glm_tool_protocol(
+                rollout_state,
+                tool_turns=data["tool_turns"],
+                tool_detector=self.tool_detector,
+                mask_errors=self.glm_tool_protocol_mode == "mask",
+            )
         rollout_state.response = (
             self.tokenizer.decode(rollout_state.response_ids) if rollout_state.response_ids else ""
         )

@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast, overload
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast, overload
 
 import ray
 import torch
@@ -21,6 +22,7 @@ from xtuner.v1.data_proto.rl_data import (
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.constants import AGENT_LOOP_RAY_GENERATE_MAX_CONCURRENCY
+from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trace.rollout_api import (
     trace_rollout_endpoint,
@@ -43,8 +45,66 @@ if TYPE_CHECKING:
     from xtuner.v1.rl.distillation import RolloutTeacherScorer, RolloutTeacherScorerConfig
 
 AGENT_LOOP_CONCURRENCY_GROUP_GENERATE = "generate"
+GLMToolProtocolMode: TypeAlias = Literal["off", "audit", "mask"]
 IsValidSampleFn: TypeAlias = Callable[[list[RolloutState]], bool]
 SampleT = TypeVar("SampleT", RolloutState, list[RolloutState], default=RolloutState)
+
+
+def apply_glm_tool_protocol(
+    part: RolloutState,
+    *,
+    tool_turns: list[ToolTurn],
+    tool_detector: GLMToolDetector,
+    mask_errors: bool,
+) -> None:
+    if part.input_ids is None or part.labels is None or part.response_ids is None or part.train_meta is None:
+        raise ValueError("GLM tool auditing requires training fields and response_ids")
+    audit = tool_detector.inspect(part.input_ids, tool_turns)
+    if audit.length != len(part.labels):
+        raise ValueError("GLM tool audit length does not match training labels")
+    labels = part.labels
+    seq_len = len(labels)
+    for start, end in audit.turns:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool turn span: ({start}, {end}) for length {seq_len}")
+    audited_tokens = sum(1 for start, end in audit.turns for pos in range(start, end) if labels[pos] != -100)
+    error_positions: set[int] = set()
+    reason_positions: dict[str, set[int]] = {}
+    for start, end, reason, _ in audit.errors:
+        if not 1 <= start < end <= seq_len:
+            raise ValueError(f"Invalid GLM tool error span: ({start}, {end}) for length {seq_len}")
+        for pos in range(start, end):
+            if labels[pos] != -100:
+                error_positions.add(pos)
+                reason_positions.setdefault(reason, set()).add(pos)
+
+    # 所有错误位都能映射到回复后缀后，才改写标签并发布审计结果。
+    keep: list[bool] | None = None
+    if mask_errors and error_positions:
+        resp_len = len(part.response_ids)
+        resp_offset = seq_len - resp_len
+        keep = [True] * resp_len
+        for pos in error_positions:
+            idx = pos - resp_offset
+            if not 0 <= idx < resp_len:
+                raise ValueError(
+                    f"GLM tool error position {pos} falls outside response suffix [{resp_offset}, {seq_len})"
+                )
+            keep[idx] = False
+
+    before_supervised = part.train_meta.supervised_tokens
+    if keep is not None:
+        part.apply_response_mask(keep)
+    masked_error_tokens = before_supervised - part.train_meta.supervised_tokens
+    if mask_errors:
+        assert masked_error_tokens == len(error_positions)
+    part.extra_fields["glm_tool_audit"] = asdict(audit)
+    part.extra_fields["glm_tool_protocol_stats"] = {
+        "audited_tokens": audited_tokens,
+        "student_error_tokens": len(error_positions),
+        "masked_error_tokens": masked_error_tokens,
+        "error_tokens_by_reason": {reason: len(positions) for reason, positions in reason_positions.items()},
+    }
 
 
 def maybe_filter_invalid_sample(

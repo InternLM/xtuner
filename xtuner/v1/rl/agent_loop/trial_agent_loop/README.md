@@ -28,13 +28,17 @@ result = await trial_cfg.build(ctx).run()
 
 ## GLM 工具调用协议与审计
 
-训练任务通过 `TrialAgentLoopConfig.glm_tool_protocol_mode` 控制学生侧工具检查。评测任务不启用检测。混训时只在目标任务开启导出。
+`TrialAgentLoopConfig`、`AgentInLocalhostLoopConfig` 和 `AgentInSandboxLoopConfig` 均通过 `glm_tool_protocol_mode: Literal["off", "audit", "mask"] = "off"` 控制学生侧工具检查。评测任务不启用检测。混训时只在目标任务开启导出。
 
 - `"off"`（默认）关闭检测，不导出审计结果或上报工具指标。
 - `"audit"` 按当轮工具声明检测并上报错误，保留原始训练标签。
 - `"mask"` 在审计基础上将错误区间内仍有监督的标签设为 `-100`，同步更新 `train_meta.supervised_tokens`。GRPO 的 `token` 归约（含 `use_kl_loss` 和 `rollout_is`）和直接 Reverse KL OPD 的 KL 与 loss 均按剩余有效 token 计数。GRPO 的 `sample` 归约按同一 Trial 各分段在 rollout IS 前的剩余监督 token 总数归一化。
 
-共享前缀去重、截断轮掩码完成后，只导出有监督的回复区间与当轮工具声明。默认 `mask_truncated_turns=True`，`length` 轮不导出 `ToolTurn`。要审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。零监督分段跳过 rollout teacher 打分，并在训练准入时剔除。
+Trial 的 `export_session` 完成共享前缀去重和截断轮掩码后，只导出有监督的回复区间与当轮工具声明。默认 `mask_truncated_turns=True`，`length` 轮不导出 `ToolTurn`。要审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`。
+
+Localhost 和 Sandbox 开启检测后调用 `export_training_trace(..., include_tool_turns=True)`，Sandbox 超时恢复调用 `export_partial_training_trace(..., include_tool_turns=True)`。两种导出均不应用 `mask_truncated_turns`，有监督且声明了工具的 `length` 轮直接以 `truncated=True` 参与审计。
+
+三个循环都在教师打分前调用 `agent_loop.py` 中的 `apply_glm_tool_protocol(...)`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。Trial 在训练准入时剔除零监督分段。Localhost 和 Sandbox 启用 rollout teacher 时，零监督样本在发出 HTTP 请求前标记为 `FAILED`。
 
 ### 训练指标
 

@@ -18,9 +18,16 @@ from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
+from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
 
-from ..agent_loop import AgentLoop, AgentLoopConfig, maybe_filter_invalid_sample
+from ..agent_loop import (
+    AgentLoop,
+    AgentLoopConfig,
+    GLMToolProtocolMode,
+    apply_glm_tool_protocol,
+    maybe_filter_invalid_sample,
+)
 
 
 def _import_from_path(path: str) -> Any:
@@ -94,6 +101,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     max_concurrent_samples: int | None = None
     sample_timeout_s: float | None = None
     mode: Literal["train", "eval"] = "train"
+    glm_tool_protocol_mode: GLMToolProtocolMode = "off"
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
@@ -113,6 +121,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             max_concurrent_samples=self.max_concurrent_samples,
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
+            glm_tool_protocol_mode=self.glm_tool_protocol_mode,
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
         )
@@ -123,6 +132,7 @@ class AgentInLocalhostLoop(AgentLoop):
 
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
+    tool_detector: GLMToolDetector | None = None
 
     def __init__(
         self,
@@ -136,6 +146,7 @@ class AgentInLocalhostLoop(AgentLoop):
         mode: Literal["train", "eval"] = "train",
         require_turn_provenance: bool = False,
         retire_route_on_completion: bool = False,
+        glm_tool_protocol_mode: GLMToolProtocolMode = "off",
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
@@ -146,6 +157,10 @@ class AgentInLocalhostLoop(AgentLoop):
         self.sample_timeout_s = sample_timeout_s
         self._sample_semaphore = asyncio.Semaphore(max_concurrent_samples) if max_concurrent_samples else None
         self.mode = mode
+        self.glm_tool_protocol_mode: GLMToolProtocolMode = glm_tool_protocol_mode
+        self.tool_detector = (
+            GLMToolDetector(self.tokenizer) if glm_tool_protocol_mode != "off" and mode == "train" else None
+        )
         self.require_turn_provenance = require_turn_provenance
         self.retire_route_on_completion = retire_route_on_completion
 
@@ -308,6 +323,7 @@ class AgentInLocalhostLoop(AgentLoop):
             prompt_text,
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
+            include_tool_turns=self.tool_detector is not None,
         )
 
         rollout_state.input_ids = data["input_ids"]
@@ -322,6 +338,16 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data["routed_experts_shared"]
+        if self.tool_detector is not None:
+            rollout_state.set_training_fields(
+                input_ids=rollout_state.input_ids, labels=rollout_state.labels, logprobs=rollout_state.logprobs
+            )
+            apply_glm_tool_protocol(
+                rollout_state,
+                tool_turns=data["tool_turns"],
+                tool_detector=self.tool_detector,
+                mask_errors=self.glm_tool_protocol_mode == "mask",
+            )
         content = response_message.get("content")
         rollout_state.response = content if isinstance(content, str) else (str(content) if content is not None else "")
 

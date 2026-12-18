@@ -3,6 +3,7 @@
 TestToolEvidence
     test_prefix_and_observation
     test_shared_turns
+    test_training_trace_tool_turns
     test_mask_truncated_turns_interaction
     test_partial_arguments
     test_thinking_defaults_and_uncertainty
@@ -23,6 +24,10 @@ TestCommonLayerToolMasking
     test_mask_conflicting_required_argument
     test_materialize_mask_alignment_staleness_and_controller_metrics
     test_all_masked_segment_recovery_and_retention
+TestLegacyLoopToolMasking
+    test_protocol_modes
+    test_teacher_scoring_boundary
+    test_timeout_finished_turn
 TestGRPOToolMasking
     test_grpo_token_and_sample_mean_mask
     test_sample_mean_across_masked_segments
@@ -34,7 +39,9 @@ TestDistillationToolProtocol
 """
 
 import asyncio
+import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
@@ -54,6 +61,8 @@ from xtuner.v1.rl.distillation import (
     DistillationTrainerAdapter,
     RolloutTeacherClient,
     RolloutTeacherConfig,
+    RolloutTeacherScorerConfig,
+    TeacherTargetConfig,
     TrainTeacherConfig,
 )
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext, GRPOLossConfig, GRPOLossContext
@@ -68,6 +77,7 @@ OPEN, CLOSE, KEY, END_KEY, VALUE, END_VALUE, THINK, END_THINK = range(8)
 AGENT, PROMPT, TEXT, WRITE, CONTENT, FREE = range(8, 14)
 EDIT, OLD, NEW = range(14, 17)
 SHELL, COMMAND, LS, PWD, API, BODY, A, B = range(17, 25)
+SHELL_TOOLS = [{"name": "shell", "parameters": {"required": ["command"]}}]
 TOOLS = [
     {"function": {"name": "Agent", "parameters": {"required": ["prompt"]}}},
     {"function": {"name": "Write", "parameters": {"required": ["content"]}}},
@@ -104,6 +114,9 @@ class Tokenizer:
         "A",
         "B",
     ]
+
+    def apply_chat_template(self, messages, **kwargs):
+        return "PA"
 
     def convert_tokens_to_ids(self, tokens):
         return [self.vocab.index(token) for token in tokens]
@@ -232,6 +245,47 @@ class TestToolEvidence:
             (4, 7, "missing_required", "r1"),
             (4, 7, "missing_required", "r2"),
         ]
+
+    def test_training_trace_tool_turns(self):
+        # P 和 O 只占坐标，B 没有工具。A 与截断的 C 分别按当轮声明审计。
+        # 普通、校验请求来源和超时导出均应保留 C 的监督位。
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        assert "tool_turns" not in store.export_partial_training_trace("sid")
+        assert store.export_partial_training_trace("sid", include_tool_turns=True)["tool_turns"] == []
+        for path, rid, ids, labels, tools, finish in (
+            ("P", "a", [TEXT, TEXT], None, TOOLS, None),
+            ("PA", "a", [OPEN, AGENT, CLOSE], [OPEN, AGENT, CLOSE], TOOLS, "stop"),
+            ("PAO", "b", [TEXT], None, TOOLS, "stop"),
+            ("PAOB", "b", [TEXT], [TEXT], [], "stop"),
+            ("PAOBC", "c", [OPEN, SHELL], [OPEN, SHELL], SHELL_TOOLS, "length"),
+        ):
+            store.insert(
+                "sid",
+                path,
+                TokenizedSegment(
+                    text=path[-1],
+                    token_ids=ids,
+                    labels=labels,
+                    tools=tools,
+                    finish_reason=finish,
+                    request_id=rid,
+                    model_step=0,
+                ),
+            )
+        turns = [
+            ToolTurn.from_tools(2, 5, "a", TOOLS, False),
+            ToolTurn.from_tools(7, 9, "c", SHELL_TOOLS, True),
+        ]
+        for expected in (None, ["a", "b", "c"]):
+            plain = store.export_training_trace("sid", "PAOBC", expected_request_ids=expected)
+            assert "tool_turns" not in plain
+            assert plain["labels"][-2:] == [OPEN, SHELL]
+            assert store.export_training_trace(
+                "sid", "PAOBC", expected_request_ids=expected, include_tool_turns=True
+            ) == {**plain, "tool_turns": turns}
+        partial = store.export_partial_training_trace("sid")
+        assert "tool_turns" not in partial
+        assert store.export_partial_training_trace("sid", include_tool_turns=True) == {**partial, "tool_turns": turns}
 
     def test_mask_truncated_turns_interaction(self):
         # 默认 mask_truncated_turns=True 屏蔽 length 轮且不导出其 ToolTurn；显式 False 时保留监督并导出 truncated=True 的 ToolTurn。
@@ -692,6 +746,159 @@ class TestCommonLayerToolMasking:
         assert len(filtered) == 1 and filtered[0].status == Status.FILTERED
 
 
+@pytest.fixture(scope="class")
+def legacy_loops():
+    # 仅替代可选的 lagent 依赖，沙箱本地执行器在运行期间也会导入它。
+    with patch.dict(
+        sys.modules, {key: MagicMock() for key in ("lagent", "lagent.utils", "lagent.utils.rate_limiter")}
+    ):
+        from xtuner.v1.rl.agent_loop.localhost_agent_loop import AgentInLocalhostLoopConfig
+        from xtuner.v1.rl.agent_loop.sandbox_agent_loop import AgentInSandboxLoopConfig
+
+        yield {"localhost": AgentInLocalhostLoopConfig, "sandbox": AgentInSandboxLoopConfig}
+
+
+def legacy_state(monkeypatch, response, *, timeout=False):
+    from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutError, RolloutStatus
+
+    store = RolloutTraceStore.__ray_metadata__.modified_class()
+    store.insert("1", "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="r", model_step=1))
+    store.insert(
+        "1",
+        "PA",
+        TokenizedSegment(
+            text="A",
+            token_ids=response,
+            labels=response,
+            tools=SHELL_TOOLS,
+            request_id="r",
+            model_step=1,
+            finish_reason="stop",
+        ),
+    )
+    handle = SimpleNamespace(
+        export_training_trace=SimpleNamespace(remote=AsyncMock(side_effect=store.export_training_trace)),
+        export_partial_training_trace=SimpleNamespace(
+            remote=AsyncMock(side_effect=store.export_partial_training_trace)
+        ),
+    )
+    monkeypatch.setattr("xtuner.v1.rl.rollout.trace_store._handle_cache", handle)
+    monkeypatch.setattr("xtuner.v1.rl.agent_loop.agent_loop.load_tokenizer", lambda *a, **kw: Tokenizer())
+    monkeypatch.setattr("xtuner.v1.rl.agent_loop.agent_loop.load_processor", lambda *a, **kw: None)
+
+    async def run(item):
+        if timeout:
+            item.status = RolloutStatus.FAILED
+            item.error = RolloutError(category="timeout", message="entry timed out")
+        else:
+            item.status = RolloutStatus.COMPLETED
+            item.reward = 1.0
+            messages = [{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}]
+            item.artifacts = {
+                "messages": [{"messages": messages, "tools": SHELL_TOOLS, "request_ids": ["r"]}],
+                "response_message": {"content": "A", "finish_reason": "stop"},
+            }
+        return item
+
+    item = AgentRolloutItem(id="item", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run))
+    return RolloutState(message=[], session_id=1, extra_fields={"rollout_item": item, "origin_data_source": "test"})
+
+
+class TestLegacyLoopToolMasking:
+    """Localhost 和 Sandbox 从真实轨迹导出到教师打分、训练指标的行为。"""
+
+    @pytest.mark.parametrize("loop_name", ["localhost", "sandbox"])
+    @pytest.mark.parametrize("mode", ["off", "audit", "mask", "eval"])
+    def test_protocol_modes(self, legacy_loops, monkeypatch, loop_name, mode):
+        # shell(command="", command="ls") 的冲突参数占 11 位，mask 保留两个边界和工具名。
+        # audit 只上报，off 与评测都不启动检测。沙箱额外走请求来源校验。
+        empty = [KEY, COMMAND, END_KEY, VALUE, END_VALUE]
+        ls = [KEY, COMMAND, END_KEY, VALUE, LS, END_VALUE]
+        response = [OPEN, SHELL, *empty, *ls, CLOSE]
+        state = legacy_state(monkeypatch, response)
+        config = legacy_loops[loop_name](
+            hf_checkpoint="unused",
+            mode="eval" if mode == "eval" else "train",
+            glm_tool_protocol_mode="mask" if mode == "eval" else mode,
+            require_turn_provenance=loop_name == "sandbox",
+        )
+        loop = config.build_local()
+        (part,) = asyncio.run(loop.generate_group([state]))
+        assert part.status == Status.COMPLETED, part.error_msg
+        if mode in ("off", "eval"):
+            assert loop.tool_detector is None
+            assert part.labels == (None if mode == "eval" else [-100, -100, *response])
+            assert "glm_tool_audit" not in part.extra_fields
+            assert "glm_tool_protocol_stats" not in part.extra_fields
+            return
+        masked = 11 if mode == "mask" else 0
+        assert part.labels == ([-100, -100, OPEN, SHELL, *([-100] * 11), CLOSE] if masked else [-100, -100, *response])
+        assert part.extra_fields["glm_tool_audit"]["turns"] == [(2, 16)]
+        assert part.extra_fields["glm_tool_protocol_stats"] == {
+            "audited_tokens": 14,
+            "student_error_tokens": 11,
+            "masked_error_tokens": masked,
+            "error_tokens_by_reason": {"duplicate_conflicting_value": 11},
+        }
+        meta = part.train_meta
+        assert meta.prompt_length == 2 and meta.supervised_tokens == 14 - masked
+        loop.canonicalize_train_fields([part])
+        assert part.train_meta == meta
+        if loop_name == "sandbox":
+            assert part.response_model_steps == [1] * len(response)
+        metrics = trainer_log_info([part])
+        assert metrics["tool_protocol/student_error_tokens"] == 11
+        assert metrics["tool_protocol/masked_error_tokens"] == masked
+        assert metrics["tool_protocol/error_tokens/duplicate_conflicting_value"] == 11
+
+    @pytest.mark.parametrize("suffix", [[TEXT, FREE], []])
+    def test_teacher_scoring_boundary(self, legacy_loops, monkeypatch, suffix):
+        # 缺少 command 的首个调用占 3 位。教师应从后续正文开始打分。
+        # 没有正文时整条回复被屏蔽，教师在 HTTP 请求前就拒绝样本。
+        state = legacy_state(monkeypatch, [OPEN, SHELL, CLOSE, *suffix])
+        config = legacy_loops["localhost"](hf_checkpoint="unused", glm_tool_protocol_mode="mask")
+        monkeypatch.setenv("XTUNER_USE_LMDEPLOY", "1")
+        monkeypatch.setenv("XTUNER_USE_SGLANG", "0")
+        monkeypatch.setenv("XTUNER_USE_VLLM", "0")
+        scorer = RolloutTeacherScorerConfig(
+            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://unused"])],
+            data_source_teacher_map={"test": "teacher"},
+            target_config=TeacherTargetConfig(mode="topk", top_k=2),
+        )
+        with patch("httpx.AsyncClient") as http:
+            loop = config.build(rollout_controller=None, rollout_teacher_scorer_config=scorer)
+            part = asyncio.run(loop.generate_sample(state))
+            assert part.status == Status.COMPLETED, part.error_msg
+            assert part.labels == [-100] * 5 + suffix
+            meta = part.train_meta
+            assert meta.prompt_length == 2 and meta.supervised_tokens == len(suffix)
+            client = loop._teacher_scorer._teacher_clients["teacher"]
+            if suffix:
+                assert client._prepare_scoring_input(part) == ([TEXT, TEXT, OPEN, SHELL, CLOSE], suffix)
+                loop.canonicalize_train_fields([part])
+                assert part.train_meta == meta
+            else:
+                assert client._prepare_scoring_input(part.model_copy()) is None
+                asyncio.run(loop._teacher_scorer.on_sample_ready(part))
+                assert part.status == Status.FAILED
+                assert "at least one trainable label" in part.error_msg
+                http.return_value.post.assert_not_called()
+
+    @pytest.mark.parametrize("suffix", [[TEXT], []])
+    def test_timeout_finished_turn(self, legacy_loops, monkeypatch, suffix):
+        # 沙箱超时前已提交 shell()。即使屏蔽后没有正文，也应按原始监督量恢复。
+        state = legacy_state(monkeypatch, [OPEN, SHELL, CLOSE, *suffix], timeout=True)
+        loop = legacy_loops["sandbox"](
+            hf_checkpoint="unused", glm_tool_protocol_mode="mask", train_on_timeout=True
+        ).build_local()
+        (part,) = asyncio.run(loop.generate_sample(state))
+        assert part.status == Status.COMPLETED, part.error_msg
+        assert part.finish_reason == "timeout"
+        assert part.labels == [-100] * 5 + suffix
+        assert part.train_meta.supervised_tokens == len(suffix)
+        assert part.extra_fields["glm_tool_protocol_stats"]["masked_error_tokens"] == 3
+
+
 class TestGRPOToolMasking:
     """验证 GRPO 通过真实 TrainingController 与 TrainBatch 消费公共层 labels=-100。"""
 
@@ -964,7 +1171,7 @@ class TestDistillationToolProtocol:
         assert summary["distillation/reduced_tool_teacher_error_tokens"] == 4
         assert summary["distillation/reduced_topk_opd_loss"] == metrics["reduced_topk_opd_loss"]
 
-    def test_opd_config_validation(self):
+    def test_opd_config_validation(self, legacy_loops):
         # tool_protocol_mode 仅接受 off/audit，非直接蒸馏被拒绝，至少一个训练任务须启用 audit 或 mask。
         with pytest.raises(ValueError):
             DistillationLossConfig(
@@ -984,21 +1191,22 @@ class TestDistillationToolProtocol:
             data_source_teacher_map={"tb": "teacher"},
         )
         assert TrialAgentLoopConfig.model_fields["glm_tool_protocol_mode"].default == "off"
-        task = SimpleNamespace(agent_loop_config=SimpleNamespace(mode="train", glm_tool_protocol_mode="off"))
+        task = SimpleNamespace()
         trainer = SimpleNamespace(
             train_worker_cfg=SimpleNamespace(loss_cfg=cfg.loss_config, model_cfg=model),
             agent_loop_manager_cfg=SimpleNamespace(tasks=[task]),
         )
-        with pytest.raises(ValueError, match="glm_tool_protocol_mode"):
-            cfg.validate_trainer(trainer)
-
-        for mode in ("audit", "mask"):
-            task.agent_loop_config.glm_tool_protocol_mode = mode
-            task.agent_loop_config.mode = "train"
-            cfg.validate_trainer(trainer)
-            task.agent_loop_config.mode = "eval"
+        for config in legacy_loops.values():
+            task.agent_loop_config = config(hf_checkpoint="unused")
+            assert task.agent_loop_config.glm_tool_protocol_mode == "off"
             with pytest.raises(ValueError, match="glm_tool_protocol_mode"):
                 cfg.validate_trainer(trainer)
+            for mode in ("audit", "mask"):
+                task.agent_loop_config = config(hf_checkpoint="unused", glm_tool_protocol_mode=mode)
+                cfg.validate_trainer(trainer)
+                task.agent_loop_config.mode = "eval"
+                with pytest.raises(ValueError, match="glm_tool_protocol_mode"):
+                    cfg.validate_trainer(trainer)
 
     def test_rollout_teacher_targets_alignment_with_masked_first_response_token(self):
         # 联动 RolloutTeacherClient._prepare_scoring_input：首回复 token 被置 -100 后与 rollout_teacher_targets 精确对齐，错长目标被严格拒绝。
