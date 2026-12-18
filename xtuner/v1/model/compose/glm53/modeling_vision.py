@@ -75,13 +75,22 @@ def _get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) ->
     return torch.cat(position_ids, dim=0)
 
 
-def _get_vision_cu_seqlens(grid_thw: torch.Tensor) -> torch.Tensor:
+def _get_vision_seqlens(grid_thw_cpu: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-tubelet attention boundaries (`merge_temporal=False`): each temporal
     slice of each image/video row is an independent ViT attention sequence
-    (§2.2/§4)."""
-    seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
-    cu_seqlens = seqlens.cumsum(dim=0).to(torch.int32)
-    return F.pad(cu_seqlens, (1, 0), value=0)
+    (§2.2/§4).
+
+    Returns `(cu_seqlens, max_seqlen)` with `cu_seqlens` on `device` and
+    `max_seqlen` kept as a 0-d CPU int32 tensor. Both FA2 and FA3 custom ops
+    require Tensor args and call `max_seqlen_{q,k}.item()` per layer in both
+    forward and backward, so keeping `max_seqlen` on CPU mirrors
+    `SequenceContext.max_length_q` and avoids repeated GPU->CPU syncs.
+    """
+    grid_thw_cpu = grid_thw_cpu.cpu()
+    seqlens = torch.repeat_interleave(grid_thw_cpu[:, 1] * grid_thw_cpu[:, 2], grid_thw_cpu[:, 0])
+    max_seqlen = seqlens.max().to(torch.int32)
+    cu_seqlens = F.pad(seqlens.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0).to(device)
+    return cu_seqlens, max_seqlen
 
 
 class Glm53VisionRotaryEmbedding(nn.Module):
@@ -451,8 +460,9 @@ class Glm53VisionModel(BaseModel):
         sp_size = sequence_parallel_mesh.size() if sequence_parallel_mesh is not None else 1
         split_size: int | None = None
         embed_before_sp = _vision_embed_before_sp()
-        # Move grid metadata to CPU once so `max_seqlen` stays on CPU and avoids
-        # repeated per-layer FA3 `.item()` GPU->CPU syncs.
+        # Move grid metadata to CPU once so position/seqlen metadata builds on
+        # CPU and `max_seqlen` avoids repeated per-layer GPU->CPU syncs (FA2 and
+        # FA3 both call `max_seqlen_{q,k}.item()` in forward and backward).
         grid_thw = grid_thw.cpu()
 
         if embed_before_sp:
@@ -477,19 +487,14 @@ class Glm53VisionModel(BaseModel):
         # local patches below (RoPE is applied before the attention all-to-all), while cu_seqlens
         # stays global because the all-to-all hands attention the whole sequence.
         position_ids = _get_vision_position_ids(grid_thw, self.spatial_merge_size)
-        cu_seqlens = _get_vision_cu_seqlens(grid_thw)
-        # Kept as a CPU tensor, never `int(...item())` and never CUDA: `flash_attn_varlen_func` v2
-        # declares `max_seqlen_q` as a Tensor, and FA3 calls `.item()` per layer which would force
-        # repeated GPU->CPU syncs if `max_seqlen` lived on CUDA. This mirrors `SequenceContext.max_length_q`.
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-        cu_seqlens = cu_seqlens.to(hidden_states.device)
+        cu_seqlens, max_seqlen = _get_vision_seqlens(grid_thw, hidden_states.device)
 
         cos, sin = self.rotary_pos_emb(position_ids.to(hidden_states.device))
         if sp_size > 1:
             assert sequence_parallel_mesh is not None
             cos = split_for_sequence_parallel(cos, dim=0, sp_mesh=sequence_parallel_mesh, split_size=split_size)
             sin = split_for_sequence_parallel(sin, dim=0, sp_mesh=sequence_parallel_mesh, split_size=split_size)
-        position_embeddings = (cos.to(hidden_states.device), sin.to(hidden_states.device))
+        position_embeddings = (cos, sin)
 
         for block in self.blocks:
             hidden_states = block(hidden_states, cu_seqlens, max_seqlen, position_embeddings, sequence_parallel_mesh)

@@ -5,6 +5,7 @@ TestFlattenVideoGridThw
     test_t_equal_1_is_a_no_op_on_values            t=1 时展开不改变数值
 TestGlm53VisionMetaBuild
     test_vision_and_projector_build_on_meta_device  meta 设备上可构造
+    test_meta_build_preserves_nonpersistent_rope_frequencies  meta 构造保留非持久化 FP32 inv_freq
 TestGlm53VisionFp32Params
     test_vision_side_pins_nothing_to_fp32          视觉侧不得 pin fp32（梯度不会被 reduce）
 TestGlm53VisionWeightMapping
@@ -17,6 +18,7 @@ TestGlm53VisionForwardParity
     test_unaligned_patch_count_is_rejected_under_sp  patch 数不对齐 merge 块时拒绝切分
 TestGlm53VisionProductionAttention
     test_flash_attention_matches_eager             flash kernel 与 eager 基准一致
+    test_flash_attention_keeps_max_seqlen_on_cpu_for_cuda_and_cpu_grid  CUDA/CPU grid_thw 下 flash max_seqlen 保持在 CPU 且前反向一致
     test_cpu_pixel_values_are_moved_to_device      CPU 上的 pixel_values 由塔自己搬设备
 TestGlm53Bf16CastParity
     test_cpu_cast_matches_gpu_cast_bitwise         CPU/GPU fp32->bf16 同为 RNE，逐位一致
@@ -25,6 +27,7 @@ TestGlm53VisionSequenceParallel
 """
 
 import os
+from typing import Literal
 
 import pytest
 import torch
@@ -159,6 +162,30 @@ MERGE = 2
 OUT_HIDDEN = 48
 PROJ_INTERMEDIATE = 40
 IN_CHANNELS = 3
+
+
+def _build_xt_vision(
+    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "eager_attention",
+    dtype: torch.dtype = torch.float32,
+):
+    xt_vis_cfg = Glm53VisionConfig(
+        in_channels=IN_CHANNELS,
+        depth=DEPTH,
+        hidden_size=HIDDEN,
+        num_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE,
+        patch_size=PATCH_SIZE,
+        temporal_patch_size=TEMPORAL_PATCH_SIZE,
+        spatial_merge_size=MERGE,
+        rms_norm_eps=1e-6,
+        attn_impl=attn_impl,
+        fully_shard=False,
+    )
+    xt_vision = xt_vis_cfg.build()
+    torch.manual_seed(0)
+    for p in xt_vision.parameters():
+        p.data.normal_(mean=0.0, std=0.02)
+    return xt_vision.to(dtype).eval()
 
 
 def _build_models(dtype: torch.dtype = torch.float32):
@@ -302,50 +329,69 @@ class TestGlm53VisionForwardParity:
 
 
 class TestGlm53VisionProductionAttention:
+    """生产 attention 后端（flash）数值对齐与设备摆放行为。"""
+
     @pytest.mark.gpu
     def test_flash_attention_matches_eager(self):
-        """生产 attention kernel（flash）与已对齐 HF 的 eager 路径必须一致，否则
-        `attn_impl="flash_attention"` 一开就换掉了数值基准（F2 §11.7 容差矩阵）。"""
+        # 生产 attention kernel（flash）与已对齐 HF 的 eager 路径在 bf16 下数值一致（F2 §11.7）。
         if not torch.cuda.is_available():
             pytest.skip("needs a GPU")
-        torch.manual_seed(0)
-        _, eager_vision, _ = _build_models()
-        flash_cfg = eager_vision.config.model_copy(update={"attn_impl": "flash_attention"})
-        flash_vision = flash_cfg.build()
+        eager_vision = _build_xt_vision(attn_impl="eager_attention")
+        flash_vision = _build_xt_vision(attn_impl="flash_attention")
         flash_vision.load_state_dict(eager_vision.state_dict())
 
         # flash 只支持 fp16/bf16，故两侧都用 bf16 比较。
         eager_vision = eager_vision.to("cuda", torch.bfloat16)
         flash_vision = flash_vision.to("cuda", torch.bfloat16)
+        torch.manual_seed(0)
         grid_thw = torch.tensor([[1, 4, 4], [1, 2, 2]], device="cuda")
         patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
         pixel_values = torch.randn(20, patch_dim, device="cuda", dtype=torch.bfloat16)
 
         eager_out = eager_vision(pixel_values, grid_thw)
-        observed: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        handle = flash_vision.blocks[0].register_forward_pre_hook(
-            lambda _m, args: observed.append((args[0], args[1], args[2], args[3][0]))
-        )
-        try:
-            flash_out = flash_vision(pixel_values, grid_thw)
-        finally:
-            handle.remove()
-        assert len(observed) == 1
-        block_hidden, block_cu_seqlens, block_max_seqlen, block_cos = observed[0]
-        assert block_max_seqlen.device.type == "cpu"
-        assert int(block_max_seqlen.item()) == 16
-        assert block_cu_seqlens.device == block_hidden.device
-        assert block_cos.device == block_hidden.device
+        flash_out = flash_vision(pixel_values, grid_thw)
         torch.testing.assert_close(flash_out, eager_out, rtol=2e-2, atol=2e-2)
 
     @pytest.mark.gpu
-    def test_cpu_pixel_values_are_moved_to_device(self):
-        """`SequenceContext` 有意不把 pixel_values 搬到 device（只搬本 rank 需要的那份），
-        所以塔必须自己搬；否则真实训练第一步就是 CPU/CUDA 类型不匹配。"""
+    def test_flash_attention_keeps_max_seqlen_on_cpu_for_cuda_and_cpu_grid(self, monkeypatch):
+        # 无论 grid_thw 来自 CUDA 还是 CPU，flash 核收到的 max_seqlen_q 均为 CPU int32 张量且前反向正常一致。
         if not torch.cuda.is_available():
             pytest.skip("needs a GPU")
-        _, xt_vision, _ = _build_models()
-        xt_vision = xt_vision.to("cuda", torch.bfloat16)
+        import xtuner.v1.ops.attn_imp as attn_imp_mod
+
+        flash_vision = _build_xt_vision(attn_impl="flash_attention").to("cuda", torch.bfloat16)
+        torch.manual_seed(0)
+        patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
+        pixel_values = torch.randn(20, patch_dim, device="cuda", dtype=torch.bfloat16)
+        cpu_grid = torch.tensor([[1, 4, 4], [1, 2, 2]])
+        cuda_grid = cpu_grid.cuda()
+
+        observed_max_seqlens: list[tuple[str, torch.dtype, int]] = []
+        orig_fn = attn_imp_mod.flash_attn_varlen_func
+
+        def _spy(*args, **kwargs):
+            max_q = kwargs["max_seqlen_q"]
+            observed_max_seqlens.append((max_q.device.type, max_q.dtype, int(max_q.item())))
+            return orig_fn(*args, **kwargs)
+
+        monkeypatch.setattr(attn_imp_mod, "flash_attn_varlen_func", _spy)
+
+        out_cuda = flash_vision(pixel_values, cuda_grid)
+        out_cuda.sum().backward()
+        flash_vision.zero_grad()
+
+        out_cpu = flash_vision(pixel_values, cpu_grid)
+        out_cpu.sum().backward()
+
+        assert torch.equal(out_cuda, out_cpu)
+        assert observed_max_seqlens == [("cpu", torch.int32, 16)] * (2 * DEPTH)
+
+    @pytest.mark.gpu
+    def test_cpu_pixel_values_are_moved_to_device(self):
+        # SequenceContext 保留 pixel_values 在 CPU，塔必须自行搬到模型设备执行前向。
+        if not torch.cuda.is_available():
+            pytest.skip("needs a GPU")
+        xt_vision = _build_xt_vision(attn_impl="eager_attention").to("cuda", torch.bfloat16)
         patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
         cpu_pixel_values = torch.randn(16, patch_dim, dtype=torch.bfloat16)
 
