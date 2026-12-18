@@ -112,20 +112,31 @@ class TrainBatch:
                 if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
                     raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
 
-    def materialize(self, indices: tuple[int, ...]) -> FullPack:
+    def materialize(self, indices: tuple[int, ...], *, pad_to: int | None = None) -> FullPack:
         """Concatenate one pack's CPU samples and tail-pad it to capacity.
 
         Args:
             indices (tuple[int, ...]): Local sample indices of the pack.
+            pad_to (int | None): Optional packed length target within
+                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
+                For an empty pack, ``pad_to=0`` is clamped to ``1``.
 
         Returns:
             FullPack: The packed CPU sequence context and loss fields.
         """
         samples = [self._samples[index] for index in indices]
         lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
-        padding_len = self.pack_max_length - sum(lengths)
-        if padding_len < 0:
-            raise ValueError(f"Pack tokens {sum(lengths)} exceed pack_max_length {self.pack_max_length}")
+        total_tokens = sum(lengths)
+        if total_tokens > self.pack_max_length:
+            raise ValueError(f"Pack tokens {total_tokens} exceed pack_max_length {self.pack_max_length}")
+        target_length = self.pack_max_length if pad_to is None else pad_to
+        if type(target_length) is not int:
+            raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
+        if target_length < total_tokens or target_length > self.pack_max_length:
+            raise ValueError(f"pad_to ({target_length}) must be in [{total_tokens}, {self.pack_max_length}]")
+        if not samples and target_length == 0:
+            target_length = 1
+        padding_len = target_length - total_tokens
 
         fields: dict[str, torch.Tensor | None] = {}
         if samples:
@@ -186,7 +197,7 @@ class TrainBatch:
 
         if "trial_supervised_tokens" in self.attrs:
             totals = self.attrs["trial_supervised_tokens"]
-            counts = torch.zeros((1, self.pack_max_length), dtype=torch.int32)
+            counts = torch.zeros((1, target_length), dtype=torch.int32)
             offset = 0
             for index, length in zip(indices, lengths):
                 counts[:, offset : offset + length] = totals[self.plan.global_indices[index]]
