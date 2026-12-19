@@ -38,17 +38,17 @@ def rotary_kernel(
     CONJUGATE: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_batch = tl.program_id(axis=1)
-    pid_head = tl.program_id(axis=2)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    pid_batch = tl.program_id(axis=1).to(tl.int64)
+    pid_head = tl.program_id(axis=2).to(tl.int64)
     rotary_dim_half = rotary_dim // 2
 
     if not IS_VARLEN:
         X = X + pid_batch * stride_x_batch + pid_head * stride_x_nheads
         OUT = OUT + pid_batch * stride_out_batch + pid_head * stride_out_nheads
     else:
-        start_idx = tl.load(CU_SEQLENS + pid_batch)
-        seqlen = tl.load(CU_SEQLENS + pid_batch + 1) - start_idx
+        start_idx = tl.load(CU_SEQLENS + pid_batch).to(tl.int64)
+        seqlen = tl.load(CU_SEQLENS + pid_batch + 1).to(tl.int64) - start_idx
         X = X + start_idx * stride_x_seqlen + pid_head * stride_x_nheads
         OUT = OUT + start_idx * stride_out_seqlen + pid_head * stride_out_nheads
 
@@ -58,9 +58,9 @@ def rotary_kernel(
     if not IS_SEQLEN_OFFSETS_TENSOR:
         rm_cs = rm + SEQLEN_OFFSETS
     else:
-        rm_cs = rm + tl.load(SEQLEN_OFFSETS + pid_batch)
-    rk = tl.arange(0, BLOCK_K)
-    rk_half = tl.arange(0, BLOCK_K // 2)
+        rm_cs = rm + tl.load(SEQLEN_OFFSETS + pid_batch).to(tl.int64)
+    rk = tl.arange(0, BLOCK_K).to(tl.int64)
+    rk_half = tl.arange(0, BLOCK_K // 2).to(tl.int64)
 
     if not INTERLEAVED:
         # Load the 1st and 2nd halves of X, do calculation,
@@ -87,7 +87,7 @@ def rotary_kernel(
             other=0.0,
         ).to(tl.float32)
         x1 = tl.load(
-            X + rotary_dim_half * stride_x_headdim,
+            X + tl.cast(rotary_dim_half, tl.int64) * stride_x_headdim,
             mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half),
             other=0.0,
         ).to(tl.float32)
@@ -103,7 +103,7 @@ def rotary_kernel(
             OUT, o0, mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half)
         )
         tl.store(
-            OUT + rotary_dim_half * stride_out_headdim,
+            OUT + tl.cast(rotary_dim_half, tl.int64) * stride_out_headdim,
             o1,
             mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half),
         )
@@ -117,7 +117,7 @@ def rotary_kernel(
         # Then we do the calculation and use tl.where to pick put the right
         # outputs for the even and for the odd indices.
         rk_swap = rk + ((rk + 1) % 2) * 2 - 1  # 1, 0, 3, 2, 5, 4, ...
-        rk_repeat = tl.arange(0, BLOCK_K) // 2
+        rk_repeat = rk // 2
         # This is different from the official implementation as the shapes of
         # the two tensors cos and sin are (seqlen_ro, rotary_dim) instead of
         # (seqlen_ro, rotary_dim // 2).
