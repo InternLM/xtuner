@@ -175,6 +175,87 @@ class TestIncrementalRoutedExperts:
         ):
             asyncio.run(run())
 
+    @pytest.mark.parametrize("resume", [False, True])
+    @pytest.mark.parametrize("rows", [None, 0, 4])
+    @pytest.mark.parametrize("finish", ["abort", "stop"])
+    def test_invalid_abort_never_commits_tokens_or_retries_while_paused(self, resume, rows, finish):
+        worker = _worker()
+        worker.config = SimpleNamespace(api_key="test", max_retry_per_sample=2)
+        worker.server_url = "http://test"
+        worker.endpoints = {"generate": "generate"}
+        worker.eos_token = []
+        state = _state()
+        if resume:
+            state.response_ids = [3, 4]
+            state.logprobs = [-0.1, -0.1]
+            state.routed_experts = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
+        history = state.routed_experts
+        ids = list(state.response_ids or [])
+
+        async def interrupt(*args, **kwargs):
+            worker.receive_abort_request.set()
+            response = _response(2 + len(ids), [5], finish=finish, routes=None if rows is None else "store-key")
+            return SimpleNamespace(response=response)
+
+        worker._safe_post_request = AsyncMock(side_effect=interrupt)
+        if rows is not None:
+            worker._decode_routed_experts.return_value = _ObjectRef(np.zeros((rows, 2, 2), dtype=np.uint16))
+        with (
+            patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
+            patch("xtuner.v1.rl.rollout.utils.RayObjectRef", _ObjectRef),
+            patch("xtuner.v1.rl.rollout.worker.free_object_refs") as free,
+            patch("xtuner.v1.rl.rollout.utils.free_object_refs") as release,
+            patch("xtuner.v1.rl.utils.ray_utils.free_object_refs") as reset,
+        ):
+            result = asyncio.run(worker.generate(state))
+        worker._safe_post_request.assert_awaited_once()
+        assert result.status == Status.FAILED and "routed_experts" in result.error_msg
+        # generate finally resets a failed sample, including its retained history.
+        assert result.routed_experts is None and not result.response_ids and not result.logprobs
+        if resume:
+            reset.assert_called_once_with(history)
+        else:
+            reset.assert_not_called()
+        assert free.call_count + release.call_count == int(rows is not None)
+        if rows is not None:
+            (release if resume else free).assert_called_once_with([worker._decode_routed_experts.return_value])
+
+    @pytest.mark.parametrize("rows", [1, 2, 3])
+    def test_first_abort_validates_before_put(self, rows):
+        worker = _worker()
+        del worker._decode_routed_experts
+        worker._lmdeploy_actor = MagicMock()
+        routes = np.zeros((rows, 2, 2), dtype=np.uint16)
+        worker._lmdeploy_actor.take_ref.remote = AsyncMock(return_value=(_ObjectRef(routes), rows))
+        with patch("ray.put", return_value=object()) as put:
+            result = asyncio.run(worker._safe_handle_response(_state(), _response(2, [42])))
+        if rows == 2:
+            assert result.status == Status.ABORTED
+            put.assert_called_once()
+            np.testing.assert_array_equal(put.call_args.args[0], routes)
+            assert result.routed_experts is put.return_value
+        else:
+            assert result.status == Status.FAILED
+            put.assert_not_called()
+
+    def test_completed_reports_all_missing_fields_without_put(self):
+        worker = _worker()
+        with patch("ray.put") as put:
+            result = asyncio.run(worker._safe_handle_response(_state(), _response(2, [], finish="stop", routes=None)))
+        assert result.status == Status.FAILED
+        assert "empty response_ids, missing logprobs, missing routed_experts" in result.error_msg
+        put.assert_not_called()
+
+    @pytest.mark.parametrize("logprobs", [None, []])
+    @pytest.mark.parametrize("count", [0, 1])
+    def test_abort_without_routes_requires_zero_tokens(self, count, logprobs):
+        worker = _worker()
+        body = _response(2, [42] if count else [], routes=None).json()
+        body["meta_info"]["output_token_logprobs"] = logprobs
+        result = asyncio.run(worker._safe_handle_response(_state(), httpx.Response(200, json=body)))
+        assert result.status == (Status.FAILED if count else Status.ABORTED)
+        assert not result.response_ids
+
     def test_retry_discards_history_and_restarts_full_transfer(self) -> None:
         worker = _worker()
         state = _state()
@@ -430,6 +511,27 @@ def test_full_transfer_passes_through_and_releases_old_history():
         free.assert_called_once_with([old])
 
 
+@pytest.mark.parametrize("finish", ["stop", "error"])
+def test_failed_response_releases_only_new_routes(finish):
+    worker = _worker()
+    state = _state()
+    history = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
+    current = _ObjectRef(np.zeros((1, 2, 2), dtype=np.uint16))
+    state.routed_experts = history
+    worker._decode_routed_experts.return_value = current
+    with (
+        patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
+        patch("xtuner.v1.rl.rollout.worker.free_object_refs") as free,
+        patch("xtuner.v1.rl.utils.ray_utils.free_object_refs") as reset,
+    ):
+        result = asyncio.run(worker._safe_handle_response(state, _response(4, [], finish=finish)))
+        assert result.status == Status.FAILED
+        assert result.routed_experts is history
+        free.assert_called_once_with([current])
+        result.reset_response()
+        reset.assert_called_once_with(history)
+
+
 def test_nonpartial_invalid_suffix_fails_only_the_sample():
     async def run():
         worker = _worker(partial=False)
@@ -438,8 +540,11 @@ def test_nonpartial_invalid_suffix_fails_only_the_sample():
         state.extra_fields["_r3_retained_num_rows"] = 3
         state.routed_experts = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
         worker._decode_routed_experts.return_value = _ObjectRef(np.zeros((4, 2, 2), dtype=np.uint16))
+        history = state.routed_experts
         failed = await worker._safe_handle_response(state, _response(4, [5], finish="length"))
         assert failed.status == Status.FAILED
+        assert failed.routed_experts is history
+        free.assert_called_once_with([worker._decode_routed_experts.return_value])
         assert "Incremental R3 length mismatch" in failed.error_msg
         # A sibling sample still completes on the same worker.
         worker._decode_routed_experts.return_value = _ObjectRef(np.zeros((2, 2, 2), dtype=np.uint16))
@@ -449,7 +554,7 @@ def test_nonpartial_invalid_suffix_fails_only_the_sample():
     with (
         patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
         patch("xtuner.v1.rl.rollout.utils.RayObjectRef", _ObjectRef),
-        patch("xtuner.v1.rl.rollout.utils.free_object_refs"),
+        patch("xtuner.v1.rl.rollout.utils.free_object_refs") as free,
     ):
         asyncio.run(run())
 
@@ -482,3 +587,71 @@ def test_native_generate_contains_route_failure_and_preserves_diagnostic():
         patch("xtuner.v1.rl.rollout.utils.free_object_refs"),
     ):
         asyncio.run(run())
+
+
+class TestLMDeploySharedStore:
+    """验证一次性领取和目录失效边界。"""
+
+    def test_legacy_store(self):
+        client = LMDeployWorker.__new__(LMDeployWorker)
+        routes = np.arange(8, dtype=np.uint16).reshape(2, 2, 2)
+        get = AsyncMock(return_value=routes.tolist())
+        client._lmdeploy_actor = SimpleNamespace(get=SimpleNamespace(remote=get))
+        actual = asyncio.run(client._decode_routed_experts("key"))
+        assert isinstance(actual, np.ndarray)
+        np.testing.assert_array_equal(actual, routes)
+        get.assert_awaited_once_with("key")
+
+    @pytest.mark.parametrize("rows", [0, 2, -1, 5])
+    def test_session_routes(self, rows):
+        # SessionServer 复用同一领取协议，仅返回有效行。
+        from xtuner.v1.rl.rollout.session_server import SessionServer
+
+        client = SessionServer.__new__(SessionServer)
+        routes = np.arange(16, dtype=np.uint16).reshape(4, 2, 2)
+        ref = _ObjectRef(routes)
+        claim = AsyncMock(return_value=(ref, rows))
+        client._lmdeploy_actor = SimpleNamespace(take_ref=SimpleNamespace(remote=claim))
+        if 0 <= rows <= len(routes):
+            np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("key")), routes[:rows])
+        else:
+            with patch("xtuner.v1.rl.rollout.utils.free_object_refs") as free:
+                with pytest.raises(ValueError, match="row count") as exc:
+                    asyncio.run(client._decode_routed_experts("key"))
+                free.assert_called_once_with([ref])
+            assert f"rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}" in str(exc.value)
+        claim.assert_awaited_once_with("key")
+
+    @pytest.mark.parametrize("case", ["dead", "late", "owner", "missing"])
+    def test_failed_claim(self, case):
+        # 失败不重领，仅当前目录死亡才让下次请求重新查找。
+        import ray
+
+        client = LMDeployWorker.__new__(LMDeployWorker)
+        old, new = MagicMock(), MagicMock()
+        client._lmdeploy_actor = old
+
+        async def died():
+            raise ray.exceptions.ActorDiedError()
+
+        async def claim(key):
+            if case == "missing":
+                raise KeyError(key)
+            if case == "owner":
+                return died(), 1
+            if case == "late":
+                client._lmdeploy_actor = new
+            await died()
+
+        old.take_ref.remote = AsyncMock(side_effect=claim)
+        with patch.object(ray, "get_actor", return_value=new) as lookup:
+            with pytest.raises(KeyError if case == "missing" else ray.exceptions.ActorDiedError):
+                asyncio.run(client._decode_routed_experts("key"))
+            lookup.assert_not_called()
+            old.take_ref.remote.assert_awaited_once_with("key")
+            old.get.remote.assert_not_called()
+            new.take_ref.remote.assert_not_called()
+            target = old if case in ("missing", "owner") else new
+            target.take_ref.remote = AsyncMock(return_value=(_ObjectRef(np.array([42])), 1))
+            np.testing.assert_array_equal(asyncio.run(client._decode_routed_experts("next")), [42])
+            assert lookup.call_count == int(case == "dead")

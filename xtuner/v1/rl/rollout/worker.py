@@ -1032,6 +1032,9 @@ class RolloutWorker(SingleAcceleratorWorker):
                     # Case 1.1: Valid rollout response
                     rollout_state = await self._safe_handle_response(rollout_state, http_result.response)
                     if self.receive_abort_request.is_set():
+                        # A failed response must not become resumable or trigger a retry while paused.
+                        if rollout_state.status == Status.FAILED:
+                            return rollout_state
                         rollout_state.finish_reason = "abort"
                         rollout_state.status = Status.ABORTED
                         rollout_state.sample_params = rollout_state.sample_params.model_copy(
@@ -1379,6 +1382,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             response_ids: list[int] = []
             logprobs: list[float] = []
             routed_experts = None
+            pending_ref = None
             returned_response = ""
             should_return_routed_experts = self.enable_return_routed_experts and sample_params.return_routed_experts
             try:
@@ -1411,19 +1415,29 @@ class RolloutWorker(SingleAcceleratorWorker):
                 else:
                     num_return_tokens = response["meta_info"].get("completion_tokens", 0)
                     response_ids = response["output_ids"][-num_return_tokens:] if num_return_tokens > 0 else []
-                # 获取 routed_experts
+                rollout_status = update_status_from_finish_reason(finish_reason)
                 if should_return_routed_experts:
-                    assert "routed_experts" in response["meta_info"], (
-                        "enable_return_routed_experts is True, but routed_experts is not in meta_info"
-                    )
-                    routed_experts = response["meta_info"]["routed_experts"]  # token[layer[expert]]
+                    if "routed_experts" not in meta_info:
+                        raise ValueError("missing routed_experts in meta_info")
+                    routed_experts = meta_info["routed_experts"]
                     if routed_experts is not None:
                         routed_experts = await self._decode_routed_experts(routed_experts)
-                        if not isinstance(routed_experts, ray.ObjectRef):
-                            routed_experts = ray.put(routed_experts)
 
-                # 获取 status
-                rollout_status = update_status_from_finish_reason(finish_reason)
+                    # Validate before publishing a training ref. Other backends may already return one.
+                    is_ref = isinstance(routed_experts, ray.ObjectRef)
+                    pending_ref = routed_experts if is_ref else None
+                    interrupted = rollout_status == Status.ABORTED or self.receive_abort_request.is_set()
+                    if interrupted:
+                        if len(response_ids) != meta_info["completion_tokens"]:
+                            raise ValueError("Interrupted completion_tokens does not match response_ids")
+                        # The merge validates incremental segments before committing history.
+                        if response_ids and not routed_experts_start_len and routed_experts is not None:
+                            expected = routed_expert_row_count(meta_info["prompt_tokens"] + len(response_ids))
+                            routes = await routed_experts if is_ref else routed_experts
+                            if len(routes) != expected:
+                                raise ValueError(f"Interrupted routed_experts length mismatch: expected={expected}")
+                    if rollout_status == Status.ABORTED and response_ids and routed_experts is None:
+                        raise ValueError("missing routed_experts")
 
                 # 检查输出结果
                 if rollout_status == Status.COMPLETED:
@@ -1444,21 +1458,25 @@ class RolloutWorker(SingleAcceleratorWorker):
                     if validation_errors:
                         error_msg = f"Incomplete rollout data for msg {uid}: {', '.join(validation_errors)}"
                         self.logger.error(error_msg)
-                        rollout_state.routed_experts = routed_experts
                         rollout_state.status = Status.FAILED
                         rollout_state.error_msg = error_msg
                         return rollout_state
                 elif rollout_status == Status.FAILED:
                     error_msg = f"Rollout failed for msg {uid} with finish_reason {finish_reason}"
                     self.logger.error(error_msg)
-                    rollout_state.routed_experts = routed_experts
                     rollout_state.status = Status.FAILED
                     rollout_state.error_msg = error_msg
                     return rollout_state
 
                 if self.enable_partial_rollout:
-                    prompt_tokens = response["meta_info"]["prompt_tokens"]
-                    completion_tokens = response["meta_info"]["completion_tokens"]
+                    prompt_tokens = meta_info["prompt_tokens"]
+                    completion_tokens = meta_info["completion_tokens"]
+
+                # Transfer ownership only after validation. Failed samples retain history for reset_response.
+                if routed_experts is not None and pending_ref is None:
+                    routed_experts = ray.put(routed_experts)
+                pending_ref = None
+                if self.enable_partial_rollout:
                     rollout_state = await self.partial_rollout_handler.postprocess(
                         rollout_state,
                         response=returned_response,
@@ -1509,6 +1527,9 @@ class RolloutWorker(SingleAcceleratorWorker):
                 response_for_log = {k: v for k, v in response.items() if k not in ("logprobs", "response_ids")}
                 error_msg = f"Unexpected error: {e} when processing response {response_for_log} for {uid}\nTraceback: {traceback.format_exc()}"
                 raise RuntimeError(error_msg)
+            finally:
+                if pending_ref is not None:
+                    free_object_refs([pending_ref])
         else:
             # v1/chat/completions API response
             try:
