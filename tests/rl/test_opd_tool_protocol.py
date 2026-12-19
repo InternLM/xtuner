@@ -305,8 +305,8 @@ class TestToolEvidence:
         server.stop_word = None
         server.enable_return_routed_experts = False
         server.store = SimpleNamespace(
-            search=SimpleNamespace(remote=AsyncMock(side_effect=store.search)),
-            insert=SimpleNamespace(remote=AsyncMock(side_effect=store.insert)),
+            prepare_turn=SimpleNamespace(remote=AsyncMock(side_effect=store.prepare_turn)),
+            commit_turn=SimpleNamespace(remote=AsyncMock(side_effect=store.commit_turn)),
         )
         request = {"session_id": "sid", "messages": [{"role": "user", "content": "P"}], "tools": SHELL_TOOLS}
         content = server.tokenizer.decode(response)
@@ -318,10 +318,10 @@ class TestToolEvidence:
         }
         asyncio.run(server.on_response({"choices": [choice]}, FMT_OPENAI, request, lease=None))
         key = "P" + content
-        _, nodes = store.search("sid", key)
-        terminal = nodes[-1].value
-        assert terminal.tools == SHELL_TOOLS and terminal.finish_reason == "stop"
-        assert terminal.messages is None and terminal.request_id is None
+        node = store.forests["sid"].nodes[0]
+        assert node.tools == SHELL_TOOLS and node.finish_reason == "stop"
+        assert node.request_id is None and node.model_step is None
+        assert node.delta_messages[-1]["role"] == "assistant"
         trace = store.export_training_trace("sid", key, include_tool_turns=True)
         if not response:
             assert trace["tool_turns"] == []

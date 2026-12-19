@@ -1,6 +1,7 @@
 import time
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
 import ray
@@ -10,6 +11,9 @@ from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.rl.tool_protocol import ToolTurn
 from xtuner.v1.utils import get_logger
 
+from .export_pipeline import ExportPipeline, LeafPicker
+from .message_matcher import MessageMatcher, resolve_matcher
+from .session_forest import PrefixMatch, SessionForest, SessionPhase, TurnNode
 from .trace_selection import _select_train_trace_segments, _trace_message_key
 
 
@@ -484,15 +488,100 @@ class TraceExportStats(TypedDict):
 
 @ray.remote(num_cpus=0)
 class RolloutTraceStore:
-    """Actor for managing trace stores (Tries) across different rollout
-    sessions."""
+    """Actor for managing session forests (with short-lived legacy Trie bridge)."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
+        max_nodes_per_session: int = 4096,
+        max_discarded_tombstones: int = 100_000,
+    ):
         """Initialize the rollout trace store actor."""
+        self.matcher: MessageMatcher = resolve_matcher(matcher)
+        self.max_nodes_per_session = max_nodes_per_session
+        self.max_discarded_tombstones = max_discarded_tombstones
+        self.forests: Dict[str, SessionForest] = {}
+        # P0-a 极短期过渡桥：仅承接历史直接 store.insert 测试与 legacy prompt_text 导出。
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
-        self._discarded_sessions: set[str] = set()
+        self._discarded_sessions: OrderedDict[str, None] = OrderedDict()
+
+    def _is_discarded(self, session_id: str) -> bool:
+        if session_id in self._discarded_sessions:
+            self._discarded_sessions.move_to_end(session_id)
+            return True
+        return False
+
+    def _mark_discarded(self, session_id: str) -> None:
+        self._discarded_sessions[session_id] = None
+        self._discarded_sessions.move_to_end(session_id)
+        while len(self._discarded_sessions) > self.max_discarded_tombstones:
+            self._discarded_sessions.popitem(last=False)
+
+    # ---- 热路径 2-RPC 接口（全部首参固定 session_id，跨进程仅返回 int32 打包 PrefixMatch） ----
+
+    def prepare_turn(
+        self,
+        session_id: str,
+        *,
+        messages: list[dict[str, Any]],
+        tools: Any,
+        template_args: dict[str, Any],
+        media_keys: tuple[str, ...] = (),
+        require_multimodal_eligible: bool = False,
+    ) -> PrefixMatch:
+        """RPC #1：只读语义前缀匹配（不建空壳，读写双路径拦截退役/废弃会话）。"""
+        if self._is_discarded(session_id):
+            return PrefixMatch.empty(rejected_phase=SessionPhase.ABORTED)
+        forest = self.forests.get(session_id)
+        if forest is None:
+            return PrefixMatch.empty()
+        if forest.phase is not SessionPhase.ACTIVE:
+            return PrefixMatch.empty(rejected_phase=forest.phase)
+        match = forest.match_prefix(
+            messages=messages,
+            tools=tools,
+            template_args=template_args,
+            media_keys=tuple(media_keys),
+            matcher=self.matcher,
+            require_multimodal_eligible=require_multimodal_eligible,
+        )
+        if require_multimodal_eligible and match.parent_seq is not None and match.routed:
+            # 已匹配前缀本身或后代存在模板未渲染的多模态节点时禁用增量 R3 偏移。
+            stack = [match.parent_seq]
+            while stack:
+                seq = stack.pop()
+                node = forest.nodes.get(seq)
+                if node is None:
+                    continue
+                if node.legacy_prompt_key == "":
+                    match = replace(match, routed=False)
+                    break
+                stack.extend(forest.children.get(seq, ()))
+        return match
+
+    def commit_turn(self, session_id: str, node_payload: TurnNode) -> int | None:
+        """RPC #2：原子追加一个 TurnNode；已退役/废弃会话静默丢弃（不调 ray.internal.free）。"""
+        if self._is_discarded(session_id):
+            return None
+        forest = self.forests.get(session_id)
+        if forest is not None:
+            if forest.phase is not SessionPhase.ACTIVE:
+                return None
+            return forest.append_node(node_payload)
+        # 新森林仅在节点成功追加后入表，拒写失败不留空壳。
+        forest = SessionForest(session_id=session_id, max_nodes=self.max_nodes_per_session)
+        seq = forest.append_node(node_payload)
+        self.forests[session_id] = forest
+        return seq
+
+    def finalize_session(self, session_id: str) -> None:
+        """结算封口：ACTIVE -> FINALIZED，阻断迟到写入但仍可导出。"""
+        forest = self.forests.get(session_id)
+        if forest is not None and forest.phase is SessionPhase.ACTIVE:
+            forest.phase = SessionPhase.FINALIZED
 
     def export_session(
         self,
@@ -504,19 +593,27 @@ class RolloutTraceStore:
         require_routed_experts: bool = False,
         return_stats: bool = False,
         include_tool_turns: bool = False,
+        picker: LeafPicker | None = None,
+        clean_leaf_first_tie_break: bool = False,
     ):
-        """Return the exported traces, or (traces, stats) when requested.
-
-        Request terminals are enumerated only for this export. No second node store, cached ancestry or reconstructed
-        training tokens are retained. An incomplete session returns the original Failure in either mode. If labels are
-        malformed, stats is None and the trace stays with its existing consumer so normal validation and cleanup retain
-        ownership.
-
-        By default, ``mask_truncated_turns=True`` masks labels on turns with ``finish_reason == "length"`` to ``-100``
-        while preserving terminal ``finish_reason`` and earlier normal turns; callers that rely on supervising
-        truncated leaves (such as ``OverlongRLOO``) may pass ``mask_truncated_turns=False``.
-        """
+        """Return exported traces, Failure when incomplete, or (traces, stats) when requested."""
         from mini_agent import Failure
+
+        if session_id in self.forests:
+            pipeline = ExportPipeline.from_legacy_flags(
+                matcher=self.matcher,
+                enable_last_assistant_rollback=enable_last_assistant_rollback,
+                mask_truncated_turns=mask_truncated_turns,
+                require_routed_experts=require_routed_experts,
+                include_tool_turns=include_tool_turns,
+                picker=picker,
+                clean_leaf_first_tie_break=clean_leaf_first_tie_break,
+            )
+            result = pipeline.run(self.forests[session_id], session_id=session_id, observed_request_ids=observed_request_ids)
+            if not isinstance(result, tuple):
+                return result
+            traces, stats = result
+            return (traces, stats) if return_stats else traces
 
         trie = self.sessions.get(session_id)
         if trie is None:
@@ -670,7 +767,7 @@ class RolloutTraceStore:
         Returns:
             Trie: The Trie instance associated with the session.
         """
-        if session_id in self._discarded_sessions:
+        if self._is_discarded(session_id):
             # 已废弃会话不再入表，避免晚到 search()/keys() 重建永不释放的空 Trie。
             return Trie()
         if session_id not in self.sessions:
@@ -678,8 +775,8 @@ class RolloutTraceStore:
         return self.sessions[session_id]
 
     def list_sessions(self) -> List[str]:
-        """List all session ids currently stored in the actor."""
-        return list(self.sessions.keys())
+        """List all session ids currently stored in the actor (forests + legacy bridge)."""
+        return list(dict.fromkeys([*self.forests, *self.sessions]))
 
     def keys(self, session_id: str) -> List[str]:
         """Get all keys (i.e., strings) stored in a session's Trie.
@@ -701,7 +798,7 @@ class RolloutTraceStore:
             key (str): The key string.
             value (Any): The trace segment/value to store.
         """
-        if session_id in self._discarded_sessions:
+        if self._is_discarded(session_id):
             # 该会话已因未结算废弃，忽略晚到写回，避免重建无人释放的 Trie 并钉住 R3 ObjectRef。
             return None
         trie = self.get_or_create(session_id)
@@ -710,6 +807,8 @@ class RolloutTraceStore:
     def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
         """Return one leased turn's sampled IDs and at most three preceding
         context IDs."""
+        if session_id in self.forests:
+            return self.forests[session_id].get_turn_tokens(request_id)
         trie = self.sessions.get(session_id)
         terminal = None
         stack = [trie.root] if trie is not None and request_id else []
@@ -768,7 +867,7 @@ class RolloutTraceStore:
         multimodal child edges from plain-text ``Trie.search``.
         """
         trie = self.sessions.get(session_id)
-        if trie is None:
+        if trie is None or self._is_discarded(session_id):
             return "", 0, 0
         image_ends = [end for _, end in image_spans]
         matches: dict[int, tuple[str, int] | None] = {}
@@ -819,7 +918,7 @@ class RolloutTraceStore:
         unrendered trailing stop token text (or ``""`` when none applies).
         """
         trie = self.sessions.get(session_id)
-        if trie is None or not prompt_text:
+        if trie is None or not prompt_text or self._is_discarded(session_id):
             return "", [], 0, False, ""
         matches: dict[int, tuple[str, TreeNode, int] | None] = {}
         stack = [(k, n, 0) for k, n in trie.root.children.items()]
@@ -892,29 +991,31 @@ class RolloutTraceStore:
         trie.release(key)
 
     def release_sessions(self, session_ids: list[str], *, discard: bool = False) -> list[str]:
-        """Release existing trace sessions in one actor call.
+        """Release existing trace sessions (forest + legacy bridge) in one actor call.
 
-        Args:
-            session_ids (list[str]): Session identifiers that no longer own live rollout state.
-            discard (bool): Whether to record the sessions as discarded so late trace writes do not
-                recreate orphaned Tries.
-
-        Returns:
-            list[str]: Session identifiers that existed and were released.
+        Forest refs are shared borrowed refs: only drop this actor's local refs (never ray.internal.free).
         """
         released_session_ids = []
         for session_id in dict.fromkeys(session_ids):
             if discard:
-                self._discarded_sessions.add(session_id)
-            if session_id not in self.sessions:
-                continue
-            self.release(session_id)
-            released_session_ids.append(session_id)
+                self._mark_discarded(session_id)
+            released = False
+            forest = self.forests.pop(session_id, None)
+            if forest is not None:
+                forest.phase = SessionPhase.ABORTED if discard else SessionPhase.FINALIZED
+                forest.detach_all_refs()
+                released = True
+            trie = self.sessions.pop(session_id, None)
+            if trie is not None:
+                trie.release()
+                released = True
+            if released:
+                released_session_ids.append(session_id)
         return released_session_ids
 
     def release_all(self):
         """Release all sessions and free associated resources."""
-        self.release_sessions(list(self.sessions))
+        self.release_sessions(list(dict.fromkeys([*self.forests, *self.sessions])))
         self._discarded_sessions.clear()
         self.objects.clear()
         self.updated_at.clear()
@@ -922,31 +1023,101 @@ class RolloutTraceStore:
     def export_partial_training_trace(self, session_id: str, *, include_tool_turns: bool = False) -> dict:
         """Export the whole session trace without requiring a prompt text.
 
-        Only fully finished turns are stored, so the export ends exactly at
-        the last finished turn; an in-progress turn is never included. Use for
-        trajectories that cannot render a full prompt text (e.g. timed-out
-        rollouts). Returns empty lists when nothing was stored.
-
-        A session with divergent branches (e.g. an expired rollout reusing the
-        same session id) exports the most recently written committed chain
-        (ties broken by the longer chain) instead of being rejected, so the
-        export always matches the latest attempt — the same semantics the
-        prompt-matching ``export_training_trace`` gives the normal path —
-        while a single-attempt trajectory is still trainable.
-
-        Args:
-            session_id (str): The session identifier.
-            include_tool_turns (bool): Include tool turns from the finished chain, empty if none.
-
-        Returns:
-            dict: The trace dictionary with the same contract as
-            ``export_training_trace``.
+        Arguments and contract match the legacy Trie implementation while new
+        SessionForest sessions go straight through ExportPipeline.export_latest_chain.
         """
+        if session_id in self.forests:
+            return ExportPipeline.export_latest_chain(
+                self.forests[session_id],
+                session_id=session_id,
+                include_tool_turns=include_tool_turns,
+            )
         trie = self.sessions.get(session_id)
-        nodes = _latest_chain(trie) if trie is not None else []
+        if trie is None:
+            return ExportPipeline.export_latest_chain(
+                None,
+                session_id=session_id,
+                include_tool_turns=include_tool_turns,
+            )
+        nodes = _latest_chain(trie)
         return _assemble_trace(nodes, session_id, include_tool_turns=include_tool_turns)
 
     def export_training_trace(
+        self,
+        session_id: str,
+        prompt_text: str | None = None,
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        tools: Any = None,
+        template_args: dict[str, Any] | None = None,
+        expected_request_ids: list[str] | None = None,
+        require_routed_experts: bool = False,
+        include_tool_turns: bool = False,
+    ) -> dict:
+        """方案 C 统一导出入口：结构化 messages 优先，P0-a 过渡期兼容 legacy prompt_text。"""
+        if messages is not None:
+            return ExportPipeline.export_by_messages(
+                self.forests.get(session_id),
+                session_id=session_id,
+                messages=messages,
+                tools=tools,
+                matcher=self.matcher,
+                template_args=template_args,
+                expected_request_ids=expected_request_ids,
+                require_routed_experts=require_routed_experts,
+                include_tool_turns=include_tool_turns,
+            )
+        if prompt_text is not None:
+            if session_id in self.forests:
+                return self._export_training_trace_from_forest(
+                    session_id,
+                    prompt_text,
+                    expected_request_ids=expected_request_ids,
+                    require_routed_experts=require_routed_experts,
+                    include_tool_turns=include_tool_turns,
+                )
+            return self._export_training_trace_from_trie(
+                session_id,
+                prompt_text,
+                expected_request_ids=expected_request_ids,
+                require_routed_experts=require_routed_experts,
+                include_tool_turns=include_tool_turns,
+            )
+        raise ValueError("export_training_trace requires messages (preferred) or prompt_text")
+
+    def _export_training_trace_from_forest(
+        self,
+        session_id: str,
+        prompt_text: str,
+        *,
+        expected_request_ids: list[str] | None = None,
+        require_routed_experts: bool = False,
+        include_tool_turns: bool = False,
+    ) -> dict[str, Any]:
+        forest = self.forests[session_id]
+        seq: int | None = None
+        # 同全文独立兄弟并存时，优先用调用方给出的末尾 request_id 精准定位当前叶。
+        if expected_request_ids:
+            candidate = forest.by_request_id.get(expected_request_ids[-1])
+            if candidate is not None and forest.nodes[candidate].legacy_prompt_key == prompt_text:
+                seq = candidate
+        if seq is None:
+            seq = forest.legacy_prompt_index.get(prompt_text)
+        if seq is None:
+            raise ValueError(
+                f"Prompt text does not match any trace key in session {session_id!r}: "
+                f"prompt_len={len(prompt_text)} key_count={len(forest.legacy_prompt_index)}."
+            )
+        return ExportPipeline.export_by_path(
+            forest,
+            session_id=session_id,
+            path=forest.path_to(seq),
+            expected_request_ids=expected_request_ids,
+            require_routed_experts=require_routed_experts,
+            include_tool_turns=include_tool_turns,
+        )
+
+    def _export_training_trace_from_trie(
         self,
         session_id: str,
         prompt_text: str,

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from array import array
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, Sequence
 
@@ -102,6 +102,8 @@ class PrefixMatch:
     parent_messages: tuple[dict[str, Any], ...]
     parent_finish_reason: Literal["stop", "length"] | None
     rejected_phase: SessionPhase | None = None
+    # 诊断位（不参与相等比较）：当前会话是否已有已提交节点，用于区分首次请求与历史失配。
+    has_committed_nodes: bool = field(default=False, compare=False)
 
     @classmethod
     def empty(cls, *, rejected_phase: SessionPhase | None = None) -> PrefixMatch:
@@ -124,7 +126,7 @@ class PrefixMatch:
 class SessionForest:
     """单会话只追加事实森林（1 会话 = 1 实例）。"""
 
-    def __init__(self, session_id: str, *, max_nodes: int = 1024) -> None:
+    def __init__(self, session_id: str, *, max_nodes: int = 4096) -> None:
         self.session_id = session_id
         self.max_nodes = max_nodes
         self.phase = SessionPhase.ACTIVE
@@ -182,7 +184,8 @@ class SessionForest:
             return PrefixMatch.empty(rejected_phase=self.phase)
 
         media_keys = tuple(media_keys)
-        best: tuple[int, list[TurnNode], int] | None = None  # (msg_len, path, media_len)
+        # score=(matched_messages, matched_media) -> unique path or None when ambiguous
+        matches: dict[tuple[int, int], list[TurnNode] | None] = {}
 
         stack: list[tuple[TurnNode, list[TurnNode], int, int]] = [
             (self.nodes[seq], [], 0, 0) for seq in reversed(self.children.get(None, ()))
@@ -203,14 +206,17 @@ class SessionForest:
             next_path = [*path, node]
             next_msg = msg_off + n_msg
             next_med = med_off + n_med
-            if best is None or next_msg > best[0]:
-                best = (next_msg, next_path, next_med)
+            score = (next_msg, next_med)
+            matches[score] = None if score in matches else next_path
             for seq in reversed(self.children.get(node.seq, ())):
                 stack.append((self.nodes[seq], next_path, next_msg, next_med))
 
-        if best is None:
-            return PrefixMatch.empty()
-        msg_cnt, path, med_cnt = best
+        best_key = max((key for key, path in matches.items() if path is not None), default=None)
+        if best_key is None:
+            return replace(PrefixMatch.empty(), has_committed_nodes=bool(self.nodes))
+        msg_cnt, med_cnt = best_key
+        path = matches[best_key]
+        assert path is not None
         chunks = [c for n in path for c in (n.prompt_delta_ids, n.completion_ids) if c]
         full_msgs = tuple(m for n in path for m in n.delta_messages)
         return PrefixMatch(
@@ -225,6 +231,7 @@ class SessionForest:
             token_ids_bytes=pack_token_ids(chunks),
             parent_messages=full_msgs,
             parent_finish_reason=path[-1].finish_reason,
+            has_committed_nodes=bool(self.nodes),
         )
 
     def match_exact_messages(

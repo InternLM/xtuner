@@ -1,11 +1,14 @@
 import asyncio
 import json
+import math
 import re
 import time
+from bisect import bisect_right
+from collections import OrderedDict
 from contextlib import asynccontextmanager, nullcontext
-from functools import cached_property, partial, reduce
+from dataclasses import dataclass, replace
+from functools import cached_property, partial
 from http import HTTPStatus
-from operator import add
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, Optional
@@ -46,20 +49,14 @@ from .request_gate import (
     SessionRetiredError,
     SettlementReceipt,
 )
+from .session_forest import PrefixMatch, TurnNode, unpack_token_ids
 from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     bind_session_id,
     split_session_path,
     validate_client_max_size,
 )
-from .trace_selection import _trace_message_key
-from .trace_store import (
-    _MULTIMODAL_PREFIX,
-    TokenizedSegment,
-    _matches_multimodal_prefix_contract,
-    get_store,
-    slice_delta_after_prefix,
-)
+from .trace_store import get_store, slice_delta_after_prefix
 from .utils import fetch_lmdeploy_routes, routed_expert_row_count
 
 
@@ -193,7 +190,7 @@ def _is_lmdeploy_pre_generation_rejection(
 
 
 COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
-ANTHROPIC_COMPLETE_TURN_STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn"}
+ANTHROPIC_COMPLETE_TURN_STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use"}
 
 
 def _is_complete_turn(response: dict | None, fmt: str = FMT_OPENAI) -> bool:
@@ -305,14 +302,35 @@ def _extract_output_logprobs(output_token_logprobs: Optional[list], output_token
             "SessionServer response has no output_token_logprobs; "
             "the return_logprob protocol is required for training traces."
         )
+    if not isinstance(output_token_logprobs, list):
+        raise RuntimeError("SessionServer response output_token_logprobs must be a list of [logprob, token_id] pairs")
 
-    logprob_token_ids = [item[1] for item in output_token_logprobs]
+    logprob_token_ids = []
+    for item in output_token_logprobs:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            raise RuntimeError(
+                "SessionServer response output_token_logprobs entries must be [logprob, token_id] pairs: "
+                f"got {item!r}"
+            )
+        logprob_token_ids.append(item[1])
     if logprob_token_ids != output_token_ids:
         raise RuntimeError(
             "SessionServer response has mismatched output_token_logprobs: "
             f"output_ids_len={len(output_token_ids)}, logprob_ids_len={len(logprob_token_ids)}"
         )
-    return [item[0] for item in output_token_logprobs]
+    logprobs: list[float] = []
+    for item in output_token_logprobs:
+        try:
+            value = float(item[0])
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"SessionServer response has non-numeric output_token_logprobs: {item[0]!r}") from exc
+        if not math.isfinite(value):
+            raise RuntimeError(f"SessionServer response has non-finite output_token_logprobs: {item[0]!r}")
+        logprobs.append(item[0])
+    return logprobs
+
+
+extract_output_logprobs = _extract_output_logprobs
 
 
 def _maybe_json_loads(value):
@@ -509,6 +527,42 @@ def resolve_render_options(body: dict, fmt: str) -> dict:
     return dict(raw_kwargs or {})
 
 
+@dataclass(frozen=True, slots=True)
+class _TraceRequest:
+    """请求解析后的规范化视图（on_request 与 fallback 共用）。"""
+
+    messages: list[dict[str, Any]]
+    tools: Any
+    template_args: dict[str, Any]
+    images: tuple[str, ...]
+    media_keys: tuple[str, ...]
+    is_multimodal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedTurn:
+    """on_request -> on_response 冻结句柄，消除 on_response 二次 Store 反查。"""
+
+    session_id: str
+    messages: tuple[dict[str, Any], ...]
+    tools: Any
+    template_args: dict[str, Any]
+    images: tuple[str, ...]
+    media_keys: tuple[str, ...]
+    is_multimodal: bool
+    parent_seq: int | None
+    matched_message_count: int
+    matched_media_count: int
+    prefix_token_count: int
+    prefix_routed: bool
+    prefix_expert_layout: tuple[int, int, str] | None
+    prefix_multimodal_eligible: bool
+    prefix_token_ids: tuple[int, ...]
+    delta_text: str = ""
+    delta_token_ids: tuple[int, ...] = ()
+    session_has_nodes: bool = False
+
+
 class SessionServer:
     """SessionServer intercepts and records requests sent to a remote LLM API
     worker.
@@ -552,6 +606,7 @@ class SessionServer:
     run_id: str | None = None
     stop_word: str = ""
     stop_words: tuple[str, ...] = ()
+    _lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
 
     def __init__(
         self,
@@ -602,6 +657,8 @@ class SessionServer:
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._lmdeploy_actor: Optional[ray.actor.ActorHandle] = None
+        # 仅服务无 request_state 的直接单测 on_request->on_response 本地兜底；生产路径只走 request_state["prepared"]。
+        self._pending_prepared: OrderedDict[str, PreparedTurn] = OrderedDict()
 
     @property
     def _active_stop_words(self) -> tuple[str, ...]:
@@ -652,63 +709,10 @@ class SessionServer:
         pos_b = rendered.find("__XTUNER_PROBE_B__")
         return 0 <= pos_a < pos_b
 
-    @observe_phase("model/prepare")
-    async def on_request(
-        self,
-        req_body: dict,
-        fmt: str,
-        *,
-        trace_enabled: bool = True,
-        request_state: dict[str, Any] | None = None,
-    ) -> dict:
-        """Normalize the request to drive the prefix cache + inject extension
-        fields. Trace requests derive routing offsets from complete retained
-        nodes; evaluation requests strip caller-provided routing offsets.
-
-        When ``trace_enabled`` is False (evaluate mode), forward the request
-        without token-in-token-out rewriting, so the upstream worker handles
-        tokenization. Parameter names are normalized, and routed experts are
-        forced off when the engine was started without routed-expert support.
-
-        Args:
-            req_body (dict): The original client request body.
-            fmt (str): The detected request format (one of ``FMT_OPENAI`` /
-                ``FMT_ANTHROPIC``).
-            trace_enabled (bool): Whether the request should populate the
-                trace_store. Disabled when the caller sets
-                ``return_token_ids=False`` (evaluate path).
-
-        Returns:
-            dict: The forward-ready request body. The wire shape still
-            matches ``fmt``; in trace mode it carries ``input_ids`` plus the
-            ``return_*`` extension flags.
-        """
-        # Evaluate path: forward unchanged except for the legacy ``logprobs``
-        # → ``return_logprob`` rename and stripping the SessionServer-only
-        # ``session_id`` field.
-        if not trace_enabled:
-            worker_req = {
-                k: v for k, v in req_body.items() if k not in _SESSION_SERVER_ONLY_KEYS | {"routed_experts_start_len"}
-            }
-            if "logprobs" in worker_req:
-                worker_req.setdefault("return_logprob", worker_req.pop("logprobs"))
-            if not _bool_request_value(worker_req.get("return_logprob"), False):
-                worker_req.pop("top_logprobs", None)
-                worker_req["return_logprob"] = False
-            worker_req["return_token_ids"] = False
-            if self.enable_return_routed_experts:
-                worker_req.setdefault("return_routed_experts", True)
-            else:
-                # Engines started without routed experts reject the flag with HTTP 400.
-                worker_req["return_routed_experts"] = False
-            return worker_req
-
-        session_id = req_body["session_id"]
-
-        # 1. Render the request as OpenAI chat-template input to drive the
-        #    string-prefix cache. For non-OpenAI formats we convert in-memory;
-        #    we do NOT mutate req_body["messages"] in those cases — the wire
-        #    body keeps its native shape.
+    def _parse_trace_request(
+        self, req_body: dict, fmt: str, *, skip_images: bool = False
+    ) -> _TraceRequest:
+        """解析 OpenAI / Anthropic 请求并规范化消息（过滤 stop word、排序并行工具结果、脱敏多模态 URL）。"""
         if fmt == FMT_ANTHROPIC:
             try:
                 openai_messages, openai_tools = _anthropic_request_to_openai(
@@ -720,60 +724,576 @@ class SessionServer:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
 
-        multimodal_req = await self._prepare_multimodal_request(
-            session_id, req_body, fmt, openai_messages, openai_tools
-        )
-        if multimodal_req is not None:
-            if request_state is not None:
-                request_state["is_multimodal"] = True
-            return multimodal_req
-        if request_state is not None:
-            request_state["is_multimodal"] = False
+        if self._reorders_parallel_tool_results:
+            openai_messages = sort_tool_messages(openai_messages)
 
-        # Defensive scrub: an earlier round may have leaked a stop word into
-        # an assistant text block (e.g. via ``include_stop_str_in_output``); if
-        # the client echoes that block back to us, the chat template would emit
-        # the stop word twice (or escape it) and break tokenization/prefix matching.
-        openai_messages = _strip_messages_stop_words(
-            canonicalize_messages_for_chat_template(openai_messages), self._active_stop_words
-        )
+        images: list[str] = []
+        if not skip_images:
+            try:
+                images = collect_image_data(openai_messages)
+            except ValueError as exc:
+                raise _BadRequestError(str(exc)) from exc
+            if fmt == FMT_ANTHROPIC and _count_anthropic_image_blocks(req_body.get("messages")) != len(images):
+                raise _BadRequestError(
+                    "Anthropic multimodal training traces require valid non-empty base64 image blocks"
+                )
+            if images and (
+                req_body.get("stream") or req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs")
+            ):
+                raise _BadRequestError(
+                    "Multimodal training traces require non-stream generation with default image processing"
+                )
 
-        # The backend receives raw input_ids, so template options must already
-        # be applied here and at both response cache boundaries below.
-        prompt_text = self.tokenizer.apply_chat_template(
-            openai_messages,
+        render_options = resolve_render_options(req_body, fmt)
+        cleaned = _strip_messages_stop_words(openai_messages, self._active_stop_words)
+        if images:
+            # 跨 Ray RPC 仅传 sha256 摘要键，避免原始 base64 进入 Store Actor。
+            messages, media_keys = image_trace_metadata(cleaned)
+        else:
+            messages, media_keys = cleaned, []
+        return _TraceRequest(
+            messages=messages,
             tools=openai_tools,
+            template_args=render_options,
+            images=tuple(images),
+            media_keys=tuple(media_keys),
+            is_multimodal=bool(images),
+        )
+
+    def _prepare_text_turn(
+        self, session_id: str, ctx: _TraceRequest, match: PrefixMatch
+    ) -> tuple[PreparedTurn, list[int]]:
+        """纯文本 on_request：复用父真实 token 前缀，只渲染编码新增 delta。"""
+        messages = list(ctx.messages)
+        tools = ctx.tools
+        render_options = ctx.template_args
+        prompt_text = self.tokenizer.apply_chat_template(
+            canonicalize_messages_for_chat_template(messages),
+            tools=tools,
             add_generation_prompt=True,
             tokenize=False,
-            **resolve_render_options(req_body, fmt),
+            **render_options,
+        )
+        parent_seq = match.parent_seq
+        prefix_ids: list[int] = []
+        delta_text = prompt_text
+        matched_message_count = 0
+        matched_media_count = 0
+        prefix_token_count = 0
+        prefix_routed = False
+        prefix_expert_layout = None
+        prefix_multimodal_eligible = False
+        if parent_seq is not None:
+            prefix_ids = unpack_token_ids(match.token_ids_bytes)
+            parent_text: str | None = None
+            try:
+                parent_text = self.tokenizer.apply_chat_template(
+                    canonicalize_messages_for_chat_template(list(match.parent_messages)),
+                    tools=tools,
+                    add_generation_prompt=False,
+                    tokenize=False,
+                    **render_options,
+                ).rstrip()
+            except (TemplateError, TypeError, ValueError):
+                parent_text = None
+            if parent_text and prompt_text.startswith(parent_text):
+                shared_stop = match.shared_stop_text if match.parent_finish_reason == "stop" else ""
+                delta_text = slice_delta_after_prefix(prompt_text, parent_text, shared_stop)
+                matched_message_count = match.matched_message_count
+                matched_media_count = match.matched_media_count
+                prefix_token_count = match.token_count
+                prefix_routed = match.routed
+                prefix_expert_layout = match.expert_layout
+                prefix_multimodal_eligible = match.multimodal_prefix_eligible
+            else:
+                # 模板未保留父前缀时平滑回退无父全量编码。
+                parent_seq = None
+                prefix_ids = []
+                delta_text = prompt_text
+        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+        input_ids = [*prefix_ids, *delta_ids] if parent_seq is not None else delta_ids
+        prepared = PreparedTurn(
+            session_id=session_id,
+            messages=tuple(messages),
+            tools=tools,
+            template_args=render_options,
+            images=(),
+            media_keys=(),
+            is_multimodal=False,
+            parent_seq=parent_seq,
+            matched_message_count=matched_message_count,
+            matched_media_count=matched_media_count,
+            prefix_token_count=prefix_token_count,
+            prefix_routed=prefix_routed,
+            prefix_expert_layout=prefix_expert_layout,
+            prefix_multimodal_eligible=prefix_multimodal_eligible,
+            prefix_token_ids=tuple(prefix_ids) if parent_seq is not None else (),
+            delta_text=delta_text,
+            delta_token_ids=tuple(delta_ids),
+            session_has_nodes=match.has_committed_nodes,
+        )
+        return prepared, input_ids
+
+    def _build_multimodal_prepared(
+        self, session_id: str, ctx: _TraceRequest, match: PrefixMatch
+    ) -> PreparedTurn:
+        if match.parent_seq is not None:
+            prefix_ids = tuple(unpack_token_ids(match.token_ids_bytes))
+            return PreparedTurn(
+                session_id=session_id,
+                messages=tuple(ctx.messages),
+                tools=ctx.tools,
+                template_args=ctx.template_args,
+                images=ctx.images,
+                media_keys=ctx.media_keys,
+                is_multimodal=True,
+                parent_seq=match.parent_seq,
+                matched_message_count=match.matched_message_count,
+                matched_media_count=match.matched_media_count,
+                prefix_token_count=match.token_count,
+                prefix_routed=match.routed,
+                prefix_expert_layout=match.expert_layout,
+                prefix_multimodal_eligible=match.multimodal_prefix_eligible,
+                prefix_token_ids=prefix_ids,
+                session_has_nodes=match.has_committed_nodes,
+            )
+        return PreparedTurn(
+            session_id=session_id,
+            messages=tuple(ctx.messages),
+            tools=ctx.tools,
+            template_args=ctx.template_args,
+            images=ctx.images,
+            media_keys=ctx.media_keys,
+            is_multimodal=True,
+            parent_seq=None,
+            matched_message_count=0,
+            matched_media_count=0,
+            prefix_token_count=0,
+            prefix_routed=False,
+            prefix_expert_layout=None,
+            prefix_multimodal_eligible=False,
+            prefix_token_ids=(),
+            session_has_nodes=match.has_committed_nodes,
         )
 
-        # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
-        #    node before generation would leave it with ``expert_key=None`` (routed
-        #    experts don't exist yet), which is exactly the orphan the trace store
-        #    must never keep. ``delta_ids`` is only needed locally to build
-        #    ``input_ids``; ``on_response`` re-derives and persists the delta node
-        #    once its routed experts are known (single-phase write).
-        prefix, nodes = await self.store.search.remote(session_id, prompt_text, filter_none=True)
-        if prefix:
-            get_logger().debug(f"Hit prefix cache for session {session_id}")
-        shared_stop_text = nodes[-1].value.shared_stop_text if nodes else ""
-        delta = slice_delta_after_prefix(prompt_text, prefix, shared_stop_text)
-        delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
-        input_ids = reduce(add, [node.value.token_ids for node in nodes] + [delta_ids])
+    async def _prepare_multimodal_turn(
+        self, req_body: dict, fmt: str, session_id: str, ctx: _TraceRequest, match: PrefixMatch
+    ) -> tuple[PreparedTurn, dict]:
+        """多模态 on_request：可复用父前缀时折叠图像 span 并发送 TITO，否则平滑回退 passthrough。"""
+        prepared = self._build_multimodal_prepared(session_id, ctx, match)
+        image_token_id = self.multimodal_trace_image_token_id
+        if image_token_id is not None and prepared.parent_seq is not None and prepared.prefix_multimodal_eligible:
+            prompt_text = await asyncio.to_thread(
+                self._try_render_multimodal_prompt,
+                list(ctx.messages),
+                ctx.tools,
+                req_body,
+                fmt,
+                add_generation_prompt=True,
+            )
+            matched_text = (
+                await asyncio.to_thread(
+                    self._try_render_multimodal_prompt,
+                    list(match.parent_messages),
+                    ctx.tools,
+                    req_body,
+                    fmt,
+                    add_generation_prompt=False,
+                )
+                if prompt_text
+                else None
+            )
+            if prompt_text and matched_text and prompt_text.startswith(matched_text):
+                shared_stop = match.shared_stop_text if match.parent_finish_reason == "stop" else ""
 
-        # 3. Inject extension fields on the forwarded request. The body still
-        #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
-        #    dropped because we always force ``return_logprob=True`` to drive
-        #    the trace_store; their original values would just shadow ours.
-        prefix_len = (
-            sum(len(node.value.token_ids) for node in nodes)
-            if nodes and all(node.value.expert_key is not None for node in nodes)
-            else 0
+                def _build_tito_input_ids() -> tuple[list[int], str, list[int]] | None:
+                    try:
+                        collapsed = collapse_image_token_spans(
+                            list(prepared.prefix_token_ids), image_token_id, prepared.matched_media_count
+                        )
+                    except ValueError:
+                        return None
+                    delta_text = slice_delta_after_prefix(prompt_text, matched_text, shared_stop)
+                    delta_ids = (
+                        self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+                    )
+                    return collapsed + delta_ids, delta_text, delta_ids
+
+                built = await asyncio.to_thread(_build_tito_input_ids)
+                if built is not None:
+                    input_ids, delta_text, delta_ids = built
+                    if input_ids and input_ids.count(image_token_id) == len(ctx.images):
+                        prepared = replace(
+                            prepared, delta_text=delta_text, delta_token_ids=tuple(delta_ids)
+                        )
+                        prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
+                        return prepared, self._build_worker_request(
+                            req_body,
+                            fmt=fmt,
+                            routed_experts_prefix_len=prefix_len,
+                            input_ids=input_ids,
+                            image_data=list(ctx.images),
+                            messages=[],
+                        )
+        return prepared, self._build_worker_request(req_body)
+
+    @observe_phase("model/prepare")
+    async def on_request(
+        self,
+        req_body: dict,
+        fmt: str,
+        *,
+        trace_enabled: bool = True,
+        request_state: dict[str, Any] | None = None,
+    ) -> dict:
+        """Normalize the request to drive the 2-RPC prefix lookup and TITO input.
+
+        Evaluate path (``trace_enabled=False``) forwards the request unchanged
+        except for parameter-name hygiene. Trace path makes exactly one
+        ``prepare_turn`` Store RPC and stores the frozen PreparedTurn handle.
+        """
+        if not trace_enabled:
+            worker_req = {
+                k: v for k, v in req_body.items() if k not in _SESSION_SERVER_ONLY_KEYS | {"routed_experts_start_len"}
+            }
+            if "logprobs" in worker_req:
+                worker_req.setdefault("return_logprob", worker_req.pop("logprobs"))
+            if not _bool_request_value(worker_req.get("return_logprob"), False):
+                worker_req.pop("top_logprobs", None)
+                worker_req["return_logprob"] = False
+            worker_req["return_token_ids"] = False
+            if getattr(self, "enable_return_routed_experts", False):
+                worker_req.setdefault("return_routed_experts", True)
+            else:
+                # Engines started without routed experts reject the flag with HTTP 400.
+                worker_req["return_routed_experts"] = False
+            return worker_req
+
+        session_id = req_body["session_id"]
+        ctx = self._parse_trace_request(req_body, fmt)
+        if request_state is not None:
+            request_state["is_multimodal"] = ctx.is_multimodal
+
+        # RPC #1：只读语义前缀匹配，跨进程仅返回 int32 打包 PrefixMatch。
+        match = await self.store.prepare_turn.remote(
+            session_id,
+            messages=ctx.messages,
+            tools=ctx.tools,
+            template_args=ctx.template_args,
+            media_keys=ctx.media_keys,
+            require_multimodal_eligible=ctx.is_multimodal,
         )
-        return self._build_worker_request(
-            req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
+        if match.rejected_phase is not None:
+            # 已退役/废弃会话统一映射为 HTTP 410。
+            raise SessionRetiredError(f"Agent session {session_id} is {match.rejected_phase.value}")
+
+        if ctx.is_multimodal:
+            prepared, worker_req = await self._prepare_multimodal_turn(req_body, fmt, session_id, ctx, match)
+        else:
+            prepared, input_ids = self._prepare_text_turn(session_id, ctx, match)
+            prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
+            worker_req = self._build_worker_request(
+                req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
+            )
+        if request_state is not None:
+            request_state["prepared"] = prepared
+        else:
+            pending = getattr(self, "_pending_prepared", None)
+            if pending is None:
+                pending = OrderedDict()
+                self._pending_prepared = pending
+            pending[session_id] = prepared
+            pending.move_to_end(session_id)
+            while len(pending) > 1024:
+                pending.popitem(last=False)
+        return worker_req
+
+    def _build_local_prepared_turn(self, session_id: str, ctx: _TraceRequest) -> PreparedTurn:
+        """本地构造兜底 PreparedTurn（零 Store RPC），兼容无 on_request 直接单测。"""
+        if ctx.is_multimodal:
+            return PreparedTurn(
+                session_id=session_id,
+                messages=tuple(ctx.messages),
+                tools=ctx.tools,
+                template_args=ctx.template_args,
+                images=ctx.images,
+                media_keys=ctx.media_keys,
+                is_multimodal=True,
+                parent_seq=None,
+                matched_message_count=0,
+                matched_media_count=0,
+                prefix_token_count=0,
+                prefix_routed=False,
+                prefix_expert_layout=None,
+                prefix_multimodal_eligible=False,
+                prefix_token_ids=(),
+            )
+        messages = list(ctx.messages)
+        prompt_text = self.tokenizer.apply_chat_template(
+            canonicalize_messages_for_chat_template(messages),
+            tools=ctx.tools,
+            add_generation_prompt=True,
+            tokenize=False,
+            **ctx.template_args,
         )
+        delta_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False) if prompt_text else []
+        return PreparedTurn(
+            session_id=session_id,
+            messages=tuple(messages),
+            tools=ctx.tools,
+            template_args=ctx.template_args,
+            images=(),
+            media_keys=(),
+            is_multimodal=False,
+            parent_seq=None,
+            matched_message_count=0,
+            matched_media_count=0,
+            prefix_token_count=0,
+            prefix_routed=False,
+            prefix_expert_layout=None,
+            prefix_multimodal_eligible=False,
+            prefix_token_ids=(),
+            delta_text=prompt_text,
+            delta_token_ids=tuple(delta_ids),
+        )
+
+    def _extract_response_turn(
+        self, worker_resp: dict, fmt: str, orig_req_body: dict
+    ) -> tuple[Any, Any, Any, dict]:
+        """提取本轮 assistant 消息与采样字段，兼容 OpenAI / Anthropic 响应形状。"""
+        if fmt == FMT_ANTHROPIC:
+            output_token_ids = worker_resp.get("output_ids")
+            output_token_logprobs = worker_resp.get("output_token_logprobs")
+            raw_routed_expert = worker_resp.get("routed_experts")
+            assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
+            has_assistant = any(
+                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
+                for b in assistant_anthropic_msg["content"]
+            )
+            if has_assistant:
+                full_req = {
+                    **orig_req_body,
+                    "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg],
+                }
+                openai_messages, _ = _anthropic_request_to_openai(
+                    full_req, merge_inline_system=self._merge_anthropic_system
+                )
+                assistant_msg = openai_messages[-1]
+            else:
+                assistant_msg = {"role": "assistant", "content": ""}
+            return output_token_ids, output_token_logprobs, raw_routed_expert, assistant_msg
+        choice = worker_resp["choices"][0]
+        return (
+            choice.get("output_ids"),
+            choice.get("output_token_logprobs"),
+            choice.get("routed_experts"),
+            choice["message"],
+        )
+
+    async def _commit_multimodal_turn(
+        self,
+        *,
+        session_id: str,
+        orig_req_body: dict,
+        fmt: str,
+        worker_resp: dict,
+        prepared: PreparedTurn,
+        lease: RequestLease | None,
+        turn_finish: Literal["stop", "length"] | None,
+        routed_experts_start_len: int,
+        output_token_ids: list[int],
+        output_logprobs: list[float],
+        raw_routed_expert: Any,
+        assistant_msg: dict,
+        images: list[str],
+    ) -> dict:
+        """多模态 on_response：本地校验 prepared 前缀句柄后单次 commit_turn（不再反查 Store）。"""
+        image_token_id = self.multimodal_trace_image_token_id
+        if lease is None or image_token_id is None:
+            raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
+        prompt_ids = worker_resp.get("prompt_token_ids")
+        if (
+            not isinstance(prompt_ids, list)
+            or not prompt_ids
+            or any(type(t) is not int or t < 0 for t in (*prompt_ids, *output_token_ids))
+        ):
+            raise RuntimeError("Multimodal traces require actual prompt_token_ids and output_ids from the backend")
+        if image_token_id in output_token_ids:
+            raise ValueError("Native multimodal response contains an image placeholder without replayable image data")
+        routes = await self._decode_trace_routed_experts(
+            raw_routed_expert,
+            len(prompt_ids) + len(output_token_ids),
+            routed_experts_start_len,
+            getattr(self, "enable_return_routed_experts", False),
+            require_3d=True,
+        )
+        expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None else None
+        _, assistant_keys = image_trace_metadata([assistant_msg])
+        if assistant_keys:
+            raise ValueError("Native multimodal response adds unsupported image data")
+        image_keys = list(prepared.media_keys)
+        if len(image_keys) != len(images):
+            raise ValueError("Native multimodal response adds unsupported image data")
+        transcript = [*prepared.messages, assistant_msg]
+        spans = image_token_spans(prompt_ids, image_token_id, len(images))
+
+        use_parent = prepared.parent_seq is not None
+        matched_len = 0
+        matched_images = 0
+        img_end = 0
+        if use_parent:
+            prefix_ids = list(prepared.prefix_token_ids)
+            image_ends = [end for _, end in spans]
+            img_end = bisect_right(image_ends, len(prefix_ids))
+            boundary_ok = not (img_end < len(spans) and spans[img_end][0] < len(prefix_ids))
+            if (
+                not prepared.prefix_multimodal_eligible
+                or prepared.prefix_expert_layout != expert_layout
+                or prompt_ids[: len(prefix_ids)] != prefix_ids
+                or not boundary_ok
+                or img_end != prepared.matched_media_count
+            ):
+                use_parent = False
+        if not use_parent:
+            if routed_experts_start_len:
+                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
+        else:
+            matched_len = len(prepared.prefix_token_ids)
+            matched_images = img_end
+            if routed_experts_start_len and routed_experts_start_len != routed_expert_row_count(matched_len):
+                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
+
+        rendered_prompt = await asyncio.to_thread(
+            self._try_render_multimodal_prompt,
+            transcript,
+            prepared.tools,
+            orig_req_body,
+            fmt,
+            add_generation_prompt=False,
+        )
+        shared_stop_text = self._shared_stop_text(output_token_ids, turn_finish, rendered_prompt)
+        route_base = 0 if routed_experts_start_len else matched_len
+        expert_ref = ray.put(routes[route_base:]) if routes is not None else None
+        effective_matched_messages = prepared.matched_message_count if use_parent else 0
+        node_payload = TurnNode.build_unsequenced(
+            request_id=lease.request_id,
+            parent_seq=prepared.parent_seq if use_parent else None,
+            model_step=lease.model_step,
+            prompt_delta_ids=tuple(prompt_ids[matched_len:]),
+            completion_ids=tuple(output_token_ids),
+            completion_logprobs=tuple(output_logprobs),
+            expert_ref=expert_ref,
+            expert_layout=expert_layout,
+            routed_experts_shared=lease is not None,
+            delta_messages=(
+                *prepared.messages[effective_matched_messages:],
+                assistant_msg,
+            ),
+            tools=prepared.tools,
+            template_args=prepared.template_args,
+            media_keys=tuple(image_keys[matched_images:]),
+            media_data=tuple(images[matched_images:]),
+            finish_reason=turn_finish,
+            tool_call_count=len(assistant_msg.get("tool_calls") or []),
+            shared_stop_text=shared_stop_text,
+            committed_at=time.time(),
+            multimodal_prefix_eligible=True,
+            # 空串作为 P0-a 过渡哨兵：标记模板未渲染成功的多模态节点（保留 media_keys 供追溯）。
+            legacy_prompt_key=rendered_prompt if rendered_prompt is not None else "",
+        )
+        await self.store.commit_turn.remote(session_id, node_payload)
+        return worker_resp
+
+    async def _commit_text_turn(
+        self,
+        *,
+        session_id: str,
+        orig_req_body: dict,
+        worker_resp: dict,
+        prepared: PreparedTurn,
+        lease: RequestLease | None,
+        turn_finish: Literal["stop", "length"] | None,
+        routed_experts_start_len: int,
+        forwarded_input_ids: list[int] | None,
+        output_token_ids: list[int],
+        output_logprobs: list[float],
+        raw_routed_expert: Any,
+        assistant_msg: dict,
+    ) -> dict:
+        """纯文本 on_response：校验增量 R3 与资格后单次 commit_turn，无条件落盘 tools/finish_reason。"""
+        messages = list(prepared.messages)
+        tools = prepared.tools
+        render_options = prepared.template_args
+        delta_ids = list(prepared.delta_token_ids)
+        prefix_len = prepared.prefix_token_count
+        routes = await self._decode_trace_routed_experts(
+            raw_routed_expert,
+            prefix_len + len(delta_ids) + len(output_token_ids),
+            routed_experts_start_len,
+            getattr(self, "enable_return_routed_experts", False)
+            and (lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)),
+        )
+        if routes is not None:
+            if routed_experts_start_len and (
+                routed_experts_start_len != routed_expert_row_count(prefix_len) or not prepared.prefix_routed
+            ):
+                raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+            route_base = 0 if routed_experts_start_len else prefix_len
+        else:
+            route_base = prefix_len
+        text_expert_layout = (
+            (routes.shape[1], routes.shape[2], routes.dtype.str)
+            if routes is not None and routes.ndim == 3 and all(routes.shape[1:])
+            else None
+        )
+        multimodal_prefix_eligible = (
+            lease is not None
+            and self.multimodal_trace_image_token_id is not None
+            and (routes is None or text_expert_layout is not None)
+            and self._is_text_turn_multimodal_eligible(
+                prompt_receipts=(worker_resp.get("prompt_token_ids"), forwarded_input_ids),
+                prepared=prepared,
+                delta_ids=delta_ids,
+                output_token_ids=output_token_ids,
+                expert_layout=text_expert_layout,
+            )
+        )
+        full_messages = [*messages, assistant_msg]
+        new_prompt = (
+            self.tokenizer.apply_chat_template(
+                canonicalize_messages_for_chat_template(full_messages),
+                tools=tools,
+                add_generation_prompt=False,
+                tokenize=False,
+                **render_options,
+            )
+        ).rstrip()
+        shared_stop_text = self._shared_stop_text(output_token_ids, turn_finish, new_prompt)
+        expert_ref = ray.put(routes[route_base:]) if routes is not None else None
+        node_payload = TurnNode.build_unsequenced(
+            request_id=lease.request_id if lease is not None else None,
+            parent_seq=prepared.parent_seq,
+            model_step=lease.model_step if lease is not None else None,
+            prompt_delta_ids=tuple(delta_ids),
+            completion_ids=tuple(output_token_ids),
+            completion_logprobs=tuple(output_logprobs),
+            expert_ref=expert_ref,
+            expert_layout=text_expert_layout,
+            routed_experts_shared=lease is not None,
+            delta_messages=(*messages[prepared.matched_message_count :], assistant_msg),
+            tools=tools,
+            template_args=render_options,
+            media_keys=(),
+            media_data=(),
+            finish_reason=turn_finish,
+            tool_call_count=len(assistant_msg.get("tool_calls") or []),
+            shared_stop_text=shared_stop_text,
+            committed_at=time.time(),
+            multimodal_prefix_eligible=multimodal_prefix_eligible,
+            legacy_prompt_key=new_prompt,
+        )
+        await self.store.commit_turn.remote(session_id, node_payload)
+        return worker_resp
 
     @observe_phase("model/trace")
     async def on_response(
@@ -786,31 +1306,11 @@ class SessionServer:
         forwarded_input_ids: list[int] | None = None,
         lease: RequestLease | None = None,
         is_multimodal: bool | None = None,
+        prepared: PreparedTurn | None = None,
     ) -> dict:
-        """Trace the assistant turn into ``trace_store`` (always in OpenAI
-        shape).
-
-        Args:
-            worker_resp (dict): The parsed upstream response (still in
-                ``fmt`` shape).
-            fmt (str): The request format that produced this response.
-            orig_req_body (dict): The original client request body, before
-                ``on_request`` rewrote it. Needed to reconstruct the full
-                conversation for OpenAI-shape tracing because the wire body
-                forwarded to the worker no longer carries ``messages`` /
-                ``system`` / ``tools``.
-            routed_experts_start_len (int): Expanded routing rows skipped by the worker.
-            lease (RequestLease | None): Admission lease of this request. Its identity is written to every
-                trace node; a non-``None`` lease makes routed-expert refs shared with sibling segments.
-
-        Returns:
-            dict: The (possibly trimmed) response — currently unused by the
-            caller but kept for symmetry.
-        """
+        """Trace the assistant turn into trace_store with a single commit_turn RPC."""
         turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
-        if lease is not None and turn_finish is None:
-            # A leased request may only commit a successful generation terminal. An error terminal is a safe
-            # failure handled by the forwarding layer, not a trainable trace node.
+        if turn_finish is None and (lease is not None or worker_resp.get("stop_reason") == "pause_turn"):
             reason = (
                 worker_resp.get("stop_reason")
                 if fmt == FMT_ANTHROPIC
@@ -818,309 +1318,107 @@ class SessionServer:
             )
             raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {reason}")
         session_id = orig_req_body["session_id"]
-
-        if fmt == FMT_ANTHROPIC:
-            output_token_ids = worker_resp.get("output_ids")
-            output_token_logprobs = worker_resp.get("output_token_logprobs")
-            raw_routed_expert = worker_resp.get("routed_experts")
-            assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            has_assistant = any(
-                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
-                for b in assistant_anthropic_msg["content"]
-            )
-            if has_assistant:
-                full_req = {**orig_req_body, "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg]}
-                openai_messages, tools = _anthropic_request_to_openai(
-                    full_req, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg, messages = openai_messages[-1], openai_messages[:-1]
+        if prepared is None:
+            cached = getattr(self, "_pending_prepared", {}).get(session_id)
+            ctx = self._parse_trace_request(orig_req_body, fmt, skip_images=is_multimodal is False)
+            if cached is not None and (
+                list(cached.messages) == ctx.messages
+                and cached.tools == ctx.tools
+                and cached.template_args == ctx.template_args
+                and cached.images == ctx.images
+                and cached.media_keys == ctx.media_keys
+                and cached.is_multimodal == ctx.is_multimodal
+            ):
+                prepared = cached
             else:
-                messages, tools = _anthropic_request_to_openai(
-                    orig_req_body, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg = {"role": "assistant", "content": ""}
-        else:
-            choice = worker_resp["choices"][0]
-            output_token_ids = choice.get("output_ids")
-            output_token_logprobs = choice.get("output_token_logprobs")
-            raw_routed_expert = choice.get("routed_experts")
-            assistant_msg = choice["message"]
-            messages = orig_req_body["messages"]
-            tools = orig_req_body.get("tools", None)
+                prepared = self._build_local_prepared_turn(session_id, ctx)
 
+        output_token_ids, output_token_logprobs, raw_routed_expert, assistant_msg = self._extract_response_turn(
+            worker_resp, fmt, orig_req_body
+        )
         stop_words = self._active_stop_words
         if isinstance(assistant_msg.get("content"), (str, list)):
             stripped_content, changed = _strip_stop_words(assistant_msg["content"], stop_words)
             if changed:
                 assistant_msg = {**assistant_msg, "content": stripped_content}
-        messages = _strip_messages_stop_words(messages, stop_words)
-
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
                 "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
             )
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
-
-        # Store the canonical (template-rendered) tool-result order on both paths so text and multimodal
-        # transcripts share one message-key contract; the template sorts anyway, so rendering is unchanged.
-        if self._reorders_parallel_tool_results:
-            messages = sort_tool_messages(messages)
-        images = [] if is_multimodal is False else collect_image_data(messages)
+        images = (
+            []
+            if is_multimodal is False
+            else (list(prepared.images) if prepared.is_multimodal or prepared.images else [])
+        )
         if images:
-            image_token_id = self.multimodal_trace_image_token_id
-            if lease is None or image_token_id is None:
-                raise RuntimeError("Multimodal traces require a SessionServer request lease and image_token_id")
-            prompt_ids = worker_resp.get("prompt_token_ids")
-            if (
-                not isinstance(prompt_ids, list)
-                or not prompt_ids
-                or any(type(t) is not int or t < 0 for t in (*prompt_ids, *output_token_ids))
-            ):
-                raise RuntimeError("Multimodal traces require actual prompt_token_ids and output_ids from the backend")
-            if image_token_id in output_token_ids:
-                raise ValueError(
-                    "Native multimodal response contains an image placeholder without replayable image data"
-                )
-            routes = await self._decode_trace_routed_experts(
-                raw_routed_expert,
-                len(prompt_ids) + len(output_token_ids),
-                routed_experts_start_len,
-                self.enable_return_routed_experts,
-                require_3d=True,
-            )
-            expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str) if routes is not None else None
-            spans, transcript, image_keys = await asyncio.to_thread(
-                lambda: (
-                    image_token_spans(prompt_ids, image_token_id, len(images)),
-                    *image_trace_metadata([*messages, assistant_msg]),
-                )
-            )
-            if len(image_keys) != len(images):
-                raise ValueError("Native multimodal response adds unsupported image data")
-            message_keys = [
-                _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript[:-1]
-            ]
-            prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
-                session_id, prompt_ids, spans, image_keys, expert_layout, message_keys, tools
-            )
-            if routed_experts_start_len and routed_experts_start_len != routed_expert_row_count(matched_len):
-                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
-            route_base = 0 if routed_experts_start_len else matched_len
-            delta_len = len(prompt_ids) - matched_len
-            common = {
-                "text": "",
-                "expert_layout": expert_layout,
-                "multimodal_prefix_eligible": True,
-                "request_id": lease.request_id,
-                "model_step": lease.model_step,
-                "routed_experts_shared": True,
-            }
-            prompt = (
-                TokenizedSegment(
-                    **common,
-                    token_ids=prompt_ids[matched_len:],
-                    image_data=images[matched_images:],
-                    image_keys=image_keys[matched_images:],
-                    expert_key=ray.put(routes[route_base : route_base + delta_len]) if routes is not None else None,
-                )
-                if matched_len < len(prompt_ids)
-                else None
-            )
-            rendered_prompt = await asyncio.to_thread(
-                self._try_render_multimodal_prompt,
-                transcript,
-                tools,
-                orig_req_body,
-                fmt,
-                add_generation_prompt=False,
-            )
-            response = TokenizedSegment(
-                **common,
-                token_ids=output_token_ids,
-                labels=output_token_ids,
-                logprobs=output_logprobs,
-                expert_key=ray.put(routes[route_base + delta_len :]) if routes is not None else None,
-                image_keys=[],
-                rendered_prompt=rendered_prompt,
-                tool_call_count=len(assistant_msg.get("tool_calls") or []),
-                messages=transcript,
-                tools=tools,
-                finish_reason=turn_finish,
-                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, rendered_prompt),
-            )
-            edge = f"{lease.request_id.encode().hex()}:"
-            base = prefix or _MULTIMODAL_PREFIX
-            prompt_key = base + (f"{edge}p/" if prompt is not None else "")
-            if prompt is not None:
-                prompt.text = f"{edge}p/"
-                await self.store.insert.remote(session_id, key=prompt_key, value=prompt)
-            response.text = f"{edge}r/"
-            await self.store.insert.remote(session_id, key=prompt_key + f"{edge}r/", value=response)
-            return worker_resp
-
-        # Render OpenAI prompts for the prefix-cache key boundary.
-        old_prompt = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages),
-            tools=tools,
-            add_generation_prompt=True,
-            tokenize=False,
-            **resolve_render_options(orig_req_body, fmt),
-        )
-
-        full_messages = [*messages, assistant_msg]
-        new_prompt = (
-            self.tokenizer.apply_chat_template(
-                canonicalize_messages_for_chat_template(full_messages),
-                tools=tools,
-                add_generation_prompt=False,
-                tokenize=False,
-                **resolve_render_options(orig_req_body, fmt),
-            )
-        ).rstrip()
-        # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.
-        # Rendered text defines cache boundaries; raw output IDs define the training trace.
-        if not new_prompt.startswith(old_prompt):
-            raise RuntimeError("SessionServer response template does not preserve the generation prompt prefix.")
-
-        # Re-derive the input delta the worker processed. on_request no longer
-        # persists it (that would leave a None-expert placeholder in the store),
-        # so recompute it from the current prefix and split the routed experts
-        # across (prefix, delta, response) using the same boundaries on_request
-        # used to build ``input_ids``.
-        matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        shared_stop_text = prefix_nodes[-1].value.shared_stop_text if prefix_nodes else ""
-        delta_text = slice_delta_after_prefix(old_prompt, matched_prefix, shared_stop_text)
-        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-        prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
-        delta_len = len(delta_ids)
-
-        delta_expert: Any = None
-        response_expert: Any = None
-        routes = await self._decode_trace_routed_experts(
-            raw_routed_expert,
-            prefix_len + delta_len + len(output_token_ids),
-            routed_experts_start_len,
-            self.enable_return_routed_experts
-            and (lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)),
-        )
-        if routes is not None:
-            if routed_experts_start_len and (
-                routed_experts_start_len != routed_expert_row_count(prefix_len)
-                or not all(node.value.expert_key is not None for node in prefix_nodes)
-            ):
-                raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
-            route_base = 0 if routed_experts_start_len else prefix_len
-            if delta_len > 0:
-                delta_expert = ray.put(routes[route_base : route_base + delta_len])
-            response_expert = ray.put(routes[route_base + delta_len :])
-
-        # Single-phase write: nodes are persisted only now, already carrying their
-        # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
-        # raise above runs before any write, so a dropped turn leaves nothing
-        # half-written in the store (and no orphan placeholder to clean up).
-        text_expert_layout = (
-            (routes.shape[1], routes.shape[2], routes.dtype.str)
-            if routes is not None and routes.ndim == 3 and all(routes.shape[1:])
-            else None
-        )
-        multimodal_prefix_eligible = (
-            lease is not None
-            and self.multimodal_trace_image_token_id is not None
-            and (routes is None or text_expert_layout is not None)
-            and self._is_text_turn_multimodal_eligible(
-                prompt_receipts=(worker_resp.get("prompt_token_ids"), forwarded_input_ids),
-                prefix_nodes=prefix_nodes,
-                delta_ids=delta_ids,
+            result = await self._commit_multimodal_turn(
+                session_id=session_id,
+                orig_req_body=orig_req_body,
+                fmt=fmt,
+                worker_resp=worker_resp,
+                prepared=prepared,
+                lease=lease,
+                turn_finish=turn_finish,
+                routed_experts_start_len=routed_experts_start_len,
                 output_token_ids=output_token_ids,
-                expert_layout=text_expert_layout,
-                messages=messages,
-                tools=tools,
+                output_logprobs=output_logprobs,
+                raw_routed_expert=raw_routed_expert,
+                assistant_msg=assistant_msg,
+                images=images,
             )
-        )
-        request_id = lease.request_id if lease is not None else None
-        model_step = lease.model_step if lease is not None else None
-        if delta_ids:
-            delta_segment = TokenizedSegment(
-                text=delta_text,
-                token_ids=delta_ids,
-                expert_key=delta_expert,
-                expert_layout=text_expert_layout,
-                multimodal_prefix_eligible=multimodal_prefix_eligible,
-                request_id=request_id,
-                model_step=model_step,
-                routed_experts_shared=lease is not None,
+        else:
+            result = await self._commit_text_turn(
+                session_id=session_id,
+                orig_req_body=orig_req_body,
+                worker_resp=worker_resp,
+                prepared=prepared,
+                lease=lease,
+                turn_finish=turn_finish,
+                routed_experts_start_len=routed_experts_start_len,
+                forwarded_input_ids=forwarded_input_ids,
+                output_token_ids=output_token_ids,
+                output_logprobs=output_logprobs,
+                raw_routed_expert=raw_routed_expert,
+                assistant_msg=assistant_msg,
             )
-            empty_turn = not output_token_ids and new_prompt == old_prompt
-            if empty_turn:
-                # A zero-token response can end at the input's text boundary.
-                # Keep its terminal on this new delta rather than writing a
-                # second value at the same key. Cached nodes stay immutable.
-                delta_segment.tool_call_count = len(assistant_msg.get("tool_calls") or [])
-                delta_segment.messages = full_messages if lease is not None else None
-                delta_segment.tools = tools
-                delta_segment.finish_reason = turn_finish
-            await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
-            if empty_turn:
-                return worker_resp
-        await self.store.insert.remote(
-            session_id,
-            key=new_prompt,
-            value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
-                token_ids=output_token_ids,
-                logprobs=output_logprobs,
-                labels=output_token_ids,
-                expert_key=response_expert,
-                expert_layout=text_expert_layout,
-                multimodal_prefix_eligible=multimodal_prefix_eligible,
-                tool_call_count=len(assistant_msg.get("tool_calls") or []),
-                request_id=request_id,
-                model_step=model_step,
-                routed_experts_shared=lease is not None,
-                length=len(output_token_ids),
-                messages=full_messages if lease is not None else None,
-                tools=tools,
-                finish_reason=turn_finish,
-                shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, new_prompt),
-            ),
-        )
-
-        return worker_resp
+        pending = getattr(self, "_pending_prepared", None)
+        if pending is not None:
+            pending.pop(session_id, None)
+        return result
 
     def _is_text_turn_multimodal_eligible(
         self,
         *,
         prompt_receipts: tuple[Any, ...],
-        prefix_nodes: list[Any],
+        prepared: PreparedTurn,
         delta_ids: list[int],
         output_token_ids: list[int],
         expert_layout: tuple[int, int, str] | None,
-        messages: list[dict[str, Any]],
-        tools: Any,
     ) -> bool:
         """Return whether a committed plain-text turn is safe to reuse as a
         multimodal TITO prefix."""
         image_token_id = self.multimodal_trace_image_token_id
         receipts = [r for r in prompt_receipts if r is not None]
-        expected_ids = [token for node in prefix_nodes for token in node.value.token_ids] + delta_ids
+        prefix_ids = list(prepared.prefix_token_ids) if prepared.parent_seq is not None else []
+        expected_ids = [*prefix_ids, *delta_ids]
         if (
             not receipts
             or any(r != expected_ids for r in receipts)
-            or image_token_id in expected_ids
-            or image_token_id in output_token_ids
+            or (image_token_id is not None and image_token_id in expected_ids)
+            or (image_token_id is not None and image_token_id in output_token_ids)
         ):
             return False
-        last_terminal: TokenizedSegment | None = None
-        for node in prefix_nodes:
-            seg = node.value
-            if not (seg.multimodal_prefix_eligible and seg.image_keys is None and seg.expert_layout == expert_layout):
+        if prepared.parent_seq is None:
+            # 首次请求允许成为纯文本前缀；历史已提交但语义失配（改写 tool_call_id/tools）时保守不授资格。
+            if prepared.session_has_nodes:
                 return False
-            if seg.finish_reason is not None:
-                last_terminal = seg
-        if last_terminal is None:
-            return True
-        message_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in messages]
-        return _matches_multimodal_prefix_contract(last_terminal, message_keys, tools)
+        else:
+            if not prepared.prefix_multimodal_eligible:
+                return False
+            if prepared.prefix_expert_layout != expert_layout:
+                return False
+        return True
 
     def _build_worker_request(
         self,
@@ -1140,14 +1438,14 @@ class SessionServer:
         worker_req = {
             **{k: v for k, v in req_body.items() if k not in drop},
             "return_token_ids": True,
-            "return_routed_experts": self.enable_return_routed_experts,
+            "return_routed_experts": getattr(self, "enable_return_routed_experts", False),
             "return_logprob": True,
             "include_stop_str_in_output": True,
             **extra,
         }
         if (
             self.supports_routed_experts_start_len
-            and self.enable_return_routed_experts
+            and getattr(self, "enable_return_routed_experts", False)
             and routed_experts_prefix_len > 0
         ):
             # Full responses are shifted by one dummy row below; start at prefix_len - 1.
@@ -1206,74 +1504,6 @@ class SessionServer:
         if rendered_prompt is not None and rendered_prompt.endswith(last_tok_str):
             return ""
         return last_tok_str
-
-    async def _prepare_multimodal_request(
-        self, session_id: str, req_body: dict, fmt: str, openai_messages: list[dict], openai_tools: Any
-    ) -> dict | None:
-        """Validate native multimodal requests and build a TITO or passthrough
-        worker payload."""
-        try:
-            images = collect_image_data(openai_messages)
-        except ValueError as exc:
-            raise _BadRequestError(str(exc)) from exc
-        if fmt == FMT_ANTHROPIC and _count_anthropic_image_blocks(req_body.get("messages")) != len(images):
-            raise _BadRequestError("Anthropic multimodal training traces require valid non-empty base64 image blocks")
-        if not images:
-            return None
-        if self._reorders_parallel_tool_results:
-            openai_messages = sort_tool_messages(openai_messages)
-            images = collect_image_data(openai_messages)
-        if req_body.get("stream") or req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
-            raise _BadRequestError(
-                "Multimodal training traces require non-stream generation with default image processing"
-            )
-        image_token_id = self.multimodal_trace_image_token_id
-        if image_token_id is not None:
-
-            def _prepare_prefix_lookup() -> tuple[list[str], str | None, list[str]]:
-                transcript, keys = image_trace_metadata(openai_messages)
-                cleaned_transcript = _strip_messages_stop_words(transcript, self._active_stop_words)
-                msg_keys = [
-                    _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in cleaned_transcript
-                ]
-                rendered = self._try_render_multimodal_prompt(
-                    cleaned_transcript, openai_tools, req_body, fmt, add_generation_prompt=True
-                )
-                return keys, rendered, msg_keys
-
-            image_keys, prompt_text, message_keys = await asyncio.to_thread(_prepare_prefix_lookup)
-            if prompt_text:
-                (
-                    matched_text,
-                    prefix_ids,
-                    matched_images,
-                    prefix_expert_ready,
-                    shared_stop_text,
-                ) = await self.store.find_multimodal_text_prefix.remote(
-                    session_id, prompt_text, image_keys, message_keys, openai_tools
-                )
-                if matched_text and prefix_ids:
-
-                    def _build_tito_input_ids() -> list[int] | None:
-                        try:
-                            collapsed = collapse_image_token_spans(prefix_ids, image_token_id, matched_images)
-                        except ValueError:
-                            return None
-                        delta_text = slice_delta_after_prefix(prompt_text, matched_text, shared_stop_text)
-                        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-                        return collapsed + delta_ids
-
-                    input_ids = await asyncio.to_thread(_build_tito_input_ids)
-                    if input_ids and input_ids.count(image_token_id) == len(images):
-                        return self._build_worker_request(
-                            req_body,
-                            fmt=fmt,
-                            routed_experts_prefix_len=len(prefix_ids) if prefix_expert_ready else 0,
-                            input_ids=input_ids,
-                            image_data=images,
-                            messages=[],
-                        )
-        return self._build_worker_request(req_body)
 
     async def _decode_trace_routed_experts(
         self,
@@ -1462,6 +1692,7 @@ class SessionServer:
         orig_req_body: Optional[dict] = None
         trace_enabled = False
         request_is_multimodal: bool | None = None
+        request_state: dict[str, Any] = {}
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
         if not is_generation_endpoint:
@@ -1522,7 +1753,7 @@ class SessionServer:
                             request_data.get("return_routed_experts"), True
                         )
 
-                        request_state: dict[str, Any] = {}
+                        request_state = {}
                         prepare_start = time.perf_counter()
                         request_data = await self.on_request(
                             request_data, fmt, trace_enabled=trace_enabled, request_state=request_state
@@ -1543,6 +1774,11 @@ class SessionServer:
                         ),
                         status=HTTPStatus.BAD_REQUEST,
                     )
+                except SessionRetiredError:
+                    # 已退役/废弃会话在 prepare_turn 读路径即被拦截，统一返回 410。
+                    if lease is not None:
+                        lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started_session_retired")
+                    return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
                 except Exception as exc:
                     message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
                     get_logger().error(message)
@@ -1721,6 +1957,7 @@ class SessionServer:
                         forwarded_input_ids=request_data.get("input_ids"),
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
                         is_multimodal=request_is_multimodal,
+                        prepared=request_state.get("prepared"),
                     )
                     trace_s = time.perf_counter() - trace_start
                 except Exception as exc:
@@ -2201,6 +2438,8 @@ class SessionServerActor:
 
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
         await self._gate().finish_agent_session(session_id, timeout)
+        if self.server is not None:
+            await self.server.store.finalize_session.remote(session_id)
 
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)

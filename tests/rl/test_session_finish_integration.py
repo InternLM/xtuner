@@ -240,7 +240,8 @@ def test_http_commits_different_text_branches_and_exports_observed_trie_paths(cp
             await actor.finish_agent_session.remote("branches", 2)
             traces = await get_store().export_session.remote("branches", ids)
             assert isinstance(traces, list), traces
-            assert [trace["request_ids"] for trace in traces] == [[ids[0], ids[2]], [ids[0], ids[1]]]
+            # P0-a 1 TurnNode = 1 次生成：同 prompt 独立采样 id1 为根兄弟，不再共享 prompt-only ancestor。
+            assert [trace["request_ids"] for trace in traces] == [[ids[0], ids[2]], [ids[1]]]
             assert traces[0]["input_ids"][-1] == 5
             assert 3 in calls[2]["input_ids"]
             assert traces[1]["response_ids"] == [4]
@@ -251,7 +252,7 @@ def test_http_commits_different_text_branches_and_exports_observed_trie_paths(cp
     asyncio.run(scenario())
 
 
-def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample(cpu_ray_and_tokenizer):
+def test_http_same_full_text_writes_coexist_as_independent_siblings(cpu_ray_and_tokenizer):
     async def scenario():
         calls = []
 
@@ -286,13 +287,14 @@ def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample
             assert first.status == 200, await first.text()
             rid = (await first.json())["id"]
             second = await client.post(url + "/sessions/conflict/v1/chat/completions", json=body)
-            assert second.status == 500
-            assert "Conflicting trace write" in await second.text()
+            assert second.status == 200, await second.text()
+            rid2 = (await second.json())["id"]
             await actor.finish_agent_session.remote("conflict", 2)
-            traces = await get_store().export_session.remote("conflict", [rid])
-            assert len(traces) == 1
-            assert traces[0]["response_ids"] == [3]
-            assert len(calls) == 2  # A conflict never replays generation.
+            traces = await get_store().export_session.remote("conflict", [rid, rid2])
+            assert len(traces) == 2
+            assert [trace["request_ids"] for trace in traces] == [[rid], [rid2]]
+            assert [trace["response_ids"] for trace in traces] == [[3], [4]]
+            assert len(calls) == 2
             await get_store().release_sessions.remote(["conflict"])
 
     asyncio.run(scenario())
@@ -331,19 +333,19 @@ def test_http_empty_response_keeps_real_input_and_no_supervised_tokens(cpu_ray_a
             response = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
             assert response.status == 200, await response.text()
             rid = (await response.json())["id"]
-            # Only one request's adjacent equal boundaries are folded. A new
-            # independent sample at the same text still has baseline rejection.
+            # Independent sample at the same full text becomes a sibling empty turn.
             repeated = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
-            assert repeated.status == 500
-            assert "Conflicting trace write" in await repeated.text()
+            assert repeated.status == 200, await repeated.text()
+            rid2 = (await repeated.json())["id"]
             await actor.finish_agent_session.remote("empty-turn", 2)
-            traces = await get_store().export_session.remote("empty-turn", [rid])
-            assert len(traces) == 1
-            assert traces[0]["input_ids"] == calls[0]["input_ids"]
-            assert traces[0]["prompt_ids"] == calls[0]["input_ids"]
-            assert traces[0]["response_ids"] == traces[0]["response_model_steps"] == []
-            assert all(label == -100 for label in traces[0]["labels"])
-            assert traces[0]["request_ids"] == [rid]
+            traces = await get_store().export_session.remote("empty-turn", [rid, rid2])
+            assert len(traces) == 2
+            assert [trace["request_ids"] for trace in traces] == [[rid], [rid2]]
+            for trace, call in zip(traces, calls):
+                assert trace["input_ids"] == call["input_ids"]
+                assert trace["prompt_ids"] == call["input_ids"]
+                assert trace["response_ids"] == trace["response_model_steps"] == []
+                assert all(label == -100 for label in trace["labels"])
             assert len(calls) == 2
             await get_store().release_sessions.remote(["empty-turn"])
 

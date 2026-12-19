@@ -15,6 +15,7 @@ import ray
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
+from xtuner.v1.rl.rollout.session_forest import TurnNode
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment, Trie
 
 
@@ -151,12 +152,43 @@ class TestTurnProvenanceExport(unittest.TestCase):
         finally:
             ray.kill(store)
 
-    def test_another_request_cannot_overwrite_a_committed_node(self):
+    def test_independent_requests_coexist_as_siblings_and_duplicate_request_id_is_rejected(self):
         store = RolloutTraceStore.remote()
         try:
-            ray.get(store.insert.remote("s0", "P", _segment([1], labels=[-100], request_id="r0")))
-            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
-                ray.get(store.insert.remote("s0", "P", _segment([9], labels=[9], request_id="r1")))
+            def node(request_id: str, tokens: tuple[int, ...], step: int) -> TurnNode:
+                return TurnNode.build_unsequenced(
+                    request_id=request_id,
+                    parent_seq=None,
+                    model_step=step,
+                    prompt_delta_ids=(1,),
+                    completion_ids=tokens,
+                    completion_logprobs=tuple([-0.25] * len(tokens)),
+                    expert_ref=None,
+                    expert_layout=None,
+                    routed_experts_shared=True,
+                    delta_messages=(
+                        {"role": "user", "content": "task"},
+                        {"role": "assistant", "content": "same"},
+                    ),
+                    tools=None,
+                    template_args={},
+                    media_keys=(),
+                    media_data=(),
+                    finish_reason="stop",
+                    tool_call_count=0,
+                    shared_stop_text="",
+                    committed_at=0.0,
+                )
+
+            first_seq = ray.get(store.commit_turn.remote("s0", node("r0", (11,), 0)))
+            second_seq = ray.get(store.commit_turn.remote("s0", node("r1", (21,), 1)))
+            self.assertEqual((first_seq, second_seq), (0, 1))
+            traces = ray.get(store.export_session.remote("s0", ["r0", "r1"]))
+            self.assertEqual([trace["request_ids"] for trace in traces], [["r0"], ["r1"]])
+            self.assertEqual([trace["response_ids"] for trace in traces], [[11], [21]])
+            with self.assertRaisesRegex(ValueError, "Duplicate request_id"):
+                ray.get(store.commit_turn.remote("s0", node("r0", (31,), 2)))
+            self.assertEqual(len(ray.get(store.export_session.remote("s0", ["r0", "r1"]))), 2)
         finally:
             ray.kill(store)
 

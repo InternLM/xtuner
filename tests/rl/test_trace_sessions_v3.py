@@ -4,7 +4,7 @@
 
 - 基础 Trie 写入、provenance 校验、分支去重与回滚：
   - test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal
-  - test_repeated_full_text_is_rejected_without_overwriting_the_original
+  - test_repeated_full_text_keeps_sibling_samples_and_rejects_duplicate_request
   - test_committed_errors_propagate_instead_of_becoming_incomplete_samples
   - test_export_requires_real_routes_only_when_requested
   - test_branch_export_claims_shared_ancestor_loss_once_and_trims_unobserved_leaf
@@ -33,6 +33,7 @@ import pytest
 import ray
 from mini_agent import Failure
 
+from xtuner.v1.rl.rollout.session_forest import TurnNode
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
 
 
@@ -141,20 +142,44 @@ def test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal(s
     assert [value.tolist() for value in ray.get(experts)] == [[0], [1], [2], [3]]
 
 
-def test_repeated_full_text_is_rejected_without_overwriting_the_original(store):
-    messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "same"}]
-    write_turn(
-        store, "s", "", [segment("P", [11], "first", 0), segment("A", [21], "first", 0, assistant=True)], messages
+def _turn_node(*, request_id: str, model_step: int, completion_ids: tuple[int, ...] = (21,)) -> TurnNode:
+    messages = ({"role": "user", "content": "task"}, {"role": "assistant", "content": "same"})
+    return TurnNode.build_unsequenced(
+        request_id=request_id,
+        parent_seq=None,
+        model_step=model_step,
+        prompt_delta_ids=(11,),
+        completion_ids=completion_ids,
+        completion_logprobs=tuple([-0.25] * len(completion_ids)),
+        expert_ref=None,
+        expert_layout=None,
+        routed_experts_shared=True,
+        delta_messages=messages,
+        tools=None,
+        template_args={},
+        media_keys=(),
+        media_data=(),
+        finish_reason="stop",
+        tool_call_count=0,
+        shared_stop_text="",
+        committed_at=0.0,
+        legacy_prompt_key="PA",
     )
-    with pytest.raises(ValueError, match="Conflicting trace write.*first.*second"):
-        write_turn(store, "s", "P", [segment("A", [51], "second", 1, assistant=True)], messages)
-    original = ray.get(store.export_training_trace.remote("s", "PA", expected_request_ids=["first"]))
-    assert original["response_ids"] == [21]
-    assert original["response_model_steps"] == [0]
-    assert ray.get(store.export_partial_training_trace.remote("s"))["response_ids"] == [21]
-    assert len(ray.get(store.export_session.remote("s", ["first"]))) == 1
-    missing = ray.get(store.export_session.remote("s", ["first", "second"]))
-    assert isinstance(missing, Failure) and missing.code == "TRACE_INCOMPLETE"
+
+
+def test_repeated_full_text_keeps_sibling_samples_and_rejects_duplicate_request(store):
+    first_seq = ray.get(store.commit_turn.remote("s", _turn_node(request_id="first", model_step=0, completion_ids=(21,))))
+    second_seq = ray.get(
+        store.commit_turn.remote("s", _turn_node(request_id="second", model_step=1, completion_ids=(51,)))
+    )
+    assert (first_seq, second_seq) == (0, 1)
+    traces = ray.get(store.export_session.remote("s", ["first", "second"]))
+    assert [trace["request_ids"] for trace in traces] == [["first"], ["second"]]
+    assert [trace["response_ids"] for trace in traces] == [[21], [51]]
+    assert [trace["response_model_steps"] for trace in traces] == [[0], [1]]
+    with pytest.raises(ValueError, match="Duplicate request_id"):
+        ray.get(store.commit_turn.remote("s", _turn_node(request_id="first", model_step=2, completion_ids=(61,))))
+    assert len(ray.get(store.export_session.remote("s", ["first", "second"]))) == 2
 
 
 @pytest.mark.parametrize(

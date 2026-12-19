@@ -13,8 +13,24 @@ from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.rl.rollout import session_server as session_server_module
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
+from xtuner.v1.rl.rollout.session_forest import TurnNode, unpack_token_ids
 from xtuner.v1.rl.rollout.session_server import SessionServer
-from xtuner.v1.rl.rollout.trace_store import Trie
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+
+class _StoreProxy:
+    """In-process async `.remote` adapter over a real RolloutTraceStore."""
+
+    def __init__(self, impl):
+        self._impl = impl
+
+    def __getattr__(self, name: str):
+        fn = getattr(self._impl, name)
+
+        async def _remote(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        return SimpleNamespace(remote=_remote)
 
 
 class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
@@ -25,7 +41,7 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         server.tokenizer.encode.return_value = [11, 12, 13]
         server.stop_word = "<eos>"
         server.enable_return_routed_experts = True
-        server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        server.store = _StoreProxy(RolloutTraceStore.__ray_metadata__.modified_class())
         request = {
             "model": "test-model",
             "session_id": "tools-session",
@@ -58,7 +74,7 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
             server.tokenizer.encode.return_value = [11, 12]
             server.stop_word = "<eos>"
             server.enable_return_routed_experts = enabled
-            server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+            server.store = _StoreProxy(RolloutTraceStore.__ray_metadata__.modified_class())
             for trace_enabled in (True, False):
                 with self.subTest(enabled=enabled, trace_enabled=trace_enabled):
                     forwarded = await server.on_request(
@@ -461,19 +477,12 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
             ("Bash", ['{"command": "printf \\', '"你好']),
         ):
             with self.subTest(name=name):
-                trie = Trie()
+                store = RolloutTraceStore.__ray_metadata__.modified_class()
                 server = SessionServer.__new__(SessionServer)
                 server.tokenizer = tokenizer
                 server.stop_word = "<eos>"
                 server.enable_return_routed_experts = False
-                server.store = SimpleNamespace(
-                    search=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, **kwargs: trie.search(key, **kwargs))
-                    ),
-                    insert=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, value: trie.insert(key, value))
-                    ),
-                )
+                server.store = _StoreProxy(store)
                 response = SessionServer._parse_anthropic_stream(self._events(parts, name))
                 await server.on_response(response, session_server_module.FMT_ANTHROPIC, request)
 
@@ -499,29 +508,34 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                     add_generation_prompt=False,
                     tokenize=False,
                 ).rstrip()
-                matched, nodes = trie.search(lookup_key, filter_none=True)
-                self.assertEqual(matched, lookup_key)
-                segment = nodes[-1].value
-                self.assertEqual(segment.token_ids, [10, 11])
-                self.assertEqual(segment.labels, [10, 11])
-                self.assertEqual(segment.logprobs, [-0.25, -0.25])
+                [node] = store.forests[request["session_id"]].nodes.values()
+                self.assertEqual(node.legacy_prompt_key, lookup_key)
+                self.assertEqual(list(node.completion_ids), [10, 11])
+                self.assertEqual(list(node.completion_logprobs), [-0.25, -0.25])
                 self.assertEqual(recorded_messages, original)
+                matched = store.prepare_turn(
+                    request["session_id"],
+                    messages=recorded_messages,
+                    tools=request.get("tools"),
+                    template_args={},
+                )
+                self.assertEqual(matched.parent_seq, node.seq)
+                self.assertEqual(unpack_token_ids(matched.token_ids_bytes)[-2:], [10, 11])
 
                 # Matching must not collapse a genuinely different malformed call.
                 recorded_messages[-1]["tool_calls"][0]["function"]["arguments"] += "different"
-                different_key = tokenizer.apply_chat_template(
-                    canonicalize_messages_for_chat_template(recorded_messages),
-                    add_generation_prompt=False,
-                    tokenize=False,
-                ).rstrip()
-                self.assertNotEqual(trie.search(different_key, filter_none=True)[0], different_key)
+                different = store.prepare_turn(
+                    request["session_id"],
+                    messages=recorded_messages,
+                    tools=request.get("tools"),
+                    template_args={},
+                )
+                self.assertIsNone(different.parent_seq)
 
 
 class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
     async def test_incremental_trace_nodes_equal_full_transport(self):
         import numpy as np
-
-        from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
 
         async def run(incremental, leased):
             server = SessionServer.__new__(SessionServer)
@@ -529,19 +543,40 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             server.supports_routed_experts_start_len = incremental
             server.stop_word = "<eos>"
             server.tokenizer = Mock()
-            server.tokenizer.apply_chat_template.side_effect = lambda *args, **kw: (
-                "prefixdelta" if kw["add_generation_prompt"] else "prefixdeltaresponse<eos>"
+            server.tokenizer.apply_chat_template.side_effect = lambda messages, *args, **kw: (
+                "prefixdelta"
+                if kw.get("add_generation_prompt")
+                else (
+                    "prefixdeltaresponse<eos>"
+                    if messages and messages[-1].get("role") == "assistant"
+                    else "prefix"
+                )
             )
             server.tokenizer.encode.return_value = [14, 15]
-            node = SimpleNamespace(value=TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key="old-ref"))
-            inserted = []
-
-            async def insert(*args, **kwargs):
-                inserted.append(kwargs["value"])
-
-            server.store = SimpleNamespace(
-                search=SimpleNamespace(remote=AsyncMock(return_value=("prefix", [node]))),
-                insert=SimpleNamespace(remote=insert),
+            store = RolloutTraceStore.__ray_metadata__.modified_class()
+            server.store = _StoreProxy(store)
+            root_seq = store.commit_turn(
+                "session",
+                TurnNode.build_unsequenced(
+                    request_id=None,
+                    parent_seq=None,
+                    model_step=None,
+                    prompt_delta_ids=(11, 12, 13),
+                    completion_ids=(),
+                    completion_logprobs=(),
+                    expert_ref="old-ref",
+                    expert_layout=None,
+                    routed_experts_shared=False,
+                    delta_messages=({"role": "user", "content": "hello"},),
+                    tools=None,
+                    template_args={},
+                    media_keys=(),
+                    media_data=(),
+                    finish_reason="stop",
+                    tool_call_count=0,
+                    shared_stop_text="",
+                    committed_at=0.0,
+                ),
             )
             request = {
                 "session_id": "session",
@@ -572,33 +607,67 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                     routed_experts_start_len=start,
                     lease=SimpleNamespace(request_id="request-1", model_step=3) if leased else None,
                 )
-            return inserted
+            child = store.forests["session"].nodes[root_seq + 1]
+            return child
 
         for leased in (False, True):
             with self.subTest(leased=leased):
                 legacy, incremental = await run(False, leased), await run(True, leased)
-                self.assertEqual(len(incremental), 2)
-                for left, right in zip(legacy, incremental):
-                    self.assertEqual(left.token_ids, right.token_ids)
-                    np.testing.assert_array_equal(left.expert_key, right.expert_key)
-                    self.assertEqual(right.request_id, "request-1" if leased else None)
-                    self.assertEqual(right.model_step, 3 if leased else None)
-                    self.assertEqual(right.routed_experts_shared, leased)
+                self.assertEqual(legacy.parent_seq, 0)
+                self.assertEqual(incremental.parent_seq, 0)
+                self.assertEqual(legacy.prompt_delta_ids, incremental.prompt_delta_ids)
+                self.assertEqual(legacy.completion_ids, incremental.completion_ids)
+                np.testing.assert_array_equal(legacy.expert_ref, incremental.expert_ref)
+                self.assertEqual(incremental.request_id, "request-1" if leased else None)
+                self.assertEqual(incremental.model_step, 3 if leased else None)
+                self.assertEqual(incremental.routed_experts_shared, leased)
 
     async def test_crop_requires_complete_trace_and_verified_backend(self):
-        from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
-
         for capability, expert in [(False, "ref"), (True, None)]:
             server = SessionServer.__new__(SessionServer)
             server.enable_return_routed_experts = True
             server.supports_routed_experts_start_len = capability
             server.stop_word = "<eos>"
             server.tokenizer = Mock()
-            server.tokenizer.apply_chat_template.return_value = "prefixdelta"
+            server.tokenizer.apply_chat_template.side_effect = lambda messages, *args, **kw: (
+                "prefixdelta"
+                if kw.get("add_generation_prompt")
+                else (
+                    "prefixdelta"
+                    if messages and messages[-1].get("role") == "assistant"
+                    else "prefix"
+                )
+            )
             server.tokenizer.encode.return_value = [14]
-            node = SimpleNamespace(value=TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key=expert))
-            server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("prefix", [node]))))
-            payload = await server.on_request({"session_id": "s", "messages": []}, session_server_module.FMT_OPENAI)
+            store = RolloutTraceStore.__ray_metadata__.modified_class()
+            server.store = _StoreProxy(store)
+            store.commit_turn(
+                "s",
+                TurnNode.build_unsequenced(
+                    request_id=None,
+                    parent_seq=None,
+                    model_step=None,
+                    prompt_delta_ids=(11, 12, 13),
+                    completion_ids=(),
+                    completion_logprobs=(),
+                    expert_ref=expert,
+                    expert_layout=None,
+                    routed_experts_shared=False,
+                    delta_messages=({"role": "user", "content": "hello"},),
+                    tools=None,
+                    template_args={},
+                    media_keys=(),
+                    media_data=(),
+                    finish_reason="stop",
+                    tool_call_count=0,
+                    shared_stop_text="",
+                    committed_at=0.0,
+                ),
+            )
+            payload = await server.on_request(
+                {"session_id": "s", "messages": [{"role": "user", "content": "hello"}]},
+                session_server_module.FMT_OPENAI,
+            )
             self.assertNotIn("routed_experts_start_len", payload)
 
 
@@ -693,19 +762,12 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
         ]
         for case_name, backend_msg, exported_msg, finish_reason in cases:
             with self.subTest(case=case_name):
-                trie = Trie()
+                store = RolloutTraceStore.__ray_metadata__.modified_class()
                 server = SessionServer.__new__(SessionServer)
                 server.tokenizer = tokenizer
                 server.stop_word = "<eos>"
                 server.enable_return_routed_experts = False
-                server.store = SimpleNamespace(
-                    search=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, **kwargs: trie.search(key, **kwargs))
-                    ),
-                    insert=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, value: trie.insert(key, value))
-                    ),
-                )
+                server.store = _StoreProxy(store)
                 user_msg = {"role": "user", "content": "Solve the task"}
                 request = {"model": "glm-5", "session_id": f"session-{case_name}", "messages": [user_msg]}
                 response = {
@@ -723,10 +785,9 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
 
                 # Never mutate the backend response returned to the agent/client.
                 self.assertEqual(response, original_response)
-                stored_keys = trie.keys()
-                self.assertTrue(stored_keys)
-                for key in stored_keys:
-                    self.assertNotIn("None", key)
+                [node] = store.forests[request["session_id"]].nodes.values()
+                self.assertIsNotNone(node.legacy_prompt_key)
+                self.assertNotIn("None", node.legacy_prompt_key)
 
                 recorded_messages = [user_msg, copy.deepcopy(exported_msg)]
                 original_recorded = copy.deepcopy(recorded_messages)
@@ -739,12 +800,16 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
                 ).rstrip()
                 self.assertNotIn("None", lookup_key)
                 self.assertEqual(recorded_messages, original_recorded)
-
-                matched, nodes = trie.search(lookup_key, filter_none=True)
-                self.assertEqual(matched, lookup_key)
-                self.assertEqual(nodes[-1].value.token_ids, [10, 11])
-                self.assertEqual(nodes[-1].value.labels, [10, 11])
-                self.assertEqual(nodes[-1].value.logprobs, [-0.1, -0.2])
+                self.assertEqual(node.legacy_prompt_key, lookup_key)
+                self.assertEqual(list(node.completion_ids), [10, 11])
+                self.assertEqual(list(node.completion_logprobs), [-0.1, -0.2])
+                matched = store.prepare_turn(
+                    request["session_id"],
+                    messages=recorded_messages,
+                    tools=request.get("tools"),
+                    template_args={},
+                )
+                self.assertEqual(matched.parent_seq, node.seq)
 
                 # Follow-up turns echoing content=None, omitted content, or content="" must all
                 # reuse the prefix without mutating the request or injecting "None".
