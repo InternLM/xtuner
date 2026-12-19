@@ -126,11 +126,20 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
     def _forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         seq_ctx: SequenceContext,
+        mudd_streams: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if not self.use_mhc:
-            return super()._forward(hidden_states, position_embeddings=position_embeddings, seq_ctx=seq_ctx)
+            return super()._forward(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                seq_ctx=seq_ctx,
+                mudd_streams=mudd_streams,
+            )
+        if mudd_streams is not None:
+            raise NotImplementedError("MUDD does not support Glm53DenseDecoderLayer mHC")
+        assert position_embeddings is not None
         assert self.mhc_cfg is not None
 
         # ---- attention site: hidden_states is [B, S, hc_mult, hidden_size]

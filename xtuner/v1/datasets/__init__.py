@@ -1,5 +1,12 @@
 from .build import build_dataloader, build_datasets
-from .collator import fake_collator, intern_s1_vl_sft_collator, qwen3_vl_sft_collator, sft_llm_collator
+from .collator import (
+    conceptlm_pretrain_collator,
+    fake_collator,
+    intern_s1_vl_sft_collator,
+    qwen3_vl_sft_collator,
+    sft_llm_collator,
+    single_sequence_sft_llm_collator,
+)
 from .config import (
     BaseTokenizeFnConfig,
     DataloaderConfig,
@@ -10,6 +17,7 @@ from .config import (
 )
 from .ftdp import FTDPTokenizeFnConfig, FtdpTokenizeFunction
 from .jsonl import JsonlDataset
+from .megatron_indexed import MegatronIndexedDataset
 from .mllm_tokenize_fn import (
     Glm53VLTokenizeFnConfig,
     Glm53VLTokenizeFunction,
@@ -18,6 +26,7 @@ from .mllm_tokenize_fn import (
     Qwen3VLTokenizeFnConfig,
     Qwen3VLTokenizeFunction,
 )
+from .ncp_packed import NCPPackedDataset, ncp_packed_collator
 from .packing import ExpandSoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
 from .preset_pack import PresetPackDataset
 from .preset_sampler import PresetSampler
@@ -41,6 +50,9 @@ __all__ = [
     "PresetPackDataset",
     "PresetSampler",
     "JsonlDataset",
+    "MegatronIndexedDataset",
+    "NCPPackedDataset",
+    "ncp_packed_collator",
     "CachableTokenizeFunction",
     "calculate_file_sha256",
     "calculate_xxhash",
@@ -58,6 +70,8 @@ __all__ = [
     "build_datasets",
     "build_dataloader",
     "sft_llm_collator",
+    "single_sequence_sft_llm_collator",
+    "conceptlm_pretrain_collator",
     "fake_collator",
     "intern_s1_vl_sft_collator",
     "qwen3_vl_sft_collator",

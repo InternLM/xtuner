@@ -88,12 +88,13 @@ def _get_muon_lr_ratio(
     fan_out: int,
     fan_in: int,
     adjust_lr: Literal["rms_norm", "spectral_norm", "none"],
+    extra_scale_factor: float = 0.2,
 ) -> float:
     if adjust_lr == "none":
         return 1.0
     if adjust_lr == "spectral_norm":
         return math.sqrt(fan_out / fan_in)
-    return 0.2 * math.sqrt(max(fan_out, fan_in))
+    return extra_scale_factor * math.sqrt(max(fan_out, fan_in))
 
 
 def _muon_matrix_shape(
@@ -400,14 +401,19 @@ class Muon(Optimizer):
         epsilon: float = 1e-8,
         nesterov: bool = False,
         adjust_lr: Literal["rms_norm", "spectral_norm", "none"] = "rms_norm",
+        extra_scale_factor: float = 0.2,
         flatten: bool = False,
         use_triton: bool = False,
         newton_schulz_func: Callable | None = None,
         enable_all2all: bool = True,
         remainder_strategy: Literal["agrs", "pad_all2all", "ragged_all_to_all"] = "pad_all2all",
         muon_split_sizes: dict[Tensor, tuple[int, ...]] | None = None,
+        pre_orthogonalize_fn: Callable | None = None,
+        optim_state_dtype: torch.dtype | None = None,
         swap_optimizer: bool = False,
     ):
+        if optim_state_dtype is not None and not isinstance(optim_state_dtype, torch.dtype):
+            raise ValueError("optim_state_dtype must be a torch.dtype or None")
         # Check hyperparameters
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -443,6 +449,9 @@ class Muon(Optimizer):
         super().__init__(params, defaults)
         # Keep fresh state empty so DCP can initialize it through its zero-gradient step.
         self._enable_all2all = enable_all2all
+        self._extra_scale_factor = extra_scale_factor
+        self._pre_orthogonalize_fn = pre_orthogonalize_fn
+        self._optim_state_dtype = optim_state_dtype
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
         self._swap_optimizer = swap_optimizer
@@ -555,14 +564,24 @@ class Muon(Optimizer):
 
         return loss
 
+    def initialize_state_for_checkpoint(self) -> None:
+        """Materialize optimizer state for checkpointing without stepping."""
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.requires_grad:
+                    state = self._get_or_initialize_state(param, group["algorithm"])
+                    if group["algorithm"] == "muon" and "lr_ratio" not in state:
+                        state["lr_ratio"] = self._param_lr_ratio(param, group)
+
     def _get_or_initialize_state(self, param: Tensor, algo: str) -> dict:
         """Get optimizer state for the given parameter tensor, or lazy-
         initialize it if it doesn't exist."""
         state = self.state[param]
         if "momentum" not in state:
-            state["momentum"] = torch.zeros_like(param)
+            dtype = self._optim_state_dtype or param.dtype
+            state["momentum"] = torch.zeros_like(param, dtype=dtype)
             if algo == "adamw":
-                state["variance"] = torch.zeros_like(param)
+                state["variance"] = torch.zeros_like(param, dtype=dtype)
             if self._swap_optimizer:
                 state["momentum"] = _to_pinned_host(state["momentum"])
                 if algo == "adamw":
@@ -880,7 +899,7 @@ class Muon(Optimizer):
             flatten=group["flatten"],
             num_experts=group.get("num_experts", 1),
         )
-        return _get_muon_lr_ratio(matrix_shape[-2], matrix_shape[-1], group["adjust_lr"])
+        return _get_muon_lr_ratio(matrix_shape[-2], matrix_shape[-1], group["adjust_lr"], self._extra_scale_factor)
 
     def _build_muon_task(
         self,
@@ -930,6 +949,7 @@ class Muon(Optimizer):
                 newton_schulz_func=self._newton_schulz_func,
                 split_sizes=split_sizes,
                 adjust_lr=group["adjust_lr"],
+                extra_scale_factor=self._extra_scale_factor,
             )
 
         # Step 4: re-route a remainder (or all-to-all-disabled) batch away from all_to_all,
@@ -967,6 +987,7 @@ class Muon(Optimizer):
                 process_group=plan.comm_pg,
                 num_experts=plan.num_experts,
                 global_shard_dim_size=global_shard_dim_size,
+                pre_orthogonalize_fn=self._pre_orthogonalize_fn,
                 M_host=host_momentums,
             )
         )
@@ -1008,8 +1029,9 @@ class Muon(Optimizer):
 
             step = group["step"]  # Keep as int
 
+            update_fn = adamw_update_foreach_async if group.get("adamw_foreach", True) else adamw_update_serial_async
             yield AsyncTask(
-                adamw_update_foreach_async(
+                update_fn(
                     X=local_params,
                     G=maybe_to_local(gradients),
                     M=momentums,
@@ -1044,6 +1066,7 @@ def muon_update_batch_async(
     num_experts: int = 1,  # Number of experts for MoE models
     batch_size: int | None = None,  # If set, pad X/G/M to this size with zeros
     global_shard_dim_size: int | None = None,  # FSDP-visible shard dim; required for "agrs"/"all_to_all"
+    pre_orthogonalize_fn: Callable | None = None,
     M_host: list[Tensor] | None = None,  # Authoritative pinned host momentum when swapping
 ) -> Generator[None, None, None]:
     """Batched version of Muon update.
@@ -1075,7 +1098,8 @@ def muon_update_batch_async(
         assert len(X) == world_size
 
     # Update momentum and compute the inputs for orthogonalization
-    U = muon_update_pre_orthogonalize(
+    prepare_update = muon_update_pre_orthogonalize if pre_orthogonalize_fn is None else pre_orthogonalize_fn
+    U = prepare_update(
         G=maybe_to_local(G),
         M=maybe_to_local(M),
         momentum=momentum,
@@ -1688,6 +1712,30 @@ def adamw_update_foreach_async(
     yield
 
 
+def adamw_update_serial_async(
+    X: list[Tensor],
+    G: list[Tensor],
+    M: list[Tensor],
+    V: list[Tensor],
+    lr: Tensor,
+    beta1: Tensor,
+    beta2: Tensor,
+    weight_decay: Tensor,
+    step: int,
+    epsilon: float,
+    M_host: list[Tensor] | None = None,
+    V_host: list[Tensor] | None = None,
+) -> Generator[None, None, None]:
+    """Run AdamW fallback updates one parameter at a time to bound
+    temporaries."""
+    for param, grad, momentum, variance in zip(X, G, M, V):
+        adamw_update(param, grad, momentum, variance, lr, beta1, beta2, weight_decay, step, epsilon)
+    if M_host is not None and V_host is not None:
+        for host, updated in zip(M_host + V_host, M + V):
+            host.copy_(updated, non_blocking=True)
+    yield
+
+
 def muon_update_pre_orthogonalize(
     G: list[Tensor],
     M: list[Tensor],
@@ -1763,6 +1811,7 @@ def _muonsplit_newton_schulz(
     newton_schulz_func: Callable,
     split_sizes: tuple[int, ...],
     adjust_lr: Literal["rms_norm", "spectral_norm", "none"],
+    extra_scale_factor: float = 0.2,
 ) -> Tensor:
     """Orthogonalize and scale unequal logical row blocks independently.
 
@@ -1786,7 +1835,7 @@ def _muonsplit_newton_schulz(
     for size, indexed_chunks in chunks_by_size.items():
         batch = torch.stack([chunk for _, chunk in indexed_chunks], dim=0)
         batch = newton_schulz_func(batch, epsilon=epsilon)
-        lr_ratio = _get_muon_lr_ratio(size, X.size(-1), adjust_lr)
+        lr_ratio = _get_muon_lr_ratio(size, X.size(-1), adjust_lr, extra_scale_factor)
         if lr_ratio != 1.0:
             batch.mul_(lr_ratio)
         for (index, _), result in zip(indexed_chunks, batch.unbind(0)):

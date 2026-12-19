@@ -1,14 +1,39 @@
 from typing import Any
 
 import torch
+import torch.distributed as torch_dist
 from mmengine.dist import dist
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.nn.functional import all_reduce
 
 from xtuner.v1.data_proto.utils import pad_to_multiple_of, split_for_sequence_parallel
 from xtuner.v1.utils.device import get_device
 
 
 DEVICE = get_device()
+
+
+def global_token_loss_weight(loss_weight: torch.Tensor, valid_tokens: torch.Tensor) -> torch.Tensor:
+    """Recover the CE weight of one valid token after global batch
+    calibration."""
+    if loss_weight.shape != valid_tokens.shape:
+        raise ValueError("LM loss weights must match the token validity mask")
+    return loss_weight.masked_select(valid_tokens).sum() / valid_tokens.sum().clamp_min(1)
+
+
+def reduce_weighted_concept_loss(
+    numerator: torch.Tensor, *, chunk_size: int, loss_weight: float, token_weight: torch.Tensor
+) -> torch.Tensor:
+    """Match CE's global token denominator and differentiable rank reduction.
+
+    CE has already calibrated ``token_weight`` across all ranks and accumulation
+    microbatches. The reduction must remain in the autograd graph so FSDP's
+    averaged parameter gradients have the same scale as the LM-head gradients.
+    """
+    loss = numerator * (chunk_size * loss_weight * token_weight)
+    if torch_dist.is_initialized():
+        loss = all_reduce(loss, op=torch_dist.ReduceOp.SUM, group=torch_dist.group.WORLD)
+    return loss
 
 
 def sp_split(

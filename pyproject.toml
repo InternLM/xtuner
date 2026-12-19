@@ -81,6 +81,12 @@ video = [
   "decord",
   "av",
 ]
+ncp = [
+  "flash-linear-attention==0.5.2",
+  "tilelang==0.1.11",
+  "transformers==5.17.0",
+  "causal-conv1d>=1.4.0",
+]
 all = [
   "jsonlines",
   "decord",

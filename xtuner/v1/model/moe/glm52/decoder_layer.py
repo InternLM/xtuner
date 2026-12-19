@@ -39,10 +39,13 @@ class GLM52DenseDecoderLayer(DenseDecoderLayer):
         self,
         hidden_states: torch.Tensor | list[torch.Tensor],
         *,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]] | None,
         seq_ctx: SequenceContext | list[SequenceContext],
+        mudd_streams: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         dsa_topk_ids: torch.Tensor | list[torch.Tensor] | None = None,
     ) -> GLM52DenseDecoderLayerOutput | GLM52DenseDecoderLayerMicroBatchOutput:
+        if mudd_streams is not None:
+            raise NotImplementedError("MUDD does not support GLM52DenseDecoderLayer")
         if not isinstance(hidden_states, list):
             assert isinstance(position_embeddings, tuple) and len(position_embeddings) == 2
             assert isinstance(seq_ctx, SequenceContext)
