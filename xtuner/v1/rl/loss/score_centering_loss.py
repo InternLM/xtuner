@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Score centering for training-inference mismatch (Marek & Ryabinin, arXiv:2609.20807).
+"""Score centering for training-inference mismatch (Marek & Ryabinin,
+arXiv:2609.20807).
 
 With sampler distribution ``q``, current policy ``p``, sampled token ``y`` and a token-level weight ``f(r)`` of the
 ratio ``r = p / q``, the centered REINFORCE gradient of one token is
@@ -57,6 +58,12 @@ _MEAN_METRICS = {
     "sc_rollout_kl3": "reduced_sc_rollout_kl3_sum",
     "sc_rollout_abs_logprob_diff": "reduced_sc_rollout_abs_logprob_diff_sum",
 }
+# Emitted only when the loss measures the ratio itself because no old-policy forward pass ran.
+_SELF_MEASURED_MEAN_METRICS = {
+    "sc_train_logp": "reduced_sc_train_logp_sum",
+    "sc_rollout_logp": "reduced_sc_rollout_logp_sum",
+    "sc_rollout_kl": "reduced_sc_rollout_kl_sum",
+}
 
 
 class ScoreCenteringLossConfig(BaseRLLossConfig):
@@ -70,6 +77,13 @@ class ScoreCenteringLossConfig(BaseRLLossConfig):
     exactly the recorded distribution: fixed temperature, no top-p/top-k/min-p truncation, no penalties, no
     constrained or speculative decoding. The trainer cannot check this; the data producer must guarantee it.
 
+    ``skip_unused_old_logprobs=True`` with ``use_kl_loss=False`` skips the old-policy forward pass. The loss then
+    measures the training/sampler ratio from its own log probabilities: it calls ``rollout_is.record_ratio`` and
+    reports ``sc_train_logp``, ``sc_rollout_logp`` and ``sc_rollout_kl``, the token means of the training log
+    probability, the sampler log probability and ``rollout - train``, in place of ``entropy/train``,
+    ``entropy/rollout`` and ``mismatch_kl``. The other ``mismatch/*`` metrics are per-pack means of that pass and
+    are not produced.
+
     Args:
         policy_loss_cfg (dict[str, Any]): Unused by this loss and must stay empty. Defaults to ``{}``.
         weight (Literal["none", "tis", "mis"]): Token-level weight ``f(r)`` of ``r = p / q``. ``"none"`` is 1,
@@ -78,7 +92,8 @@ class ScoreCenteringLossConfig(BaseRLLossConfig):
         weight_bounds (tuple[float, float]): ``(upper, lower)`` bounds of ``weight``, following the
             ``RolloutImportanceSampling`` convention; ``"tis"`` uses ``upper`` only. Defaults to ``(2.0, 0.0)``.
         tail_eps (float): Floor of the head-complement masses in the tail ratio ``rho``. Defaults to ``1e-6``.
-        use_kl_loss (bool): Whether to add the KL penalty to a reference model. Defaults to False.
+        use_kl_loss (bool): Whether to add the KL penalty to a reference model. Keeps the old-policy forward pass
+            when ``skip_unused_old_logprobs`` is set. Defaults to False.
         kl_loss_coef (float): Coefficient of the KL penalty. Defaults to 0.001.
         kl_loss_type (Literal["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"] | None): KL estimator.
             Defaults to None.
@@ -124,6 +139,11 @@ class ScoreCenteringLossConfig(BaseRLLossConfig):
         return self
 
     @property
+    def requires_old_logprobs(self) -> bool:
+        """Whether an old-policy forward pass is required before updates."""
+        return not self.skip_unused_old_logprobs or self.use_kl_loss
+
+    @property
     def loss_ctx_cls(self) -> type["ScoreCenteringLossContext"]:
         return ScoreCenteringLossContext
 
@@ -154,8 +174,13 @@ class ScoreCenteringLossConfig(BaseRLLossConfig):
         if "reduced_sc_valid_count" not in extra_info_dict:
             return extra_info_dict
 
+        mean_metrics = dict(_MEAN_METRICS)
+        for output_key, sum_key in _SELF_MEASURED_MEAN_METRICS.items():
+            if sum_key in extra_info_dict:
+                mean_metrics[output_key] = sum_key
+        sum_keys = _SUM_METRIC_KEYS + tuple(_SELF_MEASURED_MEAN_METRICS.values())
         sums = torch.tensor(
-            [float(extra_info_dict.pop(key, 0.0)) for key in _SUM_METRIC_KEYS], dtype=torch.float32, device=device
+            [float(extra_info_dict.pop(key, 0.0)) for key in sum_keys], dtype=torch.float32, device=device
         )
         maxima = torch.tensor(
             [float(extra_info_dict.pop(key, 0.0)) for key in _MAX_METRIC_KEYS], dtype=torch.float32, device=device
@@ -163,9 +188,9 @@ class ScoreCenteringLossConfig(BaseRLLossConfig):
         if dist.is_initialized():
             dist.all_reduce(sums, op=dist.ReduceOp.SUM)
             dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
-        sum_values = dict(zip(_SUM_METRIC_KEYS, sums.tolist()))
+        sum_values = dict(zip(sum_keys, sums.tolist()))
         valid_count = sum_values["reduced_sc_valid_count"]
-        for output_key, sum_key in _MEAN_METRICS.items():
+        for output_key, sum_key in mean_metrics.items():
             extra_info_dict[output_key] = sum_values[sum_key] / valid_count if valid_count > 0 else 0.0
         extra_info_dict["sc_tail_ratio_max"] = maxima[0].item() if valid_count > 0 else 0.0
         return extra_info_dict
@@ -295,6 +320,17 @@ class ScoreCenteringLossContext(BaseRLLossContext):
                 "reduced_sc_rollout_abs_logprob_diff_sum": (log_ratio_y.abs() * valid_float).sum(),
                 "reduced_sc_valid_count": valid_float.sum(),
             }
+            if loss_kwargs.old_logprobs is None:
+                # The old-policy pass records through compute_rollout_is; without it this is the only record, and
+                # each SP rank sees only its shard of the tokens.
+                cfg.rollout_is.record_ratio(logp_y.detach(), rollout_logprobs, valid)
+                extra_info.update(
+                    {
+                        "reduced_sc_train_logp_sum": (logp_y.detach() * valid_float).sum(),
+                        "reduced_sc_rollout_logp_sum": (rollout_logprobs * valid_float).sum(),
+                        "reduced_sc_rollout_kl_sum": ((rollout_logprobs - logp_y.detach()) * valid_float).sum(),
+                    }
+                )
         return loss, (logits, extra_info)
 
     def _weight(self, log_ratio: torch.Tensor) -> torch.Tensor:

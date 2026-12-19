@@ -131,6 +131,9 @@ class ModelForwardExtraLogInfo(dict):
             "reduced_sc_weight_zero_count",
             "reduced_sc_rollout_kl3_sum",
             "reduced_sc_rollout_abs_logprob_diff_sum",
+            "reduced_sc_train_logp_sum",
+            "reduced_sc_rollout_logp_sum",
+            "reduced_sc_rollout_kl_sum",
             "reduced_sc_valid_count",
         )
         max_keys = ("max_ratio", "reduced_train_policy_ratio_max", "reduced_sc_tail_ratio_max")

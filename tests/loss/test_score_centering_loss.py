@@ -7,6 +7,9 @@ Covered behavior:
   mass below ``tail_eps``; zero expected gradient for a constant advantage; no correction on-policy.
 - TestScoreCenteringModes: chunk and eager modes agree (loss, gradients, metrics, KL penalty);
   sequence parallel (two gloo processes) matches SP=1, including SP padding of the top-k fields.
+- TestScoreCenteringSkipOldLogprobs: ``skip_unused_old_logprobs`` needs no KL penalty; without old logprobs the loss
+  and gradients are unchanged, the loss records every valid token through ``rollout_is.record_ratio`` and reports the
+  self-measured log-probability means; with old logprobs nothing is recorded.
 - TestSamplerTopKContract: SamplerTopK layout checks, RolloutState publication and reset, and
   TrainBatch loading, shifting, padding and value validation.
 - TestScoreCenteringConfig: configuration validation and required pack fields.
@@ -14,6 +17,7 @@ Covered behavior:
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -334,6 +338,82 @@ class TestScoreCenteringModes:
         assert 0.0 <= metrics["sc_weight_zero_frac"] <= 1.0
         assert metrics["sc_tail_ratio_max"] >= metrics["sc_tail_ratio_mean"] > 0.0
         assert metrics["sc_rollout_kl3"] >= 0.0
+
+
+class _RecordingRolloutIS(RolloutImportanceSampling):
+    calls: ClassVar[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+
+    def record_ratio(
+        self,
+        old_log_prob: torch.Tensor,
+        rollout_log_prob: torch.Tensor,
+        response_mask: torch.Tensor,
+    ) -> None:
+        self.calls.append((old_log_prob.clone(), rollout_log_prob.clone(), response_mask.clone()))
+
+
+class TestScoreCenteringSkipOldLogprobs:
+    def test_requires_old_logprobs_follows_skip_and_kl(self):
+        assert ScoreCenteringLossConfig().requires_old_logprobs
+        assert ScoreCenteringLossConfig(use_kl_loss=True).requires_old_logprobs
+        skipped = ScoreCenteringLossConfig(skip_unused_old_logprobs=True)
+        assert not skipped.requires_old_logprobs
+        # The reference pass reads the old-policy snapshot, so the KL penalty keeps the forward pass.
+        assert ScoreCenteringLossConfig(skip_unused_old_logprobs=True, use_kl_loss=True).requires_old_logprobs
+
+    def test_old_policy_pass_records_through_compute_rollout_importance_weights_and_metrics(self):
+        old_logprobs = torch.log(torch.tensor([[0.5, 0.25]]))
+        rollout_logprobs = torch.log(torch.tensor([[0.5, 0.5]]))
+        valid = torch.tensor([[True, False]])
+        _RecordingRolloutIS.calls.clear()
+        _RecordingRolloutIS().compute_rollout_importance_weights_and_metrics(
+            old_logprobs, rollout_logprobs, torch.tensor([1]), valid
+        )
+        assert len(_RecordingRolloutIS.calls) == 1
+        for recorded, expected in zip(_RecordingRolloutIS.calls[0], (old_logprobs, rollout_logprobs, valid)):
+            assert torch.equal(recorded, expected)
+        assert RolloutImportanceSampling().record_ratio(old_logprobs, rollout_logprobs, valid) is None
+
+    @pytest.mark.parametrize("mode", ["eager", "chunk"])
+    def test_loss_records_the_ratio_only_without_old_logprobs(self, mode):
+        data, hidden, head = _hidden_case(seed=5)
+        chunk_size = 2 if mode == "chunk" else None
+        cfg = _config("tis", mode=mode, chunk_size=chunk_size, rollout_is=_RecordingRolloutIS())
+        _RecordingRolloutIS.calls.clear()
+        skipped = _parameter_grads(cfg, data, hidden, head)
+        skipped_calls = list(_RecordingRolloutIS.calls)
+        _RecordingRolloutIS.calls.clear()
+        # The old-policy pass binds old_logprobs before the update; the loss itself never reads them.
+        with_old = {**data, "old_logprobs": torch.full_like(data["rollout_logprobs"], -1.5)}
+        kept = _parameter_grads(cfg, with_old, hidden, head)
+
+        for skipped_value, kept_value in zip(skipped[:3], kept[:3]):
+            assert torch.equal(skipped_value, kept_value)
+
+        logp_y = (hidden @ head.T).log_softmax(-1).gather(-1, data["shifted_labels"].clamp_min(0).unsqueeze(-1))
+        logp_y = logp_y.squeeze(-1)
+        valid = data["shifted_labels"] != IGNORE_IDX
+        num_chunks = (valid.shape[1] + 1) // 2 if mode == "chunk" else 1
+        assert len(skipped_calls) == num_chunks
+        assert _RecordingRolloutIS.calls == []
+        recorded_old = torch.cat([call[0] for call in skipped_calls], dim=1)
+        recorded_rollout = torch.cat([call[1] for call in skipped_calls], dim=1)
+        recorded_valid = torch.cat([call[2] for call in skipped_calls], dim=1)
+        torch.testing.assert_close(recorded_old, logp_y)
+        assert torch.equal(recorded_rollout, data["rollout_logprobs"])
+        assert torch.equal(recorded_valid, valid)
+
+        sum_keys = ("reduced_sc_train_logp_sum", "reduced_sc_rollout_logp_sum", "reduced_sc_rollout_kl_sum")
+        assert all(key in skipped[3] for key in sum_keys)
+        assert not any(key in kept[3] for key in sum_keys)
+        metrics = cfg.finalize_metrics(skipped[3], "cpu")
+        assert metrics["sc_train_logp"] == pytest.approx(float(logp_y[valid].mean()), rel=1e-5)
+        assert metrics["sc_rollout_logp"] == pytest.approx(float(data["rollout_logprobs"][valid].mean()), rel=1e-5)
+        # Same sign as mismatch_kl: the mean of rollout - train over the valid tokens.
+        expected_kl = float((data["rollout_logprobs"] - logp_y)[valid].mean())
+        assert metrics["sc_rollout_kl"] == pytest.approx(expected_kl, rel=1e-4, abs=1e-6)
+        kept_metrics = cfg.finalize_metrics(kept[3], "cpu")
+        assert not {"sc_train_logp", "sc_rollout_logp", "sc_rollout_kl"} & set(kept_metrics)
 
 
 def _topk(rows: list[list[tuple[int, float]]], k: int) -> SamplerTopK:
