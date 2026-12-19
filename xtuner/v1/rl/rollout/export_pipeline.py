@@ -4,7 +4,7 @@
 - export_session 缺失观测/重复观测/缺失观测/未观测祖先/缺失 R3 返回 Failure("TRACE_INCOMPLETE", "trace", ...)；
 - 路径节点缺失 request_id / model_step / finish_reason 抛 RuntimeError（阻断无租约节点混入）；
 - 唯一 _materialize_chain 与 _tool_turn_for_node 同时服务新旧三条导出；
-- export_session 默认 mask_truncated_turns=True；legacy 导出保持 False。
+- export_session 默认 mask_truncated_turns=True；legacy 导出默认 False，可由调用方显式开启。
 """
 
 from __future__ import annotations
@@ -428,8 +428,9 @@ class ExportPipeline:
         expected_request_ids: list[str] | None = None,
         require_routed_experts: bool = False,
         include_tool_turns: bool = False,
+        mask_truncated_turns: bool = False,
     ) -> dict[str, Any]:
-        """按已知路径与可选 provenance 契约导出（legacy export_training_trace，不屏蔽截断轮）。"""
+        """按已知路径与可选 provenance 契约导出（legacy export_training_trace，默认不屏蔽截断轮）。"""
         if path is None:
             raise ValueError(f"Trace path does not exist in session {session_id!r}")
         materialized_path = tuple(path)
@@ -440,7 +441,7 @@ class ExportPipeline:
             session_id=session_id,
             claimed=None,
             truncated_masked_seqs=None,
-            mask_truncated_turns=False,
+            mask_truncated_turns=mask_truncated_turns,
             include_tool_turns=include_tool_turns,
             include_provenance=expected_request_ids is not None,
             include_finish_reason=False,
@@ -474,8 +475,9 @@ class ExportPipeline:
         expected_request_ids: list[str] | None = None,
         require_routed_experts: bool = False,
         include_tool_turns: bool = False,
+        mask_truncated_turns: bool = False,
     ) -> dict[str, Any]:
-        """方案 C：按结构化 messages/tools 匹配终态路径并导出（不屏蔽截断轮）。"""
+        """方案 C：按结构化 messages/tools 匹配终态路径并导出（默认不屏蔽截断轮）。"""
         if forest is None or not forest.nodes:
             raise ValueError(f"Messages do not match any trace key in session {session_id!r}")
 
@@ -502,6 +504,7 @@ class ExportPipeline:
             expected_request_ids=expected_request_ids,
             require_routed_experts=require_routed_experts,
             include_tool_turns=include_tool_turns,
+            mask_truncated_turns=mask_truncated_turns,
         )
 
     @staticmethod
@@ -510,6 +513,7 @@ class ExportPipeline:
         *,
         session_id: str,
         include_tool_turns: bool = False,
+        mask_truncated_turns: bool = False,
     ) -> dict[str, Any]:
         """兼容 export_partial_training_trace：取最大逻辑序 seq 回溯链并复用 _materialize_chain。"""
         if forest is None or not forest.nodes:
@@ -518,7 +522,7 @@ class ExportPipeline:
                 session_id=session_id,
                 claimed=None,
                 truncated_masked_seqs=None,
-                mask_truncated_turns=False,
+                mask_truncated_turns=mask_truncated_turns,
                 include_tool_turns=include_tool_turns,
                 include_provenance=False,
                 include_finish_reason=False,
@@ -529,7 +533,7 @@ class ExportPipeline:
             session_id=session_id,
             claimed=None,
             truncated_masked_seqs=None,
-            mask_truncated_turns=False,
+            mask_truncated_turns=mask_truncated_turns,
             include_tool_turns=include_tool_turns,
             include_provenance=False,
             include_finish_reason=False,

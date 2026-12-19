@@ -376,9 +376,7 @@ flowchart LR
 
 ## 同文本独立采样的后续验收
 
-当前以 #2352 的单值文本 Trie 为边界；不同文本分支、严格来源、回滚选段和引用交接继续由公开测试覆盖。同 SID、同完整文本再次生成会显式拒绝，验证见 `test_repeated_full_text_is_rejected_without_overwriting_the_original` 与真实 HTTP 的 `test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample`。
-
-单轮成功的零token回复若与输入渲染在同一边界，只将终态元数据放在本轮新输入delta上；保留真实输入、版本和R3，不插入同键空value，不覆盖缓存节点。原无监督分段过滤、Teacher跳过及超时恢复校验继续生效；再次独立采样相同文本仍拒绝。
+P0-a 已切换到 `SessionForest` 2-RPC 存储：同 SID、同完整文本再次生成（含 0-token 空回复）作为独立兄弟节点落盘并各自保留采样结果，验证见 `test_http_same_full_text_writes_coexist_as_independent_siblings`、`test_http_empty_response_keeps_real_input_and_no_supervised_tokens` 以及 `test_session_server_forest_p0a.py`。重复 `request_id` 仍显式拒写，同 SID 并发仍由 gate 拒绝。
 
 以下扩展验收移到独立存储 PR，保留实施前 `53cae1d5` 的测试与历史 RED/GREEN 作为证据，不把整套轨迹测试跳过：
 

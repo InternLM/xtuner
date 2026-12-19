@@ -116,6 +116,7 @@ from xtuner.v1.rl.rollout.request_gate import RequestLease
 from xtuner.v1.rl.rollout.session_server import (
     FMT_ANTHROPIC,
     FMT_OPENAI,
+    PreparedTurn,
     SessionServer,
     SessionServerActor,
     _anthropic_request_to_openai,
@@ -1042,8 +1043,17 @@ class TestRolloutTraceStoreMultimodalPrefix:
             "prompt_token_ids": first_image,
             "choices": [_plain_choice("reply image", [21])],
         }
+        image_state: dict = {}
+        asyncio.run(server.on_request(req, FMT_OPENAI, request_state=image_state))
         asyncio.run(
-            server.on_response(image_resp, FMT_OPENAI, req, lease=SimpleNamespace(request_id="image", model_step=2))
+            server.on_response(
+                image_resp,
+                FMT_OPENAI,
+                req,
+                lease=SimpleNamespace(request_id="image", model_step=2),
+                prepared=image_state["prepared"],
+                is_multimodal=True,
+            )
         )
 
         req["messages"].extend(
@@ -1053,8 +1063,17 @@ class TestRolloutTraceStoreMultimodalPrefix:
             "prompt_token_ids": [*first_image, 21, 12],
             "choices": [_plain_choice("", [])],
         }
+        empty_state: dict = {}
+        asyncio.run(server.on_request(req, FMT_OPENAI, request_state=empty_state))
         asyncio.run(
-            server.on_response(empty_resp, FMT_OPENAI, req, lease=SimpleNamespace(request_id="empty", model_step=3))
+            server.on_response(
+                empty_resp,
+                FMT_OPENAI,
+                req,
+                lease=SimpleNamespace(request_id="empty", model_step=3),
+                prepared=empty_state["prepared"],
+                is_multimodal=True,
+            )
         )
 
         before = ray.get(trace_store.keys.remote("s"))
@@ -1645,9 +1664,16 @@ class TestTextTITO:
                     {"role": "user", "content": "next"},
                 ],
             }
-            turn2_prompt_text = tok.apply_chat_template(req2["messages"], add_generation_prompt=True)
-            _, matched_nodes = await trace_store.search.remote(sid, turn2_prompt_text, filter_none=True)
-            assert matched_nodes[-1].value.shared_stop_text == ""
+            prepared_match = await trace_store.prepare_turn.remote(
+                sid,
+                messages=_strip_messages_stop_words(req2["messages"], server._active_stop_words),
+                tools=req2.get("tools"),
+                template_args={},
+                media_keys=(),
+                require_multimodal_eligible=False,
+            )
+            assert prepared_match.parent_seq is not None
+            assert prepared_match.shared_stop_text == ""
 
             turn2_prompt = (await server.on_request(req2, FMT_OPENAI))["input_ids"]
             boundary = len(turn1_prompt) + len(turn1_output)
@@ -1900,17 +1926,23 @@ class TestMultimodalTITO:
                 fmt, turn2_prompt, turn2_output, is_tool_turn=False, logprob=-0.3, route_offset=200
             )
 
-            openai_msgs2, _ = (
+            openai_msgs2, openai_tools2 = (
                 _anthropic_request_to_openai(req2, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req2["messages"], req2.get("tools"))
             )
-            _, img_keys2 = image_trace_metadata(openai_msgs2)
-            _, matched_len, matched_images = await trace_store.find_multimodal_prefix.remote(
-                sid, turn2_prompt, image_token_spans(turn2_prompt, tok.IMAGE_TOKEN_ID, 2), img_keys2, (1, 1, "<i8")
+            cleaned2 = _strip_messages_stop_words(openai_msgs2, server._active_stop_words)
+            transcript2, img_keys2 = image_trace_metadata(cleaned2)
+            match2 = await trace_store.prepare_turn.remote(
+                sid,
+                messages=transcript2,
+                tools=openai_tools2,
+                template_args=resolve_render_options(req2, fmt),
+                media_keys=tuple(img_keys2),
+                require_multimodal_eligible=True,
             )
-            assert matched_len == len(turn1_prompt) + len(turn1_output)
-            assert matched_images == 1
+            assert match2.token_count == len(turn1_prompt) + len(turn1_output)
+            assert match2.matched_media_count == 1
 
             lease2 = RequestLease("req-2", sid, 1, 5)
             await server.on_response(resp2, fmt, req2, lease=lease2)
@@ -1990,7 +2022,8 @@ class TestMultimodalTITO:
             req1 = _make_tito_turn1_request(fmt, sid, "open gdp.pdf", None)
             state1: dict = {}
             worker_req1 = await server.on_request(req1, fmt, request_state=state1)
-            assert state1 == {"is_multimodal": False}
+            assert set(state1) == {"is_multimodal", "prepared"}
+            assert state1["is_multimodal"] is False and isinstance(state1["prepared"], PreparedTurn)
             turn1_prompt = worker_req1["input_ids"]
             assert worker_req1["messages"] == []
             assert tok.IMAGE_TOKEN_ID not in turn1_prompt
@@ -2000,14 +2033,20 @@ class TestMultimodalTITO:
                 fmt, turn1_prompt, turn1_output, is_tool_turn=True, logprob=-0.2, route_offset=100
             )
             await server.on_response(
-                resp1, fmt, req1, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=state1["is_multimodal"]
+                resp1,
+                fmt,
+                req1,
+                lease=RequestLease("req-1", sid, 1, 5),
+                is_multimodal=state1["is_multimodal"],
+                prepared=state1["prepared"],
             )
 
             # Turn 2: multimodal tool response -> reuses pure-text Turn 1 prefix + incremental R3
             req2 = _make_tito_turn2_request(fmt, req1, img0, tool_text="page 1")
             state2: dict = {}
             worker_req2 = await server.on_request(req2, fmt, request_state=state2)
-            assert state2 == {"is_multimodal": True}
+            assert set(state2) == {"is_multimodal", "prepared"}
+            assert state2["is_multimodal"] is True and isinstance(state2["prepared"], PreparedTurn)
             assert worker_req2["messages"] == []
             assert worker_req2["image_data"] == [img0]
             expected_start2 = len(turn1_prompt) + len(turn1_output) - 1
@@ -2037,6 +2076,7 @@ class TestMultimodalTITO:
                 routed_experts_start_len=expected_start2,
                 lease=RequestLease("req-2", sid, 1, 5),
                 is_multimodal=state2["is_multimodal"],
+                prepared=state2["prepared"],
             )
 
             # Partial export after Turn 2 preserves Turn 1 labels and sets image_data_in_response=True
@@ -2160,7 +2200,8 @@ class TestMultimodalTITO:
             req = _make_tito_turn1_request(FMT_OPENAI, sid, "hello", None)
             state: dict = {}
             worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
-            assert state == {"is_multimodal": False}
+            assert set(state) == {"is_multimodal", "prepared"}
+            assert state["is_multimodal"] is False and isinstance(state["prepared"], PreparedTurn)
             prompt_ids = worker_req["input_ids"]
             output_ids = tok.encode("done")
             resp = _make_tito_backend_response(
@@ -2172,7 +2213,12 @@ class TestMultimodalTITO:
 
             monkeypatch.setattr("xtuner.v1.rl.rollout.session_server.collect_image_data", _fail_if_called)
             await server.on_response(
-                resp, FMT_OPENAI, req, lease=RequestLease("req-1", sid, 1, 5), is_multimodal=False
+                resp,
+                FMT_OPENAI,
+                req,
+                lease=RequestLease("req-1", sid, 1, 5),
+                is_multimodal=False,
+                prepared=state["prepared"],
             )
 
         asyncio.run(scenario())
@@ -2260,7 +2306,8 @@ class TestMultimodalTITO:
                 req = {"session_id": sid, "model": "test", "tools": tools, "messages": messages}
                 state: dict = {}
                 worker_req = await server.on_request(req, FMT_OPENAI, request_state=state)
-                assert state == {"is_multimodal": is_mm}
+                assert set(state) == {"is_multimodal", "prepared"}
+                assert state["is_multimodal"] is is_mm and isinstance(state["prepared"], PreparedTurn)
                 assert "input_ids" in worker_req
                 prompt_ids = _expand_image_tokens(worker_req["input_ids"], int(is_mm))
                 await server.on_response(
@@ -2270,6 +2317,7 @@ class TestMultimodalTITO:
                     forwarded_input_ids=worker_req["input_ids"],
                     lease=RequestLease(f"req-{idx}", sid, 1, 5),
                     is_multimodal=is_mm,
+                    prepared=state["prepared"],
                 )
 
             traces = await trace_store.export_session.remote(
@@ -2312,19 +2360,16 @@ class TestMultimodalTITO:
             }
             await server.on_response(resp1, FMT_OPENAI, req1, lease=RequestLease("req-1", sid, 1, 5))
 
-            from xtuner.v1.rl.rollout.trace_selection import _trace_message_key
-
             transcript1, img_keys1 = image_trace_metadata(req1["messages"])
-            msg_keys1 = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript1]
-            assert await trace_store.find_multimodal_text_prefix.remote(
-                sid, prompt_text1, img_keys1, msg_keys1, req1["tools"]
-            ) == (
-                "",
-                [],
-                0,
-                False,
-                "",
+            match_retry = await trace_store.prepare_turn.remote(
+                sid,
+                messages=_strip_messages_stop_words(transcript1, server._active_stop_words),
+                tools=req1.get("tools"),
+                template_args={},
+                media_keys=tuple(img_keys1),
+                require_multimodal_eligible=True,
             )
+            assert match_retry.parent_seq is None
             worker_retry = await server.on_request(req1, FMT_OPENAI)
             assert "input_ids" not in worker_retry
             assert worker_retry["messages"] == req1["messages"]
@@ -2337,22 +2382,20 @@ class TestMultimodalTITO:
                     {"role": "user", "content": "try again"},
                 ],
             }
-            prompt_text_cont = tok.apply_chat_template(
-                req_cont["messages"], tools=req_cont.get("tools"), add_generation_prompt=True
-            )
             transcript_cont, _ = image_trace_metadata(req_cont["messages"])
-            msg_keys_cont = [
-                _trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in transcript_cont
-            ]
-            assert await trace_store.find_multimodal_text_prefix.remote(
-                sid, prompt_text_cont, img_keys1, msg_keys_cont, req1["tools"]
-            ) == (
-                prompt_text1,
-                turn1_prompt,
-                1,
-                True,
-                "",
+            match_cont = await trace_store.prepare_turn.remote(
+                sid,
+                messages=_strip_messages_stop_words(transcript_cont, server._active_stop_words),
+                tools=req_cont.get("tools"),
+                template_args={},
+                media_keys=tuple(img_keys1),
+                require_multimodal_eligible=True,
             )
+            assert match_cont.parent_seq is not None
+            assert match_cont.token_count == len(turn1_prompt)
+            assert match_cont.matched_media_count == 1
+            assert match_cont.multimodal_prefix_eligible
+            assert match_cont.shared_stop_text == ""
             worker_cont = await server.on_request(req_cont, FMT_OPENAI)
             assert worker_cont["messages"] == []
             assert worker_cont["image_data"] == [img0]
