@@ -19,6 +19,10 @@
   - test_clean_leaf_first_tie_break_false_vs_true_on_store_export_session
   - test_custom_picker_validates_pure_subset_and_rejects_non_leaf_duplicate_unknown
   - test_conservative_rollback_skips_merged_and_inserted_user_and_masks_truncated_leaf
+- TestJ14MatcherRegressionHTTP:
+  - test_j14_duplicate_key_verbatim_echo_stays_single_leaf_and_mutation_forks
+  - test_j14_e2e2_whitespace_text_dropped_matches_only_with_claude_code
+  - test_j14_model_request_emits_trace_parent_seq_and_mismatch_reason
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import copy
 import json
 import socket
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -1013,6 +1018,348 @@ class TestIncrementalR3DiagnosticsHTTP:
                 assert trace["request_ids"] == [reply1["id"]]
 
         asyncio.run(scenario())
+
+
+class TestJ14MatcherRegressionHTTP:
+    """J-14：重复键自反性、Claude Code 空白正文回放与 model_request 分叉诊断回归。"""
+
+    def test_j14_duplicate_key_verbatim_echo_stays_single_leaf_and_mutation_forks(self):
+        # 行为：strict/claude_code 下重复键 tool_call 参数逐字回显的 Turn 2/3 复用前缀并导出单叶；
+        # 折叠或改写该重复键参数的 Turn 2 立即分叉为两根叶。
+        async def scenario():
+            async with ClientSession(trust_env=False) as client:
+                for matcher_alias in ("strict", "claude_code"):
+                    tok = _CodecTokenizer()
+                    store = _make_store(matcher_alias)
+                    tools = _tools("Bash")
+                    duplicate_args = '{"command":"echo 1","command":"echo 2"}'
+                    collapsed_args = '{"command":"echo 2"}'
+                    user = {"role": "user", "content": "run bash"}
+                    tool_result = {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+                    out1 = tok.encode(f"{matcher_alias}-echo-1")
+                    out2 = tok.encode(f"{matcher_alias}-echo-2")
+                    out3 = tok.encode(f"{matcher_alias}-echo-3")
+                    out_fork1 = tok.encode(f"{matcher_alias}-fork-1")
+                    out_fork2 = tok.encode(f"{matcher_alias}-fork-2")
+                    responses = [
+                        _openai_response(_tool_turn("calling", "Bash", duplicate_args), out1, "tool_calls"),
+                        _openai_response({"role": "assistant", "content": "done2"}, out2, "stop"),
+                        _openai_response({"role": "assistant", "content": "done3"}, out3, "stop"),
+                        _openai_response(_tool_turn("calling", "Bash", duplicate_args), out_fork1, "tool_calls"),
+                        _openai_response({"role": "assistant", "content": "collapsed"}, out_fork2, "stop"),
+                    ]
+                    forwarded: list[list[int]] = []
+
+                    def handler(_path: str, body: dict) -> tuple[int, dict]:
+                        forwarded.append(list(body["input_ids"]))
+                        return responses.pop(0)
+
+                    async def run_case():
+                        async with _running_session_server(store, tok, handler) as server:
+                            sid = f"j14-dup-echo-{matcher_alias}"
+                            status, reply1 = await _http_post(
+                                client,
+                                server.url,
+                                _openai_request_path,
+                                {"session_id": sid, "model": "test", "tools": tools, "messages": [user]},
+                            )
+                            assert status == 200, reply1
+                            status, reply2 = await _http_post(
+                                client,
+                                server.url,
+                                _openai_request_path,
+                                {
+                                    "session_id": sid,
+                                    "model": "test",
+                                    "tools": tools,
+                                    "messages": [user, _tool_turn("calling", "Bash", duplicate_args), tool_result],
+                                },
+                            )
+                            assert status == 200, reply2
+                            status, reply3 = await _http_post(
+                                client,
+                                server.url,
+                                _openai_request_path,
+                                {
+                                    "session_id": sid,
+                                    "model": "test",
+                                    "tools": tools,
+                                    "messages": [
+                                        user,
+                                        _tool_turn("calling", "Bash", duplicate_args),
+                                        tool_result,
+                                        {"role": "assistant", "content": "done2"},
+                                        {"role": "user", "content": "next"},
+                                    ],
+                                },
+                            )
+                            assert status == 200, reply3
+
+                            turn1_prefix = forwarded[0] + out1
+                            turn2_prefix = forwarded[1] + out2
+                            assert forwarded[1][: len(turn1_prefix)] == turn1_prefix
+                            assert forwarded[2][: len(turn2_prefix)] == turn2_prefix
+                            [trace] = store.export_session(sid, [reply1["id"], reply2["id"], reply3["id"]])
+                            assert trace["request_ids"] == [reply1["id"], reply2["id"], reply3["id"]]
+
+                            fork_sid = f"j14-dup-collapse-{matcher_alias}"
+                            status, fork1 = await _http_post(
+                                client,
+                                server.url,
+                                _openai_request_path,
+                                {"session_id": fork_sid, "model": "test", "tools": tools, "messages": [user]},
+                            )
+                            assert status == 200, fork1
+                            status, fork2 = await _http_post(
+                                client,
+                                server.url,
+                                _openai_request_path,
+                                {
+                                    "session_id": fork_sid,
+                                    "model": "test",
+                                    "tools": tools,
+                                    "messages": [user, _tool_turn("calling", "Bash", collapsed_args), tool_result],
+                                },
+                            )
+                            assert status == 200, fork2
+                            fork_traces = store.export_session(fork_sid, [fork1["id"], fork2["id"]])
+                            assert len(fork_traces) == 2
+                            assert sorted(trace["request_ids"][0] for trace in fork_traces) == sorted(
+                                [fork1["id"], fork2["id"]]
+                            )
+
+                    await run_case()
+
+        asyncio.run(scenario())
+
+    def test_j14_e2e2_whitespace_text_dropped_matches_only_with_claude_code(self, tmp_path):
+        # 行为：Turn 1 含纯空白 text("\n\n") 而 Turn 2 仅回传 thinking+tool_use 时，
+        # claude_code 命中 parent_seq=0 并复用 Turn 1 精确 token 前缀保持单叶；
+        # strict 以 content_diff 分叉，导出两根叶。
+        async def scenario():
+            async with ClientSession(trust_env=False) as client:
+                for matcher_alias, should_match in (("claude_code", True), ("strict", False)):
+                    tok = _CodecTokenizer()
+                    store = _make_store(matcher_alias)
+                    sid = f"j14-e2e2-{matcher_alias}"
+                    obs_dir = tmp_path / matcher_alias
+                    tools = [
+                        {
+                            "name": "Bash",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"command": {"type": "string"}},
+                            },
+                        }
+                    ]
+                    out1 = tok.encode("bash-out")
+                    out2 = tok.encode("done-out")
+                    content1 = [
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "text", "text": "\n\n"},
+                        {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"command": "echo 1"}},
+                    ]
+                    content2 = [{"type": "text", "text": "done"}]
+                    responses = [
+                        TestAnthropicStopWordCleanerHTTP._anthropic_response(content1, out1, "tool_use"),
+                        TestAnthropicStopWordCleanerHTTP._anthropic_response(content2, out2, "end_turn"),
+                    ]
+                    forwarded: list[list[int]] = []
+
+                    def handler(_path: str, body: dict) -> tuple[int, dict]:
+                        forwarded.append(list(body["input_ids"]))
+                        return responses.pop(0)
+
+                    async with _running_session_server(store, tok, handler) as server:
+                        server.observation_dir = str(obs_dir)
+                        server.run_id = "j14-e2e2"
+                        req1 = {
+                            "session_id": sid,
+                            "model": "test",
+                            "max_tokens": 16,
+                            "tools": tools,
+                            "messages": [{"role": "user", "content": [{"type": "text", "text": "run bash"}]}],
+                        }
+                        status, reply1 = await _http_post(client, server.url, _anthropic_request_path, req1)
+                        assert status == 200, reply1
+                        req2 = {
+                            **req1,
+                            "messages": [
+                                *req1["messages"],
+                                {
+                                    "role": "assistant",
+                                    "content": [
+                                        {"type": "thinking", "thinking": "plan"},
+                                        {
+                                            "type": "tool_use",
+                                            "id": "call_1",
+                                            "name": "Bash",
+                                            "input": {"command": "echo 1"},
+                                        },
+                                    ],
+                                },
+                                {
+                                    "role": "user",
+                                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}],
+                                },
+                            ],
+                        }
+                        status, reply2 = await _http_post(client, server.url, _anthropic_request_path, req2)
+                        assert status == 200, reply2
+
+                    events = _read_model_request_events(obs_dir)
+                    assert [(event["data"]["trace_parent_seq"], event["data"]["trace_mismatch_reason"]) for event in events] == (
+                        [(None, "new_root"), (0, None)] if should_match else [(None, "new_root"), (None, "content_diff")]
+                    )
+                    turn1_prefix = forwarded[0] + out1
+                    observed = [reply1["id"], reply2["id"]]
+                    if should_match:
+                        assert forwarded[1][: len(turn1_prefix)] == turn1_prefix
+                        [trace] = store.export_session(sid, observed)
+                        assert trace["request_ids"] == observed
+                    else:
+                        assert forwarded[1][: len(turn1_prefix)] != turn1_prefix
+                        traces = store.export_session(sid, observed)
+                        assert len(traces) == 2
+                        assert sorted(trace["request_ids"][0] for trace in traces) == sorted(observed)
+
+        asyncio.run(scenario())
+
+    def test_j14_model_request_emits_trace_parent_seq_and_mismatch_reason(self, tmp_path):
+        # 行为：model_request 事件记录 trace_parent_seq 与 trace_mismatch_reason：首轮 new_root、
+        # 线性续写 None、非叶祖先处分叉 content_diff 与根级 content_diff/tool_args_diff。
+        tok = _CodecTokenizer()
+        store = _make_store("strict")
+        tools = _tools("Bash")
+        out_ids = {name: tok.encode(name) for name in ("a1", "a2", "a3", "b1", "b2", "c1", "c2")}
+        responses = [
+            _openai_response({"role": "assistant", "content": "one"}, out_ids["a1"], "stop"),
+            _openai_response({"role": "assistant", "content": "two"}, out_ids["a2"], "stop"),
+            _openai_response({"role": "assistant", "content": "three"}, out_ids["a3"], "stop"),
+            _openai_response({"role": "assistant", "content": "b-one"}, out_ids["b1"], "stop"),
+            _openai_response({"role": "assistant", "content": "b-two"}, out_ids["b2"], "stop"),
+            _openai_response(
+                _tool_turn("calling", "Bash", '{"command":"echo 1"}'), out_ids["c1"], "tool_calls"
+            ),
+            _openai_response({"role": "assistant", "content": "c-two"}, out_ids["c2"], "stop"),
+        ]
+
+        def handler(_path: str, body: dict) -> tuple[int, dict]:
+            del body
+            return responses.pop(0)
+
+        async def scenario():
+            async with _running_session_server(store, tok, handler) as server:
+                server.observation_dir = str(tmp_path)
+                server.run_id = "j14-obs"
+                async with ClientSession(trust_env=False) as client:
+                    user_a = {"role": "user", "content": "session a"}
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {"session_id": "j14-obs-a", "model": "test", "tools": tools, "messages": [user_a]},
+                    )
+                    assert status == 200
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {
+                            "session_id": "j14-obs-a",
+                            "model": "test",
+                            "tools": tools,
+                            "messages": [user_a, {"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}],
+                        },
+                    )
+                    assert status == 200
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {
+                            "session_id": "j14-obs-a",
+                            "model": "test",
+                            "tools": tools,
+                            "messages": [
+                                user_a,
+                                {"role": "assistant", "content": "one"},
+                                {"role": "user", "content": "different"},
+                                {"role": "assistant", "content": "x"},
+                            ],
+                        },
+                    )
+                    assert status == 200
+
+                    user_b = {"role": "user", "content": "session b"}
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {"session_id": "j14-obs-b", "model": "test", "messages": [user_b]},
+                    )
+                    assert status == 200
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {
+                            "session_id": "j14-obs-b",
+                            "model": "test",
+                            "messages": [
+                                {"role": "user", "content": "changed"},
+                                {"role": "assistant", "content": "x"},
+                            ],
+                        },
+                    )
+                    assert status == 200
+
+                    user_c = {"role": "user", "content": "session c"}
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {"session_id": "j14-obs-c", "model": "test", "tools": tools, "messages": [user_c]},
+                    )
+                    assert status == 200
+                    status, _ = await _http_post(
+                        client,
+                        server.url,
+                        _openai_request_path,
+                        {
+                            "session_id": "j14-obs-c",
+                            "model": "test",
+                            "tools": tools,
+                            "messages": [
+                                user_c,
+                                _tool_turn("calling", "Bash", '{"command":"echo 2"}'),
+                                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+                            ],
+                        },
+                    )
+                    assert status == 200
+
+        asyncio.run(scenario())
+        by_session: dict[str, list[tuple[int | None, str | None]]] = {}
+        for event in _read_model_request_events(tmp_path):
+            data = event["data"]
+            by_session.setdefault(event["session_id"], []).append(
+                (data["trace_parent_seq"], data["trace_mismatch_reason"])
+            )
+        assert by_session["j14-obs-a"] == [(None, "new_root"), (0, None), (0, "content_diff")]
+        assert by_session["j14-obs-b"] == [(None, "new_root"), (None, "content_diff")]
+        assert by_session["j14-obs-c"] == [(None, "new_root"), (None, "tool_args_diff")]
+
+
+def _read_model_request_events(obs_dir: Path) -> list[dict]:
+    events: list[dict] = []
+    for path in sorted(obs_dir.glob("events.*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("event") == "model_request":
+                events.append(row)
+    events.sort(key=lambda row: row["time"])
+    return events
 
 
 def _node(

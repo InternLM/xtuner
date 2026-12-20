@@ -171,10 +171,7 @@ class StrictMessageMatcher:
 
     def _arguments_equal(self, tool_name: str, raw_a: Any, raw_b: Any) -> bool:
         if isinstance(raw_a, str) and isinstance(raw_b, str):
-            state_a, _ = _load_json_strict(raw_a)
-            state_b, _ = _load_json_strict(raw_b)
-            if "forbidden" in (state_a, state_b):
-                return False
+            # 自反性优先：逐字一致的原样回显直接命中，即使含重复键或非有限常量。
             return raw_a == raw_b
         if isinstance(raw_a, dict) and isinstance(raw_b, dict):
             if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
@@ -217,13 +214,12 @@ class ClaudeCodeMessageMatcher(StrictMessageMatcher):
 
     def _arguments_equal(self, tool_name: str, raw_a: Any, raw_b: Any) -> bool:
         if isinstance(raw_a, str) and isinstance(raw_b, str):
+            if raw_a == raw_b:
+                return True
             state_a, parsed_a = _load_json_strict(raw_a)
             state_b, parsed_b = _load_json_strict(raw_b)
-            if "forbidden" in (state_a, state_b):
+            if "forbidden" in (state_a, state_b) or state_a != "ok" or state_b != "ok":
                 return False
-            if state_a != "ok" or state_b != "ok":
-                # 两个完全相同的不可解析字面量不存在白名单等价差异
-                return raw_a == raw_b
             return _json_equal(
                 self._with_defaults(tool_name, parsed_a), self._with_defaults(tool_name, parsed_b)
             )
@@ -246,6 +242,15 @@ class ClaudeCodeMessageMatcher(StrictMessageMatcher):
         return _json_equal(
             self._with_defaults(tool_name, parsed), self._with_defaults(tool_name, mapping)
         )
+
+
+def matcher_name(matcher: MessageMatcher) -> str:
+    """返回已解析 matcher 的稳定名称；ClaudeCode 继承自 Strict，需先判定子类。"""
+    if isinstance(matcher, ClaudeCodeMessageMatcher):
+        return "claude_code"
+    if isinstance(matcher, StrictMessageMatcher):
+        return "strict"
+    return type(matcher).__name__
 
 
 def resolve_matcher(matcher: MessageMatcher | Literal["strict", "claude_code"] | None) -> MessageMatcher:

@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import pytest
 import ray
 
-from xtuner.v1.rl.rollout.trace_store import get_existing_store
+from xtuner.v1.rl.rollout.trace_store import get_existing_store, get_store
 from xtuner.v1.train.cli.rl import main
 from xtuner.v1.utils import Config
 
@@ -41,7 +41,7 @@ trainer = RLColocateTrainerConfig(
         load_from=model,
         pack_max_length=256,
     ),
-    rollout_config=RolloutConfig(model_path=model, tokenizer_path=model, model_name="qwen3", context_length=256),
+    rollout_config=RolloutConfig(model_path=model, tokenizer_path=model, model_name="qwen3", context_length=256, trace_store_matcher="claude_code"),
     agent_loop_manager_cfg=AgentLoopManagerConfig(tasks=dict(
         task_name="test",
         agent_loop_config=SingleTurnAgentLoopConfig(hf_checkpoint=model, sample_params=SampleParams(max_tokens=2)),
@@ -77,7 +77,27 @@ trainer = RLColocateTrainerConfig(
                 assert store is None
             else:
                 assert store is not None
+                assert ray.get(store.get_matcher_name.remote(), timeout=30) == "claude_code"
                 assert ray.get(store.list_sessions.remote(), timeout=30) == []
+                with pytest.raises(ValueError, match="already initialized with matcher='claude_code'"):
+                    get_store(matcher="strict")
+        finally:
+            ray.shutdown()
+            get_existing_store()
+
+
+def test_get_store_matcher_singleton_and_fail_fast_conflict():
+    with TemporaryDirectory(prefix="xt-store-matcher-") as ray_dir:
+        ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False, _temp_dir=ray_dir)
+        try:
+            handle = get_store(matcher="claude_code")
+            assert ray.get(handle.get_matcher_name.remote(), timeout=30) == "claude_code"
+            assert ray.get(get_store().get_matcher_name.remote(), timeout=30) == "claude_code"
+            assert ray.get(get_store(matcher="claude_code").get_matcher_name.remote(), timeout=30) == "claude_code"
+            with pytest.raises(ValueError, match="already initialized with matcher='claude_code'"):
+                get_store(matcher="strict")
+            with pytest.raises(ValueError, match="Unknown message matcher alias"):
+                get_store(matcher="unknown")  # type: ignore[arg-type]
         finally:
             ray.shutdown()
             get_existing_store()

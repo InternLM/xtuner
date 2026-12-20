@@ -19,6 +19,7 @@ from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
 from .request_gate import ModelSettlementError, SessionSettlementTimeoutError
 from .rollout_topology import RolloutTopology
+from .trace_store import get_store
 from .utils import SessionRouter, routing_key_for
 from .worker import (
     ROLLOUT_CONCURRENCY_GROUP_GENERATE,
@@ -63,6 +64,10 @@ class RolloutController:
         self.config = infer_config
         self.num_gpus_per_engine = self.config.num_gpus_per_engine
         self.logger = get_logger(log_dir=infer_config.worker_log_dir, tag="RolloutController")
+        if ray.is_initialized() and self.config.enable_proxy:
+            matcher = self.config.trace_store_matcher
+            get_store(matcher=matcher)
+            self.logger.info(f"RolloutTraceStore singleton ready with matcher={matcher!r}")
         self.registry = self._init_workers(placement_group)
         # The timeout for the environment to wait for the rollout controller's response.
         # This should be longer than the controller's internal timeout (`rollout_timeout`)

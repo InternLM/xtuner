@@ -9,13 +9,15 @@ from xtuner.v1.rl.tool_protocol import ToolTurn  # noqa: F401
 from xtuner.v1.utils import get_logger
 
 from .export_pipeline import ExportPipeline, LeafPicker
-from .message_matcher import MessageMatcher, resolve_matcher
+from .message_matcher import MessageMatcher, matcher_name, resolve_matcher
 from .session_forest import PrefixMatch, SessionForest, SessionPhase, TurnNode
 
 
 _STORE_NAME = "rollout_trace_store"
 _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
+# 缓存 (id(handle), matcher_name)，避免对同一单例重复查询 get_matcher_name RPC。
+_matcher_cache: tuple[int, str] | None = None
 
 
 def slice_delta_after_prefix(prompt_text: str, matched_prefix: str, shared_stop_text: str = "") -> str:
@@ -79,12 +81,17 @@ class RolloutTraceStore:
     ):
         """Initialize the rollout trace store actor."""
         self.matcher: MessageMatcher = resolve_matcher(matcher)
+        self.matcher_name: str = matcher_name(self.matcher)
         self.max_nodes_per_session = max_nodes_per_session
         self.max_discarded_tombstones = max_discarded_tombstones
         self.forests: Dict[str, SessionForest] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
         self._discarded_sessions: OrderedDict[str, None] = OrderedDict()
+
+    def get_matcher_name(self) -> str:
+        """Return the resolved matcher name bound to this singleton store."""
+        return self.matcher_name
 
     def _is_discarded(self, session_id: str) -> bool:
         if session_id in self._discarded_sessions:
@@ -115,7 +122,7 @@ class RolloutTraceStore:
             return PrefixMatch.empty(rejected_phase=SessionPhase.ABORTED)
         forest = self.forests.get(session_id)
         if forest is None:
-            return PrefixMatch.empty()
+            return replace(PrefixMatch.empty(), mismatch_reason="new_root")
         if forest.phase is not SessionPhase.ACTIVE:
             return PrefixMatch.empty(rejected_phase=forest.phase)
         match = forest.match_prefix(
@@ -273,7 +280,23 @@ class RolloutTraceStore:
         return [self.objects[key] for key in keys if key in self.objects]
 
 
-def get_store():
+def _verify_store_matcher(handle: Any, expected_name: str) -> None:
+    """校验已存在单例的 matcher 与配置一致，不一致立即 fail-fast。"""
+    global _matcher_cache
+    handle_id = id(handle)
+    if _matcher_cache is not None and _matcher_cache[0] == handle_id:
+        actual = _matcher_cache[1]
+    else:
+        actual = ray.get(handle.get_matcher_name.remote())
+    if actual != expected_name:
+        raise ValueError(
+            f"RolloutTraceStore singleton already initialized with matcher={actual!r}, "
+            f"cannot rebind to {expected_name!r}"
+        )
+    _matcher_cache = (handle_id, actual)
+
+
+def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None):
     """Process-local cached handle to the singleton store actor.
 
     Fast path: ``ray.get_actor`` from the fixed XTuner rollout namespace if
@@ -281,18 +304,30 @@ def get_store():
     the reserved ``(namespace, name)`` pair; race with concurrent creators is
     handled by catching the "name already taken" ValueError and re-looking-up.
 
+    When an explicit ``matcher`` is given it is validated eagerly and verified
+    against an existing singleton so conflicting configs fail fast. ``None``
+    keeps default callers zero-overhead (no matcher RPC).
+
     Returns:
         ActorHandle: Handle to the ``RolloutTraceStore`` actor.
     """
-    global _handle_cache
+    global _handle_cache, _matcher_cache
+    expected_name = matcher_name(resolve_matcher(matcher)) if matcher is not None else None
     if _handle_cache is not None:
+        if expected_name is not None:
+            _verify_store_matcher(_handle_cache, expected_name)
         return _handle_cache
+    _matcher_cache = None
 
     try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-        return _handle_cache
+        handle = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
     except ValueError:
-        pass
+        handle = None
+    if handle is not None:
+        _handle_cache = handle
+        if expected_name is not None:
+            _verify_store_matcher(_handle_cache, expected_name)
+        return _handle_cache
 
     import time as _time
 
@@ -301,16 +336,22 @@ def get_store():
             _handle_cache = RolloutTraceStore.options(
                 name=_STORE_NAME,
                 namespace=_STORE_NAMESPACE,
-            ).remote()
+            ).remote(matcher=matcher)
+            get_logger().info(
+                f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}"
+            )
             return _handle_cache
         except ValueError as exc:
             try:
-                _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-                return _handle_cache
+                handle = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
             except ValueError:
                 get_logger().debug(f"RolloutTraceStore bootstrap retry {attempt}: {exc}")
                 _time.sleep(0.2 * (attempt + 1))
                 continue
+            _handle_cache = handle
+            if expected_name is not None:
+                _verify_store_matcher(_handle_cache, expected_name)
+            return _handle_cache
 
     raise RuntimeError(
         f"RolloutTraceStore: failed to acquire named actor "
@@ -321,13 +362,15 @@ def get_store():
 # reasoning rl may be not initialized
 def get_existing_store():
     """Return the existing singleton store actor without creating one."""
-    global _handle_cache
+    global _handle_cache, _matcher_cache
     if not ray.is_initialized():
         _handle_cache = None
+        _matcher_cache = None
         return None
     if _handle_cache is not None:
         return _handle_cache
 
+    _matcher_cache = None
     try:
         _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
     except ValueError:
