@@ -139,14 +139,16 @@ def convert_padded_to_packed(
         input: The input tensor to be converted.
         num_tokens: The number of tokens of each sequence in the padded input.
     """
+    if padding_side not in ("right", "left"):
+        raise ValueError(f"Invalid padding_side: {padding_side}. Must be 'right' or 'left'.")
     if isinstance(num_tokens, torch.Tensor):
         num_tokens = num_tokens.tolist()
+    if len(num_tokens) == 0:
+        return input.new_empty((1, 0, *input.shape[2:]))
     if padding_side == "right":
         return torch.cat([input[i, : num_tokens[i]] for i in range(len(num_tokens))], dim=0).unsqueeze(0)
-    elif padding_side == "left":
-        return torch.cat([input[i, -num_tokens[i] :] for i in range(len(num_tokens))], dim=0).unsqueeze(0)
-    else:
-        raise ValueError(f"Invalid padding_side: {padding_side}. Must be 'right' or 'left'.")
+    seq_len = input.size(1)
+    return torch.cat([input[i, seq_len - num_tokens[i] :] for i in range(len(num_tokens))], dim=0).unsqueeze(0)
 
 
 def convert_packed_to_padded(
@@ -159,6 +161,12 @@ def convert_packed_to_padded(
         input: The input tensor to be converted.
         num_tokens: The number of tokens of each sequence in the padded input.
     """
+    if padding_side not in ("right", "left"):
+        raise ValueError(f"Invalid padding_side: {padding_side}. Must be 'right' or 'left'.")
+    if isinstance(num_tokens, torch.Tensor):
+        num_tokens = num_tokens.tolist()
+    if len(num_tokens) == 0:
+        return input.new_empty((0, 0, *input.shape[2:]))
     unpacked_input = unpack_sequence(input, num_tokens)  # list of (1, num_tokens[i], ...)
     max_length = max(num_tokens)
     padded_input = torch.full(
@@ -167,10 +175,8 @@ def convert_packed_to_padded(
     for i, seq in enumerate(unpacked_input):
         if padding_side == "right":
             padded_input[i, : num_tokens[i]] = seq[0]
-        elif padding_side == "left":
-            padded_input[i, -num_tokens[i] :] = seq[0]
         else:
-            raise ValueError(f"Invalid padding_side: {padding_side}. Must be 'right' or 'left'.")
+            padded_input[i, max_length - num_tokens[i] :] = seq[0]
     return padded_input
 
 
