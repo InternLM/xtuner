@@ -121,6 +121,7 @@ _PRE_GENERATION_MEDIA_PATTERNS = tuple(
         r"cannot identify image file(?:\s+[^\r\n]+)?",
         r"image file is truncated(?:\s*\([0-9]+\s+bytes not processed\))?\.?",
         r"(?:image|video) placeholder count\b[^\r\n]*does not match[^\r\n]*",
+        r"multimodal input is not supported by this model\.?",
     )
 )
 # Unpatched LMDeploy HTTP 500s require an exact known exception type prefix and a single-line diagnostic;
