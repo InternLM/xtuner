@@ -1055,3 +1055,21 @@ def test_resume_and_load_checkpoint_cfg(tmp_path: Path, capfd):
         # assert trainer2._load_checkpoint_cfg.load_optimizer_args is True
 
     dist.destroy_process_group()
+
+
+def test_fresh_scheduler_rebuild_restores_peak_lrs_before_checkpoint_resume():
+    from types import SimpleNamespace
+
+    from xtuner.v1.utils.lr_scheduler import build_lr_scheduler
+
+    param = nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.SGD([param], lr=6e-5)
+    cfg = LRConfig(lr_type="linear", lr_min=2e-5, warmup_steps=100, decay_steps=500)
+    build_lr_scheduler(optimizer, cfg, 1000)
+    assert optimizer.param_groups[0]["lr"] == 0.0
+
+    fake_trainer = SimpleNamespace(_engine=SimpleNamespace(optimizer=optimizer), _initial_optimizer_lrs=[6e-5])
+    Trainer._restore_optimizer_peak_lrs(fake_trainer)
+    assert optimizer.param_groups[0]["lr"] == 6e-5
+    rebuilt = build_lr_scheduler(optimizer, cfg, 500)
+    assert rebuilt.base_lrs == [6e-5]
