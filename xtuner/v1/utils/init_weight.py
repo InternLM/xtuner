@@ -71,6 +71,15 @@ def default_init_weights(module: nn.Module) -> set[str]:
             )
             return
 
+        # Legacy hook kept for concept modules whose parameters live inside
+        # containers (for example ParameterList) or use custom names.
+        extra_init = getattr(module, "init_extra_weights", None)
+        if callable(extra_init):
+            extra_params = extra_init()
+            initialized_params.update(
+                clean_param_name(f"{name}.{param_name}" if name else param_name) for param_name in extra_params
+            )
+
         if hasattr(module, "bias") and module.bias is not None:
             bias = cast(torch.Tensor, module.bias)
             init_params(bias, nn.init.zeros_)

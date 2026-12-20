@@ -1,6 +1,7 @@
 # modified from
 # https://github.com/fla-org/flash-linear-attention/tree/v0.4.2/fla/ops/gated_delta_rule/chunk.py
 # to support torch.compile
+# Upstream license: flash-linear-attention (https://github.com/fla-org/flash-linear-attention).
 
 import warnings
 

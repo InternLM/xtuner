@@ -2,7 +2,6 @@ import importlib
 import json
 import multiprocessing as py_mp
 import os
-import pydoc
 import re
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -50,6 +49,7 @@ from xtuner.v1.module.mtp.config import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0, profile_time_and_memory
 from xtuner.v1.utils.compile import MaybeCompile, is_compiled_function, maybe_compile
+from xtuner.v1.utils.import_utils import resolve_dotted_target
 from xtuner.v1.utils.load_spec import (
     HFSavePlan,
     LoadSpec,
@@ -1073,10 +1073,15 @@ class BaseModel(nn.Module):
         reshard_after_forward: bool,
         offload_policy: CPUOffloadPolicy | None,
         module: nn.Module | None = None,
+        mp_policy: MixedPrecisionPolicy | None = None,
     ) -> None:
         target = module or self
+        if mp_policy is not None:
+            self.precision.set_default_mp_policy(mp_policy)
         ignored_params: set[nn.Parameter] = set()
         pinned = self.precision.param_names
+        if pinned:
+            self.__dict__.setdefault("_fsdp_ignored_param_names", set()).update(pinned)
         world_mesh = self.world_mesh
         if pinned and world_mesh is not None:
             # Map parameters back to their root-relative names via `self` rather than `target`: a
@@ -1741,6 +1746,24 @@ class BaseModel(nn.Module):
                 device=device,
             )
 
+    def _get_save_dtype(self, name: str, dtype: torch.dtype) -> torch.dtype:
+        """Return the checkpoint dtype for a runtime or HF parameter name.
+
+        Args:
+            name (str): Runtime parameter name or one of its HF keys.
+            dtype (torch.dtype): Runtime tensor dtype.
+
+        Returns:
+            torch.dtype: Checkpoint dtype selected by :class:`PrecisionPolicy`.
+        """
+        runtime_name = self._clean_param_name(name)
+        if runtime_name not in self.load_spec_mapping:
+            for candidate, spec in self.load_spec_mapping.items():
+                if name in spec.global_hf_keys or name in self.to_hf_key_list(candidate):
+                    runtime_name = candidate
+                    break
+        return self.precision.save_dtype(runtime_name, dtype, is_buffer=False)
+
     def _make_hf_save_item(
         self,
         param: torch.Tensor,
@@ -2128,25 +2151,7 @@ class BaseModel(nn.Module):
         weight_map = reduce(lambda x, y: x | y, weight_map_list)
 
         if not dist.is_initialized() or dist.get_rank() == 0:
-            if self.config.hf_config is None and self._hf_path is None:
-                raise RuntimeError("Internal Error, both self.config.hf_config and self._hf_path are None")
-
-            if self.config.hf_config is not None:
-                self.config.save_hf(hf_dir)
-            else:  # if self._hf_path is not None:
-                for file in cast(Path, self._hf_path).iterdir():
-                    if file.suffix != ".safetensors":
-                        # Copy the model config and tokenizer files to the save path
-                        target_path = hf_dir / file.name
-                        if file.is_file():
-                            copy(file, target_path)
-                        else:
-                            copytree(file, target_path, ignore_dangling_symlinks=True, dirs_exist_ok=True)
-
-            # write or overwrite `model.safetensors.index.json`
-            with open(hf_dir / "model.safetensors.index.json", "w") as f:
-                index = {"weight_map": weight_map}
-                json.dump(index, f, indent=2, ensure_ascii=False)
+            self._write_hf_index_and_config(hf_dir=hf_dir, weight_map=weight_map)
 
         if dist.is_initialized():
             torch.distributed.barrier()
@@ -2570,14 +2575,14 @@ class BaseModel(nn.Module):
             return
 
     def _compile_overwrite(self, func_name: str, compile_options: TorchCompileOption | None = None):
-        """Overwrite a function in a module with a new function.
+        """Enable compilation without leaking module methods to other model
+        instances.
 
         Args:
             func_name (str): The name of the function to overwrite.
-            new_func (FunctionType): The new function to use.
-            module: The module containing the function to overwrite.
+            compile_options (TorchCompileOption | None): Options passed to ``torch.compile``.
         """
-        compiled_function = cast(FunctionType | MaybeCompile, pydoc.locate(func_name))
+        compiled_function = cast(FunctionType | MaybeCompile, resolve_dotted_target(func_name))
 
         if compile_options is None:
             compile_options = {}
@@ -2611,7 +2616,23 @@ class BaseModel(nn.Module):
                 cls = getattr(import_module(module_name), class_name)
 
                 if not is_compiled_function(compiled_function):
-                    setattr(cls, method_name, torch.compile(compiled_function, **compile_options))
+                    if issubclass(cls, nn.Module):
+                        for module in self.modules():
+                            if getattr(type(module), method_name, None) is compiled_function:
+                                compiled = torch.compile(compiled_function, **compile_options)
+
+                                def compiled_method(self, *args, __compiled=compiled, **kwargs):
+                                    return __compiled(self, *args, **kwargs)
+
+                                if is_compiled_function(compiled):
+                                    setattr(
+                                        compiled_method,
+                                        "get_compiler_config",
+                                        getattr(compiled, "get_compiler_config"),
+                                    )
+                                setattr(module, method_name, compiled_method.__get__(module, type(module)))
+                    else:
+                        setattr(cls, method_name, torch.compile(compiled_function, **compile_options))
 
         full_name = get_function_full_qualname(compiled_function)  # type: ignore[arg-type]
         logger.debug(f"Enabling torch.compile for function {full_name} with options: {compile_options}")
@@ -2657,6 +2678,10 @@ class BaseModel(nn.Module):
     def _maybe_enable_compile(self, compile_cfg: dict[str, TorchCompileOption]):
         if compile_cfg:
             torch._dynamo.config.cache_size_limit = 256
+            if hasattr(torch._dynamo.config, "recompile_limit"):
+                torch._dynamo.config.recompile_limit = 256
+            if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+                torch._dynamo.config.accumulated_recompile_limit = 2048
 
         for target, option in compile_cfg.items():
             self._compile_overwrite(target, option)

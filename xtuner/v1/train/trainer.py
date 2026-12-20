@@ -2,7 +2,6 @@ import contextlib
 import gc
 import inspect
 import json
-import math
 import os
 import pickle
 import sys
@@ -32,15 +31,15 @@ from cyclopts import Parameter
 from mmengine import load
 from mmengine.dist import get_rank, get_world_size
 from mmengine.runner import set_random_seed
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_serializer, model_validator
 from torch.distributed import init_process_group
 from torch.distributed.device_mesh import init_device_mesh
-from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
 from typing_extensions import NotRequired, Self, TypedDict
 
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1._writer import get_writer
 from xtuner.v1.config import FSDPConfig, LRConfig, OptimConfig
+from xtuner.v1.data_proto.micro_batch import pack_micro_batches
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.datasets.config import BaseDataloaderConfig, DataloaderConfig, DatasetConfigList
 from xtuner.v1.engine import TrainEngine
@@ -78,6 +77,7 @@ from xtuner.v1.utils.internal_metrics import (
     InternalMetricsRecorder,
     flatten_internal_metrics_for_logs,
 )
+from xtuner.v1.utils.lr_scheduler import build_lr_scheduler, load_lr_scheduler_state
 from xtuner.v1.utils.numa_affinity import try_bind_numa
 
 from .sp_batch_broadcast import broadcast_batch, broadcast_control, mirror_base_seed_draw
@@ -388,6 +388,7 @@ class LoadCheckpointConfig(BaseModel):
     checkpoint_path: str | Path | None = None
     load_optimizer_states: bool = True
     load_optimizer_args: bool = True
+    load_rng_state: bool = True
     load_dataset: bool = True
     load_scheduler: bool = True
     offload_optimizer_first_step: bool = False
@@ -438,6 +439,8 @@ class TrainerConfig(BaseModel):
     profile_time: bool = True
     profile_memory: bool = False
     intra_layer_micro_batch: int = 1
+    # Number of collated text packs merged before SP; distinct from GBS / DP.
+    micro_batch_size: int = Field(default=1, ge=1, strict=True)
     seed: int = 42
     dist_backend: str | None = None
     debug: bool = False
@@ -447,6 +450,12 @@ class TrainerConfig(BaseModel):
     grad_norm_dtype: torch.dtype = torch.float32
     hooks_config: HooksConfig = HooksConfig()
     internal_metrics_cfg: InternalMetricsConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_packed_micro_batch(self):
+        if self.micro_batch_size > 1 and self.intra_layer_micro_batch != 1:
+            raise ValueError("Packed micro_batch_size > 1 requires intra_layer_micro_batch=1")
+        return self
 
     @model_validator(mode="after")
     def _convert_work_dir(self):
@@ -577,7 +586,13 @@ class Trainer:
         trainer_cfg: TrainerConfig | None = None,
         hooks_config: HooksConfig = HooksConfig(),
         internal_metrics_cfg: InternalMetricsConfig | None = None,
+        micro_batch_size: int = 1,
     ):
+        if type(micro_batch_size) is not int or micro_batch_size < 1:
+            raise ValueError("micro_batch_size must be a positive integer")
+        if micro_batch_size > 1 and intra_layer_micro_batch != 1:
+            raise ValueError("Packed micro_batch_size > 1 requires intra_layer_micro_batch=1")
+        self._packed_micro_batch_size = micro_batch_size
         self._do_clip = do_clip
         self._grad_norm_dtype = grad_norm_dtype
         self._dataloader_config = dataloader_cfg
@@ -668,6 +683,11 @@ class Trainer:
 
         if tokenizer_path is not None:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+            from xtuner.v1.model.dense.conceptlm_ncp_dense_9b import ConceptLMNCPDense9BConfig
+
+            if isinstance(model_cfg, ConceptLMNCPDense9BConfig):
+                self.tokenizer.model_max_length = model_cfg.max_position_embeddings
+                self.tokenizer.init_kwargs["model_max_length"] = model_cfg.max_position_embeddings
         else:
             self.tokenizer = UTF8ByteTokenizer()
             log_rank0.info(f"Using toy tokenizer: {self.tokenizer}!")
@@ -685,8 +705,18 @@ class Trainer:
         self.sp_mesh = self.data_mesh["sp"]
 
         if global_batch_size is None:
-            global_batch_size = self.data_mesh["dp"].size() * intra_layer_micro_batch
+            global_batch_size = self.data_mesh["dp"].size() * intra_layer_micro_batch * micro_batch_size
         self._global_batch_size = global_batch_size
+        if micro_batch_size > 1:
+            if self.micro_batch_size % micro_batch_size:
+                raise ValueError(
+                    f"Packs per DP rank ({self.micro_batch_size}) must be divisible by "
+                    f"packed micro_batch_size ({micro_batch_size})"
+                )
+            log_rank0.info(
+                f"Packing {micro_batch_size} text packs before SP per forward; "
+                f"{self.micro_batch_size // micro_batch_size} forwards per optimizer step"
+            )
 
         self._resolve_model_loss_cfg(model_cfg, loss_cfg)
 
@@ -764,6 +794,10 @@ class Trainer:
             intra_layer_micro_batch=intra_layer_micro_batch,
         )
         self._lr_cfg = lr_cfg
+        optimizer = getattr(self._engine, "optimizer", None)
+        self._initial_optimizer_lrs = (
+            [float(group["lr"]) for group in optimizer.param_groups] if optimizer is not None else None
+        )
         self._lr_scheduler = self.build_lr_scheduler(lr_cfg, self.total_step)
 
         self.loss_cfg = loss_cfg
@@ -860,6 +894,7 @@ class Trainer:
             profile_time=config.profile_time,
             profile_memory=config.profile_memory,
             intra_layer_micro_batch=config.intra_layer_micro_batch,
+            micro_batch_size=config.micro_batch_size,
             seed=config.seed,
             backend=config.dist_backend,
             debug=config.debug,
@@ -881,6 +916,11 @@ class Trainer:
         This method executes the main training loop, iterating through the dataset and performing training steps. It
         handles data loading, forward pass, backward pass, optimization, logging, and checkpointing.
         """
+        if os.environ.get("XTUNER_COMPILE_WARMUP_PLAN"):
+            from xtuner.v1.train.compile_warmup import run as run_compile_warmup
+
+            run_compile_warmup(self)
+
         if self._async_hf_export or self._async_checkpoint:
             self._async_save_monitor.start()
 
@@ -972,6 +1012,9 @@ class Trainer:
         dist.barrier()
 
     def _prepare_model_input(self, data_batch) -> list[ModelItem]:
+        # Packing must precede both SP splitting and loss-context calibration.
+        if self._packed_micro_batch_size > 1:
+            data_batch = pack_micro_batches(data_batch, self._packed_micro_batch_size)
         seq_ctx_list: list[SequenceContext] = []
 
         # 1. Extract seq_ctx
@@ -1220,54 +1263,7 @@ class Trainer:
         Returns:
             torch.optim.lr_scheduler.LRScheduler: Configured learning rate scheduler.
         """
-        if lr_cfg.warmup_ratio < 1:
-            warmup_steps = int(lr_cfg.warmup_ratio * scheduler_step)
-        else:
-            warmup_steps = int(lr_cfg.warmup_ratio)
-
-        def warmup_fn(x):
-            return x / warmup_steps if x < warmup_steps else 1
-
-        warmup_scheduler = LambdaLR(self._engine.optimizer, warmup_fn)
-
-        scheduler: torch.optim.lr_scheduler.LRScheduler
-        if lr_cfg.lr_type == "linear":
-            scheduler = LinearLR(
-                self._engine.optimizer,
-                start_factor=1.0,
-                end_factor=lr_cfg.lr_min / self._engine.optimizer.defaults["lr"],
-                total_iters=scheduler_step - warmup_steps,
-            )
-        elif lr_cfg.lr_type == "cosine":
-            # CosineAnnealingLR uses one absolute eta_min for every parameter group,
-            # making a low-LR head converge to the same floor as the base group
-            # (and even increase its LR if its initial LR is below eta_min).
-            # Instead, apply one cosine multiplier to each group's initial LR:
-            # lr_min is the base LR floor, and a head with base_lr / 64 ends at
-            # lr_min / 64, preserving its LR ratio throughout the schedule.
-            min_ratio = lr_cfg.lr_min / self._engine.optimizer.defaults["lr"]
-
-            def cosine_fn(step: int) -> float:
-                progress = min(step / (scheduler_step - warmup_steps), 1.0)
-                return min_ratio + (1 - min_ratio) * (1 + math.cos(math.pi * progress)) / 2
-
-            scheduler = LambdaLR(self._engine.optimizer, cosine_fn)
-        elif lr_cfg.lr_type == "constant":
-            scheduler = LambdaLR(self._engine.optimizer, lambda x: 1.0)
-        else:
-            raise ValueError(f"Unsupported lr type: {lr_cfg.lr_type}")
-        # SequentialLR initializes only its first (warmup) scheduler, leaving the
-        # main scheduler at step -1. With a zero milestone, its first step only
-        # advances the main scheduler to 0, repeating the peak LR for one update.
-        # Skip the wrapper when there is no warmup to avoid this one-step delay.
-        if warmup_steps == 0:
-            return scheduler
-        lr_scheduler = SequentialLR(
-            optimizer=self._engine.optimizer,
-            schedulers=[warmup_scheduler, scheduler],
-            milestones=[warmup_steps],
-        )
-        return lr_scheduler
+        return build_lr_scheduler(self._engine.optimizer, lr_cfg, scheduler_step)
 
     def _maybe_check_health(self):
         if self._check_health_interval is None:
@@ -2045,7 +2041,9 @@ class Trainer:
 
         if dataloader_cfg.pad_token_id is None:
             dataloader_cfg.pad_token_id = pad_token_id
-        elif dataloader_cfg.pad_token_id != pad_token_id:
+        elif dataloader_cfg.pad_token_id != pad_token_id and not getattr(
+            dataloader_cfg, "preserve_pad_token_id", False
+        ):
             log_rank0.warning(
                 f"Dataloader pad_token_id {dataloader_cfg.pad_token_id} is different from tokenizer "
                 f"pad_token_id {pad_token_id}. Using tokenizer pad_token_id {pad_token_id}."
@@ -2164,11 +2162,27 @@ class Trainer:
             if not scheduler_path.exists():
                 raise FileNotFoundError(f"Scheduler path {scheduler_path} does not exist.")
             lr_scheduler_state = torch.load(scheduler_path, map_location=DEVICE)
-            self._lr_scheduler.load_state_dict(lr_scheduler_state)
+            load_lr_scheduler_state(self._lr_scheduler, lr_scheduler_state)
         else:
             assert self.total_step > self._cur_step
             scheduler_step = self.total_step - self._cur_step
+            self._restore_optimizer_peak_lrs()
             self._lr_scheduler = self.build_lr_scheduler(self._lr_cfg, scheduler_step)
+
+    def _restore_optimizer_peak_lrs(self) -> None:
+        """Restore pre-scheduler group LRs before rebuilding a fresh scheduler.
+
+        Constructing a scheduler with explicit warmup mutates optimizer group LRs to the
+        first-step value (often zero). A model-only or fresh-optimizer checkpoint load that
+        rebuilds the scheduler (``load_scheduler=False``) must recover the configured peak
+        LRs instead of treating those first-step values as the new peaks.
+        """
+        optimizer = getattr(self._engine, "optimizer", None)
+        initial_lrs = getattr(self, "_initial_optimizer_lrs", None)
+        if optimizer is None or initial_lrs is None or len(optimizer.param_groups) != len(initial_lrs):
+            return
+        for group, peak_lr in zip(optimizer.param_groups, initial_lrs, strict=True):
+            group["lr"] = peak_lr
 
     def _resume_dataloader(self, dataloader_path: Path):
         if not dataloader_path.exists():

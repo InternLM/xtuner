@@ -53,6 +53,10 @@ DENSE_COMPILE_CFG: dict[str, TorchCompileOption] = {
 }
 
 
+class DenseModelOutputs(ModelOutputs):
+    mtp_loss: torch.Tensor | None = None
+
+
 class Dense(BaseModel):
     config: TransformerConfig
     mtp_decoder_layer_type: Literal["full_attention", "sliding_attention", "linear_attention"] | None = None

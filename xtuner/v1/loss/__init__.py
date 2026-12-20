@@ -2,6 +2,7 @@ from .aux_loss import AuxLossConfig, AuxLossContext
 from .base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from .ce_loss import CELossConfig, CELossContext, LMHeadLossContext
 from .chunk_loss import ChunkLoss
+from .conceptlm_loss import ConceptLMLossConfig, ConceptLMLossContext
 from .critic_loss import CriticLossConfig, CriticLossContext, CriticLossKwargs
 from .moe_loss import (
     BalancingLossConfig,
@@ -26,6 +27,8 @@ __all__ = [
     "ZLossKwargs",
     "CELossContext",
     "CELossConfig",
+    "ConceptLMLossConfig",
+    "ConceptLMLossContext",
     "ChunkLoss",
     "CriticLossConfig",
     "CriticLossContext",

@@ -212,15 +212,17 @@ class TrainEngine:
         )
         iters_per_step = self.grad_accumulation_steps(len(data_batches))
 
+        fsdp_accumulation_no_sync = self.fsdp_cfg.gradient_accumulation_no_sync and iters_per_step > 1
         if self._count == 0:
             log_rank0.info(f"grad_accumulation_steps: {iters_per_step}")
+            log_rank0.info(f"FSDP2 gradient accumulation no_sync: {fsdp_accumulation_no_sync}")
             self._count += 1
 
         micro_batch_iter = 0
         micro_batch_results = []
 
         data_batch_info = self.model.pre_micro_batch_forward(data_batches)
-        total_loss = torch.tensor(0.0, device=DEVICE)
+        total_loss = torch.zeros((), device=DEVICE)
 
         # Saved-tensor offload is scoped to one complete optimizer step. All
         # microbatch backwards are done inside this scope, so no saved
@@ -229,7 +231,21 @@ class TrainEngine:
         # dropping their references. `finally` guarantees the release even
         # when backward raises (OOM retry, NaN abort, ...).
         try:
+            if fsdp_accumulation_no_sync:
+                model = cast(Any, self.model)
+                model.set_requires_gradient_sync(False)
+                model.set_reshard_after_backward(False)
+
             for i in range(0, len(data_batches), intra_layer_micro_batch):
+                is_last_micro_batch = micro_batch_iter == iters_per_step - 1
+                if fsdp_accumulation_no_sync and is_last_micro_batch:
+                    # FSDP2's no_sync equivalent. Non-final micro-batches keep
+                    # full parameters and accumulate full gradients locally;
+                    # the final backward performs the only gradient reduction
+                    # and reshards parameters for the optimizer step.
+                    model = cast(Any, self.model)
+                    model.set_requires_gradient_sync(True)
+                    model.set_reshard_after_backward(True)
                 ProberList.set_micro_batch_iter(micro_batch_iter)
                 micro_batch_iter += 1
                 data_batch = data_batches[i : i + intra_layer_micro_batch]
@@ -263,6 +279,12 @@ class TrainEngine:
 
             batch_forward_info = self.model.post_micro_batch_forward(micro_batch_results)
         finally:
+            if fsdp_accumulation_no_sync:
+                # Keep the model reusable if forward/backward raises before the
+                # final micro-batch restores the normal FSDP2 state.
+                model = cast(Any, self.model)
+                model.set_requires_gradient_sync(True)
+                model.set_reshard_after_backward(True)
             OffloadManager().clear_step()
         return TrainStepInfo(total_loss=total_loss.item(), **data_batch_info, **batch_forward_info)
 

@@ -3,7 +3,7 @@ import os
 import pydoc
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Iterable, Literal, Optional, Protocol, Union, overload, runtime_checkable
+from typing import Annotated, ClassVar, Iterable, Literal, Optional, Protocol, Union, overload, runtime_checkable
 
 import torch
 from cyclopts import Parameter
@@ -19,15 +19,21 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.utils import get_logger, log_rank0, profile_time
 
 from ..datasets.collator import ColateItem
+from .attention_balanced_sampler import AttentionBalancedSampler
 from .collator import (
+    conceptlm_pretrain_collator,
+    exact_length_sft_llm_collator,
     fake_collator,
     glm53_vl_sft_collator,
     intern_s1_vl_sft_collator,
     qwen3_vl_sft_collator,
     sft_llm_collator,
+    single_sequence_sft_llm_collator,
 )
 from .dataloader import BaseDataloader, Dataloader
 from .jsonl import JsonlDataset
+from .megatron_indexed import MegatronIndexedDataset, resolve_megatron_prefixes
+from .ncp_packed import NCPPackedDataset, ncp_packed_collator
 from .packing import ExpandSoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
 from .preset_pack import PresetPackDataset
 from .preset_sampler import PresetSampler
@@ -52,11 +58,18 @@ class DatasetConfig(BaseModel):
     enable_mmap_shared: Annotated[bool, Parameter(group="dataset")] = False
     media_root: Annotated[str | None, Parameter(group="dataset")] = ""
     disable_filter: Annotated[bool, Parameter(group="dataset")] = False
+    sequence_length: Annotated[
+        int | None,
+        Parameter(
+            group="dataset",
+            help="Source tokens per sample; causal SFT collators produce one fewer model token, so use target length + 1",
+        ),
+    ] = None
 
     def build(
         self,
         tokenize_fn: Optional["CachableTokenizeFunction"] = None,
-    ) -> "JsonlDataset":
+    ) -> "JsonlDataset | MegatronIndexedDataset | NCPPackedDataset":
         if self.class_name == "JsonlDataset":
             return JsonlDataset(
                 tokenize_fn=tokenize_fn,
@@ -79,6 +92,18 @@ class DatasetConfig(BaseModel):
                 media_root=self.media_root,
                 cache_dir=self.cache_dir,
                 cache_tag=self.cache_tag,
+            )
+        elif self.class_name == "MegatronIndexedDataset":
+            return MegatronIndexedDataset(
+                anno_path=self.anno_path,
+                sample_ratio=self.sample_ratio,
+                name=self.name,
+                sequence_length=self.sequence_length,
+            )
+        elif self.class_name == "NCPPackedDataset":
+            return NCPPackedDataset(
+                anno_path=self.anno_path,
+                sequence_length=self.sequence_length,
             )
         else:
             raise ValueError(f"Unsupported class_name: {self.class_name}")
@@ -106,8 +131,8 @@ DatasetConfigListAdatper = TypeAdapter(DatasetConfigList, config=ConfigDict(arbi
 # TODO: (huanghaian) Moving arguments to dataset config
 def build_datasets(
     dataset_config: DatasetConfigList, tokenizer: PreTrainedTokenizer, tokenizer_hash: str | None = None
-) -> list[JsonlDataset]:
-    datasets: list[JsonlDataset] = []
+) -> list[JsonlDataset | MegatronIndexedDataset | NCPPackedDataset]:
+    datasets: list[JsonlDataset | MegatronIndexedDataset | NCPPackedDataset] = []
     assert len(dataset_config) > 0
 
     if tokenizer_hash is None:
@@ -118,7 +143,12 @@ def build_datasets(
         assert isinstance(_dataset_config, DatasetConfig)
         _tokenize_fn_name = config["tokenize_fn"]
         anno_path = _dataset_config.anno_path
-        if os.path.isfile(anno_path):
+        all_anno_path: list[str | Path]
+        if _dataset_config.class_name == "MegatronIndexedDataset":
+            all_anno_path = [*resolve_megatron_prefixes(anno_path)]
+        elif _dataset_config.class_name == "NCPPackedDataset":
+            all_anno_path = [Path(anno_path)]
+        elif os.path.isfile(anno_path):
             all_anno_path = [anno_path]
         else:
             all_anno_path = [
@@ -128,9 +158,12 @@ def build_datasets(
         all_anno_path.sort()
         for anno_path in all_anno_path:
             _dataset_config = copy.deepcopy(_dataset_config)
-            _dataset_config.anno_path = anno_path
-            anno_name = os.path.basename(anno_path)  # for debug
-            _tokenize_fn = _tokenize_fn_name.build(tokenizer, tokenizer_hash=tokenizer_hash, anno_name=anno_name)
+            _dataset_config.anno_path = str(anno_path)
+            anno_name = os.path.basename(str(anno_path))  # for debug
+            if _dataset_config.class_name in {"MegatronIndexedDataset", "NCPPackedDataset"}:
+                _tokenize_fn = None
+            else:
+                _tokenize_fn = _tokenize_fn_name.build(tokenizer, tokenizer_hash=tokenizer_hash, anno_name=anno_name)
             _dataset = _dataset_config.build(_tokenize_fn)
             if get_rank() == 0:
                 logger.debug(
@@ -263,6 +296,9 @@ def build_dataloader(
 
 
 class BaseDataloaderConfig(BaseModel):
+    # Native prepacked inputs can own a padding contract independent of the HF tokenizer.
+    preserve_pad_token_id: ClassVar[bool] = False
+
     def build(
         self,
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
@@ -286,6 +322,10 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator",
             "qwen3_vl_sft_collator",
             "glm53_vl_sft_collator",
+            "single_sequence_sft_llm_collator",
+            "exact_length_sft_llm_collator",
+            "conceptlm_pretrain_collator",
+            "ncp_packed_collator",
             "fake_collator",
         ]
         | str,
@@ -327,9 +367,27 @@ class DataloaderConfig(BaseDataloaderConfig):
         Parameter(help="path to sampler order .npy (mmap read); required when pack_level='preset'"),
     ] = None
     round_up: Annotated[bool, Parameter(help="enable or disable round up mode")] = True
+    shuffle: Annotated[bool, Parameter(help="shuffle dataset indices in ParallelSampler")] = True
+    dp_attention_balance: Annotated[
+        bool, Parameter(help="balance NCP packed attention costs within each global batch across DP ranks")
+    ] = False
     sp_media_dedup: Annotated[
         bool, Parameter(help="Only the SP leader builds a runtime loader; broadcast complete batches")
     ] = False
+
+    @model_validator(mode="after")
+    def _validate_dp_attention_balance(self):
+        if self.dp_attention_balance and (
+            self.pack_level != "none"
+            or self.sampler_type != "none"
+            or self.group_by_length
+            or self.collator != "ncp_packed_collator"
+        ):
+            raise ValueError(
+                "dp_attention_balance requires pack_level='none', sampler_type='none', "
+                "group_by_length=False and collator='ncp_packed_collator'"
+            )
+        return self
 
     @staticmethod
     def _force_preset_pack_settings(dataset_config_list: "DatasetConfigList") -> "DatasetConfigList":
@@ -371,6 +429,10 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator": intern_s1_vl_sft_collator,
             "qwen3_vl_sft_collator": qwen3_vl_sft_collator,
             "glm53_vl_sft_collator": glm53_vl_sft_collator,
+            "single_sequence_sft_llm_collator": single_sequence_sft_llm_collator,
+            "exact_length_sft_llm_collator": exact_length_sft_llm_collator,
+            "conceptlm_pretrain_collator": conceptlm_pretrain_collator,
+            "ncp_packed_collator": ncp_packed_collator,
             "fake_collator": fake_collator,
         }
         collator = builtin.get(self.collator) or pydoc.locate(self.collator)
@@ -444,6 +506,15 @@ class DataloaderConfig(BaseDataloaderConfig):
 
         assert isinstance(datasets, list), "datasets must be a list of datasets."
 
+        jsonl_datasets: list[JsonlDataset] = []
+        if self.pack_level != "none":
+            for dset in datasets:
+                if not isinstance(dset, JsonlDataset):
+                    raise TypeError(
+                        f"pack_level={self.pack_level!r} requires JsonlDataset inputs, got {type(dset).__name__}"
+                    )
+                jsonl_datasets.append(dset)
+
         if self.pack_level != "none" and get_rank == 0:
             num_tokens = sum(dset.num_tokens.sum() for dset in datasets if dset.num_tokens is not None)
             logger.debug(f"[Dataset] {num_tokens} tokens.")
@@ -460,7 +531,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             if self.pack_level == "soft":
                 log_rank0.info("[Dataset] Start packing data of ExpandSoftPackDataset.")
                 dataset = ExpandSoftPackDataset(
-                    datasets,
+                    jsonl_datasets,
                     pack_max_length=self.pack_max_length,
                     pack_chunk_size=self.pack_chunk_size,
                     pack_workers=self.pack_workers,
@@ -471,7 +542,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             elif self.pack_level == "mllm_hybrid":
                 log_rank0.info("[Dataset] Start packing data of MLLMPretrainHybridPackDataset.")
                 dataset = MLLMPretrainHybridPackDataset(
-                    datasets,
+                    jsonl_datasets,
                     pack_max_length=self.pack_max_length,
                     pack_chunk_size=self.pack_chunk_size,
                     pack_workers=self.pack_workers,
@@ -482,7 +553,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             elif self.pack_level == "hard":
                 log_rank0.info("[Dataset] Start packing data of HardPackDataset.")
                 dataset = HardPackDataset(
-                    datasets,
+                    jsonl_datasets,
                     pack_max_length=self.pack_max_length,
                     pack_chunk_size=self.pack_chunk_size,
                     pack_workers=self.pack_workers,
@@ -494,7 +565,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             elif self.pack_level == "__legacy":
                 log_rank0.info("[Dataset] Start packing data of _LegacySoftPackDataset.")
                 dataset = _LegacySoftPackDataset(
-                    datasets,
+                    jsonl_datasets,
                     pack_max_length=self.pack_max_length,
                     global_pack=self.global_pack,
                     seed=seed,
@@ -506,7 +577,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                     )
                 log_rank0.info("[Dataset] Start loading PresetPackDataset.")
                 dataset = PresetPackDataset(
-                    datasets,
+                    jsonl_datasets,
                     pack_config_path=self.pack_config_path,
                     pack_max_length=self.pack_max_length,
                 )
@@ -530,7 +601,17 @@ class DataloaderConfig(BaseDataloaderConfig):
                 return None
 
         sampler: LengthGroupedSampler | ParallelSampler | RandomSampler | SequentialSampler | PresetSampler
-        if self.sampler_type == "preset":
+        effective_shuffle = self.shuffle if shuffle is True else shuffle
+        if self.dp_attention_balance:
+            sampler = AttentionBalancedSampler(
+                dataset=dataset,
+                dp_mesh=dp_mesh,
+                global_batch_size=global_batch_size,
+                shuffle=effective_shuffle,
+                seed=seed,
+                round_up=self.round_up,
+            )
+        elif self.sampler_type == "preset":
             assert isinstance(dataset, PresetPackDataset)
             assert self.sampler_config_path is not None
             sampler = PresetSampler(
@@ -567,7 +648,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                 dataset=dataset,  # type: ignore[arg-type]
                 dp_mesh=dp_mesh,
                 global_batch_size=global_batch_size,
-                shuffle=shuffle,
+                shuffle=effective_shuffle,
                 seed=seed,
                 round_up=self.round_up,
             )

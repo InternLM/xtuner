@@ -19,7 +19,9 @@ from .compose.qwen3_vl import (
     Qwen3VLMoE30BA3Config,
     Qwen3VLMoE235BA22Config,
 )
+from .dense.conceptlm_ncp_dense_9b import ConceptLMNCPDense9BConfig
 from .dense.dense import Dense
+from .dense.ncp_dense_9b_text import NCPDense9BTextConfig
 from .dense.qwen2 import Qwen2Dense7BConfig, Qwen2DenseConfig
 from .dense.qwen3 import Qwen3Dense0P6BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
 from .moe.deepseek_v3 import DeepSeekV3Config
@@ -81,6 +83,8 @@ def get_model_config_from_hf(model_path: Path):
 
 
 __all__ = [
+    "NCPDense9BTextConfig",
+    "ConceptLMNCPDense9BConfig",
     "BaseModel",
     "TransformerConfig",
     "Qwen3DenseConfig",

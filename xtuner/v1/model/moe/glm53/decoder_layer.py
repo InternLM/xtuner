@@ -126,11 +126,20 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
     def _forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         seq_ctx: SequenceContext,
+        mudd_streams: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if not self.use_mhc:
-            return super()._forward(hidden_states, position_embeddings=position_embeddings, seq_ctx=seq_ctx)
+            return super()._forward(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                seq_ctx=seq_ctx,
+                mudd_streams=mudd_streams,
+            )
+        if mudd_streams is not None:
+            raise NotImplementedError("MUDD does not support Glm53DenseDecoderLayer mHC")
+        assert position_embeddings is not None
         assert self.mhc_cfg is not None
 
         # ---- attention site: hidden_states is [B, S, hc_mult, hidden_size]
@@ -145,7 +154,7 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
             self.mhc_cfg.hc_mult,
             self.mhc_cfg.hc_sinkhorn_iters,
             self.mhc_cfg.hc_eps,
-            norm_eps=self.input_layernorm.variance_epsilon,
+            norm_eps=cast(float, self.input_layernorm.variance_epsilon),
             projection_block_size=self.mhc_cfg.projection_block_size,
         )
         attn_outputs: AttnOutputs = self.self_attn(
@@ -164,7 +173,7 @@ class Glm53DenseDecoderLayer(DenseDecoderLayer):
             self.mhc_cfg.hc_mult,
             self.mhc_cfg.hc_sinkhorn_iters,
             self.mhc_cfg.hc_eps,
-            norm_eps=self.post_attention_layernorm.variance_epsilon,
+            norm_eps=cast(float, self.post_attention_layernorm.variance_epsilon),
             projection_block_size=self.mhc_cfg.projection_block_size,
         )
         ffn_out = self.mlp(self.post_attention_layernorm(x))
@@ -232,7 +241,7 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             self.mhc_cfg.hc_mult,
             self.mhc_cfg.hc_sinkhorn_iters,
             self.mhc_cfg.hc_eps,
-            norm_eps=self.input_layernorm.variance_epsilon,
+            norm_eps=cast(float, self.input_layernorm.variance_epsilon),
             projection_block_size=self.mhc_cfg.projection_block_size,
         )
         attention_forward = cast(Callable[..., AttnOutputs], self.self_attn)
@@ -255,7 +264,7 @@ class Glm53MoEDecoderLayer(MoEDecoderLayer):
             self.mhc_cfg.hc_mult,
             self.mhc_cfg.hc_sinkhorn_iters,
             self.mhc_cfg.hc_eps,
-            norm_eps=self.post_attention_layernorm.variance_epsilon,
+            norm_eps=cast(float, self.post_attention_layernorm.variance_epsilon),
             projection_block_size=self.mhc_cfg.projection_block_size,
         )
         hidden_states = self.post_attention_layernorm(x)

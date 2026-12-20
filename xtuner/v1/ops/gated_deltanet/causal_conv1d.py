@@ -1,4 +1,5 @@
 # Copyright (c) 2024, Tri Dao.
+# Adapted from causal-conv1d (https://github.com/Dao-AILab/causal-conv1d), BSD-3-Clause License.
 
 import causal_conv1d_cuda
 import torch
@@ -63,6 +64,38 @@ def _causal_conv1d_bwd_cpp(
         x = x.transpose(1, 2)
         dout = dout.transpose(1, 2)
         dx = dx.transpose(1, 2)
+        if torch.are_deterministic_algorithms_enabled():
+            # Keep dweight's reduction boundaries tied to documents rather
+            # than the SP-dependent packed tensor. The scan stays inside the
+            # custom op, outside the torch.compile graph.
+            assert initial_states is None and dfinal_states is None and dinitial_states is None
+            for batch_idx in range(x.shape[0]):
+                ids = seq_idx[batch_idx]
+                changes = (ids[1:] != ids[:-1]).nonzero().flatten().add(1).tolist()
+                boundaries = [0, *changes, x.shape[-1]]
+                for start, end in zip(boundaries, boundaries[1:]):
+                    part = (slice(batch_idx, batch_idx + 1), slice(None), slice(start, end))
+                    partial_dw = torch.zeros_like(dweight)
+                    partial_db = torch.zeros_like(dbias) if dbias is not None else None
+                    causal_conv1d_cuda.causal_conv1d_bwd(
+                        x[part],
+                        weight,
+                        bias,
+                        dout[part],
+                        seq_idx[batch_idx : batch_idx + 1, start:end].contiguous(),
+                        None,
+                        None,
+                        dx[part],
+                        partial_dw,
+                        partial_db,
+                        None,
+                        silu_activation,
+                    )
+                    dweight.add_(partial_dw)
+                    if dbias is not None:
+                        assert partial_db is not None
+                        dbias.add_(partial_db)
+            return
     causal_conv1d_cuda.causal_conv1d_bwd(
         x,
         weight,
@@ -145,10 +178,6 @@ def causal_conv1d_bwd_function(
         silu_activation=silu_activation,
     )
 
-    dweight = dweight.type_as(weight)
-    if dbias is not None:
-        assert bias is not None
-        dbias = dbias.type_as(bias)
     return dx, dweight, dbias, dinitial_states
 
 
@@ -186,6 +215,12 @@ class CausalConv1dFn(torch.autograd.Function):
                 final_states_out = torch.empty(batch, width - 1, dim, device=x.device, dtype=x.dtype).transpose(1, 2)
         else:
             final_states_out = None
+        ctx.weight_dtype = weight.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        # Compute with the activation dtype while returning gradients in the
+        # original FP32 parameter dtype, before replica synchronization.
+        weight = weight.to(x.dtype)
+        bias = bias.to(x.dtype) if bias is not None else None
         ctx.activation = activation in ["silu", "swish"]
         out = causal_conv1d_fwd_function(x, weight, bias, seq_idx, initial_states, final_states_out, ctx.activation)
         ctx.save_for_backward(x, weight, bias, seq_idx, initial_states)
@@ -216,8 +251,8 @@ class CausalConv1dFn(torch.autograd.Function):
         )
         return (
             dx,
-            dweight,
-            dbias if bias is not None else None,
+            dweight.to(ctx.weight_dtype),
+            dbias.to(ctx.bias_dtype) if dbias is not None else None,
             None,
             dinitial_states if initial_states is not None else None,
             None,
@@ -237,7 +272,7 @@ def causal_conv1d_fn(
     activation=None,
 ):
     """
-    x: (batch, dim, seqlen)
+    x: (batch, seqlen, dim) if seq_idx is provided, otherwise (batch, dim, seqlen)
     weight: (dim, width)
     bias: (dim,)
     seq_idx: (batch, seqlen)
@@ -245,7 +280,7 @@ def causal_conv1d_fn(
     final_states_out: (batch, dim, width - 1), to be written to
     activation: either None or "silu" or "swish"
 
-    out: (batch, dim, seqlen)
+    out: same layout as x
     """
     return CausalConv1dFn.apply(
         x,

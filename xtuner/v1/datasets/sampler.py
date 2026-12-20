@@ -25,6 +25,13 @@ except ImportError:
 logger = get_logger()
 
 
+def checkpoint_sample_offset(total_consumed_samples: int, total_size: int) -> int:
+    """Preserve an exhausted epoch until the trainer advances its epoch
+    counter."""
+    offset = total_consumed_samples % total_size
+    return total_size if total_consumed_samples > 0 and offset == 0 else offset
+
+
 class ParallelSampler(Sampler):
     """The default data sampler for both distributed and non-distributed
     environment.
@@ -92,8 +99,8 @@ class ParallelSampler(Sampler):
             self.num_samples = len(self.dataset) // global_batch_size * global_batch_size // world_size
             self.total_size = self.num_samples * self.world_size
 
-    def __iter__(self) -> Iterator[int]:
-        """Iterate the indices."""
+    def _get_global_indices(self) -> list[int]:
+        """Build the epoch order before resume slicing and DP sharding."""
         # deterministically shuffle based on epoch and seed
         if self.shuffle:
             g = torch.Generator()
@@ -107,6 +114,12 @@ class ParallelSampler(Sampler):
             indices = (indices * int(self.total_size / len(indices) + 1))[: self.total_size]
         else:
             indices = indices[: self.total_size]
+
+        return indices
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterate the indices."""
+        indices = self._get_global_indices()
 
         # subsample
         indices = indices[self.step + self.rank : self.total_size : self.world_size]
@@ -137,6 +150,8 @@ class ParallelSampler(Sampler):
         Args:
             state_dict (dict): The state of the sampler.
         """
+        if state_dict.get("dp_attention_balance", False) != getattr(self, "dp_attention_balance", False):
+            raise ValueError("Cannot resume with a different DP attention balancing policy.")
         self.epoch = state_dict["epoch"]
         self.step = state_dict["step"]
 
@@ -148,7 +163,7 @@ class ParallelSampler(Sampler):
 
     def get_state_dict(self, total_consumed_steps: int):
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
+        step_mod = checkpoint_sample_offset(total_consumed_steps, self.total_size)
         return {
             "epoch": self.epoch,
             "step": step_mod,
@@ -305,7 +320,7 @@ class LengthGroupedSampler(Sampler):
             dict: The state of the sampler.
         """
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
+        step_mod = checkpoint_sample_offset(total_consumed_steps, self.total_size)
         return {
             "epoch": self.epoch,
             "step": step_mod,
