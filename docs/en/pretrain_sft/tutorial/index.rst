@@ -7,3 +7,4 @@
    config.md
    dataset.md
    chat_template.md
+   ncp_dense_9b.md
