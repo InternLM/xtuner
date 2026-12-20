@@ -27,16 +27,13 @@ from aiohttp import (
 from jinja2 import TemplateError
 
 from transformers import AutoTokenizer
-from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 from xtuner.v1.rl.observability import Observation, observe_phase, otel
 from xtuner.v1.rl.observability.model import ModelRequest, current_model_request
 from xtuner.v1.rl.trace import close_trace, current_trace_runtime
 from xtuner.v1.utils import get_logger
 
-from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .multimodal import (
-    collapse_image_token_spans,
     collect_image_data,
     image_token_spans,
     image_trace_metadata,
@@ -56,7 +53,19 @@ from .session_routing import (
     split_session_path,
     validate_client_max_size,
 )
-from .trace_store import get_store, slice_delta_after_prefix
+from .trace_store import get_store
+from .turn_codec import (
+    TurnCodec,
+)
+from .turn_codec import (
+    resolve_stop_words as _resolve_stop_words,
+)
+from .turn_codec import (
+    strip_messages_stop_words as _strip_messages_stop_words,  # noqa: F401
+)
+from .turn_codec import (
+    strip_stop_words as _strip_stop_words,
+)
 from .utils import fetch_lmdeploy_routes, routed_expert_row_count
 
 
@@ -360,94 +369,6 @@ def _normalize_tool_call_arguments(messages) -> None:
                 fn["arguments"] = _maybe_json_loads(fn["arguments"])
 
 
-def _resolve_stop_words(tokenizer_path: str, tokenizer: Any) -> tuple[str, ...]:
-    """Collect stop-word strings from ``tokenizer.eos_token`` and
-    ``generation_config.json`` ``eos_token_id`` (deduplicated, longest
-    first)."""
-    candidates: list[str] = []
-    eos_token = getattr(tokenizer, "eos_token", None)
-    if isinstance(eos_token, str) and eos_token.strip():
-        candidates.append(eos_token)
-
-    if tokenizer_path:
-        gen_cfg_path = Path(tokenizer_path) / "generation_config.json"
-        try:
-            raw = json.loads(gen_cfg_path.read_text(encoding="utf-8")) if gen_cfg_path.is_file() else None
-        except (OSError, ValueError):
-            raw = None
-        if isinstance(raw, dict):
-            eos_ids = raw.get("eos_token_id")
-            if isinstance(eos_ids, int) and not isinstance(eos_ids, bool):
-                eos_id_list = [eos_ids]
-            elif isinstance(eos_ids, list):
-                eos_id_list = [tid for tid in eos_ids if isinstance(tid, int) and not isinstance(tid, bool)]
-            else:
-                eos_id_list = []
-            if eos_id_list and hasattr(tokenizer, "decode"):
-                for tid in eos_id_list:
-                    try:
-                        decoded = tokenizer.decode([tid], skip_special_tokens=False)
-                    except Exception:
-                        continue
-                    if isinstance(decoded, str) and decoded.strip():
-                        candidates.append(decoded)
-
-    return tuple(sorted(set(candidates), key=lambda s: (-len(s), s)))
-
-
-def _strip_stop_words(content: Any, stop_words: tuple[str, ...]) -> tuple[Any, bool]:
-    """Strip trailing ``stop_words`` from a message ``content`` field (string
-    or list of typed parts).
-
-    Only trailing stop words are removed (never mid-text occurrences). For list
-    ``content`` (OpenAI multi-part or Anthropic content blocks), only the last
-    non-empty text block is trimmed so literal stop words in earlier blocks are
-    preserved.
-
-    Returns ``(content, modified)`` without mutating the input containers.
-    """
-    if not stop_words or content is None:
-        return content, False
-    if isinstance(content, str):
-        cur = content
-        while cur:
-            for sw in stop_words:
-                if sw and cur.endswith(sw):
-                    cur = cur[: -len(sw)]
-                    break
-            else:
-                break
-        if cur != content:
-            return cur, True
-        return content, False
-    if isinstance(content, list):
-        for idx in range(len(content) - 1, -1, -1):
-            part = content[idx]
-            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
-                stripped, changed = _strip_stop_words(part["text"], stop_words)
-                if changed:
-                    new_parts = list(content)
-                    new_parts[idx] = {**part, "text": stripped}
-                    return new_parts, True
-                return content, False
-        return content, False
-    return content, False
-
-
-def _strip_messages_stop_words(messages: list[dict], stop_words: tuple[str, ...]) -> list[dict]:
-    """Strip trailing ``stop_words`` from assistant message ``content`` fields
-    without mutating the input list or message dicts."""
-    if not stop_words:
-        return list(messages)
-    cleaned = list(messages)
-    for idx, msg in enumerate(cleaned):
-        if isinstance(msg, dict) and msg.get("role") == "assistant" and "content" in msg:
-            stripped, changed = _strip_stop_words(msg["content"], stop_words)
-            if changed:
-                cleaned[idx] = {**msg, "content": stripped}
-    return cleaned
-
-
 def _anthropic_response_to_assistant_message(response: dict) -> dict:
     """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
     assistant message.
@@ -664,6 +585,25 @@ class SessionServer:
     def _active_stop_words(self) -> tuple[str, ...]:
         return self.stop_words or ((self.stop_word,) if self.stop_word else ())
 
+    @property
+    def _turn_codec(self) -> TurnCodec:
+        """按 tokenizer/停机符/图像占位键惰性缓存 TurnCodec，兼容 __new__ 直设字段的单测。"""
+        key = (
+            id(self.tokenizer),
+            self._active_stop_words,
+            getattr(self, "multimodal_trace_image_token_id", None),
+        )
+        cached = self.__dict__.get("_turn_codec_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        codec = TurnCodec(
+            self.tokenizer,
+            stop_words=self._active_stop_words,
+            multimodal_trace_image_token_id=getattr(self, "multimodal_trace_image_token_id", None),
+        )
+        self.__dict__["_turn_codec_cache"] = (key, codec)
+        return codec
+
     @cached_property
     def _merge_anthropic_system(self) -> bool:
         from lmdeploy.serve.anthropic.adapter import detect_inline_system_support
@@ -676,38 +616,10 @@ class SessionServer:
         )
         return not detect_inline_system_support(template)
 
-    @cached_property
+    @property
     def _reorders_parallel_tool_results(self) -> bool:
-        """Detect whether the chat template reorders contiguous tool results to
-        match preceding tool_calls.
-
-        Mirrors the custom tokenizer/processor ``can_sort`` rule (e.g. GLM-5.3 ``chat_template.jinja`` /
-        ``processing_glm5.py``) and backend media extraction: when parallel ``tool_calls`` [A, B] receive out-of-order
-        tool results [B, A] containing images, SessionServer must sort via ``sort_tool_messages`` before extracting
-        ``image_data`` so trace storage and multimodal TITO replay stay aligned with the backend's ``<|image|>``
-        placeholder order.
-        """
-        probe = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "call_a", "type": "function", "function": {"name": "f", "arguments": {}}},
-                    {"id": "call_b", "type": "function", "function": {"name": "f", "arguments": {}}},
-                ],
-            },
-            {"role": "tool", "tool_call_id": "call_b", "content": "__XTUNER_PROBE_B__"},
-            {"role": "tool", "tool_call_id": "call_a", "content": "__XTUNER_PROBE_A__"},
-        ]
-        try:
-            rendered = self.tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
-        except Exception:
-            return False
-        if not isinstance(rendered, str):
-            return False
-        pos_a = rendered.find("__XTUNER_PROBE_A__")
-        pos_b = rendered.find("__XTUNER_PROBE_B__")
-        return 0 <= pos_a < pos_b
+        """委托 TurnCodec 探针：模板是否按前置 tool_calls 重排连续 tool 结果。"""
+        return self._turn_codec.reorders_parallel_tool_results
 
     def _parse_trace_request(
         self, req_body: dict, fmt: str, *, skip_images: bool = False
@@ -724,8 +636,7 @@ class SessionServer:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
 
-        if self._reorders_parallel_tool_results:
-            openai_messages = sort_tool_messages(openai_messages)
+        openai_messages = self._turn_codec.normalize_incoming_messages(openai_messages)
 
         images: list[str] = []
         if not skip_images:
@@ -745,7 +656,7 @@ class SessionServer:
                 )
 
         render_options = resolve_render_options(req_body, fmt)
-        cleaned = _strip_messages_stop_words(openai_messages, self._active_stop_words)
+        cleaned = openai_messages
         if images:
             # 跨 Ray RPC 仅传 sha256 摘要键，避免原始 base64 进入 Store Actor。
             messages, media_keys = image_trace_metadata(cleaned)
@@ -767,50 +678,44 @@ class SessionServer:
         messages = list(ctx.messages)
         tools = ctx.tools
         render_options = ctx.template_args
-        prompt_text = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages),
-            tools=tools,
-            add_generation_prompt=True,
-            tokenize=False,
-            **render_options,
-        )
+        codec = self._turn_codec
         parent_seq = match.parent_seq
         prefix_ids: list[int] = []
-        delta_text = prompt_text
+        delta_text = ""
         matched_message_count = 0
         matched_media_count = 0
         prefix_token_count = 0
         prefix_routed = False
         prefix_expert_layout = None
         prefix_multimodal_eligible = False
+        delta_ids: list[int] = []
         if parent_seq is not None:
-            prefix_ids = unpack_token_ids(match.token_ids_bytes)
-            parent_text: str | None = None
             try:
-                parent_text = self.tokenizer.apply_chat_template(
-                    canonicalize_messages_for_chat_template(list(match.parent_messages)),
+                # 以存储的 parent_messages 渲染基线，ClaudeCode 命中键序/默认值宽松等价时仍精确复用父 token。
+                encoded, delta_text = codec.encode_delta_with_text(
+                    parent_messages=match.parent_messages,
+                    parent_finish_reason=match.parent_finish_reason,
+                    parent_shared_stop_text=match.shared_stop_text,
+                    delta_messages=messages[match.matched_message_count :],
                     tools=tools,
-                    add_generation_prompt=False,
-                    tokenize=False,
-                    **render_options,
-                ).rstrip()
-            except (TemplateError, TypeError, ValueError):
-                parent_text = None
-            if parent_text and prompt_text.startswith(parent_text):
-                shared_stop = match.shared_stop_text if match.parent_finish_reason == "stop" else ""
-                delta_text = slice_delta_after_prefix(prompt_text, parent_text, shared_stop)
+                    template_args=render_options,
+                )
+                prefix_ids = unpack_token_ids(match.token_ids_bytes)
+                delta_ids = list(encoded.token_ids)
                 matched_message_count = match.matched_message_count
                 matched_media_count = match.matched_media_count
                 prefix_token_count = match.token_count
                 prefix_routed = match.routed
                 prefix_expert_layout = match.expert_layout
                 prefix_multimodal_eligible = match.multimodal_prefix_eligible
-            else:
-                # 模板未保留父前缀时平滑回退无父全量编码。
+            except (TemplateError, TypeError, ValueError):
+                # 模板未保留父渲染前缀时平滑回退无父全量编码。
                 parent_seq = None
-                prefix_ids = []
-                delta_text = prompt_text
-        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+                encoded = codec.encode_full(messages=messages, tools=tools, template_args=render_options)
+                delta_ids = list(encoded.token_ids)
+        else:
+            encoded = codec.encode_full(messages=messages, tools=tools, template_args=render_options)
+            delta_ids = list(encoded.token_ids)
         input_ids = [*prefix_ids, *delta_ids] if parent_seq is not None else delta_ids
         prepared = PreparedTurn(
             session_id=session_id,
@@ -883,58 +788,34 @@ class SessionServer:
         prepared = self._build_multimodal_prepared(session_id, ctx, match)
         image_token_id = self.multimodal_trace_image_token_id
         if image_token_id is not None and prepared.parent_seq is not None and prepared.prefix_multimodal_eligible:
-            prompt_text = await asyncio.to_thread(
-                self._try_render_multimodal_prompt,
-                list(ctx.messages),
-                ctx.tools,
-                req_body,
-                fmt,
-                add_generation_prompt=True,
-            )
-            matched_text = (
-                await asyncio.to_thread(
-                    self._try_render_multimodal_prompt,
-                    list(match.parent_messages),
-                    ctx.tools,
-                    req_body,
-                    fmt,
-                    add_generation_prompt=False,
+            delta_messages = list(ctx.messages)[match.matched_message_count :]
+
+            def _build_tito() -> tuple[list[int], str, list[int]] | None:
+                return self._turn_codec.build_multimodal_tito(
+                    prefix_ids=prepared.prefix_token_ids,
+                    matched_images=prepared.matched_media_count,
+                    parent_messages=match.parent_messages,
+                    parent_finish_reason=match.parent_finish_reason,
+                    parent_shared_stop_text=match.shared_stop_text,
+                    delta_messages=delta_messages,
+                    tools=ctx.tools,
+                    template_args=ctx.template_args,
+                    total_images=len(ctx.images),
                 )
-                if prompt_text
-                else None
-            )
-            if prompt_text and matched_text and prompt_text.startswith(matched_text):
-                shared_stop = match.shared_stop_text if match.parent_finish_reason == "stop" else ""
 
-                def _build_tito_input_ids() -> tuple[list[int], str, list[int]] | None:
-                    try:
-                        collapsed = collapse_image_token_spans(
-                            list(prepared.prefix_token_ids), image_token_id, prepared.matched_media_count
-                        )
-                    except ValueError:
-                        return None
-                    delta_text = slice_delta_after_prefix(prompt_text, matched_text, shared_stop)
-                    delta_ids = (
-                        self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-                    )
-                    return collapsed + delta_ids, delta_text, delta_ids
-
-                built = await asyncio.to_thread(_build_tito_input_ids)
-                if built is not None:
-                    input_ids, delta_text, delta_ids = built
-                    if input_ids and input_ids.count(image_token_id) == len(ctx.images):
-                        prepared = replace(
-                            prepared, delta_text=delta_text, delta_token_ids=tuple(delta_ids)
-                        )
-                        prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
-                        return prepared, self._build_worker_request(
-                            req_body,
-                            fmt=fmt,
-                            routed_experts_prefix_len=prefix_len,
-                            input_ids=input_ids,
-                            image_data=list(ctx.images),
-                            messages=[],
-                        )
+            built = await asyncio.to_thread(_build_tito)
+            if built is not None:
+                input_ids, delta_text, delta_ids = built
+                prepared = replace(prepared, delta_text=delta_text, delta_token_ids=tuple(delta_ids))
+                prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
+                return prepared, self._build_worker_request(
+                    req_body,
+                    fmt=fmt,
+                    routed_experts_prefix_len=prefix_len,
+                    input_ids=input_ids,
+                    image_data=list(ctx.images),
+                    messages=[],
+                )
         return prepared, self._build_worker_request(req_body)
 
     @observe_phase("model/prepare")
@@ -1029,14 +910,10 @@ class SessionServer:
                 prefix_token_ids=(),
             )
         messages = list(ctx.messages)
-        prompt_text = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages),
-            tools=ctx.tools,
-            add_generation_prompt=True,
-            tokenize=False,
-            **ctx.template_args,
+        encoded = self._turn_codec.encode_full(
+            messages=messages, tools=ctx.tools, template_args=ctx.template_args
         )
-        delta_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False) if prompt_text else []
+        delta_ids = list(encoded.token_ids)
         return PreparedTurn(
             session_id=session_id,
             messages=tuple(messages),
@@ -1053,7 +930,6 @@ class SessionServer:
             prefix_expert_layout=None,
             prefix_multimodal_eligible=False,
             prefix_token_ids=(),
-            delta_text=prompt_text,
             delta_token_ids=tuple(delta_ids),
         )
 
@@ -1156,22 +1032,35 @@ class SessionServer:
                 use_parent = False
         if not use_parent:
             if routed_experts_start_len:
-                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
+                raise ValueError(
+                    "Incremental R3 requires an unchanged, complete multimodal trace prefix: "
+                    f"start_len={routed_experts_start_len}, "
+                    f"expected_start_len={routed_expert_row_count(len(prepared.prefix_token_ids))}, "
+                    f"prefix_routed={prepared.prefix_routed}"
+                )
         else:
             matched_len = len(prepared.prefix_token_ids)
             matched_images = img_end
             if routed_experts_start_len and routed_experts_start_len != routed_expert_row_count(matched_len):
-                raise ValueError("Incremental R3 requires an unchanged, complete multimodal trace prefix")
+                raise ValueError(
+                    "Incremental R3 requires an unchanged, complete multimodal trace prefix: "
+                    f"start_len={routed_experts_start_len}, "
+                    f"expected_start_len={routed_expert_row_count(matched_len)}, "
+                    f"prefix_routed={prepared.prefix_routed}"
+                )
 
         rendered_prompt = await asyncio.to_thread(
-            self._try_render_multimodal_prompt,
+            self._turn_codec.try_render_messages,
             transcript,
-            prepared.tools,
-            orig_req_body,
-            fmt,
+            tools=prepared.tools,
+            template_args=prepared.template_args,
             add_generation_prompt=False,
         )
-        shared_stop_text = self._shared_stop_text(output_token_ids, turn_finish, rendered_prompt)
+        shared_stop_text = self._turn_codec.shared_stop_text(
+            output_token_ids,
+            turn_finish,
+            rendered_prompt,
+        )
         route_base = 0 if routed_experts_start_len else matched_len
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         effective_matched_messages = prepared.matched_message_count if use_parent else 0
@@ -1236,7 +1125,12 @@ class SessionServer:
             if routed_experts_start_len and (
                 routed_experts_start_len != routed_expert_row_count(prefix_len) or not prepared.prefix_routed
             ):
-                raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+                raise ValueError(
+                    "Incremental R3 requires an unchanged, complete trace prefix: "
+                    f"start_len={routed_experts_start_len}, "
+                    f"expected_start_len={routed_expert_row_count(prefix_len)}, "
+                    f"prefix_routed={prepared.prefix_routed}"
+                )
             route_base = 0 if routed_experts_start_len else prefix_len
         else:
             route_base = prefix_len
@@ -1258,20 +1152,13 @@ class SessionServer:
             )
         )
         # 仅当尾随特殊停机符存在时才渲染共享停机文本前缀，避免每轮无谓重渲染整段历史。
-        last_tok_str = self._trailing_special_token_text(output_token_ids, turn_finish)
-        shared_stop_text = ""
-        if last_tok_str:
-            new_prompt = (
-                self.tokenizer.apply_chat_template(
-                    canonicalize_messages_for_chat_template([*messages, assistant_msg]),
-                    tools=tools,
-                    add_generation_prompt=False,
-                    tokenize=False,
-                    **render_options,
-                )
-            ).rstrip()
-            if not new_prompt.endswith(last_tok_str):
-                shared_stop_text = last_tok_str
+        shared_stop_text = self._turn_codec.compute_shared_stop_text(
+            messages=[*messages, assistant_msg],
+            tools=tools,
+            template_args=render_options,
+            output_ids=output_token_ids,
+            finish_reason=turn_finish,
+        )
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id if lease is not None else None,
@@ -1338,11 +1225,9 @@ class SessionServer:
         output_token_ids, output_token_logprobs, raw_routed_expert, assistant_msg = self._extract_response_turn(
             worker_resp, fmt, orig_req_body
         )
-        stop_words = self._active_stop_words
         if isinstance(assistant_msg.get("content"), (str, list)):
-            stripped_content, changed = _strip_stop_words(assistant_msg["content"], stop_words)
-            if changed:
-                assistant_msg = {**assistant_msg, "content": stripped_content}
+            # 只读替换 assistant_msg，绝不修改原始 worker_resp 供客户端检查。
+            assistant_msg = self._turn_codec.strip_assistant_response(assistant_msg)
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
                 "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
@@ -1463,57 +1348,6 @@ class SessionServer:
             worker_req.pop("output_config", None)
         return worker_req
 
-    def _try_render_multimodal_prompt(
-        self, transcript: list[dict], tools: Any, req_body: dict, fmt: str, *, add_generation_prompt: bool
-    ) -> str | None:
-        canonical = _strip_messages_stop_words(
-            canonicalize_messages_for_chat_template(transcript), self._active_stop_words
-        )
-        render_options = resolve_render_options(req_body, fmt)
-        try:
-            rendered = self.tokenizer.apply_chat_template(
-                canonical,
-                tools=tools,
-                add_generation_prompt=add_generation_prompt,
-                tokenize=False,
-                **render_options,
-            )
-        except (TemplateError, TypeError, ValueError) as exc:
-            get_logger().warning(
-                f"Multimodal chat template render failed ({type(exc).__name__}: {exc}); "
-                "falling back without rendered prompt prefix."
-            )
-            return None
-        if not isinstance(rendered, str):
-            return None
-        return rendered if add_generation_prompt else rendered.rstrip()
-
-    def _trailing_special_token_text(self, output_token_ids: list[int], turn_finish: str | None) -> str:
-        """返回末尾特殊停机符的文本；不满足共享停机条件时返回空串。"""
-        if turn_finish != "stop" or not output_token_ids or not hasattr(self.tokenizer, "decode"):
-            return ""
-        last_token_id = output_token_ids[-1]
-        if last_token_id == getattr(self, "multimodal_trace_image_token_id", None):
-            return ""
-        last_tok_str = self.tokenizer.decode([last_token_id], skip_special_tokens=False)
-        if not isinstance(last_tok_str, str) or not last_tok_str.strip():
-            return ""
-        special_ids = getattr(self.tokenizer, "all_special_ids", ()) or ()
-        is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
-        if not is_special:
-            return ""
-        return last_tok_str
-
-    def _shared_stop_text(
-        self, output_token_ids: list[int], turn_finish: str | None, rendered_prompt: str | None
-    ) -> str:
-        last_tok_str = self._trailing_special_token_text(output_token_ids, turn_finish)
-        if not last_tok_str:
-            return ""
-        if rendered_prompt is not None and rendered_prompt.endswith(last_tok_str):
-            return ""
-        return last_tok_str
-
     async def _decode_trace_routed_experts(
         self,
         raw_routed_expert: Any,
@@ -1532,7 +1366,11 @@ class SessionServer:
         routes = await self._decode_routed_experts(raw_routed_expert)
         expected_len = routed_expert_row_count(total_tokens) - routed_experts_start_len
         if len(routes) != expected_len or (require_3d and (routes.ndim != 3 or not all(routes.shape[1:]))):
-            raise ValueError("R3 response shape does not match the expected token count")
+            raise ValueError(
+                "R3 response shape does not match the expected token count: "
+                f"actual={len(routes)}, expected={expected_len}, "
+                f"start_len={routed_experts_start_len}, total_tokens={total_tokens}, shape={routes.shape}"
+            )
         if not routed_experts_start_len and (len(routes) > 0 or require_3d):
             routes = np.concatenate([np.zeros((1, *routes.shape[1:]), dtype=routes.dtype), routes], axis=0)
         return routes

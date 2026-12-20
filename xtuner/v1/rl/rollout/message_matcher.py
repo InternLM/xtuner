@@ -64,11 +64,26 @@ def _load_json_strict(raw: str) -> tuple[Literal["ok", "invalid", "forbidden"], 
     return "ok", value
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """递归 JSON 值等价：显式区分 bool 与 int（避免 True == 1 / False == 0）。"""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) or isinstance(right, dict):
+        if not isinstance(left, dict) or not isinstance(right, dict) or left.keys() != right.keys():
+            return False
+        return all(_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+        if not isinstance(left, (list, tuple)) or not isinstance(right, (list, tuple)):
+            return False
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _str_dict_equal(raw: str, mapping: dict[str, Any]) -> bool:
     state, parsed = _load_json_strict(raw)
     if state != "ok" or not isinstance(parsed, dict) or _contains_non_finite(mapping):
         return False
-    return parsed == mapping and list(parsed.keys()) == list(mapping.keys())
+    return _json_equal(parsed, mapping) and list(parsed.keys()) == list(mapping.keys())
 
 
 def _call_type(call: dict[str, Any]) -> Any:
@@ -106,14 +121,22 @@ class StrictMessageMatcher:
         content = msg.get("content")
         if content is None:
             return ""
-        if isinstance(content, list) and all(
-            isinstance(block, dict)
-            and block.get("type") == "text"
-            and set(block) <= {"type", "text", "cache_control"}
-            and isinstance(block.get("text", ""), str)
-            for block in content
-        ):
-            return "".join(block.get("text", "") for block in content)
+        if isinstance(content, list):
+            if all(
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and set(block) <= {"type", "text", "cache_control"}
+                and isinstance(block.get("text", ""), str)
+                for block in content
+            ):
+                return "".join(block.get("text", "") for block in content)
+            # 混合块列表中忽略 text 块上移动的 cache_control 断点，始终保持入参只读。
+            return [
+                {k: v for k, v in block.items() if k != "cache_control"}
+                if isinstance(block, dict) and block.get("type") == "text" and "cache_control" in block
+                else block
+                for block in content
+            ]
         return content
 
     def _tool_calls_equal(self, left: Any, right: Any) -> bool:
@@ -156,14 +179,14 @@ class StrictMessageMatcher:
         if isinstance(raw_a, dict) and isinstance(raw_b, dict):
             if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
                 return False
-            return raw_a == raw_b and list(raw_a.keys()) == list(raw_b.keys())
+            return _json_equal(raw_a, raw_b) and list(raw_a.keys()) == list(raw_b.keys())
         if isinstance(raw_a, str) and isinstance(raw_b, dict):
             return _str_dict_equal(raw_a, raw_b)
         if isinstance(raw_a, dict) and isinstance(raw_b, str):
             return _str_dict_equal(raw_b, raw_a)
         if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
             return False
-        return raw_a == raw_b
+        return _json_equal(raw_a, raw_b)
 
 
 class ClaudeCodeMessageMatcher(StrictMessageMatcher):
@@ -201,24 +224,28 @@ class ClaudeCodeMessageMatcher(StrictMessageMatcher):
             if state_a != "ok" or state_b != "ok":
                 # 两个完全相同的不可解析字面量不存在白名单等价差异
                 return raw_a == raw_b
-            return self._with_defaults(tool_name, parsed_a) == self._with_defaults(tool_name, parsed_b)
+            return _json_equal(
+                self._with_defaults(tool_name, parsed_a), self._with_defaults(tool_name, parsed_b)
+            )
         if isinstance(raw_a, dict) and isinstance(raw_b, dict):
             if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
                 return False
-            return self._with_defaults(tool_name, raw_a) == self._with_defaults(tool_name, raw_b)
+            return _json_equal(self._with_defaults(tool_name, raw_a), self._with_defaults(tool_name, raw_b))
         if isinstance(raw_a, str) and isinstance(raw_b, dict):
             return self._str_dict_with_defaults_equal(tool_name, raw_a, raw_b)
         if isinstance(raw_a, dict) and isinstance(raw_b, str):
             return self._str_dict_with_defaults_equal(tool_name, raw_b, raw_a)
         if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
             return False
-        return raw_a == raw_b
+        return _json_equal(raw_a, raw_b)
 
     def _str_dict_with_defaults_equal(self, tool_name: str, raw: str, mapping: dict[str, Any]) -> bool:
         state, parsed = _load_json_strict(raw)
         if state != "ok" or not isinstance(parsed, dict) or _contains_non_finite(mapping):
             return False
-        return self._with_defaults(tool_name, parsed) == self._with_defaults(tool_name, mapping)
+        return _json_equal(
+            self._with_defaults(tool_name, parsed), self._with_defaults(tool_name, mapping)
+        )
 
 
 def resolve_matcher(matcher: MessageMatcher | Literal["strict", "claude_code"] | None) -> MessageMatcher:
