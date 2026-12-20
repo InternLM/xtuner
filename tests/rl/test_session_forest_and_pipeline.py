@@ -8,12 +8,14 @@
   - test_strict_accepts_read_only_normalizations
   - test_claude_code_whitelist_pairs_and_read_only
   - test_claude_code_rejects_semantic_and_second_escape_changes
+  - test_matcher_reflexivity_verbatim_echo_and_mutation_rejection
 - TestSessionForest（只追加事实森林与紧凑前缀匹配）
   - test_turn_node_validates_logprobs_and_builds_unsequenced
   - test_append_monotonic_seq_identical_siblings_and_duplicate_request_id
   - test_max_nodes_phase_and_detach_refs
   - test_template_rendered_defaults_true_and_keeps_false
   - test_match_prefix_plain_multimodal_and_int32_pack
+  - test_match_prefix_mismatch_reason_classification
   - test_match_exact_messages_template_args_and_min_seq
   - test_get_turn_tokens_tail_and_unleased_rejection
 - TestExportPipeline（四阶段导出、保守回滚、账本与统一 ToolTurn）
@@ -98,7 +100,6 @@ class TestMessageMatcher:
         assert not matcher.matches(_assistant_with_call('{"replace_all":false}'), _assistant_with_call("{}"))
         assert not matcher.matches({"role": "assistant", "content": "   "}, {"role": "assistant", "content": ""})
         assert not matcher.matches(_assistant_with_call('{"x":1,"x":2}'), _assistant_with_call('{"x":2}'))
-        assert not matcher.matches(_assistant_with_call('{"x":NaN}'), _assistant_with_call('{"x":NaN}'))
         assert not matcher.matches(
             _assistant_with_call({"x": float("inf")}), _assistant_with_call({"x": float("inf")})
         )
@@ -203,11 +204,12 @@ class TestMessageMatcher:
             _assistant_with_call('{"command":"ls"}', name="Bash"),
             _assistant_with_call('{"command":"ls "}', name="Bash"),
         )
-        assert not matcher.matches(_assistant_with_call('{"x":NaN}'), _assistant_with_call('{"x":NaN}'))
         assert not matcher.matches(
             _assistant_with_call('{"a": {"x": 1, "x": 2}}'), _assistant_with_call('{"a": {"x": 2}}')
         )
-        assert not matcher.matches(_assistant_with_call('{"x": 1e999}'), _assistant_with_call('{"x": 1e999}'))
+        assert not matcher.matches(
+            _assistant_with_call('{"x": 1e999,"y": 1}'), _assistant_with_call('{"y": 1, "x": 1e999}')
+        )
         # 内层字面量二次转义：JSON 中 \\u 解码为字面量反斜杠序列，绝不与已解码的 emoji/é 等价
         assert not matcher.matches(
             _assistant_with_call(r'{"text": "\\ud83d\\ude00"}'),
@@ -217,6 +219,27 @@ class TestMessageMatcher:
             _assistant_with_call(r'{"text": "\\u00e9"}'),
             _assistant_with_call('{"text": "é"}'),
         )
+
+    def test_matcher_reflexivity_verbatim_echo_and_mutation_rejection(self):
+        # 行为：Strict 与 ClaudeCode 对逐字相同回显（含重复键/非有限常量）均满足自反性返回 True；
+        # 折叠、重排重复键或改动 NaN/Infinity 仍严格拒收返回 False。
+        duplicate = '{"x":1,"x":2}'
+        nan_args = '{"x":NaN}'
+        inf_args = '{"x": 1e999}'
+        for matcher in (StrictMessageMatcher(), ClaudeCodeMessageMatcher()):
+            assert matcher.matches(_assistant_with_call(duplicate), _assistant_with_call(duplicate))
+            assert matcher.matches(_assistant_with_call(nan_args), _assistant_with_call(nan_args))
+            assert matcher.matches(_assistant_with_call(inf_args), _assistant_with_call(inf_args))
+            assert not matcher.matches(_assistant_with_call(duplicate), _assistant_with_call('{"x":2}'))
+            assert not matcher.matches(_assistant_with_call(duplicate), _assistant_with_call('{"x":2,"x":1}'))
+            assert not matcher.matches(
+                _assistant_with_call('{"x":NaN,"y":1}'), _assistant_with_call('{"y":1,"x":NaN}')
+            )
+            assert not matcher.matches(_assistant_with_call(nan_args), _assistant_with_call({"x": float("nan")}))
+            assert not matcher.matches(
+                _assistant_with_call('{"x":Infinity}'), _assistant_with_call('{"x":Infinity,"y":1}')
+            )
+            assert not matcher.matches(_assistant_with_call(inf_args), _assistant_with_call({"x": float("inf")}))
 
 
 def _node(**overrides):
@@ -476,6 +499,132 @@ class TestSessionForest:
             matcher=matcher,
         )
         assert rejected == PrefixMatch.empty(rejected_phase=SessionPhase.FINALIZED)
+
+    def test_match_prefix_mismatch_reason_classification(self):
+        # 行为：空会话首次请求记 new_root；线性叶续写 reason 为 None；内容/工具参数/工具表失配及
+        # 歧义兄弟与在非叶祖先处分叉均由轻量分类器给出首个失配维度摘要。
+        matcher = StrictMessageMatcher()
+        tools = [{"name": "Bash"}]
+        template_args = {"enable_thinking": False}
+        root_messages = (
+            {"role": "user", "content": "task"},
+            {
+                "role": "assistant",
+                "content": "reply",
+                "tool_calls": [_tool_call('{"command":"ls"}', name="Bash")],
+            },
+        )
+        forest = SessionForest("diag")
+        empty = forest.match_prefix(
+            messages=list(root_messages),
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert empty.parent_seq is None
+        assert empty.mismatch_reason == "new_root"
+
+        root = _append(
+            forest,
+            request_id="r0",
+            tools=tools,
+            template_args=template_args,
+            delta_messages=root_messages,
+        )
+        linear = forest.match_prefix(
+            messages=[*root_messages, {"role": "user", "content": "next"}],
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert linear.parent_seq == root
+        assert linear.mismatch_reason is None
+
+        content = forest.match_prefix(
+            messages=[
+                {"role": "user", "content": "other"},
+                *root_messages[1:],
+            ],
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert content.parent_seq is None
+        assert content.mismatch_reason == "content_diff"
+
+        tool_args = forest.match_prefix(
+            messages=[
+                root_messages[0],
+                {
+                    "role": "assistant",
+                    "content": "reply",
+                    "tool_calls": [_tool_call('{"command":"pwd"}', name="Bash")],
+                },
+            ],
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert tool_args.parent_seq is None
+        assert tool_args.mismatch_reason == "tool_args_diff"
+
+        tools_diff = forest.match_prefix(
+            messages=list(root_messages),
+            tools=[{"name": "Edit"}],
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert tools_diff.parent_seq is None
+        assert tools_diff.mismatch_reason == "tools_diff"
+
+        _append(
+            forest,
+            request_id="r1",
+            parent_seq=root,
+            tools=tools,
+            template_args=template_args,
+            delta_messages=(
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": "child"},
+            ),
+        )
+        interior = forest.match_prefix(
+            messages=[
+                *root_messages,
+                {"role": "user", "content": "different-next"},
+                {"role": "assistant", "content": "other"},
+            ],
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert interior.parent_seq == root
+        assert interior.mismatch_reason == "content_diff"
+
+        ambiguous = SessionForest("ambiguous")
+        for request_id in ("a0", "a1"):
+            _append(
+                ambiguous,
+                request_id=request_id,
+                tools=tools,
+                template_args=template_args,
+                delta_messages=root_messages,
+            )
+        ambiguous_match = ambiguous.match_prefix(
+            messages=list(root_messages),
+            tools=tools,
+            template_args=template_args,
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert ambiguous_match.parent_seq is None
+        assert ambiguous_match.mismatch_reason == "ambiguous_sibling"
 
     def test_match_exact_messages_template_args_and_min_seq(self):
         # 行为：match_exact_messages 精确匹配终态路径，同内容兄弟取最小 seq，template_args=None 跳过模板参数检查。

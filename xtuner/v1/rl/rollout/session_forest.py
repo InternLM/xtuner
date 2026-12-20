@@ -105,6 +105,8 @@ class PrefixMatch:
     rejected_phase: SessionPhase | None = None
     # 诊断位（不参与相等比较）：当前会话是否已有已提交节点，用于区分首次请求与历史失配。
     has_committed_nodes: bool = field(default=False, compare=False)
+    # 轻量分叉诊断摘要（不参与相等比较）：仅在非叶续写/失配时由分类器生成。
+    mismatch_reason: str | None = field(default=None, compare=False)
 
     @classmethod
     def empty(cls, *, rejected_phase: SessionPhase | None = None) -> PrefixMatch:
@@ -122,6 +124,52 @@ class PrefixMatch:
             parent_finish_reason=None,
             rejected_phase=rejected_phase,
         )
+
+
+def _classify_message_mismatch(stored: dict[str, Any], incoming: dict[str, Any], matcher: MessageMatcher) -> str:
+    """仅在分叉诊断路径调用：返回单条消息首个失配维度摘要。"""
+    if (
+        stored.get("role") != incoming.get("role")
+        or stored.get("name") != incoming.get("name")
+        or stored.get("tool_call_id") != incoming.get("tool_call_id")
+    ):
+        return "role_diff"
+    if not matcher.matches(
+        {k: v for k, v in stored.items() if k != "tool_calls"},
+        {k: v for k, v in incoming.items() if k != "tool_calls"},
+    ):
+        return "content_diff"
+    if stored.get("tool_calls") != incoming.get("tool_calls"):
+        return "tool_args_diff"
+    return "message_diff"
+
+
+def _classify_mismatch_reason(
+    candidates: Sequence[TurnNode],
+    *,
+    messages: list[dict[str, Any]],
+    tools: Any,
+    template_args: dict[str, Any],
+    media_keys: tuple[str, ...],
+    matcher: MessageMatcher,
+    require_multimodal_eligible: bool,
+) -> str:
+    """仅在分叉诊断路径调用：按请求头逐维比较候选子节点并返回首个失配原因。"""
+    for node in candidates:
+        if node.template_args != template_args:
+            return "template_args_diff"
+        if not matcher.tools_equal(node.tools, tools):
+            return "tools_diff"
+        if node.media_keys != media_keys[: len(node.media_keys)]:
+            return "media_diff"
+        if require_multimodal_eligible and not node.multimodal_prefix_eligible:
+            return "multimodal_ineligible"
+        if len(messages) < len(node.delta_messages):
+            return "message_count_shorter"
+        for stored, incoming in zip(node.delta_messages, messages):
+            if not matcher.matches(stored, incoming):
+                return _classify_message_mismatch(stored, incoming, matcher)
+    return "message_diff"
 
 
 class SessionForest:
@@ -210,10 +258,42 @@ class SessionForest:
 
         best_key = max((key for key, path in matches.items() if path is not None), default=None)
         if best_key is None:
-            return replace(PrefixMatch.empty(), has_committed_nodes=bool(self.nodes))
+            if not self.nodes:
+                mismatch_reason = "new_root"
+            elif any(path is None for path in matches.values()):
+                mismatch_reason = "ambiguous_sibling"
+            else:
+                mismatch_reason = _classify_mismatch_reason(
+                    [self.nodes[seq] for seq in self.children.get(None, ())],
+                    messages=messages,
+                    tools=tools,
+                    template_args=template_args,
+                    media_keys=media_keys,
+                    matcher=matcher,
+                    require_multimodal_eligible=require_multimodal_eligible,
+                )
+            return replace(
+                PrefixMatch.empty(),
+                has_committed_nodes=bool(self.nodes),
+                mismatch_reason=mismatch_reason,
+            )
         msg_cnt, med_cnt = best_key
         path = matches[best_key]
         assert path is not None
+        mismatch_reason: str | None = None
+        if self.children.get(path[-1].seq):
+            if any(p is None and score > best_key for score, p in matches.items()):
+                mismatch_reason = "ambiguous_sibling"
+            else:
+                mismatch_reason = _classify_mismatch_reason(
+                    [self.nodes[seq] for seq in self.children[path[-1].seq]],
+                    messages=messages[msg_cnt:],
+                    tools=tools,
+                    template_args=template_args,
+                    media_keys=media_keys[med_cnt:],
+                    matcher=matcher,
+                    require_multimodal_eligible=require_multimodal_eligible,
+                )
         chunks = [c for n in path for c in (n.prompt_delta_ids, n.completion_ids) if c]
         full_msgs = tuple(m for n in path for m in n.delta_messages)
         return PrefixMatch(
@@ -229,6 +309,7 @@ class SessionForest:
             parent_messages=full_msgs,
             parent_finish_reason=path[-1].finish_reason,
             has_committed_nodes=bool(self.nodes),
+            mismatch_reason=mismatch_reason,
         )
 
     def match_exact_messages(

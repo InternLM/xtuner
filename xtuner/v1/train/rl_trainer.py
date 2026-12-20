@@ -703,7 +703,13 @@ class BaseRLTrainer:
         self._ensure_rollout_proxy_config(cfg)
         self._init_runtime_flags(cfg)
         if not self._debug_train:
-            get_store()
+            matcher = (
+                self._rollout_config.trace_store_matcher
+                if self._rollout_config is not None
+                else "strict"
+            )
+            get_store(matcher=matcher)
+            self.logger.info(f"RolloutTraceStore singleton ready with matcher={matcher!r}")
         self._advantage_estimator = cfg.advantage_estimator_config.build()
         self._cpu_resource_manager: CPUResourceManager | None = None
         self._num_workers = 1.0

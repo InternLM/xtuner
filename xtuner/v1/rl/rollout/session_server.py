@@ -31,6 +31,7 @@ from xtuner.v1.rl.trace import close_trace, current_trace_runtime
 from xtuner.v1.utils import get_logger
 
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from .message_matcher import MessageMatcher
 from .multimodal import (
     collect_image_data,
     image_token_spans,
@@ -143,6 +144,7 @@ class PreparedTurn:
     delta_text: str = ""
     delta_token_ids: tuple[int, ...] = ()
     session_has_nodes: bool = False
+    mismatch_reason: str | None = None
 
 
 class SessionServer:
@@ -178,6 +180,8 @@ class SessionServer:
         client_max_size (int): Maximum incoming request body size in bytes. Defaults to 16 MiB.
         enable_return_routed_experts (bool): Whether the worker collects routing data.
         supports_routed_experts_start_len (bool): Whether the worker accepts routing offsets.
+        trace_store_matcher (MessageMatcher | Literal["strict", "claude_code"] | None): Explicit matcher
+            used to verify or initialize the shared RolloutTraceStore singleton.
     """
 
     supports_routed_experts_start_len: bool = False
@@ -207,6 +211,7 @@ class SessionServer:
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
+        trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         if multimodal_trace_image_token_id is not None and (
@@ -231,7 +236,9 @@ class SessionServer:
             if cross_weight_update_rollout is not None
             else None
         )
-        self.store = get_store()
+        self.store = get_store(matcher=trace_store_matcher)
+        if trace_store_matcher is not None:
+            get_logger().info(f"SessionServer connected to RolloutTraceStore (matcher={trace_store_matcher!r})")
         self.stop_word = self.tokenizer.eos_token or ""
         self.stop_words = _resolve_stop_words(tokenizer_path, self.tokenizer)
 
@@ -353,6 +360,7 @@ class SessionServer:
         render_options = ctx.template_args
         codec = self._turn_codec
         parent_seq = match.parent_seq
+        mismatch_reason = match.mismatch_reason
         prefix_ids: list[int] = []
         delta_text = ""
         matched_message_count = 0
@@ -384,6 +392,7 @@ class SessionServer:
             except (TemplateError, TypeError, ValueError):
                 # 模板未保留父渲染前缀时平滑回退无父全量编码。
                 parent_seq = None
+                mismatch_reason = "template_prefix_not_preserved"
                 encoded = codec.encode_full(messages=messages, tools=tools, template_args=render_options)
                 delta_ids = list(encoded.token_ids)
         else:
@@ -409,6 +418,7 @@ class SessionServer:
             delta_text=delta_text,
             delta_token_ids=tuple(delta_ids),
             session_has_nodes=match.has_committed_nodes,
+            mismatch_reason=mismatch_reason,
         )
         return prepared, input_ids
 
@@ -434,6 +444,7 @@ class SessionServer:
                 prefix_multimodal_eligible=match.multimodal_prefix_eligible,
                 prefix_token_ids=prefix_ids,
                 session_has_nodes=match.has_committed_nodes,
+                mismatch_reason=match.mismatch_reason,
             )
         return PreparedTurn(
             session_id=session_id,
@@ -452,6 +463,7 @@ class SessionServer:
             prefix_multimodal_eligible=False,
             prefix_token_ids=(),
             session_has_nodes=match.has_committed_nodes,
+            mismatch_reason=match.mismatch_reason,
         )
 
     async def _prepare_multimodal_turn(
@@ -538,6 +550,10 @@ class SessionServer:
             worker_req = self._build_worker_request(
                 req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
             )
+        metrics = current_model_request()
+        if metrics is not None:
+            metrics.data["trace_parent_seq"] = prepared.parent_seq
+            metrics.data["trace_mismatch_reason"] = prepared.mismatch_reason
         if request_state is not None:
             request_state["prepared"] = prepared
         else:
@@ -1574,6 +1590,7 @@ class SessionServerActor:
         *,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
+        trace_store_matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
     ):
         self.client_max_size = validate_client_max_size(client_max_size)
         self.worker_base_url = worker_base_url
@@ -1588,6 +1605,7 @@ class SessionServerActor:
         self.observation_dir = observation_dir
         self.run_id = run_id
         self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
+        self.trace_store_matcher = trace_store_matcher
         self.server: SessionServer | None = None
 
     @property
@@ -1612,6 +1630,7 @@ class SessionServerActor:
             run_id=self.run_id,
             client_max_size=self.client_max_size,
             multimodal_trace_image_token_id=self.multimodal_trace_image_token_id,
+            trace_store_matcher=self.trace_store_matcher,
         )
         await self.server.start()
         return self.server.url
