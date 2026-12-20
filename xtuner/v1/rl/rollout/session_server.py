@@ -1,7 +1,5 @@
 import asyncio
 import json
-import math
-import re
 import time
 from bisect import bisect_right
 from collections import OrderedDict
@@ -11,7 +9,7 @@ from functools import cached_property, partial
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Literal, Optional
+from typing import Any, Literal, Optional
 
 import numpy as np
 import ray
@@ -37,6 +35,37 @@ from .multimodal import (
     collect_image_data,
     image_token_spans,
     image_trace_metadata,
+)
+from .protocol_adapter import (
+    ANTHROPIC_COMPLETE_TURN_STOP_REASONS,  # noqa: F401
+    FMT_ANTHROPIC,
+    FMT_OPENAI,  # noqa: F401
+    SESSION_SERVER_ONLY_KEYS,
+    BadRequestError,
+    ProtocolAdapter,
+    UpstreamResponseError,
+    _filter_anthropic_user_tools,
+    _maybe_json_loads,
+    anthropic_request_to_openai,
+    bool_request_value,
+    build_data_cleaner,
+    build_passthrough_request,
+    build_worker_request,
+    count_anthropic_image_blocks,
+    detect_format,
+    error_payload,
+    extract_output_logprobs,
+    extract_turn_finish_reason,
+    is_complete_turn,
+    is_error_payload,
+    is_generation_endpoint,
+    is_lmdeploy_pre_generation_rejection,
+    is_multimodal_request,
+    parse_anthropic_stream,
+    parse_openai_stream,
+    parse_stream_response,
+    request_uses_trace_store,
+    resolve_render_options,
 )
 from .request_gate import (
     FORWARD_TIMEOUT,
@@ -64,388 +93,19 @@ from .turn_codec import (
     strip_messages_stop_words as _strip_messages_stop_words,  # noqa: F401
 )
 from .turn_codec import (
-    strip_stop_words as _strip_stop_words,
+    strip_stop_words as _strip_stop_words,  # noqa: F401
 )
 from .utils import fetch_lmdeploy_routes, routed_expert_row_count
 
 
-FMT_OPENAI = "openai"
-FMT_ANTHROPIC = "anthropic"
-
-# Fields the SessionServer consumes locally and never forwards upstream.
-_SESSION_SERVER_ONLY_KEYS = {"session_id", "_xt_request_id", "_xt_model_step"}
-
-
-def _normalize_path(req_path: str) -> str:
-    """Return a leading-slash path without a query string."""
-    return "/" + req_path.split("?", 1)[0].lstrip("/")
-
-
-def _is_generation_endpoint(method: str, req_path: str) -> bool:
-    """Whether this request uses the SessionServer generation hooks."""
-    path = _normalize_path(req_path)
-    return method.upper() == "POST" and (path.endswith("/v1/messages") or path.endswith("/v1/chat/completions"))
-
-
-def _detect_format(req_path: str) -> str:
-    path = _normalize_path(req_path)
-    if path.endswith("/messages") or "/v1/messages" in path:
-        return FMT_ANTHROPIC
-    return FMT_OPENAI
-
-
-def _is_error_payload(payload: dict) -> bool:
-    return payload.get("error") is not None or payload.get("type") == "error" or payload.get("object") == "error"
-
-
-_CONTEXT_LENGTH_REJECTION_RE = re.compile(
-    r"Input length \(([0-9]{1,20})\) must be smaller than the model context length \(([0-9]{1,20})\)\."
-)
-_PREPROCESS_FAILED_400_RE = re.compile(r"Request preprocessing failed(?:\.|: [^\r\n]+)")
-_PRE_GENERATION_MEDIA_PATTERNS = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"absolute aspect ratio must be smaller than\s+[0-9]+(?:,\s*got\s+(?:[0-9.eE+-]+|inf))?\.?",
-        r"height:\s*[0-9]+\s+(?:and|or)\s+width:\s*[0-9]+\s+must be larger than factor:\s*[0-9]+\.?",
-        r"max_pixels=[0-9]+\s+is too small[^\r\n]*",
-        r"cannot identify image file(?:\s+[^\r\n]+)?",
-        r"image file is truncated(?:\s*\([0-9]+\s+bytes not processed\))?\.?",
-        r"(?:image|video) placeholder count\b[^\r\n]*does not match[^\r\n]*",
-    )
-)
-# Unpatched LMDeploy HTTP 500s require an exact known exception type prefix and a single-line diagnostic;
-# generic 500s (e.g. OOM, "Internal Server Error", custom engine errors, multi-line tracebacks) stay unsafe.
-_PREPROCESS_EXCEPTION_RE = re.compile(r"(?:ValueError|(?:PIL\.)?UnidentifiedImageError|OSError):\s*([^\r\n]+)")
-_GENERATION_EVIDENCE_KEYS = (
-    "choices",
-    "stop_reason",
-    "content",
-    "output_ids",
-    "output_token_logprobs",
-    "routed_experts",
-    "finish_reason",
-)
-
-
-def _is_multimodal_request(req_body: dict | None, fmt: str) -> bool:
-    """Whether the original request payload carries multimodal content
-    blocks."""
-    if not isinstance(req_body, dict):
-        return False
-    messages = req_body.get("messages")
-    if not isinstance(messages, list):
-        return False
-    if fmt == FMT_ANTHROPIC:
-        return _count_anthropic_image_blocks(messages) > 0
-    return any(
-        isinstance(block, dict) and block.get("type") in {"image_url", "image", "video", "video_url"}
-        for msg in messages
-        if isinstance(msg, dict) and isinstance(msg.get("content"), list)
-        for block in msg["content"]
-    )
-
-
-def _is_lmdeploy_pre_generation_rejection(
-    status: int,
-    body: bytes,
-    fmt: str = FMT_OPENAI,
-    *,
-    is_multimodal: bool = False,
-) -> bool:
-    """Recognize LMDeploy errors proven to happen before engine generation
-    starts.
-
-    Covers HTTP 400 context-length rejections for all requests, and HTTP 400 / unpatched HTTP 500 image/media processor
-    failures for multimodal requests only; unknown errors, multi-line diagnostics, and responses carrying generation
-    fields remain fail-closed.
-    """
-    if status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR):
-        return False
-    is_500 = status == HTTPStatus.INTERNAL_SERVER_ERROR
-    if is_500 and not is_multimodal:
-        return False
-    try:
-        payload = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
-        message = body.decode("utf-8", errors="replace").strip() if is_500 else None
-    else:
-        if not isinstance(payload, dict) or any(key in payload for key in _GENERATION_EVIDENCE_KEYS):
-            return False
-        if fmt == FMT_ANTHROPIC:
-            expected_type = "api_error" if is_500 else "invalid_request_error"
-            error = payload.get("error")
-            if payload.get("type") != "error" or not isinstance(error, dict) or error.get("type") != expected_type:
-                return False
-            message = error.get("message")
-        else:
-            expected_type = "server_error" if is_500 else "invalid_request_error"
-            if any(payload.get(k) != v for k, v in (("object", "error"), ("type", expected_type), ("code", status))):
-                return False
-            message = payload.get("message")
-    if not isinstance(message, str) or not message or "\n" in message or "\r" in message:
-        return False
-    if is_500:
-        exc_match = _PREPROCESS_EXCEPTION_RE.fullmatch(message)
-        return exc_match is not None and any(
-            pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-        )
-    if (match := _CONTEXT_LENGTH_REJECTION_RE.fullmatch(message)) is not None:
-        return int(match[1]) >= int(match[2]) > 0
-    if not is_multimodal:
-        return False
-    return _PREPROCESS_FAILED_400_RE.fullmatch(message) is not None or any(
-        pattern.fullmatch(message) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-    )
-
-
-COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
-ANTHROPIC_COMPLETE_TURN_STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use"}
-
-
-def _is_complete_turn(response: dict | None, fmt: str = FMT_OPENAI) -> bool:
-    """Whether a parsed non-stream generation response is one successful
-    complete turn."""
-    if response is None:
-        return False
-    if fmt == FMT_ANTHROPIC:
-        return (
-            response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
-        )
-    choices = response.get("choices")
-    if not choices:
-        return False
-    return all(choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
-
-
-def _extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
-    """Normalize successful protocol terminals without changing backend
-    settlement rules."""
-    if response is None or _is_error_payload(response):
-        return None
-    if fmt == FMT_ANTHROPIC:
-        reason = response.get("stop_reason")
-        if reason in {"end_turn", "tool_use", "stop_sequence", "max_tokens"}:
-            return "length" if reason == "max_tokens" else "stop"
-        return None
-    if not _is_complete_turn(response):
-        return None
-    return "length" if any(choice["finish_reason"] == "length" for choice in response["choices"]) else "stop"
-
-
-class _UpstreamResponseError(RuntimeError):
-    """Internal marker for an error explicitly returned by the upstream."""
-
-
-class _BadRequestError(ValueError):
-    """Client request validation failure mapped to HTTP 400."""
-
-
-def _count_anthropic_image_blocks(messages: Any) -> int:
-    """Count explicit ``image`` blocks (including nested in ``tool_result``) in
-    raw Anthropic messages."""
-    if not isinstance(messages, list):
-        return 0
-    total = 0
-    for msg in messages:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "image":
-                total += 1
-            elif btype == "tool_result" and isinstance(block.get("content"), list):
-                total += sum(isinstance(n, dict) and n.get("type") == "image" for n in block["content"])
-    return total
-
-
-def _error_payload(fmt: str, message: str, status: int = 500, error_type: str = "internal_server_error") -> dict:
-    """Error body in the caller's native shape.
-
-    The downstream SessionClient recorder drops a turn only when it recognizes the
-    error shape: Anthropic keys on top-level ``type == "error"``, OpenAI/lmdeploy on
-    ``object == "error"``. Emitting the matching shape keeps a turn the SessionServer
-    dropped (e.g. an ``on_response`` that raised on missing routed experts) out of the
-    client's records, so the trace store stays a superset of them and export never
-    sees a trajectory whose nodes were never written.
-    """
-    if fmt == FMT_ANTHROPIC:
-        return {"type": "error", "error": {"type": error_type, "message": message}}
-    return {"message": message, "type": error_type, "code": status, "object": "error"}
-
-
-def _bool_request_value(value: Any, default: bool = False) -> bool:
-    """Coerce an opaque request-body value (bool / int / str / None) to bool.
-
-    Mirrors how lmdeploy validates flag-style fields — accepts ``"true"``, ``"1"`` etc. as true, ``"false"``, ``"0"``,
-    ``""`` etc. as false, and falls back to the default value for unrecognized strings.
-    """
-    if value is None:
-        return default
-    if isinstance(value, str):
-        return value.strip().lower() not in {"", "0", "false", "no", "off"}
-    return bool(value)
-
-
-def _request_uses_trace_store(req_body: dict) -> bool:
-    """Whether this request should drive the trace_store / token-in-token-out
-    path.
-
-    Evaluate-mode callers opt out by setting ``return_token_ids=False`` on the request body; tracing then becomes a
-    passthrough proxy with parameter-name hygiene (``logprobs`` → ``return_logprob``) and the upstream worker handles
-    its own tokenization.
-    """
-    if req_body.get("session_id") is None or "messages" not in req_body:
-        return False
-    return _bool_request_value(req_body.get("return_token_ids"), True)
-
-
-def _extract_output_logprobs(output_token_logprobs: Optional[list], output_token_ids: list[int]) -> list[float]:
-    if not output_token_ids:
-        return []
-
-    if output_token_logprobs is None:
-        raise RuntimeError(
-            "SessionServer response has no output_token_logprobs; "
-            "the return_logprob protocol is required for training traces."
-        )
-    if not isinstance(output_token_logprobs, list):
-        raise RuntimeError("SessionServer response output_token_logprobs must be a list of [logprob, token_id] pairs")
-
-    logprob_token_ids = []
-    for item in output_token_logprobs:
-        if not isinstance(item, (list, tuple)) or len(item) < 2:
-            raise RuntimeError(
-                "SessionServer response output_token_logprobs entries must be [logprob, token_id] pairs: "
-                f"got {item!r}"
-            )
-        logprob_token_ids.append(item[1])
-    if logprob_token_ids != output_token_ids:
-        raise RuntimeError(
-            "SessionServer response has mismatched output_token_logprobs: "
-            f"output_ids_len={len(output_token_ids)}, logprob_ids_len={len(logprob_token_ids)}"
-        )
-    logprobs: list[float] = []
-    for item in output_token_logprobs:
-        try:
-            value = float(item[0])
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"SessionServer response has non-numeric output_token_logprobs: {item[0]!r}") from exc
-        if not math.isfinite(value):
-            raise RuntimeError(f"SessionServer response has non-finite output_token_logprobs: {item[0]!r}")
-        logprobs.append(item[0])
-    return logprobs
-
-
-extract_output_logprobs = _extract_output_logprobs
-
-
-def _maybe_json_loads(value):
-    """Parse a JSON string, falling back to the original value on error."""
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return value
-
-
-def _normalize_tool_call_arguments(messages) -> None:
-    """In-place: parse ``tool_calls[].function.arguments`` strings into dicts.
-
-    lmdeploy stringifies tool-call arguments; the standard OpenAI/chat_template path expects dicts. Normalize so both
-    paths share one shape.
-    """
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        for tc in msg.get("tool_calls") or []:
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function")
-            if isinstance(fn, dict) and "arguments" in fn:
-                fn["arguments"] = _maybe_json_loads(fn["arguments"])
-
-
-def _anthropic_response_to_assistant_message(response: dict) -> dict:
-    """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
-    assistant message.
-
-    The returned dict can be appended to ``MessagesRequest.messages`` so the full conversation (input + this assistant
-    turn) survives a round-trip through ``MessagesRequest.model_validate`` + ``to_openai_messages``.
-    """
-    blocks = response.get("content") or []
-    normalized: List[dict] = []
-    for block in blocks:
-        btype = block.get("type")
-        if btype == "text":
-            normalized.append({"type": "text", "text": block.get("text", "")})
-        elif btype == "thinking":
-            nb: dict = {"type": "thinking", "thinking": block.get("thinking", "")}
-            if "signature" in block:
-                nb["signature"] = block["signature"]
-            normalized.append(nb)
-        elif btype == "tool_use":
-            tool_id = block.get("id")
-            name = block.get("name")
-            if not tool_id or not name:
-                raise ValueError(f"tool_use block missing id/name: {block}")
-            normalized.append({"type": "tool_use", "id": tool_id, "name": name, "input": block.get("input", {})})
-    return {"role": "assistant", "content": normalized}
-
-
-def _anthropic_request_to_openai(
-    req_body: dict, *, merge_inline_system: bool
-) -> tuple[list[dict], Optional[list[dict]]]:
-    """Anthropic request body → OpenAI (messages, tools).
-
-    Uses lmdeploy's ``MessagesRequest`` + ``to_openai_messages`` / ``to_openai_tools`` to keep all anthropic content-
-    block / tool-use / tool-result / system handling consistent with what the worker would do.
-    """
-    from lmdeploy.serve.anthropic.adapter import to_openai_messages, to_openai_tools
-    from lmdeploy.serve.anthropic.protocol import MessagesRequest
-
-    req = MessagesRequest.model_validate(req_body)
-    messages = to_openai_messages(req, merge_inline_system=merge_inline_system)
-    converted_tools = to_openai_tools(req.tools)
-    tools = [t.model_dump() for t in converted_tools] if converted_tools else None
-    _normalize_tool_call_arguments(messages)
-    return messages, tools
-
-
-def _filter_anthropic_user_tools(tools) -> Optional[list]:
-    """Drop Anthropic server-side tools (``web_search_*`` / ``computer_*`` /
-    ``bash_*`` / ``text_editor_*``).
-
-    ``ToolParam`` in lmdeploy's anthropic protocol requires ``input_schema``; server-side built-ins are managed by
-    Anthropic itself and only carry ``type`` + ``name``, so they fail ``MessagesRequest.model_validate`` and the worker
-    can't execute them anyway. Keep only entries that have an ``input_schema`` (= user-defined tools the worker can
-    route to).
-
-    Returns the filtered list (possibly empty), or ``None`` if input was None.
-    """
-    if tools is None:
-        return None
-    if not isinstance(tools, list):
-        return tools
-    kept = [t for t in tools if isinstance(t, dict) and "input_schema" in t]
-    if len(kept) != len(tools):
-        dropped = [t.get("type") or t.get("name") for t in tools if t not in kept]
-        get_logger().debug(f"Dropped {len(tools) - len(kept)} anthropic server-side tool(s): {dropped}")
-    return kept
-
-
-def resolve_render_options(body: dict, fmt: str) -> dict:
-    """Use the same native template semantics at all three TITO boundaries."""
-    if fmt == FMT_ANTHROPIC:
-        thinking = body.get("thinking")
-        return {"enable_thinking": thinking.get("type") != "disabled"} if isinstance(thinking, dict) else {}
-    raw_kwargs = body.get("chat_template_kwargs")
-    if raw_kwargs is not None and not isinstance(raw_kwargs, dict):
-        raise _BadRequestError("chat_template_kwargs must be a JSON object")
-    return dict(raw_kwargs or {})
+# 现有内部调用与 tests/rl 依赖的薄别名；真实逻辑唯一位于 .protocol_adapter。
+_BadRequestError = BadRequestError
+_detect_format = detect_format
+_is_generation_endpoint = is_generation_endpoint
+_anthropic_request_to_openai = anthropic_request_to_openai
+_extract_output_logprobs = extract_output_logprobs
+_extract_turn_finish_reason = extract_turn_finish_reason
+_is_complete_turn = is_complete_turn
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,6 +264,18 @@ class SessionServer:
         self.__dict__["_turn_codec_cache"] = (key, codec)
         return codec
 
+    @property
+    def _protocol_adapter(self) -> ProtocolAdapter:
+        """惰性缓存协议适配器，兼容绕过 __init__ 的单测。"""
+        adapter = self.__dict__.get("_protocol_adapter_cache")
+        if adapter is None:
+            adapter = ProtocolAdapter(
+                enable_return_routed_experts=getattr(self, "enable_return_routed_experts", False),
+                supports_routed_experts_start_len=getattr(self, "supports_routed_experts_start_len", False),
+            )
+            self.__dict__["_protocol_adapter_cache"] = adapter
+        return adapter
+
     @cached_property
     def _merge_anthropic_system(self) -> bool:
         from lmdeploy.serve.anthropic.adapter import detect_inline_system_support
@@ -644,7 +316,7 @@ class SessionServer:
                 images = collect_image_data(openai_messages)
             except ValueError as exc:
                 raise _BadRequestError(str(exc)) from exc
-            if fmt == FMT_ANTHROPIC and _count_anthropic_image_blocks(req_body.get("messages")) != len(images):
+            if fmt == FMT_ANTHROPIC and count_anthropic_image_blocks(req_body.get("messages")) != len(images):
                 raise _BadRequestError(
                     "Anthropic multimodal training traces require valid non-empty base64 image blocks"
                 )
@@ -834,21 +506,10 @@ class SessionServer:
         ``prepare_turn`` Store RPC and stores the frozen PreparedTurn handle.
         """
         if not trace_enabled:
-            worker_req = {
-                k: v for k, v in req_body.items() if k not in _SESSION_SERVER_ONLY_KEYS | {"routed_experts_start_len"}
-            }
-            if "logprobs" in worker_req:
-                worker_req.setdefault("return_logprob", worker_req.pop("logprobs"))
-            if not _bool_request_value(worker_req.get("return_logprob"), False):
-                worker_req.pop("top_logprobs", None)
-                worker_req["return_logprob"] = False
-            worker_req["return_token_ids"] = False
-            if getattr(self, "enable_return_routed_experts", False):
-                worker_req.setdefault("return_routed_experts", True)
-            else:
-                # Engines started without routed experts reject the flag with HTTP 400.
-                worker_req["return_routed_experts"] = False
-            return worker_req
+            return build_passthrough_request(
+                req_body,
+                enable_return_routed_experts=getattr(self, "enable_return_routed_experts", False),
+            )
 
         session_id = req_body["session_id"]
         ctx = self._parse_trace_request(req_body, fmt)
@@ -933,37 +594,13 @@ class SessionServer:
             delta_token_ids=tuple(delta_ids),
         )
 
-    def _extract_response_turn(
-        self, worker_resp: dict, fmt: str, orig_req_body: dict
-    ) -> tuple[Any, Any, Any, dict]:
-        """提取本轮 assistant 消息与采样字段，兼容 OpenAI / Anthropic 响应形状。"""
-        if fmt == FMT_ANTHROPIC:
-            output_token_ids = worker_resp.get("output_ids")
-            output_token_logprobs = worker_resp.get("output_token_logprobs")
-            raw_routed_expert = worker_resp.get("routed_experts")
-            assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            has_assistant = any(
-                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
-                for b in assistant_anthropic_msg["content"]
-            )
-            if has_assistant:
-                full_req = {
-                    **orig_req_body,
-                    "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg],
-                }
-                openai_messages, _ = _anthropic_request_to_openai(
-                    full_req, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg = openai_messages[-1]
-            else:
-                assistant_msg = {"role": "assistant", "content": ""}
-            return output_token_ids, output_token_logprobs, raw_routed_expert, assistant_msg
-        choice = worker_resp["choices"][0]
-        return (
-            choice.get("output_ids"),
-            choice.get("output_token_logprobs"),
-            choice.get("routed_experts"),
-            choice["message"],
+    def _extract_response_turn(self, worker_resp: dict, fmt: str, orig_req_body: dict):
+        """提取本轮 assistant 消息与采样字段，Anthropic 仅转换本轮单条消息（不重转历史）。"""
+        return self._protocol_adapter.extract_assistant_turn(
+            worker_resp,
+            fmt=fmt,
+            strip_fn=self._turn_codec.strip_assistant_response,
+            require_complete_finish=False,
         )
 
     async def _commit_multimodal_turn(
@@ -1119,7 +756,7 @@ class SessionServer:
             prefix_len + len(delta_ids) + len(output_token_ids),
             routed_experts_start_len,
             getattr(self, "enable_return_routed_experts", False)
-            and (lease is not None or _bool_request_value(orig_req_body.get("return_routed_experts"), True)),
+            and (lease is not None or bool_request_value(orig_req_body.get("return_routed_experts"), True)),
         )
         if routes is not None:
             if routed_experts_start_len and (
@@ -1222,17 +859,11 @@ class SessionServer:
             else:
                 prepared = self._build_local_prepared_turn(session_id, ctx)
 
-        output_token_ids, output_token_logprobs, raw_routed_expert, assistant_msg = self._extract_response_turn(
-            worker_resp, fmt, orig_req_body
-        )
-        if isinstance(assistant_msg.get("content"), (str, list)):
-            # 只读替换 assistant_msg，绝不修改原始 worker_resp 供客户端检查。
-            assistant_msg = self._turn_codec.strip_assistant_response(assistant_msg)
-        if not isinstance(output_token_ids, list):
-            raise RuntimeError(
-                "SessionServer response has no output_ids; cannot export a training trace for this assistant turn."
-            )
-        output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
+        artifact = self._extract_response_turn(worker_resp, fmt, orig_req_body)
+        assistant_msg = artifact.assistant_message
+        output_token_ids = list(artifact.output_ids)
+        output_logprobs = list(artifact.output_logprobs)
+        raw_routed_expert = artifact.raw_routed_experts
         images = (
             []
             if is_multimodal is False
@@ -1315,38 +946,14 @@ class SessionServer:
         routed_experts_prefix_len: int = 0,
         **extra: Any,
     ) -> dict:
-        drop = _SESSION_SERVER_ONLY_KEYS | {
-            "input_ids",
-            "logprobs",
-            "top_logprobs",
-            "routed_experts_start_len",
-            "image_data",
-        }
-        worker_req = {
-            **{k: v for k, v in req_body.items() if k not in drop},
-            "return_token_ids": True,
-            "return_routed_experts": getattr(self, "enable_return_routed_experts", False),
-            "return_logprob": True,
-            "include_stop_str_in_output": True,
+        return build_worker_request(
+            req_body,
+            fmt=fmt,
+            enable_return_routed_experts=getattr(self, "enable_return_routed_experts", False),
+            supports_routed_experts_start_len=getattr(self, "supports_routed_experts_start_len", False),
+            routed_experts_prefix_len=routed_experts_prefix_len,
             **extra,
-        }
-        if (
-            self.supports_routed_experts_start_len
-            and getattr(self, "enable_return_routed_experts", False)
-            and routed_experts_prefix_len > 0
-        ):
-            # Full responses are shifted by one dummy row below; start at prefix_len - 1.
-            start_len = routed_expert_row_count(routed_experts_prefix_len)
-            if start_len > 0:
-                worker_req["routed_experts_start_len"] = start_len
-        if fmt == FMT_ANTHROPIC and "input_ids" in extra:
-            # Raw tokens replace message rendering. Retain the tool schema
-            # and choice: LMDeploy still needs them to parse/validate output
-            # tool calls, even though their prompt is already in input_ids.
-            worker_req.pop("system", None)
-            # LMDeploy rejects output_config coexisting with raw input_ids.
-            worker_req.pop("output_config", None)
-        return worker_req
+        )
 
     async def _decode_trace_routed_experts(
         self,
@@ -1420,13 +1027,13 @@ class SessionServer:
         try:
             body = bound_body if bound_body is not None else await request.json()
         except (ValueError, UnicodeDecodeError):
-            return web.json_response(_error_payload(fmt, "Invalid generation JSON", 400), status=400)
+            return web.json_response(error_payload(fmt, "Invalid generation JSON", 400), status=400)
         # TODO(stream-support): Stream mode is currently rejected, but a streamed response can still be a complete
         # turn when it ends normally. Support stream mode end-to-end while still recording a complete-turn settlement
         # (backend ended + trace committed) before releasing the lease. (Review on PR #2297.)
-        if not isinstance(body, dict) or body.get("stream") or not _request_uses_trace_store(body):
+        if not isinstance(body, dict) or body.get("stream") or not request_uses_trace_store(body):
             return web.json_response(
-                _error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
+                error_payload(fmt, "cross-weight-update rollout requires nonstream traced generation", 400),
                 status=400,
             )
         tracing = otel.enabled()
@@ -1453,9 +1060,9 @@ class SessionServer:
                         metrics.data["http_status"] = response.status
                     return response
         except SessionRetiredError:
-            return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
+            return web.json_response(error_payload(fmt, "Agent session is retired", 410), status=410)
         except PendingBackendError as exc:
-            return web.json_response(_error_payload(fmt, str(exc), 409), status=409)
+            return web.json_response(error_payload(fmt, str(exc), 409), status=409)
 
     @asynccontextmanager
     async def _forwarding_client(self, lease: RequestLease | None, *, fmt: str):
@@ -1493,7 +1100,7 @@ class SessionServer:
             if metrics is not None:
                 metrics.data.update(http_status=HTTPStatus.BAD_GATEWAY, backend_ended=True)
             raise web.HTTPBadGateway(
-                text=json.dumps(_error_payload(fmt, "Upstream connection failed", HTTPStatus.BAD_GATEWAY)),
+                text=json.dumps(error_payload(fmt, "Upstream connection failed", HTTPStatus.BAD_GATEWAY)),
                 content_type="application/json",
             ) from exc
         except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -1526,7 +1133,7 @@ class SessionServer:
         # Reject /v1/responses outright — upstream worker doesn't implement it.
         if path.endswith("/responses") or "/v1/responses" in path:
             return web.json_response(
-                _error_payload(
+                error_payload(
                     fmt,
                     "/v1/responses is not supported by SessionServer (upstream worker has no responses endpoint).",
                     status=HTTPStatus.NOT_IMPLEMENTED,
@@ -1545,8 +1152,8 @@ class SessionServer:
         if not is_generation_endpoint:
             if bound_body is not None:
                 request_data = (
-                    {k: v for k, v in bound_body.items() if k not in _SESSION_SERVER_ONLY_KEYS}
-                    if _SESSION_SERVER_ONLY_KEYS.intersection(bound_body)
+                    {k: v for k, v in bound_body.items() if k not in SESSION_SERVER_ONLY_KEYS}
+                    if SESSION_SERVER_ONLY_KEYS.intersection(bound_body)
                     else bound_body
                 )
                 request_body = json.dumps(request_data).encode("utf-8")
@@ -1562,11 +1169,11 @@ class SessionServer:
                     else:
                         if isinstance(parsed_request_data, dict):
                             request_data = parsed_request_data
-                            if _SESSION_SERVER_ONLY_KEYS.intersection(request_data):
+                            if SESSION_SERVER_ONLY_KEYS.intersection(request_data):
                                 request_data = {
                                     key: value
                                     for key, value in request_data.items()
-                                    if key not in _SESSION_SERVER_ONLY_KEYS
+                                    if key not in SESSION_SERVER_ONLY_KEYS
                                 }
                                 request_body = json.dumps(request_data).encode("utf-8")
         else:
@@ -1588,15 +1195,15 @@ class SessionServer:
                                 request_data.pop("tools", None)
                         orig_req_body = request_data
 
-                        trace_enabled = _request_uses_trace_store(request_data)
+                        trace_enabled = request_uses_trace_store(request_data)
                         # Accept either ``return_logprob`` (canonical) or the legacy
                         # ``logprobs`` alias when deciding whether the client wanted
                         # logprobs forwarded back.
-                        orig_return_logprob = _bool_request_value(
+                        orig_return_logprob = bool_request_value(
                             request_data.get("return_logprob", request_data.get("logprobs")), False
                         )
-                        orig_return_token_ids = _bool_request_value(request_data.get("return_token_ids"), False)
-                        orig_return_routed_experts = _bool_request_value(
+                        orig_return_token_ids = bool_request_value(request_data.get("return_token_ids"), False)
+                        orig_return_routed_experts = bool_request_value(
                             request_data.get("return_routed_experts"), True
                         )
 
@@ -1616,7 +1223,7 @@ class SessionServer:
                     if lease is not None:
                         lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
                     return web.json_response(
-                        _error_payload(
+                        error_payload(
                             fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"
                         ),
                         status=HTTPStatus.BAD_REQUEST,
@@ -1625,14 +1232,14 @@ class SessionServer:
                     # 已退役/废弃会话在 prepare_turn 读路径即被拦截，统一返回 410。
                     if lease is not None:
                         lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started_session_retired")
-                    return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
+                    return web.json_response(error_payload(fmt, "Agent session is retired", 410), status=410)
                 except Exception as exc:
                     message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
                     get_logger().error(message)
                     if lease is not None:
                         # Preparation failed before any backend send.
                         lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
-                    return web.json_response(_error_payload(fmt, message), status=500)
+                    return web.json_response(error_payload(fmt, message), status=500)
 
         trace_active = is_generation_endpoint and trace_enabled
 
@@ -1671,7 +1278,7 @@ class SessionServer:
         # after the SessionServer is permanently retired.
         if lease is not None and self.request_gate is not None and self.request_gate.is_closed:
             lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started_gate_closed")
-            return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
+            return web.json_response(error_payload(fmt, "Agent session is retired", 410), status=410)
 
         forward_start = time.perf_counter()
         # Only non-stream generation takes a lease, so this timeout scope owns
@@ -1726,7 +1333,7 @@ class SessionServer:
                             try:
                                 text = line.decode("utf-8")
                                 data = json.loads(text[6:])
-                                if isinstance(data, dict) and not _is_error_payload(data) and clean_data(data):
+                                if isinstance(data, dict) and not is_error_payload(data) and clean_data(data):
                                     line = ("data: " + json.dumps(data) + "\n").encode("utf-8")
                             except Exception:
                                 pass
@@ -1773,7 +1380,7 @@ class SessionServer:
                     response_data = self._parse_stream_response(raw_response, fmt)
                     if response_data is None:
                         raise RuntimeError("Upstream SSE stream ended without a complete response.")
-                except _UpstreamResponseError:
+                except UpstreamResponseError:
                     # An explicit upstream error is already part of the wire
                     # response. Do not wrap it in a second SessionServer error.
                     skip_done = b"data: [DONE]" not in raw_response
@@ -1790,7 +1397,7 @@ class SessionServer:
                         "SessionServer response trace failed: TypeError: "
                         f"generation response body must be a JSON object; got {type(parsed_non_stream).__name__}"
                     )
-                elif not _is_error_payload(parsed_non_stream):
+                elif not is_error_payload(parsed_non_stream):
                     response_data = parsed_non_stream
 
             if response_data is not None:
@@ -1821,14 +1428,14 @@ class SessionServer:
             rejected_before_generation = (
                 False
                 if complete or upstream_status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR)
-                else _is_lmdeploy_pre_generation_rejection(
+                else is_lmdeploy_pre_generation_rejection(
                     upstream_status,
                     raw_response,
                     fmt,
                     is_multimodal=(
                         request_is_multimodal
                         if request_is_multimodal is not None
-                        else _is_multimodal_request(orig_req_body, fmt)
+                        else is_multimodal_request(orig_req_body, fmt)
                     ),
                 )
             )
@@ -1870,8 +1477,8 @@ class SessionServer:
             try:
                 if client_alive:
                     if session_error_msg:
-                        error_payload = _error_payload(fmt, session_error_msg)
-                        error_line = "data: " + json.dumps(error_payload, ensure_ascii=False) + "\n\n"
+                        err_payload = error_payload(fmt, session_error_msg)
+                        error_line = "data: " + json.dumps(err_payload, ensure_ascii=False) + "\n\n"
                         # Anthropic SSE carries a named ``event: error`` line; the recorder keys on the ``data:`` JSON
                         # either way, but a real Anthropic SDK consumer needs the event name.
                         if fmt == FMT_ANTHROPIC:
@@ -1890,7 +1497,7 @@ class SessionServer:
             not session_error_msg
             and is_success_response
             and isinstance(parsed_non_stream, dict)
-            and not _is_error_payload(parsed_non_stream)
+            and not is_error_payload(parsed_non_stream)
         ):
             modified = False
             if clean_data is not None:
@@ -1912,7 +1519,7 @@ class SessionServer:
             )
 
         if session_error_msg:
-            return web.json_response(_error_payload(fmt, session_error_msg), status=500)
+            return web.json_response(error_payload(fmt, session_error_msg), status=500)
 
         return web.Response(status=upstream_status, headers=resp_headers, body=final_raw_response)
 
@@ -1924,294 +1531,26 @@ class SessionServer:
     def _build_data_cleaner(
         self, fmt: str, *, orig_return_logprob: bool, orig_return_token_ids: bool, orig_return_routed_experts: bool
     ):
-        """Return a per-format ``data -> bool`` cleaner stripping injected
-        fields."""
-        drops = {
-            "output_token_logprobs": not orig_return_logprob,
-            "output_ids": not orig_return_token_ids,
-            "prompt_token_ids": not orig_return_token_ids,
-            "routed_experts": not orig_return_routed_experts,
-        }
-        stop_words = self._active_stop_words
-
-        if fmt == FMT_ANTHROPIC:
-
-            def clean(data: dict) -> bool:
-                modified = False
-                # Non-stream MessagesResponse and stream MessageDeltaEvent put
-                # extension fields at the top level. ContentBlockDeltaEvent
-                # carries output_ids/output_token_logprobs on the event itself.
-                for key, drop in drops.items():
-                    if drop and key in data:
-                        data.pop(key)
-                        modified = True
-                # Stop-word scrubbing for text deltas / text content blocks.
-                if stop_words:
-                    delta = data.get("delta")
-                    if isinstance(delta, dict) and isinstance(delta.get("text"), str):
-                        delta["text"], changed = _strip_stop_words(delta["text"], stop_words)
-                        if changed:
-                            modified = True
-                    content = data.get("content")
-                    if isinstance(content, list):
-                        data["content"], changed = _strip_stop_words(content, stop_words)
-                        if changed:
-                            modified = True
-                return modified
-
-            return clean
-
-        # FMT_OPENAI
-        def clean_openai(data: dict) -> bool:
-            modified = False
-            for key, drop in drops.items():
-                if drop and key in data:
-                    data.pop(key)
-                    modified = True
-                if drop:
-                    for c in data.get("choices", []):
-                        if key in c:
-                            c.pop(key)
-                            modified = True
-
-            for c in data.get("choices", []):
-                if "logprobs" in c:
-                    c.pop("logprobs")
-                    modified = True
-
-            if stop_words:
-                for c in data.get("choices", []):
-                    msg = c.get("message")
-                    if isinstance(msg, dict) and "content" in msg:
-                        msg["content"], changed = _strip_stop_words(msg["content"], stop_words)
-                        if changed:
-                            modified = True
-                    delta = c.get("delta")
-                    if isinstance(delta, dict) and "content" in delta:
-                        delta["content"], changed = _strip_stop_words(delta["content"], stop_words)
-                        if changed:
-                            modified = True
-
-            return modified
-
-        return clean_openai
+        """薄委托协议层响应清洗器，兼容既有单测调用。"""
+        return build_data_cleaner(
+            fmt,
+            orig_return_logprob=orig_return_logprob,
+            orig_return_token_ids=orig_return_token_ids,
+            orig_return_routed_experts=orig_return_routed_experts,
+            stop_words=self._active_stop_words,
+        )
 
     @staticmethod
     def _parse_stream_response(raw: bytes, fmt: str) -> Optional[dict]:
-        """Parse an SSE stream and reconstruct the final response object.
-
-        Returns ``None`` when no complete response can be reconstructed. The caller treats that as a local trace
-        failure for trace-enabled requests.
-        """
-        text = raw.decode("utf-8", errors="replace")
-        events: list[dict] = []
-        saw_done = False
-        for line in text.split("\n"):
-            line = line.strip()
-            if line == "data: [DONE]":
-                saw_done = True
-                continue
-            if line.startswith("data: "):
-                event = json.loads(line[6:])
-                if _is_error_payload(event):
-                    raise _UpstreamResponseError(
-                        f"Upstream SSE stream returned error: {json.dumps(event, ensure_ascii=False)}"
-                    )
-                events.append(event)
-
-        if not events:
-            return None
-
-        if fmt == FMT_ANTHROPIC:
-            return SessionServer._parse_anthropic_stream(events)
-        return SessionServer._parse_openai_stream(events, saw_done=saw_done)
+        return parse_stream_response(raw, fmt)
 
     @staticmethod
     def _parse_openai_stream(events: list[dict], *, saw_done: bool) -> Optional[dict]:
-        if not any(event.get("choices") for event in events):
-            raise RuntimeError(f"Upstream SSE stream ended without choices: {json.dumps(events, ensure_ascii=False)}")
-
-        message: dict[str, Any] = {"choices": [{"message": {"role": "assistant", "content": ""}}]}
-        content_parts: list[str] = []
-        tool_calls_map: dict[int, dict[str, Any]] = {}
-        usage: dict[str, Any] = {}
-
-        for event in events:
-            if event.get("id") and "id" not in message:
-                message["id"] = event["id"]
-            if event.get("model"):
-                message["model"] = event["model"]
-
-            for choice in event.get("choices", []):
-                if choice.get("finish_reason") == "error":
-                    raise _UpstreamResponseError(
-                        f"Upstream SSE choice finished with error: {json.dumps(event, ensure_ascii=False)}"
-                    )
-                delta = choice.get("delta", {})
-
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-
-                if choice.get("output_ids") is not None:
-                    message["choices"][0].setdefault("output_ids", []).extend(choice["output_ids"])
-
-                if choice.get("routed_experts") is not None:
-                    message["choices"][0]["routed_experts"] = choice["routed_experts"]
-
-                if choice.get("output_token_logprobs") is not None:
-                    message["choices"][0].setdefault("output_token_logprobs", []).extend(
-                        choice["output_token_logprobs"]
-                    )
-
-                if delta.get("reasoning_content"):
-                    assistant_msg = message["choices"][0]["message"]
-                    assistant_msg["reasoning_content"] = (
-                        assistant_msg.get("reasoning_content", "") + delta["reasoning_content"]
-                    )
-
-                for tc_delta in delta.get("tool_calls") or []:
-                    idx = tc_delta.get("index", 0)
-                    if idx not in tool_calls_map:
-                        tool_calls_map[idx] = {
-                            "id": tc_delta.get("id", ""),
-                            "type": tc_delta.get("type", "function"),
-                            "function": {"name": "", "arguments": ""},
-                        }
-                    tc = tool_calls_map[idx]
-                    fn = tc_delta.get("function", {})
-                    if fn.get("name"):
-                        tc["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        tc["function"]["arguments"] += fn["arguments"]
-
-                if choice.get("finish_reason"):
-                    message["choices"][0]["finish_reason"] = choice["finish_reason"]
-
-            if event.get("usage") is not None:
-                usage = event["usage"]
-
-        msg = message["choices"][0]["message"]
-        msg["content"] = "".join(content_parts)
-        if tool_calls_map:
-            msg["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
-        if usage:
-            message["usage"] = usage
-
-        assistant_choice = message["choices"][0]
-        if not saw_done:
-            raise RuntimeError("Upstream SSE stream ended without [DONE].")
-        if not assistant_choice.get("finish_reason"):
-            raise RuntimeError("Upstream SSE stream ended without terminal finish_reason.")
-        if assistant_choice.get("output_ids") is None:
-            raise RuntimeError("Upstream SSE stream ended without output_ids.")
-
-        return message
+        return parse_openai_stream(events, saw_done=saw_done)
 
     @staticmethod
     def _parse_anthropic_stream(events: list[dict]) -> Optional[dict]:
-        """Aggregate Anthropic SSE events into a ``MessagesResponse``-shaped
-        dict.
-
-        Extension fields:
-        - ``output_ids`` / ``output_token_logprobs`` live on each
-          ``content_block_delta`` event and are concatenated in order.
-        - ``routed_experts`` lives on the terminal ``message_delta`` event.
-
-        Returns ``None`` when no ``message_stop`` was seen — that means the
-        upstream stream was aborted before producing a complete turn.
-        """
-        message: dict[str, Any] = {"role": "assistant", "type": "message", "content": []}
-        content_blocks: list[dict] = []
-        current_block: Optional[dict] = None
-        output_ids: list[int] = []
-        output_token_logprobs: list = []
-        routed_experts = None
-        usage: dict[str, Any] = {}
-        saw_message_stop = False
-
-        for event in events:
-            etype = event.get("type", "")
-
-            if etype == "message_start":
-                msg = event.get("message", {})
-                if msg.get("id"):
-                    message["id"] = msg["id"]
-                if msg.get("model"):
-                    message["model"] = msg["model"]
-                if msg.get("usage"):
-                    usage = dict(msg["usage"])
-                if msg.get("role"):
-                    message["role"] = msg["role"]
-
-            elif etype == "content_block_start":
-                current_block = dict(event.get("content_block") or {})
-
-            elif etype == "content_block_delta":
-                delta = event.get("delta") or {}
-                dtype = delta.get("type")
-                if current_block is None:
-                    current_block = {}
-                if dtype == "text_delta":
-                    current_block.setdefault("type", "text")
-                    current_block["text"] = current_block.get("text", "") + delta.get("text", "")
-                elif dtype == "thinking_delta":
-                    current_block.setdefault("type", "thinking")
-                    current_block["thinking"] = current_block.get("thinking", "") + delta.get("thinking", "")
-                elif dtype == "signature_delta":
-                    current_block["signature"] = current_block.get("signature", "") + delta.get("signature", "")
-                elif dtype == "input_json_delta":
-                    current_block.setdefault("type", "tool_use")
-                    current_block["_partial_json"] = current_block.get("_partial_json", "") + delta.get(
-                        "partial_json", ""
-                    )
-
-                if event.get("output_ids"):
-                    output_ids.extend(event["output_ids"])
-                if event.get("output_token_logprobs"):
-                    output_token_logprobs.extend(event["output_token_logprobs"])
-
-            elif etype == "content_block_stop":
-                if current_block is not None:
-                    if "_partial_json" in current_block:
-                        raw = current_block.pop("_partial_json")
-                        try:
-                            current_block["input"] = json.loads(raw) if raw else {}
-                        except json.JSONDecodeError:
-                            # Keep truncated arguments so trace keys match the agent transcript.
-                            current_block["input"] = raw
-                    content_blocks.append(current_block)
-                    current_block = None
-
-            elif etype == "message_delta":
-                d = event.get("delta") or {}
-                if d.get("stop_reason"):
-                    message["stop_reason"] = d["stop_reason"]
-                if d.get("stop_sequence") is not None:
-                    message["stop_sequence"] = d["stop_sequence"]
-                u = event.get("usage") or {}
-                for k, v in u.items():
-                    if isinstance(v, (int, float)):
-                        usage[k] = usage.get(k, 0) + v
-                    else:
-                        usage[k] = v
-                if event.get("routed_experts") is not None:
-                    routed_experts = event["routed_experts"]
-
-            elif etype == "message_stop":
-                saw_message_stop = True
-
-        if not saw_message_stop:
-            return None
-        if not output_ids:
-            raise RuntimeError("Upstream anthropic SSE stream ended without output_ids.")
-
-        message["content"] = content_blocks
-        message["output_ids"] = output_ids
-        message["output_token_logprobs"] = output_token_logprobs or None
-        message["routed_experts"] = routed_experts
-        if usage:
-            message["usage"] = usage
-        return message
+        return parse_anthropic_stream(events)
 
 
 class SessionServerActor:
