@@ -1198,8 +1198,7 @@ class SessionServer:
             shared_stop_text=shared_stop_text,
             committed_at=time.time(),
             multimodal_prefix_eligible=True,
-            # 空串作为 P0-a 过渡哨兵：标记模板未渲染成功的多模态节点（保留 media_keys 供追溯）。
-            legacy_prompt_key=rendered_prompt if rendered_prompt is not None else "",
+            template_rendered=rendered_prompt is not None,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp
@@ -1258,17 +1257,21 @@ class SessionServer:
                 expert_layout=text_expert_layout,
             )
         )
-        full_messages = [*messages, assistant_msg]
-        new_prompt = (
-            self.tokenizer.apply_chat_template(
-                canonicalize_messages_for_chat_template(full_messages),
-                tools=tools,
-                add_generation_prompt=False,
-                tokenize=False,
-                **render_options,
-            )
-        ).rstrip()
-        shared_stop_text = self._shared_stop_text(output_token_ids, turn_finish, new_prompt)
+        # 仅当尾随特殊停机符存在时才渲染共享停机文本前缀，避免每轮无谓重渲染整段历史。
+        last_tok_str = self._trailing_special_token_text(output_token_ids, turn_finish)
+        shared_stop_text = ""
+        if last_tok_str:
+            new_prompt = (
+                self.tokenizer.apply_chat_template(
+                    canonicalize_messages_for_chat_template([*messages, assistant_msg]),
+                    tools=tools,
+                    add_generation_prompt=False,
+                    tokenize=False,
+                    **render_options,
+                )
+            ).rstrip()
+            if not new_prompt.endswith(last_tok_str):
+                shared_stop_text = last_tok_str
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id if lease is not None else None,
@@ -1290,7 +1293,6 @@ class SessionServer:
             shared_stop_text=shared_stop_text,
             committed_at=time.time(),
             multimodal_prefix_eligible=multimodal_prefix_eligible,
-            legacy_prompt_key=new_prompt,
         )
         await self.store.commit_turn.remote(session_id, node_payload)
         return worker_resp
@@ -1486,9 +1488,8 @@ class SessionServer:
             return None
         return rendered if add_generation_prompt else rendered.rstrip()
 
-    def _shared_stop_text(
-        self, output_token_ids: list[int], turn_finish: str | None, rendered_prompt: str | None
-    ) -> str:
+    def _trailing_special_token_text(self, output_token_ids: list[int], turn_finish: str | None) -> str:
+        """返回末尾特殊停机符的文本；不满足共享停机条件时返回空串。"""
         if turn_finish != "stop" or not output_token_ids or not hasattr(self.tokenizer, "decode"):
             return ""
         last_token_id = output_token_ids[-1]
@@ -1500,6 +1501,14 @@ class SessionServer:
         special_ids = getattr(self.tokenizer, "all_special_ids", ()) or ()
         is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
         if not is_special:
+            return ""
+        return last_tok_str
+
+    def _shared_stop_text(
+        self, output_token_ids: list[int], turn_finish: str | None, rendered_prompt: str | None
+    ) -> str:
+        last_tok_str = self._trailing_special_token_text(output_token_ids, turn_finish)
+        if not last_tok_str:
             return ""
         if rendered_prompt is not None and rendered_prompt.endswith(last_tok_str):
             return ""

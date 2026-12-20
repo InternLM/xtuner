@@ -16,7 +16,6 @@ from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import (
 )
 from xtuner.v1.rl.judger import Judger
 from xtuner.v1.rl.rollout import RolloutController
-from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.trace_store import get_store
 from xtuner.v1.rl.tool_protocol import GLMToolDetector
 from xtuner.v1.rl.utils import await_cancellable_tasks, await_owned_operation
@@ -297,16 +296,10 @@ class AgentInLocalhostLoop(AgentLoop):
                 )
             expected_request_ids = raw_request_ids
 
-        text = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(segment["messages"]),
-            tools=segment["tools"],
-            tokenize=False,
-            add_generation_prompt=False,
-        )
-        prompt_text = text[:-1] if text.endswith("\n") else text
         data = await get_store().export_training_trace.remote(
             str(rollout_state.session_id),
-            prompt_text,
+            messages=segment["messages"],
+            tools=segment["tools"],
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
             **({"include_tool_turns": True} if self.tool_detector is not None else {}),

@@ -161,6 +161,9 @@ def _materialize_chain(
     prompt_ids = list(path[0].prompt_delta_ids)
     response_ids = input_ids[len(prompt_ids) :]
     routed_experts = _resolve_routed_experts(path, session_id)
+    # 有生成内容的节点若缺少 tool_call_count（历史/未知），整体报 None 而非静默漏计。
+    unknown_tool_calls = any(n.tool_call_count is None and len(n.completion_ids) > 0 for n in path)
+    tool_call_count = None if unknown_tool_calls else sum(n.tool_call_count or 0 for n in path)
     out: dict[str, Any] = {
         "input_ids": input_ids,
         "labels": labels,
@@ -169,7 +172,7 @@ def _materialize_chain(
         "response_ids": response_ids,
         "routed_experts": routed_experts,
         "routed_experts_shared": path[0].routed_experts_shared,
-        "tool_call_count": sum(n.tool_call_count for n in path),
+        "tool_call_count": tool_call_count,
     }
     if include_provenance:
         out["response_model_steps"] = versions[len(prompt_ids) :]

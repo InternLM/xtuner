@@ -12,7 +12,6 @@ from tokenizers.pre_tokenizers import Split
 
 from transformers import PreTrainedTokenizerFast
 from xtuner.v1.rl.rollout import session_server as session_server_module
-from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.session_forest import TurnNode, unpack_token_ids
 from xtuner.v1.rl.rollout.session_server import SessionServer
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
@@ -503,13 +502,12 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                     },
                 ]
                 original = copy.deepcopy(recorded_messages)
-                lookup_key = tokenizer.apply_chat_template(
-                    canonicalize_messages_for_chat_template(recorded_messages),
-                    add_generation_prompt=False,
-                    tokenize=False,
-                ).rstrip()
                 [node] = store.forests[request["session_id"]].nodes.values()
-                self.assertEqual(node.legacy_prompt_key, lookup_key)
+                trace = store.export_training_trace(
+                    request["session_id"], recorded_messages, tools=request.get("tools")
+                )
+                self.assertEqual(trace["response_ids"], [10, 11])
+                self.assertEqual(trace["labels"][-2:], [10, 11])
                 self.assertEqual(list(node.completion_ids), [10, 11])
                 self.assertEqual(list(node.completion_logprobs), [-0.25, -0.25])
                 self.assertEqual(recorded_messages, original)
@@ -786,21 +784,13 @@ class TestNullContentTraceMatching(unittest.IsolatedAsyncioTestCase):
                 # Never mutate the backend response returned to the agent/client.
                 self.assertEqual(response, original_response)
                 [node] = store.forests[request["session_id"]].nodes.values()
-                self.assertIsNotNone(node.legacy_prompt_key)
-                self.assertNotIn("None", node.legacy_prompt_key)
-
                 recorded_messages = [user_msg, copy.deepcopy(exported_msg)]
                 original_recorded = copy.deepcopy(recorded_messages)
-                canonical = canonicalize_messages_for_chat_template(recorded_messages)
-                self.assertIs(canonical[0], user_msg)
-                lookup_key = tokenizer.apply_chat_template(
-                    canonical,
-                    add_generation_prompt=False,
-                    tokenize=False,
-                ).rstrip()
-                self.assertNotIn("None", lookup_key)
+                trace = store.export_training_trace(
+                    request["session_id"], recorded_messages, tools=request.get("tools")
+                )
+                self.assertEqual(trace["response_ids"], [10, 11])
                 self.assertEqual(recorded_messages, original_recorded)
-                self.assertEqual(node.legacy_prompt_key, lookup_key)
                 self.assertEqual(list(node.completion_ids), [10, 11])
                 self.assertEqual(list(node.completion_logprobs), [-0.1, -0.2])
                 matched = store.prepare_turn(

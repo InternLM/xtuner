@@ -57,7 +57,8 @@ from xtuner.v1.rl.agent_loop_manager import (
     SamplerConfig,
     TaskSpecConfig,
 )
-from xtuner.v1.rl.rollout.trace_store import TokenizedSegment, get_existing_store, get_store
+from xtuner.v1.rl.rollout.session_forest import TurnNode
+from xtuner.v1.rl.rollout.trace_store import get_existing_store, get_store
 
 
 LOOP_MODULE = "xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop"
@@ -190,13 +191,28 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
         kept_experts = [ray.put([1]), ray.put([2])]
         for sid in ("123", "456"):
             experts = kept_experts if sid == "123" else [ray.put([3]), ray.put([4])]
-            await store.insert.remote(
-                sid, "prompt", TokenizedSegment(text="prompt", token_ids=[1], expert_key=experts[0])
-            )
-            await store.insert.remote(
+            await store.commit_turn.remote(
                 sid,
-                "prompt response",
-                TokenizedSegment(text=" response", token_ids=[2], labels=[2], logprobs=[-0.2], expert_key=experts[1]),
+                TurnNode.build_unsequenced(
+                    request_id=None,
+                    parent_seq=None,
+                    model_step=None,
+                    prompt_delta_ids=(1,),
+                    completion_ids=(2,),
+                    completion_logprobs=(-0.2,),
+                    expert_ref=experts[0],
+                    expert_layout=None,
+                    routed_experts_shared=False,
+                    delta_messages=(),
+                    tools=None,
+                    template_args={},
+                    media_keys=(),
+                    media_data=(),
+                    finish_reason="stop",
+                    tool_call_count=0,
+                    shared_stop_text="",
+                    committed_at=0.0,
+                ),
             )
         loop = _make_loop(train_on_timeout=True, timeout_reward=-1.0)
         failed_item = _timeout_item()
@@ -214,7 +230,7 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await store.list_sessions.remote(), ["123"])
         retained = await store.export_partial_training_trace.remote("123")
         self.assertEqual(retained["logprobs"], [0.0, -0.2])
-        self.assertEqual(ray.get(retained["routed_experts"]), [[1], [2]])
+        self.assertEqual(ray.get(retained["routed_experts"]), [[1]])
 
     async def test_timeout_sample_is_kept_trainable_with_fixed_reward(self):
         # 行为:开关打开且错误为 entry timeout 时,已完成 turn 的部分轨迹被保留为可训练样本

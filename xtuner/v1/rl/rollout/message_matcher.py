@@ -76,11 +76,16 @@ def _call_type(call: dict[str, Any]) -> Any:
     return "function" if call_type is None else call_type
 
 
+def _norm_tools(tools: Any) -> Any:
+    """对齐 Jinja `{% if tools %}`：None 与空列表等价为空工具集。"""
+    return None if tools is None or tools == [] else tools
+
+
 class StrictMessageMatcher:
     """默认严格匹配器：只规范化 None/"" 与纯文本块列表，严格保留参数键序与字面量。"""
 
     def tools_equal(self, stored: Any, incoming: Any) -> bool:
-        return stored == incoming
+        return _norm_tools(stored) == _norm_tools(incoming)
 
     def matches(self, stored: dict[str, Any], incoming: dict[str, Any]) -> bool:
         if stored.get("role") != incoming.get("role"):

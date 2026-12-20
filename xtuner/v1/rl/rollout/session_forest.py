@@ -64,12 +64,13 @@ class TurnNode:
     media_keys: tuple[str, ...]
     media_data: tuple[Any, ...]
     finish_reason: Literal["stop", "length"] | None
-    tool_call_count: int
+    tool_call_count: int | None
     shared_stop_text: str
     committed_at: float
 
     multimodal_prefix_eligible: bool = False
-    legacy_prompt_key: str | None = None
+    # 多模态模板渲染失败时为 False；用于禁用增量 R3 偏移（替代旧 Trie 的渲染前缀键）。
+    template_rendered: bool = True
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_logprobs):
@@ -134,8 +135,6 @@ class SessionForest:
         self.nodes: dict[int, TurnNode] = {}
         self.children: dict[int | None, list[int]] = {None: []}
         self.by_request_id: dict[str, int] = {}
-        # P0-a 极短期过渡索引（P0-b 删除）
-        self.legacy_prompt_index: dict[str, int] = {}
 
     def append_node(self, payload: TurnNode) -> int:
         if self.phase is not SessionPhase.ACTIVE:
@@ -155,8 +154,6 @@ class SessionForest:
         self.children[seq] = []
         if node.request_id is not None:
             self.by_request_id[node.request_id] = seq
-        if node.legacy_prompt_key:
-            self.legacy_prompt_index[node.legacy_prompt_key] = seq
         return seq
 
     def path_to(self, seq: int) -> list[TurnNode]:
@@ -323,4 +320,3 @@ class SessionForest:
         self.nodes.clear()
         self.children.clear()
         self.by_request_id.clear()
-        self.legacy_prompt_index.clear()

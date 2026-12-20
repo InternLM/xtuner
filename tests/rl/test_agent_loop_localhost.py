@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
+from xtuner.v1.rl.rollout.session_forest import TurnNode
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
 
 # These tests exercise the loop/store boundary without running a lagent Agent.
 with patch.dict(
@@ -99,24 +101,37 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_weight_update_trace_preserves_versions_and_validates_provenance(self):
         store = RolloutTraceStore.__ray_metadata__.modified_class()
-        for text, token, generated, request_id, step in (
-            ("rendered ", 1, False, "r0", 0),
-            ("rendered p", 2, True, "r0", 0),
-            ("rendered pro", 3, False, "r1", 1),
-            ("rendered prompt", 4, True, "r1", 1),
-        ):
-            store.insert(
-                "123",
-                text,
-                TokenizedSegment(
-                    text=text,
-                    token_ids=[token],
-                    labels=[token if generated else -100],
-                    logprobs=[-0.25],
-                    request_id=request_id,
-                    model_step=step,
-                ),
+        messages = ({"role": "user", "content": "hi"}, {"role": "assistant", "content": "answer"})
+
+        def node(*, parent_seq, prompt_ids, completion_ids, request_id, model_step):
+            return TurnNode.build_unsequenced(
+                request_id=request_id,
+                parent_seq=parent_seq,
+                model_step=model_step,
+                prompt_delta_ids=tuple(prompt_ids),
+                completion_ids=tuple(completion_ids),
+                completion_logprobs=(-0.25,) * len(completion_ids),
+                expert_ref=None,
+                expert_layout=None,
+                routed_experts_shared=True,
+                delta_messages=messages if parent_seq is None else (),
+                tools=[],
+                template_args={},
+                media_keys=(),
+                media_data=(),
+                finish_reason="stop",
+                tool_call_count=0,
+                shared_stop_text="",
+                committed_at=0.0,
             )
+
+        root = store.commit_turn(
+            "123", node(parent_seq=None, prompt_ids=[1], completion_ids=[2], request_id="r0", model_step=0)
+        )
+        store.commit_turn(
+            "123",
+            node(parent_seq=root, prompt_ids=[3], completion_ids=[4], request_id="r1", model_step=1),
+        )
 
         async def export(*args, **kwargs):
             return store.export_training_trace(*args, **kwargs)

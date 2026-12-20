@@ -284,7 +284,7 @@ class TestTextAndMultimodalTwoRpc:
             assert trace["response_ids"][0] == 201 and trace["response_ids"][-1] == 202
             legacy1 = store.export_training_trace(
                 sid,
-                prompt_text="<user>hi<assistant>ok",
+                messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
                 expected_request_ids=["r1"],
             )
             assert legacy1["response_ids"] == [201] and legacy1["response_model_steps"] == [2]
@@ -478,6 +478,15 @@ class TestProtocolAndLimits:
             assert "pause" not in store.forests
 
         asyncio.run(scenario())
+
+    def test_export_training_trace_rejects_legacy_string_and_none_messages(self):
+        # 行为：P0-b 下线 prompt_text 兼容；传入 legacy 字符串或 messages=None 均显式抛 ValueError。
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        store.commit_turn("s", _node("r0"))
+        with pytest.raises(ValueError, match="requires structured messages"):
+            store.export_training_trace("s", "<user>hi<assistant>ok")
+        with pytest.raises(ValueError, match="requires structured messages"):
+            store.export_training_trace("s", messages=None)
 
     def test_matcher_aliases_and_invalid_alias(self):
         # 行为：None/"strict" → Strict，"claude_code" → ClaudeCode，未知别名 ValueError；构造器生效。
