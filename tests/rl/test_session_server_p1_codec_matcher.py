@@ -23,6 +23,8 @@
   - test_j14_duplicate_key_verbatim_echo_stays_single_leaf_and_mutation_forks
   - test_j14_e2e2_whitespace_text_dropped_matches_only_with_claude_code
   - test_j14_model_request_emits_trace_parent_seq_and_mismatch_reason
+- TestJ15PreGenerationMultimodalRejectionHTTP:
+  - test_j15_anthropic_language_model_only_multimodal_400_settles_gate_and_allows_text_turn
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ import ray
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.export_pipeline import LeafTrace
 from xtuner.v1.rl.rollout.request_gate import RequestGate, RequestLease
 from xtuner.v1.rl.rollout.session_forest import TurnNode
@@ -190,6 +193,7 @@ def _make_server(
     enable_routed_experts: bool = False,
     supports_routed_experts_start_len: bool = False,
     multimodal_trace_image_token_id: int | None = None,
+    request_gate: RequestGate | None = None,
 ) -> SessionServer:
     server = SessionServer.__new__(SessionServer)
     server.tokenizer = tokenizer
@@ -203,7 +207,7 @@ def _make_server(
     server.request_timeout = 10.0
     server.read_bufsize = 2**20
     server.client_max_size = 16 * 1024**2
-    server.request_gate = RequestGate(wait_timeout=5)
+    server.request_gate = request_gate if request_gate is not None else RequestGate(wait_timeout=5)
     server.defer_forward_timeouts = False
     server.observation_dir = None
     server.run_id = None
@@ -1349,6 +1353,122 @@ class TestJ14MatcherRegressionHTTP:
         assert by_session["j14-obs-a"] == [(None, "new_root"), (0, None), (0, "content_diff")]
         assert by_session["j14-obs-b"] == [(None, "new_root"), (None, "content_diff")]
         assert by_session["j14-obs-c"] == [(None, "new_root"), (None, "tool_args_diff")]
+
+
+class TestJ15PreGenerationMultimodalRejectionHTTP:
+    """J-15：LMDeploy 纯文本引擎多模态 400 作为预生成拒收安全结算，不投毒 RequestGate。"""
+
+    def test_j15_anthropic_language_model_only_multimodal_400_settles_gate_and_allows_text_turn(self):
+        # 行为：带 base64 image 块的 Anthropic /v1/messages 收到纯文本引擎 400 拒收时，
+        # 返回 HTTP 400、零节点落盘、RequestGate 保持 open 且无 active/pending/failures，后续纯文本轮成功并可 drain。
+        tok = _CodecTokenizer()
+        store = _make_store("strict")
+        sid = "j15-mm-unsupported"
+        image_payload = {
+            "session_id": sid,
+            "model": "test",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "read image"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        text_output_ids = tok.encode("text-ok")
+        responses = [
+            (
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Multimodal input is not supported by this model.",
+                    },
+                },
+            ),
+            (
+                200,
+                {
+                    "id": "backend-msg",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "test",
+                    "content": [{"type": "text", "text": "text-ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 2, "output_tokens": len(text_output_ids)},
+                    "output_ids": text_output_ids,
+                    "output_token_logprobs": [[-0.25, token_id] for token_id in text_output_ids],
+                },
+            ),
+        ]
+        upstream_paths: list[str] = []
+
+        def handler(path: str, _body: dict) -> tuple[int, dict]:
+            upstream_paths.append(path)
+            return responses.pop(0)
+
+        async def scenario():
+            settings = CrossWeightUpdateRolloutConfig(wait_timeout=5)
+            gate = RequestGate(wait_timeout=settings.wait_timeout, initially_open=False)
+            async with _running_session_server(
+                store, tok, handler, server_options={"request_gate": gate}
+            ) as server:
+                await gate.seal(1)
+                await gate.drain(timeout=1)
+                await gate.install_version(1, 0)
+                await gate.reopen(1)
+                async with ClientSession(trust_env=False) as client:
+                    status, reply = await _http_post(
+                        client, server.url, _anthropic_request_path, image_payload
+                    )
+                    assert status == 400, reply
+                    assert store.list_sessions() == []
+                    snapshot = gate.snapshot()
+                    assert snapshot["open"] is True
+                    assert snapshot["active"] == []
+                    assert snapshot["pending_backend"] == {}
+                    assert snapshot["failures"] == {}
+
+                    status, text_reply = await _http_post(
+                        client,
+                        server.url,
+                        _anthropic_request_path,
+                        {
+                            "session_id": sid,
+                            "model": "test",
+                            "max_tokens": 16,
+                            "messages": [{"role": "user", "content": "hello"}],
+                        },
+                    )
+                    assert status == 200, text_reply
+                    assert text_reply["content"] == [{"type": "text", "text": "text-ok"}]
+                    assert len(store.forests[sid].nodes) == 1
+                    snapshot = gate.snapshot()
+                    assert snapshot["open"] is True
+                    assert snapshot["active"] == []
+                    assert snapshot["pending_backend"] == {}
+                    assert snapshot["failures"] == {}
+
+                await gate.seal(2)
+                drained = await gate.drain(timeout=1)
+                assert drained["active"] == []
+                assert drained["pending_backend"] == {}
+                assert drained["failures"] == {}
+
+        asyncio.run(scenario())
+        assert upstream_paths == [_anthropic_request_path, _anthropic_request_path]
 
 
 def _read_model_request_events(obs_dir: Path) -> list[dict]:

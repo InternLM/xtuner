@@ -7,6 +7,9 @@
   - test_unleased_unknown_finish_reason_allows_none
   - test_extract_output_logprobs_accepts_valid_pairs_and_empty_turn
   - test_extract_output_logprobs_rejects_invalid_entries
+- TestLmdeployPreGenerationRejection —— J-15 LMDeploy 纯文本引擎多模态 400 预生成拒收白名单与 fail-closed 边界：
+  - test_language_model_only_multimodal_400_accepts_anthropic_and_openai_envelopes
+  - test_language_model_only_multimodal_rejection_fails_closed_outside_safe_boundary
 - TestAnthropicSingleAssistantAndRequests —— Anthropic 单消息转换、请求归一化与请求构造：
   - test_anthropic_single_assistant_matches_request_history_conversion
   - test_anthropic_single_assistant_preserves_truncated_tool_arguments_as_raw_str
@@ -45,6 +48,7 @@ from xtuner.v1.rl.rollout.protocol_adapter import (
     build_data_cleaner,
     extract_output_logprobs,
     extract_turn_finish_reason,
+    is_lmdeploy_pre_generation_rejection,
     parse_stream_response,
 )
 
@@ -134,6 +138,145 @@ class TestFinishReasonAndLogprobs:
         """缺失、长度不等、token_id 错位、畸形项与非有限浮点立即抛 RuntimeError。"""
         with pytest.raises(RuntimeError, match=match):
             extract_output_logprobs(raw_logprobs, output_ids)
+
+
+class TestLmdeployPreGenerationRejection:
+    """J-15 LMDeploy 纯文本引擎多模态 400 纳入预生成拒收白名单并保持 fail-closed 边界。"""
+
+    _MESSAGE = "Multimodal input is not supported by this model."
+
+    @classmethod
+    def _anthropic_400(cls, message: str, **extra) -> bytes:
+        payload = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": message},
+            **extra,
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    @classmethod
+    def _openai_400(cls, message: str, **extra) -> bytes:
+        payload = {
+            "object": "error",
+            "type": "invalid_request_error",
+            "code": 400,
+            "message": message,
+            **extra,
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    def test_language_model_only_multimodal_400_accepts_anthropic_and_openai_envelopes(self):
+        """多模态请求收到合法 Anthropic/OpenAI 400 拒收信封（含/不含句点）均判定为生成前拒收。"""
+        assert is_lmdeploy_pre_generation_rejection(
+            400, self._anthropic_400(self._MESSAGE), FMT_ANTHROPIC, is_multimodal=True
+        )
+        assert is_lmdeploy_pre_generation_rejection(
+            400,
+            self._anthropic_400("Multimodal input is not supported by this model"),
+            FMT_ANTHROPIC,
+            is_multimodal=True,
+        )
+        assert is_lmdeploy_pre_generation_rejection(
+            400, self._openai_400(self._MESSAGE), FMT_OPENAI, is_multimodal=True
+        )
+
+    def test_language_model_only_multimodal_rejection_fails_closed_outside_safe_boundary(self):
+        """纯文本、500、多行、生成证据键、未知 400 与非法信封一律 fail-closed 返回 False。"""
+        message = self._MESSAGE
+        anthropic_500 = json.dumps(
+            {"type": "error", "error": {"type": "api_error", "message": message}}
+        ).encode("utf-8")
+        openai_500 = json.dumps(
+            {"object": "error", "type": "server_error", "code": 500, "message": message}
+        ).encode("utf-8")
+        bad_anthropic_envelope = json.dumps(
+            {"type": "message", "error": {"type": "invalid_request_error", "message": message}}
+        ).encode("utf-8")
+        bad_openai_envelope = json.dumps(
+            {"object": "chat.completion", "type": "invalid_request_error", "code": 400, "message": message}
+        ).encode("utf-8")
+        cases = [
+            ("anthropic_400_text", 400, FMT_ANTHROPIC, self._anthropic_400(message), False),
+            ("openai_400_text", 400, FMT_OPENAI, self._openai_400(message), False),
+            ("anthropic_500", 500, FMT_ANTHROPIC, anthropic_500, True),
+            ("openai_500", 500, FMT_OPENAI, openai_500, True),
+            (
+                "anthropic_400_multiline",
+                400,
+                FMT_ANTHROPIC,
+                self._anthropic_400(message + "\nTraceback (most recent call last):"),
+                True,
+            ),
+            (
+                "openai_400_multiline",
+                400,
+                FMT_OPENAI,
+                self._openai_400(message + "\nTraceback (most recent call last):"),
+                True,
+            ),
+            (
+                "anthropic_400_output_ids",
+                400,
+                FMT_ANTHROPIC,
+                self._anthropic_400(message, output_ids=[1]),
+                True,
+            ),
+            (
+                "anthropic_400_stop_reason",
+                400,
+                FMT_ANTHROPIC,
+                self._anthropic_400(message, stop_reason="end_turn"),
+                True,
+            ),
+            (
+                "anthropic_400_choices",
+                400,
+                FMT_ANTHROPIC,
+                self._anthropic_400(message, choices=[]),
+                True,
+            ),
+            (
+                "openai_400_output_ids",
+                400,
+                FMT_OPENAI,
+                self._openai_400(message, output_ids=[1]),
+                True,
+            ),
+            (
+                "openai_400_stop_reason",
+                400,
+                FMT_OPENAI,
+                self._openai_400(message, stop_reason="end_turn"),
+                True,
+            ),
+            (
+                "openai_400_choices",
+                400,
+                FMT_OPENAI,
+                self._openai_400(message, choices=[]),
+                True,
+            ),
+            (
+                "anthropic_400_unknown",
+                400,
+                FMT_ANTHROPIC,
+                self._anthropic_400("Unknown multimodal error"),
+                True,
+            ),
+            (
+                "openai_400_unknown",
+                400,
+                FMT_OPENAI,
+                self._openai_400("Unknown multimodal error"),
+                True,
+            ),
+            ("anthropic_400_bad_envelope", 400, FMT_ANTHROPIC, bad_anthropic_envelope, True),
+            ("openai_400_bad_envelope", 400, FMT_OPENAI, bad_openai_envelope, True),
+        ]
+        for name, status, fmt, body, is_multimodal in cases:
+            assert (
+                is_lmdeploy_pre_generation_rejection(status, body, fmt, is_multimodal=is_multimodal) is False
+            ), name
 
 
 class TestAnthropicSingleAssistantAndRequests:
