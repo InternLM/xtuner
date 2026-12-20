@@ -3,6 +3,7 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from functools import cached_property, partial, reduce
 from http import HTTPStatus
 from operator import add
@@ -42,11 +43,14 @@ from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
     RequestGate,
+    RequestGatePoisonedError,
     RequestLease,
     SessionRetiredError,
     SettlementReceipt,
 )
 from .session_routing import (
+    BACKEND_FAULT_GATE_POISONED,
+    BACKEND_FAULT_HEADER,
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     bind_session_id,
     split_session_path,
@@ -92,8 +96,23 @@ def _is_error_payload(payload: dict) -> bool:
     return payload.get("error") is not None or payload.get("type") == "error" or payload.get("object") == "error"
 
 
+_MAX_DIAGNOSTIC_ERROR_CHARS = 512
+# Bound the bytes scanned per response so an oversized error body cannot freeze the gateway event loop.
+_MAX_DIAGNOSTIC_SCAN_BYTES = _MAX_DIAGNOSTIC_ERROR_CHARS * 8
+_TRUNCATION_MARKER = "...[truncated]"
+
 _CONTEXT_LENGTH_REJECTION_RE = re.compile(
     r"Input length \(([0-9]{1,20})\) must be smaller than the model context length \(([0-9]{1,20})\)\."
+)
+_PRE_GENERATION_CONTEXT_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"The request exceeds the model context length\.",
+        r"max_new_tokens must be at least 1, got [^\r\n]+\.",
+        r"routed_experts_start_len must not exceed the processed prompt length\.",
+        r"logprob_start_len\([^\r\n]+\) exceeds the last source position for processed input_ids length\([^\r\n]+\)\.",
+        r"logprob_start_len requires max_new_tokens=0\.",
+    )
 )
 _PREPROCESS_FAILED_400_RE = re.compile(r"Request preprocessing failed(?:\.|: [^\r\n]+)")
 _PRE_GENERATION_MEDIA_PATTERNS = tuple(
@@ -107,6 +126,55 @@ _PRE_GENERATION_MEDIA_PATTERNS = tuple(
         r"(?:image|video) placeholder count\b[^\r\n]*does not match[^\r\n]*",
     )
 )
+_PRE_GENERATION_MULTIMODAL_400_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"Multimodal input is not supported by this model\.",
+        r"Invalid content block at `[^\r\n]+`\. Expected an object\.",
+        r"Unsupported content block type [^\r\n]+ at `[^\r\n]+`\.",
+        r"Invalid multimodal [^\r\n]+",
+    )
+)
+_PRE_GENERATION_VALIDATION_400_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"Invalid request body\.",
+        r"Missing required header: anthropic-version",
+        r"Unsupported Media Type: Only 'application/json' is allowed",
+        r"Missing `text` in `[^\r\n]+` content block at index [0-9]+\.",
+        r"(?:The )?(?:temperature|top_p|top_k|min_p|n|max_tokens|max_completion_tokens|min_new_tokens|top_logprobs)\s+[^\r\n]+(?:must be|exceeds|cannot be)[^\r\n]+",
+        r"n > 1 (?:cannot be used|is not supported)[^\r\n]+",
+        r"(?:input_ids|image_data|messages|system|The input_ids)\s+(?:cannot be used|requires|must not be)[^\r\n]+",
+        r"`tool_choice=[^\r\n]+` requires [^\r\n]+",
+        r"Tool choice 'tool' not found in `tools`: [^\r\n]+",
+        r"Named tool_choice [^\r\n]+ must match exactly one declared tool\.",
+        r"Response parser [^\r\n]+ does not support `tool_choice=\"required\"`\.",
+        r"Please launch the api_server with --tool-call-parser [^\r\n]+",
+        r"(?:return_logprob|Logprobs|Invalid logprobs|return_routed_experts|routed experts requested)[^\r\n]+",
+        r"Unsupported reasoning_effort [^\r\n]+",
+        r"Unsupported response format: [^\r\n]+",
+        r"You must specify exactly one of messages or input_ids\.",
+        r"The session_id [^\r\n]+ is occupied\.",
+        r"Invalid session_id: [^\r\n]+",
+        r"token_id [^\r\n]+ in logit_bias [^\r\n]+",
+        r"The requested feature is not supported\.",
+        r"Outputting all tokens' logits or last_hidden_state is not supported when prefix caching is on\.",
+        r"This server uses --task intern-decision [^\r\n]+",
+        r"You are using base template to handle chat task\.[^\r\n]+",
+        r"(?:messages|system|tools|tool_choice|model|max_tokens|max_completion_tokens|"
+        r"temperature|top_p|top_k|min_p|stop|stop_sequences|thinking|input_ids|image_data|"
+        r"response_format|chat_template_kwargs|metadata|output_config|stream|stream_options|n|seed|"
+        r"logit_bias|repetition_penalty|min_new_tokens|logprobs|top_logprobs|"
+        r"return_logprob|return_token_ids|return_routed_experts|routed_experts_start_len|"
+        r"media_io_kwargs|mm_processor_kwargs|reasoning_effort|session_id|service_tier|"
+        r"include_stop_str_in_output|enable_thinking|parallel_tool_calls|presence_penalty|"
+        r"frequency_penalty|user|ignore_eos|skip_special_tokens|spaces_between_special_tokens|"
+        r"repetition_ngram_size|repetition_ngram_threshold|return_prompt_text)"
+        r"(?:\.[A-Za-z0-9_-]+)*:\s+[^\r\n]+",
+    )
+)
+# Explicit post-generation 400s are vetoed before any whitelist match.
+_POST_GENERATION_400_PREFIXES = ("Failed to parse output:", "Client disconnected")
 # Unpatched LMDeploy HTTP 500s require an exact known exception type prefix and a single-line diagnostic;
 # generic 500s (e.g. OOM, "Internal Server Error", custom engine errors, multi-line tracebacks) stay unsafe.
 _PREPROCESS_EXCEPTION_RE = re.compile(r"(?:ValueError|(?:PIL\.)?UnidentifiedImageError|OSError):\s*([^\r\n]+)")
@@ -118,7 +186,57 @@ _GENERATION_EVIDENCE_KEYS = (
     "output_token_logprobs",
     "routed_experts",
     "finish_reason",
+    "usage",
 )
+_CONTROL_WS_RE = re.compile(r"[\r\n\t]+")
+
+_PRE_GENERATION_400_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    ("pre_generation_context_length", _PRE_GENERATION_CONTEXT_PATTERNS),
+    (
+        "pre_generation_multimodal_unsupported",
+        _PRE_GENERATION_MULTIMODAL_400_PATTERNS + _PRE_GENERATION_MEDIA_PATTERNS,
+    ),
+    ("pre_generation_preprocessing", (_PREPROCESS_FAILED_400_RE,)),
+    ("pre_generation_validation", _PRE_GENERATION_VALIDATION_400_PATTERNS),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamErrorDisposition:
+    """Single-parse classification and bounded diagnostic for a non-complete
+    upstream response.
+
+    Args:
+        backend_ended (bool): Whether the response proves the backend is not still generating.
+        category (str): Stable category written to the terminal log and observation event.
+        summary (str | None): Bounded single-line upstream diagnostic safe for logs.
+    """
+
+    backend_ended: bool
+    category: str
+    summary: str | None = None
+
+
+def _format_bounded_diagnostic(text: str, *, max_chars: int = _MAX_DIAGNOSTIC_ERROR_CHARS) -> str:
+    """Collapse control whitespace and truncate to one line safe for logs and
+    JSONL."""
+    # Whitespace collapsing scans the whole input, so bound the window before running the regex.
+    window = text[:_MAX_DIAGNOSTIC_SCAN_BYTES]
+    cleaned = _CONTROL_WS_RE.sub(" ", window).strip()
+    if len(text) <= len(window) and len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= len(_TRUNCATION_MARKER):
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+
+
+def _raw_body_diagnostic(body: bytes) -> str | None:
+    """Decode a bounded raw upstream response body into a single-line
+    summary."""
+    if not body:
+        return None
+    # 多取 1 字节作为截断哨兵，确保超长空白前缀响应体也能准确触发 ...[truncated]。
+    return _format_bounded_diagnostic(body[: _MAX_DIAGNOSTIC_SCAN_BYTES + 1].decode("utf-8", errors="replace")) or None
 
 
 def _is_multimodal_request(req_body: dict | None, fmt: str) -> bool:
@@ -139,57 +257,107 @@ def _is_multimodal_request(req_body: dict | None, fmt: str) -> bool:
     )
 
 
-def _is_lmdeploy_pre_generation_rejection(
+def _classify_upstream_error(
     status: int,
     body: bytes,
     fmt: str = FMT_OPENAI,
     *,
     is_multimodal: bool = False,
-) -> bool:
-    """Recognize LMDeploy errors proven to happen before engine generation
-    starts.
+) -> UpstreamErrorDisposition:
+    """Classify a non-complete upstream response and extract a bounded
+    diagnostic.
 
-    Covers HTTP 400 context-length rejections for all requests, and HTTP 400 / unpatched HTTP 500 image/media processor
-    failures for multimodal requests only; unknown errors, multi-line diagnostics, and responses carrying generation
-    fields remain fail-closed.
+    Returns ``backend_ended=True`` only when the response proves LMDeploy rejected the request before starting engine
+    generation (or closed cleanly after a known context/feature rejection). Unknown 400s, post-generation 400s,
+    multi-line diagnostics, non-native envelopes, and responses carrying generation fields stay fail-closed.
+
+    Args:
+        status (int): Upstream HTTP status code.
+        body (bytes): Raw upstream response body.
+        fmt (str): Request protocol format (``openai`` or ``anthropic``).
+        is_multimodal (bool): Whether the original request carried multimodal blocks.
+
+    Returns:
+        UpstreamErrorDisposition: Settlement safety and bounded diagnostic for this response.
     """
+    if HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES:
+        return UpstreamErrorDisposition(False, "incomplete_2xx_response", _raw_body_diagnostic(body))
     if status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR):
-        return False
+        return UpstreamErrorDisposition(False, "unclassified_http_error", _raw_body_diagnostic(body))
+
     is_500 = status == HTTPStatus.INTERNAL_SERVER_ERROR
+    extracted = _extract_native_error(status, body, fmt, allow_plaintext_500=is_500 and is_multimodal)
+    if isinstance(extracted, UpstreamErrorDisposition):
+        return extracted
+    error_type, message = extracted
+
+    # 原生错误信封可用时不再解码整个响应体；仅在信封无有效摘要时回退到有界原始摘要。
+    summary = _format_bounded_diagnostic(
+        f"{error_type}: {message}" if error_type and message else (message or "")
+    ) or _raw_body_diagnostic(body)
     if is_500 and not is_multimodal:
-        return False
+        return UpstreamErrorDisposition(False, "non_multimodal_500", summary)
+    if not message or "\n" in message or "\r" in message:
+        return UpstreamErrorDisposition(False, "multiline_or_empty_error", summary)
+
+    # 分类只扫描有界前缀，避免超长错误消息把网关事件循环卡在正则上。
+    text = message[:_MAX_DIAGNOSTIC_SCAN_BYTES]
+    if is_500:
+        exc_match = _PREPROCESS_EXCEPTION_RE.fullmatch(text)
+        if exc_match is not None and any(
+            pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
+        ):
+            # 已核验多模未补丁 500 属于固定单行预处理异常，后端未进入生成。
+            return UpstreamErrorDisposition(True, "pre_generation_media_500", summary)
+        return UpstreamErrorDisposition(False, "unclassified_500", summary)
+
+    # 显式一票否决 LMDeploy 后生成/断连 400，防止任何参数匹配误判。
+    if text.startswith(_POST_GENERATION_400_PREFIXES):
+        return UpstreamErrorDisposition(False, "post_generation_400", summary)
+    if (match := _CONTEXT_LENGTH_REJECTION_RE.fullmatch(text)) is not None:
+        if int(match[1]) >= int(match[2]) > 0:
+            return UpstreamErrorDisposition(True, "pre_generation_context_length", summary)
+        return UpstreamErrorDisposition(False, "unclassified_400", summary)
+    for category, patterns in _PRE_GENERATION_400_RULES:
+        if any(pattern.fullmatch(text) for pattern in patterns):
+            return UpstreamErrorDisposition(True, category, summary)
+    return UpstreamErrorDisposition(False, "unclassified_400", summary)
+
+
+def _extract_native_error(
+    status: int,
+    body: bytes,
+    fmt: str,
+    *,
+    allow_plaintext_500: bool,
+) -> tuple[str | None, str | None] | UpstreamErrorDisposition:
+    """Validate the native error envelope and extract ``(error_type,
+    message)``."""
     try:
         payload = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
-        message = body.decode("utf-8", errors="replace").strip() if is_500 else None
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        if allow_plaintext_500:
+            return None, body[:_MAX_DIAGNOSTIC_SCAN_BYTES].decode("utf-8", errors="replace").strip()
+        return UpstreamErrorDisposition(False, "non_native_error_envelope", _raw_body_diagnostic(body))
+
+    if not isinstance(payload, dict):
+        return UpstreamErrorDisposition(False, "non_native_error_envelope", _raw_body_diagnostic(body))
+    if any(key in payload for key in _GENERATION_EVIDENCE_KEYS):
+        return UpstreamErrorDisposition(False, "has_generation_evidence", _raw_body_diagnostic(body))
+
+    is_500 = status == HTTPStatus.INTERNAL_SERVER_ERROR
+    if fmt == FMT_ANTHROPIC:
+        expected_type = "api_error" if is_500 else "invalid_request_error"
+        error = payload.get("error")
+        if payload.get("type") != "error" or not isinstance(error, dict) or error.get("type") != expected_type:
+            return UpstreamErrorDisposition(False, "non_native_error_envelope", _raw_body_diagnostic(body))
+        raw_msg = error.get("message")
     else:
-        if not isinstance(payload, dict) or any(key in payload for key in _GENERATION_EVIDENCE_KEYS):
-            return False
-        if fmt == FMT_ANTHROPIC:
-            expected_type = "api_error" if is_500 else "invalid_request_error"
-            error = payload.get("error")
-            if payload.get("type") != "error" or not isinstance(error, dict) or error.get("type") != expected_type:
-                return False
-            message = error.get("message")
-        else:
-            expected_type = "server_error" if is_500 else "invalid_request_error"
-            if any(payload.get(k) != v for k, v in (("object", "error"), ("type", expected_type), ("code", status))):
-                return False
-            message = payload.get("message")
-    if not isinstance(message, str) or not message or "\n" in message or "\r" in message:
-        return False
-    if is_500:
-        exc_match = _PREPROCESS_EXCEPTION_RE.fullmatch(message)
-        return exc_match is not None and any(
-            pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-        )
-    if (match := _CONTEXT_LENGTH_REJECTION_RE.fullmatch(message)) is not None:
-        return int(match[1]) >= int(match[2]) > 0
-    if not is_multimodal:
-        return False
-    return _PREPROCESS_FAILED_400_RE.fullmatch(message) is not None or any(
-        pattern.fullmatch(message) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-    )
+        expected_type = "server_error" if is_500 else "invalid_request_error"
+        if any(payload.get(k) != v for k, v in (("object", "error"), ("type", expected_type), ("code", status))):
+            return UpstreamErrorDisposition(False, "non_native_error_envelope", _raw_body_diagnostic(body))
+        raw_msg = payload.get("message")
+    return expected_type, raw_msg if isinstance(raw_msg, str) else None
 
 
 COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
@@ -1363,6 +1531,14 @@ class SessionServer:
             else None
         )
         parent_carrier = otel.filter_carrier(request.headers) if tracing else None
+
+        def _poisoned_response(message: str, status: int, error_type: str = "internal_server_error") -> web.Response:
+            return web.json_response(
+                _error_payload(fmt, message, status, error_type=error_type),
+                status=status,
+                headers={BACKEND_FAULT_HEADER: BACKEND_FAULT_GATE_POISONED},
+            )
+
         try:
             with (
                 observation.activate(parent_carrier=parent_carrier) if observation else nullcontext(),
@@ -1374,11 +1550,27 @@ class SessionServer:
                     response = await self._forward_request(request, path=path, bound_body=body, lease=lease)
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
-                    return response
+            # 已退出 lease：若本轮触发第 3 层投毒，连触发响应本身也带故障头，供路由 0ms 隔离该后端。
+            if self.request_gate.is_poisoned and not response.prepared:
+                response.headers[BACKEND_FAULT_HEADER] = BACKEND_FAULT_GATE_POISONED
+            return response
         except SessionRetiredError:
             return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
         except PendingBackendError as exc:
             return web.json_response(_error_payload(fmt, str(exc), 409), status=409)
+        except RequestGatePoisonedError as exc:
+            return _poisoned_response(str(exc), 503, "service_unavailable")
+        except web.HTTPException:
+            raise
+        except TimeoutError:
+            if not self.request_gate.is_poisoned:
+                raise
+            return _poisoned_response("Upstream request timed out", 504, "gateway_timeout")
+        except Exception as exc:
+            if not self.request_gate.is_poisoned:
+                raise
+            get_logger().error(f"Unsettled request poisoned request gate: {type(exc).__name__}: {exc}")
+            return _poisoned_response(f"Upstream request unsettled: {type(exc).__name__}: {exc}", 500)
 
     @asynccontextmanager
     async def _forwarding_client(self, lease: RequestLease | None, *, fmt: str):
@@ -1445,6 +1637,17 @@ class SessionServer:
 
         is_generation_endpoint = _is_generation_endpoint(request.method, path)
         fmt = _detect_format(path)
+
+        def _record_prepare_failure(message: str, status: int, code: str) -> None:
+            if lease is not None:
+                # Preparation failed before any backend send.
+                lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+            if (metrics := current_model_request()) is not None:
+                metrics.data.update(
+                    http_status=status,
+                    backend_ended=True,
+                    error={"code": code, "phase": "model/prepare", "detail": _format_bounded_diagnostic(message)},
+                )
 
         # Reject /v1/responses outright — upstream worker doesn't implement it.
         if path.endswith("/responses") or "/v1/responses" in path:
@@ -1535,8 +1738,7 @@ class SessionServer:
                 except _BadRequestError as exc:
                     message = f"SessionServer invalid request: {exc}"
                     get_logger().warning(message)
-                    if lease is not None:
-                        lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+                    _record_prepare_failure(message, HTTPStatus.BAD_REQUEST, "SESSION_SERVER_INVALID_REQUEST")
                     return web.json_response(
                         _error_payload(
                             fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"
@@ -1546,9 +1748,7 @@ class SessionServer:
                 except Exception as exc:
                     message = f"SessionServer request hook failed: {type(exc).__name__}: {exc}"
                     get_logger().error(message)
-                    if lease is not None:
-                        # Preparation failed before any backend send.
-                        lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
+                    _record_prepare_failure(message, HTTPStatus.INTERNAL_SERVER_ERROR, "SESSION_SERVER_PREPARE_FAILED")
                     return web.json_response(_error_payload(fmt, message), status=500)
 
         trace_active = is_generation_endpoint and trace_enabled
@@ -1732,12 +1932,10 @@ class SessionServer:
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
             complete = _extract_turn_finish_reason(response_data, fmt) is not None
-            # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
-            # ambiguous in-flight request.
-            rejected_before_generation = (
-                False
-                if complete or upstream_status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR)
-                else _is_lmdeploy_pre_generation_rejection(
+            disposition: UpstreamErrorDisposition | None = None
+            if not complete:
+                # 单一解析 Seam 同时裁决后端是否已停机并产出有界诊断，避免二次 json.loads。
+                disposition = _classify_upstream_error(
                     upstream_status,
                     raw_response,
                     fmt,
@@ -1747,9 +1945,8 @@ class SessionServer:
                         else _is_multimodal_request(orig_req_body, fmt)
                     ),
                 )
-            )
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
-            backend_ended = complete or rejected_before_generation
+            backend_ended = complete or (disposition is not None and disposition.backend_ended)
             metrics = current_model_request()
             if metrics is not None:
                 choices = response_data.get("choices", []) if response_data else []
@@ -1758,6 +1955,19 @@ class SessionServer:
                 prompt_ids = (response_data or {}).get("prompt_token_ids") or (
                     request_data.get("input_ids") if request_data else None
                 )
+                error_record: dict[str, Any] | None = None
+                if session_error_msg:
+                    error_record = {"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
+                elif disposition is not None:
+                    error_record = {
+                        "code": (
+                            "UPSTREAM_PRE_GENERATION_REJECTED" if disposition.backend_ended else "UPSTREAM_HTTP_ERROR"
+                        ),
+                        "phase": "model/forward",
+                        "detail": disposition.summary or f"HTTP {upstream_status}",
+                        "category": disposition.category,
+                        "http_status": upstream_status,
+                    }
                 metrics.data.update(
                     backend_ended=backend_ended,
                     trace_committed=terminal == "trace_committed",
@@ -1765,14 +1975,20 @@ class SessionServer:
                     generated_tokens=sum(len(ids) for ids in output_ids)
                     if output_ids and all(isinstance(ids, list) for ids in output_ids)
                     else None,
-                    error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
-                    if session_error_msg
-                    else None,
+                    error=error_record,
                     timing={"prepare_s": prepare_s, "forward_s": forward_s, "trace_s": trace_s},
+                )
+            extra_detail = ""
+            if disposition is not None:
+                upstream_detail = (
+                    json.dumps(disposition.summary, ensure_ascii=False) if disposition.summary else "null"
+                )
+                extra_detail = (
+                    f" http_status={upstream_status} category={disposition.category} upstream_error={upstream_detail}"
                 )
             get_logger().info(
                 f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
-                f"session={lease.session_id} version={lease.model_step}"
+                f"session={lease.session_id} version={lease.model_step}{extra_detail}"
             )
             # The receipt is assigned only after the terminal outcome above is handled; its presence means
             # "terminal recorded", so only the backend outcome needs to be judged by the gate.

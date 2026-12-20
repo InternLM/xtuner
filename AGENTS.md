@@ -33,6 +33,10 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 修改前阅读 [Trial 的维护接缝与验证](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#维护接缝与验证) 或 [插件的协议契约与回归](plugins/mini_agent/README.md#协议契约与回归)，同步更新回执契约及公开行为测试。
 
+**一致的错误处理与分层容错**：将“预期的错误”用返回值处理，将“不可恢复的崩溃”交由异常处理；禁止在跨进程 Seam 用多层异常继承树搬运预期回执。全仓按三层容错边界落责：(1) 预期业务失败（含已证实的预生成 HTTP 400）走返回值 `Failure` / `backend_ended=True`，绝不毒化全局状态；(2) 已确认隔离的意外异常先 `record_production_exception`，再唯一依据 `ctx.fail_fast` 分流（调试 `True` 抛出停训，长训 `False` 转单条 `Failure`）；(3) 破坏全局不变量或无法证明隔离的不可恢复硬故障（真正 `RequestGate._failures` 投毒、控制面失联、清理或 Store 未确认）与外部取消一律抛异常，绝不带病长跑。
+
+**网关毒化隔离契约**：`SessionServer` 与 `SessionAffinityRouter` 通过 `X-Xtuner-Backend-Fault` 内部头在 `0ms` 内隔离毒化后端，共卡与非共卡均在 rollout 期间持续巡检门控健康。
+
 ## 精简与 Step-Down 线性流程
 
 - **减法精简优先，切忌先拆碎**：先删死代码、合并重复逻辑、用冻结 dataclass 收口多字段比对、用提前返回消深嵌套，不为凑行数造浅层包装。例：用 `_AcquireSpec` 一行 `entry.spec != spec` 取代 20 行逐字段元组比对；把重复的二跳传输收敛为共用原语。

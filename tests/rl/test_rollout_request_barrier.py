@@ -7,6 +7,9 @@ Good Tests:
 Bad Tests:
 - 不断言私有 barrier/epoch 字段。
 - 不测试 SessionServer 内部的 RequestGate 状态机（见 test_request_gate.py）。
+
+覆盖矩阵:
+- TestRolloutControllerRequestBarrier: 暂停/恢复屏障顺序、失败语义、门控健康快路径与有界直连兜底。
 """
 
 import logging
@@ -17,6 +20,7 @@ from unittest.mock import MagicMock, patch
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.rl.rollout.health_manager import RolloutHealthManager
+from xtuner.v1.rl.rollout.request_gate import RequestGatePoisonedError
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry
@@ -56,6 +60,8 @@ class _FakeWorker:
 
 
 class TestRolloutControllerRequestBarrier(unittest.TestCase):
+    """Controller barrier ordering and request-gate health contracts."""
+
     def _build(self, worker_count=2, *, pause_result=True, continue_result=True):
         calls: list[tuple[str, tuple]] = []
         servers = [_FakeSessionServer(f"http://s{i}", calls) for i in range(worker_count)]
@@ -97,6 +103,7 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         controller = RolloutController.__new__(RolloutController)
         controller.config = config
         controller.registry = registry
+        controller.proxy_manager = None
         controller.health_manager = RolloutHealthManager(config, registry)
         controller.logger = logging.getLogger(__name__)
         controller._request_state = RolloutRequestState()
@@ -261,9 +268,41 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         )
         with (
             patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs),
-            self.assertRaisesRegex(RuntimeError, "Unsettled requests"),
+            self.assertRaisesRegex(RequestGatePoisonedError, "Unsettled requests"),
         ):
             controller.assert_request_gates_healthy()
+
+    def test_assert_healthy_fails_fast_on_router_faulted_backends(self):
+        # 路由面已隔离后端时，健康检查必须零 RPC 立即抛出，不再查询各入口 request_status。
+        controller, _, _ = self._build(worker_count=2)
+        controller.proxy_manager = SimpleNamespace(faulted_backends=lambda: {"http://s0": "gate_poisoned"})
+        with (
+            patch("xtuner.v1.rl.rollout.controller.ray.get") as ray_get,
+            self.assertRaisesRegex(RequestGatePoisonedError, "Unsettled requests"),
+        ):
+            controller.assert_request_gates_healthy()
+        ray_get.assert_not_called()
+
+    def test_assert_healthy_shares_one_freeze_timeout_deadline(self):
+        # 两段 RPC 共享同一 freeze_timeout 预算：第一段耗时从第二段的剩余时间里扣除。
+        controller, _, _ = self._build(worker_count=2)
+        with (
+            patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs) as ray_get,
+            patch("xtuner.v1.rl.rollout.controller.monotonic", side_effect=[0.0, 2.0]),
+        ):
+            controller.assert_request_gates_healthy()
+        self.assertEqual([call.kwargs["timeout"] for call in ray_get.call_args_list], [5, 3])
+
+    def test_assert_healthy_rejects_expired_shared_deadline(self):
+        # 第一段 RPC 耗尽共享预算后，第二段不得再发请求。
+        controller, _, _ = self._build(worker_count=2)
+        with (
+            patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs) as ray_get,
+            patch("xtuner.v1.rl.rollout.controller.monotonic", side_effect=[0.0, 6.0]),
+            self.assertRaises(TimeoutError),
+        ):
+            controller.assert_request_gates_healthy()
+        self.assertEqual(ray_get.call_count, 1)
 
     def test_legacy_pause_and_continue_do_not_use_request_gates(self):
         controller, calls, _ = self._build(worker_count=1, pause_result=False, continue_result=False)
