@@ -32,7 +32,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, TaskInp
 from xtuner.v1.rl.distillation.config import RolloutTeacherConfig, RolloutTeacherScorerConfig, TeacherTargetConfig
 from xtuner.v1.rl.observability import read_report
 from xtuner.v1.rl.rollout.rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
-from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
+from xtuner.v1.rl.rollout.session_forest import TurnNode
 from xtuner.v1.rl.rollout.worker import RolloutWorkerInitResult
 from xtuner.v1.rl.rollout.worker_registry import RolloutWorkerRegistry
 from xtuner.v1.rl.utils import (
@@ -87,34 +87,38 @@ class ForkRunner(Trial):
         if fault == "missing":
             request_ids = []
         if fault == "corrupt":
-            # Start from real committed model tokens and shared routes, then
-            # insert one malformed later branch through the Store's public API.
-            await ctx.finish_session()
+            # Start from real committed model tokens and shared routes, then append
+            # a 1-token later branch through the Store's public API before sealing.
             traces = await get_store().export_session.remote(ctx.session_id, request_ids)
             trace = traces[0]
             rid = ctx.session_id + "-corrupt"
-            prompt = TokenizedSegment(
-                text="P",
-                token_ids=trace["prompt_ids"],
-                request_id=rid,
-                model_step=0,
-                expert_key=trace["routed_experts"][0],
-                routed_experts_shared=True,
+            await get_store().commit_turn.remote(
+                ctx.session_id,
+                TurnNode.build_unsequenced(
+                    request_id=rid,
+                    parent_seq=None,
+                    model_step=0,
+                    prompt_delta_ids=(trace["prompt_ids"][0],),
+                    completion_ids=(),
+                    completion_logprobs=(),
+                    expert_ref=trace["routed_experts"][0],
+                    expert_layout=None,
+                    routed_experts_shared=True,
+                    delta_messages=(
+                        {"role": "user", "content": "P"},
+                        {"role": "assistant", "content": "A"},
+                    ),
+                    tools=None,
+                    template_args={},
+                    media_keys=(),
+                    media_data=(),
+                    finish_reason="stop",
+                    tool_call_count=0,
+                    shared_stop_text="",
+                    committed_at=0.0,
+                ),
             )
-            response = TokenizedSegment(
-                text="A",
-                token_ids=trace["response_ids"],
-                labels=trace["response_ids"],
-                logprobs=trace["logprobs"][len(trace["prompt_ids"]) :],
-                request_id=rid,
-                model_step=0,
-                expert_key=trace["routed_experts"][1],
-                routed_experts_shared=True,
-            ).model_copy(update={"labels": []})
-            response.messages = [{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}]
-            response.finish_reason = "stop"
-            await get_store().insert.remote(ctx.session_id, "P", prompt)
-            await get_store().insert.remote(ctx.session_id, "PA", response)
+            await ctx.finish_session()
             request_ids = [*request_ids, rid]
         return TrialResult(
             task.data.get("score", 1.0),

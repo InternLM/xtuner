@@ -74,8 +74,9 @@ from xtuner.v1.rl.distillation import (
     TrainTeacherConfig,
 )
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext, GRPOLossConfig, GRPOLossContext
+from xtuner.v1.rl.rollout.session_forest import TurnNode
 from xtuner.v1.rl.rollout.session_server import FMT_OPENAI, SessionServer
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan
@@ -92,6 +93,41 @@ TOOLS = [
     {"function": {"name": "Write", "parameters": {"required": ["content"]}}},
     {"name": "Free", "input_schema": {"required": ["flag"], "properties": {"flag": {"default": True}}}},
 ]
+
+
+def _turn(
+    *,
+    parent_seq=None,
+    prompt_ids=(),
+    completion_ids=(),
+    logprobs=None,
+    messages=(),
+    request_id=None,
+    model_step=0,
+    tools=None,
+    finish_reason="stop",
+):
+    completion_logprobs = (0.0,) * len(completion_ids) if logprobs is None else tuple(logprobs)
+    return TurnNode.build_unsequenced(
+        request_id=request_id,
+        parent_seq=parent_seq,
+        model_step=model_step,
+        prompt_delta_ids=tuple(prompt_ids),
+        completion_ids=tuple(completion_ids),
+        completion_logprobs=completion_logprobs,
+        expert_ref=None,
+        expert_layout=None,
+        routed_experts_shared=True,
+        delta_messages=tuple(messages),
+        tools=tools,
+        template_args={},
+        media_keys=(),
+        media_data=(),
+        finish_reason=finish_reason,
+        tool_call_count=0,
+        shared_stop_text="",
+        committed_at=0.0,
+    )
 
 
 class Tokenizer:
@@ -229,22 +265,14 @@ class TestToolEvidence:
     def test_shared_turns(self):
         # 同一真实前缀被两个叶子复用时，只处理有监督权的那一份。
         store = RolloutTraceStore.__ray_metadata__.modified_class()
-        store.insert("sid", "P", TokenizedSegment(text="P", token_ids=[TEXT], request_id="r0", model_step=0))
-        for path, request in [("PA", "r0"), ("PAB", "r1"), ("PAC", "r2")]:
-            ids = [OPEN, AGENT, CLOSE]
-            store.insert(
+        ids = (OPEN, AGENT, CLOSE)
+        root = store.commit_turn(
+            "sid", _turn(prompt_ids=(TEXT,), completion_ids=ids, request_id="r0", model_step=0, tools=TOOLS)
+        )
+        for request in ("r1", "r2"):
+            store.commit_turn(
                 "sid",
-                path,
-                TokenizedSegment(
-                    text=path[-1],
-                    token_ids=ids,
-                    labels=ids,
-                    request_id=request,
-                    model_step=0,
-                    tools=TOOLS,
-                    messages=[],
-                    finish_reason="stop",
-                ),
+                _turn(parent_seq=root, completion_ids=ids, request_id=request, model_step=0, tools=TOOLS),
             )
         assert all("tool_turns" not in trace for trace in store.export_session("sid"))
         traces = store.export_session("sid", include_tool_turns=True)
@@ -259,77 +287,85 @@ class TestToolEvidence:
         ]
 
     def test_training_trace_tool_turns(self):
-        # P 和 O 只占坐标，B 没有工具。默认不掩码时，普通、校验请求来源和超时导出均保留 C 的监督位与 ToolTurn；
-        # 开启 mask_truncated_turns=True 后 C 置 -100 且跳过其 ToolTurn，坏标签长度守卫不覆盖失配标签。
+        # P 和 O 只占坐标，B 没有工具。默认不掩码时，普通与校验请求来源导出均保留 C 的监督位与 ToolTurn；
+        # 开启 mask_truncated_turns=True 后 C 置 -100 且跳过其 ToolTurn。TurnNode 标签直接取自 completion_ids，长度恒一致。
         store = RolloutTraceStore.__ray_metadata__.modified_class()
         assert "tool_turns" not in store.export_partial_training_trace("sid")
         assert store.export_partial_training_trace("sid", include_tool_turns=True)["tool_turns"] == []
-        for path, rid, ids, labels, tools, finish in (
-            ("P", "a", [TEXT, TEXT], None, TOOLS, None),
-            ("PA", "a", [OPEN, AGENT, CLOSE], [OPEN, AGENT, CLOSE], TOOLS, "stop"),
-            ("PAO", "b", [TEXT], None, TOOLS, "stop"),
-            ("PAOB", "b", [TEXT], [TEXT], [], "stop"),
-            ("PAOBC", "c", [OPEN, SHELL], [OPEN, SHELL], SHELL_TOOLS, "length"),
-        ):
-            store.insert(
-                "sid",
-                path,
-                TokenizedSegment(
-                    text=path[-1],
-                    token_ids=ids,
-                    labels=labels,
-                    tools=tools,
-                    finish_reason=finish,
-                    request_id=rid,
-                    model_step=0,
-                ),
-            )
+        messages = [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "a"},
+            {"role": "user", "content": "next-1"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "next-2"},
+            {"role": "assistant", "content": "c"},
+        ]
+        root = store.commit_turn(
+            "sid",
+            _turn(
+                prompt_ids=(TEXT, TEXT),
+                completion_ids=(OPEN, AGENT, CLOSE),
+                messages=(messages[0], messages[1]),
+                request_id="a",
+                model_step=0,
+                tools=TOOLS,
+                finish_reason="stop",
+            ),
+        )
+        child_b = store.commit_turn(
+            "sid",
+            _turn(
+                parent_seq=root,
+                prompt_ids=(TEXT,),
+                completion_ids=(TEXT,),
+                messages=(messages[2], messages[3]),
+                request_id="b",
+                model_step=0,
+                tools=[],
+                finish_reason="stop",
+            ),
+        )
+        store.commit_turn(
+            "sid",
+            _turn(
+                parent_seq=child_b,
+                prompt_ids=(),
+                completion_ids=(OPEN, SHELL),
+                messages=(messages[4], messages[5]),
+                request_id="c",
+                model_step=0,
+                tools=SHELL_TOOLS,
+                finish_reason="length",
+            ),
+        )
         turns = [
             ToolTurn.from_tools(2, 5, "a", TOOLS, False),
             ToolTurn.from_tools(7, 9, "c", SHELL_TOOLS, True),
         ]
-        for expected in (None, ["a", "b", "c"]):
-            plain = store.export_training_trace("sid", "PAOBC", expected_request_ids=expected)
-            assert "tool_turns" not in plain
-            assert plain["labels"][-2:] == [OPEN, SHELL]
-            assert store.export_training_trace(
-                "sid", "PAOBC", expected_request_ids=expected, include_tool_turns=True
-            ) == {**plain, "tool_turns": turns}
-            masked = store.export_training_trace(
-                "sid",
-                "PAOBC",
-                expected_request_ids=expected,
-                include_tool_turns=True,
-                mask_truncated_turns=True,
-            )
-            assert masked["labels"] == [*plain["labels"][:-2], -100, -100]
-            assert masked["tool_turns"] == [turns[0]]
+        plain = store.export_training_trace(
+            "sid", messages, tools=SHELL_TOOLS, expected_request_ids=["a", "b", "c"]
+        )
+        assert "tool_turns" not in plain
+        assert plain["labels"][-2:] == [OPEN, SHELL]
+        assert store.export_training_trace(
+            "sid", messages, tools=SHELL_TOOLS, expected_request_ids=["a", "b", "c"], include_tool_turns=True
+        ) == {**plain, "tool_turns": turns}
+        masked = store.export_training_trace(
+            "sid",
+            messages,
+            tools=SHELL_TOOLS,
+            expected_request_ids=["a", "b", "c"],
+            include_tool_turns=True,
+            mask_truncated_turns=True,
+        )
+        assert masked["labels"] == [*plain["labels"][:-2], -100, -100]
+        assert masked["tool_turns"] == [turns[0]]
         partial = store.export_partial_training_trace("sid")
         assert "tool_turns" not in partial
         assert store.export_partial_training_trace("sid", include_tool_turns=True) == {**partial, "tool_turns": turns}
         masked_partial = store.export_partial_training_trace("sid", include_tool_turns=True, mask_truncated_turns=True)
         assert masked_partial["labels"] == [*partial["labels"][:-2], -100, -100]
         assert masked_partial["tool_turns"] == [turns[0]]
-
-        # 坏标签长度守卫：labels 与 token_ids 长度不一致时不覆写 labels，也不导出该轮 ToolTurn。
-        store.insert("bad", "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="a", model_step=0))
-        bad_seg = TokenizedSegment(
-            text="A",
-            token_ids=[OPEN, SHELL],
-            labels=[OPEN, SHELL],
-            tools=SHELL_TOOLS,
-            finish_reason="length",
-            request_id="a",
-            model_step=0,
-        )
-        bad_seg.labels = [OPEN]
-        store.insert("bad", "PA", bad_seg)
-        for bad_trace in (
-            store.export_training_trace("bad", "PA", include_tool_turns=True, mask_truncated_turns=True),
-            store.export_partial_training_trace("bad", include_tool_turns=True, mask_truncated_turns=True),
-        ):
-            assert bad_trace["labels"] == [-100, -100, OPEN]
-            assert bad_trace["tool_turns"] == []
 
     @pytest.mark.parametrize("response", [[OPEN, SHELL, CLOSE, TEXT], []])
     def test_unleased_response_tool_turn(self, response):
@@ -352,12 +388,16 @@ class TestToolEvidence:
             "output_token_logprobs": [[-0.1, token] for token in response],
         }
         asyncio.run(server.on_response({"choices": [choice]}, FMT_OPENAI, request, lease=None))
-        key = "P" + content
         node = store.forests["sid"].nodes[0]
         assert node.tools == SHELL_TOOLS and node.finish_reason == "stop"
         assert node.request_id is None and node.model_step is None
         assert node.delta_messages[-1]["role"] == "assistant"
-        trace = store.export_training_trace("sid", key, include_tool_turns=True)
+        trace = store.export_training_trace(
+            "sid",
+            [{"role": "user", "content": "P"}, {"role": "assistant", "content": content}],
+            tools=SHELL_TOOLS,
+            include_tool_turns=True,
+        )
         if not response:
             assert trace["tool_turns"] == []
             return
@@ -377,33 +417,34 @@ class TestToolEvidence:
         store = RolloutTraceStore.__ray_metadata__.modified_class()
         stop_ids = [OPEN, AGENT, CLOSE]
         trunc_ids = [OPEN, WRITE, KEY, CONTENT, END_KEY, VALUE, TEXT]
-        store.insert("sid", "P", TokenizedSegment(text="P", token_ids=[TEXT], request_id="r0", model_step=0))
-        store.insert(
+        root = store.commit_turn(
             "sid",
-            "PA",
-            TokenizedSegment(
-                text="A",
-                token_ids=stop_ids,
-                labels=stop_ids,
+            _turn(
+                prompt_ids=(TEXT,),
+                completion_ids=tuple(stop_ids),
                 request_id="r0",
                 model_step=0,
                 tools=TOOLS,
-                messages=[{"role": "assistant", "content": "a"}],
+                messages=(
+                    {"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "a"},
+                ),
                 finish_reason="stop",
             ),
         )
-        store.insert("sid", "PAU", TokenizedSegment(text="U", token_ids=[TEXT], request_id="r1", model_step=1))
-        store.insert(
+        store.commit_turn(
             "sid",
-            "PAUB",
-            TokenizedSegment(
-                text="B",
-                token_ids=trunc_ids,
-                labels=trunc_ids,
+            _turn(
+                parent_seq=root,
+                prompt_ids=(TEXT,),
+                completion_ids=tuple(trunc_ids),
                 request_id="r1",
                 model_step=1,
                 tools=TOOLS,
-                messages=[{"role": "assistant", "content": "b"}],
+                messages=(
+                    {"role": "user", "content": "next"},
+                    {"role": "assistant", "content": "b"},
+                ),
                 finish_reason="length",
             ),
         )
@@ -867,43 +908,45 @@ def legacy_state(store, response, *branches, sid=1, timeout=False, finish_reason
     from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutError, RolloutStatus
 
     tok = Tokenizer()
-    store.insert(str(sid), "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="r0", model_step=1))
     segments = []
     req_idx = 0
     content = ""
     last_finish = finish_reason
     for branch in (response, *branches):
         turns = branch if branch and isinstance(branch[0], tuple) else [(branch, finish_reason)]
-        prefix = "P"
+        branch_messages: list[dict] = []
         rids = []
+        parent_seq = None
+        texts = []
         for turn_idx, (tokens, turn_finish) in enumerate(turns):
             rid = f"r{req_idx}"
             req_idx += 1
-            if turn_idx > 0:
-                prefix += "O"
-                store.insert(
-                    str(sid), prefix, TokenizedSegment(text="O", token_ids=[FREE], request_id=rid, model_step=1)
-                )
             turn_text = tok.decode(tokens)
-            prefix += turn_text
-            store.insert(
+            texts.append(turn_text)
+            # 首轮 prompt_delta 为 [TEXT, TEXT]，后续轮以 [FREE] 作为观测增量（标签恒 -100），
+            # 每轮 delta_messages 同步追加观测与助手消息，保持结构化 messages 与路径严格匹配。
+            delta_msgs = (
+                {"role": "user", "content": "P" if turn_idx == 0 else "O"},
+                {"role": "assistant", "content": turn_text},
+            )
+            parent_seq = store.commit_turn(
                 str(sid),
-                prefix,
-                TokenizedSegment(
-                    text=turn_text,
-                    token_ids=tokens,
-                    labels=tokens,
-                    tools=SHELL_TOOLS,
+                _turn(
+                    parent_seq=parent_seq,
+                    prompt_ids=(TEXT, TEXT) if turn_idx == 0 else (FREE,),
+                    completion_ids=tuple(tokens),
+                    messages=delta_msgs,
                     request_id=rid,
                     model_step=1,
+                    tools=SHELL_TOOLS,
                     finish_reason=turn_finish,
                 ),
             )
+            branch_messages.extend(delta_msgs)
             rids.append(rid)
             last_finish = turn_finish
-        content = prefix[1:]
-        messages = [{"role": "user", "content": "P"}, {"role": "assistant", "content": content}]
-        segments.append({"messages": messages, "tools": SHELL_TOOLS, "request_ids": rids})
+        content = "".join(texts)
+        segments.append({"messages": branch_messages, "tools": SHELL_TOOLS, "request_ids": rids})
 
     async def run(item):
         if timeout:
@@ -918,7 +961,9 @@ def legacy_state(store, response, *branches, sid=1, timeout=False, finish_reason
             }
         return item
 
-    item = AgentRolloutItem(id=f"item-{sid}", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run))
+    item = AgentRolloutItem(
+        id=f"item-{sid}", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run)
+    )
     return RolloutState(message=[], session_id=sid, extra_fields={"rollout_item": item, "origin_data_source": "test"})
 
 

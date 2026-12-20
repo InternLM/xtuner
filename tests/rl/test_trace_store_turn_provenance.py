@@ -1,42 +1,65 @@
 """Cross-weight-update rollout trace export 与共享引用所有权测试。
 
 Good Tests:
-- 使用真实 RolloutTraceStore actor、真实 Trie 和真实 Ray ObjectRef 验证导出契约。
+- 使用真实 RolloutTraceStore actor、真实 SessionForest 和真实 Ray ObjectRef 验证导出契约。
 - 通过 export_training_trace 的返回值和释放后的 ray.get 可读性验证行为。
 
 Bad Tests:
-- 不直接比较 Trie 内部节点。
+- 不直接比较森林内部节点。
 - 不断言单个集合 helper 的实现。
 """
 
 import unittest
+from unittest.mock import patch
 
 import ray
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
-from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.session_forest import TurnNode
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment, Trie
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 
 
-def _segment(
-    tokens: list[int],
+MESSAGES_MAIN = [
+    {"role": "user", "content": "task-0"},
+    {"role": "assistant", "content": "reply-0"},
+    {"role": "user", "content": "task-1"},
+    {"role": "assistant", "content": "reply-1"},
+]
+
+
+def _turn_node(
     *,
-    labels: list[int] | None = None,
+    parent_seq: int | None = None,
+    prompt_ids: tuple[int, ...] = (),
+    completion_ids: tuple[int, ...] = (),
+    logprobs: tuple[float, ...] | None = None,
+    messages: tuple[dict, ...] = (),
     request_id: str | None = None,
     model_step: int | None = None,
-    expert_key=None,
+    expert_ref=None,
     shared: bool = False,
-) -> TokenizedSegment:
-    return TokenizedSegment(
-        text="",
-        token_ids=tokens,
-        labels=list(tokens) if labels is None else labels,
-        logprobs=[0.0] * len(tokens),
+    finish_reason: str | None = "stop",
+) -> TurnNode:
+    completion_logprobs = (0.0,) * len(completion_ids) if logprobs is None else tuple(logprobs)
+    return TurnNode.build_unsequenced(
         request_id=request_id,
+        parent_seq=parent_seq,
         model_step=model_step,
-        expert_key=expert_key,
+        prompt_delta_ids=tuple(prompt_ids),
+        completion_ids=tuple(completion_ids),
+        completion_logprobs=completion_logprobs,
+        expert_ref=expert_ref,
+        expert_layout=None,
         routed_experts_shared=shared,
+        delta_messages=messages,
+        tools=None,
+        template_args={},
+        media_keys=(),
+        media_data=(),
+        finish_reason=finish_reason,
+        tool_call_count=0,
+        shared_stop_text="",
+        committed_at=0.0,
     )
 
 
@@ -56,43 +79,64 @@ class TestTurnProvenanceExport(unittest.TestCase):
         if cls.started_ray and ray.is_initialized():
             ray.shutdown()
 
-    def _build_session(self, store, session_id: str, *, expert=None) -> str:
+    def _build_session(self, store, session_id: str, *, expert=None) -> list[dict]:
         ray.get(
-            store.insert.remote(
+            store.commit_turn.remote(
                 session_id,
-                "P",
-                _segment([1, 2], labels=[-100, -100], request_id="r0", model_step=0, expert_key=expert, shared=True),
+                _turn_node(
+                    prompt_ids=(1, 2),
+                    completion_ids=(3, 4),
+                    logprobs=(-0.1, -0.2),
+                    messages=tuple(MESSAGES_MAIN[:2]),
+                    request_id="r0",
+                    model_step=0,
+                    expert_ref=expert,
+                    shared=True,
+                ),
             )
         )
         ray.get(
-            store.insert.remote(
-                session_id, "PA", _segment([3, 4], request_id="r0", model_step=0, expert_key=expert, shared=True)
+            store.commit_turn.remote(
+                session_id,
+                _turn_node(
+                    parent_seq=0,
+                    completion_ids=(5, 6, 7),
+                    logprobs=(-0.3, -0.4, -0.5),
+                    messages=tuple(MESSAGES_MAIN[2:]),
+                    request_id="r1",
+                    model_step=1,
+                    expert_ref=expert,
+                    shared=True,
+                ),
             )
         )
         ray.get(
-            store.insert.remote(
-                session_id, "PAT", _segment([5], request_id="r1", model_step=1, expert_key=expert, shared=True)
+            store.commit_turn.remote(
+                session_id,
+                _turn_node(
+                    prompt_ids=(1, 2),
+                    completion_ids=(8,),
+                    logprobs=(-0.6,),
+                    messages=(
+                        {"role": "user", "content": "task-x"},
+                        {"role": "assistant", "content": "reply-x"},
+                    ),
+                    request_id="rx",
+                    model_step=2,
+                    expert_ref=expert,
+                    shared=True,
+                ),
             )
         )
-        ray.get(
-            store.insert.remote(
-                session_id, "PATT", _segment([6, 7], request_id="r1", model_step=1, expert_key=expert, shared=True)
-            )
-        )
-        ray.get(
-            store.insert.remote(
-                session_id, "PB", _segment([8], request_id="rx", model_step=2, expert_key=expert, shared=True)
-            )
-        )
-        return "PATT"
+        return list(MESSAGES_MAIN)
 
     def test_strict_export_returns_prompt_and_full_suffix_versions(self):
         store = RolloutTraceStore.remote()
         try:
-            prompt_text = self._build_session(store, "s0", expert=ray.put([0]))
+            messages = self._build_session(store, "s0", expert=ray.put([0]))
             trace = ray.get(
                 store.export_training_trace.remote(
-                    "s0", prompt_text, expected_request_ids=["r0", "r1"], require_routed_experts=True
+                    "s0", messages, expected_request_ids=["r0", "r1"], require_routed_experts=True
                 )
             )
         finally:
@@ -109,9 +153,9 @@ class TestTurnProvenanceExport(unittest.TestCase):
     def test_transcript_ids_may_name_another_committed_branch(self):
         store = RolloutTraceStore.remote()
         try:
-            prompt_text = self._build_session(store, "s0")
+            messages = self._build_session(store, "s0")
             trace = ray.get(
-                store.export_training_trace.remote("s0", prompt_text, expected_request_ids=["r0", "rx", "r1"])
+                store.export_training_trace.remote("s0", messages, expected_request_ids=["r0", "rx", "r1"])
             )
         finally:
             ray.kill(store)
@@ -120,35 +164,80 @@ class TestTurnProvenanceExport(unittest.TestCase):
     def test_uncommitted_or_mismatched_transcript_ids_are_rejected(self):
         store = RolloutTraceStore.remote()
         try:
-            prompt_text = self._build_session(store, "s0")
+            messages = self._build_session(store, "s0")
             for expected_ids in (["r1"], ["r0"], ["r0", "r2"]):
                 with self.subTest(expected_ids=expected_ids):
                     with self.assertRaisesRegex(ValueError, "do not match this trace path|uncommitted"):
                         ray.get(
-                            store.export_training_trace.remote("s0", prompt_text, expected_request_ids=expected_ids)
+                            store.export_training_trace.remote("s0", messages, expected_request_ids=expected_ids)
                         )
             # The path is valid but the transcript also references an id that was never committed.
             with self.assertRaisesRegex(ValueError, "uncommitted requests"):
                 ray.get(
-                    store.export_training_trace.remote("s0", prompt_text, expected_request_ids=["r0", "missing", "r1"])
+                    store.export_training_trace.remote("s0", messages, expected_request_ids=["r0", "missing", "r1"])
                 )
         finally:
             ray.kill(store)
 
-    def test_missing_token_versions_or_prompt_only_head_are_rejected(self):
+    def test_missing_token_versions_are_rejected_and_head_prompt_is_never_supervised(self):
         store = RolloutTraceStore.remote()
         try:
             ray.get(
-                store.insert.remote("no-version", "P", _segment([1], labels=[-100], request_id="r0", model_step=0))
+                store.commit_turn.remote(
+                    "no-version",
+                    _turn_node(
+                        prompt_ids=(1,),
+                        messages=(MESSAGES_MAIN[0], {"role": "assistant", "content": "empty"}),
+                        request_id="r0",
+                        model_step=0,
+                    ),
+                )
             )
-            ray.get(store.insert.remote("no-version", "PA", _segment([2], request_id="r0")))
+            ray.get(
+                store.commit_turn.remote(
+                    "no-version",
+                    _turn_node(
+                        parent_seq=0,
+                        completion_ids=(2,),
+                        logprobs=(-0.1,),
+                        messages=(MESSAGES_MAIN[2], {"role": "assistant", "content": "reply-1"}),
+                        request_id="r1",
+                        model_step=None,
+                    ),
+                )
+            )
+            messages = [
+                MESSAGES_MAIN[0],
+                {"role": "assistant", "content": "empty"},
+                MESSAGES_MAIN[2],
+                {"role": "assistant", "content": "reply-1"},
+            ]
             with self.assertRaisesRegex(ValueError, "missing token versions"):
-                ray.get(store.export_training_trace.remote("no-version", "PA", expected_request_ids=["r0"]))
+                ray.get(store.export_training_trace.remote("no-version", messages, expected_request_ids=["r0", "r1"]))
 
-            ray.get(store.insert.remote("bad-head", "P", _segment([1], labels=[1], request_id="r0", model_step=0)))
-            ray.get(store.insert.remote("bad-head", "PA", _segment([2], request_id="r0", model_step=0)))
-            with self.assertRaisesRegex(ValueError, "prompt-only|not a prompt segment"):
-                ray.get(store.export_training_trace.remote("bad-head", "PA", expected_request_ids=["r0"]))
+            # 首节点 prompt 增量恒为 -100；其 completion 才是监督响应，结构上不可能出现“非 prompt-only 头”。
+            ray.get(
+                store.commit_turn.remote(
+                    "head",
+                    _turn_node(
+                        prompt_ids=(1,),
+                        completion_ids=(2,),
+                        logprobs=(-0.1,),
+                        messages=(MESSAGES_MAIN[0], {"role": "assistant", "content": "reply"}),
+                        request_id="r0",
+                        model_step=0,
+                    ),
+                )
+            )
+            trace = ray.get(
+                store.export_training_trace.remote(
+                    "head",
+                    [MESSAGES_MAIN[0], {"role": "assistant", "content": "reply"}],
+                    expected_request_ids=["r0"],
+                )
+            )
+            self.assertEqual(trace["prompt_ids"], [1])
+            self.assertEqual(trace["labels"], [-100, 2])
         finally:
             ray.kill(store)
 
@@ -195,8 +284,24 @@ class TestTurnProvenanceExport(unittest.TestCase):
     def test_legacy_export_keeps_its_contract(self):
         store = RolloutTraceStore.remote()
         try:
-            ray.get(store.insert.remote("s0", "P", _segment([1, 2], labels=[-100, -100])))
-            trace = ray.get(store.export_training_trace.remote("s0", "P"))
+            ray.get(
+                store.commit_turn.remote(
+                    "s0",
+                    _turn_node(
+                        prompt_ids=(1, 2),
+                        messages=(
+                            {"role": "user", "content": "task"},
+                            {"role": "assistant", "content": ""},
+                        ),
+                    ),
+                )
+            )
+            trace = ray.get(
+                store.export_training_trace.remote(
+                    "s0",
+                    [{"role": "user", "content": "task"}, {"role": "assistant", "content": ""}],
+                )
+            )
         finally:
             ray.kill(store)
         self.assertEqual(trace["input_ids"], [1, 2])
@@ -223,28 +328,40 @@ class TestSharedRoutedExpertOwnership(unittest.TestCase):
             ray.shutdown()
 
     def test_releasing_a_shared_trace_keeps_expert_refs_readable(self):
+        store = RolloutTraceStore.remote()
         ref = ray.put({"experts": [1, 2]})
-        trie = Trie()
-        trie.insert("P", _segment([1], labels=[-100], request_id="r0", expert_key=ref, shared=True))
-
-        trie.release()
-
-        self.assertEqual(ray.get(ref), {"experts": [1, 2]})
-
-    def test_legacy_trace_release_keeps_the_explicit_free_path(self):
-        segment = _segment([1], labels=[-100], expert_key="legacy-ref")
-        trie = Trie()
-        trie.insert("P", segment)
-        freed = []
-
-        original = trace_store_module._free_ray_refs
-        trace_store_module._free_ray_refs = freed.append
         try:
-            trie.release()
+            ray.get(
+                store.commit_turn.remote(
+                    "s0",
+                    _turn_node(prompt_ids=(1,), request_id="r0", expert_ref=ref, shared=True),
+                )
+            )
+            with patch.object(ray.internal, "free") as free:
+                released = ray.get(store.release_sessions.remote(["s0"]))
+            free.assert_not_called()
+            self.assertEqual(released, ["s0"])
+            self.assertEqual(ray.get(ref), {"experts": [1, 2]})
         finally:
-            trace_store_module._free_ray_refs = original
+            ray.kill(store)
 
-        self.assertEqual(freed, [segment])
+    def test_release_sessions_detaches_without_freeing_refs(self):
+        store = RolloutTraceStore.remote()
+        ref = ray.put({"experts": [3]})
+        try:
+            ray.get(
+                store.commit_turn.remote(
+                    "s0",
+                    _turn_node(prompt_ids=(1,), request_id="r0", expert_ref=ref, shared=False),
+                )
+            )
+            with patch.object(ray.internal, "free") as free:
+                released = ray.get(store.release_sessions.remote(["s0"], discard=True))
+            free.assert_not_called()
+            self.assertEqual(released, ["s0"])
+            self.assertEqual(ray.get(ref), {"experts": [3]})
+        finally:
+            ray.kill(store)
 
     def test_shared_rollout_state_cleanup_detaches_without_freeing(self):
         from xtuner.v1.data_proto.rl_data import free_rollout_state_refs

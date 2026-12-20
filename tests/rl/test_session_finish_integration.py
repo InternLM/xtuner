@@ -156,7 +156,9 @@ def test_controller_finish_waits_for_backend_and_trace_before_retiring_http(cpu_
                     assert response.status == 200
                     await finishing
                     trace = await get_store().export_training_trace.remote(
-                        "attempt", "<user>hi<assistant>ok", expected_request_ids=[payload["id"]]
+                        "attempt",
+                        messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                        expected_request_ids=[payload["id"]],
                     )
                     assert trace["response_ids"] == [2]
                     assert trace["logprobs"][-1] == -0.25
@@ -547,7 +549,9 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
                     assert response.status == 200, await response.text()
                     reply = await response.json()
                     trace = await get_store().export_training_trace.remote(
-                        sid, "<user>hi<assistant>ok", expected_request_ids=[reply["id"]]
+                        sid,
+                        messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                        expected_request_ids=[reply["id"]],
                     )
                     assert trace["response_ids"] == [2]
                     assert calls[0][0] == "/v1/chat/completions"

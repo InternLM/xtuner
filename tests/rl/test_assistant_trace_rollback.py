@@ -19,7 +19,8 @@ from xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop import (
     _trace_message_key,
 )
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
+from xtuner.v1.rl.rollout.session_forest import TurnNode
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
 
 
@@ -187,39 +188,58 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
         old = [{"role": "user", "content": "P"}, assistant("A", reasoning_content="think")]
         echo = [{"role": "user", "content": "P"}, assistant("A"), {"role": "tool", "content": "T"}, assistant("B")]
 
-        def render(messages):
-            return "|".join(m.get("reasoning_content", "") + "#" + m.get("content", "") for m in messages)
+        expert = "r3-sentinel" if require_routed_experts else None
 
-        def insert(messages, ids, generated, request_id, step):
-            store.insert(
-                "123",
-                render(messages),
-                TokenizedSegment(
-                    text="fixture",
-                    token_ids=ids,
-                    labels=ids if generated else [-100] * len(ids),
-                    logprobs=[-0.25] * len(ids),
-                    expert_key="r3-sentinel" if require_routed_experts else None,
-                    request_id=request_id,
-                    model_step=step,
-                ),
+        def commit(
+            messages,
+            prompt_ids,
+            completion_ids,
+            *,
+            request_id,
+            model_step,
+            parent_seq=None,
+            generated=True,
+            finish_reason="stop",
+        ):
+            completion = tuple(completion_ids) if generated else ()
+            node = TurnNode.build_unsequenced(
+                request_id=request_id,
+                parent_seq=parent_seq,
+                model_step=model_step,
+                prompt_delta_ids=tuple(prompt_ids),
+                completion_ids=completion,
+                completion_logprobs=(-0.25,) * len(completion),
+                expert_ref=expert,
+                expert_layout=None,
+                routed_experts_shared=True,
+                delta_messages=tuple(messages),
+                tools=None,
+                template_args={},
+                media_keys=(),
+                media_data=(),
+                finish_reason=finish_reason,
+                tool_call_count=0,
+                shared_stop_text="",
+                committed_at=0.0,
             )
+            return store.commit_turn("123", node)
 
-        insert(old[:1], [1], False, None, 0)
-        insert(old, [2, 3], True, "a", 0)  # Token 2 is the original reasoning supervision.
-        insert(echo[:3], [4, 5], False, "b", 1)
-        insert(echo, [6, 7], True, "b", 1)
+        commit(old, [1], [2, 3], request_id="a", model_step=0)
+        echo_root = commit(
+            (echo[0],), [1], [], request_id=None, model_step=1, generated=False, finish_reason=None
+        )
+        commit(echo[1:], [4, 5], [6, 7], request_id="b", model_step=1, parent_seq=echo_root)
         before = [
             store.export_training_trace(
-                "123", render(ms), expected_request_ids=[rid], require_routed_experts=require_routed_experts
+                "123", ms, expected_request_ids=[rid], require_routed_experts=require_routed_experts
             )
             for ms, rid in ((old, "a"), (echo, "b"))
         ]
         exports = []
 
-        async def export(sid, text, **kwargs):
-            exports.append((text, kwargs))
-            return store.export_training_trace(sid, text, **kwargs)
+        async def export(sid, messages, **kwargs):
+            exports.append((messages, kwargs))
+            return store.export_training_trace(sid, messages, **kwargs)
 
         loop = AgentInSandboxLoop.__new__(AgentInSandboxLoop)
         loop.mode = "train"
@@ -227,7 +247,6 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
         loop.require_routed_experts = require_routed_experts
         loop.enable_last_assistant_rollback = True
         loop.tokenizer = Mock()
-        loop.tokenizer.apply_chat_template.side_effect = lambda messages, **_: render(messages)
         loop.tokenizer.decode.side_effect = str
         item = AgentRolloutItem(
             id="fixture",
@@ -273,7 +292,7 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
         for ms, rid, expected in ((old, "a", before[0]), (echo, "b", before[1])):
             self.assertEqual(
                 store.export_training_trace(
-                    "123", render(ms), expected_request_ids=[rid], require_routed_experts=require_routed_experts
+                    "123", ms, expected_request_ids=[rid], require_routed_experts=require_routed_experts
                 ),
                 expected,
             )
@@ -329,4 +348,5 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
             kept = await loop._build_rollout_states(state, item)
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0].extra_fields["agent_trace_selection"]["retained_segment_indices"], [1])
-        self.assertEqual(exporter.call_args.args[1], "fixed")
+        self.assertEqual(exporter.call_args.kwargs["messages"], new)
+        self.assertEqual(exporter.call_args.kwargs["tools"], [])

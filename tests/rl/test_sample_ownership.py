@@ -128,7 +128,7 @@ def test_later_malformed_trace_reclaims_completed_and_current_parts(tmp_path):
     async def scenario():
         async with services(tmp_path, r3=True) as rig:
             loop, _ = rig.build(fail_fast=True)
-            with pytest.raises(ValueError, match="labels length mismatch"):
+            with pytest.raises(ValueError, match="at least 2 tokens"):
                 await loop.generate_sample(observed_state(fault="corrupt"))
             assert len(ObservedState.parts) == 3
             assert_discarded()
@@ -167,7 +167,7 @@ def test_store_release_wait_owns_all_parts_until_handoff_or_error(tmp_path, monk
                         await owner
                     if fault:
                         assert isinstance(raised.value.__context__, ValueError)
-                        assert "labels length mismatch" in str(raised.value.__context__)
+                        assert "at least 2 tokens" in str(raised.value.__context__)
                     assert_discarded()
                 elif result == "cancel":
                     with pytest.raises(asyncio.CancelledError):

@@ -12,6 +12,7 @@
   - test_turn_node_validates_logprobs_and_builds_unsequenced
   - test_append_monotonic_seq_identical_siblings_and_duplicate_request_id
   - test_max_nodes_phase_and_detach_refs
+  - test_template_rendered_defaults_true_and_keeps_false
   - test_match_prefix_plain_multimodal_and_int32_pack
   - test_match_exact_messages_template_args_and_min_seq
   - test_get_turn_tokens_tail_and_unleased_rejection
@@ -131,6 +132,13 @@ class TestMessageMatcher:
             {"role": "assistant", "content": "", "tool_calls": None},
             {"role": "assistant", "content": None, "tool_calls": []},
         )
+        # tools=None 与 tools=[] 按模板 `{% if tools %}` 语义等价为空工具集
+        assert matcher.tools_equal(None, [])
+        assert matcher.tools_equal([], None)
+        assert matcher.tools_equal(None, None)
+        assert matcher.tools_equal([], [])
+        assert not matcher.tools_equal(None, [{"name": "Agent"}])
+        assert ClaudeCodeMessageMatcher().tools_equal(None, [])
         # dict 与 str 混用时严格单层解析，要求值相等且顶层键序一致
         stored_call = _assistant_with_call({"a": 1, "b": 2})
         incoming_call = _assistant_with_call('{"a":1,"b":2}')
@@ -235,7 +243,6 @@ def _node(**overrides):
         shared_stop_text="",
         committed_at=0.0,
         multimodal_prefix_eligible=False,
-        legacy_prompt_key=None,
     )
     values.update(overrides)
     if values["completion_logprobs"] is None:
@@ -264,7 +271,7 @@ class TestSessionForest:
     def test_append_monotonic_seq_identical_siblings_and_duplicate_request_id(self):
         # 行为：append 单调赋 seq；同父同全文独立请求（含 0-token 空轮）共存为兄弟；重复 request_id 与未知父节点拒写。
         forest = SessionForest("s")
-        root = _append(forest, request_id="r0", legacy_prompt_key="prompt-root")
+        root = _append(forest, request_id="r0")
         assert root == 0
         first = _append(
             forest,
@@ -289,7 +296,6 @@ class TestSessionForest:
         assert (root, first, second) == (0, 1, 2)
         assert [node.seq for node in forest.path_to(first)] == [root, first]
         assert [node.seq for node in forest.path_to(second)] == [root, second]
-        assert forest.legacy_prompt_index["prompt-root"] == root
         with pytest.raises(ValueError, match="Duplicate request_id=r1"):
             _append(forest, request_id="r1", parent_seq=root)
         with pytest.raises(ValueError, match="Unknown parent_seq=99"):
@@ -298,7 +304,7 @@ class TestSessionForest:
     def test_max_nodes_phase_and_detach_refs(self):
         # 行为：超过 max_nodes、非 ACTIVE 写入均报错；detach_all_refs 清空所有字典引用。
         forest = SessionForest("s", max_nodes=2)
-        first = _append(forest, request_id="r0", legacy_prompt_key="k")
+        first = _append(forest, request_id="r0")
         _append(forest, request_id="r1", parent_seq=first)
         with pytest.raises(RuntimeError, match="exceeded max_nodes=2"):
             _append(forest, request_id="r2", parent_seq=first)
@@ -309,7 +315,21 @@ class TestSessionForest:
         assert forest.nodes == {}
         assert forest.children == {}
         assert forest.by_request_id == {}
-        assert forest.legacy_prompt_index == {}
+
+    def test_template_rendered_defaults_true_and_keeps_false(self):
+        # 行为：template_rendered 默认 True；显式 False 的未渲染节点在森林中原样保留供增量 R3 禁用作判断。
+        forest = SessionForest("s")
+        rendered = _append(forest, request_id="r0")
+        unrendered = _append(
+            forest,
+            request_id="r1",
+            parent_seq=rendered,
+            multimodal_prefix_eligible=True,
+            template_rendered=False,
+        )
+        assert forest.nodes[rendered].template_rendered is True
+        assert forest.nodes[unrendered].template_rendered is False
+        assert _node(template_rendered=False).template_rendered is False
 
     def test_match_prefix_plain_multimodal_and_int32_pack(self):
         # 行为：match_prefix 按 matcher/tools/template_args/media_keys 找最深匹配并返回紧凑 PrefixMatch；
