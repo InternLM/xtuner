@@ -1,5 +1,10 @@
 from .build import build_dataloader, build_datasets
-from .collator import fake_collator, intern_s1_vl_sft_collator, qwen3_vl_sft_collator, sft_llm_collator
+from .collator import (
+    fake_collator,
+    intern_s1_vl_sft_collator,
+    qwen3_vl_sft_collator,
+    sft_llm_collator,
+)
 from .config import (
     BaseTokenizeFnConfig,
     DataloaderConfig,
@@ -11,6 +16,8 @@ from .config import (
 from .ftdp import FTDPTokenizeFnConfig, FtdpTokenizeFunction
 from .jsonl import JsonlDataset
 from .mllm_tokenize_fn import (
+    DeepseekV41VLTokenizeFnConfig,
+    DeepseekV41VLTokenizeFunction,
     Glm53VLTokenizeFnConfig,
     Glm53VLTokenizeFunction,
     InternS1VLTokenizeFnConfig,
@@ -66,6 +73,8 @@ __all__ = [
     "Qwen3VLTokenizeFnConfig",
     "Glm53VLTokenizeFnConfig",
     "Glm53VLTokenizeFunction",
+    "DeepseekV41VLTokenizeFnConfig",
+    "DeepseekV41VLTokenizeFunction",
     "Qwen3VLTokenizeFunction",
     "VLMJsonlDataset",
     "FTDPTokenizeFnConfig",

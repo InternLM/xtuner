@@ -20,6 +20,7 @@ from xtuner.v1.utils import get_logger, log_rank0, profile_time
 
 from ..datasets.collator import ColateItem
 from .collator import (
+    deepseek_v41_vl_sft_collator,
     fake_collator,
     glm53_vl_sft_collator,
     intern_s1_vl_sft_collator,
@@ -286,6 +287,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator",
             "qwen3_vl_sft_collator",
             "glm53_vl_sft_collator",
+            "deepseek_v41_vl_sft_collator",
             "fake_collator",
         ]
         | str,
@@ -371,6 +373,7 @@ class DataloaderConfig(BaseDataloaderConfig):
             "intern_s1_vl_sft_collator": intern_s1_vl_sft_collator,
             "qwen3_vl_sft_collator": qwen3_vl_sft_collator,
             "glm53_vl_sft_collator": glm53_vl_sft_collator,
+            "deepseek_v41_vl_sft_collator": deepseek_v41_vl_sft_collator,
             "fake_collator": fake_collator,
         }
         collator = builtin.get(self.collator) or pydoc.locate(self.collator)
