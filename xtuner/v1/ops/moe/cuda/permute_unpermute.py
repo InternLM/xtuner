@@ -219,6 +219,42 @@ def cuda_token_permute_torch(
     return permuted_tokens, sorted_indices
 
 
+def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tensor, Tensor]:
+    """The routing weight of every row ``permute`` produces, and the row of
+    every (token, slot).
+
+    ``permute`` orders the rows by expert and, within an expert, keeps the (token, slot) pairs in
+    their order, which ``cuda_token_permute_torch`` spells out as a stable sort of the expert ids.
+    The same order gives every row its routing weight; its inverse gives every (token, slot) the row
+    that carries it, which is what ``token_unpermute_sum_fp32`` adds. The dispatchers that apply the
+    routing weights inside the experts' activation both take both from here, so the order is known
+    in one place.
+
+    Args:
+        topk_ids: Expert ids of shape ``[tokens, topk]``.
+        topk_weights: Routing weights of the same shape.
+
+    Returns:
+        tuple[Tensor, Tensor]: ``router_weights`` of shape ``[tokens * topk]``, the weight of each
+        row in ``permute``'s order; ``row_of_slot`` of shape ``[tokens * topk]``, its inverse.
+    """
+    rows_in_order = torch.argsort(topk_ids.reshape(-1).long(), stable=True)
+    return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
+
+
+def token_unpermute_sum_fp32(input_act: Tensor, row_of_slot: Tensor, topk: int) -> Tensor:
+    """The experts' outputs of every token added in float32 and rounded once.
+
+    ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
+    expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
+    ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
+    dtype, which in bfloat16 rounds after every expert.
+    """
+    assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    # gather then sum: a fixed order of the additions, so the result does not depend on the schedule
+    return input_act.float()[row_of_slot.long().view(-1, topk)].sum(dim=1).to(input_act.dtype)
+
+
 def cuda_token_unpermute_torch(
     input_act: torch.Tensor,
     row_id_map: torch.Tensor,
