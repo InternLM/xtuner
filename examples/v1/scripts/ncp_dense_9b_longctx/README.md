@@ -206,10 +206,9 @@ checkpoint (and CUDA is available).
 
 ## Validation status
 
-- 8K from-scratch, 500 steps (16 GPUs, SP1, final branch): finite loss,
-  15.50 → 4.18, 71.9 GB peak.
-- 256K continuation, 500 steps SP16 and SP8 (16 GPUs): finite loss, SP16/SP8
-  losses agree (4.7042 first step, 4.5214 tail mean), 63 GB (SP16) / 108 GB
-  (SP8) peak. The final naming/refactor revision must re-run this acceptance
-  in CI/GPU before release.
-- HF export RoPE parity and packed-dataset schema/packer tests are CPU tests.
+See [`VALIDATION.md`](VALIDATION.md) for the complete 16× H200 validation report
+(2026-12-19/20): 8K from-scratch 500 steps, 8K SFT smoke with HF export, 64K
+stage-1 50 steps with `hf-50` export, 256K SP16 and SP8 100 steps each with
+matching loss (max absolute loss diff 9.78e-3) and validated HF exports, plus
+82 passing CPU tests. Remaining release gates: re-run with the production base
+checkpoint and pinned FLA/tilelang versions, and add GPU CI cases.

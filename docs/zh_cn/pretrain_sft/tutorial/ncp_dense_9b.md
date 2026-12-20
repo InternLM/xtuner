@@ -25,3 +25,7 @@ python -m xtuner.v1.datasets.ncp_pack --input docs.jsonl --output packed-64k --s
 - 256K SFT：`NCP_STAGE=2 ... bash examples/v1/scripts/ncp_dense_9b_longctx/run_sft.sh`
 
 环境变量与两阶段 `worker.sh` 高级入口请参考示例目录 README。
+
+## Validation
+
+See `examples/v1/scripts/ncp_dense_9b_longctx/VALIDATION.md` for the 16× H200 validation report (8K, 64K, 256K SP16/SP8, HF export checks).

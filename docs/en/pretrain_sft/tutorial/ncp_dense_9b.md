@@ -29,3 +29,7 @@ dependencies (flash-attn v3, causal-conv1d, CUDA 12.8, PyTorch 2.9.1).
 
 See the example README for required variables and the two-stage `worker.sh`
 advanced launcher.
+
+## Validation
+
+See `examples/v1/scripts/ncp_dense_9b_longctx/VALIDATION.md` for the 16× H200 validation report (8K, 64K, 256K SP16/SP8, HF export checks).
