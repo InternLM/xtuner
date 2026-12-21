@@ -133,6 +133,42 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
         self.assertIn(payload["backend"], {"a", "b"})
         self.assertEqual(payload["path"], "/v1/models")
 
+    async def test_retired_sessions_rotate_backends_instead_of_reusing_first(self):
+        _, first = await self._post("session-0")
+        self.router.retire_sessions(["session-0"])
+        _, second = await self._post("session-1")
+
+        self.assertNotEqual(first["backend"], second["backend"])
+
+    async def test_new_sessions_spread_across_hosts_before_packing_one_host(self):
+        # 行为:多机多卡后端(每机 2 个入口)下,并发会话数小于总后端数时,
+        # 应优先跨 host 均摊,而不是按 IP 字典序先填满单台机器饿死末尾节点。
+        hosts = ("127.0.0.1", "127.0.0.2", "127.0.0.10")
+        extra_servers: list[TestServer] = []
+        urls: list[str] = []
+        try:
+            for host in hosts:
+                for slot in range(2):
+                    backend = _Backend(f"{host}:{slot}")
+                    app = web.Application()
+                    app.router.add_route("*", "/{path:.*}", backend.handle)
+                    server = TestServer(app, host=host)
+                    await server.start_server()
+                    extra_servers.append(server)
+                    urls.append(str(server.make_url("")).rstrip("/"))
+
+            self.router.replace_backends(urls)
+            chosen_hosts = []
+            for idx in range(len(hosts)):
+                status, payload = await self._post(f"spread-{idx}")
+                self.assertEqual(status, 200)
+                chosen_hosts.append(payload["backend"].rsplit(":", 1)[0])
+
+            self.assertEqual(set(chosen_hosts), set(hosts))
+        finally:
+            for server in extra_servers:
+                await server.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ import json
 import threading
 from collections import Counter
 from typing import Any, Coroutine
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -52,6 +53,10 @@ def _headers(headers) -> list[tuple[str, str]]:
     return [(key, value) for key, value in headers.items() if key.lower() not in blocked]
 
 
+def _backend_host(url: str) -> str:
+    return urlsplit(url).hostname or url
+
+
 class SessionAffinityRouter:
     """Route external HTTP sessions to fixed SessionServer entrypoints.
 
@@ -74,6 +79,8 @@ class SessionAffinityRouter:
         self.retired: set[str] = set()
         self.in_flight: Counter[str] = Counter()
         self.assigned: Counter[str] = Counter()
+        self._assign_seq = 0
+        self._last_assigned_seq: dict[str, int] = {}
         self.max_sessions = max_sessions
         self.client: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
@@ -94,6 +101,7 @@ class SessionAffinityRouter:
 
         async def update() -> None:
             self.backends = {url.rstrip("/") for url in urls}
+            self._last_assigned_seq = {k: v for k, v in self._last_assigned_seq.items() if k in self.backends}
 
         self._call(update())
 
@@ -103,10 +111,12 @@ class SessionAffinityRouter:
 
         async def update() -> None:
             if url:
+                normalized = url.rstrip("/")
                 if active:
-                    self.backends.add(url.rstrip("/"))
+                    self.backends.add(normalized)
                 else:
-                    self.backends.discard(url.rstrip("/"))
+                    self.backends.discard(normalized)
+                    self._last_assigned_seq.pop(normalized, None)
 
         self._call(update())
 
@@ -141,6 +151,28 @@ class SessionAffinityRouter:
     def _call(self, coroutine: Coroutine) -> Any:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout=60)
 
+    def _select_backend(self) -> str:
+        host_assigned: Counter[str] = Counter()
+        host_in_flight: Counter[str] = Counter()
+        for backend in self.backends:
+            host = _backend_host(backend)
+            host_assigned[host] += self.assigned[backend]
+            host_in_flight[host] += self.in_flight[backend]
+        url = min(
+            self.backends,
+            key=lambda item: (
+                self.in_flight[item],
+                self.assigned[item],
+                host_assigned[_backend_host(item)],
+                host_in_flight[_backend_host(item)],
+                self._last_assigned_seq.get(item, 0),
+                item,
+            ),
+        )
+        self._assign_seq += 1
+        self._last_assigned_seq[url] = self._assign_seq
+        return url
+
     def _acquire(self, session_id: str | None) -> str:
         if session_id in self.retired:
             raise web.HTTPGone(text='{"error":{"code":"session_retired"}}', content_type="application/json")
@@ -158,7 +190,7 @@ class SessionAffinityRouter:
                 raise web.HTTPServiceUnavailable(
                     text='{"error":{"code":"session_capacity_exhausted"}}', content_type="application/json"
                 )
-            url = min(self.backends, key=lambda item: (self.in_flight[item], self.assigned[item], item))
+            url = self._select_backend()
             if session_id is not None:
                 self.bindings[session_id] = url
                 self.assigned[url] += 1

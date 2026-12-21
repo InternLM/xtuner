@@ -1,7 +1,9 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import numpy as np
@@ -75,6 +77,21 @@ def routed_expert_row_count(token_count: int) -> int:
     return max(token_count - 1, 0)
 
 
+def _interleave_by_host(candidates: Sequence[Any]) -> list[Any]:
+    by_host: OrderedDict[str, list[Any]] = OrderedDict()
+    for worker in candidates:
+        raw_url = getattr(worker, "session_url", None) or getattr(worker, "url", None) or ""
+        host = urlsplit(raw_url).hostname or "" if raw_url else ""
+        by_host.setdefault(host, []).append(worker)
+    spread: list[Any] = []
+    max_per_host = max(len(workers) for workers in by_host.values())
+    for idx in range(max_per_host):
+        for workers in by_host.values():
+            if idx < len(workers):
+                spread.append(workers[idx])
+    return spread
+
+
 class SessionRouter:
     def __init__(
         self,
@@ -118,7 +135,8 @@ class SessionRouter:
         candidates = self._registry.active_entrypoints()
         if not candidates:
             return -1, None
-        worker = candidates[self._round_robin_cursor % len(candidates)]
+        spread = _interleave_by_host(candidates)
+        worker = spread[self._round_robin_cursor % len(spread)]
         self._round_robin_cursor += 1
         return worker.rank, worker.actor
 
