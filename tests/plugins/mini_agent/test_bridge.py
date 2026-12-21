@@ -10,6 +10,7 @@ import asyncio
 import json
 import socket
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 import pytest
@@ -729,6 +730,128 @@ def test_anthropic_replay_preserves_generated_tool_input_when_cli_fills_schema_d
                 assert request_data["messages"][1]["content"] == [thinking, original if restore else echoed]
                 assert request_data["messages"][-1] == payload["messages"][-1]
             assert payload["messages"][1]["content"] == [thinking, echoed]
+
+    asyncio.run(scenario())
+
+
+def test_anthropic_replay_restores_no_default_tool_key_order_and_rejects_changed_inputs():
+    bridge = SessionBridge.__new__(SessionBridge)
+    bridge.anthropic_tool_inputs = {}
+    tools = [
+        {
+            "name": "Write",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_path", "content"],
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "meta": {"type": "object"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    original = {
+        "content": "line1",
+        "meta": {"z": 1, "a": 2},
+        "tags": ["b", "a"],
+        "file_path": "/app/notes.md",
+    }
+    bridge._remember_anthropic_tool_inputs(
+        {"tools": tools},
+        {"content": [{"type": "tool_use", "id": "call_write", "name": "Write", "input": original}]},
+    )
+    assert ("call_write", "Write") in bridge.anthropic_tool_inputs
+
+    def restored_input(tool_id: str, name: str, input_value: dict[str, Any]) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": input_value}],
+                }
+            ]
+        }
+        bridge._restore_anthropic_tool_inputs(body)
+        return body["messages"][0]["content"][0]["input"]
+
+    echoed = {"file_path": "/app/notes.md", "tags": ["b", "a"], "meta": {"a": 2, "z": 1}, "content": "line1"}
+    restored = restored_input("call_write", "Write", echoed)
+    assert list(restored) == ["content", "meta", "tags", "file_path"]
+    assert list(restored["meta"]) == ["z", "a"]
+    edited = {**echoed, "content": "modified"}
+    assert list(restored_input("call_write", "Write", edited)) == list(echoed)
+    swapped = {**echoed, "tags": ["a", "b"]}
+    assert restored_input("call_write", "Write", swapped)["tags"] == ["a", "b"]
+    assert list(restored_input("call_other", "Write", {**echoed})) == list(echoed)
+
+
+def test_anthropic_replay_restores_explicit_default_tool_key_order_over_http():
+    original_input = {
+        "replace_all": False,
+        "file_path": "example.py",
+        "new_string": "return 42",
+        "old_string": "return 41",
+    }
+    original = {"type": "tool_use", "id": "toolu_edit_explicit", "name": "Edit", "input": original_input}
+    reordered = {
+        **original,
+        "input": {
+            "replace_all": False,
+            "file_path": "example.py",
+            "old_string": "return 41",
+            "new_string": "return 42",
+        },
+    }
+    tools = [
+        {
+            "name": "Edit",
+            "input_schema": {
+                "type": "object",
+                "required": ["file_path", "old_string", "new_string"],
+                "properties": {"replace_all": {"type": "boolean", "default": False}},
+            },
+        }
+    ]
+
+    async def scenario():
+        requests = []
+
+        async def model(req):
+            requests.append(await req.json())
+            return web.json_response(
+                {
+                    "id": f"reply-{len(requests)}",
+                    "type": "message",
+                    "stop_reason": "tool_use" if len(requests) == 1 else "end_turn",
+                    "content": [original] if len(requests) == 1 else [{"type": "text", "text": "done"}],
+                }
+            )
+
+        async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+            first = {"role": "user", "content": "Fix the fixture."}
+            await bridge.generate({"messages": [first], "tools": tools})
+            payload = {
+                "messages": [
+                    first,
+                    {"role": "assistant", "content": [reordered]},
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": original["id"], "content": "ok"}],
+                    },
+                ],
+                "tools": tools,
+            }
+            await bridge.generate(payload)
+            forwarded_input = requests[1]["messages"][1]["content"][0]["input"]
+            assert list(forwarded_input) == ["replace_all", "file_path", "new_string", "old_string"]
+            assert list(payload["messages"][1]["content"][0]["input"]) == [
+                "replace_all",
+                "file_path",
+                "old_string",
+                "new_string",
+            ]
 
     asyncio.run(scenario())
 

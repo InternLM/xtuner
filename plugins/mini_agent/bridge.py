@@ -309,8 +309,9 @@ class SessionBridge:
                 for key, prop in properties.items()
                 if key not in original and key not in required and isinstance(prop, dict) and "default" in prop
             }
-            if defaults:
-                self.anthropic_tool_inputs[tool_id, name] = (original, defaults)
+            # 短期桥接层修复：全量记录原始 tool_use.input，兼容无默认值或已显式填写默认值时的键序重排；
+            # 中长期将在 SessionServer 重构中通过消息级前缀匹配统一根治。
+            self.anthropic_tool_inputs[tool_id, name] = (original, defaults)
 
     def _restore_anthropic_tool_inputs(self, body: JsonObject) -> None:
         messages = body.get("messages")
