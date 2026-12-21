@@ -511,7 +511,7 @@ each stage also keeps its released `mtp.*.ffn.gate.bias_vl` buffer in FP32
 through strict HF loading and export. Disabling the drafter accepts
 `mtp.*` in the input checkpoint and leaves it out of the export.
 
-A four-layer [training crop](../../../examples/v1/config/README.md#native-dspark-draft-training)
+A four-layer [training crop](../../../xtuner/tools/model_converters/make_deepseek_v41_crop.py)
 can retain the three draft stages with `--mtp-target-layers 1 2 3`. The number of features
 must match the input projection. The tool appends the original uncompressed draft schedule
 to the shortened target schedule and drops references to removed KV, index and Engram layers.
