@@ -48,7 +48,3 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
   - **测公开行为，不测内部细节**：只通过公开 API 走真实代码路径；项目内模块尽量不 mock，仅对项目外依赖（网络、沙盒平台、第三方服务）做 mock。
   - **两级结构与中文注释**：按测试类别分 `Test*` 类，类 docstring 说明测试类别；文件顶部 docstring 按两级（一级 `TestClass`、二级 `test_*`）列出覆盖的行为测试；每个 `test_*` 开头加一行中文注释说明所测行为。
   - **精简用例与耗时控制**：只保留核心行为单测，面向内部实现的临时调试用例用完即删、不要提交；统计并打印各项单测耗时（如 `pytest --durations=0`），排查慢测瓶颈并及时优化。
-
-## DeepSeek-V4.1 SFT
-
-[文本和图文入口](examples/v1/config/README.md)共用训练快照与 HF 导出路径。修改行分片保存时，检查同步、异步、单个 rank 写入失败和严格重载，参见 `tests/model/test_deepseek_v41_engram_rows.py`。续训时保留冻结权重的原始来源。
