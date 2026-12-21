@@ -532,6 +532,41 @@ def test_failed_response_releases_only_new_routes(finish):
         reset.assert_called_once_with(history)
 
 
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("field", ["prompt_tokens", "completion_tokens"])
+@pytest.mark.parametrize("value", ["missing", None, -1, True, "1"])
+def test_invalid_r3_counts_preserve_history_before_publish(partial, field, value):
+    worker = _worker(partial=partial)
+    state = _state()
+    history = state.routed_experts = _ObjectRef(np.zeros((1, 2, 2), dtype=np.uint16))
+    routes = np.zeros((2, 2, 2), dtype=np.uint16)
+    current = _ObjectRef(routes) if partial else routes
+    worker._decode_routed_experts.return_value = current
+    body = _response(2, [3], finish="stop").json()
+    meta = body["meta_info"]
+    if value == "missing":
+        del meta[field]
+    else:
+        meta[field] = value
+    if not partial and value != "missing":
+        del meta["output_token_logprobs"]
+        state.sample_params.return_logprob = False
+    with (
+        patch("xtuner.v1.rl.rollout.worker.ray.ObjectRef", _ObjectRef),
+        patch("xtuner.v1.rl.rollout.worker.ray.put") as put,
+        patch("xtuner.v1.rl.rollout.worker.free_object_refs") as free,
+    ):
+        result = asyncio.run(worker._safe_handle_response(state, httpx.Response(200, json=body)))
+        assert result.status == Status.FAILED and field in result.error_msg
+        assert result.routed_experts is history
+        worker._decode_routed_experts.assert_awaited_once_with("store-key")
+        put.assert_not_called()
+        if partial:
+            free.assert_called_once_with([current])
+        else:
+            free.assert_not_called()
+
+
 def test_nonpartial_invalid_suffix_fails_only_the_sample():
     async def run():
         worker = _worker(partial=False)

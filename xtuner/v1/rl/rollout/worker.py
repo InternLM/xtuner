@@ -1405,6 +1405,22 @@ class RolloutWorker(SingleAcceleratorWorker):
                     rollout_state.error_msg = "Missing finish_reason in response meta_info"
                     return rollout_state
                 returned_response = response.get("text", "")
+                if should_return_routed_experts:
+                    if "routed_experts" not in meta_info:
+                        raise ValueError("missing routed_experts in meta_info")
+                    routed_experts = meta_info["routed_experts"]
+                    if routed_experts is not None:
+                        routed_experts = await self._decode_routed_experts(routed_experts)
+
+                    # Validate before publishing a training ref. Other backends may already return one.
+                    is_ref = isinstance(routed_experts, ray.ObjectRef)
+                    pending_ref = routed_experts if is_ref else None
+                    # Claim the one-shot key, but validate counts before slicing tokens or publishing a training ref.
+                    for field in ("prompt_tokens", "completion_tokens"):
+                        count = meta_info.get(field)
+                        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                            raise ValueError(f"Expected a non-negative integer for {field}, got {count!r}")
+
                 # 获取response_ids && respoonse_ids
                 if (
                     "output_token_logprobs" in response["meta_info"]
@@ -1417,15 +1433,6 @@ class RolloutWorker(SingleAcceleratorWorker):
                     response_ids = response["output_ids"][-num_return_tokens:] if num_return_tokens > 0 else []
                 rollout_status = update_status_from_finish_reason(finish_reason)
                 if should_return_routed_experts:
-                    if "routed_experts" not in meta_info:
-                        raise ValueError("missing routed_experts in meta_info")
-                    routed_experts = meta_info["routed_experts"]
-                    if routed_experts is not None:
-                        routed_experts = await self._decode_routed_experts(routed_experts)
-
-                    # Validate before publishing a training ref. Other backends may already return one.
-                    is_ref = isinstance(routed_experts, ray.ObjectRef)
-                    pending_ref = routed_experts if is_ref else None
                     interrupted = rollout_status == Status.ABORTED or self.receive_abort_request.is_set()
                     if interrupted:
                         if len(response_ids) != meta_info["completion_tokens"]:
