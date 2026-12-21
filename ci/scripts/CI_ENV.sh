@@ -61,3 +61,4 @@ if [[ -n "${LAGENT:-}" ]]; then
     export PYTHONPATH=${LAGENT}:$PYTHONPATH
 fi
 export PYTHONPATH=${LM_DEPLOY}:$PYTHONPATH
+export PYTHONPATH="$PWD/plugins:${PYTHONPATH:-}"
