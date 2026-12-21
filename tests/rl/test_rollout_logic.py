@@ -826,6 +826,42 @@ class TestSessionRouter(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(await router.get_worker(7), actor_1)
 
+    async def test_round_robin_interleaves_across_hosts(self):
+        # 行为:多机多卡入口按 host 交错轮询,避免会话数少于总卡数时集中在单台机器。
+        actors = [object() for _ in range(4)]
+        engines = tuple(
+            RolloutEngine(
+                engine_ranks=(rank,),
+                dist_init_addr=f"addr{rank}",
+                server_processes=(
+                    RolloutServerProcess(
+                        worker_rank=rank,
+                        placement_group_bundle_idxs=(rank,),
+                        weight_update_ranks=(rank,),
+                    ),
+                ),
+            )
+            for rank in range(4)
+        )
+        registry = RolloutWorkerRegistry(rollout_topology=RolloutTopology(engines=engines))
+        _register_started_servers(
+            registry,
+            (
+                (0, actors[0], "http://10.0.0.1:8000", "http://10.0.0.1:9000"),
+                (1, actors[1], "http://10.0.0.1:8001", "http://10.0.0.1:9001"),
+                (2, actors[2], "http://10.0.0.2:8000", "http://10.0.0.2:9000"),
+                (3, actors[3], "http://10.0.0.2:8001", "http://10.0.0.2:9001"),
+            ),
+        )
+        router = SessionRouter(registry, max_idle_seconds=None)
+
+        first = await router.get_worker(101)
+        second = await router.get_worker(102)
+        third = await router.get_worker(103)
+        fourth = await router.get_worker(104)
+
+        self.assertEqual([first, second, third, fourth], [actors[0], actors[2], actors[1], actors[3]])
+
 
 class TestSGLangWorker(unittest.TestCase):
     def test_pause_generation_sets_abort_flag_before_server_pause(self):
