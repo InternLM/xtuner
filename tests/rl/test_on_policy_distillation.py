@@ -28,6 +28,10 @@ Coverage map (one level per TestClass, one level per test):
   - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
   - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
   - test_disk_teacher_is_dropped_when_compute_fails
+- TestDeviceMeshReuse: cached DeviceMesh reuse across repeated FSDP rebuilds
+  and distributed re-initialization.
+  - test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit
+  - test_repeated_cross_shape_fsdp_rebuilds_keep_dtensor_mesh_groups_valid
 - TestTeacherOutputRegroupAndScatter: sample regrouping, dynamic padding,
   SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
@@ -66,6 +70,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import torch
+import torch.distributed as dist
+from torch.distributed.fsdp import fully_shard
 
 from recipe.on_policy_distillation.build_teacher_server_commands import (
     build_teacher_launch_server_commands,
@@ -102,6 +108,8 @@ from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
 from xtuner.v1.rl.trainer import role_worker as role_worker_module
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
+from xtuner.v1.utils.dist_utils import get_device_mesh
+from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 
 def _make_loss_config(**kwargs: Any) -> DistillationLossConfig:
@@ -694,6 +702,53 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
 
         self.assertIsNone(manager._teachers[0])
         empty_cache.assert_called_once_with()
+
+
+class TestDeviceMeshReuse(unittest.TestCase):
+    """进程级 DeviceMesh 按拓扑缓存复用与异尺寸模型跨步重建行为。"""
+
+    def setUp(self) -> None:
+        if dist.is_initialized():
+            self.skipTest("Requires isolated single-rank gloo process group")
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+    def tearDown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit(self) -> None:
+        # 行为:相同拓扑重复调用 get_device_mesh 复用同一通信组,分布式重启后自动刷新缓存。
+        mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        self.assertIs(mesh_1, mesh_2)
+        self.assertIs(mesh_1.get_group(0), mesh_2.get_group(0))
+
+        dist.destroy_process_group()
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+        mesh_3 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        self.assertIsNot(mesh_1, mesh_3)
+        self.assertIsNotNone(mesh_3.get_group(0))
+
+    def test_repeated_cross_shape_fsdp_rebuilds_keep_dtensor_mesh_groups_valid(self) -> None:
+        # 行为:异尺寸模型跨步反复 FSDP 重建时复用同一 DeviceMesh,DTensor 通信组解析不报错。
+        student = torch.nn.Linear(4, 4)
+        student_mesh = get_device_mesh("cpu", (1,), mesh_dim_names=("default.fsdp",))
+        fully_shard(student, mesh=student_mesh)
+        student_layout = RuntimeLayout.from_dtensor(student.weight)
+        self.assertEqual(len(student_layout.ordered_shards), 1)
+
+        teacher_1 = torch.nn.Linear(8, 8)
+        teacher_mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))["default.fsdp"]
+        fully_shard(teacher_1, mesh=teacher_mesh_1)
+        layout_1 = RuntimeLayout.from_dtensor(teacher_1.weight)
+        del teacher_1
+
+        teacher_2 = torch.nn.Linear(8, 8)
+        teacher_mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))["default.fsdp"]
+        fully_shard(teacher_2, mesh=teacher_mesh_2)
+        layout_2 = RuntimeLayout.from_dtensor(teacher_2.weight)
+        self.assertIs(layout_1.ordered_shards[0].group, layout_2.ordered_shards[0].group)
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):

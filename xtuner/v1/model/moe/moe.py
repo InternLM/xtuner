@@ -12,7 +12,7 @@ from cyclopts import Parameter
 from pydantic import ConfigDict, model_validator
 from torch import nn
 from torch.distributed._functional_collectives import all_reduce
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     MixedPrecisionPolicy,
@@ -86,6 +86,7 @@ from xtuner.v1.utils import (
     log_rank0,
 )
 from xtuner.v1.utils.activation_offload import async_save_on_cpu
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.router_offload import async_offload_to_cpu
 
 
@@ -239,7 +240,7 @@ class MoE(BaseModel):
             if expert_tp_size > 1:
                 # 中文注释：即使不开 EP，也保留 size=1 的 expert ownership 维度，
                 # 这样 routed experts 和 expert TP 仍然使用同一套 mesh 语义。
-                _init_mesh = init_device_mesh(
+                _init_mesh = get_device_mesh(
                     DEVICE,
                     (fsdp_size, ep_size, expert_tp_size),
                     mesh_dim_names=(
@@ -254,7 +255,7 @@ class MoE(BaseModel):
                 # LoadSpec records both placements so HF plans can load and reconstruct the layout.
                 self.ep_tp_mesh = _init_mesh[f"{self.config.mesh_prefix}.ep", f"{self.config.mesh_prefix}.etp"]
             else:
-                _init_mesh = init_device_mesh(
+                _init_mesh = get_device_mesh(
                     DEVICE,
                     (fsdp_size, ep_size),
                     mesh_dim_names=(f"{self.config.mesh_prefix}.dp", f"{self.config.mesh_prefix}.ep"),
@@ -1631,7 +1632,7 @@ class MoE(BaseModel):
 
         if self.fsdp_config.hsdp_sharding_size is None:
             if expert_tp_size > 1:
-                model_mesh = init_device_mesh(
+                model_mesh = get_device_mesh(
                     device,
                     (experts_fsdp_size, self.fsdp_config.ep_size, expert_tp_size),
                     mesh_dim_names=(
@@ -1641,7 +1642,7 @@ class MoE(BaseModel):
                     ),
                 )
             else:
-                model_mesh = init_device_mesh(
+                model_mesh = get_device_mesh(
                     device,
                     (experts_fsdp_size, self.fsdp_config.ep_size),
                     mesh_dim_names=(f"{self.config.mesh_prefix}.fsdp", f"{self.config.mesh_prefix}.ep"),
@@ -1695,13 +1696,13 @@ class MoE(BaseModel):
             self.fsdp_mesh = model_mesh[f"{self.config.mesh_prefix}.fsdp"]
         else:
             assert self.fsdp_config.ep_size == 1, "Currently, HSDP requires expert parallel size to be 1"
-            ep_mesh = init_device_mesh(device, (world_size, 1), mesh_dim_names=("_", f"{self.config.mesh_prefix}.ep"))[
+            ep_mesh = get_device_mesh(device, (world_size, 1), mesh_dim_names=("_", f"{self.config.mesh_prefix}.ep"))[
                 f"{self.config.mesh_prefix}.ep"
             ]
             if self.ep_mesh is not None:
                 assert self.ep_mesh == ep_mesh, "ep_mesh should be the same as the previous one"
             self.ep_mesh = ep_mesh
-            self.hsdp_mesh = init_device_mesh(
+            self.hsdp_mesh = get_device_mesh(
                 device,
                 (
                     experts_fsdp_size // self.fsdp_config.hsdp_sharding_size,
