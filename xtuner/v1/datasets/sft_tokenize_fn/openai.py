@@ -109,7 +109,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
             if self.chat_template_name == "deepseek-v4.1":
-                _source_hash += f"_deepseek_v41_chat_v3_{self.max_length}"
+                _source_hash += f"_deepseek_v41_chat_v4_{self.max_length}"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (

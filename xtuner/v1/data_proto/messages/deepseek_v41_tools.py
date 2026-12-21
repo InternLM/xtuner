@@ -28,6 +28,8 @@ from collections.abc import Iterator, Mapping
 from itertools import groupby
 from typing import Any
 
+from .literal_tokens import append_literal
+
 
 # Keep whitespace, Unicode and JSON key order identical to the published prompt.
 _TOOL_PROMPT = (
@@ -64,11 +66,15 @@ _TOOL_PROMPT = (
 )
 
 
-def render_tool_schemas(tools: list[dict[str, Any]]) -> str:
+def render_tool_schemas(
+    tools: list[dict[str, Any]], *, literal_spans: list[tuple[int, int]] | None = None, offset: int = 0
+) -> str:
     """Render OpenAI function definitions in the system prompt.
 
     Args:
         tools (list[dict[str, Any]]): Tools in declaration order.
+        literal_spans (list[tuple[int, int]] | None): Collect the ranges of user-provided fields.
+        offset (int): Number of characters preceding the block within the same piece.
 
     Returns:
         str: The protocol instructions and one JSON schema per line.
@@ -80,37 +86,44 @@ def render_tool_schemas(tools: list[dict[str, Any]]) -> str:
         if isinstance(namespace, dict) and namespace.get("description"):
             function["description"] = namespace["description"] + "\n" + (function.get("description") or "")
         schemas.append(json.dumps(function, ensure_ascii=False))
-    return _TOOL_PROMPT.format(schemas="\n".join(schemas))
+    prefix, suffix = _TOOL_PROMPT.split("{schemas}")
+    return append_literal(prefix, "\n".join(schemas), literal_spans, offset) + suffix
 
 
-def render_tool_calls(calls: list[dict[str, Any]]) -> str:
+def render_tool_calls(
+    calls: list[dict[str, Any]], *, literal_spans: list[tuple[int, int]] | None = None, offset: int = 0
+) -> str:
     """Render the assistant's calls, including their leading blank line.
 
     Args:
         calls (list[dict[str, Any]]): OpenAI function calls.
+        literal_spans (list[tuple[int, int]] | None): Collect the ranges of user-provided fields.
+        offset (int): Number of characters preceding the block within the same piece.
 
     Returns:
         str: A V4.1 DSML block or the empty string.
     """
     if not calls:
         return ""
-    lines = ["", "", "<｜DSML｜ calls>"]
+    text = "\n\n<｜DSML｜ calls>"
     for call in calls:
         function = _function(call)
         if "arguments" not in function:
             raise ValueError("A DeepSeek-V4.1 tool call needs function.arguments")
-        lines.append(f'<｜DSML｜ invoke name="{function["name"]}">')
-        parameters = []
-        for name, value in _arguments(function["arguments"]).items():
+        text += '\n<｜DSML｜ invoke name="'
+        text = append_literal(text, function["name"], literal_spans, offset) + '">\n'
+        for i, (name, value) in enumerate(_arguments(function["arguments"]).items()):
+            if i:
+                text += "\n"
+            text += '<｜DSML｜ parameter name="'
+            text = append_literal(text, name, literal_spans, offset)
             is_string = isinstance(value, str)
-            text = value if is_string else json.dumps(value, ensure_ascii=False)
-            parameters.append(
-                f'<｜DSML｜ parameter name="{name}" string="{str(is_string).lower()}">{text}</｜DSML｜ parameter>'
-            )
+            text += f'" string="{str(is_string).lower()}">'
+            value = value if is_string else json.dumps(value, ensure_ascii=False)
+            text = append_literal(text, value, literal_spans, offset) + "</｜DSML｜ parameter>"
         # Even an empty argument list has a line of its own.
-        lines.extend(("\n".join(parameters), "</｜DSML｜ invoke>"))
-    lines.append("</｜DSML｜ calls>")
-    return "\n".join(lines)
+        text += "\n</｜DSML｜ invoke>"
+    return text + "\n</｜DSML｜ calls>"
 
 
 def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -166,6 +179,9 @@ def iter_content_parts(message: Mapping[str, Any]) -> Iterator[str | Mapping[str
     for index, block in enumerate(content):
         if index:
             yield "\n\n"
+        if isinstance(block, str) and message.get("type") == "tool_result":
+            yield block
+            continue
         if not isinstance(block, Mapping):
             raise NotImplementedError(
                 f"DeepSeek-V4.1 chat template renders text and image blocks, got a {type(block).__name__}"
@@ -240,6 +256,18 @@ def _user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     content = message.get("content_blocks", message.get("content", ""))
     if message["role"] == "tool":
         key = _tool_id(message.get("tool_call_id"), message.get("tool_use_id"))
+        # 一条 tool 消息可聚合多次调用的输出。先拆成独立结果，再统一按调用编号排文本和图片。
+        if isinstance(content, list) and any(isinstance(entry, Mapping) and "output" in entry for entry in content):
+            if key is not None and len(content) != 1:
+                raise ValueError("A single tool_call_id cannot identify multiple outputs")
+            results = []
+            for entry in content:
+                if not isinstance(entry, Mapping) or "output" not in entry:
+                    raise ValueError("Each grouped tool result needs an output")
+                entry_id = _tool_id(entry.get("id"), entry.get("tool_call_id"))
+                result_id = _tool_id(entry_id, key)
+                results.append({"type": "tool_result", "tool_use_id": result_id, "content": entry["output"]})
+            return results
         return [{"type": "tool_result", "tool_use_id": key, "content": content}]
     if isinstance(content, str):
         return [{"type": "text", "text": content}]

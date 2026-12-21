@@ -16,7 +16,7 @@ from typing import Tuple
 
 import torch
 from PIL import Image
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
@@ -67,6 +67,11 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         debug (bool): Log slow reads from OSS.
         oss_time_log_thr (int): Seconds after which a read from OSS is logged.
         trim_memory_interval (int): Trim the allocator memory every so many samples with images.
+        min_pixels (int | None): Target area for upscaling small images, subject to both ceilings.
+        max_pixels (int | None): Maximum padded area in pixels per image.
+        max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
+        literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
+            a fast tokenizer. Off by default for compatibility with existing datasets.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -85,10 +90,17 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         oss_time_log_thr: int = 10,
         trim_memory_interval: int = 1,
         oss_loader_cfg: OSSLoaderConfig | None = None,
+        *,
+        min_pixels: int | None = None,
+        max_pixels: int | None = None,
+        max_image_tokens: int | None = None,
+        literal_special_tokens: bool = False,
     ) -> None:
         if max_length is not None and max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
-        self.sizing, self.image_token_id = load_image_sizing(model_path)
+        self.sizing, self.image_token_id = load_image_sizing(
+            model_path, min_pixels=min_pixels, max_pixels=max_pixels, max_image_tokens=max_image_tokens
+        )
         # The placeholder is spelled differently across tokenizer revisions, so its ID comes from the
         # checkpoint; a tokenizer that knows the spelling has to agree with it.
         known_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
@@ -97,6 +109,9 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 f"The tokenizer spells the image placeholder {IMAGE_PLACEHOLDER} as token {known_id}, "
                 f"the checkpoint as {self.image_token_id}"
             )
+        if literal_special_tokens and not hasattr(tokenizer, "backend_tokenizer"):
+            raise ValueError("literal_special_tokens requires a fast tokenizer")
+        self.literal_special_tokens = literal_special_tokens
         self.system_message = system_message
         self.debug = debug
         self.oss_time_log_thr = oss_time_log_thr
@@ -113,9 +128,10 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
         # only thing that invalidates the on-disk length cache.
         _hash_str = (
-            f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_image_tokens}_"
+            f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_pixels}_"
+            f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_model_path:{model_path}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v4"
+            f"system_message:{system_message}_deepseek_v41_chat_v5"
         )
         super().__init__(
             tokenizer,
@@ -232,14 +248,15 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
             messages = [{"role": "system", "content": self.system_message}, *messages]
         chat = DeepseekV41ChatMessages.from_sample(messages, data_item)
-        tokenized = chat.tokenize_with_images(self.tokenizer, self.chat_template, image_spans=spans)
+        tokenized = chat.tokenize_with_images(
+            self.tokenizer, self.chat_template, image_spans=spans, literal_special_tokens=self.literal_special_tokens
+        )
         input_ids, labels, token_types = (
             tokenized["input_ids"],
             tokenized["labels"],
             tokenized["mm_token_type_ids"],
         )
-        # The check by name covers the spelling of the release; the IDs cover every spelling a
-        # tokenizer revision may give the image token.
+        # Only real image blocks may contribute image IDs, regardless of the tokenizer's spelling.
         if input_ids.count(self.image_token_id) != sum(len(ids) for ids, _ in spans):
             raise RuntimeError(
                 f"Text spells the image placeholder; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
@@ -270,12 +287,21 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             layout. The base class declares the field.
         model_path (str): Directory of the checkpoint. Its ``config.json`` carries the image settings
             and the image token ID.
+        min_pixels (int | None): Target area for upscaling small images, subject to both ceilings.
+        max_pixels (int | None): Maximum padded area in pixels per image.
+        max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
+        literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
+            a fast tokenizer. Off by default for compatibility with existing datasets.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
     model_config = ConfigDict(title="DeepSeek-V4.1 VL dataset config for xtuner", extra="forbid")
     chat_template: str = "deepseek-v4.1"
     model_path: str
+    min_pixels: int | None = Field(default=None, gt=0)
+    max_pixels: int | None = Field(default=None, gt=0)
+    max_image_tokens: int | None = Field(default=None, ge=4)
+    literal_special_tokens: bool = False
     oss_loader_cfg: OSSLoaderConfig | None = None
 
     def build(
@@ -285,6 +311,10 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             tokenizer,
             self.model_path,
             anno_name,
+            min_pixels=self.min_pixels,
+            max_pixels=self.max_pixels,
+            max_image_tokens=self.max_image_tokens,
+            literal_special_tokens=self.literal_special_tokens,
             system_message=self.system_message,
             max_length=self.max_length,
             llm_pack_weight=self.llm_pack_weight,

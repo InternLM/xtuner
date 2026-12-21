@@ -38,12 +38,14 @@ class ImageSizing:
         min_pixels (int): Images with fewer pixels are enlarged to about this many.
         max_image_tokens (int): The largest number of tokens one image may take in the text, the
             two delimiters included.
+        max_pixels (int | None): Optional ceiling on the padded canvas, in pixels per image.
     """
 
     patch_size: int = 14
     downsample_ratio: int = 3
     min_pixels: int = 295936
     max_image_tokens: int = 1024
+    max_pixels: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("patch_size", "downsample_ratio", "min_pixels"):
@@ -51,6 +53,8 @@ class ImageSizing:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.max_image_tokens < 4:
             raise ValueError(f"max_image_tokens must be at least 4, got {self.max_image_tokens}")
+        if self.max_pixels is not None and self.max_pixels < self.patch_size**2:
+            raise ValueError(f"max_pixels must fit at least one {self.patch_size} x {self.patch_size} patch")
 
 
 @dataclass(frozen=True)
@@ -84,11 +88,20 @@ class ImageGrid:
         return num_image_tokens(self.n_llm_h, self.n_llm_w)
 
 
-def load_image_sizing(model_path: str | Path) -> Tuple[ImageSizing, int]:
+def load_image_sizing(
+    model_path: str | Path,
+    *,
+    min_pixels: int | None = None,
+    max_pixels: int | None = None,
+    max_image_tokens: int | None = None,
+) -> Tuple[ImageSizing, int]:
     """Read the image settings from a checkpoint's ``config.json``.
 
     Args:
         model_path (str | Path): Directory of a released DeepSeek-V4.1 checkpoint.
+        min_pixels (int | None): Override the checkpoint's upscaling target.
+        max_pixels (int | None): Limit the area after padding to a whole number of patches.
+        max_image_tokens (int | None): Override the per-image language token budget.
 
     Returns:
         Tuple[ImageSizing, int]: The sizing rules, and the ID of the image token every position of an
@@ -104,11 +117,16 @@ def load_image_sizing(model_path: str | Path) -> Tuple[ImageSizing, int]:
             "DeepSeek-V4.1 image preprocessing in XTuner keeps the aspect ratio (max_wh_ratio=None); "
             f"the checkpoint sets max_wh_ratio={vision['max_wh_ratio']!r}"
         )
+    if min_pixels is not None and max_pixels is not None and min_pixels > max_pixels:
+        raise ValueError("min_pixels must not exceed max_pixels")
+    if min_pixels is None:
+        min_pixels = vision["min_pixels"] if max_pixels is None else min(vision["min_pixels"], max_pixels)
     sizing = ImageSizing(
         patch_size=vision["patch_size"],
         downsample_ratio=vision["downsample_ratio"],
-        min_pixels=vision["min_pixels"],
-        max_image_tokens=vision["max_image_tokens"],
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        max_image_tokens=vision["max_image_tokens"] if max_image_tokens is None else max_image_tokens,
     )
     return sizing, raw["image_token_id"]
 
@@ -149,7 +167,14 @@ def plan_image_grid(width: int, height: int, sizing: ImageSizing = ImageSizing()
     n_llm_h, n_llm_w = llm_grid(best_height // patch, best_width // patch, sizing.downsample_ratio)
     if num_image_tokens(n_llm_h, n_llm_w) > sizing.max_image_tokens:
         best_height, best_width = _solve_resize_ratio(height, width, sizing)
-        n_llm_h, n_llm_w = llm_grid(best_height // patch, best_width // patch, sizing.downsample_ratio)
+    if sizing.max_pixels is not None and best_height * best_width > sizing.max_pixels:
+        # 按补齐后的画布限制 ViT patch 数。两个方向都只缩小，保留至少一行和一列。
+        limit = sizing.max_pixels // patch**2
+        rows = math.isqrt(limit * best_height // best_width)
+        cols = math.isqrt(limit * best_width // best_height)
+        best_height = min(limit, max(1, rows)) * patch
+        best_width = min(limit, max(1, cols)) * patch
+    n_llm_h, n_llm_w = llm_grid(best_height // patch, best_width // patch, sizing.downsample_ratio)
     if min(best_height, best_width) <= 0 or num_image_tokens(n_llm_h, n_llm_w) > sizing.max_image_tokens:
         raise ValueError(f"A {width} x {height} image does not fit in {sizing.max_image_tokens} image tokens")
     return ImageGrid(
