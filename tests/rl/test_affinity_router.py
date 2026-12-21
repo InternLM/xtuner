@@ -9,9 +9,11 @@ Bad Tests:
 - 不 mock router 的 HTTP 处理路径。
 """
 
+import asyncio
 import json
 import unittest
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -23,10 +25,16 @@ class _Backend:
         self.name = name
         self.calls: list[dict] = []
         self.status = 200
+        self.started: asyncio.Event | None = None
+        self.release: asyncio.Event | None = None
 
     async def handle(self, request: web.Request) -> web.Response:
         body = await request.read()
         self.calls.append({"method": request.method, "path": request.path, "body": body})
+        if self.started is not None:
+            self.started.set()
+        if self.release is not None:
+            await self.release.wait()
         if self.status != 200:
             return web.json_response({"error": {"code": "backend_error"}}, status=self.status)
         return web.json_response({"backend": self.name, "path": request.path})
@@ -52,14 +60,28 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
             await server.close()
 
     async def _post(self, session_id: str | None, *, path: str = "/v1/chat/completions"):
-        import aiohttp
-
         payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
         if session_id is not None:
             payload["session_id"] = session_id
         async with aiohttp.ClientSession() as client:
             async with client.post(f"{self.router.url}{path}", json=payload) as response:
                 return response.status, await response.json()
+
+    async def _start_host_servers(self, hosts: tuple[str, ...], slots_per_host: int = 2):
+        backends: list[_Backend] = []
+        servers: list[TestServer] = []
+        urls: list[str] = []
+        for host in hosts:
+            for slot in range(slots_per_host):
+                backend = _Backend(f"{host}:{slot}")
+                app = web.Application()
+                app.router.add_route("*", "/{path:.*}", backend.handle)
+                server = TestServer(app, host="127.0.0.1")
+                await server.start_server()
+                backends.append(backend)
+                servers.append(server)
+                urls.append(f"http://{host}:{server.port}")
+        return backends, servers, urls
 
     async def test_session_stays_on_one_backend_across_requests(self):
         _, first = await self._post("session-0")
@@ -134,38 +156,71 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["path"], "/v1/models")
 
     async def test_retired_sessions_rotate_backends_instead_of_reusing_first(self):
+        # 行为: 会话 retire 后新会话应轮转到其他后端,且中间无 session 的 /v1/models 探测不应推进轮转序号。
         _, first = await self._post("session-0")
         self.router.retire_sessions(["session-0"])
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"{self.router.url}/v1/models") as response:
+                self.assertEqual(response.status, 200)
         _, second = await self._post("session-1")
 
         self.assertNotEqual(first["backend"], second["backend"])
 
-    async def test_new_sessions_spread_across_hosts_before_packing_one_host(self):
-        # 行为:多机多卡后端(每机 2 个入口)下,并发会话数小于总后端数时,
-        # 应优先跨 host 均摊,而不是按 IP 字典序先填满单台机器饿死末尾节点。
-        hosts = ("127.0.0.1", "127.0.0.2", "127.0.0.10")
-        extra_servers: list[TestServer] = []
-        urls: list[str] = []
+    async def test_new_sessions_spread_and_alternate_across_hosts(self):
+        # 行为: 多机多卡后端下,并发新会话优先跨 host 均摊;逐个 retire 的串行会话也应跨 host 交替而非堆满单机。
+        hosts = ("127.0.0.1", "localhost")
+        _, extra_servers, urls = await self._start_host_servers(hosts)
         try:
-            for host in hosts:
-                for slot in range(2):
-                    backend = _Backend(f"{host}:{slot}")
-                    app = web.Application()
-                    app.router.add_route("*", "/{path:.*}", backend.handle)
-                    server = TestServer(app, host=host)
-                    await server.start_server()
-                    extra_servers.append(server)
-                    urls.append(str(server.make_url("")).rstrip("/"))
-
             self.router.replace_backends(urls)
-            chosen_hosts = []
+            concurrent_hosts = []
             for idx in range(len(hosts)):
                 status, payload = await self._post(f"spread-{idx}")
                 self.assertEqual(status, 200)
-                chosen_hosts.append(payload["backend"].rsplit(":", 1)[0])
+                concurrent_hosts.append(payload["backend"].rsplit(":", 1)[0])
+            self.assertEqual(set(concurrent_hosts), set(hosts))
 
-            self.assertEqual(set(chosen_hosts), set(hosts))
+            self.router.retire_sessions([f"spread-{idx}" for idx in range(len(hosts))])
+            seq_backends = []
+            seq_hosts = []
+            for idx in range(len(urls)):
+                status, payload = await self._post(f"seq-{idx}")
+                self.assertEqual(status, 200)
+                self.router.retire_sessions([f"seq-{idx}"])
+                seq_backends.append(payload["backend"])
+                seq_hosts.append(payload["backend"].rsplit(":", 1)[0])
+            self.assertEqual(set(seq_backends), {f"{h}:{s}" for h in hosts for s in range(2)})
+            self.assertTrue(all(seq_hosts[i] != seq_hosts[i + 1] for i in range(len(seq_hosts) - 1)))
         finally:
+            for server in extra_servers:
+                await server.close()
+
+    async def test_active_in_flight_host_loses_to_dormant_bound_host(self):
+        # 行为: 空闲后端跨 host 选址时,存在真实 in-flight 请求的机器应让位于仅有休眠绑定会话的机器。
+        hosts = ("127.0.0.1", "localhost")
+        backends, extra_servers, urls = await self._start_host_servers(hosts)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        for backend in backends[2:]:
+            backend.started = started
+            backend.release = release
+        inflight_task: asyncio.Task | None = None
+        try:
+            self.router.replace_backends([urls[0]])
+            for idx in range(2):
+                status, _ = await self._post(f"dormant-{idx}")
+                self.assertEqual(status, 200)
+
+            self.router.replace_backends(urls)
+            inflight_task = asyncio.create_task(self._post("active-b"))
+            await asyncio.wait_for(started.wait(), timeout=5)
+
+            status, payload = await self._post("prefer-idle-host")
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["backend"], "127.0.0.1:1")
+        finally:
+            release.set()
+            if inflight_task is not None:
+                await inflight_task
             for server in extra_servers:
                 await server.close()
 

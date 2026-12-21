@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 
 DEFAULT_SESSION_HTTP_MAX_BODY_BYTES = 16 * 1024**2
+
+
+def backend_host(url: str | None) -> str:
+    if not url:
+        return ""
+    try:
+        return urlsplit(url if "://" in url else f"//{url}").hostname or url
+    except ValueError:
+        return url
 
 
 def validate_client_max_size(value: int) -> int:
