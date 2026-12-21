@@ -108,8 +108,7 @@ class SessionRouter:
         # OrderedDict: key=session_id -> value=(worker_rank, last_used_ts)
         self._map: OrderedDict[int, tuple[int, float]] = OrderedDict()
 
-        self._select_seq = 0
-        self._last_selected_seq: dict[int, int] = {}
+        self._served_this_round: set[int] = set()
         self._lock = asyncio.Lock()
         self.logger = get_logger()
 
@@ -139,12 +138,11 @@ class SessionRouter:
         if not candidates:
             return -1, None
         spread = _interleave_by_host(candidates)
-        worker = min(
-            enumerate(spread),
-            key=lambda pair: (self._last_selected_seq.get(pair[1].rank, 0), pair[0]),
-        )[1]
-        self._select_seq += 1
-        self._last_selected_seq[worker.rank] = self._select_seq
+        worker = next((w for w in spread if w.rank not in self._served_this_round), None)
+        if worker is None:
+            self._served_this_round.clear()
+            worker = spread[0]
+        self._served_this_round.add(worker.rank)
         return worker.rank, worker.actor
 
     async def get_worker(self, session_id: int) -> Optional[Any]:

@@ -214,7 +214,7 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
             inflight_task = asyncio.create_task(self._post("active-b"))
             await asyncio.wait_for(started.wait(), timeout=5)
 
-            status, payload = await self._post("prefer-idle-host")
+            status, payload = await asyncio.wait_for(self._post("prefer-idle-host"), timeout=5)
             self.assertEqual(status, 200)
             self.assertEqual(payload["backend"], "127.0.0.1:1")
         finally:
@@ -222,6 +222,29 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
             if inflight_task is not None:
                 await inflight_task
             for server in extra_servers:
+                await server.close()
+
+    async def test_host_load_normalizes_by_active_backend_count(self):
+        # 行为: 节点活跃卡数不同(2+3)时按每卡平均负载归一化;降级摘卡退回 2+2 后分母同步更新。
+        _, servers_a, urls_a = await self._start_host_servers(("127.0.0.1",), slots_per_host=2)
+        _, servers_b, urls_b = await self._start_host_servers(("localhost",), slots_per_host=3)
+        try:
+            self.router.replace_backends(urls_a + urls_b)
+            # 两机各绑 1 条后: 127.0.0.1 为 1/2=0.5, localhost 为 1/3≈0.33,第 3 条应落到 localhost。
+            for idx in range(2):
+                status, _ = await self._post(f"norm-init-{idx}")
+                self.assertEqual(status, 200)
+            status, third = await self._post("norm-third")
+            self.assertEqual(status, 200)
+            self.assertEqual(third["backend"].rsplit(":", 1)[0], "localhost")
+
+            # 退回 2+2 后,localhost 已有 2/2=1.0 而 127.0.0.1 为 1/2=0.5,新会话应回到 127.0.0.1。
+            self.router.set_backend(urls_b[2], False)
+            status, fourth = await self._post("norm-fourth")
+            self.assertEqual(status, 200)
+            self.assertEqual(fourth["backend"].rsplit(":", 1)[0], "127.0.0.1")
+        finally:
+            for server in servers_a + servers_b:
                 await server.close()
 
 
