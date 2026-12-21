@@ -826,6 +826,75 @@ class TestSessionRouter(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(await router.get_worker(7), actor_1)
 
+    def _build_two_host_registry(self):
+        actors = [object() for _ in range(4)]
+        engines = tuple(
+            RolloutEngine(
+                engine_ranks=(rank,),
+                dist_init_addr=f"addr{rank}",
+                server_processes=(
+                    RolloutServerProcess(
+                        worker_rank=rank,
+                        placement_group_bundle_idxs=(rank,),
+                        weight_update_ranks=(rank,),
+                    ),
+                ),
+            )
+            for rank in range(4)
+        )
+        registry = RolloutWorkerRegistry(rollout_topology=RolloutTopology(engines=engines))
+        _register_started_servers(
+            registry,
+            (
+                (0, actors[0], "http://10.0.0.1:8000", "http://10.0.0.1:9000"),
+                (1, actors[1], "http://10.0.0.1:8001", "http://10.0.0.1:9001"),
+                (2, actors[2], "http://10.0.0.2:8000", "http://10.0.0.2:9000"),
+                (3, actors[3], "http://10.0.0.2:8001", "http://10.0.0.2:9001"),
+            ),
+        )
+        return registry, actors
+
+    async def test_round_robin_interleaves_across_hosts(self):
+        # 行为:多机多卡入口按 host 交错轮询,避免会话数少于总卡数时集中在单台机器。
+        registry, actors = self._build_two_host_registry()
+        router = SessionRouter(registry, max_idle_seconds=None)
+
+        chosen = [await router.get_worker(101 + idx) for idx in range(4)]
+        self.assertEqual(chosen, [actors[0], actors[2], actors[1], actors[3]])
+
+    async def test_round_robin_does_not_starve_rank_across_worker_churn(self):
+        # 行为: worker 或整机异常摘除又恢复时,既不跳过饿死活跃 rank,也能在恢复后重新按 host 交错。
+        registry, actors = self._build_two_host_registry()
+        router = SessionRouter(registry, max_idle_seconds=None)
+
+        first = await router.get_worker(201)
+        registry.mark_unhealthy_ranks({1})
+        second = await router.get_worker(202)
+        inactive_groups = registry.get_target_state_worker_groups(WorkerLifecycleState.INACTIVE)
+        registry.set_groups_state(
+            groups=inactive_groups,
+            target_state=WorkerLifecycleState.ACTIVE,
+            source_state=WorkerLifecycleState.INACTIVE,
+        )
+        third = await router.get_worker(203)
+        fourth = await router.get_worker(204)
+        self.assertEqual({first, second, third, fourth}, set(actors))
+
+        # 整机 B 暂不可用两轮后再恢复,完成当前轮后应重新恢复 ABAB 跨 host 交错而非锁死 BBAA。
+        registry.mark_unhealthy_ranks({2, 3})
+        outage_picks = [await router.get_worker(301), await router.get_worker(302)]
+        self.assertEqual(outage_picks, [actors[0], actors[1]])
+        inactive_groups = registry.get_target_state_worker_groups(WorkerLifecycleState.INACTIVE)
+        registry.set_groups_state(
+            groups=inactive_groups,
+            target_state=WorkerLifecycleState.ACTIVE,
+            source_state=WorkerLifecycleState.INACTIVE,
+        )
+        recovery_tail = [await router.get_worker(303), await router.get_worker(304)]
+        self.assertEqual(recovery_tail, [actors[2], actors[3]])
+        next_two_rounds = [await router.get_worker(401 + idx) for idx in range(8)]
+        self.assertEqual(next_two_rounds, [actors[0], actors[2], actors[1], actors[3]] * 2)
+
 
 class TestSGLangWorker(unittest.TestCase):
     def test_pause_generation_sets_abort_flag_before_server_pause(self):

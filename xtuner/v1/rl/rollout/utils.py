@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
@@ -12,9 +13,11 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.utils import free_object_refs
 from xtuner.v1.utils import get_logger
 
+from .session_routing import backend_host
+
 
 if TYPE_CHECKING:
-    from .worker_registry import RolloutWorkerRegistry
+    from .worker_registry import RolloutWorkerRegistry, WorkerSnapshot
 
 logger = get_logger()
 
@@ -75,6 +78,22 @@ def routed_expert_row_count(token_count: int) -> int:
     return max(token_count - 1, 0)
 
 
+def _interleave_by_host(candidates: Sequence["WorkerSnapshot"]) -> list["WorkerSnapshot"]:
+    if not candidates:
+        return []
+    by_host: OrderedDict[str, list["WorkerSnapshot"]] = OrderedDict()
+    for worker in candidates:
+        host = backend_host(worker.session_url or worker.url)
+        by_host.setdefault(host, []).append(worker)
+    spread: list["WorkerSnapshot"] = []
+    max_per_host = max(len(workers) for workers in by_host.values())
+    for idx in range(max_per_host):
+        for workers in by_host.values():
+            if idx < len(workers):
+                spread.append(workers[idx])
+    return spread
+
+
 class SessionRouter:
     def __init__(
         self,
@@ -89,7 +108,7 @@ class SessionRouter:
         # OrderedDict: key=session_id -> value=(worker_rank, last_used_ts)
         self._map: OrderedDict[int, tuple[int, float]] = OrderedDict()
 
-        self._round_robin_cursor = 0
+        self._served_this_round: set[int] = set()
         self._lock = asyncio.Lock()
         self.logger = get_logger()
 
@@ -118,8 +137,12 @@ class SessionRouter:
         candidates = self._registry.active_entrypoints()
         if not candidates:
             return -1, None
-        worker = candidates[self._round_robin_cursor % len(candidates)]
-        self._round_robin_cursor += 1
+        spread = _interleave_by_host(candidates)
+        worker = next((w for w in spread if w.rank not in self._served_this_round), None)
+        if worker is None:
+            self._served_this_round.clear()
+            worker = spread[0]
+        self._served_this_round.add(worker.rank)
         return worker.rank, worker.actor
 
     async def get_worker(self, session_id: int) -> Optional[Any]:

@@ -23,6 +23,7 @@ from xtuner.v1.utils import get_logger
 
 from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    backend_host,
     bind_session_id,
     split_session_path,
     validate_client_max_size,
@@ -74,6 +75,10 @@ class SessionAffinityRouter:
         self.retired: set[str] = set()
         self.in_flight: Counter[str] = Counter()
         self.assigned: Counter[str] = Counter()
+        self._backend_hosts: dict[str, str] = {}
+        self._assign_seq = 0
+        self._last_assigned_seq: dict[str, int] = {}
+        self._last_host_assigned_seq: dict[str, int] = {}
         self.max_sessions = max_sessions
         self.client: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
@@ -94,6 +99,10 @@ class SessionAffinityRouter:
 
         async def update() -> None:
             self.backends = {url.rstrip("/") for url in urls}
+            self._backend_hosts = {url: backend_host(url) for url in self.backends}
+            active_hosts = set(self._backend_hosts.values())
+            self._last_assigned_seq = {k: v for k, v in self._last_assigned_seq.items() if k in self.backends}
+            self._last_host_assigned_seq = {k: v for k, v in self._last_host_assigned_seq.items() if k in active_hosts}
 
         self._call(update())
 
@@ -103,10 +112,13 @@ class SessionAffinityRouter:
 
         async def update() -> None:
             if url:
+                normalized = url.rstrip("/")
                 if active:
-                    self.backends.add(url.rstrip("/"))
+                    self.backends.add(normalized)
+                    self._backend_hosts[normalized] = backend_host(normalized)
                 else:
-                    self.backends.discard(url.rstrip("/"))
+                    self.backends.discard(normalized)
+                    self._backend_hosts.pop(normalized, None)
 
         self._call(update())
 
@@ -141,6 +153,28 @@ class SessionAffinityRouter:
     def _call(self, coroutine: Coroutine) -> Any:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout=60)
 
+    def _select_backend(self) -> str:
+        host_counts: Counter[str] = Counter()
+        host_in_flight: Counter[str] = Counter()
+        host_assigned: Counter[str] = Counter()
+        for backend in self.backends:
+            host = self._backend_hosts[backend]
+            host_counts[host] += 1
+            host_in_flight[host] += self.in_flight[backend]
+            host_assigned[host] += self.assigned[backend]
+        return min(
+            self.backends,
+            key=lambda item: (
+                self.in_flight[item],
+                self.assigned[item],
+                host_in_flight[self._backend_hosts[item]] / host_counts[self._backend_hosts[item]],
+                host_assigned[self._backend_hosts[item]] / host_counts[self._backend_hosts[item]],
+                self._last_host_assigned_seq.get(self._backend_hosts[item], 0),
+                self._last_assigned_seq.get(item, 0),
+                item,
+            ),
+        )
+
     def _acquire(self, session_id: str | None) -> str:
         if session_id in self.retired:
             raise web.HTTPGone(text='{"error":{"code":"session_retired"}}', content_type="application/json")
@@ -158,8 +192,11 @@ class SessionAffinityRouter:
                 raise web.HTTPServiceUnavailable(
                     text='{"error":{"code":"session_capacity_exhausted"}}', content_type="application/json"
                 )
-            url = min(self.backends, key=lambda item: (self.in_flight[item], self.assigned[item], item))
+            url = self._select_backend()
             if session_id is not None:
+                self._assign_seq += 1
+                self._last_assigned_seq[url] = self._assign_seq
+                self._last_host_assigned_seq[self._backend_hosts[url]] = self._assign_seq
                 self.bindings[session_id] = url
                 self.assigned[url] += 1
                 self.logger.info(f"Session affinity assigned session={session_id} backend={url}")
