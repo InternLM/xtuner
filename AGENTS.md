@@ -46,6 +46,10 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
+## 推理复读
+
+遵守 [推理复读检测与教师审计](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#推理复读检测与教师审计)。仅在训练准入后、打包前处理原始有效区间。保留首词、退出及后续动作。Teacher 统计复用 Top-K，不得根据概率差改写梯度。修改后运行 `pytest tests/rl/test_reasoning_repetition.py tests/rl/test_opd_tool_protocol.py --durations=0`。
+
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。

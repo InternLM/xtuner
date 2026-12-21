@@ -331,6 +331,15 @@ class TrainingController:
         }
         info_dict.update(self.distillation.reward_scalars(prepared["distillation_reward_observations"]))
         info_dict.update(self._tool_protocol_scalars(prepared["rollout_items"]))
+        repetition = [
+            state.extra_fields["reasoning_repetition"]
+            for state in prepared["rollout_items"]
+            if "reasoning_repetition" in state.extra_fields
+        ]
+        if repetition:
+            info_dict["repetition/segments"] = float(len(repetition))
+            for key in ("skipped_segments", "runs", "candidate_tokens", "masked_tokens"):
+                info_dict[f"repetition/{key}"] = float(sum(stats[key] for stats in repetition))
         if tool_calls_list:
             tool_calls_t = torch.tensor(tool_calls_list, dtype=torch.float32)
             info_dict["tool_calls/mean"] = tool_calls_t.mean().item()

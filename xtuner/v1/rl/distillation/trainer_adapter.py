@@ -60,6 +60,14 @@ class DistillationTrainerAdapter:
         fields: dict[str, torch.Tensor] = {}
         if self._config.loss_config.tool_protocol_mode != "off":
             fields["tool_protocol"] = self._protocol_rows(state, len(shifted_labels))
+        if self._config.loss_config.repetition_audit_margin is not None:
+            words = torch.zeros((1, len(shifted_labels)), dtype=torch.bool)
+            positions = state.extra_fields.get("reasoning_repetition", {}).get("word_positions", [])
+            if positions:
+                if min(positions) < 1 or max(positions) > len(shifted_labels):
+                    raise ValueError("Repetition target outside the training sequence")
+                words[0, torch.tensor(positions, dtype=torch.long) - 1] = True
+            fields["repetition_words"] = words
         if self._config.rollout_teachers:
             target_start = next(
                 (index for index, label in enumerate(shifted_labels) if label != self._config.loss_config.ignore_idx),
@@ -196,7 +204,7 @@ class DistillationTrainerAdapter:
 
         scalars: dict[str, float] = {}
         for key, values in metric_values.items():
-            if key.startswith("reduced_tool_"):
+            if key.startswith(("reduced_tool_", "reduced_repetition_")):
                 scalars[f"distillation/{key}"] = sum(values)
                 continue
             if "opd" not in key and "distillation" not in key:

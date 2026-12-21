@@ -297,6 +297,18 @@ class DistillationConfig(BaseModel):
 
         self.validate_student_model(trainer_cfg.train_worker_cfg.model_cfg)
 
+        if self.loss_config.repetition_audit_margin is not None:
+            tasks = trainer_cfg.agent_loop_manager_cfg.tasks
+            if not any(
+                getattr(task.agent_loop_config, "mode", "train") == "train"
+                and (policy := task.agent_loop_config.reasoning_repetition) is not None
+                and policy.mode == "audit"
+                for task in (tasks if isinstance(tasks, list) else [tasks])
+            ):
+                raise ValueError(
+                    "Teacher repetition auditing requires a training task with reasoning_repetition audit"
+                )
+
         if not self.loss_config.uses_sampled_token_targets and self.loss_config.tool_protocol_mode == "off":
             return
 

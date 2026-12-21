@@ -29,6 +29,34 @@ TopKDistillationMode = Literal["forward", "reverse", "forward_kl_topk"]
 DistillationLossMode = Literal["k1", "forward", "reverse", "forward_kl_topk"]
 
 
+@torch.no_grad()
+def repetition_audit_metrics(
+    words: torch.Tensor,
+    labels: torch.Tensor,
+    targets: torch.Tensor,
+    student_logprobs: torch.Tensor,
+    teacher_logprobs: torch.Tensor,
+    margin: float,
+) -> dict[str, torch.Tensor]:
+    """Compare probabilities only for observed repeat words present in Teacher Top-K."""
+    if words.shape != labels.shape or targets.shape[:-1] != labels.shape:
+        raise ValueError("Repetition audit positions must align with shifted labels and Top-K targets")
+    matches = targets.eq(labels.unsqueeze(-1))
+    selected = words & matches.sum(dim=-1).eq(1)
+    teacher = teacher_logprobs.masked_fill(~matches, -torch.inf).amax(dim=-1)
+    student = student_logprobs.masked_fill(~matches, -torch.inf).amax(dim=-1)
+    selected = selected & torch.isfinite(teacher) & torch.isfinite(student)
+    preferred = selected & teacher.gt(teacher_logprobs.masked_fill(matches, -torch.inf).amax(dim=-1))
+    gap = teacher.float().exp() - student.float().exp()
+    return {
+        "reduced_repetition_words": words.sum(),
+        "reduced_repetition_in_topk": selected.sum(),
+        "reduced_repetition_top1": preferred.sum(),
+        "reduced_repetition_top1_higher": (preferred & (gap > margin)).sum(),
+        "reduced_repetition_lower": (selected & (gap < -margin)).sum(),
+    }
+
+
 def compute_topk_distillation_kl(
     student_logprobs: torch.Tensor,
     teacher_logprobs: torch.Tensor,
@@ -72,6 +100,7 @@ class DistillationLossConfig(BaseRLLossConfig):
 
     loss_mode: DistillationLossMode = "k1"
     tool_protocol_mode: Literal["off", "audit"] = "off"
+    repetition_audit_margin: float | None = Field(default=None, ge=0, lt=1)
     use_policy_gradient: bool = True
     task_adv_weight: float = Field(default=0.0, ge=0.0)
     distillation_loss_weight: float = Field(default=1.0, ge=0.0)
@@ -81,6 +110,8 @@ class DistillationLossConfig(BaseRLLossConfig):
 
     @model_validator(mode="after")
     def validate_loss_options(self) -> Self:
+        if self.repetition_audit_margin is not None and (self.top_k is None or self.top_k < 2):
+            raise ValueError("Repetition auditing requires top_k >= 2 to detect tied predictions")
         if self.tool_protocol_mode != "off" and (
             self.loss_mode != "reverse" or self.use_policy_gradient or self.task_adv_weight or self.use_kl_loss
         ):
@@ -153,6 +184,7 @@ class DistillationLossConfig(BaseRLLossConfig):
             target_token_ids=data.get("target_token_ids"),
             teacher_indices=data.get("teacher_indices"),
             tool_protocol=data.get("tool_protocol"),
+            repetition_words=data.get("repetition_words"),
         )
         # Rollout teacher targets can be large, so shard them before moving the
         # local slice to the accelerator.
@@ -167,12 +199,15 @@ class DistillationLossKwargs(BaseRLLossKwargs):
     target_token_ids: torch.Tensor | None = None
     teacher_indices: torch.Tensor | None = None
     tool_protocol: torch.Tensor | None = None
+    repetition_words: torch.Tensor | None = None
     distillation_loss_weight: torch.Tensor | None = None
 
     def sp_split(self, sp_mesh: DeviceMesh) -> Self:
         super().sp_split(sp_mesh)
         if self.tool_protocol is not None:
             self.tool_protocol = sp_split(self.tool_protocol, sp_mesh=sp_mesh, split_dim=1, padding_value=-1)
+        if self.repetition_words is not None:
+            self.repetition_words = sp_split(self.repetition_words, sp_mesh=sp_mesh, split_dim=1, padding_value=False)
         if self.teacher_logprobs is not None:
             self.teacher_logprobs = sp_split(
                 self.teacher_logprobs,
@@ -200,6 +235,8 @@ class DistillationLossKwargs(BaseRLLossKwargs):
         super().to(device)
         if self.tool_protocol is not None:
             self.tool_protocol = self.tool_protocol.to(device)
+        if self.repetition_words is not None:
+            self.repetition_words = self.repetition_words.to(device)
         if self.teacher_logprobs is not None:
             self.teacher_logprobs = self.teacher_logprobs.to(device)
         if self.target_token_ids is not None:
@@ -288,11 +325,26 @@ class DistillationLossContext(BaseRLLossContext):
         self,
         logits: torch.Tensor,
         loss_kwargs: DistillationLossKwargs,
+        audit_metrics: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         target_token_ids = cast(torch.Tensor, loss_kwargs.target_token_ids)
         teacher_logprobs = cast(torch.Tensor, loss_kwargs.teacher_logprobs)
         student_topk_logprobs = torch.gather(logits, dim=-1, index=target_token_ids)
         student_topk_logprobs = student_topk_logprobs - torch.logsumexp(logits, dim=-1, keepdim=True)
+        if self.loss_cfg.repetition_audit_margin is not None:
+            if loss_kwargs.repetition_words is None or audit_metrics is None:
+                raise ValueError("Repetition auditing requires aligned repetition_words")
+            labels = loss_kwargs.shifted_labels
+            audit_metrics.update(
+                repetition_audit_metrics(
+                    loss_kwargs.repetition_words & labels.ne(self.loss_cfg.ignore_idx),
+                    labels,
+                    target_token_ids,
+                    student_topk_logprobs,
+                    teacher_logprobs,
+                    self.loss_cfg.repetition_audit_margin,
+                )
+            )
 
         loss_mode = cast(TopKDistillationMode, self.loss_cfg.loss_mode)
 
@@ -364,12 +416,11 @@ class DistillationLossContext(BaseRLLossContext):
                 teacher_logprobs,
             )
         else:
-            (
-                per_token_distillation_loss,
-                student_selected_mass,
-                teacher_selected_mass,
-                overlap_fraction,
-            ) = self._compute_topk_distillation_loss(logits, loss_kwargs)
+            if self.loss_cfg.repetition_audit_margin is None:
+                topk_result = self._compute_topk_distillation_loss(logits, loss_kwargs)
+            else:
+                topk_result = self._compute_topk_distillation_loss(logits, loss_kwargs, audit_metrics=protocol_metrics)
+            per_token_distillation_loss, student_selected_mass, teacher_selected_mass, overlap_fraction = topk_result
             topk_metrics = {
                 "reduced_topk_opd_student_selected_mass_sum": student_selected_mass.detach(),
                 "reduced_topk_opd_teacher_selected_mass_sum": teacher_selected_mass.detach(),
@@ -498,6 +549,15 @@ def finalize_distillation_metrics(
         ]
         if "reduced_tool_audited_tokens" in extra_info_dict:
             distillation_keys.extend(protocol_keys)
+        repetition_keys = (
+            "reduced_repetition_words",
+            "reduced_repetition_in_topk",
+            "reduced_repetition_top1",
+            "reduced_repetition_top1_higher",
+            "reduced_repetition_lower",
+        )
+        if "reduced_repetition_words" in extra_info_dict:
+            distillation_keys.extend(repetition_keys)
         has_opd_metrics = "reduced_opd_reverse_kl_sum" in extra_info_dict
         if has_opd_metrics:
             distillation_keys.extend(
@@ -507,7 +567,7 @@ def finalize_distillation_metrics(
                 ]
             )
         values = reduce_values(tuple(distillation_keys))
-        extra_info_dict.update({key: values[key] for key in protocol_keys if key in values})
+        extra_info_dict.update({key: values[key] for key in protocol_keys + repetition_keys if key in values})
         valid_count = values["reduced_distillation_valid_count"]
         extra_info_dict["reduced_distillation_kl"] = (
             values["reduced_distillation_kl_sum"] / valid_count if valid_count > 0 else 0.0

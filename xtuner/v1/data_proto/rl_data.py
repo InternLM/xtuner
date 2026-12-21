@@ -281,6 +281,7 @@ class RolloutState(BaseModel):
         self.response_ids = []
         self.logprobs = []
         self.teacher_targets = None
+        self.extra_fields.pop("reasoning_repetition", None)
         self.finish_reason = None
         self.response_model_steps = []
         self.reward = None
