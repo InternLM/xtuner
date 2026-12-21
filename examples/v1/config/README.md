@@ -5,6 +5,46 @@ Both [text](sft_deepseek_v41.py) and [vision-language](sft_deepseek_v41_vl.py) t
 `VL_MEDIA_ROOT`. See the [model guide](../../../docs/design/model/deepseek_v41_flash.md)
 for run commands and memory requirements.
 
+## Four-layer DSpark smoke runs
+
+Use the [text launcher](../scripts/sft_deepseek_v41_tiny.sh) or the
+[image-text launcher](../scripts/sft_deepseek_v41_vl_tiny.sh) with the 4+3 checkpoint
+described below. The four backbone layers retain the released width. Provide a training
+environment with `torchrun` and set GPU visibility before launching.
+
+```bash
+export DEEPSEEK_V41_MODEL_PATH=/path/to/crop-4plus3
+export ALPACA_PATH=/path/to/messages.jsonl
+bash examples/v1/scripts/sft_deepseek_v41_tiny.sh
+
+export VL_DATA_PATH=/path/to/image-messages.jsonl
+export VL_MEDIA_ROOT=/path/to/images
+bash examples/v1/scripts/sft_deepseek_v41_vl_tiny.sh
+```
+
+Both scripts run 20 steps on eight GPUs and train only the three DSpark stages.
+They freeze the target model, use SP8 and EP8, and accumulate eight packed rows per
+optimizer step. Each row samples up to 16 anchors with seed 101. The text launcher
+packs up to 4,096 tokens per row and the image-text launcher packs up to 16,384.
+Both examples tokenize JSONL records and pack them at runtime. A frozen-row comparison
+requires its original token IDs, labels, document boundaries, image tensors and row order.
+
+The launchers select Muon with a constant learning rate of `3e-5`, weight decay of
+`0.01` and a 6 GiB optimizer offload budget per rank. They enable FP32 reductions and
+the FP32 language head. Override settings such as `TOTAL_STEP`, `MTP_ANCHOR_SEED`,
+`FP32_REDUCE` and `FP32_LM_HEAD` in the environment. Set `SPARSE_ATTN_BACKEND=torch`
+for a checkpoint whose head count is incompatible with FlashMLA. Set `FREEZE_BACKBONE=0`
+for joint training and budget additional memory for the target model and optimizer.
+
+For two nodes, run the same command on each node with `NNODES=2`, a shared `WORK_DIR`,
+the same reachable `MASTER_ADDR` and `MASTER_PORT`, and `NODE_RANK=0` or `1`. The two
+data-parallel ranks process four rows each. Rank zero copies the configuration and
+scripts to `WORK_DIR`. Each node writes a separate log. Saving is off by default.
+
+`REFERENCE_NUMERICS=1` selects the model's comparison arithmetic and defaults the vision
+tower to SDPA. Deterministic replay across different DP sizes also requires the ordered
+gradient reductions described below. The launchers use the ordinary SFT trainer.
+
 ## Checkpoints
 
 - Set `SNAPSHOT_INTERVAL` to keep a rolling training snapshot. Set `CHECKPOINT_INTERVAL` to
@@ -90,7 +130,7 @@ group. The Markov output projection and confidence projection both use Muon.
 When switching from the older draft grouping, load the model weights and start
 fresh optimizer state. The previous AdamW moments belong to different groups.
 
-Both examples leave DSpark off by default. Set `ENABLE_MTP=1` for a source checkpoint
+Running either Python configuration directly leaves DSpark off by default. Set `ENABLE_MTP=1` for a source checkpoint
 containing the native `mtp.*` stages, a compatible layer schedule and target layer IDs.
 `MTP_NUM_ANCHORS` controls the number of anchor positions per packed row and defaults to 16.
 

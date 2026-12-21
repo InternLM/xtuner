@@ -65,6 +65,8 @@ data, packing settings and total training schedule. A HuggingFace export has no 
 
 import os
 
+import torch
+
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
@@ -139,13 +141,18 @@ if text.freeze_backbone:
     if text.dspark is None:
         raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
     model_cfg.freeze_vision = model_cfg.freeze_projector = True
-if text.dspark is not None and "MTP_NUM_ANCHORS" in os.environ:
-    text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+if text.dspark is not None:
+    if "MTP_NUM_ANCHORS" in os.environ:
+        text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+    if "MTP_ANCHOR_SEED" in os.environ:
+        text.dspark.anchor_seed = int(os.environ["MTP_ANCHOR_SEED"])
+text.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 text.compile_cfg = False
 text.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 text.hc.projection_block_size = text.router_projection_block_size = block
-model_cfg.vision_config.attn_impl = os.environ.get("VISION_ATTN_IMPL", "flash_attention").strip().lower()
+vision_default = "sdpa" if text.reference_numerics else "flash_attention"
+model_cfg.vision_config.attn_impl = os.environ.get("VISION_ATTN_IMPL", vision_default).strip().lower()
 
 dataset_config = [
     {
@@ -154,7 +161,7 @@ dataset_config = [
             anno_path=VL_DATA_PATH,
             class_name="VLMJsonlDataset",
             media_root=VL_MEDIA_ROOT,
-            sample_ratio=1.0,
+            sample_ratio=float(os.environ.get("DATASET_SAMPLE_RATIO", "1.0")),
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
             cache_tag=f"deepseek_v41_vl_{sample_max_length}",
         ),
@@ -187,6 +194,7 @@ if optimizer == "muon":
     # AutoModel settled on.
     optim_cfg = MuonConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.1")),
         clip_grad_mode="all",
         lm_head_lr=lr / (text.hidden_size**0.5),
         split_fused_projections=False,
@@ -199,13 +207,20 @@ if optimizer == "muon":
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.01")),
         foreach=_get_bool_env("ADAMW_FOREACH", False),
         swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
     )
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
-fsdp_cfg = FSDPConfig(cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=False, ep_size=EP_SIZE)
+fsdp_cfg = FSDPConfig(
+    cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
+    torch_compile=False,
+    ep_size=EP_SIZE,
+    reduce_dtype=torch.float32 if _get_bool_env("FP32_REDUCE") else torch.bfloat16,
+    fp32_lm_head=_get_bool_env("FP32_LM_HEAD"),
+)
 
 trainer = TrainerConfig(
     model_cfg=model_cfg,
@@ -230,6 +245,7 @@ trainer = TrainerConfig(
     work_dir=work_dir,
     auto_resume=auto_resume,
     load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
+    profile_memory=_get_bool_env("PROFILE_MEMORY"),
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
     debug_skip_save=skip_save,

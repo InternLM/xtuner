@@ -57,6 +57,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 调整 Muon 续训路径时，核对卸载预算切换、重复加载以及恢复后下一次更新，参见 `tests/optim/test_muon.py`。
 
+修改 4+3 启动示例时，同步核对 `examples/v1/scripts/sft_deepseek_v41{,_vl}_tiny.sh` 和两份 SFT 配置。运行 `tests/model/test_deepseek_v41_mtp_vl.py` 的 `test_tiny_launchers`，检查文本与图文的行宽、冻结范围、锚点种子和双机参数。公开示例动态组批，不能用其训练日志代替冻结批次的数值对照。
+
 验证 DSpark 时分别覆盖文本、带图输入和关闭草稿的加载路径。图像区段只提供上下文，草稿的预测目标应位于同一文档的受监督文本内。回归入口为 `tests/model/test_deepseek_v41_mtp.py` 和 `tests/model/test_deepseek_v41_mtp_vl.py`。
 
 混合精度下主干和 DSpark 层间传递的 `pre_mix` 必须保留 FP32。FSDP 单元可声明 `fsdp_cast_forward_inputs = False` 以保留混合输入类型，参数和梯度仍遵循各自的精度策略。用 `test_bf16_fsdp_preserves_fp32_pre_mix` 核对重计算开关。
