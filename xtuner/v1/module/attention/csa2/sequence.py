@@ -274,8 +274,7 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
 class ShardAlignedRow(NamedTuple):
     """The stretch of the aligned row that one sequence-parallel rank runs on.
 
-    Real tokens stay on their original rank. Ranks holding only padding split
-    the invalid tail so that each has a non-empty stretch to run on.
+    Real tokens stay on their original rank. Ranks with only padding each get a nonempty part of the invalid tail.
     """
 
     maps: AlignedRowMaps

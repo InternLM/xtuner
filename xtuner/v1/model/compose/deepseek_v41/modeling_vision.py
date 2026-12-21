@@ -125,7 +125,7 @@ class DeepseekV41VisionPatchEmbed(nn.Module):
 def _sdpa_per_image(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, cu_seqlens_q: torch.Tensor, **kwargs: object
 ) -> AttnOpOutputs:
-    """Run noncausal SDPA independently on the images of a packed row, without a dense mask."""
+    """Run noncausal SDPA separately for each image in the packed row."""
     lengths = cu_seqlens_q.diff().tolist()
     images = zip(*(t[0].split(lengths, dim=1) for t in (q, k, v)), strict=True)
     outputs = [F.scaled_dot_product_attention(qi, ki, vi).transpose(0, 1) for qi, ki, vi in images]

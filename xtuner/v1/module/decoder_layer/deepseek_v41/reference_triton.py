@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Backward for the reference arithmetic of DeepSeek V4.1's routed activation."""
+"""Reference backward pass for DeepSeek V4.1 routed SwiGLU."""
 
 import torch
 import triton
@@ -37,7 +37,7 @@ def _routed_backward(x, weights, dy, dx, dw, rows, width, bound, ROWS: tl.conste
 def routed_backward(
     x: torch.Tensor, weights: torch.Tensor, grad: torch.Tensor, limit: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Differentiate clamped SwiGLU with one routing probability per contiguous fused row."""
+    """Differentiate clamped SwiGLU with one routing weight per row."""
     rows, width = grad.shape
     if x.shape != (rows, 2 * width) or weights.shape != (rows,):
         raise ValueError("Expected [rows, 2 * width] inputs and one router weight per row")

@@ -233,13 +233,16 @@ class DeepseekV41(MoE):
 
             if config.moe_act_fn_cfg.act_type != "clamped_swiglu_fp32" or config.router_compute_dtype != "float32":
                 raise ValueError("reference_numerics requires clamped_swiglu_fp32 and FP32 routing")
+            # MoEActFnConfig 已校验 clamped_swiglu_fp32 必须提供限幅值。
+            clip_limit = config.moe_act_fn_cfg.clip_limit
+            assert clip_limit is not None
             if config.hc.projection_block_size or config.router_projection_block_size:
                 raise ValueError("reference_numerics uses the aligned row width instead of fixed projection blocks")
             for module in self.modules():
                 if isinstance(module, RMSNorm) and not module.zero_centered:
                     module.rms_norm_fn = reference.rms_norm
                 if isinstance(module, DeepseekV41DecoderLayer):
-                    module.experts.moe_act = partial(reference.swiglu, limit=config.moe_act_fn_cfg.clip_limit)
+                    module.experts.moe_act = partial(reference.swiglu, limit=clip_limit)
                     module.dispatcher.sum_in_expert_order = True
                     # 主干和 DSpark 共享相同的舍入路径。SiLU 的微小差异也可能跨过 BF16 舍入边界。
                     if module.shared_experts is not None:

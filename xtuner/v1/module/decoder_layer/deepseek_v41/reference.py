@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Optional arithmetic for comparing DeepSeek V4.1 training across different SP degrees."""
+"""Reference arithmetic for DeepSeek V4.1 across SP group sizes."""
 
 from functools import lru_cache
 
@@ -10,14 +10,14 @@ from xtuner.v1.ops.act_fn import native_clamped_swiglu_fp32
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: float) -> torch.Tensor:
-    """Keep normalization and the elementwise affine in FP32 until the output cast."""
+    """Keep normalization and scaling in FP32 until the output cast."""
     values = x.float()
     normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + epsilon)
     return (weight.float() * normalized).to(x.dtype)
 
 
 def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
-    """Reduce the input streams before adding the sublayer contribution, with one rounding."""
+    """Sum the input streams and sublayer output before rounding once."""
     mixed = (comb.unsqueeze(-1) * residual.unsqueeze(-2)).sum(dim=2)
     return (post.unsqueeze(-1) * x.unsqueeze(-2) + mixed).to(residual.dtype)
 
@@ -39,7 +39,7 @@ def _compiled_shared():
 
 
 def shared_swiglu(gate: torch.Tensor, up: torch.Tensor, *, limit: float) -> torch.Tensor:
-    """Fuse the FP32 forward and backward expressions on CUDA for the shared experts."""
+    """Fuse shared experts' FP32 forward and backward passes on CUDA."""
     activate = _compiled_shared() if gate.is_cuda else _shared
     return activate(gate, up, limit)
 
@@ -67,7 +67,7 @@ def swiglu(
     limit: float,
     router_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fuse the FP32 activation and router product on CUDA, with a dynamic row count per expert."""
+    """Fuse FP32 activation and routing for variable expert batch sizes."""
     if (
         fused_x.is_cuda
         and fused_x.ndim == 2
