@@ -6,10 +6,14 @@ TestDSparkVisionLanguage:
     test_image_spans_are_not_draft_tokens: Text-only anchor and target selection under dense supervision.
     test_checkpoint_round_trip: Opt-in loading, stage metadata and FP32 vision router biases.
     test_sft_config: SFT options and the fully frozen target in draft-only mode.
+    test_tiny_launchers: Standalone text and VL scripts, configuration, rank-zero backups and per-node logs.
 """
 
 import json
+import os
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -135,3 +139,67 @@ class TestDSparkVisionLanguage:
         monkeypatch.setenv("ENABLE_MTP", "0")
         with pytest.raises(ValueError, match="FREEZE_BACKBONE"):
             Config.fromfile(path)
+
+    @pytest.mark.parametrize("vl", [False, True])
+    @pytest.mark.parametrize("node_rank", [0, 1])
+    def test_tiny_launchers(self, tmp_path: Path, checkpoint: Path, vl: bool, node_rank: int) -> None:
+        # 在只包含对应脚本和配置的目录中启动，只替换外部 torchrun。
+        root = Path(__file__).resolve().parents[2]
+        stem = "sft_deepseek_v41_vl" if vl else "sft_deepseek_v41"
+        checkout = tmp_path / "standalone example"
+        script = checkout / f"examples/v1/scripts/{stem}_tiny.sh"
+        config = checkout / f"examples/v1/config/{stem}.py"
+        for file in (script, config):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes((root / file.relative_to(checkout)).read_bytes())
+        run = tmp_path / "training logs"
+        torchrun = tmp_path / "torchrun"
+        torchrun.write_text(
+            '#!/usr/bin/env bash\necho "training log"\nprintf "%s\\0" "$@" > "$WORK_DIR/args"\nenv -0 > "$WORK_DIR/settings"\n'
+        )
+        torchrun.chmod(0o755)
+        data = str(tmp_path / "samples.jsonl")
+        env = {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "WORK_DIR": str(run),
+            "DEEPSEEK_V41_MODEL_PATH": str(checkpoint),
+            "VL_DATA_PATH" if vl else "ALPACA_PATH": data,
+            "EP_SIZE": "2",
+            # This two-head fixture uses the portable CSA² backend. FlashMLA needs multiples of 64 heads.
+            "SPARSE_ATTN_BACKEND": "torch",
+        }
+        if node_rank:
+            env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", REFERENCE_NUMERICS="1", MTP_ANCHOR_SEED="9")
+        proc = subprocess.run(
+            ["bash", str(script)], cwd=tmp_path, env=env, check=True, timeout=15, capture_output=True, text=True
+        )
+        assert f"WORK_DIR={run}" in proc.stdout
+        args = (run / "args").read_text().split("\0")[:-1]
+        assert args[-3:] == ["xtuner/v1/train/cli/sft.py", "--config", f"examples/v1/config/{stem}.py"]
+        assert args[args.index("--nnodes") + 1] == ("2" if node_rank else "1")
+        assert args[args.index("--node-rank") + 1] == str(node_rank)
+        assert args[args.index("--master-addr") + 1] == ("node0" if node_rank else "127.0.0.1")
+        for file in (script, config):
+            backup = run / file.name
+            if node_rank:
+                assert not backup.exists()
+            else:
+                assert backup.read_bytes() == file.read_bytes()
+        (log,) = run.glob(f"training_log_*_{node_rank}.txt")
+        assert log.read_text().strip() == "training log"
+        settings = dict(s.split("=", 1) for s in (run / "settings").read_text().split("\0") if s)
+        assert settings["PYTHONPATH"] == str(checkout)
+        with patch.dict(os.environ, settings, clear=True):
+            trainer = Config.fromfile(checkout / args[-1])["trainer"]
+        text = trainer.model_cfg.text_config if vl else trainer.model_cfg
+        assert text.freeze_backbone and text.dspark.num_anchors == 16 and text.reference_numerics == bool(node_rank)
+        assert text.dspark.anchor_seed == (9 if node_rank else 101)
+        assert trainer.sp_size == trainer.global_batch_size == 8 and trainer.total_step == 20
+        assert trainer.fsdp_cfg.ep_size == text.ep_size == 2 and trainer.debug_skip_save
+        assert trainer.fsdp_cfg.reduce_dtype == torch.float32 and trainer.fsdp_cfg.fp32_lm_head
+        assert trainer.optim_cfg.weight_decay == 0.01 and trainer.optim_cfg.swap_optimizer_bytes == 6 * 2**30
+        assert trainer.dataloader_cfg.pack_max_length == (16384 if vl else 4096)
+        assert trainer.dataloader_cfg.dataset_config_list[0]["dataset"].anno_path == data
+        if vl:
+            assert trainer.model_cfg.freeze_vision and trainer.model_cfg.freeze_projector
+            assert trainer.model_cfg.vision_config.attn_impl == ("sdpa" if node_rank else "flash_attention")

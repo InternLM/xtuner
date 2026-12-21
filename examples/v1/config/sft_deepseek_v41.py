@@ -33,6 +33,8 @@ data, packing settings and total training schedule. A HuggingFace export has no 
 
 import os
 
+import torch
+
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig, MuonConfig
 from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
@@ -79,8 +81,12 @@ model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
 model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
 if model_cfg.freeze_backbone and model_cfg.dspark is None:
     raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
-if model_cfg.dspark is not None and "MTP_NUM_ANCHORS" in os.environ:
-    model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+if model_cfg.dspark is not None:
+    if "MTP_NUM_ANCHORS" in os.environ:
+        model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+    if "MTP_ANCHOR_SEED" in os.environ:
+        model_cfg.dspark.anchor_seed = int(os.environ["MTP_ANCHOR_SEED"])
+model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 
@@ -96,7 +102,7 @@ dataset_config = [
         "dataset": DatasetConfig(
             name="alpaca",
             anno_path=ALPACA_PATH,
-            sample_ratio=1.0,
+            sample_ratio=float(os.environ.get("DATASET_SAMPLE_RATIO", "1.0")),
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
             cache_tag=f"deepseek_v41_{sample_max_length}",
         ),
@@ -130,6 +136,7 @@ if optimizer == "muon":
     # (``get_muon_excluded_params``). ``LR`` defaults to AdamW's value; Muon needs a larger one.
     optim_cfg = MuonConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.1")),
         clip_grad_mode="all",
         lm_head_lr=lr / (model_cfg.hidden_size**0.5),
         split_fused_projections=False,
@@ -144,13 +151,20 @@ if optimizer == "muon":
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.01")),
         foreach=_get_bool_env("ADAMW_FOREACH", False),
         swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
     )
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
-fsdp_cfg = FSDPConfig(cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=False, ep_size=EP_SIZE)
+fsdp_cfg = FSDPConfig(
+    cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
+    torch_compile=False,
+    ep_size=EP_SIZE,
+    reduce_dtype=torch.float32 if _get_bool_env("FP32_REDUCE") else torch.bfloat16,
+    fp32_lm_head=_get_bool_env("FP32_LM_HEAD"),
+)
 
 trainer = TrainerConfig(
     model_cfg=model_cfg,
@@ -180,6 +194,7 @@ trainer = TrainerConfig(
     work_dir=work_dir,
     auto_resume=auto_resume,
     load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
+    profile_memory=_get_bool_env("PROFILE_MEMORY"),
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
     debug_skip_save=_get_bool_env("DEBUG_SKIP_SAVE", False),
