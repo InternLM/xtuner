@@ -774,8 +774,10 @@ class TestAgainstTheAutoModelRecipes:
     of two images, and the gradient that reaches the patches."""
 
     @needs_automodel
-    def test_the_tower_matches_on_a_pack_of_images(self, automodel_vision):
-        tower = initialized(vision_config().build())
+    @pytest.mark.parametrize("attention", ["eager_attention", "sdpa"])
+    def test_the_tower_matches_on_a_pack_of_images(self, automodel_vision, attention):
+        # 不同大小的图像分别做注意力，合并后的输出仍与 AutoModel 一致。
+        tower = initialized(vision_config(attn_impl=attention).build())
         automodel_vision.tower.load_state_dict(tower.state_dict())
         pack = torch.cat([patches(*GRIDS[0], seed=1), patches(*GRIDS[1], seed=2)])
         with torch.no_grad():
@@ -823,12 +825,15 @@ class TestReleasedWeights:
         with open(Path(CHECKPOINT) / "model.safetensors.index.json", encoding="utf-8") as file:
             weight_map = json.load(file)["weight_map"]
         expected_counts = {"vision": 32 * 8 + 3, "aligner": 7}
+        claimed = set()
         for kind, config in (("vision", DeepseekV41VisionConfig()), ("aligner", DeepseekV41AlignerConfig())):
             model = config.build()
             _, _, missing = load_on_cpu(model, CHECKPOINT)
             assert not missing, kind
             parameters = {model.to_hf_key_list(name)[0]: parameter for name, parameter in model.named_parameters()}
             assert len(parameters) == expected_counts[kind]
+            assert claimed.isdisjoint(parameters)
+            claimed.update(parameters)
             for shard in sorted({weight_map[key] for key in parameters}):
                 with safe_open(Path(CHECKPOINT) / shard, framework="pt", device="cpu") as file:
                     for key in sorted(key for key in parameters if weight_map[key] == shard):
@@ -838,9 +843,6 @@ class TestReleasedWeights:
         # checkpoint without a word. On the release of 2026-12-15, 266 keys against 266.
         prefixes = ("vision.", "aligner.", *DELIMITERS)
         released = {key for key in weight_map if key.startswith(prefixes)}
-        claimed = set()
-        for config in (DeepseekV41VisionConfig(), DeepseekV41AlignerConfig()):
-            claimed.update(config.build().to_hf_key_list(name)[0] for name, _ in config.build().named_parameters())
         assert released == claimed, sorted(released ^ claimed)[:8]
 
     @needs_checkpoint

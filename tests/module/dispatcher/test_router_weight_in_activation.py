@@ -4,6 +4,8 @@ activation; the experts' outputs come back and are added in float32.
 ``TestRouterWeightInActivation``:
 
 - ``test_all2all_applies_the_weights_to_the_right_rows``：两张卡、专家并行，每个 token 的结果等于它的四个专家各自乘上权重后的和。
+- ``test_replicated_experts_preserve_gradients``：只对完全相同的副本合并计算，并把梯度还给每个来源。
+- ``test_replicated_experts_reject_drift``：任一来源的行数、输入或路由权重不同都拒绝合并。
 - ``test_naive_without_expert_parallelism``：不切分专家时同样。
 
 - ``test_routing_weights_by_row_follows_permutes_order``：helper 给每一行的权重和逆映射，顺序和 ``permute`` 一致。
@@ -67,11 +69,14 @@ def _run(dispatcher, hidden_states, topk_ids, topk_weights, weights_in_activatio
 
 @pytest.mark.gpu
 class TestRouterWeightInActivation(DeterministicDDPTestCase):
+    """验证跨设备路由、专家权重和输入副本之间的对应关系。"""
+
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_all2all_applies_the_weights_to_the_right_rows(self):
+        # 直接对比路由权重在专家激活中生效后的真实输出和梯度。
         self.create_pg("cuda")
         hidden_states, topk_ids, topk_weights = _inputs("cuda")
         dispatcher = TorchAll2AllDispatcher(
@@ -86,7 +91,47 @@ class TestRouterWeightInActivation(DeterministicDDPTestCase):
         expected = hidden_states.detach().float().sum(dim=-1, keepdim=True).expand(TOKENS, TOPK)
         torch.testing.assert_close(topk_weights.grad, expected, rtol=1e-5, atol=0)
 
+    def test_replicated_experts_preserve_gradients(self):
+        # 各来源使用相同的 token 和专家分配，合并计算后每份输入仍应拿到完整梯度。
+        self.create_pg("cuda")
+        x, ids, weights = _inputs("cuda")
+        with torch.no_grad():
+            weights.fill_(1 / TOPK)
+        dispatcher = TorchAll2AllDispatcher(
+            n_routed_experts=EXPERTS, process_group=dist.group.WORLD, router_weight_in_activation=True
+        )
+        dispatcher.replicated_inputs = True
+        dispatcher.sum_in_expert_order = True
+        out = _run(dispatcher, x, ids, weights, weights_in_activation=True)
+        torch.testing.assert_close(out, x, atol=0, rtol=0)
+        out.float().sum().backward()
+        torch.testing.assert_close(x.grad, torch.ones_like(x), atol=0, rtol=0)
+        expected = x.detach().float().sum(dim=-1, keepdim=True).expand_as(weights)
+        torch.testing.assert_close(weights.grad, expected, atol=0, rtol=0)
+
+    def test_replicated_experts_reject_drift(self):
+        # 行数、输入和权重分别变化，不能让任何一个来源的值代表其他来源。
+        self.create_pg("cuda")
+        dispatcher = TorchAll2AllDispatcher(
+            n_routed_experts=EXPERTS, process_group=dist.group.WORLD, router_weight_in_activation=True
+        )
+        dispatcher.replicated_inputs = True
+        for what in ("count", "hidden", "weight"):
+            x, ids, weights = _inputs("cuda")
+            with torch.no_grad():
+                ids.copy_(torch.arange(ids.numel(), device=ids.device).view_as(ids) % EXPERTS)
+                if dist.get_rank() == 0:
+                    if what == "count":
+                        ids.zero_()
+                    elif what == "hidden":
+                        x.add_(1.0)
+                    else:
+                        weights.mul_(0.5)
+            with pytest.raises(ValueError, match="replicated EP sources"):
+                _run(dispatcher, x, ids, weights, weights_in_activation=True)
+
     def test_naive_without_expert_parallelism(self):
+        # 无专家分片的原始路径保留相同的权重语义。
         self.create_pg("cuda")
         hidden_states, topk_ids, topk_weights = _inputs("cuda")
         dispatcher = NaiveDispatcher(n_routed_experts=EXPERTS, router_weight_in_activation=True)

@@ -203,7 +203,13 @@ def cuda_token_unpermute(input_act, row_id_map, probs=None) -> Tensor:
 
 
 def cuda_token_permute_torch(
-    input_act, indices, num_topK: int | None = None, num_out_tokens=0, num_negative_one_in_indices=0
+    input_act,
+    indices,
+    num_topK: int | None = None,
+    num_out_tokens=0,
+    num_negative_one_in_indices=0,
+    *,
+    expert_ordered_backward: bool = False,
 ) -> tuple[Tensor, Tensor]:
     assert num_topK is None and num_out_tokens == 0 and num_negative_one_in_indices == 0, (
         f"Unexpected arguments: num_topK={num_topK}, num_out_tokens={num_out_tokens}, num_negative_one_in_indices={num_negative_one_in_indices}"
@@ -215,7 +221,10 @@ def cuda_token_permute_torch(
     flatten_indices = indices.view(-1)
     sorted_indices = torch.argsort(flatten_indices, stable=True)
 
-    permuted_tokens = input_act.index_select(0, sorted_indices // topk)
+    # With repeated token indices CUDA advanced indexing accumulates gradients in the
+    # sorted row order. index_select and the fused permutation round differently in BF16.
+    source = sorted_indices // topk
+    permuted_tokens = input_act[source] if expert_ordered_backward else input_act.index_select(0, source)
     return permuted_tokens, sorted_indices
 
 
@@ -242,17 +251,29 @@ def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tens
     return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
 
 
-def token_unpermute_sum_fp32(input_act: Tensor, row_of_slot: Tensor, topk: int) -> Tensor:
+def token_unpermute_sum_fp32(
+    input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
+) -> Tensor:
     """The experts' outputs of every token added in float32 and rounded once.
 
     ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
     expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
     ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
-    dtype, which in bfloat16 rounds after every expert.
+    dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
+    increasing global expert ID, matching a reference scatter from expert-major rows.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
-    # gather then sum: a fixed order of the additions, so the result does not depend on the schedule
-    return input_act.float()[row_of_slot.long().view(-1, topk)].sum(dim=1).to(input_act.dtype)
+    rows = row_of_slot.long().view(-1, topk)
+    if expert_order:
+        # Permute orders the rows by global expert ID. After the return all-to-all they are in
+        # that order again. A parallel reduction over router slots can round differently even
+        # when all the terms are BF16 and the sum is FP32.
+        first, *others = input_act[rows.sort(dim=-1).values].float().unbind(1)
+        total = first
+        for term in others:
+            total = total + term
+        return total.to(input_act.dtype)
+    return input_act.float()[rows].sum(dim=1).to(input_act.dtype)
 
 
 def cuda_token_unpermute_torch(

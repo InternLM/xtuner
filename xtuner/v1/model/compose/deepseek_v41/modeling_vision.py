@@ -122,6 +122,16 @@ class DeepseekV41VisionPatchEmbed(nn.Module):
         return self.proj(patches.flatten(1).to(self.proj.weight.dtype))
 
 
+def _sdpa_per_image(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, cu_seqlens_q: torch.Tensor, **kwargs: object
+) -> AttnOpOutputs:
+    """Run noncausal SDPA separately for each image in the packed row."""
+    lengths = cu_seqlens_q.diff().tolist()
+    images = zip(*(t[0].split(lengths, dim=1) for t in (q, k, v)), strict=True)
+    outputs = [F.scaled_dot_product_attention(qi, ki, vi).transpose(0, 1) for qi, ki, vi in images]
+    return {"raw_output": torch.cat(outputs).unsqueeze(0)}
+
+
 class DeepseekV41VisionAttention(nn.Module):
     def __init__(self, config: DeepseekV41VisionConfig) -> None:
         super().__init__()
@@ -131,7 +141,7 @@ class DeepseekV41VisionAttention(nn.Module):
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=True)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
         self.scale = self.head_dim**-0.5
-        attn_impl_func = get_attn_impl_fn(config.attn_impl)
+        attn_impl_func = _sdpa_per_image if config.attn_impl == "sdpa" else get_attn_impl_fn(config.attn_impl)
         self.attn_impl_func: Callable[..., AttnOpOutputs] = attn_impl_func  # type: ignore[assignment]
 
     def get_muon_split_sizes(self) -> dict[nn.Parameter, tuple[int, ...]]:
@@ -300,7 +310,8 @@ class DeepseekV41VisionModel(BaseModel):
         # `SequenceContext` may leave the patches on the CPU: the tower follows its own device.
         device = self.patch_embed.proj.weight.device
         pixel_values = pixel_values.to(device)
-        lengths = torch.tensor([height * width for height, width in grids], device=device)
+        lengths_device = "cpu" if self.config.attn_impl == "sdpa" else device
+        lengths = torch.tensor([height * width for height, width in grids], device=lengths_device)
         cu_seqlens = F.pad(lengths.cumsum(dim=0).to(torch.int32), (1, 0))
         # The grids are integers of the host, so the largest image is known there. The flash attention
         # takes the maximum as a tensor and turns it into an int with `.item()` in every block: on an

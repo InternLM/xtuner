@@ -399,8 +399,9 @@ class _Audit:
                 image_mask=None,
                 _index=index,
                 _original=original_gate,
+                **gate_kwargs,
             ):
-                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask)
+                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask, **gate_kwargs)
                 self.gate[_index] = (hidden_states, result)
                 return result
 
@@ -887,8 +888,8 @@ class _Comparison:
     def _xtuner_gate(self, layer):
         original = self._gate_forwards[layer]
 
-        def forward(gate, hidden_states, rollout_routed_experts=None, image_mask=None):
-            result = original(hidden_states, rollout_routed_experts, image_mask=image_mask)
+        def forward(gate, hidden_states, rollout_routed_experts=None, image_mask=None, **gate_kwargs):
+            result = original(hidden_states, rollout_routed_experts, image_mask=image_mask, **gate_kwargs)
             self.selected["xtuner"].append((result["topk_ids"].clone(), result["topk_weights"].clone()))
             return result
 
@@ -1226,7 +1227,8 @@ class TestTheComparisonOnASmallModel(unittest.TestCase):
 
     def test_every_mode_runs_and_the_models_are_left_as_they_were(self):
         from nemo_automodel.components.models.common import BackendConfig
-        from test_deepseek_v41_reference_parity import load_automodel_deepseek_v41, pair
+
+        from .test_deepseek_v41_reference_parity import load_automodel_deepseek_v41, pair
 
         backend = BackendConfig(
             attn="eager", linear="torch", rms_norm="torch_fp32", experts="torch_mm", dispatcher="torch"

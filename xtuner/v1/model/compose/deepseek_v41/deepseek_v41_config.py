@@ -31,7 +31,8 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
         patch_size (int): Edge of one patch, in pixels.
         rope_theta (float): Base of the 2D rotary embedding.
         rms_norm_eps (float): Epsilon of the RMSNorms.
-        attn_impl (str): Attention implementation of the blocks.
+        attn_impl (str): Attention implementation of the blocks. ``sdpa`` runs PyTorch attention
+            separately on each unpadded image with the original bidirectional context.
         fully_shard (bool): Shard the tower with FSDP in ``fully_shard``.
         shard_images_over_sequence_parallel (bool): Under sequence parallelism every rank of a group
             encodes one run of the images of a row and the ranks exchange what they made; off, every
@@ -47,7 +48,7 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
     patch_size: int = Field(default=14, gt=0)
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
-    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "flash_attention"
+    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention", "sdpa"] = "flash_attention"
     fully_shard: bool = True
     shard_images_over_sequence_parallel: bool = True
 
@@ -184,11 +185,12 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
         return DeepseekV41ForConditionalGeneration(config)
 
     @classmethod
-    def from_hf(cls, hf_path: str | Path) -> Self:
+    def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
         """Read the ``config.json`` of a DeepSeek-V4.1 checkpoint.
 
         Args:
             hf_path (str | Path): Directory of the checkpoint.
+            enable_mtp (bool): Load the parallel DSpark drafter together with the text backbone.
 
         Returns:
             Self: The config of the checkpoint's vision tower, aligner and text backbone.
@@ -196,7 +198,9 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
         return cls(
             vision_config=DeepseekV41VisionConfig.from_hf(hf_path),
             projector_config=DeepseekV41AlignerConfig.from_hf(hf_path),
-            text_config=DeepseekV41Config.from_hf(hf_path).model_copy(update={"vision_enabled": True}),
+            text_config=DeepseekV41Config.from_hf(hf_path, enable_mtp=enable_mtp).model_copy(
+                update={"vision_enabled": True}
+            ),
             image_token_id=_checkpoint_config(hf_path)["image_token_id"],
         )
 

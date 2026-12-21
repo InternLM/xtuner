@@ -10,7 +10,11 @@ import torch
 from typing_extensions import NotRequired, TypedDict, override
 
 from xtuner.v1.ops import permute, unpermute
-from xtuner.v1.ops.moe.cuda.permute_unpermute import routing_weights_by_row, token_unpermute_sum_fp32
+from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+    cuda_token_permute_torch,
+    routing_weights_by_row,
+    token_unpermute_sum_fp32,
+)
 
 from .expert_tp import ExpertTP
 
@@ -102,6 +106,8 @@ class GenericDispatcher(
 ):
     _n_routed_experts: int
     _process_group: torch.distributed.ProcessGroup | None
+    # Applies only to the weighted-activation path of the naive and torch all-to-all dispatchers.
+    sum_in_expert_order: bool = False
 
     def __init__(
         self,
@@ -412,10 +418,16 @@ class NaiveDispatcher(
             torch.cuda.current_stream().wait_event(forward_finished_event)
 
         topk_ids = dispatched["topk_ids"] if self._expert_tp is not None else pre_dispatched["topk_ids"]
-        hidden_states, row_id_maps = permute(
-            dispatched["hidden_states"],
-            topk_ids.to(torch.int32),
-        )
+        if (
+            self.sum_in_expert_order
+            and self._router_weight_in_activation
+            and dispatched["hidden_states"].requires_grad
+        ):
+            hidden_states, row_id_maps = cuda_token_permute_torch(
+                dispatched["hidden_states"], topk_ids.to(torch.int32), expert_ordered_backward=True
+            )
+        else:
+            hidden_states, row_id_maps = permute(dispatched["hidden_states"], topk_ids.to(torch.int32))
         tokens_per_expert = torch.histc(topk_ids, bins=self._n_routed_experts, min=0, max=self._n_routed_experts)
         if async_op:
             backward_previous_event = dispatched["backward_previous_event"]
@@ -456,7 +468,9 @@ class NaiveDispatcher(
             # The routing weights are in the experts' outputs already; a token's experts are added in float32.
             row_of_slot = post_dispatched["row_of_slot"]
             assert row_of_slot is not None  # set by dispatch_postprocess in this mode
-            hidden_states = token_unpermute_sum_fp32(hidden_states, row_of_slot, dispatched["topk_weights"].shape[1])
+            hidden_states = token_unpermute_sum_fp32(
+                hidden_states, row_of_slot, dispatched["topk_weights"].shape[1], expert_order=self.sum_in_expert_order
+            )
         else:
             hidden_states = unpermute(
                 input_act=hidden_states,

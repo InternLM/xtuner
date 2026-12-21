@@ -151,10 +151,14 @@ class MuonConfig(OptimConfig):
         # Parameters a module keeps in two dimensions without being one matrix, such as a lookup
         # table or per-channel gains: they take AdamW, as the embeddings do.
         muon_excluded: set[Tensor] = set()
+        muon_roles: dict[Tensor, Literal["embedding", "matrix"]] = {}
         for module in model.modules():
             get_muon_excluded_params = getattr(module, "get_muon_excluded_params", None)
             if callable(get_muon_excluded_params):
                 muon_excluded.update(get_muon_excluded_params())
+            get_muon_param_roles = getattr(module, "get_muon_param_roles", None)
+            if callable(get_muon_param_roles):
+                muon_roles.update(get_muon_param_roles())
 
         untrainable_names = []
         num_total = 0
@@ -169,7 +173,16 @@ class MuonConfig(OptimConfig):
         else:
             num_experts = getattr(model.config, "n_routed_experts", 1) or 1
 
-        is_moe_model = num_experts > 1
+        # Submodules (e.g. DeepSeek-V4.1 DSpark `mtp.*` stages with 128 experts alongside a 384-expert
+        # backbone) may declare their own `num_routed_experts` on each `GroupedLinear`.
+        param_num_experts: dict[Tensor, int] = {}
+        for module in model.modules():
+            mod_experts = getattr(module, "num_routed_experts", None)
+            if isinstance(mod_experts, int) and mod_experts > 1:
+                for _, mod_param in module.named_parameters(recurse=False):
+                    param_num_experts[mod_param] = mod_experts
+
+        is_moe_model = num_experts > 1 or bool(param_num_experts)
 
         # Expert parameter patterns for MoE models
         # Note: fused_w1w3 contains both w1 and w3 weights: two matrices per expert by default, one
@@ -177,12 +190,10 @@ class MuonConfig(OptimConfig):
         fused_w1w3_patterns = ("fused_w1w3",)
         other_expert_patterns = ("fused_w2", "fused_w1", "fused_w3")
 
-        # Separate Muon params into regular and MoE expert params
-        # fused_w1w3 has 2 * num_experts matrices (w1 and w3 each have num_experts), or num_experts
-        # other expert params have num_experts
+        # Separate Muon params into regular and MoE expert params grouped by their actual expert count
         muon_params_regular = []
-        muon_params_moe_fused_w1w3 = []  # num_experts = 2 * n_routed_experts
-        muon_params_moe_other = []  # num_experts = n_routed_experts
+        muon_params_moe_fused_w1w3: dict[int, list[Tensor]] = {}
+        muon_params_moe_other: dict[int, list[Tensor]] = {}
         adamw_params = []
         embed_params = []
         lm_head_params = []
@@ -192,34 +203,35 @@ class MuonConfig(OptimConfig):
             num_total += n
             if name in trainable_names:
                 num_total_requires_grad += n
-                # Muon only applies to 2D matrices; 3D tensors (e.g. depthwise conv1d) and 1D tensors use AdamW,
-                # matching Megatron and Automodel. Effectively-1D tensors where one dimension accounts for all
-                # elements (e.g. shape [1, D]) should also be excluded, hence the `p.numel() not in p.shape` condition.
+                # 模块可标明词表查找和单输出投影的角色。其余参数沿用原有的名称与形状规则。
+                role = muon_roles.get(p)
+                is_embedding = role == "embedding" or "embed_tokens" in name
                 is_muon_tensor = (
                     p not in muon_excluded
                     and p.ndim == 2
-                    and "embed_tokens" not in name
+                    and not is_embedding
                     and "lm_head" not in name
-                    and p.numel() not in p.shape
+                    and (role == "matrix" or p.numel() not in p.shape)
                 )
                 if is_muon_tensor:
-                    if is_moe_model and any(pattern in name for pattern in fused_w1w3_patterns):
-                        muon_params_moe_fused_w1w3.append(p)
+                    p_experts = param_num_experts.get(p, num_experts)
+                    if is_moe_model and p_experts > 1 and any(pattern in name for pattern in fused_w1w3_patterns):
+                        muon_params_moe_fused_w1w3.setdefault(p_experts, []).append(p)
                         num_muon_moe += n
                         if dist.get_rank() == 0:
-                            logger.info(f"Muon moe param: [{name}]: shape = {p.shape}")
-                    elif is_moe_model and any(pattern in name for pattern in other_expert_patterns):
-                        muon_params_moe_other.append(p)
+                            logger.info(f"Muon moe param (experts={p_experts}): [{name}]: shape = {p.shape}")
+                    elif is_moe_model and p_experts > 1 and any(pattern in name for pattern in other_expert_patterns):
+                        muon_params_moe_other.setdefault(p_experts, []).append(p)
                         num_muon_moe += n
                         if dist.get_rank() == 0:
-                            logger.info(f"Muon moe param: [{name}]: shape = {p.shape}")
+                            logger.info(f"Muon moe param (experts={p_experts}): [{name}]: shape = {p.shape}")
                     else:
                         muon_params_regular.append(p)
                         num_muon_regular += n
                         if dist.get_rank() == 0:
                             logger.info(f"Muon regular param: [{name}]: shape = {p.shape}")
                 else:
-                    if "embed_tokens" in name:
+                    if is_embedding:
                         embed_params.append(p)
                     elif "lm_head" in name:
                         lm_head_params.append(p)
@@ -238,18 +250,18 @@ class MuonConfig(OptimConfig):
             param_groups.append(dict(params=muon_params_regular, clip_grad=clip_muon_grad))
         # fused_w1w3 stacks each expert's w1 and w3: two matrices per expert, or one per expert when
         # ``moe_gate_up_joint`` is set, which is what AutoModel's Muon does.
-        fused_w1w3_num_experts = num_experts if self.moe_gate_up_joint else 2 * num_experts
-        if muon_params_moe_fused_w1w3:
+        for group_experts, group_params in muon_params_moe_fused_w1w3.items():
+            fused_w1w3_num_experts = group_experts if self.moe_gate_up_joint else 2 * group_experts
             param_groups.append(
                 dict(
-                    params=muon_params_moe_fused_w1w3,
+                    params=group_params,
                     num_experts=fused_w1w3_num_experts,
                     clip_grad=clip_muon_grad,
                 )
             )
-        # Other expert params: num_experts = n_routed_experts
-        if muon_params_moe_other:
-            param_groups.append(dict(params=muon_params_moe_other, num_experts=num_experts, clip_grad=clip_muon_grad))
+        # Other expert params: num_experts = routed expert count of that MoE block
+        for group_experts, group_params in muon_params_moe_other.items():
+            param_groups.append(dict(params=group_params, num_experts=group_experts, clip_grad=clip_muon_grad))
         if adamw_params:
             param_groups.append(
                 dict(
@@ -301,12 +313,23 @@ class MuonConfig(OptimConfig):
                     f"(regular: {num_muon_regular / 1e6:.2f}M, MoE expert: {num_muon_moe / 1e6:.2f}M), "
                     f"AdamW params: {num_adamw / 1e6:.2f}M (counts by numel)"
                 )
-                logger.info(
-                    f"Detected MoE model with {num_experts} routed experts, "
-                    f"fused_w1w3 uses num_experts={fused_w1w3_num_experts}"
-                    f"{' (gate and up as one matrix)' if self.moe_gate_up_joint else ' (w1+w3)'}, "
-                    f"other expert params use num_experts={num_experts}"
-                )
+                distinct_experts = sorted(set(muon_params_moe_fused_w1w3) | set(muon_params_moe_other)) or [
+                    num_experts
+                ]
+                if len(distinct_experts) == 1:
+                    single_experts = distinct_experts[0]
+                    single_fused = single_experts if self.moe_gate_up_joint else 2 * single_experts
+                    logger.info(
+                        f"Detected MoE model with {single_experts} routed experts, "
+                        f"fused_w1w3 uses num_experts={single_fused}"
+                        f"{' (gate and up as one matrix)' if self.moe_gate_up_joint else ' (w1+w3)'}, "
+                        f"other expert params use num_experts={single_experts}"
+                    )
+                else:
+                    logger.info(
+                        f"Detected MoE model with expert group sizes {distinct_experts} "
+                        f"(moe_gate_up_joint={self.moe_gate_up_joint})"
+                    )
             else:
                 logger.info(
                     f"Muon params: {num_muon_regular / 1e6:.2f}M, AdamW params: {num_adamw / 1e6:.2f}M (counts by numel)"
