@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Sequence, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -31,7 +31,6 @@ from typing_extensions import Self, override
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT
 from xtuner.v1.loss.base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
-from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
 from xtuner.v1.module import RouterResults
 from xtuner.v1.module.attention.csa2.attention import CSA2Attention
 from xtuner.v1.module.attention.csa2.config import CSA2Config
@@ -41,13 +40,16 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import (
     _hc_params,
 )
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import hc_coefficients, hc_collapse
-from xtuner.v1.module.decoder_layer.mhc import hc_post
 from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.ops.kv_cache_quant import quantize_cache
 from xtuner.v1.utils import IGNORE_INDEX, get_device, get_logger
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
 
 
 logger = get_logger()
@@ -655,19 +657,16 @@ class DeepseekV41DSparkAttention(CSA2Attention):
         bias = torch.cat((bias, sink), dim=-1)
 
         if self.attn_backend == "sdpa":
+            # SDPA 使用原始激活精度，只有包含可学习 sink 的加性掩码保留 FP32。
             with torch.autocast(device_type=query.device.type, enabled=False):
-                attended = (
-                    F.scaled_dot_product_attention(
-                        query.float().transpose(1, 2),
-                        kv.float().unsqueeze(1),
-                        kv.float().unsqueeze(1),
-                        attn_mask=bias,
-                        dropout_p=0.0,
-                        scale=self.head_dim**-0.5,
-                    )
-                    .transpose(1, 2)
-                    .to(query.dtype)
-                )
+                attended = F.scaled_dot_product_attention(
+                    query.transpose(1, 2),
+                    kv.unsqueeze(1),
+                    kv.unsqueeze(1),
+                    attn_mask=bias,
+                    dropout_p=0.0,
+                    scale=self.head_dim**-0.5,
+                ).transpose(1, 2)
         else:
             with torch.autocast(device_type=query.device.type, enabled=False):
                 logits = torch.einsum("bshd,btd->bhst", query.float(), kv.float()) * self.head_dim**-0.5
@@ -690,11 +689,6 @@ class DeepseekV41MarkovHead(nn.Module):
         self.initializer_range = initializer_range
         self.embed = nn.Embedding(vocab_size, markov_rank)
         self.head = build_linear(markov_rank, vocab_size, bias=False)
-
-    def get_muon_excluded_params(self) -> tuple[nn.Parameter, ...]:
-        """Exclude token lookup and vocabulary output tables from Muon
-        orthogonalization."""
-        return (cast(nn.Parameter, self.embed.weight), cast(nn.Parameter, self.head.weight))
 
     def init_weights(self) -> None:
         init_params(self.embed.weight, lambda p: nn.init.normal_(p, mean=0.0, std=self.initializer_range))
@@ -793,6 +787,13 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
             if not dspark_cfg.enable_confidence_head:
                 self.confidence_head.requires_grad_(False)
 
+    def get_muon_param_roles(self) -> dict[torch.Tensor, Literal["embedding", "matrix"]]:
+        """Match NeMo's embedding group and its single-output projection."""
+        if self.markov_head is None or self.confidence_head is None:
+            return {}
+        # Markov 的输出投影按普通矩阵处理。只有查表参数需要嵌入组的学习率和权重衰减。
+        return {self.markov_head.embed.weight: "embedding", self.confidence_head.proj.weight: "matrix"}
+
     @override
     def init_weights(self) -> None:
         super().init_weights()
@@ -839,7 +840,7 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
             position_ids=position_ids,
             attention_mask=attention_mask,
         )
-        streams = hc_post(attended, streams, attn_mix.post, attn_mix.comb)
+        streams = self._hc_post(attended, streams, attn_mix.post, attn_mix.comb)
 
         ffn_mix = hc_coefficients(
             streams,
@@ -878,12 +879,18 @@ class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
             position_ids=position_ids,
             attention_mask=attention_mask,
         )
+        # The creation order of the parallel branches controls the order in which
+        # autograd accumulates the BF16 gradients at their common input.
+        shared_out = None
+        if self.n_shared_experts > 0 and self.reference_numerics:
+            shared_out = self._shared_experts_forward(hidden_states=routed_input)
         combined_hidden_states = self._routed_experts(routed_input, router_results)
-        shared_out = self._shared_experts_forward(hidden_states=routed_input) if self.n_shared_experts > 0 else None
+        if self.n_shared_experts > 0 and not self.reference_numerics:
+            shared_out = self._shared_experts_forward(hidden_states=routed_input)
         if shared_out is not None:
             combined_hidden_states = combined_hidden_states + shared_out
         combined_hidden_states = combined_hidden_states * self.hidden_factor
-        streams = hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb)
+        streams = self._hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb)
 
         router_logits = router_results["logits"] if keep_router else None
         router_weights = router_results["topk_weights"] if keep_router else None
@@ -1177,9 +1184,14 @@ class DeepseekV41DSparkLossKwargs(BaseLossKwargs):
 
 class DeepseekV41DSparkLossConfig(BaseLossConfig):
     """Loss configuration building :class:`DeepseekV41DSparkLossContext` from
-    unsplit microbatches."""
+    unsplit microbatches.
+
+    With ``reference_numerics``, normalize each microbatch separately and then
+    weight it by its share of the step, as in a single-process replay.
+    """
 
     dspark: DeepseekV41MTPConfig
+    reference_numerics: bool = False
 
     @property
     def loss_ctx_cls(self) -> type[DeepseekV41DSparkLossContext]:
@@ -1370,11 +1382,20 @@ class DeepseekV41DSparkLossContext(BaseLossContext):
             ce_loss_alpha=dspark.ce_loss_alpha,
             l1_loss_alpha=dspark.l1_loss_alpha,
             confidence_head_alpha=dspark.confidence_head_alpha,
-            global_denominator=global_den,
+            global_denominator=None if self.loss_cfg.reference_numerics else global_den,
             probability_chunk_tokens=dspark.probability_chunk_tokens,
         )
+        if self.loss_cfg.reference_numerics:
+            # 单进程回放先算行均值，再将有效位置占比从双精度舍入一次。全局分母包含 SP 副本。
+            copies = kwargs.sp_mesh.size() if kwargs.sp_mesh is not None else 1
+            local_den = kwargs.loss_weight_mask.sum().detach()
+            fraction = (local_den.double() + 1e-6) / (global_den.double() + copies * 1e-6)
+            loss = loss * fraction.to(loss.dtype)
         if dist.is_initialized():
             loss = autograd_all_reduce(loss, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
+
+        # 导入模型包会注册 DSpark 类，直接导入损失配置时需避免循环初始化。
+        from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
 
         extra_info = ModelForwardExtraLogInfo(diagnostics)
         return loss, (None, extra_info)

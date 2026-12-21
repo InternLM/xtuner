@@ -31,7 +31,8 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
         patch_size (int): Edge of one patch, in pixels.
         rope_theta (float): Base of the 2D rotary embedding.
         rms_norm_eps (float): Epsilon of the RMSNorms.
-        attn_impl (str): Attention implementation of the blocks.
+        attn_impl (str): Attention implementation of the blocks. ``sdpa`` runs PyTorch attention
+            separately on each unpadded image with the original bidirectional context.
         fully_shard (bool): Shard the tower with FSDP in ``fully_shard``.
         shard_images_over_sequence_parallel (bool): Under sequence parallelism every rank of a group
             encodes one run of the images of a row and the ranks exchange what they made; off, every
@@ -47,7 +48,7 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
     patch_size: int = Field(default=14, gt=0)
     rope_theta: float = 10000.0
     rms_norm_eps: float = 1e-6
-    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "flash_attention"
+    attn_impl: Literal["flash_attention", "flex_attention", "eager_attention", "sdpa"] = "flash_attention"
     fully_shard: bool = True
     shard_images_over_sequence_parallel: bool = True
 

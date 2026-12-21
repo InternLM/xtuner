@@ -225,6 +225,25 @@ class DeepseekV41(MoE):
     def __init__(self, config: "DeepseekV41Config") -> None:
         super().__init__(config)
         self.images: ImageEmbeddings | None = None
+        if config.reference_numerics:
+            from functools import partial
+
+            from xtuner.v1.module.decoder_layer.deepseek_v41 import reference
+            from xtuner.v1.module.rms_norm import RMSNorm
+
+            if config.moe_act_fn_cfg.act_type != "clamped_swiglu_fp32" or config.router_compute_dtype != "float32":
+                raise ValueError("reference_numerics requires clamped_swiglu_fp32 and FP32 routing")
+            if config.hc.projection_block_size or config.router_projection_block_size:
+                raise ValueError("reference_numerics uses the aligned row width instead of fixed projection blocks")
+            for module in self.modules():
+                if isinstance(module, RMSNorm) and not module.zero_centered:
+                    module.rms_norm_fn = reference.rms_norm
+                if isinstance(module, DeepseekV41DecoderLayer):
+                    module.experts.moe_act = partial(reference.swiglu, limit=config.moe_act_fn_cfg.clip_limit)
+                    module.dispatcher.sum_in_expert_order = True
+                    # 主干和 DSpark 共享相同的舍入路径。SiLU 的微小差异也可能跨过 BF16 舍入边界。
+                    if module.shared_experts is not None:
+                        module.shared_experts.act_fn = partial(reference.shared_swiglu, limit=config.swiglu_limit)
 
     # The overloads of the base class, with the images of the row.
     @overload  # type: ignore
@@ -358,6 +377,7 @@ class DeepseekV41(MoE):
                 expert_tp_mesh=self.expert_tp_mesh,
                 ep_tp_mesh=self.ep_tp_mesh,
                 hc_cfg=config.hc,
+                reference_numerics=config.reference_numerics,
                 initializer_range=config.initializer_range,
             )
             if config.freeze_routers:
@@ -406,6 +426,7 @@ class DeepseekV41(MoE):
                 expert_tp_mesh=self.expert_tp_mesh,
                 ep_tp_mesh=self.ep_tp_mesh,
                 hc_cfg=config.hc,
+                reference_numerics=config.reference_numerics,
                 engram_cfg=config.engram,
                 initializer_range=config.initializer_range,
             )
@@ -741,6 +762,7 @@ class DeepseekV41(MoE):
         dspark_loss_cfg = DeepseekV41DSparkLossConfig(
             ignore_idx=self.config.lm_loss_cfg.ignore_idx,
             dspark=self.config.dspark,
+            reference_numerics=self.config.reference_numerics,
         )
         model_device = next(self.parameters()).device
         first_ctx = dspark_loss_cfg.build(data=_data_batch[0], sp_mesh=sp_mesh, device=model_device)
@@ -1462,6 +1484,10 @@ class DeepseekV41Config(MoEConfig):
             ``hc.projection_block_size`` is the same for the mHC coefficients. Zero keeps the native
             row count. A positive size runs the projection in GEMMs of that many rows, so its forward
             does not depend on the stretch of the row a GPU holds under sequence parallelism.
+        reference_numerics (bool): Use full packed-row projection geometry, compact sparse slots,
+            explicit FP32 reductions and CUDA-compiled shared and routed SwiGLU in the backbone
+            and DSpark stages to diagnose BF16 differences.
+            Costs extra memory and compute. The default keeps the normal training kernels.
         vision_enabled (bool): The backbone reads images. ``forward`` then takes what the vision side
             made of them (:class:`ImageEmbeddings`), every router also carries the bias of the image
             tokens (``layers.*.ffn.gate.bias_vl`` of the checkpoint), and the tokens inside image
@@ -1505,6 +1531,7 @@ class DeepseekV41Config(MoEConfig):
     engram: EngramConfig | None = EngramConfig(**FLASH_ENGRAM)
     freeze_engram_tables: bool = False
     router_projection_block_size: int = Field(default=0, ge=0)
+    reference_numerics: bool = False
     initializer_range: float = 0.02
     vision_enabled: bool = False
 

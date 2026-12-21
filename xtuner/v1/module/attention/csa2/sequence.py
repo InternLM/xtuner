@@ -84,7 +84,13 @@ class AlignedRowMaps(NamedTuple):
 
 
 def aligned_row_maps(
-    cu_seq_lens: torch.IntTensor, length: int, last_valid: int, alignment: int, device: torch.device
+    cu_seq_lens: torch.IntTensor,
+    length: int,
+    last_valid: int,
+    alignment: int,
+    device: torch.device,
+    *,
+    minimum_tail: int = 0,
 ) -> AlignedRowMaps:
     """Map a packed row to the row that starts every document on a compression-
     group boundary.
@@ -96,6 +102,7 @@ def aligned_row_maps(
             no document.
         alignment (int): Tokens per compression group.
         device (torch.device): Device of the maps.
+        minimum_tail (int): Reserve one invalid slot per padding-only SP rank.
 
     Returns:
         AlignedRowMaps: ``source`` of shape ``[1, aligned_length]`` with the caller's position of
@@ -114,7 +121,10 @@ def aligned_row_maps(
         aligned_start = (cursor + alignment - 1) // alignment * alignment
         documents.append((start, aligned_start, end - start))
         cursor = aligned_start + end - start
-    aligned_length = cursor
+    # 和 AutoModel 一样保留调用方的最小行宽，最后一篇文档也要补全压缩组。
+    # 完整物理行宽会影响压缩、稀疏索引和矩阵运算的分块。
+    width = max(length, cursor + minimum_tail)
+    aligned_length = (width + alignment - 1) // alignment * alignment if documents else 0
     source = torch.full((1, aligned_length), -1, dtype=torch.long, device=device)
     for start, aligned_start, tokens in documents:
         source[0, aligned_start : aligned_start + tokens] = torch.arange(start, start + tokens, device=device)
@@ -122,16 +132,10 @@ def aligned_row_maps(
     kept_source = source.view(-1)[kept]
     target = torch.full((1, length), -1, dtype=torch.long, device=device)
     target.view(-1)[kept_source] = torch.arange(aligned_length, device=device)[kept]
-    # Every document owns the padding inserted after it; the last one has none.
-    ends = [aligned_start for _, aligned_start, _ in documents[1:]] + [aligned_length]
-    cu_aligned = cast(torch.IntTensor, torch.tensor([0, *ends], dtype=torch.int32))
+    # The invalid slots after a document stay in its physical span.
     offsets = (*tuple(aligned_start for _, aligned_start, _ in documents), aligned_length)
+    cu_aligned = cast(torch.IntTensor, torch.tensor(offsets, dtype=torch.int32))
     return AlignedRowMaps(source, target, cu_aligned, offsets, aligned_length, tuple(documents))
-
-
-def _first_true(mask: torch.Tensor, default: int) -> int:
-    found = torch.nonzero(mask)
-    return int(found[0]) if found.numel() else default
 
 
 class AlignedRow(NamedTuple):
@@ -215,15 +219,14 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
     ratio, which is only meaningful when the first token of a document opens a compression group.
     Padding tokens are inserted after a document when its span would leave the next one off a
     boundary. They belong to no document: they are never a key nor a query, and Engram does not
-    look across them. The padding at the tail of the caller's row is left out of the aligned row.
+    look across them. The caller's padding contributes only to the minimum width of the row.
 
     Args:
         seq_ctx (SequenceContext): Context of one packed row.
         alignment (int): Tokens per compression group.
 
     Returns:
-        AlignedRow | None: The aligned row, or ``None`` when every document already starts on a
-        boundary.
+        AlignedRow | None: The aligned row, or ``None`` when neither the starts nor the width change.
     """
     if alignment <= 1:
         return None
@@ -236,7 +239,7 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
     device = seq_ctx.input_ids.device
     maps = aligned_row_maps(cu_seq_lens, length, last_valid, alignment, device)
     documents = maps.documents
-    if all(aligned_start == start for start, aligned_start, _ in documents):
+    if not documents or (maps.length == length and all(new == start for start, new, _ in documents)):
         return None
 
     aligned_length = maps.length
@@ -271,9 +274,8 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
 class ShardAlignedRow(NamedTuple):
     """The stretch of the aligned row that one sequence-parallel rank runs on.
 
-    The rank keeps the tokens of its own shard of the caller's row. Under sequence parallelism the padding of the
-    caller's row stays in the aligned row, as invalid tokens of its last document, so that a rank whose shard holds
-    nothing else still has a stretch to run on.
+    Real tokens stay on their original rank. Ranks holding only padding split
+    the invalid tail so that each has a non-empty stretch to run on.
     """
 
     maps: AlignedRowMaps
@@ -375,8 +377,8 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
 
     Every rank derives the same maps of the whole row from the document lengths, which the split
     keeps in global coordinates, and keeps the tokens whose caller position falls in its own shard.
-    The stretches differ in length by the padding inserted inside them, so the ranks agree on the
-    longest one with one all-gather; it is the width every shard is padded to before a gather.
+    One sum of local padding counts gives every rank the global number of real tokens. The maps
+    then determine the width every shard is padded to before a gather.
 
     Args:
         seq_ctx (SequenceContext): Context of the caller's shard; ``split`` gave it the whole row's
@@ -397,23 +399,26 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
     device = seq_ctx.input_ids.device
     length = raw_input_ids.shape[-1]
     shard_start, shard_length = seq_ctx.shard_start, seq_ctx.input_ids.shape[-1]
-    maps = aligned_row_maps(cu_seq_lens, length, length, max(alignment, 1), device)
+    world = sp_mesh.size()
+    padding = torch.tensor(seq_ctx.num_padding, dtype=torch.long, device=device)
+    dist.all_reduce(padding, group=sp_mesh.get_group())
+    num_padding = int(padding.item())
+    last_valid = length - num_padding
+    # split 已将整行补到 world 的倍数。只含 padding 的分片仍需参与后续集合通信。
+    occupied = math.ceil(last_valid / shard_length) if shard_length else 0
+    empty = world - occupied
+    maps = aligned_row_maps(cu_seq_lens, length, last_valid, max(alignment, 1), device, minimum_tail=empty)
     if maps.length == 0:
         raise ValueError("Sequence parallelism needs a row with at least one document")
     source = maps.source[0]
-    world = sp_mesh.size()
-    step = math.ceil(length / world)
-    starts = [_first_true(source >= rank * step, maps.length) for rank in range(world + 1)]
+    starts = maps.target[0, :last_valid:shard_length].tolist()
+    if empty:
+        _, offset, size = maps.documents[-1]
+        tail = offset + size
+        starts.extend(tail + i * (maps.length - tail) // empty for i in range(empty))
+    starts.append(maps.length)
     start, stop = starts[seq_ctx.sp_rank], starts[seq_ctx.sp_rank + 1]
-
-    # One exchange for the two numbers only the ranks know together: the longest stretch, and the
-    # row's number of padding tokens, which is the sum over the shards. (A shard that is all padding
-    # reports its own start as the end of the real tokens, so the end is not a maximum over ranks.)
-    stats = torch.tensor([seq_ctx.num_padding, stop - start], dtype=torch.long, device=device)
-    gathered = [torch.empty_like(stats) for _ in range(world)]
-    dist.all_gather(gathered, stats, group=sp_mesh.get_group())
-    capacity = max(int(entry[1].item()) for entry in gathered)
-    num_padding = sum(int(entry[0].item()) for entry in gathered)
+    capacity = max(end - begin for begin, end in zip(starts, starts[1:]))
 
     local = source[start:stop] - shard_start
     target = maps.target[0, shard_start : shard_start + shard_length] - start

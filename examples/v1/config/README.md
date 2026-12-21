@@ -41,6 +41,55 @@ host budget.
 
 ## Native DSpark draft training
 
+Under BF16 FSDP, the backbone and draft layers carry the single-pass mHC mixing
+coefficients in FP32 between blocks. The residual streams stay in the activation dtype.
+The BF16 regression in `tests/model/test_deepseek_v41_mtp.py` exercises both ordinary
+forward execution and activation checkpointing.
+DSpark SDPA retains the input dtype of Q, K and V with a floating-point sink bias.
+
+For a numerical comparison with unsharded BF16 training, set
+`text_config.reference_numerics=True`, leave the two fixed projection block sizes at
+zero and use `vision_config.attn_impl="sdpa"` on image inputs. Use the same FP32
+matmul precision in both processes. Each SP rank pads selected projection inputs
+to the packed row width and discards the extra rows before routing or attention.
+This path also orders sparse slots, reduces mHC streams before the residual add,
+and accumulates expert outputs sequentially in global expert order. DSpark builds
+the shared branch first and gathers routed inputs in expert order so that repeated
+tokens contribute gradients in a consistent order. The backbone and DSpark
+both compile the shared and routed SwiGLU expressions on CUDA. This keeps the
+same rounding at the BF16 boundary even when the backbone is frozen.
+The routed backward uses Triton to accumulate each FP32
+router derivative in 512-column tiles, four rows per program. The first call
+may take longer to compile and the padded projections increase memory use.
+In this mode DSpark computes a mean per microbatch and multiplies by its
+fraction of the total loss weight, accounting for SP replicas. This matches
+the arithmetic of an independent row-by-row reference replay. Normal
+training divides local sums by the global denominator directly. Check
+uneven supervision counts because the two expressions round differently.
+
+Cross-rank reductions and optimizer updates need independent checks. Setting
+`grad_norm_dtype="float64"` keeps the norm in FP64 until clipping. A diagnostic
+runner can also set the language model's `replica_reduce_dtype` to
+`torch.float64` for full replicas and use `replicated_inputs=True` on the
+DSpark torch all-to-all dispatchers. Use the latter only for synchronous
+replicated training with identical inputs, routing and downstream gradients
+on all EP ranks, routing weights applied inside the activation, and no expert
+TP. It checks counts, rows and weights before merging copies, then restores
+the communication layout. Both options are off by default. Replaying a
+particular DP accumulation order requires separate communication hooks in
+the runner. These controls add synchronization, memory use and communication.
+
+Packed CSA² rounds the row width up to a whole compression group after aligning
+the documents. The input width is a lower bound. Padding never becomes a DSpark
+anchor or a prediction target. Sequence-parallel ranks with no real tokens keep
+an invalid stretch for collective operations.
+
+With Muon, the Markov lookup uses the embedding group's learning rate and
+weight decay. Set `embed_weight_decay=0.0` to match the NeMo Dion embedding
+group. The Markov output projection and confidence projection both use Muon.
+When switching from the older draft grouping, load the model weights and start
+fresh optimizer state. The previous AdamW moments belong to different groups.
+
 Both examples leave DSpark off by default. Set `ENABLE_MTP=1` for a source checkpoint
 containing the native `mtp.*` stages, a compatible layer schedule and target layer IDs.
 `MTP_NUM_ANCHORS` controls the number of anchor positions per packed row and defaults to 16.

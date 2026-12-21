@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.attention.csa2.compressor import CSA2Compressor
@@ -131,6 +132,7 @@ class CSA2Attention(nn.Module):
         seq_ctx: SequenceContext,
         *,
         csa2_state: CSA2State | None = None,
+        reference_numerics: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Attend and publish the CSA² state for the following layers.
@@ -142,6 +144,8 @@ class CSA2Attention(nn.Module):
             seq_ctx (SequenceContext): Sequence context of the packed row.
             csa2_state (CSA2State | None): State published by the preceding layers; ``None``
                 starts a new forward.
+            reference_numerics (bool): Match unsharded projection shapes and compact the valid
+                sparse slots into ascending order for numerical comparisons.
             **kwargs (Any): Further arguments of the shared calling convention, unused.
 
         Returns:
@@ -173,9 +177,14 @@ class CSA2Attention(nn.Module):
         query_latent = self.q_norm(self.wq_a(hidden_states))
         query = apply_tail_rope(self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim)), angles)
         # The window KV keeps its FP8 quantize/dequantize boundary in training.
-        window_kv = quantize_cache(
-            apply_tail_rope(self.kv_norm(self.wkv(hidden_states)), angles), format="fp8", block_size=32
-        )
+        projected_input = hidden_states
+        if reference_numerics and parallel:
+            assert shard is not None
+            projected_input = F.pad(hidden_states, (0, 0, 0, shard.maps.length - sequence))
+        projected = self.wkv(projected_input)
+        if projected_input is not hidden_states:
+            projected = projected[:, :sequence].contiguous()
+        window_kv = quantize_cache(apply_tail_rope(self.kv_norm(projected), angles), format="fp8", block_size=32)
         if parallel:
             assert shard is not None
             window_kv = gather_stretch(window_kv, shard)
@@ -201,7 +210,11 @@ class CSA2Attention(nn.Module):
                     # The projections are per token and stay local; the pooling sees the whole row on
                     # every rank and gives every rank the same main KV.
                     assert shard is not None
-                    values, scores = self.compressor.project(hidden_states)
+                    values, scores = self.compressor.project(projected_input)
+                    if projected_input is not hidden_states:
+                        values = values[:, :sequence].contiguous()
+                        if scores is not None:
+                            scores = scores[:, :sequence].contiguous()
                     latent = self.compressor.pool(
                         gather_stretch(values, shard),
                         gather_stretch(scores, shard) if scores is not None else None,
@@ -238,6 +251,7 @@ class CSA2Attention(nn.Module):
                     positions=positions,
                     offsets=offsets,
                     query_start=csa2_state.query_start,
+                    projection_rows=projected_input.size(1),
                 )
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
@@ -255,6 +269,12 @@ class CSA2Attention(nn.Module):
             kv_token_valid=csa2_state.row_token_valid,
             kv_seq_ids=csa2_state.row_seq_ids,
         )
+        if reference_numerics:
+            # Empty slots between the window and the compressed keys change reduction tiles.
+            sentinel = kv.size(1)
+            slots = slots.masked_fill(slots < 0, sentinel).sort(dim=-1).values
+            slots = slots.masked_fill(slots == sentinel, -1)
+            slots = F.pad(slots, (0, -slots.size(-1) % 512), value=-1)
         attended, log_sum = sparse_attention(
             query,
             kv,

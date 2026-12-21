@@ -4,7 +4,7 @@
 TestDSparkConfig:
     test_dspark_config_validation_and_from_hf  模型默认关闭草稿，显式启用时读取并验证原生配置
     test_dspark_hf_keys_and_fp32_pinning  检查草稿层权重映射和需要保留 FP32 的参数
-    test_muon_routes_mixed_expert_counts_and_markov_head  主干和草稿按各自专家数分组，Markov 输出头交给 AdamW
+    test_muon_routes_mixed_expert_counts_and_markov_head  核对混合专家数、Markov 查表和两个输出投影的更新规则
 TestDSparkLoading:
     test_quantized_and_unquantized_mtp_checkpoints_load_strictly  严格加载量化与未量化的三层草稿权重
     test_missing_mtp_scale_or_unknown_mtp_key_fails_strict_load  拒绝缺少缩放张量或包含未知草稿权重的检查点
@@ -13,14 +13,17 @@ TestDSparkAttention:
     test_swa_multi_anchor_mask_and_packed_doc_isolation  滑动窗口只允许读取当前文档与当前草稿块
     test_confidence_head_stop_gradient  校验置信头的梯度截断开关
 TestDSparkTraining:
+    test_uneven_rows_preserve_loss_arithmetic  有效位置数不同时核对全局均值与参考回放的逐行加权梯度
     test_joint_detached_attached_and_frozen_backbone_training  检查目标特征的梯度开关与仅训练草稿时的更新
     test_activation_checkpointing_matches_uncheckpointed_mtp  重计算前后草稿损失和梯度一致
 TestDSparkSequenceParallel:
+    test_bf16_fsdp_preserves_fp32_pre_mix  层间混合系数保留 FP32，主干和草稿隐藏状态仍使用 BF16
     test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32  分片和序列并行恢复的 FP32 结果与单进程一致
 TestAutoModelDSparkParity:
     test_single_and_packed_forward_loss_and_gradients_match_automodel  对照参考实现的单文档及打包样本前向、损失和梯度
     test_released_mtp_tensors_dequantize_bitwise_equal_to_automodel  抽取发布权重对照 FP8 和 FP4 反量化
 TestDSparkGPU:
+    test_reference_shared_experts_round_alike  主干和草稿层的共享专家在 BF16 舍入边界上使用相同激活
     test_gpu_production_mtp_experts_and_save_reload  使用正式专家算子验证草稿权重保存和严格重载
 TestDSparkExpertParallel:
     test_multi_gpu_fsdp2_ep_and_real_muon_step_with_mtp  多卡分片与专家并行下执行真实 Muon 更新
@@ -68,6 +71,7 @@ from xtuner.v1.model import (
 from xtuner.v1.model.base import HeadConfig
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
+    DeepseekV41DSparkHeadInputs,
     build_dspark_attention_mask,
     build_dspark_position_ids,
 )
@@ -310,10 +314,10 @@ class TestDSparkConfig:
             assert not state_tensor.is_meta and bool(torch.isfinite(state_tensor).all()), state_name
 
     def test_muon_routes_mixed_expert_counts_and_markov_head(self) -> None:
-        # 主干和草稿按各自专家数分组，Markov 输出头交给 AdamW。
+        # 主干和草稿按各自专家数分组，Markov 词表和两个输出投影按 NeMo Dion 约定更新。
         model = build_model()
         with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig(moe_gate_up_joint=False).build(model)
+            MuonConfig(moe_gate_up_joint=False, embed_lr=2e-5, embed_weight_decay=0.0).build(model)
         groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
 
         # Backbone has 4 routed experts -> fused_w1w3 gets 8, fused_w2 gets 4.
@@ -323,12 +327,12 @@ class TestDSparkConfig:
         assert groups[id(model.mtp[0].experts.fused_w1w3.weight)]["num_experts"] == 4
         assert groups[id(model.mtp[0].experts.fused_w2.weight)]["num_experts"] == 2
 
-        # main_proj is a regular 2D matrix -> Muon regular; markov_head & confidence_head -> AdamW.
         assert "algorithm" not in groups[id(model.mtp[0].main_proj.weight)]
         assert "num_experts" not in groups[id(model.mtp[0].main_proj.weight)]
-        assert groups[id(model.mtp[2].markov_head.embed.weight)].get("algorithm") == "adamw"
-        assert groups[id(model.mtp[2].markov_head.head.weight)].get("algorithm") == "adamw"
-        assert groups[id(model.mtp[2].confidence_head.proj.weight)].get("algorithm") == "adamw"
+        lookup = groups[id(model.mtp[2].markov_head.embed.weight)]
+        assert lookup["algorithm"] == "adamw" and lookup["lr"] == 2e-5 and lookup["weight_decay"] == 0.0
+        assert groups[id(model.mtp[2].markov_head.head.weight)] is groups[id(model.mtp[0].main_proj.weight)]
+        assert groups[id(model.mtp[2].confidence_head.proj.weight)] is groups[id(model.mtp[0].main_proj.weight)]
 
         # Draft-only training (`freeze_backbone=True`) builds Muon groups with only `mtp.*` parameters.
         frozen_backbone_model = build_model(tiny_mtp_config(freeze_backbone=True))
@@ -521,6 +525,36 @@ def _packed_sft_batch(pack_max_length: int = 20):
 class TestDSparkTraining:
     """Joint training and draft-only optimization."""
 
+    @pytest.mark.parametrize("reference", [False, True])
+    def test_uneven_rows_preserve_loss_arithmetic(self, reference: bool) -> None:
+        # 7 行各 80 个有效位置，另一行有 78 个。两种等价的平均方式在 FP32 反向舍入时会不同。
+        with cpu_runtime_devices():
+            model = build_model(
+                tiny_mtp_config(
+                    dspark=tiny_dspark_cfg(num_anchors=16, l1_loss_alpha=0, confidence_head_alpha=0),
+                    reference_numerics=reference,
+                )
+            )
+            batch = [_packed_sft_batch()[0] for _ in range(8)]
+            for item in batch:
+                item["anchor_positions"] = torch.full((1, 16), 1, dtype=torch.long)
+                item["loss_mask"] = torch.ones_like(item["shifted_labels"], dtype=torch.float32)
+            batch[1]["anchor_positions"][0, 0] = 4
+            ctx = model.build_loss_ctx_batch(batch)[0]["dspark"]
+            assert ctx.loss_kwargs.loss_weight_mask.sum().item() == 80
+            assert ctx.loss_kwargs.global_denominator.item() == 638
+            logits = torch.zeros(1, 16, 5, VOCAB, requires_grad=True)
+            inputs = DeepseekV41DSparkHeadInputs(torch.zeros(1, 16, 5, 1), logits, None, None)
+            loss, _ = ctx.forward(inputs, torch.zeros(VOCAB, 1))
+            total = torch.nn.functional.cross_entropy(
+                logits.flatten(0, 2), ctx.loss_kwargs.target_ids.flatten(), reduction="none"
+            ).sum()
+            expected = total / 80 * ((80 + 1e-6) / (638 + 1e-6)) if reference else total / 638
+            torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+            actual_grad = torch.autograd.grad(loss, logits)[0]
+            expected_grad = torch.autograd.grad(expected, logits)[0]
+            torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
     def test_joint_detached_attached_and_frozen_backbone_training(self) -> None:
         # 检查目标特征的梯度开关与仅训练草稿时的更新。
         batch = _packed_sft_batch(pack_max_length=20)
@@ -618,7 +652,14 @@ class TestDSparkTraining:
 # --------------------------------------------------------------------------- FSDP2 + SP=2 CPU gloo
 
 
-def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str) -> None:
+def _check_router_counts(model, output) -> None:
+    # 直接调用模型时也要读完训练器通常会消费的异步路由统计。
+    counts = output.tokens_per_expert_global
+    assert counts.shape == (len(model.layers), model.config.n_routed_experts)
+    assert (counts.sum(dim=-1) > 0).all()
+
+
+def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, reference: bool = False) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
         backend="gloo",
@@ -631,6 +672,7 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str) 
         sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
         cfg = tiny_mtp_config(
             dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False),
+            reference_numerics=reference,
         )
         model = build_model(cfg, device="cpu")
         state_file = f"{out_path}.init.pt"
@@ -653,6 +695,7 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str) 
             shard_seq_ctx = batch[0]["seq_ctx"].split(sp_mesh)
             with torch_moe_path():
                 outputs = model(shard_seq_ctx, loss_ctx_list[0])
+                _check_router_counts(model, outputs)
                 total = outputs.loss + outputs.mtp_loss
                 total.backward()
             model.scale_and_reduce_grad()
@@ -678,10 +721,52 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str) 
 
 
 class TestDSparkSequenceParallel:
-    """Compare a single model with two sharded CPU ranks."""
+    """检查混合精度以及分片后的主干和草稿输出。"""
 
-    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(self, tmp_path: Path) -> None:
-        # 分片和序列并行恢复的 FP32 结果与单进程一致。
+    @pytest.mark.parametrize("recompute_ratio", [0.0, 1.0])
+    def test_bf16_fsdp_preserves_fp32_pre_mix(self, tmp_path: Path, recompute_ratio: float) -> None:
+        # 在 FSDP 输入转换之后读取实际系数，验证有无重计算时跨层传值都不会降精度。
+        dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "mix_store"), 1), rank=0, world_size=1)
+        try:
+            with cpu_runtime_devices(), torch_moe_path(), ExitStack() as hooks:
+                model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(attn_backend="sdpa")))
+                model.fully_shard(
+                    FSDPConfig(
+                        param_dtype=torch.bfloat16,
+                        reduce_dtype=torch.float32,
+                        recompute_ratio=recompute_ratio,
+                        torch_compile=False,
+                    )
+                )
+                dtypes = []
+
+                def observe(module, args, kwargs):
+                    mix = kwargs["pre_mix"] if "pre_mix" in kwargs else args[1]
+                    if mix is not None:
+                        dtypes.append((args[0].dtype, mix.dtype))
+
+                for layer in [*model.layers.values(), *model.mtp]:
+                    block = getattr(layer, "_checkpoint_wrapped_module", layer)
+                    hooks.enter_context(block.register_forward_pre_hook(observe, with_kwargs=True))
+                attention = torch.nn.functional.scaled_dot_product_attention
+                sdpa = hooks.enter_context(
+                    patch.object(torch.nn.functional, "scaled_dot_product_attention", wraps=attention)
+                )
+                batch = _packed_sft_batch(pack_max_length=16)
+                output = model(batch[0]["seq_ctx"], model.build_loss_ctx_batch(batch)[0])
+                _check_router_counts(model, output)
+                assert dtypes == [(torch.bfloat16, torch.float32)] * (len(model.layers) - 1 + len(model.mtp))
+                assert len(sdpa.call_args_list) == len(model.mtp)
+                for call in sdpa.call_args_list:
+                    assert [x.dtype for x in call.args[:3]] == [torch.bfloat16] * 3
+                    assert call.kwargs["attn_mask"].dtype == torch.float32
+                (output.loss + output.mtp_loss).backward()
+        finally:
+            dist.destroy_process_group()
+
+    @pytest.mark.parametrize("reference", [False, True])
+    def test_fsdp2_and_sequence_parallel_match_single_rank_in_fp32(self, tmp_path: Path, reference: bool) -> None:
+        # 常规及参考路径下，分片和序列并行恢复的 FP32 结果与单进程一致。
         world_size = 2
         store_path = str(tmp_path / "gloo_store")
         out_path = str(tmp_path / "sp_result.pt")
@@ -689,7 +774,16 @@ class TestDSparkSequenceParallel:
         worker_env = {**os.environ, "PYTHONPATH": f"{repo_root}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
         procs = [
             subprocess.Popen(
-                [sys.executable, __file__, "sp_worker", str(rank), str(world_size), store_path, out_path],
+                [
+                    sys.executable,
+                    __file__,
+                    "sp_worker",
+                    str(rank),
+                    str(world_size),
+                    store_path,
+                    out_path,
+                    str(int(reference)),
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -710,7 +804,9 @@ class TestDSparkSequenceParallel:
 
         torch.set_num_threads(1)
         single = build_model(
-            tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False)),
+            tiny_mtp_config(
+                dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False), reference_numerics=reference
+            ),
             device="cpu",
         )
         single.load_state_dict(init_state)
@@ -732,8 +828,8 @@ class TestDSparkSequenceParallel:
             assert diff <= 2e-4, f"{name}: diff={diff:.3e} (norm={float(expected.norm()):.3e})"
 
 
-if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "sp_worker":
-    _sp_fsdp_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
+if __name__ == "__main__" and len(sys.argv) in (6, 7) and sys.argv[1] == "sp_worker":
+    _sp_fsdp_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6:] == ["1"])
 
 
 # --------------------------------------------------------------------------- AutoModel parity
@@ -743,7 +839,7 @@ if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "sp_worker":
 class TestAutoModelDSparkParity:
     """FP32 forward, loss, and parameter-gradient parity against NVIDIA NeMo AutoModel."""
 
-    def _build_pair(self, *, detach_target: bool = True):
+    def _build_pair(self, *, detach_target: bool = True, reference: bool = False):
         from nemo_automodel.components.models.common import BackendConfig
 
         ref = load_automodel_deepseek_v41()
@@ -821,12 +917,13 @@ class TestAutoModelDSparkParity:
                 hf_tensors[k] = v
 
         xt_cfg = tiny_mtp_config(
+            reference_numerics=reference,
             dspark=tiny_dspark_cfg(
                 num_anchors=2,
                 attn_backend="eager",
                 detach_target_features=detach_target,
                 detach_embed_and_head=True,
-            )
+            ),
         )
         xt_model = build_model(xt_cfg)
         with torch.no_grad():
@@ -838,9 +935,10 @@ class TestAutoModelDSparkParity:
 
         return ref, ref_target, ref_draft, xt_model
 
-    def test_single_and_packed_forward_loss_and_gradients_match_automodel(self) -> None:
-        # 对照参考实现的单文档及打包样本前向、损失和梯度。
-        ref, ref_target, ref_draft, xt_model = self._build_pair()
+    @pytest.mark.parametrize("reference", [False, True])
+    def test_single_and_packed_forward_loss_and_gradients_match_automodel(self, reference: bool) -> None:
+        # 对照 AutoModel 的单文档及打包样本前向、损失和梯度。
+        ref, ref_target, ref_draft, xt_model = self._build_pair(reference=reference)
         target_wrapper = ref.dspark_target.HFDSparkTargetModel(
             ref_target,
             target_layer_ids=[3, 4, 5],
@@ -1043,6 +1141,21 @@ class TestDSparkGPU:
 
     @pytest.mark.gpu
     @needs_gpu
+    @torch.no_grad()
+    def test_reference_shared_experts_round_alike(self) -> None:
+        # 两个输入在 BF16 中均可精确表示，激活结果非常接近两个相邻 BF16 值的中点。
+        from xtuner.v1.module.decoder_layer.deepseek_v41.reference import shared_swiglu
+
+        model = build_model(tiny_mtp_config(reference_numerics=True, freeze_backbone=True))
+        gate = torch.full((1, 2, 16), 0.0004444122314453125, device="cuda", dtype=torch.bfloat16)
+        up = torch.full_like(gate, 0.490234375)
+        expected = shared_swiglu(gate, up, limit=model.config.swiglu_limit)
+        for block in [*model.layers.values(), *model.mtp]:
+            actual = block.shared_experts.act_fn(gate, up)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.gpu
+    @needs_gpu
     def test_gpu_production_mtp_experts_and_save_reload(self, tmp_path: Path) -> None:
         # 使用正式专家算子验证草稿权重保存和严格重载。
         torch.manual_seed(0)
@@ -1132,6 +1245,7 @@ def _ep_fsdp_muon_gpu_worker(rank: int, world_size: int, store_path: str, out_di
             loss_ctx_0 = model.build_loss_ctx_batch(batch)[0]
             seq_ctx = batch[0]["seq_ctx"].to("cuda")
             out_0 = model(seq_ctx, loss_ctx_0)
+            _check_router_counts(model, out_0)
             total_0 = out_0.loss + out_0.mtp_loss
             total_0.backward()
             model.scale_and_reduce_grad()
@@ -1149,6 +1263,7 @@ def _ep_fsdp_muon_gpu_worker(rank: int, world_size: int, store_path: str, out_di
 
             loss_ctx_1 = model.build_loss_ctx_batch(batch)[0]
             out_1 = model(seq_ctx, loss_ctx_1)
+            _check_router_counts(model, out_1)
             assert torch.isfinite(out_1.mtp_loss)
 
             if not freeze_backbone:

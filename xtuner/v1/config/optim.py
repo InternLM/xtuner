@@ -151,10 +151,14 @@ class MuonConfig(OptimConfig):
         # Parameters a module keeps in two dimensions without being one matrix, such as a lookup
         # table or per-channel gains: they take AdamW, as the embeddings do.
         muon_excluded: set[Tensor] = set()
+        muon_roles: dict[Tensor, Literal["embedding", "matrix"]] = {}
         for module in model.modules():
             get_muon_excluded_params = getattr(module, "get_muon_excluded_params", None)
             if callable(get_muon_excluded_params):
                 muon_excluded.update(get_muon_excluded_params())
+            get_muon_param_roles = getattr(module, "get_muon_param_roles", None)
+            if callable(get_muon_param_roles):
+                muon_roles.update(get_muon_param_roles())
 
         untrainable_names = []
         num_total = 0
@@ -199,15 +203,15 @@ class MuonConfig(OptimConfig):
             num_total += n
             if name in trainable_names:
                 num_total_requires_grad += n
-                # Muon only applies to 2D matrices; 3D tensors (e.g. depthwise conv1d) and 1D tensors use AdamW,
-                # matching Megatron and Automodel. Effectively-1D tensors where one dimension accounts for all
-                # elements (e.g. shape [1, D]) should also be excluded, hence the `p.numel() not in p.shape` condition.
+                # 模块可标明词表查找和单输出投影的角色。其余参数沿用原有的名称与形状规则。
+                role = muon_roles.get(p)
+                is_embedding = role == "embedding" or "embed_tokens" in name
                 is_muon_tensor = (
                     p not in muon_excluded
                     and p.ndim == 2
-                    and "embed_tokens" not in name
+                    and not is_embedding
                     and "lm_head" not in name
-                    and p.numel() not in p.shape
+                    and (role == "matrix" or p.numel() not in p.shape)
                 )
                 if is_muon_tensor:
                     p_experts = param_num_experts.get(p, num_experts)
@@ -227,7 +231,7 @@ class MuonConfig(OptimConfig):
                         if dist.get_rank() == 0:
                             logger.info(f"Muon regular param: [{name}]: shape = {p.shape}")
                 else:
-                    if "embed_tokens" in name:
+                    if is_embedding:
                         embed_params.append(p)
                     elif "lm_head" in name:
                         lm_head_params.append(p)

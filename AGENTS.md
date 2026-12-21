@@ -59,6 +59,22 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 验证 DSpark 时分别覆盖文本、带图输入和关闭草稿的加载路径。图像区段只提供上下文，草稿的预测目标应位于同一文档的受监督文本内。回归入口为 `tests/model/test_deepseek_v41_mtp.py` 和 `tests/model/test_deepseek_v41_mtp_vl.py`。
 
+混合精度下主干和 DSpark 层间传递的 `pre_mix` 必须保留 FP32。FSDP 单元可声明 `fsdp_cast_forward_inputs = False` 以保留混合输入类型，参数和梯度仍遵循各自的精度策略。用 `test_bf16_fsdp_preserves_fp32_pre_mix` 核对重计算开关。
+
+CSA² 以调用方行宽为下限，对最后一篇文档也补齐压缩组。SP 各分片汇总有效长度后计算同一组位置映射，纯填充分片仍须参与通信。用 `tests/module/attention/test_csa2_sequence*.py` 核对单进程和多进程的恢复位置及梯度。
+
+DSpark 的 Markov 查表参数使用嵌入组，Markov 输出投影和单输出置信度投影使用 Muon。只有显式声明 `get_muon_param_roles()` 的模块会覆盖查表和单输出矩阵的默认分类。调整时核对 `test_muon_routes_mixed_expert_counts_and_markov_head` 以及 `tests/optim/test_muon_param_routing.py`。
+
+DSpark 的 SDPA 接收原有精度的 Q、K、V，注意力汇点偏置保留 FP32。用 `tests/model/test_deepseek_v41_mtp.py` 核对 FSDP 和重计算下的数据类型。排查 BF16 舍入可显式启用 `reference_numerics` 和视觉侧 `attn_impl="sdpa"`，默认训练路径不启用。验证打包行的投影尺寸、有效稀疏槽位及按专家编号累加的顺序时，分别运行 CSA²、`tests/ops/test_unpermute_sum.py` 和图文回归。
+
+参考模式下，冻结主干和草稿层的共享专家均使用融合 SwiGLU。用 `test_reference_shared_experts_round_alike` 检查两端的 BF16 舍入。
+
+参考路径先构建共享专家分支，再按专家顺序索引路由输入，以固定反向传播时重复 token 的累加顺序。调整激活时用 `tests/ops/test_deepseek_v41_activation.py` 核对空专家、截断边界、尾块以及 FP32 路由权重梯度。跨卡归约与优化器更新需单独对比。
+
+参考模式先求各微批均值再按有效位置权重加权，分母要计入 SP 副本数。常规训练直接使用全局分母。用 `test_uneven_rows_preserve_loss_arithmetic` 检查有效长度不齐时的损失和梯度。
+
+只有各 EP 来源的路由、输入与下游梯度相同时才可显式设置 `replicated_inputs`。用 `tests/module/dispatcher/test_router_weight_in_activation.py` 检查副本合并和拒绝不一致输入，用 `tests/utils/test_dtensor_norm_distributed.py` 检查高精度副本均值写回和裁剪范数。按 DP 行号归并需要在对照脚本另行安装通信钩子。
+
 减层保留 DSpark 需要显式指定特征层。用 `tests/model/test_deepseek_v41_crop.py` 核对裁剪后的层号、权重索引、量化缩放和源目录保护。
 
 修改 Muon 卸载更新时，先按完整专家切分本地正交化，再核对参数、动量、方差和额外显存峰值。对应 `tests/optim/test_muon.py` 的 `test_swapped_local_expert_step` 和 `test_large_adamw_swap_step`。

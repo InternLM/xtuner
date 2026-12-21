@@ -170,8 +170,9 @@ def routed_expert_records(model: torch.nn.Module) -> Iterator[dict[int, list]]:
                 image_mask=None,
                 _index=index,
                 _original=original_gate,
+                **gate_kwargs,
             ):
-                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask)
+                result = _original(hidden_states, rollout_routed_experts, image_mask=image_mask, **gate_kwargs)
                 records[_index] = [hidden_states, result, None]
                 return result
 

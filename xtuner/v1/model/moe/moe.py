@@ -216,6 +216,7 @@ class MoE(BaseModel):
     expert_tp_mesh: DeviceMesh | None = None
     ep_tp_mesh: DeviceMesh | None = None
     dense_decoder_layer_cls = DenseDecoderLayer
+    replica_reduce_dtype: torch.dtype | None = None
     moe_decoder_layer_cls = MoEDecoderLayer
     mtp_layer_cls = MTPLayer
     mtp_block_cls = MTPBlock
@@ -1584,7 +1585,7 @@ class MoE(BaseModel):
                     continue
                 yield name, param
 
-        reduce_replicated_grads(jobs())
+        reduce_replicated_grads(jobs(), accumulation_dtype=self.replica_reduce_dtype)
 
     def cal_grad_norm(self, grads: list[DTensor], dtype=torch.float32):
         # Keep the established reduction order (and therefore FP8 training
