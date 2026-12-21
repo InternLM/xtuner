@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 import random
 import time
@@ -255,7 +256,8 @@ class RLDataPacker:
     Ordering is a per-strategy decision: ``legacy`` and ``greedy`` shuffle the visit
     order before packing unless ``XTUNER_DETERMINISTIC`` is set, ``balance`` performs
     its own seeded length grouping, ``native`` keeps the input order, and ``lpt`` shuffles
-    finished packs unless ``XTUNER_DETERMINISTIC`` is set.
+    finished packs on the baseline path (or shuffles equal-load tie runs and shared
+    step/slot orders on the balanced path) unless ``XTUNER_DETERMINISTIC`` is set.
     """
 
     def __init__(
@@ -278,16 +280,17 @@ class RLDataPacker:
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_seed = pack_seed
         self.split_size = 1024
-        non_lpt_impls: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
+        strategy_map: dict[str, Callable[[list[int], Sequence[int]], PackedDataIndices]] = {
             "legacy": self._legacy_pack,
             "greedy": self._greedy_pack,
             "balance": self._balance_pack,
             "native": self._native_pack,
+            "lpt": self._lpt_pack,
         }
-        if pack_strategy != "lpt" and pack_strategy not in non_lpt_impls:
+        if pack_strategy not in strategy_map:
             raise ValueError(f"Unknown packing strategy: {pack_strategy}")
         self.pack_strategy = pack_strategy
-        self._non_lpt_impl = non_lpt_impls.get(pack_strategy)
+        self._impl = strategy_map[pack_strategy]
 
     @property
     def supports_load_balance(self) -> bool:
@@ -323,6 +326,10 @@ class RLDataPacker:
         for name, values in (("group_ids", group_ids), ("aux_loads", aux_loads)):
             if values is not None and len(values) != len(data_lengths):
                 raise ValueError(f"{name} length {len(values)} must match data_lengths length {len(data_lengths)}")
+        if group_ids is not None:
+            for data_index, group_id in enumerate(group_ids):
+                if type(group_id) is not int:
+                    raise ValueError(f"group_ids[{data_index}] must be an int, got {group_id!r}")
         if aux_loads is not None:
             for data_index, load in enumerate(aux_loads):
                 if type(load) is not int or load < 0:
@@ -336,10 +343,10 @@ class RLDataPacker:
                 )
 
         data_indices = list(range(len(data_lengths)))
-        if self._non_lpt_impl is None:
+        if self.supports_load_balance and (group_ids is not None or aux_loads is not None):
             packed_data_indices = self._lpt_pack(data_indices, data_lengths, group_ids=group_ids, aux_loads=aux_loads)
         else:
-            packed_data_indices = self._non_lpt_impl(data_indices, data_lengths)
+            packed_data_indices = self._impl(data_indices, data_lengths)
         padding_tokens = self._count_padding_tokens(packed_data_indices, data_lengths)
         return packed_data_indices, padding_tokens
 
@@ -521,10 +528,7 @@ class RLDataPacker:
         group_ids: Sequence[int] | None = None,
         aux_loads: Sequence[int] | None = None,
     ) -> PackedDataIndices:
-        num_tokens = [data_lengths[index] for index in data_indices]
-        min_per_dp = max(
-            self.optimizer_steps, math.ceil(math.ceil(sum(num_tokens) / self.pack_max_length) / self.dp_size)
-        )
+        min_per_dp = max(self.optimizer_steps, math.ceil(sum(data_lengths) / (self.pack_max_length * self.dp_size)))
         has_aux_loads = bool(aux_loads and any(aux_loads))
         loads = aux_loads if aux_loads is not None else [0] * len(data_lengths)
 
@@ -533,7 +537,7 @@ class RLDataPacker:
 
         def run_global_lpt() -> list[PackIndices]:
             return get_lpt_pack_infos(
-                data_indices, num_tokens, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
+                data_indices, data_lengths, self.pack_max_length, min_per_dp * self.dp_size, self.dp_size
             )
 
         # 1. Multi-group heuristic: assign per-group samples across DP ranks and pack each rank
@@ -549,9 +553,22 @@ class RLDataPacker:
             if target_packs > min_per_dp:
                 global_packs = run_global_lpt()
             if global_packs is None or target_packs <= len(global_packs) // self.dp_size:
-                for packs in per_dp:
+                for dp_rank, packs in enumerate(per_dp):
                     packs.sort(key=pack_load_key, reverse=True)
-                    packs.extend([] for _ in range(target_packs - len(packs)))
+                    ordered: list[PackIndices] = []
+                    for (non_empty, _), run_iter in itertools.groupby(
+                        packs, key=lambda p: (bool(p), pack_load_key(p))
+                    ):
+                        run = list(run_iter)
+                        if non_empty and len(run) > 1:
+                            if XTUNER_DETERMINISTIC:
+                                shift = dp_rank % len(run)
+                                run = run[shift:] + run[:shift]
+                            else:
+                                random.shuffle(run)
+                        ordered.extend(run)
+                    ordered.extend([] for _ in range(target_packs - len(ordered)))
+                    per_dp[dp_rank] = ordered
                 return self._schedule_balanced_packs(per_dp)
 
         # 2. Global LPT path (baseline or over-budget fallback).
@@ -639,7 +656,7 @@ class RLDataPacker:
         takes precedence over intra-step modality mixing.
         """
         width = len(per_dp[0])
-        num_steps = min(width, self.optimizer_steps)
+        num_steps = self.optimizer_steps
         slots = [list(range(step, width, num_steps)) for step in range(num_steps)]
         if not XTUNER_DETERMINISTIC:
             random.shuffle(slots)
@@ -647,23 +664,42 @@ class RLDataPacker:
                 random.shuffle(row)
         partitioned: PackedDataIndices = [[[packs[i] for i in row] for row in slots] for packs in per_dp]
 
-        # Prevent sparse batches from concentrating all real packs into a subset of optimizer steps.
+        # When sparse batches produce globally empty steps, rebalance real packs across steps
+        # within the fixed per-DP slot matrix and drop any remaining globally empty steps.
         step_non_empty = [
             [(dp, slot) for dp, rank in enumerate(partitioned) for slot, pack in enumerate(rank[step]) if pack]
             for step in range(num_steps)
         ]
-        for empty_step, entries in enumerate(step_non_empty):
-            if entries:
-                continue
-            donor_step = max(range(num_steps), key=lambda step: len(step_non_empty[step]))
-            if len(step_non_empty[donor_step]) <= 1:
-                break
-            dp, slot = step_non_empty[donor_step].pop()
-            partitioned[dp][empty_step][0], partitioned[dp][donor_step][slot] = (
-                partitioned[dp][donor_step][slot],
-                partitioned[dp][empty_step][0],
-            )
-            entries.append((dp, 0))
+        if any(not entries for entries in step_non_empty):
+            while True:
+                order = sorted(range(num_steps), key=lambda step: len(step_non_empty[step]))
+                move = None
+                for target in order:
+                    target_empty = {
+                        dp: slot
+                        for dp, rank in enumerate(partitioned)
+                        for slot, pk in enumerate(rank[target])
+                        if not pk
+                    }
+                    move = next(
+                        (
+                            (donor, idx, target, target_empty[dp])
+                            for donor in reversed(order)
+                            if len(step_non_empty[donor]) > len(step_non_empty[target]) + 1
+                            for idx in range(len(step_non_empty[donor]) - 1, -1, -1)
+                            if (dp := step_non_empty[donor][idx][0]) in target_empty
+                        ),
+                        None,
+                    )
+                    if move is not None:
+                        break
+                if move is None:
+                    break
+                donor, idx, target, target_slot = move
+                dp, donor_slot = step_non_empty[donor].pop(idx)
+                partitioned[dp][target][target_slot] = partitioned[dp][donor][donor_slot]
+                partitioned[dp][donor][donor_slot] = []
+                step_non_empty[target].append((dp, target_slot))
         valid_steps = [step for step, entries in enumerate(step_non_empty) if entries]
         return [[rank[step] for step in valid_steps] for rank in partitioned]
 
