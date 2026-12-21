@@ -15,7 +15,6 @@ import json
 import threading
 from collections import Counter
 from typing import Any, Coroutine
-from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -24,6 +23,7 @@ from xtuner.v1.utils import get_logger
 
 from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
+    backend_host,
     bind_session_id,
     split_session_path,
     validate_client_max_size,
@@ -53,10 +53,6 @@ def _headers(headers) -> list[tuple[str, str]]:
     return [(key, value) for key, value in headers.items() if key.lower() not in blocked]
 
 
-def _backend_host(url: str) -> str:
-    return urlsplit(url).hostname or url
-
-
 class SessionAffinityRouter:
     """Route external HTTP sessions to fixed SessionServer entrypoints.
 
@@ -79,8 +75,10 @@ class SessionAffinityRouter:
         self.retired: set[str] = set()
         self.in_flight: Counter[str] = Counter()
         self.assigned: Counter[str] = Counter()
+        self._backend_hosts: dict[str, str] = {}
         self._assign_seq = 0
         self._last_assigned_seq: dict[str, int] = {}
+        self._last_host_assigned_seq: dict[str, int] = {}
         self.max_sessions = max_sessions
         self.client: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
@@ -101,7 +99,10 @@ class SessionAffinityRouter:
 
         async def update() -> None:
             self.backends = {url.rstrip("/") for url in urls}
+            self._backend_hosts = {url: backend_host(url) for url in self.backends}
+            active_hosts = set(self._backend_hosts.values())
             self._last_assigned_seq = {k: v for k, v in self._last_assigned_seq.items() if k in self.backends}
+            self._last_host_assigned_seq = {k: v for k, v in self._last_host_assigned_seq.items() if k in active_hosts}
 
         self._call(update())
 
@@ -114,9 +115,10 @@ class SessionAffinityRouter:
                 normalized = url.rstrip("/")
                 if active:
                     self.backends.add(normalized)
+                    self._backend_hosts[normalized] = backend_host(normalized)
                 else:
                     self.backends.discard(normalized)
-                    self._last_assigned_seq.pop(normalized, None)
+                    self._backend_hosts.pop(normalized, None)
 
         self._call(update())
 
@@ -152,26 +154,26 @@ class SessionAffinityRouter:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout=60)
 
     def _select_backend(self) -> str:
-        host_assigned: Counter[str] = Counter()
+        host_counts: Counter[str] = Counter()
         host_in_flight: Counter[str] = Counter()
+        host_assigned: Counter[str] = Counter()
         for backend in self.backends:
-            host = _backend_host(backend)
-            host_assigned[host] += self.assigned[backend]
+            host = self._backend_hosts[backend]
+            host_counts[host] += 1
             host_in_flight[host] += self.in_flight[backend]
-        url = min(
+            host_assigned[host] += self.assigned[backend]
+        return min(
             self.backends,
             key=lambda item: (
                 self.in_flight[item],
                 self.assigned[item],
-                host_assigned[_backend_host(item)],
-                host_in_flight[_backend_host(item)],
+                host_in_flight[self._backend_hosts[item]] / host_counts[self._backend_hosts[item]],
+                host_assigned[self._backend_hosts[item]] / host_counts[self._backend_hosts[item]],
+                self._last_host_assigned_seq.get(self._backend_hosts[item], 0),
                 self._last_assigned_seq.get(item, 0),
                 item,
             ),
         )
-        self._assign_seq += 1
-        self._last_assigned_seq[url] = self._assign_seq
-        return url
 
     def _acquire(self, session_id: str | None) -> str:
         if session_id in self.retired:
@@ -192,6 +194,9 @@ class SessionAffinityRouter:
                 )
             url = self._select_backend()
             if session_id is not None:
+                self._assign_seq += 1
+                self._last_assigned_seq[url] = self._assign_seq
+                self._last_host_assigned_seq[self._backend_hosts[url]] = self._assign_seq
                 self.bindings[session_id] = url
                 self.assigned[url] += 1
                 self.logger.info(f"Session affinity assigned session={session_id} backend={url}")

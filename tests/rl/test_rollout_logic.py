@@ -826,8 +826,7 @@ class TestSessionRouter(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(await router.get_worker(7), actor_1)
 
-    async def test_round_robin_interleaves_across_hosts(self):
-        # 行为:多机多卡入口按 host 交错轮询,避免会话数少于总卡数时集中在单台机器。
+    def _build_two_host_registry(self):
         actors = [object() for _ in range(4)]
         engines = tuple(
             RolloutEngine(
@@ -853,14 +852,34 @@ class TestSessionRouter(unittest.IsolatedAsyncioTestCase):
                 (3, actors[3], "http://10.0.0.2:8001", "http://10.0.0.2:9001"),
             ),
         )
+        return registry, actors
+
+    async def test_round_robin_interleaves_across_hosts(self):
+        # 行为:多机多卡入口按 host 交错轮询,避免会话数少于总卡数时集中在单台机器。
+        registry, actors = self._build_two_host_registry()
         router = SessionRouter(registry, max_idle_seconds=None)
 
-        first = await router.get_worker(101)
-        second = await router.get_worker(102)
-        third = await router.get_worker(103)
-        fourth = await router.get_worker(104)
+        chosen = [await router.get_worker(101 + idx) for idx in range(4)]
+        self.assertEqual(chosen, [actors[0], actors[2], actors[1], actors[3]])
 
-        self.assertEqual([first, second, third, fourth], [actors[0], actors[2], actors[1], actors[3]])
+    async def test_round_robin_does_not_starve_rank_across_worker_churn(self):
+        # 行为: worker 异常摘除又恢复时,不因下标取模偏移而跳过并饿死某个活跃 rank。
+        registry, actors = self._build_two_host_registry()
+        router = SessionRouter(registry, max_idle_seconds=None)
+
+        first = await router.get_worker(201)
+        registry.mark_unhealthy_ranks({2})
+        second = await router.get_worker(202)
+        inactive_groups = registry.get_target_state_worker_groups(WorkerLifecycleState.INACTIVE)
+        registry.set_groups_state(
+            groups=inactive_groups,
+            target_state=WorkerLifecycleState.ACTIVE,
+            source_state=WorkerLifecycleState.INACTIVE,
+        )
+        third = await router.get_worker(203)
+        fourth = await router.get_worker(204)
+
+        self.assertEqual({first, second, third, fourth}, set(actors))
 
 
 class TestSGLangWorker(unittest.TestCase):

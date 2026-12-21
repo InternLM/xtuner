@@ -3,7 +3,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import numpy as np
@@ -14,9 +13,11 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.utils import free_object_refs
 from xtuner.v1.utils import get_logger
 
+from .session_routing import backend_host
+
 
 if TYPE_CHECKING:
-    from .worker_registry import RolloutWorkerRegistry
+    from .worker_registry import RolloutWorkerRegistry, WorkerSnapshot
 
 logger = get_logger()
 
@@ -77,13 +78,14 @@ def routed_expert_row_count(token_count: int) -> int:
     return max(token_count - 1, 0)
 
 
-def _interleave_by_host(candidates: Sequence[Any]) -> list[Any]:
-    by_host: OrderedDict[str, list[Any]] = OrderedDict()
+def _interleave_by_host(candidates: Sequence["WorkerSnapshot"]) -> list["WorkerSnapshot"]:
+    if not candidates:
+        return []
+    by_host: OrderedDict[str, list["WorkerSnapshot"]] = OrderedDict()
     for worker in candidates:
-        raw_url = getattr(worker, "session_url", None) or getattr(worker, "url", None) or ""
-        host = urlsplit(raw_url).hostname or "" if raw_url else ""
+        host = backend_host(worker.session_url or worker.url)
         by_host.setdefault(host, []).append(worker)
-    spread: list[Any] = []
+    spread: list["WorkerSnapshot"] = []
     max_per_host = max(len(workers) for workers in by_host.values())
     for idx in range(max_per_host):
         for workers in by_host.values():
@@ -106,7 +108,8 @@ class SessionRouter:
         # OrderedDict: key=session_id -> value=(worker_rank, last_used_ts)
         self._map: OrderedDict[int, tuple[int, float]] = OrderedDict()
 
-        self._round_robin_cursor = 0
+        self._select_seq = 0
+        self._last_selected_seq: dict[int, int] = {}
         self._lock = asyncio.Lock()
         self.logger = get_logger()
 
@@ -136,8 +139,12 @@ class SessionRouter:
         if not candidates:
             return -1, None
         spread = _interleave_by_host(candidates)
-        worker = spread[self._round_robin_cursor % len(spread)]
-        self._round_robin_cursor += 1
+        worker = min(
+            enumerate(spread),
+            key=lambda pair: (self._last_selected_seq.get(pair[1].rank, 0), pair[0]),
+        )[1]
+        self._select_seq += 1
+        self._last_selected_seq[worker.rank] = self._select_seq
         return worker.rank, worker.actor
 
     async def get_worker(self, session_id: int) -> Optional[Any]:
