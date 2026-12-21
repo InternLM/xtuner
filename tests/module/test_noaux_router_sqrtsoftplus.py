@@ -1,10 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """``sqrtsoftplus`` scoring of the NoAux router, used by DeepSeek-V4."""
 
+import math
+
 import pytest
 import torch
 
-from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig, _sqrt_softplus
 
 
 def build(scoring_func="sqrtsoftplus", **overrides):
@@ -37,6 +39,32 @@ def test_sqrtsoftplus_matches_the_formula_and_selects_with_the_bias():
     weights = scores.gather(1, expected_ids)
     weights = weights / weights.sum(dim=-1, keepdim=True) * 1.5
     torch.testing.assert_close(results["topk_weights"], weights, rtol=1e-6, atol=1e-7)
+
+
+def test_extreme_negative_logits_keep_a_finite_accurate_gradient():
+    # 极端负 logits：softplus 下溢成 0 后 sqrt 的反向是除以 0，经掩码的 0 × inf 变 NaN；稳定分支换成渐近式 exp(x/2)。
+    logits = torch.tensor([[-21.0, -30.0, -90.0, -120.0, -150.0, -40.0]], requires_grad=True)
+    config = NoAuxRouterConfig(
+        n_group=1,
+        topk_group=1,
+        scoring_func="sqrtsoftplus",
+        router_scaling_factor=1.0,
+        norm_topk_prob=False,
+        router_bias_update_speed=0.0,
+    )
+    router = config.build(n_routed_experts=6, num_experts_per_tok=1)
+    router.cpu()
+    with torch.no_grad():
+        router.e_score_correction_bias.zero_()
+    router(logits)["topk_weights"].sum().backward()
+    assert bool(torch.isfinite(logits.grad).all())
+    # 选中者是最不负的 -21；sqrt(softplus) 的导数 sigmoid(x) / (2 * score) 在负区就是 exp(x/2) / 2。
+    expected = torch.zeros_like(logits)
+    expected[0, 0] = math.exp(-21.0 / 2) / 2
+    torch.testing.assert_close(logits.grad, expected, rtol=1e-4, atol=1e-12)
+    # 阈值之下的渐近式和朴素式仍然一致（softplus 未下溢处相对差约 1e-9）。
+    xs = torch.tensor([-25.0, -40.0, -60.0])
+    torch.testing.assert_close(_sqrt_softplus(xs), torch.nn.functional.softplus(xs).sqrt(), rtol=1e-6, atol=0.0)
 
 
 def test_the_bias_only_changes_the_selection():

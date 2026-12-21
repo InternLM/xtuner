@@ -251,8 +251,9 @@ def token_unpermute_sum_fp32(input_act: Tensor, row_of_slot: Tensor, topk: int) 
     dtype, which in bfloat16 rounds after every expert.
     """
     assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
-    # gather then sum: a fixed order of the additions, so the result does not depend on the schedule
-    return input_act.float()[row_of_slot.long().view(-1, topk)].sum(dim=1).to(input_act.dtype)
+    # gather in the input's dtype (exact), then the fixed-order sum in float32, so the result does
+    # not depend on the schedule; gathering first halves the float32 temporary of upcasting first
+    return input_act[row_of_slot.long().view(-1, topk)].float().sum(dim=1).to(input_act.dtype)
 
 
 def cuda_token_unpermute_torch(

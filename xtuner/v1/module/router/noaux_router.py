@@ -11,6 +11,25 @@ from xtuner.v1.utils.device import get_device
 from .protocol import RouterProtocol, RouterResults
 
 
+# Below this logit the sqrt branch is swapped for its asymptote exp(x / 2) (see _sqrt_softplus).
+_SQRT_SOFTPLUS_STABLE_BELOW = -20.0
+
+
+def _sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
+    """DeepSeek-V4's router scoring, stable for very negative logits.
+
+    For ``x < -20`` the softplus underflows towards zero (from about ``-104`` on it is exactly zero
+    in float32), and the backward of ``sqrt`` then divides by zero; the asymptote ``exp(x / 2)``
+    agrees with ``sqrt(softplus(x))`` to about 1e-9 relative there and has the clean gradient
+    ``exp(x / 2) / 2``. The sqrt branch runs on inputs clamped at the threshold, so its backward is
+    always finite: through ``torch.where`` an unselected branch with an infinite gradient would turn
+    the masked gradient into NaN.
+    """
+    clamped = logits.clamp_min(_SQRT_SOFTPLUS_STABLE_BELOW)
+    plain = torch.nn.functional.softplus(clamped).sqrt()
+    return torch.where(logits < _SQRT_SOFTPLUS_STABLE_BELOW, torch.exp(logits * 0.5), plain)
+
+
 class NoAuxRouterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scoring_func: Annotated[Literal["sigmoid", "softmax", "sqrtsoftplus"], Parameter(group="router")]
@@ -82,8 +101,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
         elif self.scoring_func == "sqrtsoftplus":
-            # DeepSeek-V4: sqrt(log(1 + exp(x)))
-            scores = torch.nn.functional.softplus(logits).sqrt()
+            scores = _sqrt_softplus(logits)
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
@@ -189,7 +207,7 @@ class NoAuxGroupedRouter(NoAuxRouter):
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
         elif self.scoring_func == "sqrtsoftplus":
-            scores = torch.nn.functional.softplus(logits).sqrt()
+            scores = _sqrt_softplus(logits)
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
