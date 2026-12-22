@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
@@ -832,7 +833,6 @@ class BaseRLTrainer:
             for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg)
             if getattr(task.agent_loop_config, "mode", "train") == "train"
             and (policy := task.agent_loop_config.reasoning_repetition) is not None
-            and policy.words is not None
         }
         agent_loop_manager = cfg.agent_loop_manager_cfg.build(
             rollout_controller=self.rollout_controller,
@@ -1157,12 +1157,13 @@ class BaseRLTrainer:
         self.logger.info(f"generate {train_sample_count} samples for training")
 
         def train() -> TrainInfo:
+            repetition: Counter[str] = Counter()
             if self._repetition_detectors:
                 for group in train_batch:
                     for state in group:
                         detector = self._repetition_detectors.get(state.task_name or "")
                         if detector is not None:
-                            detector.apply(state)
+                            repetition.update(detector.apply(state))
             # 同步大段留在一个线程：轨迹写盘、资源切换和 controller.fit 不接触 manager / ReplayBuffer。
             train_trajectory_dir = self.exp_dir / "train_rollout"
             train_trajectory_dir.mkdir(parents=True, exist_ok=True)
@@ -1191,6 +1192,7 @@ class BaseRLTrainer:
                 finally:
                     self._release_train_batch_resources(train_batch)
 
+            data_info.update({f"repetition/{key}": float(value) for key, value in repetition.items()})
             data_info["invalid_train_groups"] = dropped_groups
             data_info["invalid_train_samples"] = dropped_samples
             return {"data_info": data_info, "workers_log_item": workers_log_item}
@@ -1517,10 +1519,6 @@ class BaseRLTrainer:
                             "tools": data.extra_fields.get("agent_tools"),
                         },
                     }
-                    if (stats := data.extra_fields.get("reasoning_repetition")) is not None:
-                        item["reasoning_repetition"] = {
-                            key: value for key, value in stats.items() if key != "word_positions"
-                        }
                     json.dump(item, f, ensure_ascii=False, separators=(",", ":"))
                     f.write("\n")
 

@@ -62,30 +62,27 @@ OPD 审计不改变损失和梯度。`distillation/reduced_tool_*` 跨 mini-batc
 
 可选键、带默认值的键以及重名工具或条件 schema 下无法确定为必填的键，异值重复不扩大屏蔽范围。保留原有兜底规则，`Write.content` 或 `Edit.old_string` 恰好出现两对、首值非空白且次值为空 token 序列时，仅将第二对标为 `duplicate_empty_value`。
 
-## 推理复读检测与教师审计
+## 推理复读检测与局部屏蔽
 
 在目标训练任务的 `AgentLoopConfig` 子类上设置 `reasoning_repetition`。默认 `None`，关闭检测。共卡、非共卡训练均在 `BaseRLTrainer` 完成批次校验后、打包前处理，按 `task_name` 选择配置。无需工具声明，可用于单轮文本和多轮工具任务。评测和 `debug_train` 回放不重新检测。
 
-建议先做审计。以下两项分别加在已有的任务和标准 Top-K 蒸馏损失配置中。
+配置检测时必须指定 `words`，可传非空词表或 `"all"`。省略 `words`、传 `None` 或空词表都会触发配置校验错误。建议先用默认的 `audit` 模式统计 Student 复读，保留原始标签。
 
 ```python
 from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
 
 loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="audit", min_count=8, words="all")
-loss_cfg.repetition_audit_margin = 0.01
 ```
 
-`audit` 保留标签。只想统计学生复读时可省去第二项。教师审计默认关闭，要求至少一个 `audit` 训练任务和 `top_k >= 2`，训练 worker 与 `DistillationConfig` 需共用同一份损失配置。教师审计复用标准 Top-K 路径已计算的师生概率，无额外模型前向，不修改损失、权重或梯度。自定义损失若重写 `build()` 或 Top-K 计算，需显式传递 `repetition_words` 并调用 `repetition_audit_metrics` 才能提供相同指标。
-
-若决定屏蔽该任务的重复尾部，使用下面的配置。混训可对其他任务继续审计，教师指标仅覆盖 `audit` 任务。
+确认词表后，可将目标任务切换为 `mask`。其他任务可以继续审计或关闭检测。无需修改 Loss 配置。
 
 ```python
 loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", min_count=8, words=("hmm", "maybe"))
-loss_cfg.repetition_audit_margin = None
 ```
 
-- 使用独立的 `<think>`、`</think>` 控制符和原始 `response_ids`。在每段连续有效标签内检测显式推理，兼容 prompt 末尾的 `<think>` 和只生成 `</think>` 的模板。遇到工具块、推理结束或忽略位停止。无明确推理边界的正文跳过。既有截断、共享前缀、过期和工具掩码均保留。
-- `words` 省略或为 `None` 时关闭检测，不生成审计记录。迁移旧配置时，若希望只检查 `Hmm`，请显式设置 `words=("hmm",)`。显式提供非空词表或 `"all"` 时按完整单词匹配，可跨多个 Token，忽略大小写，允许词间空白和常见中英文标点。`Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
+- 使用独立的 `<think>`、`</think>` 控制符和原始 `response_ids`。在连续有效标签内定位推理，遇到工具块、推理结束或忽略位停止。截断回复缺少 `</think>` 时，允许 `<think>` 与有效回复之间有纯空白 Token，如 Qwen3.5 的 `<think>\n`。已被整轮忽略的截断回复不会重新参与监督。
+- 按完整单词匹配，可跨多个 Token，忽略大小写，允许词间空白和常见中英文标点。检测会从原序列核对左右词界。若过期掩码切掉 `understand` 的 `under`，剩下的 `stand` 不计入随后连续的 `stand`。已有 `-100` 两侧独立计数。
+- `Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
 - `mask` 调用 `RolloutState.apply_response_mask`，更新 `train_meta.supervised_tokens`，依赖有效标签的 RL 和 OPD 归一化同步变化。首个有效标签不移动，原序列、采样概率、奖励和 Teacher 后缀坐标保留。此操作也会移除重复位上可能有益的纠错监督，不节省已消耗的生成预算。
 
 | `ReasoningRepetitionConfig` 参数 | 行为示例，连续至少 8 次 |
@@ -96,17 +93,7 @@ loss_cfg.repetition_audit_margin = None
 
 单词按连续 Unicode 字母及词边界匹配，不进行中文分词。只使用原始 Token 的解码结果定位。首词或末词与其后标点共享 Token、词首与前文非空白内容共享 Token、局部解码不一致等无法安全对齐的候选跳过。启用检测后需逐段解码和匹配。
 
-`response/repetition/*` 记录启用任务的分段数 `segments`、无法对齐的分段数 `skipped_segments`、命中段数 `runs`、候选和实际屏蔽 Token 数 `candidate_tokens`、`masked_tokens`。训练轨迹 `reasoning_repetition` 保留每条记录的计数。候选 Token 包含词间标点，教师统计只看第 2 个及后续重复词的首 Token，按原位置 `j` 对齐预测行 `j-1`。多 Token 词的统计仅表达词首偏好，无法推断整词联合概率。
-
-| `distillation/reduced_repetition_` 后缀 | 按 mini-batch 累加的计数 |
-| --- | --- |
-| `words` | 有效重复词位 |
-| `in_topk` | 在 Teacher Top-K 内能直接比较师生概率的位置 |
-| `top1` | Teacher 唯一首选是该重复词的首 Token |
-| `top1_higher` | 满足 `top1` 且 Teacher 概率高于 Student 超过 `repetition_audit_margin` |
-| `lower` | 在 `in_topk` 内，Teacher 概率低于 Student 超过该阈值 |
-
-`0.01` 表示一个百分点。未入 Top-K 的概率未知，不能按零处理。概率差反映局部偏好，不能据此确定实际优化器更新方向。
+`response/repetition/*` 按批次汇总已启用任务的分段数 `segments`、回复无法对齐的分段数 `skipped_segments`、连续重复区间数 `runs`、候选和实际屏蔽 Token 数 `candidate_tokens`、`masked_tokens`。候选 Token 包含词间标点。`audit` 只计候选，实际屏蔽数为零。训练轨迹不额外保存逐样本统计。
 
 ## 开发一个沙盒任务
 

@@ -6,7 +6,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterator
 from itertools import accumulate
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -17,25 +17,20 @@ from xtuner.v1.data_proto.rl_data import RolloutState
 _SEPARATOR = re.compile(r"[\s.,:;!?…。，、？！：；—–\-]+")
 _WORD = re.compile(r"\b[^\W\d_]+\b")
 _REPEATED = re.compile(r"\b([^\W\d_]+)\b(?:" + _SEPARATOR.pattern + r"\1\b)+", re.IGNORECASE)
-
-
-class _Run(NamedTuple):
-    start: int
-    stop: int
-    word_positions: list[int]
+_WORD_NEIGHBOR = re.compile(r"[\w\ufffd]")
 
 
 class ReasoningRepetitionConfig(BaseModel):
-    """Opt-in per-task policy. Omit the config or words to disable detection."""
+    """Opt-in per-task policy. Omit the entire config to disable detection."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     mode: Literal["audit", "mask"] = "audit"
     min_count: int = Field(default=8, ge=2)
-    words: tuple[str, ...] | Literal["all"] | None = None
+    words: tuple[str, ...] | Literal["all"]
 
     @field_validator("words")
     @classmethod
-    def validate_words(cls, words: tuple[str, ...] | Literal["all"] | None) -> tuple[str, ...] | Literal["all"] | None:
+    def validate_words(cls, words: tuple[str, ...] | Literal["all"]) -> tuple[str, ...] | Literal["all"]:
         if isinstance(words, tuple):
             if not words or any(not word.isalpha() for word in words):
                 raise ValueError("words must contain one or more alphabetic words")
@@ -51,8 +46,6 @@ class ReasoningRepetitionDetector:
 
     def __init__(self, config: ReasoningRepetitionConfig, tokenizer: Any):
         self.config = config
-        if config.words is None:
-            return
         self.tokenizer = tokenizer
         vocab = tokenizer.get_vocab()
         self.open = vocab.get("<think>")
@@ -62,38 +55,31 @@ class ReasoningRepetitionDetector:
             raise ValueError("Reasoning repetition detection requires distinct <think> and </think> tokens")
         self.pieces: dict[int, str] = {}
 
-    def apply(self, state: RolloutState) -> None:
-        """Record each run once, keeping the first word and everything after the last."""
-        if self.config.words is None or "reasoning_repetition" in state.extra_fields:
-            return
+    def apply(self, state: RolloutState) -> dict[str, int]:
+        """Return segment counts and optionally mask the tail of each run."""
         ids, labels, response = state.input_ids, state.labels, state.response_ids
         if ids is None or labels is None or state.train_meta is None:
             raise ValueError("Reasoning repetition detection requires published training fields")
         offset = len(labels) - len(response or [])
         aligned = bool(response) and offset >= 0 and ids[offset:] == response
         runs = list(self._runs(ids, labels, max(1, offset))) if aligned else []
-        candidates = sum(run.stop - run.start for run in runs)
+        candidates = sum(stop - start for start, stop in runs)
         before = state.train_meta.supervised_tokens
         if runs and self.config.mode == "mask":
             keep = [True] * (len(labels) - offset)
-            for run in runs:
-                start, end = run.start - offset, run.stop - offset
-                keep[start:end] = [False] * (end - start)
+            for start, stop in runs:
+                keep[start - offset : stop - offset] = [False] * (stop - start)
             state.apply_response_mask(keep)
-        state.extra_fields["reasoning_repetition"] = {
+        return {
+            "segments": 1,
             "skipped_segments": int(not aligned),
             "runs": len(runs),
             "candidate_tokens": candidates,
             "masked_tokens": before - state.train_meta.supervised_tokens,
-            "word_positions": [pos for run in runs for pos in run.word_positions]
-            if self.config.mode == "audit"
-            else [],
         }
 
-    def _runs(self, ids: list[int], labels: list[int], start: int) -> Iterator[_Run]:
+    def _runs(self, ids: list[int], labels: list[int], start: int) -> Iterator[tuple[int, int]]:
         """Split on ignored labels before looking for thinking and tool boundaries."""
-        if self.config.words is None:
-            return
         targets = np.fromiter(labels, dtype=np.int64, count=len(labels))
         targets[:start] = -100
         limits = np.flatnonzero(np.diff(targets != -100, prepend=False, append=False))
@@ -105,22 +91,21 @@ class ReasoningRepetitionDetector:
                 block = block[: block.index(self.tool)]
             if self.close in block:
                 block = block[: block.index(self.close)]
-            elif self.open not in block and ids[begin - 1] != self.open:
-                continue
+            elif self.open not in block:
+                previous = begin - 1
+                while previous >= 0 and self._piece(ids[previous]).isspace():
+                    previous -= 1
+                if previous < 0 or ids[previous] != self.open:
+                    continue
             first = begin + (block.index(self.open) + 1 if self.open in block else 0)
             stop = begin + len(block)
             if ids[first:stop] == labels[first:stop]:
-                yield from self._word_runs(ids[first:stop], first, self.config.words)
+                yield from self._word_runs(ids, first, stop)
 
-    def _word_runs(self, ids: list[int], offset: int, selected: tuple[str, ...] | Literal["all"]) -> Iterator[_Run]:
+    def _word_runs(self, ids: list[int], first: int, stop: int) -> Iterator[tuple[int, int]]:
         """Map complete words to original tokens, rejecting ambiguous boundaries."""
-        for index in set(ids):
-            if index not in self.pieces:
-                self.pieces[index] = (
-                    self.tokenizer.decode([index], skip_special_tokens=False, clean_up_tokenization_spaces=False)
-                    or "\ufffd"
-                )
-        pieces = [self.pieces[index] for index in ids]
+        selected = self.config.words
+        pieces = [self._piece(index) for index in ids[first:stop]]
         text = "".join(pieces)
         ends = None
         for match in _REPEATED.finditer(text):
@@ -128,14 +113,18 @@ class ReasoningRepetitionDetector:
             if not word.isalpha() or (selected != "all" and word not in selected):
                 continue
             words = list(_WORD.finditer(text, match.start(), match.end()))
+            if match.start() == 0 and first and _WORD_NEIGHBOR.match(self._piece(ids[first - 1])[-1]):
+                words = words[1:]
+            if match.end() == len(text) and stop < len(ids) and _WORD_NEIGHBOR.match(self._piece(ids[stop])[0]):
+                words = words[:-1]
             if len(words) < self.config.min_count or any(item[0].casefold() != word for item in words):
                 continue
             if ends is None:
                 ends = list(accumulate(map(len, pieces)))
             starts = [bisect_right(ends, item.start()) for item in words]
             first_end = bisect_right(ends, words[0].end())
-            stop = bisect_right(ends, match.end())
-            if not first_end or ends[first_end - 1] != words[0].end() or ends[stop - 1] != match.end():
+            last_end = bisect_right(ends, words[-1].end())
+            if not first_end or ends[first_end - 1] != words[0].end() or ends[last_end - 1] != words[-1].end():
                 continue
             if any(
                 text[ends[pos - 1] if pos else 0 : item.start()].strip()
@@ -143,10 +132,18 @@ class ReasoningRepetitionDetector:
             ):
                 continue
             left = starts[0] if pieces[starts[0]][0].isspace() else max(0, starts[0] - 1)
-            right = min(len(ids), stop + 1)
+            right = min(len(pieces), last_end + 1)
             decoded = self.tokenizer.decode(
-                ids[left:right], skip_special_tokens=False, clean_up_tokenization_spaces=False
+                ids[first + left : first + right], skip_special_tokens=False, clean_up_tokenization_spaces=False
             )
             if "\ufffd" in decoded or decoded != "".join(pieces[left:right]):
                 continue
-            yield _Run(offset + first_end, offset + stop, [offset + pos for pos in starts[1:]])
+            yield first + first_end, first + last_end
+
+    def _piece(self, index: int) -> str:
+        if index not in self.pieces:
+            self.pieces[index] = (
+                self.tokenizer.decode([index], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                or "\ufffd"
+            )
+        return self.pieces[index]

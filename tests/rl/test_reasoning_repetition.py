@@ -1,50 +1,42 @@
-"""推理复读检测与 Teacher 只读审计。
+"""推理复读检测和局部屏蔽。
 
 TestReasoningRepetition
-    test_mask_and_reset
-    test_boundaries
-    test_audit_multiple_runs
-    test_unaligned_response
-    test_mask_uses_remaining_labels
+    test_configuration
+    test_invalid_configuration
+    test_truncated_reasoning
+    test_stale_prefix
+    test_ignored_suffix
     test_word_policy
-    test_disabled_words
     test_explicit_words
     test_word_boundaries
     test_incomplete_neighbor
-    test_word_config
-TestRepetitionAudit
-    test_packed_audit
+    test_mask
+    test_audit_multiple_runs
+    test_unaligned_response
+    test_mask_uses_remaining_labels
     test_rollout_teacher_alignment
-    test_configuration
 """
-
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets
-from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.data_proto.messages.qwen35_chat import qwen35_tokenize_fn_fastspeed
+from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets, calculate_group_effective_response_masks
 from xtuner.v1.rl.agent_loop import SingleTurnAgentLoopConfig
-from xtuner.v1.rl.distillation import (
-    DistillationConfig,
-    DistillationTrainerAdapter,
-    RolloutTeacherConfig,
-    TrainTeacherConfig,
-)
+from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter, RolloutTeacherConfig
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext
 from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
-from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import TrainBatch
 
 
 THINK, END, TOOL, WORD, SPACED, DOT, EXIT, TEXT = range(8)
 WAIT, SPACE_WAIT, WAIT_START, WAIT_END, OKAY, HAN, DIGIT, JOINED, UNDER, HMM_START, HMM_END = range(8, 19)
+NEWLINE, BLANK, PREFIX, STAND, SPACED_STAND, ING = range(19, 25)
 
 
 class Tokenizer:
     pieces = ["<think>", "</think>", "<tool_call>", "Hmm", " hmm", "。", " exit", "text"]
     pieces += ["Wait", " WAIT", " wa", "it", " Okay", "嗯", " 1", " Wait.", "_", "H", "MM"]
+    pieces += ["\n", " \t", "under", "stand", " stand", "ing"]
 
     def get_vocab(self):
         return {piece: index for index, piece in enumerate(self.pieces)}
@@ -68,45 +60,95 @@ def sample(response, prompt=(TEXT, THINK), ignored=()):
     return state
 
 
-def loss_config(margin=None, chunk=False):
+def loss_config():
     return DistillationLossConfig(
         policy_loss_cfg={"loss_type": "vanilla"},
         loss_mode="reverse",
         use_policy_gradient=False,
         skip_unused_old_logprobs=True,
         top_k=2,
-        mode="chunk" if chunk else "eager",
-        chunk_size=3 if chunk else None,
-        repetition_audit_margin=margin,
     )
 
 
 class TestReasoningRepetition:
     """只在同一有效推理区间内屏蔽首词之后的重复部分。"""
 
+    def test_configuration(self):
+        """任务默认关闭，显式设置词表后默认只统计，忽略大小写并去重。"""
+        assert SingleTurnAgentLoopConfig(hf_checkpoint="unused").reasoning_repetition is None
+        config = ReasoningRepetitionConfig(words=["Hmm", "hMM", "Maybe"])
+        assert config.words == ("hmm", "maybe") and config.mode == "audit" and config.min_count == 8
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"words": "all", "min_count": 1}]
+        + [{"words": value} for value in (None, (), ("",), ("two words",), ("a1",), "hmm")],
+    )
+    def test_invalid_configuration(self, kwargs):
+        """拒绝缺失或非法词表以及过小的重复阈值。"""
+        with pytest.raises(ValueError):
+            ReasoningRepetitionConfig(**kwargs)
+
+    @pytest.mark.parametrize(
+        "prompt, masked",
+        [
+            ([TEXT, THINK], 7),
+            ([TEXT, THINK, NEWLINE], 7),
+            ([THINK, BLANK, NEWLINE], 7),
+            ([END, NEWLINE], 0),
+            ([THINK, TEXT, NEWLINE], 0),
+            ([THINK, TOOL, NEWLINE], 0),
+            ([BLANK, NEWLINE], 0),
+        ],
+    )
+    def test_truncated_reasoning(self, prompt, masked):
+        """未生成闭合符时，允许 Qwen3.5 模板在推理起始符后插入纯空白。"""
+        rendered, _ = qwen35_tokenize_fn_fastspeed(
+            [{"role": "user", "content": "test"}],
+            add_generation_prompt=True,
+            enable_thinking=True,
+            return_labels=False,
+        )
+        assert rendered.endswith(Tokenizer().decode([THINK, NEWLINE]))
+        state = sample([WORD] + [SPACED] * 7, prompt=prompt)
+        stats = ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
+        assert stats["masked_tokens"] == masked
+        assert state.labels[len(prompt) :] == [WORD] + ([-100] if masked else [SPACED]) * 7
+
+    @pytest.mark.parametrize("count", [7, 8])
+    def test_stale_prefix(self, count):
+        """过期掩码切开 understand 后，残留的 stand 不计入右侧完整单词。"""
+        response = [PREFIX, STAND] + [SPACED_STAND] * count + [END]
+        state = sample(response)
+        state.response_model_steps = [0] + [1] * (len(response) - 1)
+        mask = calculate_group_effective_response_masks([state], current_train_step=2, token_stale_threshold=1)[0]
+        assert mask is not None
+        state.apply_response_mask(mask)
+        stats = ReasoningRepetitionConfig(mode="mask", words=("stand",)).build(Tokenizer()).apply(state)
+        assert stats["masked_tokens"] == (7 if count == 8 else 0)
+        tail = ([-100] if count == 8 else [SPACED_STAND]) * (count - 1)
+        assert state.labels[2:] == [-100, STAND, SPACED_STAND] + tail + [END]
+
+    @pytest.mark.parametrize("count", [7, 8])
+    def test_ignored_suffix(self, count):
+        """忽略 standing 的结尾时，残缺词不计数且不影响左侧完整重复。"""
+        state = sample([STAND] + [SPACED_STAND] * count + [ING, END], ignored=[count + 1])
+        stats = ReasoningRepetitionConfig(mode="mask", words=("stand",)).build(Tokenizer()).apply(state)
+        assert stats["masked_tokens"] == (7 if count == 8 else 0)
+        tail = ([-100] if count == 8 else [SPACED_STAND]) * (count - 1)
+        assert state.labels[2:] == [STAND] + tail + [SPACED_STAND, -100, END]
+
     def test_word_policy(self):
-        """词表只匹配指定词，通用模式识别多段，按完整词保留首词并审计后续词首。"""
+        """按完整多 Token 单词保留首词，通用审计匹配额外词且不修改样本。"""
         response = [WAIT_START, WAIT_END, DOT, WAIT, SPACE_WAIT, WAIT_START, WAIT_END, DOT] + [OKAY] * 4 + [END]
         state = sample(response)
         ReasoningRepetitionConfig(mode="mask", min_count=4, words=["wAit"]).build(Tokenizer()).apply(state)
         assert state.labels == [-100, -100, WAIT_START, WAIT_END] + [-100] * 5 + response[7:]
         assert state.train_meta.supervised_tokens == len(response) - 5
         audit = sample(response)
-        ReasoningRepetitionConfig(min_count=4, words="all").build(Tokenizer()).apply(audit)
-        stats = audit.extra_fields["reasoning_repetition"]
-        assert stats["word_positions"] == [5, 6, 7, 11, 12, 13]
+        stats = ReasoningRepetitionConfig(min_count=4, words="all").build(Tokenizer()).apply(audit)
         assert stats["runs"] == 2 and stats["candidate_tokens"] == 8
-        assert audit.labels[2:] == response
-
-    @pytest.mark.parametrize("mode", ["audit", "mask"])
-    def test_disabled_words(self, mode):
-        """未设置或显式禁用词表时无需分词器，不修改监督也不生成审计。"""
-        for config in (ReasoningRepetitionConfig(mode=mode), ReasoningRepetitionConfig(mode=mode, words=None)):
-            response = [WORD] + [SPACED] * 7 + [END]
-            state = sample(response)
-            config.build(None).apply(state)
-            assert state.labels[2:] == response and state.train_meta.supervised_tokens == len(response)
-            assert "reasoning_repetition" not in state.extra_fields
+        assert audit.labels[2:] == response and audit.extra_fields == {"origin_data_source": "test"}
 
     def test_explicit_words(self):
         """两个指定词分别计数，达到八次后回溯至首词末尾，保留退出和其他词。"""
@@ -115,10 +157,9 @@ class TestReasoningRepetition:
         tokenizer.pieces = [*tokenizer.pieces, " Maybe", " MAYBE"]
         tail = [DOT, EXIT] + [SPACED, maybe] * 8 + [OKAY] * 8 + [END]
         state = sample([maybe] + [DOT, maybe + 1] * 7 + tail)
-        config = ReasoningRepetitionConfig(mode="mask", words=("hmm", "maybe"))
-        config.build(tokenizer).apply(state)
+        stats = ReasoningRepetitionConfig(mode="mask", words=("hmm", "maybe")).build(tokenizer).apply(state)
         assert state.labels[2:] == [maybe] + [-100] * 14 + tail
-        assert state.extra_fields["reasoning_repetition"]["runs"] == 1
+        assert stats["runs"] == 1
 
     @pytest.mark.parametrize(
         "response, ignored, masked",
@@ -133,13 +174,15 @@ class TestReasoningRepetition:
             ([SPACE_WAIT, UNDER, DIGIT] * 4, [], 0),
             ([DIGIT] * 8 + [DOT] * 8, [], 0),
             ([JOINED] * 4, [], 0),
+            ([THINK] + [SPACED] * 3 + [END], list(range(5)), 0),
+            ([TOOL, THINK] + [SPACED] * 3 + [END], [], 0),
         ],
     )
     def test_word_boundaries(self, response, ignored, masked):
         """不拼接不同词、代码标识符、数字或跨界片段，词与退出标点共享 Token 时跳过。"""
         state = sample(response, ignored=ignored)
-        ReasoningRepetitionConfig(mode="mask", words="all", min_count=3).build(Tokenizer()).apply(state)
-        assert state.extra_fields["reasoning_repetition"]["masked_tokens"] == masked
+        stats = ReasoningRepetitionConfig(mode="mask", words="all", min_count=3).build(Tokenizer()).apply(state)
+        assert stats["masked_tokens"] == masked
 
     def test_incomplete_neighbor(self):
         """前导空格可独立证明词界，紧邻不完整字节且没有空格时仍跳过。"""
@@ -149,70 +192,40 @@ class TestReasoningRepetition:
         detector = ReasoningRepetitionConfig(mode="mask", words="all").build(tokenizer)
         for first, masked in [(SPACED, 7), (WORD, 0)]:
             state = sample([partial, first] + [SPACED] * 7 + [END])
-            detector.apply(state)
-            assert state.extra_fields["reasoning_repetition"]["masked_tokens"] == masked
+            assert detector.apply(state)["masked_tokens"] == masked
 
-    @pytest.mark.parametrize("words", [(), ("",), ("two words",), ("a1",), "hmm"])
-    def test_word_config(self, words):
-        """拒绝空词表、短语、非字母词及误传的单个字符串。"""
-        with pytest.raises(ValueError):
-            ReasoningRepetitionConfig(words=words)
-
-    def test_mask_and_reset(self):
-        """保留首词、退出、正文、工具和原有忽略位，重采前清除审计。"""
+    def test_mask(self):
+        """保留首词、退出、正文、工具和原有忽略位，重复执行不会再次计入。"""
         response = [WORD] + [DOT, SPACED] * 7 + [DOT, EXIT, END] + [SPACED] * 8 + [TOOL] + [SPACED] * 8
         state = sample(response, ignored=[16])
         detector = ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer())
-        detector.apply(state)
-        detector.apply(state)
+        stats = detector.apply(state)
+        assert detector.apply(state)["masked_tokens"] == 0
         state.validate_training()
         assert state.labels == [-100, -100, WORD] + [-100] * 14 + [DOT, -100] + response[17:]
         assert state.train_meta.supervised_tokens == len(response) - 15
         assert state.train_meta.prompt_length == 2
-        assert state.extra_fields["reasoning_repetition"]["masked_tokens"] == 14
+        assert stats == {"segments": 1, "skipped_segments": 0, "runs": 1, "candidate_tokens": 14, "masked_tokens": 14}
         assert state.response_ids == response and state.logprobs == [-0.5] * (len(response) + 2)
-        state.reset_response()
-        assert "reasoning_repetition" not in state.extra_fields
-
-    @pytest.mark.parametrize(
-        "response, ignored",
-        [
-            ([THINK] + [SPACED] * 7 + [END], []),
-            ([SPACED] * 8, []),
-            ([THINK] + [WORD] * 8 + [END], []),
-            ([THINK] + [SPACED] * 9 + [END], [5]),
-            ([THINK] + [SPACED] * 8 + [END], list(range(10))),
-            ([THINK] + [SPACED] * 4 + [END] + [SPACED] * 8, []),
-            ([TOOL, THINK] + [SPACED] * 8 + [END], []),
-        ],
-    )
-    def test_boundaries(self, response, ignored):
-        """不跨忽略位、调用、正文或阈值边界，不处理没有推理证据的片段。"""
-        state = sample(response, prompt=[TEXT], ignored=ignored)
-        before = state.labels.copy()
-        ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
-        assert state.labels == before
-        assert state.extra_fields["reasoning_repetition"]["runs"] == 0
+        assert state.extra_fields == {"origin_data_source": "test"}
 
     def test_audit_multiple_runs(self):
-        """前缀里已有推理开头、生成中显式开头及有结束符的多轮推理均可审计。"""
+        """生成中显式开头及有结束符的多轮推理均可审计。"""
         response = [SPACED] * 8 + [END, TEXT, THINK] + [SPACED] * 8 + [EXIT] + [SPACED] * 8
         state = sample(response, prompt=[TEXT], ignored=[9])
         before = state.labels.copy()
-        ReasoningRepetitionConfig(words=("hmm",)).build(Tokenizer()).apply(state)
+        stats = ReasoningRepetitionConfig(words=("hmm",)).build(Tokenizer()).apply(state)
         assert state.labels == before
-        stats = state.extra_fields["reasoning_repetition"]
         assert stats["runs"] == 3 and stats["masked_tokens"] == 0 and stats["candidate_tokens"] == 21
-        assert stats["word_positions"] == [*range(2, 9), *range(13, 20), *range(22, 29)]
 
     def test_unaligned_response(self):
         """无法从完整序列定位回复时只记跳过，不屏蔽任何标签。"""
         state = sample([SPACED] * 8)
         state.response_ids[0] = TEXT
         before = state.labels.copy()
-        ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
+        stats = ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
         assert state.labels == before
-        assert state.extra_fields["reasoning_repetition"]["skipped_segments"] == 1
+        assert stats["skipped_segments"] == 1
 
     def test_mask_uses_remaining_labels(self):
         """复用原有归一化，首词和退出仍有梯度，已有忽略位及重复尾部没有直接梯度。"""
@@ -235,61 +248,6 @@ class TestReasoningRepetition:
         assert context.loss_kwargs.global_grad_tokens.item() == state.train_meta.supervised_tokens == 3
         assert hidden.grad[0].abs().sum(-1).nonzero().flatten().tolist() == [1, length - 2, length - 1]
 
-
-class TestRepetitionAudit:
-    """比较同前缀的 Teacher 和 Student 概率，审计不参与梯度。"""
-
-    @pytest.mark.parametrize("chunk", [False, True])
-    def test_packed_audit(self, chunk):
-        """混合任务、补齐和分块不改变位置，Top-K 缺失和并列首选单独处理。"""
-        state = sample([WORD] + [SPACED] * 7 + [EXIT, END])
-        ReasoningRepetitionConfig(words=("hmm",)).build(Tokenizer()).apply(state)
-        model = Qwen3Dense4BConfig()
-
-        def run(margin):
-            config = DistillationConfig(
-                loss_config=loss_config(margin, chunk),
-                teachers=[TrainTeacherConfig(name="teacher", model_path="/unused", model_cfg=model)],
-                data_source_teacher_map={"test": "teacher"},
-            )
-            keys = ["teacher_indices"] + (["repetition_words"] if margin is not None else [])
-            batch = TrainBatch(
-                [state, sample([SPACED] * 8, prompt=[TEXT])],
-                RankPlan((0, 1), ()),
-                {"use_3d_position_ids": False, "has_routed_experts": False, "pack_loss_keys": []},
-                DistillationTrainerAdapter(config),
-                pack_max_length=21,
-                model_cfg=model,
-                teacher_loss_keys=keys,
-                distillation_config=config,
-            )
-            batch.set_advantages([0.0, 0.0])
-            data = batch.materialize((1, 0)).full_data
-            if margin is not None:
-                assert not batch.materialize(()).full_data["repetition_words"].any()
-                assert data["repetition_words"][0].nonzero().flatten().tolist() == list(range(10, 17))
-            targets = torch.tensor([[[EXIT, SPACED]] * 21])
-            probs = torch.tensor([[[0.1, 0.7]] * 21])
-            targets[0, 10, 1] = TEXT
-            probs[0, 11] = torch.tensor([0.4, 0.4])
-            probs[0, 12] = torch.tensor([0.7, 0.05])
-            data.update(teacher_logprobs=probs.log(), target_token_ids=targets)
-            context = config.loss_config.build(data, device="cpu")
-            DistillationLossContext.build_batches([context])
-            hidden = torch.zeros((1, 21, 8), requires_grad=True)
-            loss, (_, info) = context.forward(hidden, torch.eye(8, requires_grad=True))
-            loss.backward()
-            return loss.detach(), hidden.grad, config.loss_config.finalize_metrics(info.get(), "cpu")
-
-        baseline, baseline_grad, original = run(None)
-        loss, grad, audit = run(0.01)
-        assert torch.equal(loss, baseline) and torch.equal(grad, baseline_grad)
-        assert all(audit[key] == value for key, value in original.items())
-        assert audit["reduced_repetition_words"] == 7
-        assert audit["reduced_repetition_in_topk"] == 6
-        assert audit["reduced_repetition_top1"] == audit["reduced_repetition_top1_higher"] == 4
-        assert audit["reduced_repetition_lower"] == 1
-
     def test_rollout_teacher_alignment(self):
         """打分后的局部屏蔽保持首监督位置、Teacher 后缀长度和原始坐标。"""
         state = sample([WORD] + [SPACED] * 7 + [EXIT])
@@ -305,27 +263,3 @@ class TestRepetitionAudit:
         fields = adapter.rollout_teacher_targets(state, shifted_labels=state.labels[1:])
         assert fields["teacher_logprobs"].shape == (1, 10, 2)
         assert state.labels == [-100, -100, WORD] + [-100] * 7 + [EXIT]
-
-    def test_configuration(self):
-        """默认关闭，不能在仅有 mask 任务或无 Top-K 时声称已启用教师审计。"""
-        loop = SingleTurnAgentLoopConfig(hf_checkpoint="unused")
-        assert loop.reasoning_repetition is None and loss_config().repetition_audit_margin is None
-        with pytest.raises(ValueError, match="top_k"):
-            DistillationLossConfig(policy_loss_cfg={}, repetition_audit_margin=0.01)
-        config = DistillationConfig(
-            loss_config=loss_config(0.01),
-            teachers=[RolloutTeacherConfig(name="teacher", endpoints=["http://unused"])],
-            data_source_teacher_map={"test": "teacher"},
-        )
-        trainer = SimpleNamespace(
-            train_worker_cfg=SimpleNamespace(loss_cfg=config.loss_config, model_cfg=None),
-            agent_loop_manager_cfg=SimpleNamespace(tasks=[SimpleNamespace(agent_loop_config=loop)]),
-        )
-        loop.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", words=("hmm",))
-        with pytest.raises(ValueError, match="reasoning_repetition"):
-            config.validate_trainer(trainer)
-        loop.reasoning_repetition = ReasoningRepetitionConfig(mode="audit", words=None)
-        with pytest.raises(ValueError, match="words"):
-            config.validate_trainer(trainer)
-        loop.reasoning_repetition = ReasoningRepetitionConfig(words=("hmm",))
-        config.validate_trainer(trainer)
