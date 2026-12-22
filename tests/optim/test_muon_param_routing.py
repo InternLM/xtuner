@@ -71,14 +71,17 @@ class _MuonSplitProbe(nn.Module):
 class TestMuonParamRouting:
     """路由规则：按 ndim == 2 与名字模式把参数分进 Muon / AdamW 组。"""
 
-    def _build_param_groups(self, model: nn.Module) -> dict[int, dict[str, Any]]:
-        # MuonConfig.build 的路由契约是它组装的 param_groups；真实 Muon 构造要求 DTensor 参数和
+    def _build(self, model: nn.Module, config: MuonConfig | None = None) -> Any:
+        # MuonConfig.build 的路由契约是它交给 Muon 的参数；真实 Muon 构造要求 DTensor 参数和
         # 分布式运行时（__init__ 会按 mesh 分组并建子通信组），对纯路由单测属于过重协作者，故在此
         # 拦截；dist 是项目外依赖，一并 patch 掉以便脱离分布式环境运行
         with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig().build(model)
+            (config or MuonConfig()).build(model)
         assert muon_cls.call_args is not None, "MuonConfig.build() must construct the Muon optimizer"
-        param_groups = muon_cls.call_args.args[0]
+        return muon_cls.call_args
+
+    def _build_param_groups(self, model: nn.Module, config: MuonConfig | None = None) -> dict[int, dict[str, Any]]:
+        param_groups = self._build(model, config).args[0]
         return {id(p): group for group in param_groups for p in group["params"]}
 
     def test_2d_matrix_routes_to_muon_regular(self) -> None:
@@ -111,21 +114,15 @@ class TestMuonParamRouting:
     def test_gate_and_up_can_be_one_matrix_per_expert(self) -> None:
         # moe_gate_up_joint：fused_w1w3 每个专家当成一张矩阵（AutoModel 的做法），fused_w2 不变
         model = _MuonRoutingProbe()
-        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig(moe_gate_up_joint=True).build(model)
-        groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
+        groups = self._build_param_groups(model, MuonConfig(moe_gate_up_joint=True))
         assert groups[id(model.fused_w1w3.weight)]["num_experts"] == 2
         assert groups[id(model.fused_w2.weight)]["num_experts"] == 2
 
     def test_fused_projections_can_be_taken_whole(self) -> None:
         # split_fused_projections=False：不收集模块的拆分声明，每个融合投影当成一张矩阵（AutoModel 的做法）
         model = _MuonSplitProbe()
-        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig().build(model)
-            assert muon_cls.call_args.kwargs["muon_split_sizes"] == {model.fused.weight: (4, 4)}
-        with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
-            MuonConfig(split_fused_projections=False).build(model)
-            assert muon_cls.call_args.kwargs["muon_split_sizes"] == {}
+        assert self._build(model).kwargs["muon_split_sizes"] == {model.fused.weight: (4, 4)}
+        assert self._build(model, MuonConfig(split_fused_projections=False)).kwargs["muon_split_sizes"] == {}
 
     def test_declared_2d_non_matrix_params_route_to_adamw(self) -> None:
         # 查表和逐通道增益也存成 2D：模块用 get_muon_excluded_params 声明它们，走 AdamW；

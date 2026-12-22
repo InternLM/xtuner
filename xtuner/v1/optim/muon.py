@@ -83,6 +83,15 @@ def _swap_in(states: list[Tensor], refs: list[Tensor]) -> tuple[list[Tensor | No
     ]
 
 
+def _swap_out(hosts: list[Tensor | None], updated: list[Tensor]) -> None:
+    """Copy the states updated on the device back into the pinned host states
+    they were copied from; ``None`` marks a state that never left the
+    device."""
+    for host, value in zip(hosts, updated):
+        if host is not None:
+            host.copy_(value, non_blocking=True)
+
+
 def create_param_batches(
     params: Sequence[Tensor],
     batch_size: int,
@@ -624,6 +633,8 @@ class Muon(Optimizer):
         return state
 
     def keeps_state_on_host(self, param: Tensor) -> bool:
+        """Whether ``param``'s optimizer state lives in pinned host memory
+        between steps."""
         return self._swap_optimizer and (self._host_state_params is None or param in self._host_state_params)
 
     @staticmethod
@@ -1143,9 +1154,7 @@ def muon_update_batch_async(
     )
     if M_host is not None:
         # Orthogonalization only reads U; copy momentum back while communication runs.
-        for host, updated in zip(M_host, maybe_to_local(M)):
-            if host is not None:
-                host.copy_(updated, non_blocking=True)
+        _swap_out(M_host, maybe_to_local(M))
 
     # Orthogonalize — dispatch to the appropriate communication strategy
     if comm_strategy == "agrs":
@@ -1741,13 +1750,9 @@ def adamw_update_foreach_async(
     """Async wrapper around foreach AdamW update."""
     adamw_update_foreach(X, G, M, V, lr, beta1, beta2, weight_decay, step, epsilon)
     if M_host is not None:
-        for host, updated in zip(M_host, M):
-            if host is not None:
-                host.copy_(updated, non_blocking=True)
+        _swap_out(M_host, M)
     if V_host is not None:
-        for host, updated in zip(V_host, V):
-            if host is not None:
-                host.copy_(updated, non_blocking=True)
+        _swap_out(V_host, V)
     yield
 
 

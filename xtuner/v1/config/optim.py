@@ -142,16 +142,13 @@ class MuonConfig(OptimConfig):
 
         # The blocks the modules declare for their fused projections; off, each fused projection is one matrix
         muon_split_sizes = {}
-        if self.split_fused_projections:
-            for module in model.modules():
-                get_muon_split_sizes = getattr(module, "get_muon_split_sizes", None)
-                if callable(get_muon_split_sizes):
-                    muon_split_sizes.update(get_muon_split_sizes())
-
         # Parameters a module keeps in two dimensions without being one matrix, such as a lookup
         # table or per-channel gains: they take AdamW, as the embeddings do.
         muon_excluded: set[Tensor] = set()
         for module in model.modules():
+            get_muon_split_sizes = getattr(module, "get_muon_split_sizes", None)
+            if self.split_fused_projections and callable(get_muon_split_sizes):
+                muon_split_sizes.update(get_muon_split_sizes())
             get_muon_excluded_params = getattr(module, "get_muon_excluded_params", None)
             if callable(get_muon_excluded_params):
                 muon_excluded.update(get_muon_excluded_params())
@@ -181,7 +178,7 @@ class MuonConfig(OptimConfig):
         # fused_w1w3 has 2 * num_experts matrices (w1 and w3 each have num_experts), or num_experts
         # other expert params have num_experts
         muon_params_regular = []
-        muon_params_moe_fused_w1w3 = []  # num_experts = 2 * n_routed_experts
+        muon_params_moe_fused_w1w3 = []
         muon_params_moe_other = []  # num_experts = n_routed_experts
         adamw_params = []
         embed_params = []
