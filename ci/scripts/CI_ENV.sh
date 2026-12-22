@@ -60,4 +60,17 @@ fi
 if [[ -n "${LAGENT:-}" ]]; then
     export PYTHONPATH=${LAGENT}:$PYTHONPATH
 fi
-export PYTHONPATH=${LM_DEPLOY}:$PYTHONPATH
+# pytest and its Python subprocesses both import mini_agent from the checkout.
+export PYTHONPATH="$PWD/plugins:${LM_DEPLOY}:$PYTHONPATH"
+
+# The worker runs with Python -I. Keep its SDK pins outside the training environment.
+if [[ -z "${XTUNER_TEST_WORKER_PYTHON:-}" ]]; then
+    worker_venv=$(mktemp -d) || exit 1
+    python -m venv --without-pip "$worker_venv" || exit 1
+    worker_python="$worker_venv/bin/python"
+    python -m pip --python "$worker_python" install -r plugins/mini_agent/requirements-worker.txt || exit 1
+    python -m pip --python "$worker_python" install --no-deps mini-swe-agent==2.4.6 || exit 1
+    worker_site=$("$worker_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))') || exit 1
+    printf '%s\n' "$PWD/plugins" > "$worker_site/mini-agent-source.pth" || exit 1
+    export XTUNER_TEST_WORKER_PYTHON="$worker_python"
+fi
