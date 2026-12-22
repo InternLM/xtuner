@@ -51,7 +51,7 @@ draft layers and the MTP module of the released checkpoint are out of scope.
 | Router | `module/router/noaux_router.py` | `router_bias_update_speed=0` keeps `e_score_correction_bias` frozen; `"sqrtsoftplus"` was added to the scoring functions |
 | FP32 under FSDP | `fp32_param_names` | pins the six mHC tensors, the sink and the compressor weights |
 | Activation checkpointing | `model/utils/checkpointing.py` | used as is; `CSA2State` is registered as a pytree node (§7) |
-| No checkpoint writing | `TrainerConfig(debug_skip_save=True)` | the smoke test and the single-node example; the SFT example saves like the repository's other examples unless `DEBUG_SKIP_SAVE` is set (§3.10) |
+| No checkpoint writing | `TrainerConfig(debug_skip_save=True)` | the smoke test and the single-node example; the SFT example saves DCP checkpoints like the repository's other examples unless `DEBUG_SKIP_SAVE` is set and exports nothing in the Huggingface format unless `HF_INTERVAL` is positive (§3.10) |
 
 ## 3. New code
 
@@ -229,14 +229,16 @@ materialize their weights.
 
 `examples/v1/config/sft_deepseek_v41.py` fine-tunes the released checkpoint:
 the configuration is read from it, the weights are decoded on loading, the chat
-template is `deepseek-v4.1`. `SP_SIZE` splits every packed row over that
-many GPUs, `EP_SIZE` (eight by default) the routed experts, `FREEZE_ENGRAM_TABLES`
+template is `deepseek-v4.1`. `SP_SIZE` above one is refused, the model does not read a
+packed row split over GPUs yet, `EP_SIZE` (eight by default) the routed experts, `FREEZE_ENGRAM_TABLES`
 (default on) leaves the Engram tables out of training, `OPTIMIZER=muon` takes
 `MuonConfig`, and `PROJECTION_BLOCK_SIZE` (0 by default, the release's arithmetic) fixes the row count
 of the FP32 projections that decide routing and mixing. What is not validated
 for this model is refused rather than run another way: compile and FP8 by the
 model's configuration, `TORCH_COMPILE` by the example. It follows the
-repository's other examples and saves unless `DEBUG_SKIP_SAVE` is set. The
+repository's other examples and saves DCP checkpoints unless `DEBUG_SKIP_SAVE` is set; it exports
+in the Huggingface format only with a positive `HF_INTERVAL`, which the Engram tables split by
+rows refuse. The
 release does not fit one node; the configuration was exercised on a crop of
 its first four layers, `ci/config/deepseek_v41_flash_4layers.py` below.
 
@@ -363,8 +365,9 @@ after, and neither was another model.
   model move under rounding-level noise (§5.8) and a difference of the
   kernels cannot be told from that noise at the logits. The numbers and the
   runs are in the alignment notes, not in this repository.
-- **Saving a model with split tables** (`save_hf`) is not exercised, nor is
-  resuming from a DCP checkpoint that holds them.
+- **Saving a model with split tables.** The export in the released format, synchronous or
+  not, is refused while the tables are split by rows; resuming from a DCP checkpoint that holds
+  them is not exercised.
 - **The whole release on more than one node.** The release does not fit one
   node; the forty layers were never loaded anywhere. Fifteen layers load and
   run a forward on eight H200 (§5.8), without an optimizer step.
@@ -551,8 +554,9 @@ adds them in FP32. The two runs then drift apart a little. A rank no longer
 holds the whole table four times over (weights, gradient and the two optimizer
 moments, 2.56 GB each), which is the 10 GB of the expert-parallel runs.
 
-Not verified: saving a model with split tables (`save_hf`); expert TP, CPU
-offload and compile together with split tables. Rows cannot be read from a
+Refused: the export in the released format of a model with split tables,
+synchronous or not. Not verified: expert TP, CPU offload and compile together
+with split tables. Rows cannot be read from a
 `.bin` checkpoint; the loader says so instead of reading it whole.
 
 ### 5.8 The released weights (stage 2, one H200 node)
