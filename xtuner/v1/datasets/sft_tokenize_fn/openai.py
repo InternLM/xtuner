@@ -27,6 +27,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         tokenizer_hash: str | None = None,
         max_length: int | None = None,
         hash: str | None = None,
+        literal_special_tokens: bool = False,
     ):
         assert chat_template in CHAT_TEMPLATE_MAP, (
             f"chat_template {chat_template} not found in {CHAT_TEMPLATE_MAP.keys()}"
@@ -36,6 +37,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         self._hash = hash
         self._tokenizer_hash = tokenizer_hash
         self.max_length = max_length
+        self.literal_special_tokens = literal_special_tokens
         if chat_template in {"glm5.2", "glm5.3"} and hash is not None:
             logger.warning(
                 "GLM text SFT uses an explicit hash: change it and rebuild preprocessing/packing caches "
@@ -65,7 +67,12 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             messages = Glm53ChatMessages(messages=item, tools=tools)
         else:
             messages = ChatMessages(messages=item, tools=tools)
-        tokenized = messages.tokenize(self.tokenizer, self.chat_template)
+        extra = (
+            {"literal_special_tokens": self.literal_special_tokens}
+            if self.chat_template_name == "deepseek-v4.1"
+            else {}
+        )
+        tokenized = messages.tokenize(self.tokenizer, self.chat_template, **extra)
 
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
@@ -99,6 +106,8 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             if self.chat_template_name in {"glm5.2", "glm5.3"}:
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
+            if self.chat_template_name == "deepseek-v4.1":
+                _source_hash += f"_deepseek_v41_chat_v5_{self.max_length}_{self.literal_special_tokens}"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (
@@ -155,6 +164,7 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
     chat_template: Annotated[str, Parameter(group="tokenize_fn")]
     max_length: int | None = None
     hash: Annotated[str | None, Parameter(group="tokenize_fn")] = None
+    literal_special_tokens: bool = False
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str | None = None, **kwargs
@@ -165,4 +175,5 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
             hash=self.hash,
             tokenizer_hash=tokenizer_hash,
             max_length=self.max_length,
+            literal_special_tokens=self.literal_special_tokens,
         )

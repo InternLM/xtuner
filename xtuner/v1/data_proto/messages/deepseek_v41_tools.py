@@ -116,7 +116,7 @@ def render_tool_calls(
             if i:
                 text += "\n"
             text += '<｜DSML｜ parameter name="'
-            text = append_literal(text, name, literal_spans, offset)
+            text = append_literal(text, str(name), literal_spans, offset)
             is_string = isinstance(value, str)
             text += f'" string="{str(is_string).lower()}">'
             value = value if is_string else json.dumps(value, ensure_ascii=False)
@@ -127,7 +127,7 @@ def render_tool_calls(
 
 
 def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group tool replies and user blocks without reordering media.
+    """Group tool replies and consecutive user blocks without reordering media.
 
     Args:
         messages (list[dict[str, Any]]): Messages including any parallel calls and their replies.
@@ -147,15 +147,32 @@ def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     pending = _call_ids(message.get("tool_calls") or [])
                 merged.append(message)
             continue
-        content = [block for message in group for block in _user_blocks(message)]
-        # Reorder only the result slots, leaving interleaved user content in place.
-        indices = [i for i, b in enumerate(content) if isinstance(b, Mapping) and b.get("type") == "tool_result"]
-        if indices or pending:
-            results = _ordered_results(pending, [content[i] for i in indices])
-            for i, result in zip(indices, results, strict=True):
-                content[i] = result
-        pending = []
-        merged.append({"role": "user", "content": content})
+        # Match official encoding.py: a user message with task starts a new boundary (prev.task is None to merge).
+        runs: list[tuple[list[dict[str, Any]], str | None]] = []
+        for message in group:
+            blocks = _user_blocks(message)
+            task = message.get("task")
+            if runs and runs[-1][1] is None and task is None:
+                runs[-1][0].extend(blocks)
+            else:
+                runs.append((list(blocks), task))
+        # Match pending tool results across the entire user/tool group before emitting task-split runs.
+        slots = [
+            (r_idx, b_idx)
+            for r_idx, (content, _) in enumerate(runs)
+            for b_idx, block in enumerate(content)
+            if isinstance(block, Mapping) and block.get("type") == "tool_result"
+        ]
+        if slots or pending:
+            results = _ordered_results(pending, [runs[r][0][b] for r, b in slots])
+            for (r_idx, b_idx), result in zip(slots, results, strict=True):
+                runs[r_idx][0][b_idx] = result
+            pending = []
+        for content, task in runs:
+            entry: dict[str, Any] = {"role": "user", "content": content}
+            if task is not None:
+                entry["task"] = task
+            merged.append(entry)
     return merged
 
 
@@ -215,9 +232,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
             raise ValueError("Expected an OpenAI function call")
         ids.append(_tool_id(call.get("id"), call["function"].get("id")))
-    if len(ids) > 1 and None in ids:
-        raise ValueError("Parallel tool calls require an ID for each call")
-    if len(set(ids)) != len(ids):
+    named = [key for key in ids if key is not None]
+    if len(set(named)) != len(named):
         raise ValueError("Duplicate tool call ID")
     return ids
 
@@ -225,6 +241,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
 def _ordered_results(calls: list[str | None], results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not calls:
         raise ValueError("Tool result without a preceding assistant tool call")
+    if len(calls) > 1 and None in calls:
+        raise ValueError("Parallel tool calls require an ID for each call")
     unmatched = set(calls)
     by_id: dict[str | None, dict[str, Any]] = {}
     anonymous = None

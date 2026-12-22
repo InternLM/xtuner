@@ -14,6 +14,13 @@ TestToolImages:
 TestLiteralControls:
     test_literal_image_and_thinking  图片、思考与结束符的字面值不会冒充真实标记
     test_literal_tool_fields  工具字段的字面值不改变模板标记及监督边界
+TestOfficial1214Parity:
+    test_grounding_tokens_preserved_only_in_assistant  八类视觉定位符仅在 assistant 侧保留单 token ID
+    test_drop_thinking_without_tools_and_dropped_turn_masking  纯 tool_result 不开新轮且历史去思考轮不计 loss
+    test_terminal_idless_parallel_calls_and_consecutive_users  支持末尾无 id 并行调用与无工具连续 user 合并
+    test_protocol_fields_mask_response_format_and_tasks  支持 mask=0、response_format、task 令牌与空思考串
+    test_official_image_block_formats  兼容官方字符串 image_url、扁平 image、Anthropic source 与 raw base64
+    test_collator_handles_trailing_vs_non_trailing_image_end  collator 仅丢弃末位 IMAGE_END 样本并保留非末位图
 """
 
 from copy import deepcopy
@@ -279,3 +286,222 @@ class TestLiteralControls:
             assert [i for i in actual[field] if i in ids] == [i for i in expected[field] if i in ids]
         assert actual["labels"].count(tokenizer.convert_tokens_to_ids("｜DSML｜")) == 6
         assert actual["labels"].count(tokenizer.eos_token_id) == 2
+
+
+class TestOfficial1214Parity:
+    """对齐官方 DeepSeek-V4.1-Flash-1214 协议的关键边界修复。"""
+
+    def test_grounding_tokens_preserved_only_in_assistant(self, tmp_path):
+        # 官方 8 类视觉定位符在 assistant 正文/思考/工具参数键值保持单 token ID，在 user/tool 保持普通文本。
+        tokenizer = tiny_tokenizer()
+        grounding = [
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜box｜>",
+            "<｜/box｜>",
+            "<｜point｜>",
+            "<｜/point｜>",
+            "<｜polygon｜>",
+            "<｜/polygon｜>",
+        ]
+        tokenizer.add_tokens(grounding)
+        path = write_checkpoint_config(tmp_path / "model", tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER))
+        vl_fn = DeepseekV41VLTokenizeFnConfig(model_path=str(path), literal_special_tokens=True).build(tokenizer)
+        text_fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1", literal_special_tokens=True)
+
+        text = "<｜ref｜>item<｜/ref｜> " + THINK_START
+        item = {
+            "thinking_mode": "thinking",
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "<｜point｜>1,2<｜/point｜><｜polygon｜>0,0<｜/polygon｜>",
+                    "content": "<｜box｜>3,4<｜/box｜>",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "mark", "arguments": {"<｜ref｜>k<｜/ref｜>": text}},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": text},
+                {"role": "assistant", "reasoning_content": "done", "content": "ok"},
+            ],
+        }
+        vl_out, text_out = vl_fn(item), text_fn(item)
+        assert vl_out["input_ids"] == text_out["input_ids"]
+        assert vl_out["labels"] == text_out["labels"]
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids("<｜ref｜>")) == 2
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids("<｜box｜>")) == 1
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids("<｜point｜>")) == 1
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids("<｜polygon｜>")) == 1
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids(THINK_START)) == 2
+
+    def test_drop_thinking_without_tools_and_dropped_turn_masking(self):
+        # 纯 tool_result 合并消息不开启新轮次；被剥离思考的历史轮不参与 loss，避免训推前缀冲突。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        tokenizer = tiny_tokenizer()
+        item = {
+            "thinking_mode": "thinking",
+            "drop_thinking": True,
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "reasoning_content": "asking", "content": "world"},
+                {"role": "user", "content": "thanks"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "好的",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": {}}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "assistant", "reasoning_content": "for", "content": "Sure"},
+            ],
+        }
+        prompt = DeepseekV41ChatMessages.from_sample(item["messages"], item).get_prompt()
+        assert "asking" not in prompt and "<think>好的</think>" in prompt and "<think>for</think>" in prompt
+        out = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(item)
+        supervised = tokenizer.decode([t for t in out["labels"] if t != IGNORE_INDEX], skip_special_tokens=False)
+        assert "world" not in supervised and "好的" in supervised and "Sure" in supervised
+
+    def test_terminal_idless_parallel_calls_and_consecutive_users(self):
+        # 支持末尾无 id 的并行 DSML 调用与无工具场景下连续 user 合并。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        parallel = {
+            "thinking_mode": "chat",
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "user", "content": "world"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": "a", "arguments": {}}},
+                        {"type": "function", "function": {"name": "b", "arguments": {}}},
+                    ],
+                },
+            ],
+        }
+        prompt = DeepseekV41ChatMessages.from_sample(parallel["messages"], parallel).get_prompt()
+        assert prompt.count("<｜User｜>") == 1 and "Hello\n\nworld" in prompt
+
+    def test_protocol_fields_mask_response_format_and_tasks(self):
+        # 支持 mask=0、response_format、action/query 等 task 令牌、空 reasoning_content=""，并拒绝非 user 的 task。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        tokenizer = tiny_tokenizer()
+        tokenizer.add_tokens(["<｜action｜>", "<｜query｜>"])
+        fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")
+
+        proto = {
+            "messages": [
+                {"role": "system", "content": "sys", "response_format": {"type": "object"}},
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "reasoning_content": "", "content": "thanks", "mask": 0},
+                {"role": "user", "content": "world", "task": "action"},
+                {"role": "assistant", "content": "Sure"},
+            ],
+        }
+        prompt = DeepseekV41ChatMessages.from_sample(proto["messages"], proto).get_prompt()
+        assert "## Response Format:" in prompt and "<｜action｜>" in prompt and "Reasoning Effort:" in prompt
+        out = fn(proto)
+        supervised = tokenizer.decode([t for t in out["labels"] if t != IGNORE_INDEX], skip_special_tokens=False)
+        assert "thanks" not in supervised and "Sure" in supervised
+
+        q_msgs = [{"role": "user", "content": "Hello", "task": "query"}, {"role": "assistant", "content": "Sure"}]
+        q_prompt = DeepseekV41ChatMessages(messages=q_msgs, thinking_mode="chat").get_prompt()
+        assert q_prompt.endswith("Hello<｜query｜>Sure<｜end▁of▁sentence｜>")
+        assert "<｜Assistant｜>" not in q_prompt
+
+        with pytest.raises(ValueError, match="task"):
+            DeepseekV41ChatMessages(messages=[{"role": "system", "content": "s", "task": "query"}]).get_prompt()
+
+    def test_official_image_block_formats(self, build, tmp_path):
+        # 兼容官方字符串 image_url、扁平 image、Anthropic source 与 raw base64（带 image_wh 时 cache/runtime 一致）。
+        import base64
+        import io
+
+        buf = io.BytesIO()
+        Image.new("RGB", (28, 28), "red").save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        Image.new("RGB", (28, 28), "red").save(tmp_path / "a.png")
+
+        fn = build(min_pixels=1)
+        fn.set_state("runtime")
+        ref = fn(
+            {
+                "messages": [
+                    {"role": "user", "content": [_image("a.png", 28, 28)]},
+                    {"role": "assistant", "content": "ok"},
+                ]
+            },
+            media_root=str(tmp_path),
+        )
+        for block in (
+            {"type": "image_url", "image_url": "a.png", "image_wh": [28, 28]},
+            {"type": "image", "url": "a.png", "image_wh": [28, 28]},
+            {"type": "image", "data": b64, "image_wh": [28, 28]},
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": b64},
+                "image_wh": [28, 28],
+            },
+        ):
+            sample = {"messages": [{"role": "user", "content": [block]}, {"role": "assistant", "content": "ok"}]}
+            fn.set_state("cache")
+            assert fn(sample)["num_tokens"] == len(ref["input_ids"])
+            fn.set_state("runtime")
+            out = fn(sample, media_root=str(tmp_path))
+            assert out["input_ids"] == ref["input_ids"]
+            assert torch.equal(out["pixel_values"], ref["pixel_values"])
+
+    def test_collator_handles_trailing_vs_non_trailing_image_end(self, build, tmp_path):
+        # 仅当以 IMAGE_END 结尾的样本位于 pack 末尾时丢弃；非末位样本后接其他文本时完整保留其视觉 span。
+        from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
+
+        Image.new("RGB", (28, 28), "red").save(tmp_path / "a.png")
+        fn = build(min_pixels=1, max_length=6)
+        fn.set_state("runtime")
+        # BOS(1) + USER(1) + 1x1 image span(4) = 6 tokens, ending on IMAGE_END.
+        img_end_item = fn(
+            {
+                "messages": [
+                    {"role": "user", "content": [_image("a.png", 28, 28)]},
+                    {"role": "assistant", "content": "ok"},
+                ]
+            },
+            media_root=str(tmp_path),
+        )
+        text_item = build(min_pixels=1)(
+            {"messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]}
+        )
+
+        # Case 1: trailing item ending on IMAGE_END is discarded before causal shift.
+        (pack_trailing,) = deepseek_v41_vl_sft_collator(
+            [[img_end_item]],
+            pack_max_length=16,
+            padding_token_idx=0,
+            image_token_id=fn.image_token_id,
+            downsample_ratio=fn.sizing.downsample_ratio,
+            pack_to_max_length=False,
+            pad_chunk_size=4,
+        )
+        mm_trailing = pack_trailing["seq_ctx"].mm_token_type_ids[0].tolist()
+        assert mm_trailing.count(1) == mm_trailing.count(4) == 0
+
+        # Case 2: non-trailing item ending on IMAGE_END followed by a text item keeps its image span intact.
+        (pack_middle,) = deepseek_v41_vl_sft_collator(
+            [[img_end_item, text_item]],
+            pack_max_length=32,
+            padding_token_idx=0,
+            image_token_id=fn.image_token_id,
+            downsample_ratio=fn.sizing.downsample_ratio,
+            pack_to_max_length=False,
+            pad_chunk_size=4,
+        )
+        mm_middle = pack_middle["seq_ctx"].mm_token_type_ids[0].tolist()
+        assert mm_middle.count(1) == mm_middle.count(4) == 1

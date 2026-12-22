@@ -51,6 +51,36 @@ _IMAGE_TYPES = ("image", "image_url")
 _VIDEO_TYPES = ("video", "video_url")
 
 
+def _normalize_image_block(block: Mapping) -> dict:
+    """Normalize official DeepSeek-V4.1 image blocks (OpenAI/Anthropic/flat) to XTuner's image_url dict.
+
+    Note: XTuner's cache path requires ``image_wh`` on each image block (or top-level on shorthand blocks).
+    """
+    extra = {"image_wh": block["image_wh"]} if "image_wh" in block else {}
+    if block.get("type") == "image_url":
+        image_url = block.get("image_url")
+        if isinstance(image_url, str):
+            return {"type": "image_url", "image_url": {"url": image_url, **extra}}
+        if isinstance(image_url, Mapping):
+            return dict(block)
+        raise ValueError("Image block does not contain a valid image_url")
+    inner = block.get("image")
+    if isinstance(inner, Mapping) and inner.get("url"):
+        return dict(block)
+    if isinstance(block.get("url"), str) and block["url"]:
+        return {"type": "image_url", "image_url": {"url": block["url"], **extra}}
+    if isinstance(block.get("data"), str) and block["data"]:
+        return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{block['data']}", **extra}}
+    source = block.get("source")
+    if isinstance(source, Mapping):
+        if isinstance(source.get("url"), str) and source["url"]:
+            return {"type": "image_url", "image_url": {"url": source["url"], **extra}}
+        if isinstance(source.get("data"), str) and source["data"]:
+            media_type = source.get("media_type") or "image/png"
+            return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{source['data']}", **extra}}
+    raise ValueError("Image block does not contain a valid source")
+
+
 class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     """Tokenize DeepSeek-V4.1 chats with images.
 
@@ -132,16 +162,18 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
         # only thing that invalidates the on-disk length cache. The directory of the checkpoint is
         # not one: the settings read from it are, and a path changes with a symlink.
+        template = CHAT_TEMPLATE_MAP["deepseek-v4.1"]
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_pixels}_"
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v6"
+            f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
+            f"deepseek_v41_chat_v6"
         )
         super().__init__(
             tokenizer,
             # Read for `only_last_assistant_loss`; the layout itself is `DeepseekV41ChatMessages`'.
-            CHAT_TEMPLATE_MAP["deepseek-v4.1"],
+            template,
             max_length,
             tokenizer_hash,
             hash,
@@ -236,7 +268,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                         f"data_id: {item.get('id', '')}"
                     )
                 if kind in _IMAGE_TYPES:
-                    images.append(block)
+                    images.append(_normalize_image_block(block))
         return collect_image_video_paths_and_extra([{"role": "user", "content": images}])
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
