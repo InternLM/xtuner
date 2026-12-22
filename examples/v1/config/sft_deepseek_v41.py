@@ -11,6 +11,11 @@ its zero-based position in the training stream. Keep the seed, global batch size
 on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
 default with ``REFERENCE_NUMERICS=1``.
 
+Set ``PACK_LENGTH_BUCKETS=16384,32768`` to pack samples up to 16K together and longer samples
+separately up to 32K. Both length limits default to the largest bucket in this mode. Each global
+batch uses one width. By default an incomplete batch repeats rows from its own bucket. Resume
+with the same bucket boundaries and packing settings.
+
 ``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs the layers
 on its stretch of the row, and the window K/V and the main K/V that the stretches share are gathered
 over the GPUs. The global batch size counts the rows the GPUs hold at once, the world size over
@@ -67,8 +72,12 @@ if auto_resume and resume_from:
     raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
 
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
-sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
-pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
+bucket_spec = os.environ.get("PACK_LENGTH_BUCKETS")
+pack_length_buckets = [int(width) for width in bucket_spec.split(",")] if bucket_spec else None
+pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", pack_length_buckets[-1] if pack_length_buckets else 16384))
+sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", pack_max_length if pack_length_buckets else 4096))
+if pack_length_buckets and sample_max_length > pack_max_length:
+    raise ValueError("SAMPLE_MAX_LENGTH cannot exceed PACK_MAX_LENGTH when using PACK_LENGTH_BUCKETS")
 total_step = int(os.environ.get("TOTAL_STEP", "10"))
 
 loss_cfg = CELossConfig(
@@ -121,6 +130,7 @@ dataloader_config = DataloaderConfig(
     dataset_config_list=dataset_config,
     pack_level=os.environ.get("PACK_LEVEL", "soft"),
     pack_max_length=pack_max_length,
+    pack_length_buckets=pack_length_buckets,
     pack_chunk_size=int(os.environ.get("PACK_CHUNK_SIZE", "10000")),
     pack_workers=int(os.environ.get("PACK_WORKERS", "4")),
     global_pack=_get_bool_env("GLOBAL_PACK", True),
