@@ -58,6 +58,10 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             settings and the image token ID.
         anno_name (str): Name of the annotation file, for the logs.
         system_message (str | None): System message put in front of a conversation that has none.
+        synthesize_system_for_tools (bool): Put an empty system message in front of a conversation
+            that carries tools but does not start with a system message, so that the schemas render
+            instead of being dropped as the official encoder drops them. It does nothing where
+            ``system_message`` is set.
         max_length (int | None): Tokens kept of a sample. A cut may not fall inside an image span.
         llm_pack_weight (float): Weight of the text tokens in the packing proxy.
         visual_pack_weight (float): Weight of the image patches in the packing proxy.
@@ -80,6 +84,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         visual_pack_weight: float = 0.0,
         tokenizer_hash: str | None = None,
         hash: str | None = None,
+        synthesize_system_for_tools: bool = False,
         debug: bool = False,
         oss_time_log_thr: int = 10,
         trim_memory_interval: int = 1,
@@ -97,6 +102,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 f"the checkpoint as {self.image_token_id}"
             )
         self.system_message = system_message
+        self.synthesize_system_for_tools = synthesize_system_for_tools
         self.debug = debug
         self.oss_time_log_thr = oss_time_log_thr
         self.oss_loader = None
@@ -114,7 +120,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_image_tokens}_"
             f"image_token_id:{self.image_token_id}_model_path:{model_path}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v1"
+            f"system_message:{system_message}_deepseek_v41_chat_v3_"
+            f"s{int(synthesize_system_for_tools)}"
         )
         super().__init__(
             tokenizer,
@@ -211,13 +218,15 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                         f"DeepSeek-V4.1 takes images, not videos; data_name: {self.data_name}, "
                         f"data_id: {item.get('id', '')}"
                     )
-                if kind in _IMAGE_TYPES and message.get("role") != "user":
+                if kind in _IMAGE_TYPES and message.get("role") not in ("user", "tool"):
                     raise RuntimeError(
-                        f"DeepSeek-V4.1 renders image blocks in user messages only, got a "
-                        f"{message.get('role')!r} message; data_name: {self.data_name}, "
+                        f"DeepSeek-V4.1 renders image blocks in user messages and in tool results, "
+                        f"got a {message.get('role')!r} message; data_name: {self.data_name}, "
                         f"data_id: {item.get('id', '')}"
                     )
-        return collect_image_video_paths_and_extra(item["messages"])
+        # The tool results fold into the user turn that follows them, so their placeholders come
+        # in the document order of the messages; every role's blocks are collected for that order.
+        return collect_image_video_paths_and_extra(item["messages"], allow_all_roles=True)
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
         if is_data_uri(image_file):
@@ -233,8 +242,21 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         messages = list(data_item["messages"])
         if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
             messages = [{"role": "system", "content": self.system_message}, *messages]
-        chat = DeepseekV41ChatMessages(messages=messages, tools=data_item.get("tools"))
-        tokenized = chat.tokenize_with_images(self.tokenizer, self.chat_template, image_spans=spans)
+        chat = DeepseekV41ChatMessages(
+            messages=messages,
+            tools=data_item.get("tools"),
+            synthesize_system_for_tools=self.synthesize_system_for_tools,
+        )
+        # Thinking mode whenever an assistant reasoned; the effort line renders in it only.
+        enable_thinking = any(message.get("reasoning_content") for message in messages)
+        reasoning_effort = (data_item.get("metadata") or {}).get("reasoning_effort")
+        tokenized = chat.tokenize_with_images(
+            self.tokenizer,
+            self.chat_template,
+            image_spans=spans,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+        )
         input_ids, labels, token_types = (
             tokenized["input_ids"],
             tokenized["labels"],
@@ -245,7 +267,9 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         # placeholder as plain words in input_ids, so the count runs on the matched encoding of
         # the rendered prompt with the real placeholders scrubbed out, where a tokenizer that
         # does not know the release spelling contributes nothing.
-        scrubbed = chat.get_prompt(chat_template=self.chat_template).replace(IMAGE_PLACEHOLDER, " ")
+        scrubbed = chat.get_prompt(
+            chat_template=self.chat_template, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort
+        ).replace(IMAGE_PLACEHOLDER, " ")
         if self.tokenizer.encode(scrubbed, add_special_tokens=False).count(self.image_token_id):
             raise RuntimeError(
                 f"Text spells the image placeholder; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
@@ -278,12 +302,17 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
         model_path (str): Directory of the checkpoint. Its ``config.json`` carries the image settings
             and the image token ID.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
+        synthesize_system_for_tools (bool): Put an empty system message in front of a conversation
+            that carries tools but does not start with a system message, so that the schemas
+            render instead of being dropped as the official encoder drops them. It does nothing
+            where ``system_message`` is set.
     """
 
     model_config = ConfigDict(title="DeepSeek-V4.1 VL dataset config for xtuner", extra="forbid")
     chat_template: str = "deepseek-v4.1"
     model_path: str
     oss_loader_cfg: OSSLoaderConfig | None = None
+    synthesize_system_for_tools: bool = False
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str = "", **kwargs
@@ -298,6 +327,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             visual_pack_weight=self.visual_pack_weight,
             tokenizer_hash=tokenizer_hash,
             hash=self.hash,
+            synthesize_system_for_tools=self.synthesize_system_for_tools,
             debug=self.debug,
             oss_time_log_thr=self.oss_time_log_thr,
             trim_memory_interval=self.trim_memory_interval,

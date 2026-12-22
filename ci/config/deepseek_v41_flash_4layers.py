@@ -24,6 +24,9 @@ Usage (single node, 8 GPUs), from the root of the repository::
         torchrun --nproc-per-node 8 xtuner/v1/train/cli/sft.py --config ci/config/deepseek_v41_flash_4layers.py
 
 ``SPARSE_ATTN_BACKEND`` picks the sparse attention, ``flash_mla_cudnn`` (the default) or ``torch``.
+``SYNTHESIZE_SYSTEM_FOR_TOOLS=1`` renders the tool schemas of a conversation that does not start
+with a system message after an empty one; by default they are dropped, as the released encoder
+drops them.
 """
 
 import os
@@ -46,6 +49,7 @@ PACK_MAX_LENGTH = int(os.environ.get("PACK_MAX_LENGTH", "8192"))
 TOTAL_STEP = int(os.environ.get("TOTAL_STEP", "20"))
 # How many GiB of Muon state per rank stay on the host, the largest parameters first.
 SWAP_GIB = float(os.environ.get("SWAP_OPTIMIZER_GIB", "26"))
+SYNTHESIZE_SYSTEM_FOR_TOOLS = os.environ.get("SYNTHESIZE_SYSTEM_FOR_TOOLS", "0") == "1"
 
 loss_cfg = CELossConfig(mode="chunk", chunk_size=1024)
 
@@ -89,7 +93,11 @@ dataset_config = [
             cache_dir=os.path.join(os.environ.get("WORK_DIR", "/tmp/deepseek_v41_flash_4layers"), "jsonl_cache"),
             cache_tag=f"deepseek_v41_{PACK_MAX_LENGTH}",
         ),
-        "tokenize_fn": OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=PACK_MAX_LENGTH),
+        "tokenize_fn": OpenaiTokenizeFunctionConfig(
+            chat_template="deepseek-v4.1",
+            max_length=PACK_MAX_LENGTH,
+            synthesize_system_for_tools=SYNTHESIZE_SYSTEM_FOR_TOOLS,
+        ),
     }
 ]
 

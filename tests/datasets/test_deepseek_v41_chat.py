@@ -160,12 +160,111 @@ def test_text_blocks_are_joined_by_blank_lines():
     [
         ({"role": "assistant", "content": "x", "thinking": "let me think"}, None),
         ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]}, None),
-        ({"role": "user", "content": "Hello"}, [{"type": "function", "function": {"name": "f"}}]),
     ],
 )
 def test_what_the_template_does_not_render_is_rejected(message, tools):
     with pytest.raises(NotImplementedError):
         DeepseekV41ChatMessages(messages=[message], tools=tools).get_prompt()
+
+
+def test_tools_without_a_system_message_are_dropped_as_the_official_encoder_does():
+    messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Sure"}]
+    prompt = DeepseekV41ChatMessages(messages=messages, tools=TOOLS).get_prompt(
+        enable_thinking=True, reasoning_effort="max"
+    )
+    assert prompt.startswith(f"{BOS}{SYSTEM}Reasoning Effort: 100 ")
+    assert "## Tools" not in prompt
+    assert prompt.endswith(f"{USER}Hello{ASSISTANT_TOKEN}{THINK_START}{THINK_END}Sure{EOS}")
+
+
+def test_the_schemas_render_after_a_synthesized_system_message():
+    """``synthesize_system_for_tools`` gives what an empty system message in the sample gives."""
+    chat_messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Sure"}]
+    messages = [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Sure", "reasoning_content": "hm"},
+    ]
+    with_empty = [chat_messages, messages]
+
+    def pair(conversation):
+        explicit = DeepseekV41ChatMessages(messages=[{"role": "system", "content": ""}, *conversation], tools=TOOLS)
+        synthesized = DeepseekV41ChatMessages(messages=conversation, tools=TOOLS, synthesize_system_for_tools=True)
+        return explicit, synthesized
+
+    # The system token, then the schemas: an empty content leaves no separator of its own.
+    explicit, synthesized = pair(chat_messages)
+    assert synthesized.get_prompt() == explicit.get_prompt()
+    assert synthesized.get_prompt().startswith(f"{BOS}{SYSTEM}\n\n## Tools\n\nYou have access to a set of tools")
+    assert synthesized.get_prompt().endswith(f"{USER}Hello{ASSISTANT}Sure{EOS}")
+    # In thinking mode the effort line keeps its place, after the system token and before the schemas.
+    thinking = {"enable_thinking": True, "reasoning_effort": "max"}
+    effort_line = "Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)"
+    for conversation in with_empty:
+        explicit, synthesized = pair(conversation)
+        assert synthesized.get_prompt(**thinking) == explicit.get_prompt(**thinking)
+        assert synthesized.get_prompt(**thinking).startswith(f"{BOS}{SYSTEM}{effort_line}\n\n\n\n## Tools\n\n")
+    # The sample is not modified.
+    assert messages[0]["role"] == "user"
+    tokenizer = tiny_tokenizer()
+    for conversation in with_empty:
+        ids, labels = tokenize_deepseek_v41_chat(
+            tokenizer, conversation, tools=TOOLS, enable_thinking=True, synthesize_system_for_tools=True
+        )
+        expected_ids, expected_labels = tokenize_deepseek_v41_chat(
+            tokenizer, [{"role": "system", "content": ""}, *conversation], tools=TOOLS, enable_thinking=True
+        )
+        assert (ids, labels) == (expected_ids, expected_labels)
+        # Nothing of the synthesized header is supervised.
+        first_user = ids.index(tokenizer.convert_tokens_to_ids(USER))
+        assert all(label == IGNORE_INDEX for label in labels[:first_user])
+
+
+def test_the_option_leaves_a_conversation_without_tools_alone():
+    messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Sure"}]
+    with_system = [{"role": "system", "content": "S"}, *messages]
+    for enable_thinking in (False, True):
+        for conversation, tools in ((messages, None), (with_system, TOOLS)):
+            plain = DeepseekV41ChatMessages(messages=conversation, tools=tools)
+            flagged = DeepseekV41ChatMessages(messages=conversation, tools=tools, synthesize_system_for_tools=True)
+            assert flagged.get_prompt(enable_thinking=enable_thinking) == plain.get_prompt(
+                enable_thinking=enable_thinking
+            )
+
+
+def test_the_schemas_do_not_move_to_a_system_message_of_the_middle():
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "system", "content": "Budget is low"},
+        {"role": "assistant", "content": "a"},
+    ]
+    # The official encoder hangs the schemas on the first message, whatever the later ones are.
+    assert "## Tools" not in DeepseekV41ChatMessages(messages=messages, tools=TOOLS).get_prompt()
+    synthesized = DeepseekV41ChatMessages(messages=messages, tools=TOOLS, synthesize_system_for_tools=True)
+    assert (
+        synthesized.get_prompt()
+        == DeepseekV41ChatMessages(messages=[{"role": "system", "content": ""}, *messages], tools=TOOLS).get_prompt()
+    )
+    assert synthesized.get_prompt().count("## Tools") == 1
+    assert synthesized.get_prompt().index("## Tools") < synthesized.get_prompt().index(f"{USER}q")
+
+
+def test_the_tokenize_function_takes_the_option_and_keys_its_cache_on_it():
+    tokenizer = tiny_tokenizer()
+    item = {"messages": [{"role": "user", "content": "Hello"}], "tools": TOOLS}
+    dropped = OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1")(item)
+    kept = OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1", synthesize_system_for_tools=True)(item)
+    expected_ids, expected_labels = tokenize_deepseek_v41_chat(
+        tokenizer, [{"role": "system", "content": ""}, *item["messages"]], tools=TOOLS
+    )
+    assert kept["input_ids"] == expected_ids and kept["labels"] == expected_labels
+    assert len(kept["input_ids"]) > len(dropped["input_ids"])
+    hashes = [
+        OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1", synthesize_system_for_tools=flag).hash()
+        for flag in (False, True)
+    ]
+    assert hashes[0] != hashes[1]
+    with pytest.raises(ValueError, match="deepseek-v4.1"):
+        OpenaiTokenizeFunction(tokenizer, chat_template="glm5.3", synthesize_system_for_tools=True)
 
 
 TOOLS = [{"type": "function", "function": {"name": "f", "description": "F", "parameters": {"type": "object"}}}]
@@ -272,6 +371,68 @@ def test_special_token_spellings_in_text_stay_plain_text():
     assert escaped["input_ids"].count(think_id) == 1
     matched = DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer, literal_special_tokens=False)
     assert matched["input_ids"].count(think_id) == 2
+
+
+def test_the_templates_own_markup_stays_whole_under_the_literal_escape():
+    """The escape applies to the text of the sample; the template's markup keeps its tokens."""
+    tokenizer = tiny_tokenizer()
+    tokenizer.add_tokens([DSML_TOKEN])
+    dsml_id = tokenizer.convert_tokens_to_ids(DSML_TOKEN)
+    think_id = tokenizer.convert_tokens_to_ids(THINK_START)
+    tool_calls = [{"id": "c1", "function": {"name": "f", "arguments": {"x": 1, "note": "see <think> here"}}}]
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "reasoning_content": "hm", "tool_calls": tool_calls},
+        {"role": "tool", "tool_call_id": "c1", "content": "42"},
+        {"role": "assistant", "content": "done", "reasoning_content": "final"},
+    ]
+    chat = DeepseekV41ChatMessages(messages=messages, tools=TOOLS)
+    kwargs = {"enable_thinking": True, "reasoning_effort": "max"}
+    matching = chat.tokenize(tokenizer, literal_special_tokens=False, **kwargs)["input_ids"]
+    escaped = chat.tokenize(tokenizer, **kwargs)["input_ids"]
+    # Every ｜DSML｜ of the tools section and of the tool-call block is the template's own.
+    assert escaped.count(dsml_id) == matching.count(dsml_id) > 0
+    # The spelling of the argument value stays plain words; the template's own stay whole.
+    assert escaped.count(think_id) + 1 == matching.count(think_id)
+    # Matching mode still equals the encoding of the whole rendered conversation.
+    assert matching == tokenizer.encode(chat.get_prompt(**kwargs), add_special_tokens=False)
+
+
+def test_falsy_fields_the_template_already_renders_are_accepted():
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Sure", "wo_eos": False},
+        {"role": "user", "content": "again", "content_blocks": []},
+        {"role": "assistant", "content": "done"},
+    ]
+    prompt = DeepseekV41ChatMessages(messages=messages).get_prompt()
+    assert f"{ASSISTANT}Sure{EOS}" in prompt
+    assert prompt.endswith(f"again{ASSISTANT}done{EOS}")
+
+
+def test_a_reasoning_that_spells_the_placeholder_is_refused():
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a", "reasoning_content": f"look {IMAGE_PLACEHOLDER}"},
+    ]
+    with pytest.raises(ValueError, match="image placeholder"):
+        DeepseekV41ChatMessages(messages=messages).get_prompt(enable_thinking=True)
+
+
+def test_an_image_inside_a_tool_result_renders_as_the_placeholder():
+    episode = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": TOOL_CALLS},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "shot"}, {"type": "image"}]},
+        {"role": "assistant", "content": "done"},
+    ]
+    prompt = DeepseekV41ChatMessages(messages=episode, tools=TOOLS).get_prompt()
+    assert f"{USER}<tool_result>shot\n\n{IMAGE_PLACEHOLDER}</tool_result>{ASSISTANT_TOKEN}" in prompt
+    # The text path takes no images: the placeholder needs its image span.
+    with pytest.raises(NotImplementedError, match="takes no images"):
+        DeepseekV41ChatMessages(messages=episode, tools=TOOLS).tokenize(tiny_tokenizer())
 
 
 def _image(url="a.png"):

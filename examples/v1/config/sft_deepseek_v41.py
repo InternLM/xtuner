@@ -16,6 +16,10 @@ selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
 table keeps float32 master weights and two moments on every rank, which does not fit a node; frozen,
 it is stored in the dtype of the forward. Set it to 0 to train them.
 
+The chat template follows the released encoder, which drops the tool schemas of a conversation
+that does not start with a system message. ``SYNTHESIZE_SYSTEM_FOR_TOOLS`` (0 by default) renders
+them after an empty system message instead.
+
 What is not validated for this model is refused by the model's configuration rather than run another
 way: ``torch.compile`` and FP8 training. The release has 748 billion parameters and does not fit a
 node; this configuration was exercised on a crop of its first four layers
@@ -85,7 +89,11 @@ dataset_config = [
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
             cache_tag=f"deepseek_v41_{sample_max_length}",
         ),
-        "tokenize_fn": OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=sample_max_length),
+        "tokenize_fn": OpenaiTokenizeFunctionConfig(
+            chat_template="deepseek-v4.1",
+            max_length=sample_max_length,
+            synthesize_system_for_tools=_get_bool_env("SYNTHESIZE_SYSTEM_FOR_TOOLS", False),
+        ),
     }
 ]
 

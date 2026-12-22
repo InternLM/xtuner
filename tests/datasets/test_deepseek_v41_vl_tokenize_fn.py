@@ -30,6 +30,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE_PLACEHOLDER,
     IMAGE_START,
     TEXT,
+    THINK_START,
     USER,
     DeepseekV41ChatMessages,
     image_span,
@@ -216,6 +217,54 @@ class TestRuntimeItem:
         )
         assert item["mm_token_type_ids"].count_nonzero() == 0
         assert item["num_img_tokens"] == [0] and item["num_imgs"] == [0]
+
+    def test_schemas_of_a_conversation_without_a_system_message(self, tokenizer, image_token_id, model_path, images):
+        path = images[100, 100]
+        tools = [{"type": "function", "function": {"name": "f", "description": "F", "parameters": {"type": "object"}}}]
+        item = _item([(100, 100, path)])
+        item["tools"] = tools
+        dropped = build(tokenizer, model_path)(item, media_root=str(path.parent))
+        kept_function = build(tokenizer, model_path, synthesize_system_for_tools=True)
+        kept = kept_function(item, media_root=str(path.parent))
+        # The same as a conversation that starts with an empty system message.
+        explicit = _item([(100, 100, path)], system="")
+        explicit["tools"] = tools
+        expected = build(tokenizer, model_path)(explicit, media_root=str(path.parent))
+        assert kept["input_ids"] == expected["input_ids"]
+        assert kept["labels"] == expected["labels"]
+        assert len(kept["input_ids"]) > len(dropped["input_ids"])
+        # The option changes the tokens, so it is part of the key of the on-disk cache.
+        assert kept_function.hash() != build(tokenizer, model_path).hash()
+
+    def test_thinking_and_effort_reach_the_tokens(self, tokenizer, image_token_id, model_path, images):
+        path = images[100, 100]
+        item = _item([(100, 100, path)])
+        item["messages"][1]["reasoning_content"] = "hm"
+        item["metadata"] = {"reasoning_effort": "max"}
+        tokenized = build(tokenizer, model_path)(item, media_root=str(path.parent))
+        think_start = tokenizer.convert_tokens_to_ids(THINK_START)
+        # The thinking layout: the assistant's header opens the think block.
+        assert think_start in tokenized["input_ids"]
+        # Without any reasoning the episode renders in chat mode, whose header closes the think.
+        plain = build(tokenizer, model_path)(_item([(100, 100, path)]), media_root=str(path.parent))
+        assert think_start not in plain["input_ids"]
+
+    def test_an_image_inside_a_tool_result(self, tokenizer, image_token_id, model_path, images):
+        path = images[100, 100]
+        item = _item([(100, 100, path)])
+        item["messages"].append(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "shot"},
+                    {"type": "image", "image": {"url": str(path), "image_wh": [100, 100]}},
+                ],
+            }
+        )
+        tokenized = build(tokenizer, model_path)(item, media_root=str(path.parent))
+        assert tokenized["num_imgs"] == [2]
+        assert tokenized["mm_token_type_ids"][0].tolist().count(IMAGE_START) == 2
 
     def test_a_system_message_from_the_config(self, tokenizer, image_token_id, model_path, images):
         path = images[100, 100]
@@ -451,7 +500,7 @@ class TestCachePath:
         function.set_state("cache")
         assert _discarded(function(item))
         function.set_state("runtime")
-        with pytest.raises(RuntimeError, match="user messages only"):
+        with pytest.raises(RuntimeError, match="user messages and in tool results"):
             function(item, media_root=str(path.parent))
 
     @pytest.mark.parametrize("content", [f"Look {IMAGE_PLACEHOLDER}", [_text(f"Look {IMAGE_PLACEHOLDER}")]])

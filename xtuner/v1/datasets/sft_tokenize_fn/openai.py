@@ -32,15 +32,22 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         tokenizer_hash: str | None = None,
         max_length: int | None = None,
         hash: str | None = None,
+        synthesize_system_for_tools: bool = False,
     ):
         assert chat_template in CHAT_TEMPLATE_MAP, (
             f"chat_template {chat_template} not found in {CHAT_TEMPLATE_MAP.keys()}"
         )
+        if synthesize_system_for_tools and chat_template != "deepseek-v4.1":
+            raise ValueError(
+                "synthesize_system_for_tools is an option of the deepseek-v4.1 chat template; "
+                f"{chat_template} does not read it."
+            )
         self.chat_template_name = chat_template
         self.chat_template = CHAT_TEMPLATE_MAP[chat_template]
         self._hash = hash
         self._tokenizer_hash = tokenizer_hash
         self.max_length = max_length
+        self.synthesize_system_for_tools = synthesize_system_for_tools
         if chat_template in {"glm5.2", "glm5.3"} and hash is not None:
             logger.warning(
                 "GLM text SFT uses an explicit hash: change it and rebuild preprocessing/packing caches "
@@ -73,7 +80,9 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         elif self.chat_template_name == "glm5.3":
             messages = Glm53ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "deepseek-v4.1":
-            messages = DeepseekV41ChatMessages(messages=item, tools=tools)
+            messages = DeepseekV41ChatMessages(
+                messages=item, tools=tools, synthesize_system_for_tools=self.synthesize_system_for_tools
+            )
             # Thinking mode whenever an assistant reasoned; the effort line renders in it only.
             v41_kwargs = {
                 "enable_thinking": any(m.get("reasoning_content") for m in item),
@@ -116,7 +125,8 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
             if self.chat_template_name == "deepseek-v4.1":
-                _source_hash += "_deepseek_v41_chat_v1"
+                # The renderer and its rendering option are not in the entry-point source.
+                _source_hash += f"_deepseek_v41_chat_v3_s{int(self.synthesize_system_for_tools)}"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (
@@ -132,6 +142,7 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
     chat_template: Annotated[str, Parameter(group="tokenize_fn")]
     max_length: int | None = None
     hash: Annotated[str | None, Parameter(group="tokenize_fn")] = None
+    synthesize_system_for_tools: Annotated[bool, Parameter(group="tokenize_fn")] = False
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str | None = None, **kwargs
@@ -142,4 +153,5 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
             hash=self.hash,
             tokenizer_hash=tokenizer_hash,
             max_length=self.max_length,
+            synthesize_system_for_tools=self.synthesize_system_for_tools,
         )
