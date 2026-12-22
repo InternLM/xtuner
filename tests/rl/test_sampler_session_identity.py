@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import pytest
+import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -17,7 +18,8 @@ from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 
 
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_sampler_assigns_fresh_ids_and_preserves_replay_and_resume(tmp_path, monkeypatch, deterministic):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sampler_assigns_fresh_ids_and_preserves_replay_and_resume(tmp_path, monkeypatch, deterministic, legacy):
     # This flag is read from the environment once at import; select configuration,
     # while executing the real sampler, dataloader, buffer and checkpoint paths.
     monkeypatch.setattr(sampler_module, "XTUNER_DETERMINISTIC", deterministic)
@@ -72,7 +74,20 @@ def test_sampler_assigns_fresh_ids_and_preserves_replay_and_resume(tmp_path, mon
         sampler.save(tmp_path)
         restored = config.build(tokenizer, SyncReplayBufferConfig().build())
         restored.resume(tmp_path)
+        assert restored.cur_epoch == 1
+        # 轮末恢复后未消费新数据就再次存盘，不能把下一轮再跳过一次。
+        restored.save(tmp_path)
+        restored.resume(tmp_path)
+        assert restored.cur_epoch == 1
+        if legacy:
+            # 旧快照没有逻辑轮次，整轮偏移取模后为零，首次取样仍应进入第二轮。
+            state = torch.load(tmp_path / "dataloader", map_location="cpu")
+            state.pop("rollout_next_epoch")
+            state["sampler"].update(step=0, epoch=0)
+            torch.save(state, tmp_path / "dataloader")
+            restored.resume(tmp_path)
         fresh = await restored.sample("test")
+        assert restored.cur_epoch == 1
         assert [part.rollout_id for part in fresh] == [4, 5]
         assert not {part.session_id for part in fresh} & {part.session_id for part in first + second}
         if deterministic:

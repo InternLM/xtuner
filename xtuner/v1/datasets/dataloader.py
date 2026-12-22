@@ -89,13 +89,23 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         sampler: ParallelSampler | LengthGroupedSampler | PresetSampler = self.sampler  # type: ignore[assignment]
         dataset = self.dataset
         sampler_state = state_dict["sampler"]
+        consumed = int(state_dict["total_consumed_samples"])
+        # 旧版 sampler 在整轮边界将 step 存成 0。仅在相同轮长且恰好消费完整轮时恢复耗尽状态。
+        if (
+            isinstance(sampler, (ParallelSampler, LengthGroupedSampler))
+            and sampler_state.get("step") == 0
+            and consumed > 0
+            and sampler_state.get("total_size") == sampler.total_size > 0
+            and consumed % sampler.total_size == 0
+        ):
+            sampler_state = {**sampler_state, "step": sampler.total_size}
 
         if not hasattr(sampler, "load_state_dict"):
             log_rank0.warning(f"Resuming from {type(sampler)} is risky.")
         else:
             sampler.load_state_dict(sampler_state)
 
-        self._init_total_samples = int(state_dict["total_consumed_samples"])
+        self._init_total_samples = consumed
         self._local_samples = 0
 
         if hasattr(dataset, "load_state_dict"):
