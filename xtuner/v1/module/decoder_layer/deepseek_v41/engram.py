@@ -34,7 +34,9 @@ class EngramConfig(BaseModel):
         pad_token_id (int): Token ID whose compressed form replaces blocked lookback.
         compressed_vocab_size (int): Number of distinct keys of the compressed vocabulary; the
             hash multipliers depend on it.
-        initializer_range (float): Standard deviation of the initialized projections.
+        initializer_range (float): Carried over from the released configuration, which also hands it to
+            ``from_hf``; the projection ``wkv`` takes the model's default initialization instead, a
+            normal distribution with a standard deviation of 0.02.
         tokenizer_path (str | None): Fast tokenizer whose normalized vocabulary builds the
             compressed token map. Required when ``token_map`` is not given.
         token_map (list[int] | None): Compressed ID of every tokenizer ID, when it is supplied

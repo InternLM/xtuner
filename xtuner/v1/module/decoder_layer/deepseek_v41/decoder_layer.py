@@ -24,7 +24,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module import AttnOutputs, RouterResults
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import DeepseekV41Engram, EngramConfig
-from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_coefficients, hc_collapse
+from xtuner.v1.module.decoder_layer.deepseek_v41.hc import HCMix, SinglePassHCConfig, hc_coefficients, hc_collapse
 from xtuner.v1.module.decoder_layer.mhc import hc_post
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     MoEDecoderLayer,
@@ -191,15 +191,7 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             )
 
         # ---- attention site: collapse with the previous site's pre, write back with its own post/comb
-        attn_mix = hc_coefficients(
-            streams,
-            *_hc_params(self, "attn"),
-            hc_mult=self.hc_cfg.hc_mult,
-            norm_eps=self.input_layernorm.variance_epsilon,
-            iters=self.hc_cfg.hc_sinkhorn_iters,
-            eps=self.hc_cfg.hc_eps,
-            projection_block_size=self.hc_cfg.projection_block_size,
-        )
+        attn_mix = self._site_mix(streams, "attn", self.input_layernorm.variance_epsilon)
         if pre_mix is None:
             pre_mix = torch.zeros(*streams.shape[:2], self.hc_cfg.hc_mult, dtype=torch.float32, device=streams.device)
             pre_mix[..., 0] = 1.0
@@ -214,15 +206,7 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         streams = hc_post(attn_outputs["projected_output"], streams, attn_mix.post, attn_mix.comb)
 
         # ---- MoE site: collapse with the attention site's pre
-        ffn_mix = hc_coefficients(
-            streams,
-            *_hc_params(self, "ffn"),
-            hc_mult=self.hc_cfg.hc_mult,
-            norm_eps=self.post_attention_layernorm.variance_epsilon,
-            iters=self.hc_cfg.hc_sinkhorn_iters,
-            eps=self.hc_cfg.hc_eps,
-            projection_block_size=self.hc_cfg.projection_block_size,
-        )
+        ffn_mix = self._site_mix(streams, "ffn", self.post_attention_layernorm.variance_epsilon)
         hidden_states = self.post_attention_layernorm(hc_collapse(streams, attn_mix.pre))
 
         if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
@@ -271,4 +255,15 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             **output,
             pre_mix=cast(torch.Tensor, extra["pre_mix"]),
             csa2_state=cast(CSA2State, extra["csa2_state"]),
+        )
+
+    def _site_mix(self, streams: torch.Tensor, site: str, norm_eps: float) -> HCMix:
+        return hc_coefficients(
+            streams,
+            *_hc_params(self, site),
+            hc_mult=self.hc_cfg.hc_mult,
+            norm_eps=norm_eps,
+            iters=self.hc_cfg.hc_sinkhorn_iters,
+            eps=self.hc_cfg.hc_eps,
+            projection_block_size=self.hc_cfg.projection_block_size,
         )
