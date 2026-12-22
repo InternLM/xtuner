@@ -31,7 +31,7 @@ Coverage map (one level per TestClass, one level per test):
 - TestDeviceMeshReuse: cached DeviceMesh reuse across repeated FSDP rebuilds
   and distributed re-initialization.
   - test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit
-  - test_repeated_cross_shape_fsdp_rebuilds_keep_dtensor_mesh_groups_valid
+  - test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds
 - TestTeacherOutputRegroupAndScatter: sample regrouping, dynamic padding,
   SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
@@ -71,7 +71,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 
 from recipe.on_policy_distillation.build_teacher_server_commands import (
     build_teacher_launch_server_commands,
@@ -79,8 +79,9 @@ from recipe.on_policy_distillation.build_teacher_server_commands import (
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.loss import LogProbConfig, TopKLogProbConfig
-from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config
 from xtuner.v1.model.compose.base import BaseComposeModel
+from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
@@ -108,6 +109,7 @@ from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
 from xtuner.v1.rl.trainer import role_worker as role_worker_module
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
+from xtuner.v1.utils import dist_utils as dist_utils_module
 from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
@@ -705,7 +707,7 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
 
 
 class TestDeviceMeshReuse(unittest.TestCase):
-    """进程级 DeviceMesh 按拓扑缓存复用与异尺寸模型跨步重建行为。"""
+    """进程级 DeviceMesh 按拓扑缓存复用与异构 disk Teacher 跨步重建行为。"""
 
     def setUp(self) -> None:
         if dist.is_initialized():
@@ -716,39 +718,138 @@ class TestDeviceMeshReuse(unittest.TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    @staticmethod
+    def _make_tiny_dense_cfg(hidden_size: int) -> Qwen3Dense4BConfig:
+        return Qwen3Dense4BConfig(
+            vocab_size=64,
+            max_position_embeddings=64,
+            num_hidden_layers=1,
+            max_window_layers=1,
+            hidden_size=hidden_size,
+            intermediate_size=hidden_size * 2,
+            attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=16, qk_norm=True),
+            compile_cfg=False,
+        )
+
+    @staticmethod
+    def _make_tiny_moe_cfg(hidden_size: int) -> Qwen3MoE30BA3Config:
+        return Qwen3MoE30BA3Config(
+            vocab_size=64,
+            max_position_embeddings=64,
+            num_hidden_layers=1,
+            max_window_layers=1,
+            hidden_size=hidden_size,
+            intermediate_size=hidden_size * 2,
+            moe_intermediate_size=hidden_size,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            ep_size=1,
+            dispatcher=None,
+            attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=16, qk_norm=True),
+            compile_cfg=False,
+        )
+
+    @staticmethod
+    def _collect_dtensor_groups(model: torch.nn.Module) -> dict[str, tuple[dist.ProcessGroup, ...]]:
+        groups: dict[str, tuple[dist.ProcessGroup, ...]] = {}
+        for name, param in model.named_parameters():
+            if isinstance(param, DTensor):
+                layout = RuntimeLayout.from_dtensor(param)
+                groups[name] = tuple(shard.group for shard in layout.ordered_shards)
+        return groups
+
     def test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit(self) -> None:
-        # 行为:相同拓扑重复调用 get_device_mesh 复用同一通信组,分布式重启后自动刷新缓存。
+        # 行为:相同拓扑复用同一通信组,未初始化时显式报错,分布式重启后自动刷新缓存。
         mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
         mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
         self.assertIs(mesh_1, mesh_2)
         self.assertIs(mesh_1.get_group(0), mesh_2.get_group(0))
 
         dist.destroy_process_group()
+        with self.assertRaises(RuntimeError):
+            get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
 
         mesh_3 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
         self.assertIsNot(mesh_1, mesh_3)
         self.assertIsNotNone(mesh_3.get_group(0))
 
-    def test_repeated_cross_shape_fsdp_rebuilds_keep_dtensor_mesh_groups_valid(self) -> None:
-        # 行为:异尺寸模型跨步反复 FSDP 重建时复用同一 DeviceMesh,DTensor 通信组解析不报错。
-        student = torch.nn.Linear(4, 4)
-        student_mesh = get_device_mesh("cpu", (1,), mesh_dim_names=("default.fsdp",))
-        fully_shard(student, mesh=student_mesh)
-        student_layout = RuntimeLayout.from_dtensor(student.weight)
-        self.assertEqual(len(student_layout.ordered_shards), 1)
+    def test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds(self) -> None:
+        # 行为:异构 Dense/MoE disk Teacher 经由 TrainTeacherManager 跨两轮重建与释放,
+        # 第 2 轮不再新建通信组且 DTensor 通信组解析持续有效。
+        student_cfg = self._make_tiny_dense_cfg(hidden_size=32)
+        dense_teacher_cfg = self._make_tiny_dense_cfg(hidden_size=64)
+        moe_teacher_cfg = self._make_tiny_moe_cfg(hidden_size=64)
+        fsdp_cfg = FSDPConfig(torch_compile=False, cpu_offload=False, ep_size=1, requires_grad=False)
 
-        teacher_1 = torch.nn.Linear(8, 8)
-        teacher_mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))["default.fsdp"]
-        fully_shard(teacher_1, mesh=teacher_mesh_1)
-        layout_1 = RuntimeLayout.from_dtensor(teacher_1.weight)
-        del teacher_1
+        manager_cfg = TrainTeacherManagerConfig(
+            teachers=[
+                TrainTeacherConfig(
+                    name="dense_teacher",
+                    model_path="/models/dense_teacher",
+                    model_cfg=dense_teacher_cfg,
+                    fsdp_cfg=fsdp_cfg,
+                    residency="disk",
+                ),
+                TrainTeacherConfig(
+                    name="moe_teacher",
+                    model_path="/models/moe_teacher",
+                    model_cfg=moe_teacher_cfg,
+                    fsdp_cfg=fsdp_cfg,
+                    residency="disk",
+                ),
+            ],
+            data_source_teacher_map={"gsm8k": "dense_teacher", "geo3k": "moe_teacher"},
+            target_config=TeacherTargetConfig(mode="topk", top_k=8),
+            prefetch=False,
+        )
+        manager = manager_cfg.build(chunk_size=128)
 
-        teacher_2 = torch.nn.Linear(8, 8)
-        teacher_mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))["default.fsdp"]
-        fully_shard(teacher_2, mesh=teacher_mesh_2)
-        layout_2 = RuntimeLayout.from_dtensor(teacher_2.weight)
-        self.assertIs(layout_1.ordered_shards[0].group, layout_2.ordered_shards[0].group)
+        def _build_cpu_teacher(cfg: Any, _path: Any, cfg_fsdp: FSDPConfig, **_kw: Any) -> Any:
+            with torch.device("meta"):
+                model = cfg.build()
+            return model.fully_shard(cfg_fsdp, materialize_device="cpu")
+
+        real_init_device_mesh = dist_utils_module.init_device_mesh
+        with (
+            patch("xtuner.v1.model.dense.dense.DEVICE", "cpu"),
+            patch("xtuner.v1.model.moe.moe.DEVICE", "cpu"),
+            patch("xtuner.v1.rl.distillation.train_teacher_manager.DEVICE", "cpu"),
+            patch("torch.cuda.Stream", return_value=MagicMock()),
+            patch.object(dist_utils_module, "init_device_mesh", wraps=real_init_device_mesh) as init_mesh_spy,
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+                side_effect=_build_cpu_teacher,
+            ),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_empty_device_cache"),
+        ):
+            student = _build_cpu_teacher(student_cfg, "/models/student", fsdp_cfg)
+            self.assertTrue(self._collect_dtensor_groups(student))
+
+            step1_groups: list[dict[str, tuple[dist.ProcessGroup, ...]]] = []
+            for idx, name in enumerate(("dense_teacher", "moe_teacher")):
+                with manager._teacher_on_device(idx, TrainTeacherTimings(), name) as teacher:
+                    groups = self._collect_dtensor_groups(teacher)
+                    self.assertTrue(groups)
+                    step1_groups.append(groups)
+                self.assertIsNone(manager._teachers[idx])
+
+            calls_after_step1 = init_mesh_spy.call_count
+            self.assertGreaterEqual(calls_after_step1, 2)
+
+            for idx, name in enumerate(("dense_teacher", "moe_teacher")):
+                with manager._teacher_on_device(idx, TrainTeacherTimings(), name) as teacher:
+                    step2_groups = self._collect_dtensor_groups(teacher)
+                    self.assertEqual(step2_groups.keys(), step1_groups[idx].keys())
+                    for param_name, expected_pgs in step1_groups[idx].items():
+                        for pg1, pg2 in zip(expected_pgs, step2_groups[param_name]):
+                            self.assertIs(pg1, pg2)
+                self.assertIsNone(manager._teachers[idx])
+
+            # 第 2 轮重建 Dense 与 MoE Teacher 全部命中缓存,不再调用 init_device_mesh 新建组。
+            self.assertEqual(init_mesh_spy.call_count, calls_after_step1)
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):

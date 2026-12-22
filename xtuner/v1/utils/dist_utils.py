@@ -115,7 +115,9 @@ def get_device_mesh(
     normalized_shape = tuple(mesh_shape)
     normalized_names = tuple(mesh_dim_names) if mesh_dim_names is not None else None
     with _LOCK:
-        world = dist.group.WORLD if dist.is_available() and dist.is_initialized() else None
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError("torch.distributed is not initialized.")
+        world = dist.group.WORLD
         # 当分布式默认通信组重建（如单测重新 init_process_group）时自动失效旧缓存。
         if world is not _DEVICE_MESH_CACHE_WORLD:
             _DEVICE_MESH_CACHE.clear()

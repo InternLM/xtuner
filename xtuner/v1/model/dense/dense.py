@@ -360,11 +360,12 @@ class Dense(BaseModel):
         world_size = dist.get_world_size()
 
         if self.fsdp_config.hsdp_sharding_size is None:
-            self.fsdp_mesh = get_device_mesh(
+            model_mesh = get_device_mesh(
                 device,
-                (world_size,),
-                mesh_dim_names=(f"{self.config.mesh_prefix}.fsdp",),
+                (world_size, 1),
+                mesh_dim_names=(f"{self.config.mesh_prefix}.fsdp", f"{self.config.mesh_prefix}.others"),
             )
+            self.fsdp_mesh = model_mesh[f"{self.config.mesh_prefix}.fsdp"]
         else:
             self.hsdp_mesh = get_device_mesh(
                 device,
