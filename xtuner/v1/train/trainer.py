@@ -502,7 +502,8 @@ class Trainer:
         checkpoint_interval (int | None): Interval for saving checkpoints.
         checkpoint_maxkeep (int | None): Maximum number of checkpoints to keep.
         patch_for_dcp_finish (bool): If True, skip returning finish_checkpoint result.
-        hf_interval (int | None): Interval for saving Huggingface format checkpoints.
+        hf_interval (int | None): Interval for saving Huggingface format checkpoints. ``None`` saves
+            once at the end of training; ``0`` never.
         hf_max_keep (int | None): Maximum number of Huggingface checkpoints to keep.
         profile_step (list[int] | int | None): Step to perform profiling.
         profile_time_step (list[int] | None): Steps to profile time, defaults to ``profile_step``.
@@ -625,7 +626,7 @@ class Trainer:
         self._snapshot_interval = snapshot_interval
         self._check_health_interval = check_health_interval
         self._hf_max_keep = hf_max_keep
-        self._hf_interval = hf_interval
+        self._hf_interval = hf_interval or None  # 0: never
 
         if fsdp_cfg is None:
             fsdp_cfg = FSDPConfig()
@@ -752,7 +753,7 @@ class Trainer:
             )
             if is_hf_path is False and error_info is not None:
                 assert_info += f", HF path load error Info: {error_info}"
-            assert hf_interval is None and hf_max_keep is None and async_hf_export is False, assert_info
+            assert not hf_interval and hf_max_keep is None and async_hf_export is False, assert_info
 
         self._engine = self.build_engine(
             model_path=load_from,
@@ -771,7 +772,7 @@ class Trainer:
         if debug:
             self._register_debug_hook()
 
-        if self._can_save_hf and self._hf_interval is None:
+        if self._can_save_hf and hf_interval is None:
             self._hf_interval = self.total_step
 
         if debug_skip_save:
@@ -944,10 +945,11 @@ class Trainer:
 
             self._lr_scheduler.step()
             self._maybe_check_health()
-            self._maybe_save_hf()
+            # The checkpoint first: with synchronous checkpoints, a failed Huggingface export leaves it on disk.
             ckpt_saved = self._maybe_save(is_snapshot=False)
             if not ckpt_saved:
                 _ = self._maybe_save(is_snapshot=True)
+            self._maybe_save_hf()
 
             time_before_get_data = time.time()
 
