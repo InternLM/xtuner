@@ -1,31 +1,46 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Chat template of DeepSeek-V4.1-Flash in its standard chat mode.
+"""Chat template of DeepSeek-V4.1-Flash in its chat and thinking-with-tools
+modes.
 
-This is the layout the AutoModel recipes fine-tune with::
+This is the layout the AutoModel recipes fine-tune with. Chat mode::
 
     <｜begin▁of▁sentence｜><｜System｜>{system}<｜User｜>{user}<｜Assistant｜></think>{answer}
     <｜end▁of▁sentence｜><｜User｜>{user}<｜Assistant｜></think>{answer}<｜end▁of▁sentence｜>…
 
-Every message is rendered in place: a system message, also in the middle of a conversation, is
-``<｜System｜>`` and its content; a user message is ``<｜User｜>`` and its content; an assistant message
-is the prompt ``<｜Assistant｜></think>`` followed by its content and ``<｜end▁of▁sentence｜>``.
+Thinking mode with tools (``enable_thinking=True``, what agent corpora train with) adds the
+numeric reasoning-effort budget to the first system token, renders every assistant's
+``reasoning_content`` inside ``<think>…</think>`` and its ``tool_calls`` as a ``｜DSML｜``
+block, and merges ``tool`` messages into the next user turn as ``<tool_result>`` parts::
 
-Only the content of an assistant message and its ``<｜end▁of▁sentence｜>`` are supervised. The prompt
-``<｜Assistant｜></think>`` is what the model is given at inference and stays outside the supervised
-span.
+    <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, …)\\n\\n{system}
+    ## Tools…<｜User｜>{user}<｜Assistant｜><think>{reasoning}</think>{answer}
+    <｜DSML｜ calls>…</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>…</tool_result>
+    <｜Assistant｜><think>…
 
-Thinking mode and tool calls have their own markup (a reasoning-effort budget in the first system
-message, ``<think>`` blocks, ``｜DSML｜`` calls) that this template does not render. They are rejected
-rather than dropped silently.
+Every markup string is copied from the release's ``encoding/encoding.py``; the golden test of
+``tests/datasets/test_deepseek_v41_golden.py`` pins the rendered text of both modes to it.
 
-An image block of a user message renders as the image placeholder ``<｜deepseek_image｜>``, with the
-text blocks around it joined by blank lines as the official encoder does. The text backbone takes no
-images, so :func:`tokenize_deepseek_v41_chat` rejects the placeholder. The VL tokenize function of the
-dataset pipeline gives each one its image span with :func:`tokenize_deepseek_v41_pieces`.
+Only the reasoning, the content, the tool calls and the closing ``</think>``/EOS of an
+assistant message are supervised; the prompts (``<｜Assistant｜>``, ``<think>``) and every
+other role's content stay outside the loss, as at inference.
+
+A special-token spelling inside a text is a literal, not markup: with
+``literal_special_tokens=True`` (the default) text pieces are encoded through a plain-BPE
+backend without the added tokens, so ``<think>`` written in a tool output stays three
+ordinary tokens. The flag off restores the release tokenizer's behaviour of matching such
+spellings.
+
+An image block of a user message renders as the image placeholder ``<｜deepseek_image｜>``,
+with the text blocks around it joined by blank lines as the official encoder does. The text
+backbone takes no images, so :func:`tokenize_deepseek_v41_chat` rejects the placeholder. The
+VL tokenize function of the dataset pipeline gives each one its image span with
+:func:`tokenize_deepseek_v41_pieces`.
 """
 
+import copy
+import json
 from collections.abc import Mapping, Sequence
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict
 
@@ -39,9 +54,10 @@ EOS = "<｜end▁of▁sentence｜>"
 SYSTEM = "<｜System｜>"
 USER = "<｜User｜>"
 ASSISTANT_TOKEN = "<｜Assistant｜>"
+THINK_START = "<think>"
 THINK_END = "</think>"
 ASSISTANT = ASSISTANT_TOKEN + THINK_END
-SPECIAL_TOKENS = (BOS, SYSTEM, USER, ASSISTANT_TOKEN, THINK_END, EOS)
+SPECIAL_TOKENS = (BOS, SYSTEM, USER, ASSISTANT_TOKEN, THINK_START, THINK_END, EOS)
 # One image block of the content, before it is expanded into its image span.
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
@@ -53,11 +69,54 @@ IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 TEXT = 0
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(1, 5)
 
+# The DSML markup of the thinking-with-tools mode, verbatim from the official encoder.
+DSML_TOKEN = "｜DSML｜"
+TOOL_CALLS_BLOCK_NAME = " calls"
+TOOL_CALL_TAG_NAME = " invoke"
+TOOL_PARAMETER_TAG_NAME = " parameter"
+TOOL_CALL_TEMPLATE = (
+    '<{dsml_token}{tool_call_tag_name} name="{name}">\n{arguments}\n</{dsml_token}{tool_call_tag_name}>'
+)
+TOOL_CALLS_TEMPLATE = "<{dsml_token}{tc_block_name}>\n{tool_calls}\n</{dsml_token}{tc_block_name}>"
+TOOL_OUTPUT_TEMPLATE = "<tool_result>{content}</tool_result>"
+TOOLS_TEMPLATE = """## Tools
+
+You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{dsml_token}{tc_block_name}>" block like the following:
+
+<{dsml_token}{tc_block_name}>
+<{dsml_token}{tool_call_tag_name} name="$TOOL_NAME">
+<{dsml_token}{tool_parameter_tag_name} name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{dsml_token}{tool_parameter_tag_name}>
+...
+</{dsml_token}{tool_call_tag_name}>
+<{dsml_token}{tool_call_tag_name} name="$TOOL_NAME2">
+...
+</{dsml_token}{tool_call_tag_name}>
+</{dsml_token}{tc_block_name}>
+
+String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
+
+If thinking_mode is enabled (triggered by {thinking_start_token}), you MUST output your complete reasoning inside {thinking_start_token}...{thinking_end_token} BEFORE any tool calls or final response.
+
+Otherwise, output directly after {thinking_end_token} with tool calls or final response.
+
+### Available Tool Schemas
+
+{tool_schemas}
+
+You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
+"""
+REASONING_EFFORT_TEMPLATE = (
+    "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+)
+REASONING_EFFORT_MAPPINGS = {"low": 50, "high": 75, "max": 100}
+DEFAULT_REASONING_EFFORT = "high"
+
 _ROLES = ("system", "user", "assistant")
 # Images travel in user messages, where the dataset's media collector looks for them.
 _IMAGE_TYPES = ("image", "image_url")
 # Fields whose markup this template does not render.
-_DROPPED_FIELDS = ("tool_calls", "thinking", "reasoning_content")
+_DROPPED_FIELDS = ("thinking",)
+_UNSUPPORTED_FIELDS = ("task", "wo_eos", "response_format", "latest_reminder")
 
 
 class Piece(NamedTuple):
@@ -86,33 +145,267 @@ def _reject_placeholder(text: str) -> None:
         )
 
 
-def _content_pieces(message: Dict[str, Any]) -> List[Piece]:
-    """The content of one message as pieces; text blocks are joined by blank
-    lines and an image block is the image placeholder.
+def _to_json(value: Any) -> str:
+    """Serialize like the official encoder: ``json.dumps`` without ASCII
+    escaping, falling back to the escaped form when the value cannot hold
+    unicode."""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, UnicodeEncodeError):
+        return json.dumps(value, ensure_ascii=True)
 
-    The text between two images stays one piece, so that the special tokens and the placeholders split the conversation
-    and encoding piece by piece changes nothing.
+
+def _split_tool_name(name: str, namespace: Optional[str] = None) -> Tuple[Optional[str], str]:
+    """Split a ``namespace::name`` and reject a conflicting explicit namespace."""
+    prefix, separator, bare_name = name.partition("::")
+    if separator:
+        assert namespace in (None, prefix), f"Conflicting tool namespaces: {namespace} != {prefix}"
+        namespace, name = prefix, bare_name
+    assert "::" not in name, f"Tool name must not contain '::': {name}"
+    assert namespace is None or "::" not in namespace, f"Tool namespace must not contain '::': {namespace}"
+    return namespace, name
+
+
+def _tool_name_for_encoding(tool: Dict[str, Any]) -> str:
+    """The encoded name of a tool: ``namespace::name`` when namespaced."""
+    namespace = tool.get("namespace")
+    if isinstance(namespace, dict):
+        namespace = namespace["name"]
+    namespace, name = _split_tool_name(tool["name"], namespace)
+    return name if namespace is None else f"{namespace}::{name}"
+
+
+def _tools_from_openai_format(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """OpenAI tool schemas to the flat function dicts the renderer prints."""
+    functions = []
+    for tool in tools:
+        function = dict(tool["function"])
+        if tool.get("namespace") is not None:
+            function["namespace"] = tool["namespace"]
+        function["name"] = _tool_name_for_encoding(function)
+        namespace = function.pop("namespace", None)
+        if isinstance(namespace, dict) and namespace.get("description"):
+            function["description"] = namespace["description"] + "\n" + (function.get("description") or "")
+        functions.append(function)
+    return functions
+
+
+def _tool_calls_from_openai_format(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """OpenAI tool calls to the internal ``name``/``arguments`` dicts."""
+    calls = []
+    for tool_call in tool_calls:
+        function = tool_call["function"]
+        namespace, name = _split_tool_name(function["name"], tool_call.get("namespace") or function.get("namespace"))
+        call = {"name": name, "arguments": function["arguments"]}
+        if namespace is not None:
+            call["namespace"] = namespace
+        calls.append(call)
+    return calls
+
+
+def _merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Fold ``tool`` messages into the user turn that follows them.
+
+    V4.1 has no standalone tool role: results render as ``<tool_result>`` parts of a user
+    message's ``content_blocks``, exactly as the official ``merge_tool_messages`` builds them.
     """
-    content = message.get("content", "")
-    if isinstance(content, str):
-        _reject_placeholder(content)
-        return [Piece(content, False, False)]
+    merged: List[Dict[str, Any]] = []
+    for msg in messages:
+        msg = copy.deepcopy(msg)
+        role = msg.get("role")
+        if role == "tool":
+            tool_block = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id", ""),
+                "content": msg.get("content", ""),
+            }
+            if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1]:
+                merged[-1]["content_blocks"].append(tool_block)
+            else:
+                merged.append({"role": "user", "content_blocks": [tool_block]})
+        elif role == "user":
+            content_blocks = msg.get("content_blocks")
+            if content_blocks is None:
+                content_blocks = [{"type": "text", "text": msg.get("content", "")}]
+            if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1]:
+                merged[-1]["content_blocks"].extend(content_blocks)
+            else:
+                msg["content_blocks"] = content_blocks
+                merged.append(msg)
+        else:
+            merged.append(msg)
+    return merged
+
+
+def _sort_tool_results_by_call_order(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order a turn's ``<tool_result>`` parts like the calls that asked for
+    them."""
+    last_tool_call_order: Dict[str, int] = {}
+    for msg in messages:
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            last_tool_call_order = {}
+            for idx, tc in enumerate(msg["tool_calls"]):
+                tc_id = tc.get("id") or tc.get("function", {}).get("id", "")
+                if tc_id:
+                    last_tool_call_order[tc_id] = idx
+        elif role == "user" and msg.get("content_blocks"):
+            tool_blocks = [b for b in msg["content_blocks"] if b.get("type") == "tool_result"]
+            if len(tool_blocks) > 1 and last_tool_call_order:
+                sorted_blocks = sorted(
+                    tool_blocks, key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0)
+                )
+                sorted_idx = 0
+                new_blocks = []
+                for block in msg["content_blocks"]:
+                    if block.get("type") == "tool_result":
+                        new_blocks.append(sorted_blocks[sorted_idx])
+                        sorted_idx += 1
+                    else:
+                        new_blocks.append(block)
+                msg["content_blocks"] = new_blocks
+    return messages
+
+
+def _render_tools(tools: List[Dict[str, Any]]) -> str:
+    """Tool schemas as the ``## Tools`` section of the system message."""
+    tools_json = [_to_json(t) for t in tools]
+    return TOOLS_TEMPLATE.format(
+        tool_schemas="\n".join(tools_json),
+        dsml_token=DSML_TOKEN,
+        tc_block_name=TOOL_CALLS_BLOCK_NAME,
+        tool_call_tag_name=TOOL_CALL_TAG_NAME,
+        tool_parameter_tag_name=TOOL_PARAMETER_TAG_NAME,
+        thinking_start_token=THINK_START,
+        thinking_end_token=THINK_END,
+    )
+
+
+def _encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
+    """One tool call's arguments as DSML parameter tags."""
+    template = '<{dsml_token}{tag} name="{key}" string="{is_str}">{value}</{dsml_token}{tag}>'
+    parts = []
+    arguments = tool_call["arguments"]
+    if not isinstance(arguments, dict):
+        for _ in range(2):
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    break
+            else:
+                break
+        if not isinstance(arguments, dict):
+            arguments = {"arguments": tool_call["arguments"]}
+    for key, value in arguments.items():
+        parts.append(
+            template.format(
+                dsml_token=DSML_TOKEN,
+                tag=TOOL_PARAMETER_TAG_NAME,
+                key=key,
+                is_str="true" if isinstance(value, str) else "false",
+                value=value if isinstance(value, str) else _to_json(value),
+            )
+        )
+    return "\n".join(parts)
+
+
+def _render_tool_calls(tool_calls: List[Dict[str, Any]]) -> str:
+    """An assistant's tool calls as one DSML block, with the official leading
+    blank lines."""
+    calls = [
+        TOOL_CALL_TEMPLATE.format(
+            dsml_token=DSML_TOKEN,
+            tool_call_tag_name=TOOL_CALL_TAG_NAME,
+            name=_tool_name_for_encoding(tc),
+            arguments=_encode_arguments_to_dsml(tc),
+        )
+        for tc in _tool_calls_from_openai_format(tool_calls)
+    ]
+    return "\n\n" + TOOL_CALLS_TEMPLATE.format(
+        dsml_token=DSML_TOKEN,
+        tc_block_name=TOOL_CALLS_BLOCK_NAME,
+        tool_calls="\n".join(calls),
+    )
+
+
+def _render_reasoning_effort(thinking_mode: bool, effort: Union[str, int, None]) -> str:
+    """The numeric budget line of the first system token, thinking mode
+    only."""
+    if not thinking_mode:
+        return ""
+    if effort is None:
+        effort = DEFAULT_REASONING_EFFORT
+    assert (type(effort) is int and 1 <= effort <= 100) or effort in REASONING_EFFORT_MAPPINGS, (
+        f"Invalid reasoning effort for deepseek_v41: {effort!r}, should be an int within [1, 100] "
+        f"or one of {list(REASONING_EFFORT_MAPPINGS)}"
+    )
+    if isinstance(effort, str):
+        effort = REASONING_EFFORT_MAPPINGS[effort]
+    return REASONING_EFFORT_TEMPLATE.format(budget=effort)
+
+
+def _find_last_user_index(messages: List[Dict[str, Any]]) -> int:
+    """The last user turn; a mid-conversation system message counts as one."""
+    for idx in range(len(messages) - 1, -1, -1):
+        role = messages[idx].get("role")
+        if role == "user" or (role == "system" and idx > 0):
+            return idx
+    return -1
+
+
+def _content_pieces(message: Dict[str, Any]) -> List[Piece]:
+    """The content of one message as pieces; text parts are joined by blank
+    lines, a ``tool_result`` part is wrapped in its tags and an image block is
+    the image placeholder.
+
+    The text between two images stays one piece, so that the special
+    tokens and the placeholders split the conversation and encoding
+    piece by piece changes nothing.
+    """
+    parts: List[Tuple[str, str]] = []
+    content_blocks = message.get("content_blocks")
+    if content_blocks is not None:
+        for block in content_blocks:
+            if block.get("type") == "text":
+                parts.append(("text", block.get("text") or ""))
+            elif block.get("type") == "tool_result":
+                tool_content = block.get("content", "")
+                if isinstance(tool_content, list):
+                    texts = [b.get("text", "") for b in tool_content if b.get("type") == "text"]
+                    tool_content = "\n\n".join(texts)
+                parts.append(("tool", TOOL_OUTPUT_TEMPLATE.format(content=tool_content)))
+            else:
+                parts.append(("image", ""))
+    else:
+        content = message.get("content", "")
+        if isinstance(content, str):
+            parts.append(("text", content))
+        else:
+            for block in content or []:
+                if not isinstance(block, Mapping):
+                    raise NotImplementedError(
+                        f"DeepSeek-V4.1 chat template renders text and image blocks, got a {type(block).__name__}"
+                    )
+                if block.get("type") in _IMAGE_TYPES:
+                    if message.get("role") != "user":
+                        raise NotImplementedError(
+                            "DeepSeek-V4.1 chat template renders image blocks in user messages only, got a "
+                            f"{message.get('role')!r} message"
+                        )
+                    parts.append(("image", ""))
+                elif block.get("type") == "text":
+                    parts.append(("text", block.get("text") or ""))
+                else:
+                    raise NotImplementedError(
+                        f"DeepSeek-V4.1 chat template renders text and image blocks, got a {block.get('type')!r} block"
+                    )
     pieces: List[Piece] = []
     texts: List[str] = []
-    # The blank line that separates a part from the image before it.
+    # The blank lines that separate a part from an image before it.
     leading = ""
-    for block in content or []:
-        if not isinstance(block, Mapping):
-            # Refused with the error the callers survive, as is any block this template does not render.
-            raise NotImplementedError(
-                f"DeepSeek-V4.1 chat template renders text and image blocks, got a {type(block).__name__}"
-            )
-        if block.get("type") in _IMAGE_TYPES:
-            if message.get("role") != "user":
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 chat template renders image blocks in user messages only, got a "
-                    f"{message.get('role')!r} message"
-                )
+    for kind, payload in parts:
+        if kind == "image":
             if texts:
                 pieces.append(Piece(leading + "\n\n".join(texts) + "\n\n", False, False))
                 texts = []
@@ -121,19 +414,22 @@ def _content_pieces(message: Dict[str, Any]) -> List[Piece]:
             pieces.append(Piece(IMAGE_PLACEHOLDER, False, True, image=True))
             leading = "\n\n"
             continue
-        if block.get("type") != "text":
-            raise NotImplementedError(
-                f"DeepSeek-V4.1 chat template renders text and image blocks, got a {block.get('type')!r} block"
-            )
-        text = block.get("text") or ""
-        _reject_placeholder(text)
-        texts.append(text)
+        _reject_placeholder(payload)
+        texts.append(payload)
     if texts:
         pieces.append(Piece(leading + "\n\n".join(texts), False, False))
     return pieces
 
 
-def render_deepseek_v41_chat(messages: List[Dict[str, Any]], *, add_generation_prompt: bool = False) -> List[Piece]:
+def render_deepseek_v41_chat(
+    messages: List[Dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    enable_thinking: bool = False,
+    reasoning_effort: Union[str, int, None] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    drop_thinking: bool = False,
+) -> List[Piece]:
     """Render a conversation into pieces.
 
     A role, a field or a content block this template does not render raises ``NotImplementedError``;
@@ -141,34 +437,85 @@ def render_deepseek_v41_chat(messages: List[Dict[str, Any]], *, add_generation_p
 
     Args:
         messages (List[Dict[str, Any]]): Chat messages with ``role`` and ``content``. An assistant
-            message may carry ``loss`` (default ``True``).
+            message may carry ``reasoning_content``, ``tool_calls`` and ``loss`` (default
+            ``True``); a ``tool`` message carries ``tool_call_id``. Tools render in the first
+            system message, which has to exist when ``tools`` is given.
         add_generation_prompt (bool): Append the assistant prompt after the last message.
+        enable_thinking (bool): The thinking layout: every assistant renders its
+            ``reasoning_content`` inside ``<think>…</think>``. Chat mode rejects
+            ``reasoning_content`` instead of silently dropping it.
+        reasoning_effort (Union[str, int, None]): The numeric budget of the first system token,
+            an int within [1, 100] or one of ``low``/``high``/``max``. Thinking mode only.
+        tools (Optional[List[Dict[str, Any]]]): OpenAI tool schemas, rendered into the first
+            system message.
+        drop_thinking (bool): Keep only the reasoning after the last user turn, as the official
+            inference default does. Training passes ``False``.
 
     Returns:
         List[Piece]: The pieces of the conversation, beginning with ``<｜begin▁of▁sentence｜>``.
     """
-    pieces = [Piece(BOS, False, True)]
+    if tools and not any(m.get("role") == "system" for m in messages):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 chat template renders tools in a system message; add one to the sample"
+        )
     for message in messages:
+        for field in _UNSUPPORTED_FIELDS:
+            if message.get(field) is not None:
+                raise NotImplementedError(f"DeepSeek-V4.1 chat template does not render {field}")
+    effort_prompt = _render_reasoning_effort(enable_thinking, reasoning_effort)
+    messages = _sort_tool_results_by_call_order(_merge_tool_messages(messages))
+    last_user_idx = _find_last_user_index(messages)
+
+    pieces: List[Piece] = [Piece(BOS, False, True)]
+    for index, message in enumerate(messages):
         role = message.get("role")
         if role not in _ROLES:
             raise NotImplementedError(
                 f"DeepSeek-V4.1 chat template renders system, user and assistant messages, got {role!r}"
             )
-        for field in _DROPPED_FIELDS:
-            if message.get(field):
-                raise NotImplementedError(
-                    f"DeepSeek-V4.1 chat template does not render {field}; pre-render it with the official encoder"
-                )
-        content = _content_pieces(message)
-        if role == "assistant":
-            supervised = bool(message.get("loss", True))
-            pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_END, False, True)]
-            pieces += [piece._replace(supervised=supervised) for piece in content]
-            pieces.append(Piece(EOS, supervised, True))
+        if role != "assistant":
+            for field in _DROPPED_FIELDS:
+                if message.get(field):
+                    raise NotImplementedError(f"DeepSeek-V4.1 chat template does not render {field}")
+        head: List[Piece] = []
+        if index == 0:
+            if effort_prompt or role == "system":
+                head.append(Piece(SYSTEM, False, True))
+            if effort_prompt:
+                head.append(Piece(effort_prompt, False, False))
+        if role == "system":
+            if index > 0:
+                head.append(Piece(SYSTEM, False, True))
+            head += _content_pieces(message)
+            if tools:
+                head.append(Piece("\n\n" + _render_tools(_tools_from_openai_format(tools)), False, False))
+        elif role == "user":
+            head.append(Piece(USER, False, True))
+            head += _content_pieces(message)
         else:
-            pieces += [Piece(SYSTEM if role == "system" else USER, False, True), *content]
+            if not enable_thinking and message.get("reasoning_content"):
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 chat mode does not render reasoning_content; pass enable_thinking=True"
+                )
+            supervised = bool(message.get("loss", True))
+            head.append(Piece(ASSISTANT_TOKEN, False, True))
+            # The header's think token mirrors the official rule for the user turn before this
+            # assistant: <think> unless inference drops the reasoning of turns this early.
+            header_think = THINK_END
+            if enable_thinking and (not drop_thinking or index > last_user_idx):
+                header_think = THINK_START
+            head.append(Piece(header_think, False, True))
+            if enable_thinking and (not drop_thinking or index > last_user_idx):
+                head.append(Piece(message.get("reasoning_content") or "", supervised, False))
+                head.append(Piece(THINK_END, supervised, True))
+            head += [piece._replace(supervised=supervised) for piece in _content_pieces(message)]
+            if message.get("tool_calls"):
+                head.append(Piece(_render_tool_calls(message["tool_calls"]), supervised, False))
+            head.append(Piece(EOS, supervised, True))
+        pieces += head
     if add_generation_prompt:
-        pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_END, False, True)]
+        pieces += [Piece(ASSISTANT_TOKEN, False, True)]
+        pieces.append(Piece(THINK_START if enable_thinking and not drop_thinking else THINK_END, False, True))
     return pieces
 
 
@@ -184,6 +531,26 @@ def check_special_tokens(tokenizer: PreTrainedTokenizer) -> None:
         ids = tokenizer.encode(token, add_special_tokens=False)
         if token not in added or len(ids) != 1 or ids[0] != added[token]:
             raise ValueError(f"The tokenizer does not carry {token} as a single added token")
+
+
+def _plain_backend(tokenizer: PreTrainedTokenizer):
+    """A BPE backend without the added tokens, for encoding special-token
+    literals as plain text.
+
+    Built once per tokenizer by removing the added tokens from the serialized backend; the
+    release tokenizer matches every added spelling on encode (the library's
+    ``encode_special_tokens`` switch does not change that), so plain text needs a vocabulary
+    without them.
+    """
+    backend = getattr(tokenizer, "_dsv41_plain_backend", None)
+    if backend is None:
+        document = json.loads(tokenizer.backend_tokenizer.to_str())
+        document.pop("added_tokens", None)
+        backend = type(tokenizer.backend_tokenizer).from_str(json.dumps(document))
+        backend.no_padding()
+        backend.no_truncation()
+        tokenizer._dsv41_plain_backend = backend
+    return backend
 
 
 def llm_grid(n_vit_h: int, n_vit_w: int, downsample_ratio: int) -> Tuple[int, int]:
@@ -241,6 +608,8 @@ def tokenize_deepseek_v41_pieces(
     tokenizer: PreTrainedTokenizer,
     pieces: Sequence[Piece],
     image_spans: Sequence[Tuple[List[int], List[int]]] = (),
+    *,
+    literal_special_tokens: bool = True,
 ) -> Tuple[List[int], List[int], List[int]]:
     """Tokenize rendered pieces and mark the supervised tokens.
 
@@ -254,6 +623,9 @@ def tokenize_deepseek_v41_pieces(
         image_spans (Sequence[Tuple[List[int], List[int]]]): Token IDs and token types of the images,
             in the order of their placeholders; see :func:`image_span`. Empty for a conversation
             without images.
+        literal_special_tokens (bool): Encode the text pieces through the plain-BPE backend, so a
+            special-token spelling in the text stays plain text. The flag off matches such
+            spellings, as the release tokenizer does at inference.
 
     Returns:
         Tuple[List[int], List[int], List[int]]: The token IDs; the labels, a token ID where the token
@@ -270,6 +642,11 @@ def tokenize_deepseek_v41_pieces(
             f"The conversation has {placeholders} image placeholders, got {len(image_spans)} image spans"
         )
     check_special_tokens(tokenizer)
+    encode_text = (
+        (lambda text: _plain_backend(tokenizer).encode(text, add_special_tokens=False).ids)
+        if literal_special_tokens
+        else (lambda text: tokenizer.encode(text, add_special_tokens=False))
+    )
     input_ids: List[int] = []
     labels: List[int] = []
     token_types: List[int] = []
@@ -281,7 +658,7 @@ def tokenize_deepseek_v41_pieces(
         elif piece.special:
             ids, types = [tokenizer.convert_tokens_to_ids(piece.text)], []
         elif piece.text:
-            ids, types = tokenizer.encode(piece.text, add_special_tokens=False), []
+            ids, types = encode_text(piece.text), []
         else:
             continue
         input_ids.extend(ids)
@@ -291,7 +668,11 @@ def tokenize_deepseek_v41_pieces(
 
 
 def tokenize_deepseek_v41_chat(
-    tokenizer: PreTrainedTokenizer, messages: List[Dict[str, Any]], *, add_generation_prompt: bool = False
+    tokenizer: PreTrainedTokenizer,
+    messages: List[Dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    **render_kwargs: Any,
 ) -> Tuple[List[int], List[int]]:
     """Tokenize a conversation and mark the supervised tokens.
 
@@ -303,44 +684,74 @@ def tokenize_deepseek_v41_chat(
         tokenizer (PreTrainedTokenizer): Tokenizer of a DeepSeek-V4.1 checkpoint.
         messages (List[Dict[str, Any]]): Chat messages, see :func:`render_deepseek_v41_chat`.
         add_generation_prompt (bool): Append the assistant prompt after the last message.
+        **render_kwargs: Forwarded to :func:`render_deepseek_v41_chat` (``enable_thinking``,
+            ``reasoning_effort``, ``tools``, ``drop_thinking``).
 
     Returns:
         Tuple[List[int], List[int]]: The token IDs, and the labels: a token ID where the token is
-        supervised, ``IGNORE_INDEX`` elsewhere.
+        supervised and ``IGNORE_INDEX`` elsewhere.
     """
-    pieces = render_deepseek_v41_chat(messages, add_generation_prompt=add_generation_prompt)
+    pieces = render_deepseek_v41_chat(messages, add_generation_prompt=add_generation_prompt, **render_kwargs)
     input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
     return input_ids, labels
 
 
 class DeepseekV41ChatMessages(BaseModel):
-    """A conversation in the standard chat mode of DeepSeek-V4.1-Flash.
+    """A conversation in the chat or thinking-with-tools mode of
+    DeepSeek-V4.1-Flash.
 
     Args:
         messages (List[Dict[str, Any]]): Chat messages, see :func:`render_deepseek_v41_chat`.
-        tools (Optional[List[Dict[str, Any]]]): Unused: tools are rejected.
+        tools (Optional[List[Dict[str, Any]]]): OpenAI tool schemas, rendered into the first
+            system message, which has to exist when tools are given.
     """
 
     model_config = ConfigDict(extra="forbid")
     messages: List[Dict[str, Any]]
     tools: Optional[List[Dict[str, Any]]] = None
 
-    def get_prompt(self, chat_template=None, add_generation_prompt: bool = False) -> str:
+    def get_prompt(
+        self,
+        chat_template=None,
+        add_generation_prompt: bool = False,
+        *,
+        enable_thinking: bool = False,
+        reasoning_effort: Union[str, int, None] = None,
+        drop_thinking: bool = False,
+    ) -> str:
         """Render the conversation.
 
         Args:
             chat_template (Optional[HybridChatTemplate]): Unused; the layout is fixed.
             add_generation_prompt (bool): Append the assistant prompt after the last message.
+            enable_thinking (bool): The thinking layout, see :func:`render_deepseek_v41_chat`.
+            reasoning_effort (Union[str, int, None]): The numeric budget of the first system
+                token.
+            drop_thinking (bool): Keep only the reasoning after the last user turn.
 
         Returns:
             str: The rendered conversation.
         """
-        self._reject_tools()
-        pieces = render_deepseek_v41_chat(self.messages, add_generation_prompt=add_generation_prompt)
+        pieces = render_deepseek_v41_chat(
+            self.messages,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            tools=self.tools,
+            drop_thinking=drop_thinking,
+        )
         return "".join(piece.text for piece in pieces)
 
     def tokenize(
-        self, tokenizer: PreTrainedTokenizer, chat_template=None, *, add_generation_prompt: bool = False, **kwargs
+        self,
+        tokenizer: PreTrainedTokenizer,
+        chat_template=None,
+        *,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = False,
+        reasoning_effort: Union[str, int, None] = None,
+        literal_special_tokens: bool = True,
+        **kwargs: Any,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with the labels of the supervised tokens.
 
@@ -349,15 +760,24 @@ class DeepseekV41ChatMessages(BaseModel):
             chat_template (Optional[HybridChatTemplate]): Its ``only_last_assistant_loss`` keeps the
                 loss on the last assistant message only.
             add_generation_prompt (bool): Append the assistant prompt after the last message.
+            enable_thinking (bool): The thinking layout, see :func:`render_deepseek_v41_chat`.
+            reasoning_effort (Union[str, int, None]): The numeric budget of the first system
+                token.
+            literal_special_tokens (bool): Escape special-token spellings in the text, see
+                :func:`tokenize_deepseek_v41_pieces`.
+            **kwargs (Any): Unused; accepted for signature parity with the other chat messages.
 
         Returns:
             Dict[str, List[int]]: ``input_ids`` and ``labels`` of the conversation.
         """
-        self._reject_tools()
-        messages = self._loss_messages(chat_template)
-        input_ids, labels = tokenize_deepseek_v41_chat(
-            tokenizer, messages, add_generation_prompt=add_generation_prompt
+        pieces = render_deepseek_v41_chat(
+            self._loss_messages(chat_template),
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            tools=self.tools,
         )
+        input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
         return {"input_ids": input_ids, "labels": labels}
 
     def tokenize_with_images(
@@ -366,6 +786,9 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template: Optional[HybridChatTemplate] = None,
         *,
         image_spans: Sequence[Tuple[List[int], List[int]]],
+        enable_thinking: bool = False,
+        reasoning_effort: Union[str, int, None] = None,
+        literal_special_tokens: bool = True,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with its images expanded into their spans.
 
@@ -375,13 +798,22 @@ class DeepseekV41ChatMessages(BaseModel):
                 loss on the last assistant message only.
             image_spans (Sequence[Tuple[List[int], List[int]]]): Token IDs and token types of the
                 images, in the order of the image blocks; see :func:`image_span`.
+            enable_thinking (bool): The thinking layout, see :func:`render_deepseek_v41_chat`.
+            reasoning_effort (Union[str, int, None]): The numeric budget of the first system
+                token.
+            literal_special_tokens (bool): Escape special-token spellings in the text, see
+                :func:`tokenize_deepseek_v41_pieces`.
 
         Returns:
             Dict[str, List[int]]: ``input_ids``, ``labels`` and ``mm_token_type_ids`` (the token
             types) of the conversation.
         """
-        self._reject_tools()
-        pieces = render_deepseek_v41_chat(self._loss_messages(chat_template))
+        pieces = render_deepseek_v41_chat(
+            self._loss_messages(chat_template),
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            tools=self.tools,
+        )
         input_ids, labels, token_types = tokenize_deepseek_v41_pieces(tokenizer, pieces, image_spans)
         return {"input_ids": input_ids, "labels": labels, "mm_token_type_ids": token_types}
 
@@ -398,9 +830,3 @@ class DeepseekV41ChatMessages(BaseModel):
             for message in assistants[:-1]:
                 message["loss"] = False
         return messages
-
-    def _reject_tools(self) -> None:
-        if self.tools:
-            raise NotImplementedError(
-                "DeepSeek-V4.1 chat template does not render tools; pre-render them with the official encoder"
-            )
