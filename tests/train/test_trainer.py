@@ -210,6 +210,42 @@ class TestTrainerSaveHF(DistributedTestBase):
     @patch("xtuner.v1.train.trainer.Trainer.build_engine", Mock(side_effect=lambda *args, **kwargs: FakeEngine()))
     @patch("xtuner.v1.train.trainer.Trainer._prepare_model_input", Mock(return_value=[]))
     @prepare
+    def test_hf_interval_zero_never_exports(self):
+        """``hf_interval=0`` never exports in the Huggingface format, not at the end either."""
+        self.create_pg(DEVICE)
+        work_dir_list = [self.work_dir]
+        dist.broadcast_object_list(work_dir_list, src=0)
+        self.work_dir = Path(work_dir_list[0])
+        trainer = Trainer(
+            load_from=str(self.fake_hf_model_dir),
+            model_cfg=Qwen3MoE30BA3Config(),
+            optim_cfg=AdamWConfig(lr=1e-4, weight_decay=0.01),
+            fsdp_cfg=FSDPConfig(tp_size=1),
+            dataset_cfg=[
+                {
+                    "dataset": DatasetConfig(name="alpaca", anno_path=self.alpaca_path, sample_ratio=1.0),
+                    "tokenize_fn": FTDPTokenizeFnConfig(),
+                },
+            ],
+            dataloader_cfg=DataloaderConfig(),
+            lr_cfg=LRConfig(lr_type="constant", warmup_ratio=0.1, lr_min=1e-6),
+            tokenizer_path=self.tokenizer_path,
+            global_batch_size=2,
+            total_step=10,
+            work_dir=str(self.work_dir),
+            hf_interval=0,
+            hf_max_keep=2,
+            seed=42,
+            debug=False,
+        )
+        trainer.fit()
+        dist.barrier()
+        assert trainer._engine.save_hf_calls == []
+
+    @patch("xtuner.v1.train.trainer.is_hf_model_path", Mock(return_value=True))
+    @patch("xtuner.v1.train.trainer.Trainer.build_engine", Mock(side_effect=lambda *args, **kwargs: FakeEngine()))
+    @patch("xtuner.v1.train.trainer.Trainer._prepare_model_input", Mock(return_value=[]))
+    @prepare
     def test_save_checkpoint_interval(self):
         self.create_pg(DEVICE)
         work_dir_list = [self.work_dir]

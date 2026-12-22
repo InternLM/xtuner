@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -188,6 +189,23 @@ class DeepseekV41(MoE):
         layers.__class__.__repr__ = module_dict_repr  # type: ignore[method-assign]
         return layers
 
+    @override
+    def save_hf(self, hf_dir: Path | str, save_dtype: torch.dtype = torch.bfloat16, safetensors_prefix: str = "model"):
+        """Save in the released format; refused while the Engram tables are
+        split by rows."""
+        self._refuse_split_engram_tables()
+        super().save_hf(hf_dir, save_dtype, safetensors_prefix)
+
+    @override
+    def async_save_hf(
+        self,
+        hf_dir: Path | str,
+        save_dtype: torch.dtype = torch.bfloat16,
+        safetensors_prefix: str = "model",
+    ) -> Future[Path]:
+        self._refuse_split_engram_tables()
+        return super().async_save_hf(hf_dir, save_dtype, safetensors_prefix)
+
     def _compression_alignment(self) -> int:
         """The alignment of a packed row: the least common multiple of the compression ratios."""
         ratios = [ratio for ratio in self.config.attention.compress_ratios[: self.config.num_hidden_layers] if ratio]
@@ -230,6 +248,9 @@ class DeepseekV41(MoE):
         num_tokens_global: torch.Tensor | None,
         z_world_size: int,
     ) -> torch.Tensor:
+        mesh = seq_ctx.sequence_parallel_mesh
+        if mesh is not None and mesh.size() > 1:
+            raise NotImplementedError("DeepSeek-V4.1 does not read a row split over GPUs yet; keep sp_size=1")
         hc_mult = self.config.hc.hc_mult
         streams = (
             hidden_states.unsqueeze(-2)
@@ -335,6 +356,26 @@ class DeepseekV41(MoE):
             if isinstance(engram, DeepseekV41Engram):
                 tables.append(engram.embed)
         return tables
+
+    def _refuse_split_engram_tables(self) -> None:
+        """Both exports would gather every table whole; refused until they can
+        copy the released rows."""
+        if any(table.is_sharded for table in self._engram_tables()):
+            raise NotImplementedError("Engram tables split by rows cannot be exported in the released format yet")
+
+    @override
+    def _prepare_async_hf_snapshot(
+        self,
+        save_dtype: torch.dtype = torch.bfloat16,
+        safetensors_prefix: str = "model",
+        device: torch.device | str = DEVICE,
+    ) -> tuple[list[tuple[str, list[str]]], dict[str, str]]:
+        # A compose model exports through this hook of its parts, without going through
+        # ``async_save_hf`` of the language model.
+        self._refuse_split_engram_tables()
+        return super()._prepare_async_hf_snapshot(
+            save_dtype=save_dtype, safetensors_prefix=safetensors_prefix, device=device
+        )
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
         """Split every Engram table by rows over the ranks, once.
@@ -611,6 +652,9 @@ class DeepseekV41Config(MoEConfig):
         attention = self.attention
         if len(attention.compress_ratios) < self.num_hidden_layers:
             raise ValueError("compress_ratios must cover every backbone layer")
+        clip_limit = self.moe_act_fn_cfg.clip_limit
+        if clip_limit is not None and clip_limit != self.swiglu_limit:
+            raise ValueError("moe_act_fn_cfg.clip_limit must equal swiglu_limit: every SwiGLU clamps alike")
         # What is not validated for this model fails here, at configuration time, rather than
         # running something else: compile would compile nothing (``default_compile_cfg`` is empty),
         # FP8 would reach the experts only, and the generic MTP block and dense layers do not fit it.

@@ -16,6 +16,7 @@ tests split in two:
 
 import json
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -270,6 +271,9 @@ def test_build_rejects_broken_configurations(_stream):
         tiny_config(return_hidden_states=True).build()
     with pytest.raises(ValueError, match="engram.tokenizer_path"):
         DeepseekV41Config().build()
+    # The shared and the routed experts clamp alike.
+    with pytest.raises(ValueError, match="clip_limit"):
+        tiny_config(swiglu_limit=5.0).build()
     # The layers take the routing weight into the experts' activation; the layer itself refuses an
     # activation that cannot take it, as build() constructs the layers.
     with pytest.raises(ValueError, match="clamped_swiglu_fp32"):
@@ -726,8 +730,20 @@ def test_activation_checkpointing_keeps_outputs_and_gradients_bitwise():
 
 def test_intra_layer_micro_batches_are_rejected():
     model = build()
-    with pytest.raises(NotImplementedError):
-        model._micro_batch_decoder_stack()
+    ctx, _ = seq_ctx()
+    with pytest.raises(NotImplementedError, match="micro-batches"):
+        model([ctx, ctx], [{}, {}])
+
+
+def test_a_row_split_over_gpus_is_refused():
+    """``sp_size`` makes the trainer split every row over the GPUs; the model
+    does not read a split row and says so, instead of attending to part of
+    every document."""
+    model = build()
+    ctx, _ = seq_ctx()
+    ctx.sequence_parallel_mesh = SimpleNamespace(size=lambda: 2)
+    with torch_moe_path(), pytest.raises(NotImplementedError, match="sp_size=1"):
+        model(ctx, None)
 
 
 # --------------------------------------------------------------------------- expert parallelism (CPU, two processes)

@@ -5,16 +5,20 @@ The configuration is read from the released ``config.json`` (the pinned transfor
 Only the text backbone is trained; the vision tower, the aligner and the DSpark draft module of the
 checkpoint are left alone.
 
-``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs the layers
-on its stretch of the row, and the window K/V and the main K/V that the stretches share are gathered
-over the GPUs. The global batch size counts the rows the GPUs hold at once, the world size over
-``SP_SIZE``. ``EP_SIZE`` splits the routed experts over that many GPUs; eight is what one node needs
-for the release. The sparse attention runs in the torch implementation; ``SPARSE_ATTN_BACKEND``
-selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
+``EP_SIZE`` splits the routed experts over that many GPUs; eight is what one node needs for the
+release. ``SP_SIZE`` above one is refused: this model does not read a packed row split over GPUs yet,
+and the trainer would otherwise train on part of every row's documents. The sparse attention runs in
+the torch implementation; ``SPARSE_ATTN_BACKEND`` selects it. ``OPTIMIZER`` selects ``adamw`` (the
+default) or ``muon``.
 
 ``FREEZE_ENGRAM_TABLES`` (1 by default) leaves the two Engram tables out of training: trained, a
 table keeps float32 master weights and two moments on every rank, which does not fit a node; frozen,
 it is stored in the dtype of the forward. Set it to 0 to train them.
+
+Nothing is exported in the Huggingface format by default (``HF_INTERVAL=0``): the Engram tables are
+split by rows over the GPUs and ``save_hf`` and the asynchronous export refuse them. Checkpoints are saved in the DCP format
+every ``CHECKPOINT_INTERVAL`` steps. ``FP32_LM_HEAD`` and ``REDUCE_DTYPE`` open the arithmetic of
+the runs aligned with AutoModel, a float32 head and float32 reductions; both are off by default.
 
 What is not validated for this model is refused by the model's configuration rather than run another
 way: ``torch.compile`` and FP8 training. The release has 748 billion parameters and does not fit a
@@ -46,6 +50,11 @@ def _get_gib_env(name: str) -> int | None:
 
 DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
 ALPACA_PATH = os.environ["ALPACA_PATH"]
+# With SP_SIZE > 1 the trainer splits every row over that many GPUs. The model does not read a split
+# row yet (the docstring): refused here, before any weight is loaded.
+SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
+if SP_SIZE != 1:
+    raise NotImplementedError(f"SP_SIZE={SP_SIZE}: this model does not read a split row yet; keep SP_SIZE at 1")
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
@@ -70,9 +79,7 @@ model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 
 # Optional fixed row count for the FP32 projections that decide routing and mixing (the router
-# logits and the mHC coefficients): with one, their forward does not depend on SP_SIZE. Zero (the
-# default) is the arithmetic of the release; the gradients under SP_SIZE were measured to be the
-# same either way.
+# logits and the mHC coefficients). Zero (the default) is the arithmetic of the release.
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 model_cfg.hc.projection_block_size = model_cfg.router_projection_block_size = block
 
@@ -100,8 +107,9 @@ dataloader_config = DataloaderConfig(
     num_workers=int(os.environ.get("DATALOADER_NUM_WORKERS", "4")),
 )
 
-lr = float(os.environ.get("LR", "1e-6"))
 optimizer = os.environ.get("OPTIMIZER", "adamw").lower()
+# Muon takes a larger learning rate than AdamW.
+lr = float(os.environ.get("LR", "3e-5" if optimizer == "muon" else "1e-6"))
 # Compile would silently compile nothing (the model has no default compile regions) and FP8 would
 # reach the experts only; refuse them here, where the configuration is read.
 if _get_bool_env("TORCH_COMPILE", False):
@@ -112,7 +120,7 @@ if optimizer == "muon":
     # alignment with AutoModel settled on: the fused projections are orthogonalized whole rather than
     # in the blocks the modules declare, the embedding and the head are not decayed, and each expert's
     # gate and up projections form one matrix. The Engram table and its gains still take AdamW
-    # (``get_muon_excluded_params``). ``LR`` defaults to AdamW's value; Muon needs a larger one.
+    # (``get_muon_excluded_params``).
     optim_cfg = MuonConfig(
         lr=lr,
         clip_grad_mode="all",
@@ -135,7 +143,13 @@ elif optimizer == "adamw":
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
-fsdp_cfg = FSDPConfig(cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=False, ep_size=EP_SIZE)
+fsdp_cfg = FSDPConfig(
+    cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
+    torch_compile=False,
+    ep_size=EP_SIZE,
+    fp32_lm_head=_get_bool_env("FP32_LM_HEAD", False),
+    reduce_dtype=os.environ.get("REDUCE_DTYPE", "bfloat16"),
+)
 
 trainer = TrainerConfig(
     model_cfg=model_cfg,
@@ -151,10 +165,11 @@ trainer = TrainerConfig(
     total_step=total_step,
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
-    sp_size=1,
+    sp_size=SP_SIZE,
     checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
+    # Zero never exports: save_hf refuses the Engram tables once they are split by rows.
+    hf_interval=int(os.environ.get("HF_INTERVAL", "0")),
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),

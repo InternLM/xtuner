@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -282,6 +283,13 @@ def _check_model_with_split_tables(mesh: DeviceMesh):
         norm, grouped = split.cal_grad_norm([gradient])
         assert float(_plain(norm)) > 0 and torch.isfinite(_plain(norm))
         assert [key[0] for key in grouped] == [split.engram_mesh]
+
+        # An export would gather every table whole, the asynchronous one too; refused until it can
+        # copy the released rows.
+        with pytest.raises(NotImplementedError, match="split by rows"):
+            split.save_hf("unused")
+        with tempfile.TemporaryDirectory() as scratch, pytest.raises(NotImplementedError, match="split by rows"):
+            split.async_save_hf(Path(scratch) / "unused")
 
 
 def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
