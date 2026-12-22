@@ -22,7 +22,6 @@ from xtuner.v1.model import BaseModel, TorchCompileOption
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
 from xtuner.v1.ops.attn_imp import AttnOpOutputs, get_attn_impl_fn
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
-from xtuner.v1.utils.init_weight import default_init_weights
 
 from ..base import init_world_mesh
 from .deepseek_v41_config import DeepseekV41VisionConfig
@@ -245,14 +244,6 @@ class DeepseekV41VisionModel(BaseModel):
 
     def _model_hf_keys(self, key: str) -> list[str]:
         return [self._hf_prefix + key]
-
-    @torch.no_grad()
-    def init_weights(self) -> None:
-        initialized = default_init_weights(self)
-        # The blocks that `fully_shard` wrapped for their recomputation hold their parameters under
-        # the name of the wrapper; what was initialized is reported without it.
-        if missing := {self._clean_param_name(name) for name, _ in self.named_parameters()} - initialized:
-            raise RuntimeError(f"{missing} is not initialized")
 
     @override
     def fully_shard(
