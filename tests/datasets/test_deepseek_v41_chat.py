@@ -22,6 +22,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT,
     ASSISTANT_TOKEN,
     BOS,
+    DSML_TOKEN,
     EOS,
     IMAGE,
     IMAGE_NEW_LINE,
@@ -30,6 +31,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     SYSTEM,
     TEXT,
     THINK_END,
+    THINK_START,
     USER,
     check_special_tokens,
     image_span,
@@ -156,8 +158,6 @@ def test_text_blocks_are_joined_by_blank_lines():
 @pytest.mark.parametrize(
     "message, tools",
     [
-        ({"role": "tool", "content": "42"}, None),
-        ({"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}, None),
         ({"role": "assistant", "content": "x", "thinking": "let me think"}, None),
         ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]}, None),
         ({"role": "user", "content": "Hello"}, [{"type": "function", "function": {"name": "f"}}]),
@@ -166,6 +166,112 @@ def test_text_blocks_are_joined_by_blank_lines():
 def test_what_the_template_does_not_render_is_rejected(message, tools):
     with pytest.raises(NotImplementedError):
         DeepseekV41ChatMessages(messages=[message], tools=tools).get_prompt()
+
+
+TOOLS = [{"type": "function", "function": {"name": "f", "description": "F", "parameters": {"type": "object"}}}]
+TOOL_CALLS = [{"id": "c1", "function": {"name": "f", "arguments": {"x": 1, "why": "ok"}}}]
+TOOL_EPISODE = [
+    {"role": "system", "content": "S"},
+    {"role": "user", "content": "q"},
+    {"role": "assistant", "content": "", "reasoning_content": "hm", "tool_calls": TOOL_CALLS},
+    {"role": "tool", "tool_call_id": "c1", "content": "42"},
+    {"role": "assistant", "content": "done", "reasoning_content": "final"},
+]
+
+DSML_BLOCK = (
+    f"\n\n<{DSML_TOKEN} calls>\n"
+    f'<{DSML_TOKEN} invoke name="f">\n'
+    f'<{DSML_TOKEN} parameter name="x" string="false">1</{DSML_TOKEN} parameter>\n'
+    f'<{DSML_TOKEN} parameter name="why" string="true">ok</{DSML_TOKEN} parameter>\n'
+    f"</{DSML_TOKEN} invoke>\n</{DSML_TOKEN} calls>"
+)
+
+
+def test_the_thinking_episode_with_tools_renders_officially():
+    prompt = DeepseekV41ChatMessages(messages=TOOL_EPISODE, tools=TOOLS).get_prompt(
+        enable_thinking=True, reasoning_effort="max"
+    )
+    assert prompt.startswith(
+        f"{BOS}{SYSTEM}Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nS\n\n## Tools\n\nYou have access to a set of tools"
+    )
+    assert f"{USER}q{ASSISTANT_TOKEN}{THINK_START}hm{THINK_END}{DSML_BLOCK}{EOS}" in prompt
+    # The tool result folds into the user turn that follows the calling assistant.
+    assert f"{EOS}{USER}<tool_result>42</tool_result>{ASSISTANT_TOKEN}{THINK_START}final{THINK_END}done{EOS}" in prompt
+
+
+def test_tool_calls_render_in_chat_mode_without_thinking():
+    episode = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": TOOL_CALLS},
+        {"role": "tool", "tool_call_id": "c1", "content": "42"},
+        {"role": "assistant", "content": "done"},
+    ]
+    prompt = DeepseekV41ChatMessages(messages=episode, tools=TOOLS).get_prompt()
+    assert f"{USER}q{ASSISTANT}{DSML_BLOCK}{EOS}{USER}<tool_result>42</tool_result>{ASSISTANT}done{EOS}" in prompt
+
+
+def test_chat_mode_rejects_reasoning_content_instead_of_dropping_it():
+    messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "hm"}]
+    with pytest.raises(NotImplementedError, match="enable_thinking=True"):
+        DeepseekV41ChatMessages(messages=messages).get_prompt()
+
+
+@pytest.mark.parametrize("effort, budget", [("low", 50), ("high", 75), ("max", 100), (64, 64), (None, 75)])
+def test_the_reasoning_effort_budget(effort, budget):
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a"},
+    ]
+    prompt = DeepseekV41ChatMessages(messages=messages).get_prompt(enable_thinking=True, reasoning_effort=effort)
+    assert f"{SYSTEM}Reasoning Effort: {budget} " in prompt
+    # Chat mode renders no budget line at all.
+    assert DeepseekV41ChatMessages(messages=messages).get_prompt().startswith(f"{BOS}{SYSTEM}S")
+
+
+def test_an_invalid_reasoning_effort_is_rejected():
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}]
+    with pytest.raises(AssertionError, match="reasoning effort"):
+        DeepseekV41ChatMessages(messages=messages).get_prompt(enable_thinking=True, reasoning_effort="extreme")
+
+
+def test_thinking_episode_supervision():
+    tokenizer = tiny_tokenizer()
+    episode = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "Hello world"},
+        {"role": "assistant", "content": "Sure", "reasoning_content": "thanks for asking"},
+        {"role": "tool", "tool_call_id": "c1", "content": "42"},
+        {"role": "assistant", "content": "Sure !", "reasoning_content": "thanks"},
+    ]
+    result = DeepseekV41ChatMessages(messages=episode, tools=TOOLS).tokenize(
+        tokenizer, enable_thinking=True, reasoning_effort="max"
+    )
+    supervised = tokenizer.decode(
+        [t for t, label in zip(result["input_ids"], result["labels"]) if label != IGNORE_INDEX]
+    )
+    # The reasoning, the content and the EOS carry the loss; the prompts and the tools
+    # section do not. The words outside WORDS decode to [UNK], so assert on the known ones.
+    assert "thanks" in supervised and "Sure" in supervised
+    assert "Reasoning" not in supervised and "Tools" not in supervised and "Hello" not in supervised
+
+
+def test_special_token_spellings_in_text_stay_plain_text():
+    tokenizer = tiny_tokenizer()
+    literal = "output says </think> inside"
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": f"q {literal}"},
+        {"role": "assistant", "content": "a"},
+    ]
+    think_id = tokenizer.convert_tokens_to_ids(THINK_END)
+    escaped = DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer)
+    # The one </think> left is the assistant header's own special token; the literal
+    # in the text stays plain words.
+    assert escaped["input_ids"].count(think_id) == 1
+    matched = DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer, literal_special_tokens=False)
+    assert matched["input_ids"].count(think_id) == 2
 
 
 def _image(url="a.png"):

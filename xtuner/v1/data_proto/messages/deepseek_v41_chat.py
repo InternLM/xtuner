@@ -115,7 +115,6 @@ _ROLES = ("system", "user", "assistant")
 # Images travel in user messages, where the dataset's media collector looks for them.
 _IMAGE_TYPES = ("image", "image_url")
 # Fields whose markup this template does not render.
-_DROPPED_FIELDS = ("thinking",)
 _UNSUPPORTED_FIELDS = ("task", "wo_eos", "response_format", "latest_reminder")
 
 
@@ -226,7 +225,23 @@ def _merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         elif role == "user":
             content_blocks = msg.get("content_blocks")
             if content_blocks is None:
-                content_blocks = [{"type": "text", "text": msg.get("content", "")}]
+                # The official pipeline extracts images to text tags before merging; here the
+                # block list becomes parts of the same kinds instead, rendered identically.
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content_blocks = []
+                    for block in content:
+                        if isinstance(block, Mapping) and block.get("type") in _IMAGE_TYPES:
+                            content_blocks.append({"type": "image"})
+                        elif isinstance(block, Mapping) and block.get("type") == "text":
+                            content_blocks.append({"type": "text", "text": block.get("text") or ""})
+                        else:
+                            raise NotImplementedError(
+                                "DeepSeek-V4.1 chat template renders text and image blocks, got a "
+                                f"{type(block).__name__ if not isinstance(block, Mapping) else block.get('type')!r} block"
+                            )
+                else:
+                    content_blocks = [{"type": "text", "text": content}]
             if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1]:
                 merged[-1]["content_blocks"].extend(content_blocks)
             else:
@@ -375,8 +390,13 @@ def _content_pieces(message: Dict[str, Any]) -> List[Piece]:
                     texts = [b.get("text", "") for b in tool_content if b.get("type") == "text"]
                     tool_content = "\n\n".join(texts)
                 parts.append(("tool", TOOL_OUTPUT_TEMPLATE.format(content=tool_content)))
-            else:
+            elif block.get("type") == "image":
                 parts.append(("image", ""))
+            else:
+                raise NotImplementedError(
+                    f"DeepSeek-V4.1 chat template renders text, image and tool_result blocks, got a "
+                    f"{block.get('type')!r} block"
+                )
     else:
         content = message.get("content", "")
         if isinstance(content, str):
@@ -462,6 +482,8 @@ def render_deepseek_v41_chat(
         for field in _UNSUPPORTED_FIELDS:
             if message.get(field) is not None:
                 raise NotImplementedError(f"DeepSeek-V4.1 chat template does not render {field}")
+        if message.get("thinking"):
+            raise NotImplementedError("DeepSeek-V4.1 chat template does not render thinking")
     effort_prompt = _render_reasoning_effort(enable_thinking, reasoning_effort)
     messages = _sort_tool_results_by_call_order(_merge_tool_messages(messages))
     last_user_idx = _find_last_user_index(messages)
@@ -473,10 +495,11 @@ def render_deepseek_v41_chat(
             raise NotImplementedError(
                 f"DeepSeek-V4.1 chat template renders system, user and assistant messages, got {role!r}"
             )
-        if role != "assistant":
-            for field in _DROPPED_FIELDS:
-                if message.get(field):
-                    raise NotImplementedError(f"DeepSeek-V4.1 chat template does not render {field}")
+        if role != "assistant" and (message.get("tool_calls") or message.get("reasoning_content")):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 chat template renders tool_calls and reasoning_content on assistant "
+                "messages only"
+            )
         head: List[Piece] = []
         if index == 0:
             if effort_prompt or role == "system":
@@ -642,6 +665,23 @@ def tokenize_deepseek_v41_pieces(
             f"The conversation has {placeholders} image placeholders, got {len(image_spans)} image spans"
         )
     check_special_tokens(tokenizer)
+    # Neighbouring text pieces of one supervision merge into one before encoding: BPE may join
+    # across their boundary (the effort line into the system text, the content into the DSML
+    # block), and only the special tokens and the placeholders are guaranteed split points.
+    merged: List[Piece] = []
+    for piece in pieces:
+        if (
+            merged
+            and not piece.special
+            and not piece.image
+            and not merged[-1].special
+            and not merged[-1].image
+            and merged[-1].supervised == piece.supervised
+        ):
+            merged[-1] = merged[-1]._replace(text=merged[-1].text + piece.text)
+        else:
+            merged.append(piece)
+    pieces = merged
     encode_text = (
         (lambda text: _plain_backend(tokenizer).encode(text, add_special_tokens=False).ids)
         if literal_special_tokens
@@ -672,6 +712,7 @@ def tokenize_deepseek_v41_chat(
     messages: List[Dict[str, Any]],
     *,
     add_generation_prompt: bool = False,
+    literal_special_tokens: bool = True,
     **render_kwargs: Any,
 ) -> Tuple[List[int], List[int]]:
     """Tokenize a conversation and mark the supervised tokens.
@@ -684,6 +725,8 @@ def tokenize_deepseek_v41_chat(
         tokenizer (PreTrainedTokenizer): Tokenizer of a DeepSeek-V4.1 checkpoint.
         messages (List[Dict[str, Any]]): Chat messages, see :func:`render_deepseek_v41_chat`.
         add_generation_prompt (bool): Append the assistant prompt after the last message.
+        literal_special_tokens (bool): Escape special-token spellings in the text, see
+            :func:`tokenize_deepseek_v41_pieces`.
         **render_kwargs: Forwarded to :func:`render_deepseek_v41_chat` (``enable_thinking``,
             ``reasoning_effort``, ``tools``, ``drop_thinking``).
 
@@ -692,7 +735,9 @@ def tokenize_deepseek_v41_chat(
         supervised and ``IGNORE_INDEX`` elsewhere.
     """
     pieces = render_deepseek_v41_chat(messages, add_generation_prompt=add_generation_prompt, **render_kwargs)
-    input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
+    input_ids, labels, _ = tokenize_deepseek_v41_pieces(
+        tokenizer, pieces, literal_special_tokens=literal_special_tokens
+    )
     return input_ids, labels
 
 
@@ -777,7 +822,9 @@ class DeepseekV41ChatMessages(BaseModel):
             reasoning_effort=reasoning_effort,
             tools=self.tools,
         )
-        input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
+        input_ids, labels, _ = tokenize_deepseek_v41_pieces(
+            tokenizer, pieces, literal_special_tokens=literal_special_tokens
+        )
         return {"input_ids": input_ids, "labels": labels}
 
     def tokenize_with_images(
@@ -814,7 +861,9 @@ class DeepseekV41ChatMessages(BaseModel):
             reasoning_effort=reasoning_effort,
             tools=self.tools,
         )
-        input_ids, labels, token_types = tokenize_deepseek_v41_pieces(tokenizer, pieces, image_spans)
+        input_ids, labels, token_types = tokenize_deepseek_v41_pieces(
+            tokenizer, pieces, image_spans, literal_special_tokens=literal_special_tokens
+        )
         return {"input_ids": input_ids, "labels": labels, "mm_token_type_ids": token_types}
 
     def _loss_messages(self, chat_template: Optional[HybridChatTemplate]) -> List[Dict[str, Any]]:

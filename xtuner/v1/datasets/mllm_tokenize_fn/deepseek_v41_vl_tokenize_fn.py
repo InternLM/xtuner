@@ -241,8 +241,12 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             tokenized["mm_token_type_ids"],
         )
         # The check by name covers the spelling of the release; the IDs cover every spelling a
-        # tokenizer revision may give the image token.
-        if input_ids.count(self.image_token_id) != sum(len(ids) for ids, _ in spans):
+        # tokenizer revision may give the image token. The literal escape keeps a spelled
+        # placeholder as plain words in input_ids, so the count runs on the matched encoding of
+        # the rendered prompt with the real placeholders scrubbed out, where a tokenizer that
+        # does not know the release spelling contributes nothing.
+        scrubbed = chat.get_prompt(chat_template=self.chat_template).replace(IMAGE_PLACEHOLDER, " ")
+        if self.tokenizer.encode(scrubbed, add_special_tokens=False).count(self.image_token_id):
             raise RuntimeError(
                 f"Text spells the image placeholder; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
             )
