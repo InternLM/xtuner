@@ -93,7 +93,9 @@ class DeepseekV41VisionRMSNorm(nn.Module):
     The weight is an fp32 parameter. Nine in ten entries of the released weights lie between 0.1
     and 0.42, where two neighbouring bfloat16 numbers are 4.9e-4 to 2e-3 apart: rounded to the
     compute dtype, the forward would not see an update until many steps had added up to half a
-    gap. The recipes of AutoModel keep these norms in float32 too.
+    gap. The recipes of AutoModel keep these norms in float32 too. A weight that is not float32 is
+    refused rather than rounded while the tower is in training mode; a frozen tower is in evaluation
+    mode and is not checked.
     """
 
     weight: torch.Tensor
@@ -107,6 +109,11 @@ class DeepseekV41VisionRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        if self.training and weight.dtype != torch.float32:
+            raise RuntimeError(
+                "The weight of a vision RMSNorm is not float32 in training: an FSDP unit took the tower over "
+                "and cast it. Shard the tower itself to keep its fp32 parameters."
+            )
         dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)

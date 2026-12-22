@@ -20,15 +20,24 @@ import pytest
 import torch
 import torch.distributed as dist
 from safetensors import safe_open
+from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
 from xtuner._testing.deepseek_v41_vision_checkpoint import DELIMITERS, write_vision_checkpoint
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.model import BaseModel
+from xtuner.v1.model.base import XTunerBaseModelConfig
+from xtuner.v1.model.compose.base import init_world_mesh
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41VisionConfig
 from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import _merge_image
-from xtuner.v1.model.compose.deepseek_v41.modeling_vision import apply_vision_rotary, vision_cos_sin
+from xtuner.v1.model.compose.deepseek_v41.modeling_vision import (
+    DeepseekV41VisionModel,
+    DeepseekV41VisionRMSNorm,
+    apply_vision_rotary,
+    vision_cos_sin,
+)
 from xtuner.v1.model.compose.deepseek_v41.vision_utils import check_image_grid
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
 
@@ -94,6 +103,32 @@ def patches(height: int, width: int, seed: int, patch_size: int = VISION["patch_
 
 def relative_difference(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return ((actual - expected).norm() / expected.norm()).item()
+
+
+class _TowerUnderAShardingParent(BaseModel):
+    """A model that shards itself over a tower, as a compose model does: the tower is
+    sharded by its own ``fully_shard`` only if its configuration says so, and whatever it
+    leaves unsharded belongs to the model's own FSDP unit."""
+
+    def __init__(self, tower: DeepseekV41VisionModel) -> None:
+        super().__init__(XTunerBaseModelConfig(compile_cfg=False))  # type: ignore[arg-type]
+        self.vision_tower = tower
+
+    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        return self.vision_tower(pixel_values, grid_thw)
+
+    def fully_shard(self, fsdp_config: FSDPConfig):  # type: ignore[override]
+        self.fsdp_config = fsdp_config
+        self.vision_tower.fully_shard(fsdp_config)
+        self.fsdp_mesh = init_world_mesh()
+        self._world_mesh = self.fsdp_mesh
+        self.precision.set_default_mp_policy(
+            MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
+        )
+        self._fully_shard(
+            mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
+        )
+        return self
 
 
 def load_on_cpu(model, source, strict: bool = False):
@@ -175,6 +210,12 @@ class TestVisionConfig:
         with pytest.raises(ValueError):
             DeepseekV41VisionConfig(hidden_size=hidden_size, num_attention_heads=num_attention_heads)
 
+    def test_a_rope_theta_that_is_not_positive_is_refused(self):
+        # 旋转基不是正数时配置直接拒绝；发布版里这一项存的是整数 10000，照样接受。
+        assert DeepseekV41VisionConfig(rope_theta=10000).rope_theta == 10000.0
+        with pytest.raises(ValueError):
+            DeepseekV41VisionConfig(rope_theta=0)
+
     def test_the_configs_are_read_from_a_checkpoint(self, tmp_path):
         directory, _ = write_vision_checkpoint(tmp_path / "checkpoint", VISION, TEXT_HIDDEN)
         vision = DeepseekV41VisionConfig.from_hf(directory)
@@ -228,6 +269,19 @@ class TestVisionRotary:
         # Computed in float32, returned in the dtype of the input.
         out_bfloat16 = apply_vision_rotary(x.to(torch.bfloat16), cos, sin)
         assert out_bfloat16.dtype == torch.bfloat16
+
+
+class TestVisionNorm:
+    """The RMSNorm computes in float32 and refuses a weight that is not float32 in training."""
+
+    def test_a_norm_that_lost_its_float32_weight_refuses_to_run_in_training(self):
+        # 父模型接管没自己切分的视觉塔时，会把声明为 fp32 的权重转成 bf16：塔处于训练模式时报错而不是静默舍入；
+        # eval 模式（包括冻结的塔）不报。
+        norm = DeepseekV41VisionRMSNorm(8).to(torch.bfloat16)
+        with pytest.raises(RuntimeError, match="not float32"):
+            norm(torch.randn(2, 8, dtype=torch.bfloat16))
+        norm.eval()
+        norm(torch.randn(2, 8, dtype=torch.bfloat16))
 
 
 class TestImageGrid:
@@ -383,8 +437,9 @@ class TestTheTowerOnGpu:
     @needs_gpu
     def test_the_flash_attention_matches_the_eager_attention(self):
         torch.manual_seed(0)
-        eager = initialized(vision_config(compile_cfg=False).build()).to("cuda", torch.bfloat16)
-        flash = vision_config(attn_impl="flash_attention", compile_cfg=False).build().to("cuda", torch.bfloat16)
+        # The whole tower in bfloat16, as inference casts it: a norm refuses that in training.
+        eager = initialized(vision_config(compile_cfg=False).build()).to("cuda", torch.bfloat16).eval()
+        flash = vision_config(attn_impl="flash_attention", compile_cfg=False).build().to("cuda", torch.bfloat16).eval()
         flash.load_state_dict(eager.state_dict())
         # Two images in one pack: neither attention lets one read the other.
         pack = torch.cat([patches(*GRIDS[0], seed=1), patches(*GRIDS[1], seed=2)]).to("cuda", torch.bfloat16)
@@ -392,8 +447,7 @@ class TestTheTowerOnGpu:
         expected, actual = eager(pack, grids), flash(pack, grids)
         assert actual.shape == (35 + 16, VISION["hidden_size"])
         gap = relative_difference(actual.float(), expected.float())
-        print(f"flash attention against the eager one in bfloat16: relative difference {gap:.2e}")
-        assert gap < GPU_ATTENTION_TOLERANCE
+        assert gap < GPU_ATTENTION_TOLERANCE, gap
 
     @pytest.mark.gpu
     @needs_gpu
@@ -483,6 +537,30 @@ class TestTheNormsOnGpus(DeterministicDDPTestCase):
             assert all(torch.equal(gradient, other) for other in gathered), name
             reached.add(name.replace("_checkpoint_wrapped_module.", ""))
         assert len(reached) == 2 * VISION["num_hidden_layers"] + 1
+
+    def test_a_tower_that_a_sharding_parent_took_over_is_refused(self):
+        """A parent that shards itself takes the parameters of a tower that is not sharded on
+        its own into its own FSDP unit, and casts the fp32 norms like any other parameter: the
+        forward is refused. Sharded on its own, the tower keeps its float32 weights under the
+        same parent."""
+        torch.cuda.set_device(self.rank)
+        self.create_pg("cuda")
+        fsdp = FSDPConfig(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, torch_compile=False)
+        pack, grids = patches(*GRIDS[0], seed=self.rank + 1), grid_thw(GRIDS[0])
+
+        taken_over = _TowerUnderAShardingParent(initialized(vision_config(compile_cfg=False).build()).to("cuda"))
+        taken_over.fully_shard(fsdp)
+        with pytest.raises(RuntimeError, match="not float32"):
+            taken_over(pack, grids)
+
+        on_its_own = _TowerUnderAShardingParent(
+            initialized(vision_config(fully_shard=True, compile_cfg=False).build()).to("cuda")
+        )
+        on_its_own.fully_shard(fsdp)
+        out = on_its_own(pack, grids)
+        assert out.dtype == torch.bfloat16
+        weight = on_its_own.vision_tower.blocks[0].norm1.weight
+        assert isinstance(weight, DTensor) and weight.dtype == torch.float32
 
     def test_the_gradients_of_the_delimiters_reach_the_sharded_aligner(self):
         """The aligner hands the delimiters out as copies, and the backbone
