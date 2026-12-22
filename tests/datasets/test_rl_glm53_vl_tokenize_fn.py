@@ -133,10 +133,10 @@ class TestRLGlm53VLTokenize:
         np.testing.assert_array_equal(teacher.mm_token_type_ids[0, : len(prompt)], mm_ids[0])
         assert teacher.mm_token_type_ids[0, -5:].tolist() == [0] * 5
         if media == "image":
-            assert state.prompt_ids.count(fn.processor.image_token_id) == 1
+            assert int((state.prompt_ids == fn.processor.image_token_id).sum()) == 1
             assert state.extra_fields["image_data"] == [str(image_path)]
         if media == "video":
-            assert state.prompt_ids.count(fn.processor.video_token_id) == 1
+            assert int((state.prompt_ids == fn.processor.video_token_id).sum()) == 1
             assert state.extra_fields["video_data"] == [str(tmp_path / "frames") + "/"]
 
     def test_cache_filters_full_prompt_instead_of_truncating(self, tokenizer) -> None:
@@ -278,7 +278,7 @@ class TestRLGlm53VLTokenize:
             expected_sft = baseline(copy.deepcopy(sft_item), media_root=str(tmp_path))
 
             assert state.extra_fields["raw_prompt"] == expected_raw
-            assert state.prompt_ids == tokenizer.encode(expected_raw, add_special_tokens=False)
+            assert state.prompt_ids.tolist() == tokenizer.encode(expected_raw, add_special_tokens=False)
             assert state.extra_fields["train_prompt_ids"] == expected_sft["input_ids"]
             assert state.num_tokens == cached["num_tokens"] == expected_sft["num_tokens"]
             seen_raw_prompts.append(state.extra_fields["raw_prompt"])
@@ -315,7 +315,7 @@ class TestRLGlm53VLTokenize:
         assert len(inner_states) == 1
         assert inner_states[0].extra_fields["raw_prompt"] == expected_b
         assert outer_state.extra_fields["raw_prompt"] == expected_a
-        assert outer_state.prompt_ids == tokenizer.encode(expected_a, add_special_tokens=False)
+        assert outer_state.prompt_ids.tolist() == tokenizer.encode(expected_a, add_special_tokens=False)
 
     @pytest.mark.parametrize("media", ["text", "image"])
     def test_literal_special_tokens_preserved_in_prompt_ids(self, media: str, tokenizer, tmp_path: Path) -> None:
@@ -336,7 +336,7 @@ class TestRLGlm53VLTokenize:
 
         item = {"prompt": [{"role": "user", "content": content}], "data_source": "literal_test"}
         state = fn(item, media_root=str(tmp_path))
-        prompt_ids = state.prompt_ids
+        prompt_ids = state.prompt_ids.tolist()
         train_prompt_ids = state.extra_fields["train_prompt_ids"]
 
         think_id = tokenizer.convert_tokens_to_ids("<think>")

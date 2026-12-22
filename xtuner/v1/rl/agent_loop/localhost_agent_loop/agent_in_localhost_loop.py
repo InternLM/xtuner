@@ -316,8 +316,8 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.labels = data["labels"]
         # prompt_ids/response_ids 都取自 trace（会话初始 prompt 段 + 其后的连续后缀），
         # 恢复 input_ids == prompt_ids + response_ids，不依赖 dataset 侧 prompt_ids。
-        rollout_state.prompt_ids = list(data["prompt_ids"])
-        rollout_state.response_ids = list(data["response_ids"])
+        rollout_state.prompt_ids = data["prompt_ids"]
+        rollout_state.response_ids = data["response_ids"]
         if self.require_turn_provenance:
             rollout_state.response_model_steps = data["response_model_steps"]
             rollout_state.extra_fields["request_ids"] = data["request_ids"]

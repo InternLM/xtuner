@@ -608,7 +608,7 @@ def test_loop_assembles_real_cpu_trial_and_hands_off_trace_before_release(  # no
                         return
                     assert ready.status == Status.COMPLETED, ready.error_msg
                     assert ready.reward == {"score": 0 if mode == "zero" else 1}
-                    assert ready.response_model_steps == [0] * len(ready.response_ids)
+                    assert ready.response_model_steps.tolist() == [0] * len(ready.response_ids)
                     expected_requests = 1 if mode == "context" else 2
                     expected_supervised = 1 if mode in {"context", "length"} else 2
                     assert [label for label in ready.labels if label != -100] == [2] * expected_supervised

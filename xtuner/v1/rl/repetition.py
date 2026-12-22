@@ -64,8 +64,8 @@ class ReasoningRepetitionDetector:
         ids, labels, response = state.input_ids, state.labels, state.response_ids
         if ids is None or labels is None or state.train_meta is None:
             raise ValueError("Reasoning repetition detection requires published training fields")
-        offset = len(labels) - len(response or [])
-        aligned = bool(response) and offset >= 0 and ids[offset:] == response
+        offset = len(labels) - (len(response) if response is not None else 0)
+        aligned = response is not None and len(response) > 0 and offset >= 0 and np.array_equal(ids[offset:], response)
         runs = list(self._runs(ids, labels, max(1, offset))) if aligned else []
         candidates = sum(stop - start for start, stop in runs)
         before = state.train_meta.supervised_tokens
@@ -82,30 +82,32 @@ class ReasoningRepetitionDetector:
             "masked_tokens": before - state.train_meta.supervised_tokens,
         }
 
-    def _runs(self, ids: list[int], labels: list[int], start: int) -> Iterator[tuple[int, int]]:
+    def _runs(self, ids: np.ndarray, labels: np.ndarray, start: int) -> Iterator[tuple[int, int]]:
         """Split on ignored labels before looking for thinking and tool
         boundaries."""
-        targets = np.fromiter(labels, dtype=np.int64, count=len(labels))
+        targets = labels.astype(np.int64, copy=True)
         targets[:start] = -100
         limits = np.flatnonzero(np.diff(targets != -100, prepend=False, append=False))
+        ids_list = ids.tolist()
+        labels_list = labels.tolist()
         for begin, end in limits.reshape(-1, 2).tolist():
             if end - begin < self.config.min_count:
                 continue
-            block = ids[begin:end]
+            block = ids_list[begin:end]
             if self.tool in block:
                 block = block[: block.index(self.tool)]
             if self.close in block:
                 block = block[: block.index(self.close)]
             elif self.open not in block:
                 previous = begin - 1
-                while previous >= 0 and self._piece(ids[previous]).isspace():
+                while previous >= 0 and self._piece(ids_list[previous]).isspace():
                     previous -= 1
-                if previous < 0 or ids[previous] != self.open:
+                if previous < 0 or ids_list[previous] != self.open:
                     continue
             first = begin + (block.index(self.open) + 1 if self.open in block else 0)
             stop = begin + len(block)
-            if ids[first:stop] == labels[first:stop]:
-                yield from self._word_runs(ids, first, stop)
+            if ids_list[first:stop] == labels_list[first:stop]:
+                yield from self._word_runs(ids_list, first, stop)
 
     def _word_runs(self, ids: list[int], first: int, stop: int) -> Iterator[tuple[int, int]]:
         """Map complete words to original tokens, rejecting ambiguous

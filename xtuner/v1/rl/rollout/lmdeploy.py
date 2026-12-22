@@ -292,7 +292,7 @@ class LMDeployWorker(RolloutWorker):
                 payload["image_data"] = rollout_state.extra_fields["image_data"]
 
             if input_tokens is not None:
-                payload["input_ids"] = input_tokens
+                payload["input_ids"] = input_tokens.tolist() if hasattr(input_tokens, "tolist") else input_tokens
             else:
                 text_prompt = self.tokenizer.apply_chat_template(message, tokenize=False, add_generation_prompt=True)
                 prompt_token_ids = self.tokenizer(text_prompt, add_special_tokens=False)["input_ids"]

@@ -113,7 +113,7 @@ class TestReasoningRepetition:
         state = sample([WORD] + [SPACED] * 7, prompt=prompt)
         stats = ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
         assert stats["masked_tokens"] == masked
-        assert state.labels[len(prompt) :] == [WORD] + ([-100] if masked else [SPACED]) * 7
+        assert state.labels[len(prompt) :].tolist() == [WORD] + ([-100] if masked else [SPACED]) * 7
 
     @pytest.mark.parametrize("count", [7, 8])
     def test_stale_prefix(self, count):
@@ -127,7 +127,7 @@ class TestReasoningRepetition:
         stats = ReasoningRepetitionConfig(mode="mask", words=("stand",)).build(Tokenizer()).apply(state)
         assert stats["masked_tokens"] == (7 if count == 8 else 0)
         tail = ([-100] if count == 8 else [SPACED_STAND]) * (count - 1)
-        assert state.labels[2:] == [-100, STAND, SPACED_STAND] + tail + [END]
+        assert state.labels[2:].tolist() == [-100, STAND, SPACED_STAND] + tail + [END]
 
     @pytest.mark.parametrize("count", [7, 8])
     def test_ignored_suffix(self, count):
@@ -136,19 +136,19 @@ class TestReasoningRepetition:
         stats = ReasoningRepetitionConfig(mode="mask", words=("stand",)).build(Tokenizer()).apply(state)
         assert stats["masked_tokens"] == (7 if count == 8 else 0)
         tail = ([-100] if count == 8 else [SPACED_STAND]) * (count - 1)
-        assert state.labels[2:] == [STAND] + tail + [SPACED_STAND, -100, END]
+        assert state.labels[2:].tolist() == [STAND] + tail + [SPACED_STAND, -100, END]
 
     def test_word_policy(self):
         """按完整多 Token 单词保留首词，通用审计匹配额外词且不修改样本。"""
         response = [WAIT_START, WAIT_END, DOT, WAIT, SPACE_WAIT, WAIT_START, WAIT_END, DOT] + [OKAY] * 4 + [END]
         state = sample(response)
         ReasoningRepetitionConfig(mode="mask", min_count=4, words=["wAit"]).build(Tokenizer()).apply(state)
-        assert state.labels == [-100, -100, WAIT_START, WAIT_END] + [-100] * 5 + response[7:]
+        assert state.labels.tolist() == [-100, -100, WAIT_START, WAIT_END] + [-100] * 5 + response[7:]
         assert state.train_meta.supervised_tokens == len(response) - 5
         audit = sample(response)
         stats = ReasoningRepetitionConfig(min_count=4, words="all").build(Tokenizer()).apply(audit)
         assert stats["runs"] == 2 and stats["candidate_tokens"] == 8
-        assert audit.labels[2:] == response and audit.extra_fields == {"origin_data_source": "test"}
+        assert audit.labels[2:].tolist() == response and audit.extra_fields == {"origin_data_source": "test"}
 
     def test_explicit_words(self):
         """两个指定词分别计数，达到八次后回溯至首词末尾，保留退出和其他词。"""
@@ -158,7 +158,7 @@ class TestReasoningRepetition:
         tail = [DOT, EXIT] + [SPACED, maybe] * 8 + [OKAY] * 8 + [END]
         state = sample([maybe] + [DOT, maybe + 1] * 7 + tail)
         stats = ReasoningRepetitionConfig(mode="mask", words=("hmm", "maybe")).build(tokenizer).apply(state)
-        assert state.labels[2:] == [maybe] + [-100] * 14 + tail
+        assert state.labels[2:].tolist() == [maybe] + [-100] * 14 + tail
         assert stats["runs"] == 1
 
     @pytest.mark.parametrize(
@@ -202,29 +202,29 @@ class TestReasoningRepetition:
         stats = detector.apply(state)
         assert detector.apply(state)["masked_tokens"] == 0
         state.validate_training()
-        assert state.labels == [-100, -100, WORD] + [-100] * 14 + [DOT, -100] + response[17:]
+        assert state.labels.tolist() == [-100, -100, WORD] + [-100] * 14 + [DOT, -100] + response[17:]
         assert state.train_meta.supervised_tokens == len(response) - 15
         assert state.train_meta.prompt_length == 2
         assert stats == {"segments": 1, "skipped_segments": 0, "runs": 1, "candidate_tokens": 14, "masked_tokens": 14}
-        assert state.response_ids == response and state.logprobs == [-0.5] * (len(response) + 2)
+        assert state.response_ids.tolist() == response and state.logprobs.tolist() == [-0.5] * (len(response) + 2)
         assert state.extra_fields == {"origin_data_source": "test"}
 
     def test_audit_multiple_runs(self):
         """生成中显式开头及有结束符的多轮推理均可审计。"""
         response = [SPACED] * 8 + [END, TEXT, THINK] + [SPACED] * 8 + [EXIT] + [SPACED] * 8
         state = sample(response, prompt=[TEXT], ignored=[9])
-        before = state.labels.copy()
+        before = state.labels.tolist()
         stats = ReasoningRepetitionConfig(words=("hmm",)).build(Tokenizer()).apply(state)
-        assert state.labels == before
+        assert state.labels.tolist() == before
         assert stats["runs"] == 3 and stats["masked_tokens"] == 0 and stats["candidate_tokens"] == 21
 
     def test_unaligned_response(self):
         """无法从完整序列定位回复时只记跳过，不屏蔽任何标签。"""
         state = sample([SPACED] * 8)
         state.response_ids[0] = TEXT
-        before = state.labels.copy()
+        before = state.labels.tolist()
         stats = ReasoningRepetitionConfig(mode="mask", words=("hmm",)).build(Tokenizer()).apply(state)
-        assert state.labels == before
+        assert state.labels.tolist() == before
         assert stats["skipped_segments"] == 1
 
     def test_mask_uses_remaining_labels(self):
@@ -234,7 +234,7 @@ class TestReasoningRepetition:
         length = len(state.labels) - 1
         context = loss_config().build(
             {
-                "shifted_labels": torch.tensor([state.labels[1:]]),
+                "shifted_labels": torch.tensor([state.labels[1:].tolist()]),
                 "advantages": torch.zeros(1, length),
                 "target_token_ids": torch.tensor([[[SPACED, EXIT]] * length]),
                 "teacher_logprobs": torch.tensor([[[0.7, 0.1]] * length]).log(),
@@ -262,4 +262,4 @@ class TestReasoningRepetition:
         )
         fields = adapter.rollout_teacher_targets(state, shifted_labels=state.labels[1:])
         assert fields["teacher_logprobs"].shape == (1, 10, 2)
-        assert state.labels == [-100, -100, WORD] + [-100] * 7 + [EXIT]
+        assert state.labels.tolist() == [-100, -100, WORD] + [-100] * 7 + [EXIT]

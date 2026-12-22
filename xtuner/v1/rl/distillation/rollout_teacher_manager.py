@@ -8,6 +8,7 @@ from hashlib import blake2b
 from typing import Any, Literal, cast
 
 import httpx
+import numpy as np
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets, get_group_status
 from xtuner.v1.rl.rollout.multimodal import collapse_image_token_spans
@@ -155,8 +156,8 @@ class RolloutTeacherClient:
                         )
                     state.teacher_targets = TeacherTargets(
                         kind="topk" if self.target_config.uses_topk_targets else "sampled",
-                        tokens=teacher_tokens,
-                        logprobs=teacher_logprobs,
+                        tokens=np.asarray(teacher_tokens, dtype=np.int32),
+                        logprobs=np.asarray(teacher_logprobs, dtype=np.float32),
                     )
                     return state
                 except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as exc:
@@ -189,22 +190,23 @@ class RolloutTeacherClient:
                     f"got {len(input_ids)} and {None if labels is None else len(labels)}"
                 )
                 return None
-            scoring_start = next((index for index, label in enumerate(labels[1:], start=1) if label != -100), None)
-            if scoring_start is None:
+            valid_indices = np.flatnonzero(labels[1:] != -100)
+            if len(valid_indices) == 0:
                 state.status = Status.FAILED
                 state.error_msg = f"Teacher {self.name!r} trace scoring requires at least one trainable label"
                 return None
+            scoring_start = int(valid_indices[0]) + 1
             # Keep later masked turns in the scored suffix so subsequent
             # assistant turns retain their complete causal context.
-            return input_ids[:scoring_start], input_ids[scoring_start:]
+            return input_ids[:scoring_start].tolist(), input_ids[scoring_start:].tolist()
 
-        prompt_ids = cast(list[int] | None, state.prompt_ids)
-        response_ids = cast(list[int] | None, state.response_ids)
-        if not prompt_ids or not response_ids:
+        prompt_ids = state.prompt_ids
+        response_ids = state.response_ids
+        if prompt_ids is None or len(prompt_ids) == 0 or response_ids is None or len(response_ids) == 0:
             state.status = Status.FAILED
             state.error_msg = f"Teacher {self.name!r} scoring requires non-empty prompt_ids and response_ids"
             return None
-        return prompt_ids, response_ids
+        return prompt_ids.tolist(), response_ids.tolist()
 
     @staticmethod
     def _resolve_backend_from_env() -> Literal["sglang", "lmdeploy"]:
@@ -220,24 +222,26 @@ class RolloutTeacherClient:
 
     def _construct_payload(
         self,
-        prompt_ids: list[int],
-        response_ids: list[int],
+        prompt_ids: list[int] | np.ndarray,
+        response_ids: list[int] | np.ndarray,
         *,
         logprob_start_len: int,
         image_data: Any | None = None,
         image_processor_kwargs: dict[str, Any] | None = None,
         wire_input_ids: list[int] | None = None,
     ) -> dict[str, Any]:
+        prompt_id_list = prompt_ids.tolist() if isinstance(prompt_ids, np.ndarray) else list(prompt_ids)
+        response_id_list = response_ids.tolist() if isinstance(response_ids, np.ndarray) else list(response_ids)
         if self.backend == "sglang":
             payload = self._construct_sglang_payload(
-                prompt_ids,
-                response_ids,
+                prompt_id_list,
+                response_id_list,
                 logprob_start_len=logprob_start_len,
             )
         elif self.backend == "lmdeploy":
             payload = self._construct_lmdeploy_payload(
-                prompt_ids,
-                response_ids,
+                prompt_id_list,
+                response_id_list,
                 logprob_start_len=logprob_start_len,
             )
         else:

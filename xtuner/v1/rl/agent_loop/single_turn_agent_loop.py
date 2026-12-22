@@ -71,7 +71,7 @@ class SingleTurnAgentLoop(AgentLoop):
         rollout_state: RolloutState,
         **kwargs,
     ) -> RolloutState:
-        if not rollout_state.tokens:
+        if rollout_state.tokens is None or len(rollout_state.tokens) == 0:
             rollout_state.tokens = rollout_state.prompt_ids
 
         # This loop is stateless across turns, so the per-sample session id is

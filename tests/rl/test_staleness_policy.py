@@ -90,7 +90,7 @@ class TestTokenStalenessMask(unittest.TestCase):
 
                 self.assertEqual(masks, [expected_mask])
                 # 过期 token 的 response 段 label 被烙成 -100；全新鲜则保持原 labels。
-                self.assertEqual(state.labels, expected_labels)
+                self.assertEqual(state.labels.tolist(), expected_labels)
 
     def test_repeated_calls_converge(self):
         # staleness 只增不减：先在旧 step 计算并烙制一次，再在新 step 重算重烙，最终
@@ -102,8 +102,8 @@ class TestTokenStalenessMask(unittest.TestCase):
         oneshot = self._state(response_model_steps=[0, 4])
         self._calc_and_bake([oneshot], current_train_step=9, token_stale_threshold=4)
 
-        self.assertEqual(incremental.labels, oneshot.labels)
-        self.assertEqual(oneshot.labels, [-100, -100, -100, -100])
+        self.assertEqual(incremental.labels.tolist(), oneshot.labels.tolist())
+        self.assertEqual(oneshot.labels.tolist(), [-100, -100, -100, -100])
 
     def test_token_staleness_intersects_semantic_labels(self):
         # 最终有效掩码必须同时反映语义监督（labels 尾段 -100 位）与 token staleness。
@@ -116,7 +116,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[0, 0]])
-        self.assertEqual(state.labels, [-100, -100, -100, -100])
+        self.assertEqual(state.labels.tolist(), [-100, -100, -100, -100])
 
     def test_rerolled_state_uses_token_staleness_only(self):
         # 重 roll 后 canonicalize 重建训练字段：response 段全部受监督时，
@@ -136,7 +136,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[1, 1]])
-        self.assertEqual(state.labels, [-100, -100, 3, 4])
+        self.assertEqual(state.labels.tolist(), [-100, -100, 3, 4])
 
     def test_reset_clears_canonical_train_fields(self):
         # 回归：reset 必须清掉上一轮 canonicalize 写入的 input_ids/labels，
@@ -171,7 +171,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[0, 0, 0, 0, 0]])
-        self.assertEqual(state.labels, [-100] * 7)
+        self.assertEqual(state.labels.tolist(), [-100] * 7)
 
     def test_full_sequence_agentic_per_token_stale_clears_only_stale_tokens(self):
         # agentic 全序列形态同样按 token 级 staleness 判定：仅过期 token 的监督位被清零，
@@ -195,7 +195,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[0, 0, 1, 0, 1]])
-        self.assertEqual(state.labels, [-100, -100, -100, -100, 40, -100, 32])
+        self.assertEqual(state.labels.tolist(), [-100, -100, -100, -100, 40, -100, 32])
 
     def test_full_sequence_agentic_fresh_keeps_labels(self):
         # agentic 全序列形态且 token 新鲜：labels 保持不变，掩码即语义掩码（不会触发过期）。
@@ -218,7 +218,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[1, 0, 1, 0, 1]])
-        self.assertEqual(state.labels, [-100, -100, 30, -100, 40, -100, 32])
+        self.assertEqual(state.labels.tolist(), [-100, -100, 30, -100, 40, -100, 32])
 
     def test_zero_prompt_suffix_state_is_eligible(self):
         # response_ids 允许覆盖整个序列（prompt 前缀长度为 0）：len(labels) ==
@@ -241,7 +241,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[0, 1]])
-        self.assertEqual(state.labels, [-100, 4])
+        self.assertEqual(state.labels.tolist(), [-100, 4])
 
     def test_canonicalized_prompt_response_state_is_still_eligible(self):
         # canonicalize 后的 prompt+response 样本（reasoning loop 产出）仍参与 staleness。
@@ -259,7 +259,7 @@ class TestTokenStalenessMask(unittest.TestCase):
         )
 
         self.assertEqual(masks, [[0, 0]])
-        self.assertEqual(canonical.labels, [-100, -100, -100, -100])
+        self.assertEqual(canonical.labels.tolist(), [-100, -100, -100, -100])
 
     @staticmethod
     def _calc_and_bake(

@@ -68,6 +68,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import numpy as np
 import torch
 
 from recipe.on_policy_distillation.build_teacher_server_commands import (
@@ -2188,8 +2189,8 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, Status.COMPLETED)
         self.assertEqual(result.teacher_targets.kind, "sampled")
-        self.assertEqual(result.teacher_targets.tokens, [13, 14])
-        self.assertEqual(result.teacher_targets.logprobs, [-0.3, -0.4])
+        self.assertEqual(result.teacher_targets.tokens.tolist(), [13, 14])
+        np.testing.assert_allclose(result.teacher_targets.logprobs, [-0.3, -0.4], rtol=1e-6, atol=1e-6)
         self.assertIn("teacher_score_time_s", result.extra_fields)
 
     async def test_malformed_sampled_response_becomes_failed_state(self) -> None:
@@ -2317,8 +2318,10 @@ class TestRolloutTeacherClient(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, Status.COMPLETED)
         self.assertEqual(result.teacher_targets.kind, "topk")
-        self.assertEqual(result.teacher_targets.tokens, [[5, 6], [7, 8]])
-        self.assertEqual(result.teacher_targets.logprobs, [[-0.5, -0.6], [-0.7, -0.8]])
+        self.assertEqual(result.teacher_targets.tokens.tolist(), [[5, 6], [7, 8]])
+        np.testing.assert_allclose(
+            result.teacher_targets.logprobs, [[-0.5, -0.6], [-0.7, -0.8]], rtol=1e-6, atol=1e-6
+        )
         self.assertEqual(client._client.post.await_count, 2)
         request_payload = client._client.post.await_args.kwargs["json"]
         self.assertEqual(request_payload["input_ids"], [10, 11, 12, 13, 14])

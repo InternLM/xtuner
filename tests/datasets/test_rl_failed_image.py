@@ -184,7 +184,7 @@ def test_real_bad_images_are_discarded_and_replaced_before_rollout(tmp_path, rea
         async def generate(group, **kwargs):
             for item in group:
                 assert item.status == Status.INIT
-                assert item.prompt_ids
+                assert item.prompt_ids is not None and len(item.prompt_ids) > 0
                 assert item.extra_fields["image_data"] == [str(tmp_path / "valid.png")]
                 item.status = Status.COMPLETED
                 item.response_ids = []

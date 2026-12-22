@@ -410,12 +410,12 @@ class TrainBatch:
         use_3d_position_ids: bool,
         teacher_adapter: DistillationTrainerAdapter,
     ) -> TrainSample:
-        input_ids = cast(list[int], state.input_ids)
-        labels = cast(list[int], state.labels)
+        input_ids = cast(np.ndarray, state.input_ids)
+        labels = cast(np.ndarray, state.labels)
         shifted_labels = labels[1:]
 
-        input_ids_t = cast(torch.LongTensor, torch.tensor(input_ids[:-1], dtype=torch.int64).unsqueeze(0))
-        shifted_labels_t = torch.tensor(shifted_labels, dtype=torch.int64).unsqueeze(0)
+        input_ids_t = cast(torch.LongTensor, torch.as_tensor(input_ids[:-1], dtype=torch.int64).unsqueeze(0))
+        shifted_labels_t = torch.as_tensor(shifted_labels, dtype=torch.int64).unsqueeze(0)
 
         rollout_logprobs: torch.Tensor | None = None
         if state.logprobs is not None:
@@ -429,8 +429,15 @@ class TrainBatch:
             # positions on every axis so text samples have the same rank as the VLM
             # samples when their sequence contexts are packed together.
             position_ids = np.broadcast_to(text_position_ids, (3, 1, seq_len)).copy()
-        prompt_ids = state.extra_fields.get("train_prompt_ids") or state.prompt_ids
-        prompt_length = state.train_meta.prompt_length if state.train_meta is not None else len(prompt_ids or [])
+        train_prompt_ids = state.extra_fields.get("train_prompt_ids")
+        prompt_ids = (
+            train_prompt_ids if train_prompt_ids is not None and len(train_prompt_ids) > 0 else state.prompt_ids
+        )
+        prompt_length = (
+            state.train_meta.prompt_length
+            if state.train_meta is not None
+            else (len(prompt_ids) if prompt_ids is not None else 0)
+        )
         seq_ctx = get_train_seq_ctx(
             input_ids_t, position_ids, cast(dict | None, state.mm_info), prompt_length=prompt_length
         )

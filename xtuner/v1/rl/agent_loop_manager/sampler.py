@@ -79,7 +79,7 @@ def _clone_rollout_state(data: RolloutState) -> RolloutState:
     if isinstance(train_prompt_ids, list):
         memo[id(train_prompt_ids)] = list(train_prompt_ids)
     if data.prompt_ids is not None:
-        memo[id(data.prompt_ids)] = list(data.prompt_ids)
+        memo[id(data.prompt_ids)] = data.prompt_ids.copy()
     return copy.deepcopy(data, memo)
 
 
