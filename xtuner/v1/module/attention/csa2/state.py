@@ -31,7 +31,7 @@ class CSA2State:
         token_valid (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]`` marking
             real tokens.
         seq_ids (torch.Tensor | None): Document IDs of shape ``[batch, sequence]``, zero for
-            padding. ``None`` for unpacked right-padded sequences.
+            padding. ``None`` only before the first layer numbers the documents of the row.
         compressed_kv (torch.Tensor | None): Main KV of shape ``[batch, main_width, head_dim]``.
         index_keys (torch.Tensor | None): Indexer keys of shape
             ``[batch, main_width, index_head_dim]``.

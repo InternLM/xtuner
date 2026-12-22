@@ -204,11 +204,7 @@ class TestFlashMlaCudnnSparseMLASink:
         torch.testing.assert_close(actual_q.grad, expected_q.grad, atol=BF16_ATOL, rtol=BF16_RTOL)
         torch.testing.assert_close(actual_kv.grad, expected_kv.grad, atol=DKV_ATOL, rtol=DKV_RTOL)
         sink_error = _relative_l2(actual_sink.grad, expected_sink.grad)
-        print(
-            f"sink: dq {_relative_l2(actual_q.grad, expected_q.grad):.3e}, "
-            f"dkv {_relative_l2(actual_kv.grad, expected_kv.grad):.3e}, d_sink {sink_error:.3e}"
-        )
-        assert sink_error <= DSINK_MAX_RELATIVE_L2
+        assert sink_error <= DSINK_MAX_RELATIVE_L2, sink_error
         assert torch.equal(actual_q.grad[:3], torch.zeros_like(actual_q.grad[:3]))
 
     @pytest.mark.gpu
@@ -262,6 +258,7 @@ class TestFlashMlaCudnnSparseMLASink:
         with pytest.raises(RuntimeError, match="does not support an attention sink"):
             out.raw_output.backward(torch.randn_like(out.raw_output))
 
+    @pytest.mark.gpu
     def test_rejects_a_sink_of_the_wrong_shape(self):
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
