@@ -5,6 +5,11 @@ Set ``ENABLE_MTP=1`` to train the checkpoint's native DSpark drafter on assistan
 ``MTP_NUM_ANCHORS`` sets the number of anchor positions sampled per row. For draft-only
 training, also set ``FREEZE_BACKBONE=1`` to freeze the text target, vision tower and aligner.
 
+``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
+its zero-based position in the training stream. Keep the seed, global batch size and input order
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
+default with ``REFERENCE_NUMERICS=1``.
+
 Three things make this the vision-language counterpart of ``sft_deepseek_v41.py``.
 ``DeepseekV41BaseConfig.from_hf`` builds the vision tower, the aligner and the text backbone, where
 the text-only configuration builds the backbone alone and leaves the other two in the checkpoint.
@@ -157,12 +162,12 @@ if text.freeze_backbone:
     if text.dspark is None:
         raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
     model_cfg.freeze_vision = model_cfg.freeze_projector = True
+text.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 if text.dspark is not None:
     if "MTP_NUM_ANCHORS" in os.environ:
         text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
-    if "MTP_ANCHOR_SEED" in os.environ:
-        text.dspark.anchor_seed = int(os.environ["MTP_ANCHOR_SEED"])
-text.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
+    text.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
+    text.dspark.anchor_mode = os.environ.get("MTP_ANCHOR_MODE", "fixed" if text.reference_numerics else "dynamic")
 text.compile_cfg = False
 text.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))

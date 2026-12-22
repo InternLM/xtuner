@@ -132,10 +132,12 @@ class TestDSparkVisionLanguage:
         monkeypatch.setenv("ENABLE_MTP", "1")
         monkeypatch.setenv("FREEZE_BACKBONE", "1")
         monkeypatch.setenv("MTP_NUM_ANCHORS", "3")
+        monkeypatch.setenv("MTP_ANCHOR_MODE", "fixed")
         path = Path(__file__).resolve().parents[2] / "examples/v1/config/sft_deepseek_v41_vl.py"
         cfg = Config.fromfile(path)["trainer"].model_cfg
         assert cfg.freeze_vision and cfg.freeze_projector and not cfg.freeze_language
         assert cfg.text_config.freeze_backbone and cfg.text_config.dspark.num_anchors == 3
+        assert cfg.text_config.dspark.anchor_mode == "fixed"
         monkeypatch.setenv("ENABLE_MTP", "0")
         with pytest.raises(ValueError, match="FREEZE_BACKBONE"):
             Config.fromfile(path)
@@ -196,6 +198,7 @@ class TestDSparkVisionLanguage:
         text = trainer.model_cfg.text_config if vl else trainer.model_cfg
         assert text.freeze_backbone and text.dspark.num_anchors == 16 and text.reference_numerics == bool(node_rank)
         assert text.dspark.anchor_seed == (9 if node_rank else 101)
+        assert text.dspark.anchor_mode == ("fixed" if node_rank else "dynamic")
         assert trainer.sp_size == trainer.global_batch_size == 8 and trainer.total_step == 20
         assert trainer.fsdp_cfg.ep_size == text.ep_size == 2 and trainer.debug_skip_save
         assert trainer.fsdp_cfg.reduce_dtype == torch.float32 and trainer.fsdp_cfg.fp32_lm_head

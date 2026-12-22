@@ -6,6 +6,11 @@ By default only the text backbone is trained. Set ``ENABLE_MTP=1`` to also train
 DSpark drafter, and ``FREEZE_BACKBONE=1`` to train just the drafter. ``MTP_NUM_ANCHORS`` sets
 the number of anchor positions sampled per row. The vision tower and aligner are omitted.
 
+``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
+its zero-based position in the training stream. Keep the seed, global batch size and input order
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
+default with ``REFERENCE_NUMERICS=1``.
+
 ``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs the layers
 on its stretch of the row, and the window K/V and the main K/V that the stretches share are gathered
 over the GPUs. The global batch size counts the rows the GPUs hold at once, the world size over
@@ -81,12 +86,14 @@ model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
 model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
 if model_cfg.freeze_backbone and model_cfg.dspark is None:
     raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
+model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 if model_cfg.dspark is not None:
     if "MTP_NUM_ANCHORS" in os.environ:
         model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
-    if "MTP_ANCHOR_SEED" in os.environ:
-        model_cfg.dspark.anchor_seed = int(os.environ["MTP_ANCHOR_SEED"])
-model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
+    model_cfg.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
+    model_cfg.dspark.anchor_mode = os.environ.get(
+        "MTP_ANCHOR_MODE", "fixed" if model_cfg.reference_numerics else "dynamic"
+    )
 model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 

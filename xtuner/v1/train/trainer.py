@@ -983,6 +983,10 @@ class Trainer:
 
         # 2. Compute cu_seq_lens_list (for calibration)
         # 3. Call model's interface to build and calibrate all loss_ctx (done in one shot)
+        # 按采样器的 DP 交错顺序还原全局行号。续训沿用已完成的步数，同一行的 SP 分片共享行号。
+        dp = self.data_mesh["dp"]
+        first_row = self.cur_step * self.global_batch_size + dp.get_local_rank()
+        data_batch = [dict(row, global_row_index=first_row + i * dp.size()) for i, row in enumerate(data_batch)]
         loss_ctx_dict_list = self._engine.model.build_loss_ctx_batch(data_batch, sp_mesh=self.sp_mesh)
 
         # TODO: Consider moving data_batch deletion to the caller for better memory management.

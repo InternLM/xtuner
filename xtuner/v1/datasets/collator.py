@@ -1,7 +1,7 @@
 from typing import Sequence
 
 import torch
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import llm_grid, num_image_tokens
@@ -23,6 +23,7 @@ logger = get_logger()
 class ColateItem(TypedDict):
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
+    global_row_index: NotRequired[int]  # Set by the SFT trainer when building loss contexts.
 
 
 def split_to_chunks(n: int, chunk_size: int) -> list[int]:

@@ -13,6 +13,7 @@ TestDSparkAttention:
     test_swa_multi_anchor_mask_and_packed_doc_isolation  滑动窗口只允许读取当前文档与当前草稿块
     test_confidence_head_stop_gradient  校验置信头的梯度截断开关
 TestDSparkTraining:
+    test_anchor_sampling_replays_global_rows  每行单独采样，恢复和显式锚点不依赖采样调用顺序
     test_uneven_rows_preserve_loss_arithmetic  有效位置数不同时核对全局均值与参考回放的逐行加权梯度
     test_joint_detached_attached_and_frozen_backbone_training  检查目标特征的梯度开关与仅训练草稿时的更新
     test_activation_checkpointing_matches_uncheckpointed_mtp  重计算前后草稿损失和梯度一致
@@ -525,6 +526,32 @@ def _packed_sft_batch(pack_max_length: int = 20):
 class TestDSparkTraining:
     """Joint training and draft-only optimization."""
 
+    def test_anchor_sampling_replays_global_rows(self) -> None:
+        # 相同组包在不同全局行独立抽样，恢复时复现原锚点，固定模式和外部指定位置保持不变。
+        with cpu_runtime_devices():
+            model = build_model(tiny_mtp_config(dspark=tiny_dspark_cfg(anchor_mode="dynamic")))
+            row = _packed_sft_batch()[0]
+
+            def sample(*indices):
+                batch = [dict(row, global_row_index=i) for i in indices]
+                return torch.cat(
+                    [ctx["dspark"].loss_kwargs.anchor_positions for ctx in model.build_loss_ctx_batch(batch)]
+                )
+
+            before = torch.get_rng_state()
+            anchors = sample(0, 1, 8, 9)
+            assert torch.equal(torch.get_rng_state(), before)
+            assert not torch.equal(anchors[0], anchors[1])
+            assert not torch.equal(anchors[:2], anchors[2:])
+            assert torch.equal(sample(9, 8), anchors[[3, 2]])
+            with pytest.raises(ValueError, match="global_row_index"):
+                model.build_loss_ctx_batch([row])
+            (ctx,) = model.build_loss_ctx_batch([dict(row, anchor_positions=anchors[1:2])])
+            assert torch.equal(ctx["dspark"].loss_kwargs.anchor_positions, anchors[1:2])
+
+            model.config.dspark.anchor_mode = "fixed"
+            assert torch.equal(sample(8, 9), anchors[:1].expand(2, -1))
+
     @pytest.mark.parametrize("reference", [False, True])
     def test_uneven_rows_preserve_loss_arithmetic(self, reference: bool) -> None:
         # 7 行各 80 个有效位置，另一行有 78 个。两种等价的平均方式在 FP32 反向舍入时会不同。
@@ -671,7 +698,9 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, 
         torch.manual_seed(42)
         sp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("sp",))
         cfg = tiny_mtp_config(
-            dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False),
+            dspark=tiny_dspark_cfg(
+                anchor_seed=29, anchor_mode="fixed" if reference else "dynamic", detach_target_features=False
+            ),
             reference_numerics=reference,
         )
         model = build_model(cfg, device="cpu")
@@ -691,6 +720,7 @@ def _sp_fsdp_worker(rank: int, world_size: int, store_path: str, out_path: str, 
             model.fully_shard(fsdp_cfg)
 
             batch = _packed_sft_batch(pack_max_length=16)
+            batch[0]["global_row_index"] = 8
             loss_ctx_list = model.build_loss_ctx_batch(batch, sp_mesh=sp_mesh)
             shard_seq_ctx = batch[0]["seq_ctx"].split(sp_mesh)
             with torch_moe_path():
@@ -805,7 +835,9 @@ class TestDSparkSequenceParallel:
         torch.set_num_threads(1)
         single = build_model(
             tiny_mtp_config(
-                dspark=tiny_dspark_cfg(anchor_seed=29, detach_target_features=False), reference_numerics=reference
+                # 参考回放保持基础种子，训练对照则重放第 8 行的种子。
+                dspark=tiny_dspark_cfg(anchor_seed=29 if reference else 29 + 8, detach_target_features=False),
+                reference_numerics=reference,
             ),
             device="cpu",
         )
