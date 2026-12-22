@@ -126,6 +126,11 @@ class TestDeepseekV41VlSftCollator:
         assert seq_ctx.num_img_tokens == [[54]]
         assert seq_ctx.input_ids.shape[-1] == 32
 
+    def test_a_wrong_image_token_id_is_loud(self):
+        # 配置错误不是脏数据：条目带着图像 span 却一个占位符都数不到，在第一个 batch 就报错。
+        with pytest.raises(ValueError, match="collator_kwargs"):
+            deepseek_v41_vl_sft_collator([[_item([(6, 9)])]], 32, 0, IMAGE_TOKEN_ID + 1, DOWNSAMPLE_RATIO)
+
     def test_a_pack_without_any_kept_item_carries_no_loss(self, monkeypatch):
         logger = Mock()
         monkeypatch.setattr("xtuner.v1.datasets.collator.logger", logger)

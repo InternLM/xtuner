@@ -505,6 +505,13 @@ def deepseek_v41_vl_sft_collator(
         for data in instance:
             placeholders = data["input_ids"].count(image_token_id)
             expected = _deepseek_v41_span_tokens(data, downsample_ratio)
+            # An item with image spans and not one placeholder is a wrong ``image_token_id``, not a
+            # bad item: dropped like one, every image would leave the training without a word.
+            if placeholders == 0 and expected > 0:
+                raise ValueError(
+                    f"The collator's image_token_id={image_token_id} matches no token of an item with "
+                    f"{expected} image tokens; check collator_kwargs"
+                )
             if placeholders != expected:
                 logger.warning(
                     f"DeepSeek-V4.1 image placeholder count {placeholders} != expected {expected}; "
