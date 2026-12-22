@@ -12,7 +12,7 @@ import json
 import os
 import unittest
 from contextlib import nullcontext
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -331,13 +331,21 @@ UNEVEN_GRIDS += ((3, 8), (9, 2), (9, 2), (8, 9), (6, 8), (1, 3), (9, 3), (8, 4))
 
 def lightest_largest_run(patches, runs):
     """The fewest patches the largest of ``runs`` neighbouring runs can hold,
-    found by trying every cut."""
-    if runs == 1:
-        return sum(patches)
-    largest = float("inf")
-    for cut in range(1, len(patches) - runs + 2):
-        largest = min(largest, max(sum(patches[:cut]), lightest_largest_run(patches[cut:], runs - 1)))
-    return largest
+    found by trying every cut. A cut is remembered by where it starts: the
+    tries then grow with the square of the images, not with their binomials."""
+    ends = [0]
+    for size in patches:
+        ends.append(ends[-1] + size)
+
+    @cache
+    def lightest(start, left):
+        if left == 1:
+            return ends[-1] - ends[start]
+        return min(
+            max(ends[cut] - ends[start], lightest(cut, left - 1)) for cut in range(start + 1, len(patches) - left + 2)
+        )
+
+    return lightest(0, runs)
 
 
 class TestImageShards:
