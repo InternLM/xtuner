@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from typing_extensions import override
 
@@ -26,6 +26,7 @@ from xtuner.v1.ops.act_fn import get_act_fn
 from xtuner.v1.ops.attn_imp import AttnOpOutputs, get_attn_impl_fn
 from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_torch_device_module
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.init_weight import default_init_weights
 
 from .glm53_config import Glm53VisionConfig
@@ -51,7 +52,7 @@ GLM53_VISION_COMPILE_CFG: dict[str, TorchCompileOption] = {
 
 def init_world_mesh() -> DeviceMesh:
     world_size = dist.get_world_size()
-    return init_device_mesh(DEVICE, (world_size,))
+    return get_device_mesh(DEVICE, (world_size,))
 
 
 def _get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:

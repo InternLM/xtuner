@@ -759,11 +759,17 @@ class TestDeviceMeshReuse(unittest.TestCase):
         return groups
 
     def test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit(self) -> None:
-        # 行为:相同拓扑复用同一通信组,未初始化时显式报错,分布式重启后自动刷新缓存。
+        # 行为:相同拓扑复用同一通信组,不同 shape/dim_names 隔离缓存,未初始化时显式报错,分布式重启后自动刷新全部缓存。
         mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
         mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
         self.assertIs(mesh_1, mesh_2)
         self.assertIs(mesh_1.get_group(0), mesh_2.get_group(0))
+
+        mesh_diff_names = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))
+        mesh_1d = get_device_mesh("cpu", (1,))
+        self.assertIsNot(mesh_1, mesh_diff_names)
+        self.assertIsNot(mesh_1, mesh_1d)
+        self.assertIs(mesh_1d, get_device_mesh("cpu", (1,)))
 
         dist.destroy_process_group()
         with self.assertRaises(RuntimeError):
@@ -772,7 +778,9 @@ class TestDeviceMeshReuse(unittest.TestCase):
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
 
         mesh_3 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        mesh_1d_after = get_device_mesh("cpu", (1,))
         self.assertIsNot(mesh_1, mesh_3)
+        self.assertIsNot(mesh_1d, mesh_1d_after)
         self.assertIsNotNone(mesh_3.get_group(0))
 
     def test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds(self) -> None:
@@ -813,6 +821,7 @@ class TestDeviceMeshReuse(unittest.TestCase):
 
         real_init_device_mesh = dist_utils_module.init_device_mesh
         with (
+            patch("xtuner.v1.model.base.DEVICE", "cpu"),
             patch("xtuner.v1.model.dense.dense.DEVICE", "cpu"),
             patch("xtuner.v1.model.moe.moe.DEVICE", "cpu"),
             patch("xtuner.v1.rl.distillation.train_teacher_manager.DEVICE", "cpu"),
