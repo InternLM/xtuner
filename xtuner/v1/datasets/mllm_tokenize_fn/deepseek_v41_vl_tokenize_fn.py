@@ -24,6 +24,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE_PLACEHOLDER,
     IMAGE_START,
     DeepseekV41ChatMessages,
+    check_special_tokens,
     image_span,
 )
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
@@ -96,6 +97,9 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 f"The tokenizer spells the image placeholder {IMAGE_PLACEHOLDER} as token {known_id}, "
                 f"the checkpoint as {self.image_token_id}"
             )
+        # Before the first sample: a tokenizer without the chat's special tokens would be refused
+        # sample by sample, as damaged data.
+        check_special_tokens(tokenizer)
         self.system_message = system_message
         self.debug = debug
         self.oss_time_log_thr = oss_time_log_thr
