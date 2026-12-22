@@ -295,8 +295,9 @@ class DataloaderConfig(BaseDataloaderConfig):
     ] = "sft_llm_collator"
     # Extra keyword arguments bound into the collator partial, for collators that need more than
     # the four arguments the dataloader supplies itself. `glm53_vl_sft_collator` needs
-    # `image_token_id`/`merge_unit` to re-check its placeholder<->patch-count invariant after
-    # pack-level truncation; both are processor constants the dataloader cannot derive. Its
+    # `image_token_id`/`merge_unit` and `deepseek_v41_vl_sft_collator` `image_token_id`/
+    # `downsample_ratio` to re-check their placeholder<->patch-count invariant after pack-level
+    # truncation; all are processor constants the dataloader cannot derive. Their
     # `media_dtype` must track the vision tower's parameter dtype (bf16 by default; set
     # torch.float32 when the tower is trained in fp32, at the cost of 2x media memory).
     collator_kwargs: Annotated[dict, Parameter(help="extra kwargs bound into the collator")] = {}

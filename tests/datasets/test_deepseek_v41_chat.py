@@ -16,7 +16,7 @@ from tokenizers import Tokenizer, models
 from tokenizers.pre_tokenizers import Whitespace
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
-from xtuner._testing.deepseek_v41_vision import tiny_tokenizer
+from xtuner._testing.deepseek_v41_vision import WORDS, tiny_tokenizer
 from xtuner.v1.data_proto.messages import DeepseekV41ChatMessages
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT,
@@ -45,7 +45,6 @@ CHECKPOINT = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
 REFERENCE = os.environ.get("XTUNER_TEST_AUTOMODEL_DIR")
 REFERENCE_TEMPLATE = "examples/llm_finetune/deepseek_v41/tulu3_chat_template.jinja"
 
-WORDS = ["Hello", "world", "thanks", "for", "asking", "好的", "，", "。", "Sure", "!"]
 
 CONVERSATIONS = {
     "system_and_one_turn": [
@@ -422,4 +421,3 @@ class TestImageBlocks:
         tokenized = chat.tokenize_with_images(tokenizer, image_spans=spans)
         assert tokenized["input_ids"] == expanded
         assert tokenized["mm_token_type_ids"].count(IMAGE_NEW_LINE) == 16 + 13
-        print("image placeholder ID:", placeholder, "tokens:", len(expanded))
