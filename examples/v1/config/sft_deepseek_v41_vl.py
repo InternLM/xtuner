@@ -28,8 +28,8 @@ encodes a run of them (``vision_config.shard_images_over_sequence_parallel``, on
 switched off, every GPU encodes all the images and reads what the tokens of its own stretch take.
 
 Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``VL_DATA_PATH``. The rest is as in the text
-configuration, Muon included (``OPTIMIZER=muon``; ``LR`` defaults to AdamW's value, Muon needs a
-larger one). The release does not fit a node;
+configuration, Muon included (``OPTIMIZER=muon``, with the learning rate it has there by default).
+The release does not fit a node;
 ``xtuner/tools/model_converters/make_deepseek_v41_crop.py --vision`` writes a directory with its
 first layers and their vision side. On the first four layers with it (125.5 GiB as published, one
 node of eight H200, ``EP_SIZE`` 8, ``PACK_MAX_LENGTH`` 8192, ``GLOBAL_BATCH_SIZE`` 8, Muon at 3e-5),
@@ -45,12 +45,11 @@ with them compiled, the first loss differed by
 2.3e-4 relative and an update took 14.6 s at the median against 15.2 s and 16.1 s with them eager
 (on the stack before the re-cut, the same day: 14.7 s against 15.9 s and 15.8 s).
 
-Nothing is saved unless an interval is given in the environment (``CHECKPOINT_INTERVAL``,
-``HF_INTERVAL``, ``SNAPSHOT_INTERVAL``): the trainer would save once, at the last step, were it given
-no interval at all. An interval for the training state alone (``CHECKPOINT_INTERVAL`` or
-``SNAPSHOT_INTERVAL`` without ``HF_INTERVAL``) is refused: the trainer would then still write the
-model in HuggingFace format once, at the last step, which the released model does not fit on one
-node (``docs/design/model/deepseek_v41_flash.md``, §9.7). The trainer's switch is
+Nothing is saved unless an interval is given in the environment (``CHECKPOINT_INTERVAL`` or
+``SNAPSHOT_INTERVAL``): the trainer would save once, at the last step, were it given no interval at
+all. The model is not exported in the HuggingFace format: its Engram tables are split by rows over
+the GPUs, which the export refuses, so ``HF_INTERVAL`` is refused here too
+(``docs/design/model/deepseek_v41_flash.md``, §9.7). The trainer's switch is
 ``DEBUG_SKIP_SAVE``, on here unless an interval is given; given as off with no interval it is
 refused, since the trainer would then save once, at the last step.
 """
@@ -78,17 +77,15 @@ def _get_interval_env(name: str) -> int | None:
 
 
 # The trainer saves once, at the last step, when a model that can be saved is given no interval at
-# all. Here nothing is saved unless an interval is asked for; and the training state alone is not
-# saved either, since the trainer would add the model in HuggingFace format at the last step.
-SAVE_INTERVALS = ("CHECKPOINT_INTERVAL", "HF_INTERVAL", "SNAPSHOT_INTERVAL")
-STATE_INTERVALS = ("CHECKPOINT_INTERVAL", "SNAPSHOT_INTERVAL")
-save_asked = any(name in os.environ for name in SAVE_INTERVALS)
-if any(name in os.environ for name in STATE_INTERVALS) and "HF_INTERVAL" not in os.environ:
+# all. Here nothing is saved unless an interval is asked for. The model is never exported in the
+# HuggingFace format: the Engram tables are split by rows, which the export refuses.
+SAVE_INTERVALS = ("CHECKPOINT_INTERVAL", "SNAPSHOT_INTERVAL")
+if "HF_INTERVAL" in os.environ:
     raise ValueError(
-        "CHECKPOINT_INTERVAL and SNAPSHOT_INTERVAL save the training state, and the trainer then writes the "
-        "model in HuggingFace format once more, at the last step; the released model does not fit on one node "
-        "that way. Give HF_INTERVAL too, or save nothing (docs/design/model/deepseek_v41_flash.md, §9.7)."
+        "HF_INTERVAL: the export in the HuggingFace format is refused while the Engram tables are split by "
+        "rows, as they are here; save the training state instead (docs/design/model/deepseek_v41_flash.md, §9.7)."
     )
+save_asked = any(name in os.environ for name in SAVE_INTERVALS)
 # `DEBUG_SKIP_SAVE` is what the trainer reads. It is on here unless an interval is given; given as off
 # with no interval, it would have the trainer save once, at the last step, like no switch at all.
 skip_save = _get_bool_env("DEBUG_SKIP_SAVE", not save_asked)
@@ -161,8 +158,9 @@ dataloader_config = DataloaderConfig(
     num_workers=int(os.environ.get("DATALOADER_NUM_WORKERS", "4")),
 )
 
-lr = float(os.environ.get("LR", "1e-6"))
 optimizer = os.environ.get("OPTIMIZER", "adamw").lower()
+# Muon takes a larger learning rate than AdamW, as in the text configuration.
+lr = float(os.environ.get("LR", "3e-5" if optimizer == "muon" else "1e-6"))
 if _get_bool_env("TORCH_COMPILE", False):
     raise NotImplementedError("torch.compile is not validated for DeepSeek-V4.1; unset TORCH_COMPILE")
 if optimizer == "muon":
@@ -207,7 +205,7 @@ trainer = TrainerConfig(
     sp_size=int(os.environ.get("SP_SIZE", "1")),
     checkpoint_interval=_get_interval_env("CHECKPOINT_INTERVAL"),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    hf_interval=_get_interval_env("HF_INTERVAL"),
+    hf_interval=0,  # never: the export is refused, see above
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
     snapshot_interval=_get_interval_env("SNAPSHOT_INTERVAL"),
     work_dir=work_dir,
