@@ -24,16 +24,16 @@ VOCAB = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x"
 
 
 def tiny_engram_config(**overrides):
-    values = dict(
-        layer_ids=[1, 14],
-        num_embeddings=[113, 253],
-        max_ngram_size=4,
-        vocab_size=11,
-        n_heads=2,
-        head_dim=4,
-        pad_token_id=2,
-        compressed_vocab_size=6,
-    )
+    values = {
+        "layer_ids": [1, 14],
+        "num_embeddings": [113, 253],
+        "max_ngram_size": 4,
+        "vocab_size": 11,
+        "n_heads": 2,
+        "head_dim": 4,
+        "pad_token_id": 2,
+        "compressed_vocab_size": 6,
+    }
     values.update(overrides)
     return EngramConfig(**values)
 

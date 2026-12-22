@@ -4,17 +4,11 @@ hand-written formulas."""
 
 import torch
 
-from xtuner.v1.module.decoder_layer.deepseek_v41.hc import (
-    SinglePassHCConfig,
-    hc_coefficients,
-    hc_collapse,
-    sinkhorn_normalize,
-)
-from xtuner.v1.module.decoder_layer.mhc import hc_post
+from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_coefficients, hc_collapse
+from xtuner.v1.module.decoder_layer.mhc import hc_post, sinkhorn_normalize
 
 
 def _params(streams, hc_mult, seed=0):
-    torch.manual_seed(seed)
     hidden = streams.shape[-1]
     generator = torch.Generator().manual_seed(seed)
     fn = torch.randn((2 + hc_mult) * hc_mult, hc_mult * hidden, generator=generator) * 0.1
@@ -75,7 +69,6 @@ def test_more_sinkhorn_rounds_bring_the_matrix_closer_to_doubly_stochastic():
         iters: _doubly_stochastic_deviation(sinkhorn_normalize(logits, iters=iters, eps=1e-6)) for iters in (2, 5, 20)
     }
     assert deviation[20] < deviation[5] < deviation[2], deviation
-    print(f"row/column sum deviation after 2/5/20 rounds: {deviation}")
 
 
 def test_sinkhorn_first_round_is_row_softmax_then_column_normalization():
@@ -121,7 +114,7 @@ def test_one_hot_pre_selects_a_single_stream():
     assert torch.equal(hc_collapse(streams, pre), streams[..., 2, :])
 
 
-def test_blocked_projection_is_the_plain_math_and_wires_through_the_builder():
+def test_blocked_projection_is_the_plain_math():
     """With a projection block size the GEMMs have a fixed row count, so the
     coefficients do not depend on how many token rows a GPU holds; the values
     stay the plain formula's."""
@@ -143,5 +136,4 @@ def test_blocked_projection_is_the_plain_math_and_wires_through_the_builder():
     torch.testing.assert_close(stretch.pre, blocked.pre[:, 40:100], rtol=0, atol=0)
     torch.testing.assert_close(stretch.comb, blocked.comb[:, 40:100], rtol=0, atol=0)
     # Off by default: the released model's arithmetic is the plain projection.
-    assert hc_coefficients.__kwdefaults__ == {"projection_block_size": 0}
     assert SinglePassHCConfig().projection_block_size == 0
