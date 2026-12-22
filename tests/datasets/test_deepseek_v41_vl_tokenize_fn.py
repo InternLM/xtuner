@@ -18,8 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from PIL import Image
+from tokenizers import Tokenizer, models
 
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from xtuner._testing.deepseek_v41_automodel import automodel_deepseek_v41_available, load_automodel_deepseek_v41
 from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
@@ -486,6 +487,13 @@ class TestConstruction:
             _item([(100, 100, path)]), media_root=str(path.parent)
         )
         _check_item(item, tokenizer, 129264, [(100, 100)], prefix=tokenizer.convert_tokens_to_ids([BOS, USER]))
+
+    def test_a_tokenizer_without_the_chat_special_tokens_is_refused_at_construction(self, tmp_path):
+        # 不带聊天特殊 token 的分词器在构造时就报错，而不是到第一条样本分词时才当作脏数据丢掉。
+        plain = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
+        plain.unk_token = "[UNK]"
+        with pytest.raises(ValueError, match="does not carry"):
+            build(plain, write_checkpoint_config(tmp_path / "checkpoint"))
 
     def test_the_hash_covers_what_changes_the_token_count(self, tokenizer, model_path, tmp_path, image_token_id):
         reference = build(tokenizer, model_path).hash()
