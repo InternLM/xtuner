@@ -117,15 +117,9 @@ CHAT_TEMPLATE_MAP = {
         stop_words=["<｜end▁of▁sentence｜>"],
         sep="",
     ),
-    # Rendered by `DeepseekV41ChatMessages`: every conversation starts with the BOS token and a system
-    # message carries its own marker, which these format strings cannot express.
-    "deepseek-v4.1": HybridChatTemplate(
-        system="<｜System｜>{system}",
-        user="<｜User｜>{user}<｜Assistant｜></think>",
-        assistant="{assistant}<｜end▁of▁sentence｜>",
-        stop_words=["<｜end▁of▁sentence｜>"],
-        sep="",
-    ),
+    # Rendered by `DeepseekV41ChatMessages`, not by format strings, so none is given. Nothing reads the
+    # stop words yet; they are kept because every template carries them.
+    "deepseek-v4.1": HybridChatTemplate(stop_words=["<｜end▁of▁sentence｜>"], sep=""),
 }
 
 __all__ = ["ChatTemplate", "HybridChatTemplate"]

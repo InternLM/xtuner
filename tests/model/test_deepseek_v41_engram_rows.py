@@ -56,17 +56,17 @@ TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x
 
 
 def _tiny_engram_config(**overrides):
-    values: dict[str, Any] = dict(
-        layer_ids=[1],
-        num_embeddings=[113],  # not a multiple of three or of eight
-        max_ngram_size=4,
-        vocab_size=11,
-        n_heads=2,
-        head_dim=4,
-        pad_token_id=2,
-        compressed_vocab_size=6,
-        token_map=_token_map(),
-    )
+    values: dict[str, Any] = {
+        "layer_ids": [1],
+        "num_embeddings": [113],  # not a multiple of three or of eight
+        "max_ngram_size": 4,
+        "vocab_size": 11,
+        "n_heads": 2,
+        "head_dim": 4,
+        "pad_token_id": 2,
+        "compressed_vocab_size": 6,
+        "token_map": _token_map(),
+    }
     values.update(overrides)
     return EngramConfig(**values)
 

@@ -13,7 +13,6 @@ import json
 import re
 
 import torch
-from safetensors.torch import save_file
 from tokenizers import Tokenizer, models
 
 from transformers import PreTrainedTokenizerFast
@@ -200,12 +199,4 @@ def released_directory(directory, *, vocab_size, with_engram):
     directory.mkdir(parents=True)
     (directory / "config.json").write_text(json.dumps(released_raw(vocab_size, with_engram=with_engram)))
     tiny_tokenizer().save_pretrained(directory)
-    return directory
-
-
-def write_checkpoint(checkpoint, directory, *, vocab_size, with_engram):
-    """Write ``checkpoint`` as a checkpoint directory a model can be loaded
-    from."""
-    released_directory(directory, vocab_size=vocab_size, with_engram=with_engram)
-    save_file(checkpoint, directory / "model.safetensors")
     return directory

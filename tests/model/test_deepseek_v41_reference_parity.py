@@ -68,57 +68,57 @@ pytestmark = pytest.mark.skipif(
     not automodel_deepseek_v41_available(), reason="the AutoModel DeepSeek-V4.1 reference is not importable"
 )
 
-SCHEDULE = dict(
-    compress_ratios=[0, 0, 2, 2, 1, 1],
-    kv_source_layer_ids=[2, 4],
-    index_source_layer_ids=[2, 4, 5],
-    candidate_source_layer_id=4,
-    candidate_topk_blocks=2,
-    candidate_block_size=2,
-)
+SCHEDULE = {
+    "compress_ratios": [0, 0, 2, 2, 1, 1],
+    "kv_source_layer_ids": [2, 4],
+    "index_source_layer_ids": [2, 4, 5],
+    "candidate_source_layer_id": 4,
+    "candidate_topk_blocks": 2,
+    "candidate_block_size": 2,
+}
 
-TINY_TEXT = dict(
-    vocab_size=64,
-    hidden_size=16,
-    moe_intermediate_size=16,
-    num_hidden_layers=6,
-    num_attention_heads=2,
-    head_dim=8,
-    qk_rope_head_dim=4,
-    q_lora_rank=8,
-    o_lora_rank=8,
-    o_groups=1,
-    n_routed_experts=4,
-    num_experts_per_tok=2,
-    index_n_heads=2,
-    index_head_dim=8,
-    index_topk=2,
-    engram_layer_ids=[],
-    engram_num_embeddings=[],
-    num_nextn_predict_layers=0,
-    dspark_block_size=0,
-    dspark_noise_token_id=0,
-    dtype="float32",
+TINY_TEXT = {
+    "vocab_size": 64,
+    "hidden_size": 16,
+    "moe_intermediate_size": 16,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 2,
+    "head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "q_lora_rank": 8,
+    "o_lora_rank": 8,
+    "o_groups": 1,
+    "n_routed_experts": 4,
+    "num_experts_per_tok": 2,
+    "index_n_heads": 2,
+    "index_head_dim": 8,
+    "index_topk": 2,
+    "engram_layer_ids": [],
+    "engram_num_embeddings": [],
+    "num_nextn_predict_layers": 0,
+    "dspark_block_size": 0,
+    "dspark_noise_token_id": 0,
+    "dtype": "float32",
     **SCHEDULE,
-)
+}
 
-TINY_ATTENTION = dict(
-    num_attention_heads=2,
-    head_dim=8,
-    qk_rope_head_dim=4,
-    q_lora_rank=8,
-    o_lora_rank=8,
-    o_groups=1,
-    sliding_window=128,
-    rms_norm_eps=1e-20,
-    rope_theta=10000.0,
-    rope_scaling=DEFAULT_ROPE_SCALING,
-    compress_rope_theta=160000.0,
-    index_n_heads=2,
-    index_head_dim=8,
-    index_topk=2,
+TINY_ATTENTION = {
+    "num_attention_heads": 2,
+    "head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "q_lora_rank": 8,
+    "o_lora_rank": 8,
+    "o_groups": 1,
+    "sliding_window": 128,
+    "rms_norm_eps": 1e-20,
+    "rope_theta": 10000.0,
+    "rope_scaling": DEFAULT_ROPE_SCALING,
+    "compress_rope_theta": 160000.0,
+    "index_n_heads": 2,
+    "index_head_dim": 8,
+    "index_topk": 2,
     **SCHEDULE,
-)
+}
 
 
 @pytest.fixture(scope="module")
@@ -464,22 +464,22 @@ def build_reference_model(reference, backend, text, tokenizer=None):
 
 
 def tiny_xtuner_config(**overrides):
-    values = dict(
-        vocab_size=64,
-        max_position_embeddings=64,
-        pad_token_id=2,
-        eos_token_id=1,
-        num_hidden_layers=6,
-        hidden_size=16,
-        intermediate_size=16,
-        moe_intermediate_size=16,
-        rms_norm_eps=1e-20,
-        attention=CSA2Config(**TINY_ATTENTION),
-        n_routed_experts=4,
-        n_shared_experts=1,
-        num_experts_per_tok=2,
-        engram=None,
-    )
+    values = {
+        "vocab_size": 64,
+        "max_position_embeddings": 64,
+        "pad_token_id": 2,
+        "eos_token_id": 1,
+        "num_hidden_layers": 6,
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "moe_intermediate_size": 16,
+        "rms_norm_eps": 1e-20,
+        "attention": CSA2Config(**TINY_ATTENTION),
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "engram": None,
+    }
     values.update(overrides)
     return DeepseekV41Config(**values)
 
@@ -512,17 +512,17 @@ def reference_logits(reference_model, ctx):
 
 
 # One Engram block on a nine-token vocabulary.
-ENGRAM_TEXT = dict(
-    vocab_size=9,
-    engram_layer_ids=[1],
-    engram_num_embeddings=[113],
-    engram_max_ngram_size=4,
-    engram_vocab_size=11,
-    engram_n_heads=2,
-    engram_head_dim=4,
-    engram_pad_token_id=2,
-    engram_compressed_vocab_size=6,
-)
+ENGRAM_TEXT = {
+    "vocab_size": 9,
+    "engram_layer_ids": [1],
+    "engram_num_embeddings": [113],
+    "engram_max_ngram_size": 4,
+    "engram_vocab_size": 11,
+    "engram_n_heads": 2,
+    "engram_head_dim": 4,
+    "engram_pad_token_id": 2,
+    "engram_compressed_vocab_size": 6,
+}
 
 
 def pair(reference, backend, with_engram, seed):
@@ -531,9 +531,9 @@ def pair(reference, backend, with_engram, seed):
     text_overrides, xtuner_overrides = {}, {}
     if with_engram:
         text_overrides = dict(ENGRAM_TEXT)
-        xtuner_overrides = dict(
-            vocab_size=9,
-            engram=EngramConfig(
+        xtuner_overrides = {
+            "vocab_size": 9,
+            "engram": EngramConfig(
                 layer_ids=[1],
                 num_embeddings=[113],
                 max_ngram_size=4,
@@ -544,7 +544,7 @@ def pair(reference, backend, with_engram, seed):
                 compressed_vocab_size=6,
                 token_map=list(compressed_token_map(tokenizer)[0]),
             ),
-        )
+        }
     torch.manual_seed(seed)
     theirs = build_reference_model(reference, backend, text_config(reference, **text_overrides), tokenizer=tokenizer)
     mine = build_xtuner(tiny_xtuner_config(**xtuner_overrides))
@@ -573,8 +573,8 @@ def check_gradients(mine, theirs, label):
     reference trains it. The two differ only where a pad token is part of the real text, as happens with
     the small random vocabularies here.
     """
-    theirs_gradients = dict(
-        theirs.state_dict_adapter.to_hf({name: p.grad for name, p in theirs.named_parameters() if p.grad is not None})
+    theirs_gradients = theirs.state_dict_adapter.to_hf(
+        {name: p.grad for name, p in theirs.named_parameters() if p.grad is not None}
     )
     mine_gradients = released_gradients(mine)
     assert set(mine_gradients) == set(theirs_gradients), (
