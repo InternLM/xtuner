@@ -41,28 +41,28 @@ from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 
 
-TINY_ATTENTION = dict(
-    num_attention_heads=2,
-    head_dim=8,
-    qk_rope_head_dim=4,
-    q_lora_rank=8,
-    o_lora_rank=8,
-    o_groups=1,
-    sliding_window=128,
-    rms_norm_eps=1e-20,
-    rope_theta=10000.0,
-    rope_scaling=DEFAULT_ROPE_SCALING,
-    compress_ratios=[0, 0, 2, 2, 1, 1],
-    compress_rope_theta=160000.0,
-    kv_source_layer_ids=[2, 4],
-    index_source_layer_ids=[2, 4, 5],
-    index_n_heads=2,
-    index_head_dim=8,
-    index_topk=2,
-    candidate_source_layer_id=4,
-    candidate_topk_blocks=2,
-    candidate_block_size=2,
-)
+TINY_ATTENTION = {
+    "num_attention_heads": 2,
+    "head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "q_lora_rank": 8,
+    "o_lora_rank": 8,
+    "o_groups": 1,
+    "sliding_window": 128,
+    "rms_norm_eps": 1e-20,
+    "rope_theta": 10000.0,
+    "rope_scaling": DEFAULT_ROPE_SCALING,
+    "compress_ratios": [0, 0, 2, 2, 1, 1],
+    "compress_rope_theta": 160000.0,
+    "kv_source_layer_ids": [2, 4],
+    "index_source_layer_ids": [2, 4, 5],
+    "index_n_heads": 2,
+    "index_head_dim": 8,
+    "index_topk": 2,
+    "candidate_source_layer_id": 4,
+    "candidate_topk_blocks": 2,
+    "candidate_block_size": 2,
+}
 
 TINY_TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "é": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
 
@@ -70,22 +70,22 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the MoE to
 
 
 def tiny_config(**overrides):
-    values = dict(
-        vocab_size=64,
-        max_position_embeddings=64,
-        pad_token_id=2,
-        eos_token_id=1,
-        num_hidden_layers=6,
-        hidden_size=16,
-        intermediate_size=16,
-        moe_intermediate_size=16,
-        rms_norm_eps=1e-20,
-        attention=CSA2Config(**TINY_ATTENTION),
-        n_routed_experts=4,
-        n_shared_experts=1,
-        num_experts_per_tok=2,
-        engram=None,  # the Flash default needs the checkpoint tokenizer; tests opt in explicitly
-    )
+    values = {
+        "vocab_size": 64,
+        "max_position_embeddings": 64,
+        "pad_token_id": 2,
+        "eos_token_id": 1,
+        "num_hidden_layers": 6,
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "moe_intermediate_size": 16,
+        "rms_norm_eps": 1e-20,
+        "attention": CSA2Config(**TINY_ATTENTION),
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "engram": None,  # the Flash default needs the checkpoint tokenizer; tests opt in explicitly
+    }
     values.update(overrides)
     return DeepseekV41Config(**values)
 
@@ -523,7 +523,6 @@ def test_padding_tokens_do_not_change_the_real_tokens():
         changed[:real] |= (chosen[0].sort(-1).values != before[0, :real].sort(-1).values).any(-1)
     # A token also depends on the tokens before it, so a changed selection reaches every later token.
     affected = changed.cumsum(0) > 0
-    print(f"padding: {int(changed.sum())} of {real} real tokens select a different key in some layer")
     torch.testing.assert_close(free[0, ~affected], full[0, ~affected], rtol=0, atol=0)
 
 
@@ -679,13 +678,13 @@ def test_muon_can_take_automodels_conventions():
     # its alignment with AutoModel compared: every fused projection whole, one matrix per expert for
     # the fused gate and up, every group clipped, and no decay on the embedding and the head.
     model = build(tiny_config(vocab_size=9, engram=tiny_engram_config()))
-    conventions = dict(
-        split_fused_projections=False,
-        moe_gate_up_joint=True,
-        embed_weight_decay=0.0,
-        lm_head_weight_decay=0.0,
-        clip_grad_mode="all",
-    )
+    conventions = {
+        "split_fused_projections": False,
+        "moe_gate_up_joint": True,
+        "embed_weight_decay": 0.0,
+        "lm_head_weight_decay": 0.0,
+        "clip_grad_mode": "all",
+    }
     with patch("xtuner.v1.config.optim.Muon") as muon_cls, patch("xtuner.v1.config.optim.dist"):
         MuonConfig(**conventions).build(model)
     groups = {id(p): group for group in muon_cls.call_args.args[0] for p in group["params"]}
@@ -1027,5 +1026,4 @@ def test_save_and_reload_round_trip_within_the_saved_dtype(tmp_path):
             # A tensor that is not stored in FP32 comes back rounded to BF16.
             assert torch.equal(tensor.to(torch.bfloat16), other), name
             rounded += 1
-    print(f"round trip: {exact} tensors exact, {rounded} rounded to BF16")
     assert rounded + exact == len(model.state_dict()) and exact > 0
