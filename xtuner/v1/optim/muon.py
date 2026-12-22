@@ -486,8 +486,12 @@ class Muon(Optimizer):
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
         self._swap_optimizer = swap_optimizer
-        if swap_optimizer_bytes is not None and (not swap_optimizer or swap_optimizer_bytes < 0):
-            raise ValueError(f"Invalid swap_optimizer_bytes: {swap_optimizer_bytes}; it needs swap_optimizer=True")
+        # A budget of zero would swap nothing and still synchronize the device after every step.
+        if swap_optimizer_bytes is not None and (not swap_optimizer or swap_optimizer_bytes <= 0):
+            raise ValueError(
+                f"Invalid swap_optimizer_bytes: {swap_optimizer_bytes}; "
+                "it needs swap_optimizer=True and a positive budget"
+            )
         # None swaps every parameter's state; otherwise only the largest ones, until their state fills the budget.
         self._host_state_params: set[Tensor] | None = None
         if swap_optimizer and swap_optimizer_bytes is not None:

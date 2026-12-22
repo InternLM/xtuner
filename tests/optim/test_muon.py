@@ -457,6 +457,16 @@ def test_muon_remainder_strategy_validation():
         Muon([param], remainder_strategy="invalid")  # type: ignore[arg-type]
 
 
+def test_muon_swap_budget_validation():
+    # 换出预算要配着 swap_optimizer 一起给，而且得是正数：预算为 0 什么都不换、原来却不报错。
+    param = nn.Parameter(torch.empty(2, 2))
+
+    for swap, swap_bytes in ((False, 1024), (True, 0), (True, -1)):
+        with pytest.raises(ValueError, match="Invalid swap_optimizer_bytes"):
+            Muon([param], swap_optimizer=swap, swap_optimizer_bytes=swap_bytes)
+    Muon([param], swap_optimizer=True, swap_optimizer_bytes=1024)
+
+
 def test_muon_remainder_strategy_defaults_to_pad_all2all():
     param = nn.Parameter(torch.empty(2, 2))
 
