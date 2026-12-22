@@ -29,7 +29,9 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
         rope_theta (float): Base of the 2D rotary embedding.
         rms_norm_eps (float): Epsilon of the RMSNorms.
         attn_impl (str): Attention implementation of the blocks.
-        fully_shard (bool): Shard the tower with FSDP in ``fully_shard``.
+        fully_shard (bool): Shard the tower with FSDP in ``fully_shard``. Off, the FSDP unit of a
+            parent model that shards itself takes the tower's parameters over and casts them to the
+            compute dtype; the tower's RMSNorms are declared fp32 and refuse to run in training then.
     """
 
     model_config = ConfigDict(title="DeepSeek-V4.1 vision config for xtuner", extra="forbid")
@@ -39,7 +41,7 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
     num_attention_heads: int = Field(default=16, gt=0)
     intermediate_size: int = Field(default=2816, gt=0)
     patch_size: int = Field(default=14, gt=0)
-    rope_theta: float = 10000.0
+    rope_theta: float = Field(default=10000.0, gt=0)
     rms_norm_eps: float = 1e-6
     attn_impl: Literal["flash_attention", "flex_attention", "eager_attention"] = "flash_attention"
     fully_shard: bool = True
