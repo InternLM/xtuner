@@ -51,8 +51,11 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
     @with_proxy_attention_flops
     def __call__(self, item: dict | list, **kwargs) -> DataItem | CacheItem:
         tools = None
-        if isinstance(item, dict) and "tools" in item:
-            tools = item["tools"]
+        v41_effort = None
+        if isinstance(item, dict):
+            tools = item.get("tools")
+            # The DeepSeek-V4.1 corpus carries the numeric reasoning budget per row.
+            v41_effort = (item.get("metadata") or {}).get("reasoning_effort")
         if isinstance(item, dict) and "messages" in item:
             item = item["messages"]
         if isinstance(item, dict) and "dialogs" in item:
@@ -62,6 +65,7 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         if not item:
             return CacheItem(num_tokens=0)
 
+        v41_kwargs = {}
         if self.chat_template_name == "qwen3.5-vl":
             messages = Qwen35ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "glm5.2":
@@ -70,9 +74,14 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             messages = Glm53ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "deepseek-v4.1":
             messages = DeepseekV41ChatMessages(messages=item, tools=tools)
+            # Thinking mode whenever an assistant reasoned; the effort line renders in it only.
+            v41_kwargs = {
+                "enable_thinking": any(m.get("reasoning_content") for m in item),
+                "reasoning_effort": v41_effort,
+            }
         else:
             messages = ChatMessages(messages=item, tools=tools)
-        tokenized = messages.tokenize(self.tokenizer, self.chat_template)
+        tokenized = messages.tokenize(self.tokenizer, self.chat_template, **v41_kwargs)
 
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
