@@ -41,7 +41,7 @@ class _GatherImages(torch.autograd.Function):
     every image it got what its own loss contributed to the tokens of every image. Summed over
     the ranks, both are the gradient of the vision side, in another order.
 
-    Not ``_GatherStretches`` of the text backbone, which gathers the same way but pads to the
+    Not ``all_gather_stretch`` of the text backbone, which gathers the same way but pads to the
     capacity inside and reduce-scatters in the dtype of the gradient.
     """
 
