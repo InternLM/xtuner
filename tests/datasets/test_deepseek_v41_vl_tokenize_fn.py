@@ -643,7 +643,6 @@ class TestAgainstTheOfficialInferenceCode:
             torch.cat([image.patches for image in image_inputs]),
             [[image.n_vit_h, image.n_vit_w] for image in image_inputs],
         )
-        print(f"{name}: {len(tokens)} tokens, {len(image_inputs)} images")
 
 
 class TestAgainstTheAutoModelRecipes:
