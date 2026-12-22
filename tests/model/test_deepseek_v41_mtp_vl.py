@@ -170,6 +170,8 @@ class TestDSparkVisionLanguage:
         }
         if node_rank:
             env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", REFERENCE_NUMERICS="1", MTP_ANCHOR_SEED="9")
+            if vl:
+                env.update(VL_MIN_PIXELS="7056", VL_MAX_PIXELS="262144", VL_MAX_IMAGE_TOKENS="128", CACHE_TAG="custom")
         proc = subprocess.run(
             ["bash", str(script)], cwd=tmp_path, env=env, check=True, timeout=15, capture_output=True, text=True
         )
@@ -199,7 +201,15 @@ class TestDSparkVisionLanguage:
         assert trainer.fsdp_cfg.reduce_dtype == torch.float32 and trainer.fsdp_cfg.fp32_lm_head
         assert trainer.optim_cfg.weight_decay == 0.01 and trainer.optim_cfg.swap_optimizer_bytes == 6 * 2**30
         assert trainer.dataloader_cfg.pack_max_length == (16384 if vl else 4096)
-        assert trainer.dataloader_cfg.dataset_config_list[0]["dataset"].anno_path == data
+        entry = trainer.dataloader_cfg.dataset_config_list[0]
+        assert entry["dataset"].anno_path == data
         if vl:
+            # 默认按像素限制单图面积，显式的像素和视觉 token 预算应分别传到分词配置。
+            tokenize = entry["tokenize_fn"]
+            assert tokenize.max_length == 16384 and tokenize.literal_special_tokens
+            assert tokenize.max_pixels == (262144 if node_rank else 1048576)
+            assert tokenize.min_pixels == (7056 if node_rank else None)
+            assert tokenize.max_image_tokens == (128 if node_rank else None)
+            assert entry["dataset"].cache_tag == ("custom" if node_rank else "deepseek_v41_vl_16384")
             assert trainer.model_cfg.freeze_vision and trainer.model_cfg.freeze_projector
             assert trainer.model_cfg.vision_config.attn_impl == ("sdpa" if node_rank else "flash_attention")

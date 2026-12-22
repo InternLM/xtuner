@@ -28,10 +28,12 @@ dataset replaces it with a fake sample and logs a warning. Paths are relative to
 A JSONL row with ``reasoning_effort="none"`` selects plain chat. Rows that also request thinking
 or supply reasoning content are rejected to keep that supervision from being silently discarded.
 
-The checkpoint supplies the default image sizes. ``VL_MIN_PIXELS`` sets the upscaling target and
-``VL_MAX_PIXELS`` limits the area after patch padding. ``VL_MAX_IMAGE_TOKENS`` limits one image's
-language sequence, including its two delimiters and one newline per row. Both ceilings take
-precedence over upscaling. The cache and the runtime use the same resize plan.
+The tiny launcher sets ``VL_MAX_PIXELS=1048576`` per image, including patch padding. When this
+variable is unset, the config uses the checkpoint's native sizing. ``VL_MIN_PIXELS`` sets the
+upscaling target. ``VL_MAX_IMAGE_TOKENS`` separately limits the image span in the language
+sequence, including two delimiters and one newline per row. Both ceilings take precedence
+over upscaling. Cache and runtime share the same resize plan. Changing either budget changes
+the tokenizer hash even when reusing a ``CACHE_TAG``.
 
 A tool can also return images. Supply one reply per call with ``tool_call_id`` or group several
 results in one tool message as ``[{"id": "...", "output": [...]}]``. Text and images are paired
@@ -177,7 +179,7 @@ dataset_config = [
             media_root=VL_MEDIA_ROOT,
             sample_ratio=float(os.environ.get("DATASET_SAMPLE_RATIO", "1.0")),
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
-            cache_tag=f"deepseek_v41_vl_{sample_max_length}",
+            cache_tag=os.environ.get("CACHE_TAG", f"deepseek_v41_vl_{sample_max_length}"),
         ),
         "tokenize_fn": DeepseekV41VLTokenizeFnConfig(
             model_path=DEEPSEEK_V41_MODEL_PATH,
