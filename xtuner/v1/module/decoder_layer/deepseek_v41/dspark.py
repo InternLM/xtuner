@@ -86,6 +86,17 @@ class DeepseekV41MTPConfig(BaseModel):
     loss_decay_gamma: float | None = None
     probability_chunk_tokens: int = Field(default=128, gt=0)
     anchor_seed: int | None = None
+    anchor_mode: Literal["fixed", "dynamic"] = "fixed"
+
+    def anchor_generator(self, device: torch.device, global_row_index: int | None) -> torch.Generator | None:
+        """Recreate the random stream for a packed training row."""
+        seed = self.anchor_seed
+        if self.anchor_mode == "dynamic":
+            if seed is None or global_row_index is None or global_row_index < 0:
+                raise ValueError("Dynamic DSpark sampling requires anchor_seed and a non-negative global_row_index")
+            seed = (seed + global_row_index) % (1 << 64)
+        # 保留未指定种子时使用 PyTorch 全局随机流的行为。
+        return None if seed is None else torch.Generator(device=device).manual_seed(seed)
 
     def validate_for_backbone(
         self,
@@ -1243,17 +1254,13 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
             if text_positions is not None:
                 block_keep_mask = block_keep_mask & text_positions.gather(1, anchor_positions)
         else:
-            generator: torch.Generator | None = None
-            if dspark.anchor_seed is not None:
-                generator = torch.Generator(device=input_ids.device)
-                generator.manual_seed(int(dspark.anchor_seed))
             anchor_positions, block_keep_mask = sample_anchor_positions(
                 seq_len=seq_len,
                 loss_mask=token_loss_mask,
                 num_anchors=dspark.num_anchors,
                 device=input_ids.device,
                 doc_remaining=doc_remaining,
-                generator=generator,
+                generator=dspark.anchor_generator(input_ids.device, data.get("global_row_index")),
             )
             if sp_mesh is not None and sp_mesh.size() > 1 and dist.is_initialized():
                 sp_group = sp_mesh.get_group()

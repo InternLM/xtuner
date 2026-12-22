@@ -833,6 +833,7 @@ class DeepseekV41(MoE):
         doc_remaining: torch.Tensor | None = None,
         anchor_positions: torch.Tensor | None = None,
         block_keep_mask: torch.Tensor | None = None,
+        global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
         """Standalone DSpark forward aligned with AutoModel's
         ``DeepseekV41DSparkModel.forward``."""
@@ -844,17 +845,13 @@ class DeepseekV41(MoE):
             raise ValueError("target_hidden_states must match input_ids [batch, sequence]")
         packed = seq_lens is not None
         if anchor_positions is None:
-            generator: torch.Generator | None = None
-            if dspark.anchor_seed is not None:
-                generator = torch.Generator(device=input_ids.device)
-                generator.manual_seed(int(dspark.anchor_seed))
             anchor_positions, block_keep_mask = sample_anchor_positions(
                 seq_len=sequence,
                 loss_mask=loss_mask,
                 num_anchors=dspark.num_anchors,
                 device=input_ids.device,
                 doc_remaining=doc_remaining if packed else None,
-                generator=generator,
+                generator=dspark.anchor_generator(input_ids.device, global_row_index),
             )
         elif block_keep_mask is None:
             block_keep_mask = torch.ones_like(anchor_positions, dtype=torch.bool)
