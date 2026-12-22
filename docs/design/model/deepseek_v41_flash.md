@@ -991,40 +991,39 @@ allocator's account was not located.
 
 ## 8. Commit plan (stacked)
 
-The integration is four stacked PRs on `main`; each one is checked on its own
-(pydantic check, its tests) before the next:
+The integration is nine stacked PRs on `main`, #2467 to #2475; each one is
+checked on its own (pydantic check, its tests) before the next:
 
-1. **Shared building blocks** (`pr_dsv41_01_shared`): the cache quantization,
-   the weight dequantization, the FP32 clamped SwiGLU with the routing weight
-   and the FP32 unpermute-sum; the attention sink on the `flash_mla_cudnn`
-   backend; `sqrtsoftplus` scoring and the routing weight carried into the
-   experts' activation, with the dispatchers and `_routed_experts`; the Muon
-   declarations (`get_muon_excluded_params`, `moe_gate_up_joint`,
-   `split_fused_projections`); the review fixes and the formatting of the
-   test files.
-2. **Muon memory** (`pr_dsv41_02_muon_memory`): the AdamW step's intermediates
-   released early and Newton-Schulz's buffers in place; `swap_optimizer_bytes`.
-3. **The model** (`pr_dsv41_03_model`): the CSA² attention modules; the
-   single-pass mHC and Engram; the text backbone; the parity tests against
+1. **Operations and router** (#2467): the cache quantization, the weight
+   dequantization, the FP32 clamped SwiGLU with the routing weight and the
+   FP32 unpermute-sum; the attention sink on the `flash_mla_cudnn` backend;
+   `sqrtsoftplus` scoring and the routing weight carried into the experts'
+   activation, with the dispatchers and `_routed_experts`.
+2. **Muon** (#2468): non-matrix parameters kept out of Muon, gate and up as
+   one matrix, fused projections whole (`get_muon_excluded_params`,
+   `moe_gate_up_joint`, `split_fused_projections`); the AdamW step's
+   intermediates released early and Newton-Schulz's buffers in place;
+   `swap_optimizer_bytes`.
+3. **The CSA² attention modules** (#2469).
+4. **The single-pass mHC and Engram modules** (#2470).
+5. **The text backbone** (#2471): the model; the parity tests against
    AutoModel and the released weights; the chat template; the SFT example, the
-   smoke test and this note; the single-node example on the first four
-   layers; then the review fixes: configuration validation, the strict-loading
-   tests without the reference, the block size of the FP32 projections, the
-   CPU stand-in on the production expert path, the docstrings.
-4. **Sequence parallelism** (`pr_dsv41_04_sequence_parallel`): local queries
-   with gathered K/V under `SP_SIZE`, the 8-GPU parity test.
-
-The vision side continues the stack on top of the fourth, in five more layers
-(§9): 5. the data, 6. the vision tower and the aligner, 7. images in the
-backbone, 8. the documentation and the examples, 9. the images of a row
-shared over the sequence-parallel ranks.
+   single-node example on the first four layers and this note.
+6. **Sequence parallelism** (#2472): local queries with gathered K/V under
+   `SP_SIZE`, the 8-GPU parity test.
+7. **The vision-language data** (#2473): the image blocks of the chat
+   template, the tokenize function and the collator.
+8. **The vision tower and the aligner** (#2474).
+9. **The vision-language model** (#2475): images in the backbone, the
+   documentation and the examples, and the images of a row shared over the
+   sequence-parallel ranks (§9).
 
 ## 9. Vision: images in the backbone
 
 Sections 1 to 8 are the text backbone alone. This section is what came after,
-in four more layers of the stack: the data (5), the vision tower and the
-aligner (6), the model that reads images (7), and the documentation and the
-examples (8). Status (2026-12-13): checked on the CPU, in FP32, on small
+in the last three layers of the stack: the data (7), the vision tower and the
+aligner (8), and the model that reads images, with the documentation and the
+examples (9). Status (2026-12-15): checked on the CPU, in FP32, on small
 configurations, against the released `inference` code and against AutoModel,
 and on one node of eight H200: on the small configurations, and on the
 released weights of the first four layers with their vision side, over twenty
@@ -1098,13 +1097,12 @@ declares one block per projection and `w1` one per gate and up
 
 The blocks compile by default
 (`DEEPSEEK_V41_VISION_COMPILE_CFG`, `fullgraph=False`), as the blocks of the
-GLM-5.3 tower do, when a model is built outside the trainer or with
-`FSDPConfig.torch_compile` true: with it false the trainer sets the compile
-configuration of the whole model to false, the tower included. A compiled block
-rounds differently from the eager one, on the CPU, which matters to the tests
-(§9.5), and on the GPUs (§9.5). The example configuration leaves them eager.
-`init_weights` reads the names of the blocks that `fully_shard` wrapped for
-their recomputation through the name of the wrapper.
+GLM-5.3 tower do, when a model is built outside the trainer. The
+vision-language example sets `compile_cfg` of the model to false, the blocks of
+the text backbone and of the tower included; `FSDPConfig.torch_compile` is on
+its way out. A compiled block rounds differently from the eager one, on the
+CPU, which matters to the tests (§9.5), and on the GPUs (§9.5). The example
+configuration leaves them eager.
 
 The weights of the RMSNorms are fp32 parameters (`fp32_param_names`): under
 bfloat16 mixed precision the forward reads the float32 master instead of its
@@ -1212,10 +1210,11 @@ and the difference over the floor below it. The two vision sides give the same
 features bit for bit on these rows.
 
 A row without images gives the logits of the text-only backbone bit for bit,
-with the same weights. Two and four interpreters over gloo gave the loss, the
-logits and the gradients of the whole row with its images, within the limits of
-§3.13, with every rank encoding every image (2026-12-12, before the sharing of
-§9.4 existed).
+with the same weights. Two and four interpreters over gloo give the loss, the
+logits and the gradients of the whole row from its stretches, within the limits
+of §3.13, both with the images shared over the ranks (§9.4) and with every rank
+encoding every image; the test runs the two side by side and tells them apart by
+the patches the tower reads, since their numbers are the same.
 
 **A pitfall.** `e_score_correction_bias_vl` is a buffer that comes from the
 checkpoint, and `MoE.init_weights` zeroed the bias of the text only. From
@@ -1388,11 +1387,12 @@ of its row, and 13 % of the heaviest row's.
   the aligner (`multi_modal_projector.w1.weight`, 0.99985). The loss and the
   logits of that row passed. A float32 gradient reduction changed neither. The
   mechanism is not located.
-- Saving the vision-language model in HuggingFace format on the node: the save
-  of the text backbone ran out of memory there, asking for one buffer of 183
-  GiB. Which tensors it gathers that way was not looked into; the example saves
-  nothing unless an interval is asked for, and refuses one for the training
-  state alone.
+- Saving the vision-language model in HuggingFace format on the node: before
+  the export of split tables was refused, the save of the text backbone ran out
+  of memory there, asking for one buffer of 183 GiB, a whole Engram table in
+  BF16. The export in the released format is refused while the tables are split
+  by rows, synchronous or not (§3.11); the example refuses `HF_INTERVAL` and
+  saves the training state on its own when an interval is asked for.
 - The vision side against AutoModel on GPUs.
 - The gradient norm spikes in one update of some runs (§9.5), and it is not
   located: the trainer logs the norm of the whole gradient only. On
