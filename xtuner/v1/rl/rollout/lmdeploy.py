@@ -15,6 +15,7 @@ from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
 from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
+from .utils import fetch_lmdeploy_routes
 from .worker import RolloutConfig, RolloutWorker
 
 
@@ -33,10 +34,6 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
             return "auto_map" in json.load(f)
     except (OSError, ValueError):
         return False
-
-
-SHARED_STORE = "shared_store"
-SHARED_STORE_NAMESPACE = "lmdeploy"
 
 
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
@@ -129,7 +126,7 @@ class LMDeployWorker(RolloutWorker):
         self.api_keys = self.config.api_key
         self.model_name = self.config.model_name
         self.enable_return_routed_experts = self.config.enable_return_routed_experts
-        self.lmdeploy_actor = None
+        self._lmdeploy_actor = None
 
     @classmethod
     def build_rollout_topology(
@@ -395,11 +392,7 @@ class LMDeployWorker(RolloutWorker):
 
     async def _decode_routed_experts(self, routed_experts: Any) -> Any:
         if isinstance(routed_experts, str):
-            if self.lmdeploy_actor is None:
-                self.lmdeploy_actor = ray.get_actor(SHARED_STORE, namespace=SHARED_STORE_NAMESPACE)
-            assert self.lmdeploy_actor is not None, "LMDeploy actor should be available in the shared store."
-            routed_experts_data = await self.lmdeploy_actor.get.remote(routed_experts)
-            return ray.put(np.asarray(routed_experts_data))
+            return await fetch_lmdeploy_routes(self, routed_experts)
         return np.asarray(routed_experts)
 
     def _transform_rollout_config_to_server_configs(self) -> Namespace:

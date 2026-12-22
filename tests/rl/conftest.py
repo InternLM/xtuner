@@ -16,6 +16,9 @@ from pydantic import BaseModel, ConfigDict
 
 
 _RL_TEST_DIR = Path(__file__).resolve().parent
+# The in-tree mini_agent plugin is not installed by pip install -e .[all].
+sys.path.insert(0, str(_RL_TEST_DIR.parents[1] / "plugins"))
+
 _LIGHTWEIGHT_TEST_FILES = {
     "test_cpu_pg.py",
     "test_colocate_keepalive.py",

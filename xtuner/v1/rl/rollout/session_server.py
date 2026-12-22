@@ -60,7 +60,7 @@ from .trace_store import (
     get_store,
     slice_delta_after_prefix,
 )
-from .utils import routed_expert_row_count
+from .utils import fetch_lmdeploy_routes, routed_expert_row_count
 
 
 FMT_OPENAI = "openai"
@@ -1834,11 +1834,7 @@ class SessionServer:
 
     async def _decode_routed_experts(self, routed_experts: Any) -> np.ndarray:
         if isinstance(routed_experts, str):
-            if self._lmdeploy_actor is None:
-                self._lmdeploy_actor = ray.get_actor("shared_store", namespace="lmdeploy")
-            assert self._lmdeploy_actor is not None, "LMDeploy actor should be available in the shared store."
-            routed_experts_data = await self._lmdeploy_actor.get.remote(routed_experts)
-            return np.asarray(routed_experts_data)
+            return await fetch_lmdeploy_routes(self, routed_experts)
         return np.asarray(routed_experts)
 
     def _build_data_cleaner(
