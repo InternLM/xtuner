@@ -536,7 +536,12 @@ def render_deepseek_v41_chat(
                 head.append(Piece(_render_tool_calls(message["tool_calls"]), supervised, False))
             head.append(Piece(EOS, supervised, True))
         pieces += head
-    if add_generation_prompt:
+    # The official encoder closes every user turn with the assistant generation header, a final
+    # one included: an episode that ends on a tool result still ends in <｜Assistant｜><think>.
+    ends_on_user_turn = bool(messages) and (
+        messages[-1].get("role") == "user" or (messages[-1].get("role") == "system" and len(messages) > 1)
+    )
+    if add_generation_prompt or ends_on_user_turn:
         pieces += [Piece(ASSISTANT_TOKEN, False, True)]
         pieces.append(Piece(THINK_START if enable_thinking and not drop_thinking else THINK_END, False, True))
     return pieces
