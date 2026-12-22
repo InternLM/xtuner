@@ -5,9 +5,13 @@ activation; the experts' outputs come back and are added in float32.
 
 - ``test_all2all_applies_the_weights_to_the_right_rows``：两张卡、专家并行，每个 token 的结果等于它的四个专家各自乘上权重后的和。
 - ``test_naive_without_expert_parallelism``：不切分专家时同样。
+- ``test_async_op_is_refused``：异步派发不带路由权重。
 
 - ``test_routing_weights_by_row_follows_permutes_order``：helper 给每一行的权重和逆映射，顺序和 ``permute`` 一致。
+- ``test_build_dispatcher_refuses_deepep``：DeepEP 派发器不支持这个开关，建的时候就说。
+- ``test_build_dispatcher_refuses_expert_tensor_parallelism``：专家张量并行也不支持。
 - ``test_the_layer_refuses_the_routing_weight_in_an_activation_that_cannot_take_it``：层在构造时检查这个配对。
+- ``test_the_layer_refuses_a_list_of_hidden_states``：多微批的路径不带路由权重。
 """
 
 import os
@@ -19,6 +23,7 @@ import torch.distributed as dist
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.module.attention.mha import MHAConfig
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEDecoderLayer
+from xtuner.v1.module.dispatcher import build_dispatcher
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
@@ -93,13 +98,22 @@ class TestRouterWeightInActivation(DeterministicDDPTestCase):
         out = _run(dispatcher, hidden_states, topk_ids, topk_weights, weights_in_activation=True)
         torch.testing.assert_close(out.float(), _reference(hidden_states, topk_weights).float(), rtol=2**-8, atol=0)
 
+    def test_async_op_is_refused(self):
+        """The asynchronous dispatch does not carry the routing weights."""
+        self.create_pg("cuda")
+        dispatcher = TorchAll2AllDispatcher(
+            n_routed_experts=EXPERTS, process_group=dist.group.WORLD, router_weight_in_activation=True
+        )
+        with pytest.raises(NotImplementedError, match="not implemented with async_op"):
+            dispatcher.dispatch(pre_dispatched={}, topk_weights=torch.zeros(1), async_op=True)
+
 
 def test_routing_weights_by_row_follows_permutes_order():
     """The weight of every row ``permute`` produces, in its order: experts
     ascending, and within an expert the (token, slot) pairs in the order of the
     flat slot index, token first."""
     torch.manual_seed(23)
-    tokens, topk, experts = 37, 4, 8
+    tokens, topk, experts = TOKENS, TOPK, EXPERTS
     topk_ids = torch.randint(0, experts, (tokens, topk), dtype=torch.int32)
     topk_weights = torch.softmax(torch.randn(tokens, topk), dim=-1)
     weights, row_of_slot = routing_weights_by_row(topk_ids, topk_weights)
@@ -115,25 +129,25 @@ def test_routing_weights_by_row_follows_permutes_order():
 
 
 def _layer_kwargs(act_type):
-    return dict(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=64,
-        hidden_act="silu",
-        num_experts_per_tok=2,
-        n_routed_experts=4,
-        n_shared_experts=1,
-        attention_config=MHAConfig(num_attention_heads=4, num_key_value_heads=4, head_dim=16),
-        router_config=NoAuxRouterConfig(
+    return {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 64,
+        "hidden_act": "silu",
+        "num_experts_per_tok": 2,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "attention_config": MHAConfig(num_attention_heads=4, num_key_value_heads=4, head_dim=16),
+        "router_config": NoAuxRouterConfig(
             n_group=1, topk_group=1, scoring_func="sigmoid", router_scaling_factor=1.0, norm_topk_prob=True
         ),
-        moe_act_fn_cfg=MoEActFnConfig(
+        "moe_act_fn_cfg": MoEActFnConfig(
             act_type=act_type, **({"clip_limit": 7.0} if act_type.startswith("clamped") else {})
         ),
-        dispatcher=None,
-        ep_mesh=None,
-        layer_idx=0,
-    )
+        "dispatcher": None,
+        "ep_mesh": None,
+        "layer_idx": 0,
+    }
 
 
 def test_the_layer_refuses_the_routing_weight_in_an_activation_that_cannot_take_it():
@@ -146,3 +160,32 @@ def test_the_layer_refuses_the_routing_weight_in_an_activation_that_cannot_take_
         layer = MoEDecoderLayer(**_layer_kwargs("clamped_swiglu_fp32"), router_weight_in_activation=True)
         assert layer.router_weight_in_activation
         MoEDecoderLayer(**_layer_kwargs("swiglu"))
+
+
+def test_build_dispatcher_refuses_deepep():
+    """Only the all2all dispatcher, and the naive one without expert parallelism, carries the
+    routing weights; the builder says so before it builds anything."""
+    with pytest.raises(NotImplementedError, match="needs the all2all dispatcher"):
+        build_dispatcher("deepep", n_routed_experts=EXPERTS, router_weight_in_activation=True)
+
+
+class _TwoRanks:
+    """替身：两个 rank 的进程组，建派发器时只问它的大小。"""
+
+    def size(self):
+        return 2
+
+
+def test_build_dispatcher_refuses_expert_tensor_parallelism():
+    # 带路由权重时专家的张量也不并行：建派发器时就报错。
+    with pytest.raises(NotImplementedError, match="expert tensor parallelism"):
+        build_dispatcher(None, n_routed_experts=EXPERTS, tp_group=_TwoRanks(), router_weight_in_activation=True)
+
+
+def test_the_layer_refuses_a_list_of_hidden_states():
+    """Several micro-batches in one call go through the asynchronous dispatch."""
+    with torch.device("meta"):
+        layer = MoEDecoderLayer(**_layer_kwargs("clamped_swiglu_fp32"), router_weight_in_activation=True)
+    hidden = [torch.zeros(2, 64, device="meta")]
+    with pytest.raises(NotImplementedError, match="not implemented for a list of hidden states"):
+        layer(hidden_states=hidden, seq_ctx=[None], position_embeddings=[None])

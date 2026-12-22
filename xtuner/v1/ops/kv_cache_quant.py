@@ -1,12 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Straight-through quantize/dequantize of the DeepSeek-V4.1 KV and indexer
-caches.
+"""Modified from NVIDIA NeMo AutoModel ``deepseek_v41/quantization.py``,
+Apache-2.0.
 
-The released DeepSeek-V4.1-Flash keeps quantize/dequantize boundaries in every forward: the
-sliding-window KV is FP8 E4M3 with power-of-two block scales, indexer queries and keys are MXFP4,
-and the shared main KV is NVFP4. Training runs the same rounding (quantization-aware training) and
-passes the activation gradient through unchanged. The rounding rules follow the reference training
-implementation (NVIDIA NeMo AutoModel ``deepseek_v41/quantization.py``, Apache-2.0).
+Straight-through quantize/dequantize of the DeepSeek-V4.1 KV and indexer caches.
+
+The released DeepSeek-V4.1-Flash keeps quantize/dequantize boundaries in every forward: the sliding-window KV is FP8
+E4M3 with power-of-two block scales, indexer queries and keys are MXFP4, and the shared main KV is NVFP4. Training runs
+the same rounding (quantization-aware training) and passes the activation gradient through unchanged.
 """
 
 from typing import Literal

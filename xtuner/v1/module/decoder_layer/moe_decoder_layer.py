@@ -108,6 +108,12 @@ class MoEActFnConfig(BaseModel):
     clip_alpha: float | None = None
     clip_limit: float | None = None
 
+    @property
+    def takes_router_weights(self) -> bool:
+        """Whether the activation takes the routing weight of every row, to
+        multiply it in float32."""
+        return self.act_type == "clamped_swiglu_fp32"
+
     @model_validator(mode="after")
     def _check_clip_limit(self) -> "MoEActFnConfig":
         # Without it the activation reaches `clamp(max=None)`, whose RuntimeError says nothing
@@ -120,7 +126,8 @@ class MoEActFnConfig(BaseModel):
         """Build the activation.
 
         Returns:
-            MoEActFnProtocol: ``(fused_x, split_dim) -> activated``, with the clamp bound in.
+            MoEActFnProtocol: ``(fused_x, split_dim) -> activated``, with the clamp bound in; it
+            also takes ``router_weights`` when :attr:`takes_router_weights`.
         """
         act_fn = get_act_fn(self.act_type)
 
@@ -337,12 +344,13 @@ class MoEDecoderLayer(nn.Module):
         # The routing weights go with the tokens to the experts and into the activation there
         # (float32), and the experts' outputs are added in float32 when they come back.
         self.router_weight_in_activation = router_weight_in_activation
-        if router_weight_in_activation and moe_act_fn_cfg.act_type != "clamped_swiglu_fp32":
+        if router_weight_in_activation and not moe_act_fn_cfg.takes_router_weights:
             # The layers multiply the routing weight into the experts' activation, which only this
             # activation takes; any other one would fail inside the experts' forward, with a TypeError.
             raise ValueError(
                 "router_weight_in_activation multiplies the routing weight inside the experts' activation, "
-                f"which only act_type='clamped_swiglu_fp32' takes; got moe_act_fn_cfg.act_type={moe_act_fn_cfg.act_type!r}"
+                f"which only act_type='clamped_swiglu_fp32' takes; "
+                f"got moe_act_fn_cfg.act_type={moe_act_fn_cfg.act_type!r}"
             )
 
         self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
@@ -529,7 +537,9 @@ class MoEDecoderLayer(nn.Module):
         combined_hidden_states = self._routed_experts(hidden_states, router_results)
 
         # debug for aligning with hf implementation.
-        # combined_hidden_states = self._hf_expert_forward_for_debug(hidden_states, router_results, hidden_states.shape)
+        # combined_hidden_states = self._hf_expert_forward_for_debug(
+        #     hidden_states, router_results, hidden_states.shape
+        # )
 
         # ProberList.after_combine(self.layer_idx, combined_hidden_states)
 

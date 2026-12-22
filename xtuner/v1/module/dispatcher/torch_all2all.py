@@ -8,7 +8,11 @@ from typing_extensions import override
 
 from xtuner.v1.ops import permute, unpermute
 from xtuner.v1.ops.comm.all_to_all import all_to_all_single_autograd
-from xtuner.v1.ops.moe.cuda.permute_unpermute import routing_weights_by_row, token_unpermute_sum_fp32
+from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+    permuted_rows_of,
+    routing_weights_by_row,
+    token_unpermute_sum_fp32,
+)
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -580,8 +584,7 @@ class TorchAll2AllDispatcher(
             if received_weights is not None:
                 # Permuted once more for the grouped GEMM, by local expert and in a stable order: the
                 # weights follow that order too (see ``dispatch_preprocess``).
-                local_order = torch.argsort(global_input_tokens_local_experts_indices.long(), stable=True)
-                router_weights = received_weights[local_order]
+                router_weights = received_weights[permuted_rows_of(global_input_tokens_local_experts_indices)]
             result = TorchAll2AllPostDispatchResult(
                 hidden_states=global_input_tokens,
                 row_ids_map=row_ids_map,

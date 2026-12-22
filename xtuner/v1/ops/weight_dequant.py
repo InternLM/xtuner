@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Decoding of the released DeepSeek-V4.1 weights.
+"""Modified from NVIDIA NeMo AutoModel ``deepseek_v41/state_dict_adapter.py``
+(``dequantize_checkpoint_weight``), Apache-2.0.
+
+Decoding of the released DeepSeek-V4.1 weights.
 
 The released checkpoint stores its projection matrices in FP8 E4M3 with E8M0 scales over 32x32 blocks, the
 routed experts in FP4 E2M1 packed two per byte with one E8M0 scale per 32 columns of a row, and the Engram

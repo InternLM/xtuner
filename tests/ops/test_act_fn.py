@@ -13,6 +13,7 @@ TestActFnSelection
     test_gated_act_fn_default_is_unchanged                           不开开关时保持原实现
     test_moe_act_fn_config_builds_the_fp32_variant                   路由专家的配置能选出 float32 版本
     test_moe_act_fn_config_requires_the_limit                        缺 clip_limit 时报错
+    test_gated_act_fn_fp32_needs_the_limit                           分开投影的入口缺 clip_limit 时同样报错
 """
 
 import pytest

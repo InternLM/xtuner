@@ -219,6 +219,19 @@ def cuda_token_permute_torch(
     return permuted_tokens, sorted_indices
 
 
+def permuted_rows_of(expert_ids: Tensor) -> Tensor:
+    """The order ``permute`` gives the rows: expert ascending, then the flat
+    (token, slot) index.
+
+    Args:
+        expert_ids: Expert ids of shape ``[tokens, topk]``, or already flat.
+
+    Returns:
+        Tensor: For every row of ``permute``, the flat (token, slot) it comes from.
+    """
+    return torch.argsort(expert_ids.reshape(-1).long(), stable=True)
+
+
 def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tensor, Tensor]:
     """The routing weight of every row ``permute`` produces, and the row of
     every (token, slot).
@@ -238,7 +251,7 @@ def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tens
         tuple[Tensor, Tensor]: ``router_weights`` of shape ``[tokens * topk]``, the weight of each
         row in ``permute``'s order; ``row_of_slot`` of shape ``[tokens * topk]``, its inverse.
     """
-    rows_in_order = torch.argsort(topk_ids.reshape(-1).long(), stable=True)
+    rows_in_order = permuted_rows_of(topk_ids)
     return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
 
 

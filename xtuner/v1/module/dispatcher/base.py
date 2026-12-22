@@ -267,8 +267,8 @@ class NaiveDispatcher(
         )
         if self._process_group is not None:
             assert self._process_group.size() == 1, "Naive dispatcher is only for ep=1."
-        # ``build_dispatcher`` refuses the combinations this dispatcher cannot run.
         self._router_weight_in_activation = router_weight_in_activation
+        # ``build_dispatcher`` refuses the combinations this dispatcher cannot run.
         self._expert_tp = ExpertTP(tp_group) if tp_group is not None and tp_group.size() > 1 else None
         if self._expert_tp is not None and NaiveDispatcher._comm_stream is None:
             NaiveDispatcher._comm_stream = torch.cuda.Stream()
