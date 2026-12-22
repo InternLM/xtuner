@@ -832,6 +832,7 @@ class BaseRLTrainer:
             for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg)
             if getattr(task.agent_loop_config, "mode", "train") == "train"
             and (policy := task.agent_loop_config.reasoning_repetition) is not None
+            and policy.words is not None
         }
         agent_loop_manager = cfg.agent_loop_manager_cfg.build(
             rollout_controller=self.rollout_controller,

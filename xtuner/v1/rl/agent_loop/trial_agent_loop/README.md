@@ -71,7 +71,7 @@ OPD 审计不改变损失和梯度。`distillation/reduced_tool_*` 跨 mini-batc
 ```python
 from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
 
-loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="audit", min_count=8)
+loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="audit", min_count=8, words="all")
 loss_cfg.repetition_audit_margin = 0.01
 ```
 
@@ -80,21 +80,29 @@ loss_cfg.repetition_audit_margin = 0.01
 若决定屏蔽该任务的重复尾部，使用下面的配置。混训可对其他任务继续审计，教师指标仅覆盖 `audit` 任务。
 
 ```python
-loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", min_count=8)
+loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", min_count=8, words=("hmm", "maybe"))
 loss_cfg.repetition_audit_margin = None
 ```
 
 - 使用独立的 `<think>`、`</think>` 控制符和原始 `response_ids`。在每段连续有效标签内检测显式推理，兼容 prompt 末尾的 `<think>` 和只生成 `</think>` 的模板。遇到工具块、推理结束或忽略位停止。无明确推理边界的正文跳过。既有截断、共享前缀、过期和工具掩码均保留。
-- 只识别完整的单 Token `Hmm`，忽略大小写，允许词前空白及词间空白、常见中英文标点。拼写拆成多个 Token、跨轮重复、一般长文本循环均不处理。`Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
+- `words` 省略或为 `None` 时关闭检测，不生成审计记录。迁移旧配置时，若希望只检查 `Hmm`，请显式设置 `words=("hmm",)`。显式提供非空词表或 `"all"` 时按完整单词匹配，可跨多个 Token，忽略大小写，允许词间空白和常见中英文标点。`Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
 - `mask` 调用 `RolloutState.apply_response_mask`，更新 `train_meta.supervised_tokens`，依赖有效标签的 RL 和 OPD 归一化同步变化。首个有效标签不移动，原序列、采样概率、奖励和 Teacher 后缀坐标保留。此操作也会移除重复位上可能有益的纠错监督，不节省已消耗的生成预算。
 
-`response/repetition/*` 记录启用任务的分段数 `segments`、无法对齐的分段数 `skipped_segments`、命中段数 `runs`、候选和实际屏蔽 Token 数 `candidate_tokens`、`masked_tokens`。训练轨迹 `reasoning_repetition` 保留每条记录的计数。候选 Token 包含词间标点，教师统计只看第 2 个及后续重复词，按原位置 `j` 对齐预测行 `j-1`。
+| `ReasoningRepetitionConfig` 参数 | 行为示例，连续至少 8 次 |
+| --- | --- |
+| `words=("hmm", "maybe"), mode="mask"` | `Maybe, MAYBE. maybe! Maybe… maybe, maybe, maybe, maybe. Next` 保留首个 `Maybe` 和末尾的 `. Next`。两个词各自连续计数 |
+| `words="all", mode="audit"` | 统计任意同词连续重复，`嗯，嗯，…` 也能命中。单字母、代码变量和数据表中的同值也可能命中，建议先审计 |
+| 任意扩展词表 | `Wait Okay Wait Okay …`、`123 123 …`、无分隔的 `嗯嗯嗯…` 和短语循环不计入 |
+
+单词按连续 Unicode 字母及词边界匹配，不进行中文分词。只使用原始 Token 的解码结果定位。首词或末词与其后标点共享 Token、词首与前文非空白内容共享 Token、局部解码不一致等无法安全对齐的候选跳过。启用检测后需逐段解码和匹配。
+
+`response/repetition/*` 记录启用任务的分段数 `segments`、无法对齐的分段数 `skipped_segments`、命中段数 `runs`、候选和实际屏蔽 Token 数 `candidate_tokens`、`masked_tokens`。训练轨迹 `reasoning_repetition` 保留每条记录的计数。候选 Token 包含词间标点，教师统计只看第 2 个及后续重复词的首 Token，按原位置 `j` 对齐预测行 `j-1`。多 Token 词的统计仅表达词首偏好，无法推断整词联合概率。
 
 | `distillation/reduced_repetition_` 后缀 | 按 mini-batch 累加的计数 |
 | --- | --- |
 | `words` | 有效重复词位 |
 | `in_topk` | 在 Teacher Top-K 内能直接比较师生概率的位置 |
-| `top1` | Teacher 唯一首选是该重复词 |
+| `top1` | Teacher 唯一首选是该重复词的首 Token |
 | `top1_higher` | 满足 `top1` 且 Teacher 概率高于 Student 超过 `repetition_audit_margin` |
 | `lower` | 在 `in_topk` 内，Teacher 概率低于 Student 超过该阈值 |
 

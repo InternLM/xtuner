@@ -302,11 +302,12 @@ class DistillationConfig(BaseModel):
             if not any(
                 getattr(task.agent_loop_config, "mode", "train") == "train"
                 and (policy := task.agent_loop_config.reasoning_repetition) is not None
+                and policy.words is not None
                 and policy.mode == "audit"
                 for task in (tasks if isinstance(tasks, list) else [tasks])
             ):
                 raise ValueError(
-                    "Teacher repetition auditing requires a training task with reasoning_repetition audit"
+                    "Teacher repetition auditing requires a training task with reasoning_repetition audit and words"
                 )
 
         if not self.loss_config.uses_sampled_token_targets and self.loss_config.tool_protocol_mode == "off":

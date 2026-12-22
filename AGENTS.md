@@ -48,7 +48,7 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 ## 推理复读
 
-遵守 [推理复读检测与教师审计](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#推理复读检测与教师审计)。仅在训练准入后、打包前处理原始有效区间。保留首词、退出及后续动作。Teacher 统计复用 Top-K，不得根据概率差改写梯度。修改后运行 `pytest tests/rl/test_reasoning_repetition.py tests/rl/test_opd_tool_protocol.py --durations=0`。
+遵守 [推理复读检测与教师审计](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#推理复读检测与教师审计)。仅在训练准入后、打包前处理原始有效区间。`words` 省略或为 `None` 时关闭检测，显式指定词表或 `"all"` 才启用。保留完整首词、退出及后续动作。多 Token 词仅审计后续词首。Teacher 统计复用 Top-K，不得根据概率差改写梯度。修改后运行 `pytest tests/rl/test_reasoning_repetition.py tests/rl/test_opd_tool_protocol.py --durations=0`。
 
 ## 构建、文档与测试约定
 
