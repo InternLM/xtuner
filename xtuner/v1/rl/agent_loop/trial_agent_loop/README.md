@@ -85,11 +85,11 @@ loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", min_count
 - `Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
 - `mask` 调用 `RolloutState.apply_response_mask`，更新 `train_meta.supervised_tokens`，依赖有效标签的 RL 和 OPD 归一化同步变化。首个有效标签不移动，原序列、采样概率、奖励和 Teacher 后缀坐标保留。此操作也会移除重复位上可能有益的纠错监督，不节省已消耗的生成预算。
 
-| `ReasoningRepetitionConfig` 参数 | 行为示例，连续至少 8 次 |
-| --- | --- |
+| `ReasoningRepetitionConfig` 参数      | 行为示例，连续至少 8 次                                                                                               |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `words=("hmm", "maybe"), mode="mask"` | `Maybe, MAYBE. maybe! Maybe… maybe, maybe, maybe, maybe. Next` 保留首个 `Maybe` 和末尾的 `. Next`。两个词各自连续计数 |
-| `words="all", mode="audit"` | 统计任意同词连续重复，`嗯，嗯，…` 也能命中。单字母、代码变量和数据表中的同值也可能命中，建议先审计 |
-| 任意扩展词表 | `Wait Okay Wait Okay …`、`123 123 …`、无分隔的 `嗯嗯嗯…` 和短语循环不计入 |
+| `words="all", mode="audit"`           | 统计任意同词连续重复，`嗯，嗯，…` 也能命中。单字母、代码变量和数据表中的同值也可能命中，建议先审计                    |
+| 任意扩展词表                          | `Wait Okay Wait Okay …`、`123 123 …`、无分隔的 `嗯嗯嗯…` 和短语循环不计入                                             |
 
 单词按连续 Unicode 字母及词边界匹配，不进行中文分词。只使用原始 Token 的解码结果定位。首词或末词与其后标点共享 Token、词首与前文非空白内容共享 Token、局部解码不一致等无法安全对齐的候选跳过。启用检测后需逐段解码和匹配。
 

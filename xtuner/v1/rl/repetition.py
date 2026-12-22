@@ -21,7 +21,10 @@ _WORD_NEIGHBOR = re.compile(r"[\w\ufffd]")
 
 
 class ReasoningRepetitionConfig(BaseModel):
-    """Opt-in per-task policy. Omit the entire config to disable detection."""
+    """Opt-in per-task policy.
+
+    Omit the entire config to disable detection.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     mode: Literal["audit", "mask"] = "audit"
@@ -42,7 +45,8 @@ class ReasoningRepetitionConfig(BaseModel):
 
 
 class ReasoningRepetitionDetector:
-    """Use original, unshifted target coordinates, never re-encode a transcript."""
+    """Use original, unshifted target coordinates, never re-encode a
+    transcript."""
 
     def __init__(self, config: ReasoningRepetitionConfig, tokenizer: Any):
         self.config = config
@@ -79,7 +83,8 @@ class ReasoningRepetitionDetector:
         }
 
     def _runs(self, ids: list[int], labels: list[int], start: int) -> Iterator[tuple[int, int]]:
-        """Split on ignored labels before looking for thinking and tool boundaries."""
+        """Split on ignored labels before looking for thinking and tool
+        boundaries."""
         targets = np.fromiter(labels, dtype=np.int64, count=len(labels))
         targets[:start] = -100
         limits = np.flatnonzero(np.diff(targets != -100, prepend=False, append=False))
@@ -103,7 +108,8 @@ class ReasoningRepetitionDetector:
                 yield from self._word_runs(ids, first, stop)
 
     def _word_runs(self, ids: list[int], first: int, stop: int) -> Iterator[tuple[int, int]]:
-        """Map complete words to original tokens, rejecting ambiguous boundaries."""
+        """Map complete words to original tokens, rejecting ambiguous
+        boundaries."""
         selected = self.config.words
         pieces = [self._piece(index) for index in ids[first:stop]]
         text = "".join(pieces)
