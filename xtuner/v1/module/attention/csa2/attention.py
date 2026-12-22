@@ -236,7 +236,8 @@ class CSA2Attention(nn.Module):
         return {
             "projected_output": output.masked_fill(~token_valid.unsqueeze(-1), 0),
             "raw_output": attended,
-            "softmax_lse": log_sum,
+            # Read by monitoring only; detached as in the dense attentions, and the same on both backends.
+            "softmax_lse": log_sum.detach(),
             "csa2_state": csa2_state,
         }
 
