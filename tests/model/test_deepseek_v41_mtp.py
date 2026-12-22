@@ -13,6 +13,8 @@ TestDSparkAttention:
     test_swa_multi_anchor_mask_and_packed_doc_isolation  滑动窗口只允许读取当前文档与当前草稿块
     test_confidence_head_stop_gradient  校验置信头的梯度截断开关
 TestDSparkTraining:
+    test_anchor_budget  动态预算受行上限、文档数和可监督位置限制
+    test_anchor_budget_overflow  文档超过行上限时按种子公平抽取且不越界
     test_anchor_sampling_replays_global_rows  每行单独采样，恢复和显式锚点不依赖采样调用顺序
     test_uneven_rows_preserve_loss_arithmetic  有效位置数不同时核对全局均值与参考回放的逐行加权梯度
     test_joint_detached_attached_and_frozen_backbone_training  检查目标特征的梯度开关与仅训练草稿时的更新
@@ -75,6 +77,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
     DeepseekV41DSparkHeadInputs,
     build_dspark_attention_mask,
     build_dspark_position_ids,
+    sample_anchor_positions,
 )
 from xtuner.v1.ops.weight_dequant import dequantize_released_weight
 
@@ -525,6 +528,52 @@ def _packed_sft_batch(pack_max_length: int = 20):
 
 class TestDSparkTraining:
     """Joint training and draft-only optimization."""
+
+    @pytest.mark.parametrize(("stride", "count"), [(1, 5), (3, 3), (1024, 2)])
+    def test_anchor_budget(self, stride: int, count: int) -> None:
+        # 一行含两个文档，分别有 5 和 3 个相邻监督位置，另一行无监督，校验有效名额和归一化。
+        with cpu_runtime_devices():
+            cfg = tiny_dspark_cfg(num_anchors=5, tokens_per_anchor=stride, anchor_mode="dynamic")
+            model = build_model(tiny_mtp_config(dspark=cfg))
+            row = _packed_sft_batch()[0]
+            empty = dict(row, loss_mask=torch.zeros_like(row["shifted_labels"]), global_row_index=1)
+            active = dict(row, global_row_index=0)
+            first, second = model.build_loss_ctx_batch([active, empty])
+            data = first["dspark"].loss_kwargs
+            unused = second["dspark"].loss_kwargs
+            kept = data.anchor_positions[data.block_keep_mask]
+            assert data.anchor_positions.shape == (1, 5)
+            assert kept.numel() == count
+            assert (kept[1:] > kept[:-1]).all()
+            assert set(kept.tolist()) <= {2, 3, 4, 5, 6, 11, 12, 13}
+            assert kept[0] < 8 <= kept[-1]
+            assert not data.eval_mask[~data.block_keep_mask].any()
+            assert not unused.eval_mask.any() and not unused.block_keep_mask.any()
+            assert data.global_denominator == data.eval_mask.sum()
+            replay = model.build_loss_ctx_batch([empty, active])[1]["dspark"].loss_kwargs
+            assert torch.equal(replay.anchor_positions, data.anchor_positions)
+            forced = dict(active, anchor_positions=torch.tensor([[3, 4, 5, 6]]))
+            actual = model.build_loss_ctx_batch([forced])[0]["dspark"].loss_kwargs
+            assert torch.equal(actual.anchor_positions, forced["anchor_positions"])
+
+    def test_anchor_budget_overflow(self) -> None:
+        # 名额不足时，三个长短不同的文档都应有机会入选，同一行不能重复占用同一文档的首轮名额。
+        remaining = torch.tensor([19 - i for i in range(20)] + [1, 0, 1, 0]).expand(128, -1)
+        anchors, keep = sample_anchor_positions(
+            seq_len=24,
+            loss_mask=torch.ones_like(remaining),
+            num_anchors=2,
+            tokens_per_anchor=128,
+            device=torch.device("cpu"),
+            doc_remaining=remaining,
+            generator=torch.Generator().manual_seed(101),
+        )
+        docs = (anchors >= 20).long() + (anchors >= 22).long()
+        assert keep.all() and (docs[:, 0] != docs[:, 1]).all()
+        assert set(docs.flatten().tolist()) == {0, 1, 2}
+        assert not torch.isin(anchors, torch.tensor([19, 21, 23])).any()
+        with pytest.raises(ValueError, match="tokens_per_anchor"):
+            tiny_dspark_cfg(tokens_per_anchor=0)
 
     def test_anchor_sampling_replays_global_rows(self) -> None:
         # 相同组包在不同全局行独立抽样，恢复时复现原锚点，固定模式和外部指定位置保持不变。

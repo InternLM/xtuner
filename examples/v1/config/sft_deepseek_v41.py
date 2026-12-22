@@ -6,6 +6,11 @@ By default only the text backbone is trained. Set ``ENABLE_MTP=1`` to also train
 DSpark drafter, and ``FREEZE_BACKBONE=1`` to train just the drafter. ``MTP_NUM_ANCHORS`` sets
 the number of anchor positions sampled per row. The vision tower and aligner are omitted.
 
+Optionally set ``MTP_TOKENS_PER_ANCHOR=1024`` to allocate one anchor per 1024 eligible
+positions, rounded up per packed row. Each document with eligible positions gets one
+anchor first, subject to the ``MTP_NUM_ANCHORS`` cap. Unused slots stay masked. Leave
+this unset for uniform sampling. Keep both settings unchanged when resuming.
+
 ``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
 its zero-based position in the training stream. Keep the seed, global batch size and input order
 on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
@@ -99,6 +104,8 @@ model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
 if model_cfg.dspark is not None:
     if "MTP_NUM_ANCHORS" in os.environ:
         model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+    if "MTP_TOKENS_PER_ANCHOR" in os.environ:
+        model_cfg.dspark.tokens_per_anchor = int(os.environ["MTP_TOKENS_PER_ANCHOR"])
     model_cfg.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
     model_cfg.dspark.anchor_mode = os.environ.get(
         "MTP_ANCHOR_MODE", "fixed" if model_cfg.reference_numerics else "dynamic"

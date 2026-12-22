@@ -80,12 +80,13 @@ class TestDSparkVisionLanguage:
             assert all(torch.isfinite(g).all() for g in grads)
             assert any(g.count_nonzero() for g in grads) == trainable
 
-    @pytest.mark.parametrize("explicit", [False, True])
-    def test_image_spans_are_not_draft_tokens(self, explicit: bool) -> None:
+    @pytest.mark.parametrize(("explicit", "stride"), [(False, None), (False, 3), (True, 3)])
+    def test_image_spans_are_not_draft_tokens(self, explicit: bool, stride: int | None) -> None:
         # 即使标签覆盖整行，图片及其边界也不能成为草稿锚点或监督目标。
         row = image_row([WITH_TWO_IMAGES])
         cfg = vision_language_config(tiny_mtp_config(vocab_size=64), compile_cfg=False)
         cfg.text_config.dspark.num_anchors = row.input_ids.numel()
+        cfg.text_config.dspark.tokens_per_anchor = stride
         batch = [{"seq_ctx": row, "shifted_labels": row.input_ids.roll(-1, dims=1)}]
         if explicit:
             batch[0]["anchor_positions"] = torch.arange(row.input_ids.numel() - 1).unsqueeze(0)
