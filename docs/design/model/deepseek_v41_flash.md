@@ -71,7 +71,7 @@ quantize/dequantize with a straight-through gradient.
 | `sparse.py` | slot planning and the gathered sparse attention with the sink, in torch and on the FlashMLA and cuDNN kernels (§3.9) |
 | `state.py` | the immutable `CSA2State` of one forward |
 | `sequence.py` | document offsets and IDs of a packed row, and its re-layout for compression alignment (§3.6) |
-| `sequence_parallel.py` | the split of a packed row over the GPUs of the SP group: local queries, the window and the main K/V gathered (§3.13) |
+| `sequence_parallel.py` | the window and the main K/V gathered over the GPUs of the SP group; the split of a row into the ranks' stretches is `ShardAlignedRow` in `sequence.py` (§3.13) |
 | `attention.py` | `CSA2Attention`: layer modes, the shared K/V, the slot plan, the output projection |
 
 ### 3.3 `xtuner/v1/module/decoder_layer/deepseek_v41/`
@@ -354,8 +354,8 @@ document lengths in global coordinates and leaves the rest to the model. The
 model keeps the split as it is and does not touch the trainer.
 
 Under sequence parallelism the padding of the caller's row stays in the aligned
-row (§3.6) as invalid tokens of its last document, so that a rank whose shard
-holds nothing else still has a stretch to run on. Every rank derives the maps
+row (§3.6) as invalid tokens, so that a rank whose shard holds nothing else still
+has a stretch to run on. Every rank derives the maps
 of the whole aligned row from the document lengths; it keeps the tokens whose
 caller position falls in its own shard, plus the padding inserted inside them.
 The stretches differ in length by that padding, so the ranks agree on the

@@ -14,7 +14,7 @@ from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer
 from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
 from xtuner.v1.module.attention.csa2.sequence import initial_state
-from xtuner.v1.module.attention.csa2.sequence_parallel import gather_stretch
+from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
 from xtuner.v1.module.attention.csa2.sparse import plan_sparse_slots, sparse_attention
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
@@ -180,7 +180,7 @@ class CSA2Attention(nn.Module):
         )
         if parallel:
             assert shard is not None
-            window_kv = gather_stretch(window_kv, shard)
+            window_kv = all_gather_stretch(window_kv, shard)
         kv = window_kv
         if self.compress_ratio:
             # Tokens of an incomplete trailing group keep their window slot but get no main-KV slot.
@@ -190,7 +190,7 @@ class CSA2Attention(nn.Module):
             row_position_ids: torch.Tensor = position_ids
             if parallel:
                 assert shard is not None
-                row_position_ids = gather_stretch(position_ids, shard)
+                row_position_ids = all_gather_stretch(position_ids, shard)
             compressed_angles = rope_angles(
                 row_position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
                 dim=self.config.qk_rope_head_dim,
@@ -205,8 +205,8 @@ class CSA2Attention(nn.Module):
                     assert shard is not None
                     values, scores = self.compressor.project(hidden_states)
                     latent = self.compressor.pool(
-                        gather_stretch(values, shard),
-                        gather_stretch(scores, shard) if scores is not None else None,
+                        all_gather_stretch(values, shard),
+                        all_gather_stretch(scores, shard) if scores is not None else None,
                         length=main_width * self.compress_ratio,
                         dtype=hidden_states.dtype,
                     )

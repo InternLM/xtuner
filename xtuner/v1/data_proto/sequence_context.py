@@ -224,7 +224,8 @@ class SequenceContext:
 
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
         """This rank's shard of the row as a new context; the context itself is
-        left as it is, so it can be split again."""
+        left as it is, apart from the mesh it remembers, so it can be split
+        again."""
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
         self.sequence_parallel_mesh = sequence_parallel_mesh
