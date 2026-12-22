@@ -13,14 +13,14 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.attention.csa2.sequence import aligned_row_maps, shard_aligned_row
-from xtuner.v1.module.attention.csa2.sequence_parallel import gather_stretch
+from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
 
 
 def row(lengths, padding=0):
     """One packed row of documents of the given lengths, right-padded with
     ``padding`` tokens."""
     ids = torch.arange(sum(lengths) + padding).view(1, -1)
-    segments = [*lengths[:-1], lengths[-1] + padding] if padding else list(lengths)
+    segments = [*lengths[:-1], lengths[-1] + padding] if padding else [*lengths]
     cu_seq_lens = torch.tensor([0, *torch.cumsum(torch.tensor(segments), 0).tolist()], dtype=torch.int32)
     return SequenceContext(
         input_ids=ids,
@@ -92,7 +92,7 @@ def _check_stretches(rank, world_size, store, output):
             lengths_all = [torch.tensor(0) for _ in range(world_size)]
             dist.all_gather(lengths_all, torch.tensor(shard.length))
             assert sum(int(length) for length in lengths_all) == maps.length
-            assert shard.length == shard.shard_length + int(shard.inserted.sum())
+            assert shard.length == context.input_ids.shape[-1] + int(shard.inserted.sum())
 
             # What the rank gathers from its shard is the aligned row over its stretch.
             source = maps.source[0]
@@ -112,7 +112,7 @@ def _check_stretches(rank, world_size, store, output):
             assert torch.equal(
                 shard.gather(context.position_ids), aligned_positions[None, shard.start : shard.start + shard.length]
             )
-            assert torch.equal(gather_stretch(shard.gather(context.position_ids), shard)[0], aligned_positions)
+            assert torch.equal(all_gather_stretch(shard.gather(context.position_ids), shard)[0], aligned_positions)
 
             # A gather returns the whole row, and the gradient of every rank reaches the owner of a token.
             value = (
@@ -122,7 +122,7 @@ def _check_stretches(rank, world_size, store, output):
                 .clone()
                 .requires_grad_()
             )
-            gathered = gather_stretch(value, shard)
+            gathered = all_gather_stretch(value, shard)
             expected = torch.arange(maps.length, dtype=torch.float32).view(1, -1, 1).expand(1, -1, 3)
             assert torch.equal(gathered, expected)
             (gathered * (rank + 1) * expected).sum().backward()

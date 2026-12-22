@@ -129,11 +129,6 @@ def aligned_row_maps(
     return AlignedRowMaps(source, target, cu_aligned, offsets, aligned_length, tuple(documents))
 
 
-def _first_true(mask: torch.Tensor, default: int) -> int:
-    found = torch.nonzero(mask)
-    return int(found[0]) if found.numel() else default
-
-
 class AlignedRow(NamedTuple):
     """A packed row re-laid out so that every document starts on a compression-
     group boundary.
@@ -271,16 +266,14 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
 class ShardAlignedRow(NamedTuple):
     """The stretch of the aligned row that one sequence-parallel rank runs on.
 
-    The rank keeps the tokens of its own shard of the caller's row. Under sequence parallelism the padding of the
-    caller's row stays in the aligned row, as invalid tokens of its last document, so that a rank whose shard holds
-    nothing else still has a stretch to run on.
+    The rank keeps the tokens of its own shard of the caller's row. The padding stays in the aligned row as invalid
+    tokens, so that a rank whose shard holds nothing else still has a stretch to run on.
     """
 
     maps: AlignedRowMaps
     start: int
     length: int
     capacity: int
-    shard_length: int
     num_padding: int
     gather_index: torch.Tensor
     inserted: torch.Tensor
@@ -290,10 +283,10 @@ class ShardAlignedRow(NamedTuple):
     sp_mesh: DeviceMesh
 
     def gather(self, values: torch.Tensor) -> torch.Tensor:
-        """Bring a ``[batch, shard_length, ...]`` tensor of the caller's shard
-        to the rank's stretch of the aligned row by an indexing on this rank
-        alone, with no communication between the ranks; not ``gather_stretch``,
-        which collects what the ranks hold.
+        """Bring a tensor of the caller's shard, ``[batch, tokens of the shard,
+        ...]``, to the rank's stretch of the aligned row by an indexing on this
+        rank alone, with no communication between the ranks; not
+        ``all_gather_stretch``, which collects what the ranks hold.
 
         Args:
             values (torch.Tensor): Tensor whose second axis is the tokens of the caller's shard.
@@ -427,7 +420,6 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
         start=start,
         length=stop - start,
         capacity=capacity,
-        shard_length=shard_length,
         num_padding=num_padding,
         gather_index=local.clamp_min(0),
         inserted=local < 0,
@@ -436,3 +428,8 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
         row_index=row_index,
         sp_mesh=sp_mesh,
     )
+
+
+def _first_true(mask: torch.Tensor, default: int) -> int:
+    found = torch.nonzero(mask)
+    return int(found[0]) if found.numel() else default
