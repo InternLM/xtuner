@@ -263,7 +263,8 @@ def _prioritize_documents(
     limit: int,
     generator: torch.Generator | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Give each eligible document one random draw before filling the remaining slots."""
+    """Give each eligible document one random draw before filling the remaining
+    slots."""
     # 同一文档的候选位置共享结束下标。用随机排列的整数名次选代表，避免浮点随机数并列。
     n = order.size(1)
     rank = torch.arange(n, device=order.device).expand_as(order)
@@ -291,9 +292,8 @@ def sample_anchor_positions(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample sorted positions without replacement, uniformly by default.
 
-    With a token budget, round the eligible position count up to whole blocks
-    and cover each eligible document once if the row cap permits. Unused slots
-    stay masked so all ranks keep the same draft shape.
+    With a token budget, round the eligible position count up to whole blocks and cover each eligible document once if
+    the row cap permits. Unused slots stay masked so all ranks keep the same draft shape.
     """
     if tokens_per_anchor is not None and tokens_per_anchor <= 0:
         raise ValueError("tokens_per_anchor must be positive")
