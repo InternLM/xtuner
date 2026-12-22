@@ -21,6 +21,7 @@ from xtuner.v1.data_proto.rl_data import (
     get_group_status,
 )
 from xtuner.v1.rl.judger import Judger
+from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.constants import AGENT_LOOP_RAY_GENERATE_MAX_CONCURRENCY
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
@@ -139,6 +140,7 @@ class AgentLoopConfig(ABC, BaseModel, Generic[SampleT]):
     cpu_resources: CPUResourcesConfig | None = None
     enable_batch_judge: bool = False
     requires_rollout_proxy: bool = False
+    reasoning_repetition: ReasoningRepetitionConfig | None = None
 
     def build(
         self,

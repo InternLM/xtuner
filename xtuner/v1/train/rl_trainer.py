@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
@@ -38,6 +39,7 @@ from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAda
 from xtuner.v1.rl.evaluator import EvaluatorConfig
 from xtuner.v1.rl.health_manager import RLHealthManager, _NoOpRLHealthManager
 from xtuner.v1.rl.observability import record_admission_decision
+from xtuner.v1.rl.repetition import ReasoningRepetitionDetector
 from xtuner.v1.rl.replay_buffer import (
     AsyncReplayBufferConfig,
     SyncReplayBufferConfig,
@@ -644,6 +646,7 @@ class BaseRLTrainer:
     agent_loop_manager: AgentLoopManager | DisaggAgentLoopManager
     eval_agent_loop_manager: AgentLoopManager
     _debug_train_files: dict[int, Path]
+    _repetition_detectors: dict[str, ReasoningRepetitionDetector] | None = None
     _distillation: DistillationTrainerAdapter
     _distillation_config: DistillationConfig | None
 
@@ -825,6 +828,12 @@ class BaseRLTrainer:
         constraint.
         """
         self.tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_path, trust_remote_code=True)
+        self._repetition_detectors = {
+            task.task_name: policy.build(self.tokenizer)
+            for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg)
+            if getattr(task.agent_loop_config, "mode", "train") == "train"
+            and (policy := task.agent_loop_config.reasoning_repetition) is not None
+        }
         agent_loop_manager = cfg.agent_loop_manager_cfg.build(
             rollout_controller=self.rollout_controller,
             tokenizer=self.tokenizer,
@@ -1148,6 +1157,13 @@ class BaseRLTrainer:
         self.logger.info(f"generate {train_sample_count} samples for training")
 
         def train() -> TrainInfo:
+            repetition: Counter[str] = Counter()
+            if self._repetition_detectors:
+                for group in train_batch:
+                    for state in group:
+                        detector = self._repetition_detectors.get(state.task_name or "")
+                        if detector is not None:
+                            repetition.update(detector.apply(state))
             # 同步大段留在一个线程：轨迹写盘、资源切换和 controller.fit 不接触 manager / ReplayBuffer。
             train_trajectory_dir = self.exp_dir / "train_rollout"
             train_trajectory_dir.mkdir(parents=True, exist_ok=True)
@@ -1176,6 +1192,7 @@ class BaseRLTrainer:
                 finally:
                     self._release_train_batch_resources(train_batch)
 
+            data_info.update({f"repetition/{key}": float(value) for key, value in repetition.items()})
             data_info["invalid_train_groups"] = dropped_groups
             data_info["invalid_train_samples"] = dropped_samples
             return {"data_info": data_info, "workers_log_item": workers_log_item}

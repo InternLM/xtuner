@@ -62,6 +62,39 @@ OPD 审计不改变损失和梯度。`distillation/reduced_tool_*` 跨 mini-batc
 
 可选键、带默认值的键以及重名工具或条件 schema 下无法确定为必填的键，异值重复不扩大屏蔽范围。保留原有兜底规则，`Write.content` 或 `Edit.old_string` 恰好出现两对、首值非空白且次值为空 token 序列时，仅将第二对标为 `duplicate_empty_value`。
 
+## 推理复读检测与局部屏蔽
+
+在目标训练任务的 `AgentLoopConfig` 子类上设置 `reasoning_repetition`。默认 `None`，关闭检测。共卡、非共卡训练均在 `BaseRLTrainer` 完成批次校验后、打包前处理，按 `task_name` 选择配置。无需工具声明，可用于单轮文本和多轮工具任务。评测和 `debug_train` 回放不重新检测。
+
+配置检测时必须指定 `words`，可传非空词表或 `"all"`。省略 `words`、传 `None` 或空词表都会触发配置校验错误。建议先用默认的 `audit` 模式统计 Student 复读，保留原始标签。
+
+```python
+from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
+
+loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="audit", min_count=8, words="all")
+```
+
+确认词表后，可将目标任务切换为 `mask`。其他任务可以继续审计或关闭检测。无需修改 Loss 配置。
+
+```python
+loop_cfg.reasoning_repetition = ReasoningRepetitionConfig(mode="mask", min_count=8, words=("hmm", "maybe"))
+```
+
+- 使用独立的 `<think>`、`</think>` 控制符和原始 `response_ids`。在连续有效标签内定位推理，遇到工具块、推理结束或忽略位停止。截断回复缺少 `</think>` 时，允许 `<think>` 与有效回复之间有纯空白 Token，如 Qwen3.5 的 `<think>\n`。已被整轮忽略的截断回复不会重新参与监督。
+- 按完整单词匹配，可跨多个 Token，忽略大小写，允许词间空白和常见中英文标点。检测会从原序列核对左右词界。若过期掩码切掉 `understand` 的 `under`，剩下的 `stand` 不计入随后连续的 `stand`。已有 `-100` 两侧独立计数。
+- `Hmm. Hmm. … Hmm. Next` 达到阈值时，从首词后的句点起到最后一个 `Hmm` 为止写入 `-100`，保留最后的 `. Next`、闭合符和后续工具。未达到阈值时全保留。
+- `mask` 调用 `RolloutState.apply_response_mask`，更新 `train_meta.supervised_tokens`，依赖有效标签的 RL 和 OPD 归一化同步变化。首个有效标签不移动，原序列、采样概率、奖励和 Teacher 后缀坐标保留。此操作也会移除重复位上可能有益的纠错监督，不节省已消耗的生成预算。
+
+| `ReasoningRepetitionConfig` 参数      | 行为示例，连续至少 8 次                                                                                               |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `words=("hmm", "maybe"), mode="mask"` | `Maybe, MAYBE. maybe! Maybe… maybe, maybe, maybe, maybe. Next` 保留首个 `Maybe` 和末尾的 `. Next`。两个词各自连续计数 |
+| `words="all", mode="audit"`           | 统计任意同词连续重复，`嗯，嗯，…` 也能命中。单字母、代码变量和数据表中的同值也可能命中，建议先审计                    |
+| 任意扩展词表                          | `Wait Okay Wait Okay …`、`123 123 …`、无分隔的 `嗯嗯嗯…` 和短语循环不计入                                             |
+
+单词按连续 Unicode 字母及词边界匹配，不进行中文分词。只使用原始 Token 的解码结果定位。首词或末词与其后标点共享 Token、词首与前文非空白内容共享 Token、局部解码不一致等无法安全对齐的候选跳过。启用检测后需逐段解码和匹配。
+
+`response/repetition/*` 按批次汇总已启用任务的分段数 `segments`、回复无法对齐的分段数 `skipped_segments`、连续重复区间数 `runs`、候选和实际屏蔽 Token 数 `candidate_tokens`、`masked_tokens`。候选 Token 包含词间标点。`audit` 只计候选，实际屏蔽数为零。训练轨迹不额外保存逐样本统计。
+
 ## 开发一个沙盒任务
 
 优先在任务包实现 `build_task(row) -> TaskInput` 与 `decode_grade(evidence, options) -> float | Failure`。默认线性流程先启动声明的服务，再运行 Agent，最后评分。具名资源的放置、文件交接与释放分别声明。缺少可复用的宿主能力时，小幅扩展字段或原语，并同时验证同箱、分箱；执行顺序由任务动态决定时，在任务包覆写 `run_task`。公共层不按数据集、镜像或题型选分支。
