@@ -271,9 +271,9 @@ room for the model, so the tables are split by rows once the model is sharded (`
 table stays where the other parameters are).
 
 - **Rows.** Rank `r` of `W` owns rows `[r * ceil(N / W), min((r + 1) * ceil(N / W), N))`,
-  which is what `Shard(0)` and `torch.chunk` give it. Neither table of the
-  release divides by eight: the last rank owns six rows fewer of the second
-  table. The split is the one the rest of XTuner assumes for a `Shard(0)`, so
+  which is what `Shard(0)` and `torch.chunk` give it. The first table of the
+  release divides by eight; the second does not, so its last rank owns six
+  rows fewer. The split is the one the rest of XTuner assumes for a `Shard(0)`, so
   the initialization and the checkpoint code of the base class cut the table
   the same way. A table whose rows do not reach every rank is rejected.
 - **Parameter.** The weight becomes a `Shard(0)` DTensor on a mesh of all the

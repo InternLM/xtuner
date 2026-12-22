@@ -5,8 +5,10 @@ MoE.
 The residual stream is ``hc_mult`` streams wide from the embedding to the final norm. Each block
 takes the ``pre`` mixing weights the previous site left and returns its own for the next block.
 The main KV, the indexer keys, the selection and the Engram hash rows travel the same way through
-:class:`~xtuner.v1.module.attention.csa2.state.CSA2State`. Only the decoder-stack loop and the
-layer construction differ from the generic :class:`~xtuner.v1.model.moe.moe.MoE`.
+:class:`~xtuner.v1.module.attention.csa2.state.CSA2State`. On top of the generic
+:class:`~xtuner.v1.model.moe.moe.MoE` come the layer construction and the decoder-stack loop that
+hands the state on, the loading and the export of the released weights (the Engram tables split by
+rows among them), and the FSDP groups those tables need.
 
 Out of scope for the text model: the vision tower and image delimiters (``vision.*``,
 ``aligner.*``, ``image_*``) and the DSpark draft (``mtp.*``).
