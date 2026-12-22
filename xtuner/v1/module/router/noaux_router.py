@@ -21,13 +21,15 @@ def _sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
     For ``x < -20`` the softplus underflows towards zero (from about ``-104`` on it is exactly zero
     in float32), and the backward of ``sqrt`` then divides by zero; the asymptote ``exp(x / 2)``
     agrees with ``sqrt(softplus(x))`` to about 1e-9 relative there and has the clean gradient
-    ``exp(x / 2) / 2``. The sqrt branch runs on inputs clamped at the threshold, so its backward is
-    always finite: through ``torch.where`` an unselected branch with an infinite gradient would turn
-    the masked gradient into NaN.
+    ``exp(x / 2) / 2``. Both branches are bounded before evaluation — the sqrt branch below, the
+    asymptote above at the threshold — so an unselected ``torch.where`` branch cannot introduce a
+    singular backward: ``exp`` overflows, and its gradient turns into NaN, above a logit of 177.
     """
-    clamped = logits.clamp_min(_SQRT_SOFTPLUS_STABLE_BELOW)
-    plain = torch.nn.functional.softplus(clamped).sqrt()
-    return torch.where(logits < _SQRT_SOFTPLUS_STABLE_BELOW, torch.exp(logits * 0.5), plain)
+    is_tail = logits < _SQRT_SOFTPLUS_STABLE_BELOW
+    threshold = torch.full_like(logits, _SQRT_SOFTPLUS_STABLE_BELOW)
+    plain = torch.nn.functional.softplus(torch.where(is_tail, threshold, logits)).sqrt()
+    tail = torch.exp(torch.where(is_tail, logits, threshold) * 0.5)
+    return torch.where(is_tail, tail, plain)
 
 
 class NoAuxRouterConfig(BaseModel):
