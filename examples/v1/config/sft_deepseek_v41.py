@@ -77,7 +77,9 @@ model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 
 # Optional fixed row count for the FP32 projections that decide routing and mixing (the router
-# logits and the mHC coefficients). Zero (the default) is the arithmetic of the release.
+# logits and the mHC coefficients): with one, their forward does not depend on SP_SIZE, and the
+# gradients were measured to be the same either way. Zero (the default) is the arithmetic of the
+# release.
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 model_cfg.hc.projection_block_size = model_cfg.router_projection_block_size = block
 

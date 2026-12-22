@@ -56,8 +56,8 @@ model_cfg.ep_size = EP_SIZE
 # A trained table keeps float32 master weights and two moments on every rank; frozen, it stays in
 # the dtype of the forward, split by rows over the ranks.
 model_cfg.freeze_engram_tables = True
-# Optional fixed row count for the FP32 projections that decide routing and mixing; zero (the
-# default) is the arithmetic of the release.
+# Optional fixed row count for the FP32 projections that decide routing and mixing: with one their
+# forward does not depend on SP_SIZE. Zero (the default) is the arithmetic of the release.
 model_cfg.hc.projection_block_size = model_cfg.router_projection_block_size = int(
     os.environ.get("PROJECTION_BLOCK_SIZE", "0")
 )

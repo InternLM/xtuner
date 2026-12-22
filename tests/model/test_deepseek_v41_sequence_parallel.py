@@ -39,20 +39,8 @@ LOSS_RTOL, LOSS_ATOL = 1e-5, 1e-6
 GRADIENT_RELATIVE = 1e-4
 GRADIENT_ABSOLUTE, GRADIENT_NORM_FLOOR = 1e-9, 1e-5
 # The limits on the GPUs, in BF16 with the production expert path and FSDP, both sides recomputing every layer as the
-# trainer does. A gradient tensor of norm 1e-3 or more passes when its difference is at most GPU_GRADIENT_RELATIVE of its
-# norm and its cosine is above GPU_GRADIENT_COSINE; a smaller tensor passes when its difference is at most
-# GPU_GRADIENT_ABSOLUTE. The relative limit alone reads a difference of 1e-7 as 4e-1 on the mHC coefficient tensors,
-# whose gradients cancel to norms of 1e-7 to 1e-3; the absolute bound is the one the first version of this test had,
-# kept on measurement (the alignment notes, experiment card SP-G, 2026-12-01, twelve runs of this comparison without
-# limits): a second identical sequence-parallel run differs by exactly nothing, so a bound derived from that noise
-# would be 1e-8; of 288 tensors under sp=8 none of norm 1e-3 or more is over the relative limit, seven smaller ones
-# are (mHC coefficient tensors and an attention sink, differences of 1.9e-6 to 3.1e-5, all within 5e-5); and neither
-# the recomputation matching, nor a fixed row count of the FP32 projections, nor an FP32 reduce-scatter changes any
-# of them. A first
-# version asked the relative limit and the cosine of every tensor and a second one held the small tensors to the
-# absolute bound without the recompute matching; the trainer recomputes, so the baseline does too now, and the same
-# model with only the recomputation toggled runs next to the comparison as a control that has to pass the same limits.
-# The logits of the real tokens, gathered over the ranks, are held to GPU_LOGITS_RELATIVE_L2.
+# trainer does: a gradient tensor of norm 1e-3 or more passes on the relative limit and the cosine, a smaller one on
+# the absolute bound. How they were settled is in the design note, section 5.9.
 GPU_LOSS_RTOL = 1e-3
 GPU_GRADIENT_RELATIVE, GPU_GRADIENT_COSINE = 2e-2, 0.9999
 GPU_GRADIENT_NORM_FLOOR = 1e-3
@@ -62,28 +50,28 @@ GPU_GRADIENT_NORM_RTOL = 1e-2
 
 
 # The tiny model of ``test_deepseek_v41_moe.py``: six layers with every kind of layer and Engram on.
-TINY_ATTENTION = dict(
-    num_attention_heads=2,
-    head_dim=8,
-    qk_rope_head_dim=4,
-    q_lora_rank=8,
-    o_lora_rank=8,
-    o_groups=1,
-    sliding_window=128,
-    rms_norm_eps=1e-20,
-    rope_theta=10000.0,
-    rope_scaling=DEFAULT_ROPE_SCALING,
-    compress_ratios=[0, 0, 2, 2, 1, 1],
-    compress_rope_theta=160000.0,
-    kv_source_layer_ids=[2, 4],
-    index_source_layer_ids=[2, 4, 5],
-    index_n_heads=2,
-    index_head_dim=8,
-    index_topk=2,
-    candidate_source_layer_id=4,
-    candidate_topk_blocks=2,
-    candidate_block_size=2,
-)
+TINY_ATTENTION = {
+    "num_attention_heads": 2,
+    "head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "q_lora_rank": 8,
+    "o_lora_rank": 8,
+    "o_groups": 1,
+    "sliding_window": 128,
+    "rms_norm_eps": 1e-20,
+    "rope_theta": 10000.0,
+    "rope_scaling": DEFAULT_ROPE_SCALING,
+    "compress_ratios": [0, 0, 2, 2, 1, 1],
+    "compress_rope_theta": 160000.0,
+    "kv_source_layer_ids": [2, 4],
+    "index_source_layer_ids": [2, 4, 5],
+    "index_n_heads": 2,
+    "index_head_dim": 8,
+    "index_topk": 2,
+    "candidate_source_layer_id": 4,
+    "candidate_topk_blocks": 2,
+    "candidate_block_size": 2,
+}
 TINY_TOKENS = {"[UNK]": 0, " The": 1, "the": 2, "THE": 3, "\u00e9": 4, "E": 5, " ": 6, "x": 7, "\ufffd": 8}
 
 
@@ -130,7 +118,7 @@ def build():
 def packed_row(ids, lengths, padding=0):
     """A context of one row holding documents of the given lengths, cut from
     ``ids`` in order."""
-    segments = [*lengths[:-1], lengths[-1] + padding] if padding else list(lengths)
+    segments = [*lengths[:-1], lengths[-1] + padding] if padding else [*lengths]
     cu_seq_lens = torch.tensor([0, *torch.cumsum(torch.tensor(segments), 0).tolist()], dtype=torch.int32)
     return SequenceContext(
         input_ids=ids[:, : sum(lengths) + padding],
@@ -457,10 +445,6 @@ class TestSequenceParallelUnderFSDP(DeterministicDDPTestCase):
             baseline_norm = torch.sqrt(sum((gradient * gradient).sum() for gradient in baseline_gradients.values()))
             sp_norm = torch.sqrt(sum((gradient * gradient).sum() for gradient in sp_gradients.values()))
             torch.testing.assert_close(sp_norm, baseline_norm, rtol=GPU_GRADIENT_NORM_RTOL, atol=0)
-            print(
-                f"sp={sp_size} lengths={lengths} padding={padding}: loss {float(sp_loss) / float(baseline_loss) - 1:+.1e}, "
-                f"gradient norm {float(sp_norm) / float(baseline_norm) - 1:+.1e}, logits {relative_l2:.1e}"
-            )
         dist.barrier()
 
     def test_stretches_of_two_ranks_match_the_whole_row(self):
