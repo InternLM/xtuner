@@ -36,7 +36,7 @@ result = await trial_cfg.build(ctx).run()
 
 Trial 的 `export_session` 完成共享前缀去重和截断轮掩码后，只导出有监督的回复区间与当轮工具声明。默认 `mask_truncated_turns=True`，`length` 轮不导出 `ToolTurn`。要审计或屏蔽 `truncated_argument`，须显式设 `mask_truncated_turns=False`。
 
-Localhost 和 Sandbox 开启检测后调用 `export_training_trace(..., include_tool_turns=True)`，Sandbox 超时恢复调用 `export_partial_training_trace(..., include_tool_turns=True)`。两种导出均不应用 `mask_truncated_turns`，有监督且声明了工具的 `length` 轮直接以 `truncated=True` 参与审计。
+Localhost 和 Sandbox 开启检测后调用 `export_training_trace(..., include_tool_turns=True)`，Sandbox 超时恢复调用 `export_partial_training_trace(..., include_tool_turns=True)`。两者均通过 `mask_truncated_turns: bool = False`（默认关闭）控制是否掩码 `length` 轮：默认保留 `length` 轮监督并直接以 `truncated=True` 参与审计；显式设 `mask_truncated_turns=True` 时，`length` 轮标签掩码为 `-100` 且不导出 `ToolTurn`（与 Trial 语义一致）。
 
 三个循环都在教师打分前调用 `agent_loop.py` 中的 `apply_glm_tool_protocol(...)`。审计区间采用原序列的左闭右开坐标，目标位置 `j` 对齐预测行 `j-1`。恢复时按工具掩码前的监督量判断轨迹完整性，避免将全被屏蔽的轨迹误报为 `TRACE_INCOMPLETE`。三个循环均跳过零监督分段的教师打分。Localhost 和 Sandbox 在任务校验和组级打分前剔除失败及零监督样本，释放没有留存分段的会话。Sandbox 按留存会话数检查 `min_valid_attempts`。
 

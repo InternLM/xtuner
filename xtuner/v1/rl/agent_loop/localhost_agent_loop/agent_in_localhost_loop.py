@@ -93,6 +93,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
     sample_timeout_s: float | None = None
     mode: Literal["train", "eval"] = "train"
     glm_tool_protocol_mode: GLMToolProtocolMode = "off"
+    mask_truncated_turns: bool = False
     requires_rollout_proxy: bool = True
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
@@ -113,6 +114,7 @@ class AgentInLocalhostLoopConfig(AgentLoopConfig):
             sample_timeout_s=self.sample_timeout_s,
             mode=self.mode,
             glm_tool_protocol_mode=self.glm_tool_protocol_mode,
+            mask_truncated_turns=self.mask_truncated_turns,
             require_turn_provenance=self.require_turn_provenance,
             retire_route_on_completion=self.retire_route_on_completion,
         )
@@ -123,6 +125,7 @@ class AgentInLocalhostLoop(AgentLoop):
 
     require_turn_provenance: bool = False
     retire_route_on_completion: bool = False
+    mask_truncated_turns: bool = False
 
     def __init__(
         self,
@@ -137,6 +140,7 @@ class AgentInLocalhostLoop(AgentLoop):
         require_turn_provenance: bool = False,
         retire_route_on_completion: bool = False,
         glm_tool_protocol_mode: GLMToolProtocolMode = "off",
+        mask_truncated_turns: bool = False,
     ):
         if hf_checkpoint is None:
             raise ValueError("hf_checkpoint must be provided for AgentInLocalhostLoop.")
@@ -153,6 +157,7 @@ class AgentInLocalhostLoop(AgentLoop):
         )
         self.require_turn_provenance = require_turn_provenance
         self.retire_route_on_completion = retire_route_on_completion
+        self.mask_truncated_turns = mask_truncated_turns
 
     async def generate_group(self, rollout_state: list[RolloutState], **kwargs) -> list[RolloutState]:
         async def generate_one(state: RolloutState) -> RolloutState:
@@ -310,6 +315,7 @@ class AgentInLocalhostLoop(AgentLoop):
             expected_request_ids=expected_request_ids,
             require_routed_experts=self.require_routed_experts,
             **({"include_tool_turns": True} if self.tool_detector is not None else {}),
+            **({"mask_truncated_turns": True} if self.mask_truncated_turns else {}),
         )
 
         rollout_state.input_ids = data["input_ids"]
