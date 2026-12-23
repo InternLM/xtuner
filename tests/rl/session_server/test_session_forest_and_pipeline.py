@@ -55,7 +55,7 @@ from xtuner.v1.rl.rollout.session_forest import (
 from xtuner.v1.rl.tool_protocol import ToolTurn
 
 
-_PLUGINS_DIR = Path(__file__).resolve().parents[2] / "plugins"
+_PLUGINS_DIR = Path(__file__).resolve().parents[3] / "plugins"
 
 
 def _import_failure():

@@ -37,7 +37,11 @@ from pathlib import Path
 
 import pytest
 from mini_agent import Failure
-from session_server_harness import (
+
+from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+from .harness import (
     A1,
     A2,
     A3,
@@ -49,9 +53,6 @@ from session_server_harness import (
     make_png_data_uri,
     make_routed_experts,
 )
-
-from xtuner.v1.rl.rollout.request_gate import ModelSettlementError
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 
 
 pytestmark = pytest.mark.asyncio
