@@ -523,14 +523,25 @@ class SequenceContext:
         """The token types of the whole row, split and padding included.
 
         In non-SP mode, returns ``mm_token_type_ids`` directly. In SP mode, returns the types
-        the split kept before cutting the row; ``None`` when the row has none.
+        the split kept before cutting the row, or gathers them from the ranks when the context
+        arrived shard by shard; ``None`` when the row has none.
 
         Returns:
             torch.Tensor | None: The token types of the whole row, or ``None`` when there are none.
         """
         if self._raw_mm_token_type_ids is not None:
             return self._raw_mm_token_type_ids
-        return self.mm_token_type_ids
+        if self.mm_token_type_ids is None:
+            return None
+        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() == 1:
+            return self.mm_token_type_ids
+        # A context rebuilt from a shard (`SequenceContext(**ctx.data)` and friends) arrives with
+        # the types of its shard only: gather the row back, as raw_input_ids does.
+        gathered = gather_for_sequence_parallel(
+            self.mm_token_type_ids, dim=1, sp_group=self.sequence_parallel_mesh.get_group()
+        )
+        self._raw_mm_token_type_ids = gathered
+        return self._raw_mm_token_type_ids
 
     @property
     def raw_inputs_embeds(self) -> torch.FloatTensor | None:
@@ -670,7 +681,11 @@ class SequenceContext:
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
-            raw_mm_token_type_ids=overrides.get("raw_mm_token_type_ids", self._raw_mm_token_type_ids),
+            # The types of the whole row describe the types being replaced: an override drops
+            # them, unless the caller says what the row's types now are.
+            raw_mm_token_type_ids=overrides.get(
+                "raw_mm_token_type_ids", None if "mm_token_type_ids" in overrides else self._raw_mm_token_type_ids
+            ),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
         )
@@ -733,6 +748,13 @@ class SequenceContext:
 
         if self.mm_token_type_ids is not None and hasattr(self.mm_token_type_ids, "to"):
             self.mm_token_type_ids = self.mm_token_type_ids.to(device)  # type: ignore
+
+        # The raw caches describe the same row as the tensors above: leaving them behind would hand
+        # out a tensor of another device than the one the context says it is on.
+        if self._raw_input_ids is not None:
+            self._raw_input_ids = self._raw_input_ids.to(device)  # type: ignore
+        if self._raw_mm_token_type_ids is not None:
+            self._raw_mm_token_type_ids = self._raw_mm_token_type_ids.to(device)  # type: ignore
 
         # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
 
