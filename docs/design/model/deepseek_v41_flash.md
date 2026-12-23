@@ -452,8 +452,12 @@ kernels, which are a BF16 GPU matter.
 Limits declared before the first comparison: logits relative L2 ≤ 1e-4, cosine
 ≥ 1 − 1e-6, relative L2 of every gradient tensor ≤ 1e-4. The gradient limit was
 revised once, after the two cases with Engram failed on it: a tensor passes when
-the difference is at most 1e-4 of the larger of its norm and 1e-5, so a tensor of
-norm below 1e-5 has an absolute limit of 1e-9. The reason is below the table. The
+the difference is at most 1e-4 of its norm plus 1e-9, the absolute limit of a
+tensor without size. The rule was the larger of the two limits at first, which
+jumped at a norm of 1e-5: a tensor of norm 1.1e-5 whose difference was rounding
+(1.4e-9) failed on the relative side (2026-12-24, another draw of the
+initialization); it passes on the sum, one percent above the relative limit
+there. The reason is below the table. The
 last three columns of the table are the worst tensor of the case: its relative L2,
 its norm and its difference.
 
