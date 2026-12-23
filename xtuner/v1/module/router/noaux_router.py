@@ -26,9 +26,8 @@ def _sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
     singular backward: ``exp`` overflows, and its gradient turns into NaN, above a logit of 177.
     """
     is_tail = logits < _SQRT_SOFTPLUS_STABLE_BELOW
-    threshold = torch.full_like(logits, _SQRT_SOFTPLUS_STABLE_BELOW)
-    plain = torch.nn.functional.softplus(torch.where(is_tail, threshold, logits)).sqrt()
-    tail = torch.exp(torch.where(is_tail, logits, threshold) * 0.5)
+    plain = torch.nn.functional.softplus(torch.where(is_tail, _SQRT_SOFTPLUS_STABLE_BELOW, logits)).sqrt()
+    tail = torch.exp(torch.where(is_tail, logits, _SQRT_SOFTPLUS_STABLE_BELOW) * 0.5)
     return torch.where(is_tail, tail, plain)
 
 
