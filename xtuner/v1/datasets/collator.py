@@ -466,7 +466,7 @@ def _deepseek_v41_span_tokens(data: DeepseekV41VLDataItem, downsample_ratio: int
 
 
 def deepseek_v41_vl_sft_collator(
-    instances: list[list[DeepseekV41VLDataItem]],
+    instances: list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem],
     pack_max_length: int,
     padding_token_idx: int,
     image_token_id: int,
@@ -479,7 +479,8 @@ def deepseek_v41_vl_sft_collator(
     patches.
 
     Args:
-        instances (list[list[DeepseekV41VLDataItem]]): Tokenized items, one inner list per pack.
+        instances (list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem]): Tokenized items, one
+            inner list per pack; a lone item is a pack of one, as ``pack_level="none"`` hands out.
         pack_max_length (int): Maximum packed token length.
         padding_token_idx (int): Padding token id for ``input_ids``.
         image_token_id (int): Image token id, re-checked against the patch grids after pack-level
@@ -497,6 +498,8 @@ def deepseek_v41_vl_sft_collator(
     """
     ret: list[ColateItem] = []
     for instance in instances:
+        if isinstance(instance, dict):
+            instance = [instance]
         # An item whose placeholders do not match its patch grids would misplace the visual features
         # at splice time. It is dropped with a warning before packing, so that one bad item does not
         # halt training; the pack is padded to its length either way, which keeps the collective
@@ -548,8 +551,15 @@ def deepseek_v41_vl_sft_collator(
 
         # The token types go through the same drop of the last token and the same padding as
         # `input_ids`, and each item is cut to its own token length first: the single-oversized-item
-        # truncation in `build_text_ctx_labels` knows nothing about them.
-        mm_token_type_ids = torch.cat([i["mm_token_type_ids"][:, : len(i["input_ids"])] for i in instance], dim=-1)
+        # truncation in `build_text_ctx_labels` knows nothing about them. An item that went through
+        # the text tokenizer alone carries no types: it is all text.
+        types = [
+            i["mm_token_type_ids"]
+            if "mm_token_type_ids" in i
+            else torch.zeros((1, len(i["input_ids"])), dtype=torch.long)
+            for i in instance
+        ]
+        mm_token_type_ids = torch.cat([item[:, : len(i["input_ids"])] for item, i in zip(types, instance)], dim=-1)
         mm_token_type_ids = mm_token_type_ids[:, :-1]
         if seq_ctx.num_padding > 0:
             mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)

@@ -197,3 +197,21 @@ class TestDeepseekV41TokenTypesThroughCatAndSplit:
         expected = torch.nn.functional.pad(expected, (0, 1))
         assert shard.mm_token_type_ids.shape == shard.input_ids.shape == (1, 7)
         assert torch.equal(shard.mm_token_type_ids, expected[:, rank * 7 : (rank + 1) * 7])
+
+
+class TestUnpackedAndTextOnlyItems:
+    def test_a_lone_item_is_a_pack_of_one(self):
+        # pack_level="none" 时一批是一个个样本，不是一包：单个样本照常处理，结果和装成一包一样。
+        item = _item([(6, 9)])
+        lone = _collate([item], pack_max_length=32)
+        packed = _collate([[item]], pack_max_length=32)
+        assert torch.equal(lone["seq_ctx"].input_ids, packed["seq_ctx"].input_ids)
+        assert torch.equal(lone["seq_ctx"].mm_token_type_ids, packed["seq_ctx"].mm_token_type_ids)
+
+    def test_an_item_without_token_types_is_text(self):
+        # 只走文本 tokenize 的样本没有 mm_token_type_ids：当全是文本处理。
+        item = _item()
+        del item["mm_token_type_ids"]
+        result = _collate([[item]], pack_max_length=32)
+        assert result["seq_ctx"].input_ids.shape == (1, 32)
+        assert not result["seq_ctx"].mm_token_type_ids.any()
