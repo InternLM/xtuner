@@ -14,7 +14,7 @@ Only the text of an assistant message and its ``<｜end▁of▁sentence｜>`` ar
 ``<｜Assistant｜></think>`` is what the model is given at inference and stays outside the supervised
 span.
 
-In thinking mode the prompt ends with ``<think>``. The assistant generates its reasoning,
+In thinking mode the prompt ends with ``<think>``. The assistant generates its ``reasoning_content``,
 ``</think>``, answer, DSML calls and EOS. Tool definitions and results stay outside the loss.
 
 An image block renders as an unsupervised placeholder ``<｜deepseek_image｜>``, with the
@@ -161,10 +161,9 @@ def _content_pieces(
 
 
 def _reasoning(message: dict[str, Any]) -> str:
-    primary, alias = message.get("reasoning_content"), message.get("thinking")
-    if primary is not None and alias is not None and primary != alias:
-        raise ValueError("Conflicting reasoning_content and thinking")
-    value = primary if primary is not None else alias
+    if message.get("thinking") is not None:
+        raise ValueError("Unsupported message field 'thinking'. Use 'reasoning_content' instead.")
+    value = message.get("reasoning_content")
     if value is None:
         return ""
     if not isinstance(value, str):
@@ -186,7 +185,7 @@ def _prepare_messages(messages: list[dict[str, Any]], tools: list[dict[str, Any]
         role = message.get("role")
         if role not in _ROLES:
             raise NotImplementedError(f"Unknown DeepSeek-V4.1 role: {role!r}")
-        if role != "assistant" and (message.get("tool_calls") or _reasoning(message)):
+        if role != "assistant" and (_reasoning(message) or message.get("tool_calls")):
             raise ValueError("Only an assistant may supply reasoning or tool calls")
         if role != "system" and message.get("tools"):
             raise ValueError("Put tool schemas on a system message or the sample")
@@ -502,9 +501,14 @@ class DeepseekV41ChatMessages(BaseModel):
             reasoning_effort=sample.get("reasoning_effort"),
             drop_thinking=sample.get("drop_thinking", True),
         )
+        # 逐条校验，避免前一条推理内容使后续消息的 thinking 别名漏检。
+        has_reasoning = False
+        for message in chat.messages:
+            if _reasoning(message):
+                has_reasoning = True
         # Some SFT datasets spell non-thinking chat as an explicit "none" effort.
         if chat.reasoning_effort == "none":
-            if chat.thinking_mode == "thinking" or any(_reasoning(m) for m in chat.messages):
+            if chat.thinking_mode == "thinking" or has_reasoning:
                 raise ValueError("reasoning_effort='none' conflicts with thinking mode or reasoning content")
             chat.thinking_mode = "chat"
             chat.reasoning_effort = None

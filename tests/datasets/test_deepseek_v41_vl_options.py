@@ -9,7 +9,8 @@ TestReasoningEffort:
     test_none_is_chat  数据显式关闭思考时在图文与纯文两条路径均按普通对话处理
     test_none_rejects_thinking  拒绝互相冲突的思考标记和内容
     test_reject_jinja_aliases  样本解析、图文缓存和训练均拒绝 Jinja 专属别名
-    test_nullable_thinking_options  顶层空列不影响助手消息中的思考内容
+    test_reject_message_thinking  拒绝消息中的非空 thinking 别名并提示标准字段
+    test_nullable_thinking_options  顶层和消息空列不影响助手消息中的思考内容
 TestToolImages:
     test_grouped_outputs  聚合工具结果与逐条返回的文本、监督及图片顺序一致
     test_bad_outputs  拒绝歧义、不完整或错误编号的工具回复
@@ -162,7 +163,7 @@ class TestReasoningEffort:
             text = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tiny_tokenizer())(item)
             assert text["input_ids"] == actual["input_ids"] and text["labels"] == actual["labels"]
 
-    @pytest.mark.parametrize("conflict", ["thinking_mode", "reasoning_content", "thinking"])
+    @pytest.mark.parametrize("conflict", ["thinking_mode", "reasoning_content"])
     def test_none_rejects_thinking(self, build, conflict):
         # 关闭思考却带有思考内容的样本应报错，不能悄悄丢掉标注。
         item = {"reasoning_effort": "none", "messages": [{"role": "assistant", "content": "Hello"}]}
@@ -205,18 +206,34 @@ class TestReasoningEffort:
         with pytest.raises(ValueError, match=field):
             fn(item)
 
+    @pytest.mark.parametrize("value", ["thanks", "", False])
+    def test_reject_message_thinking(self, build, value):
+        # 消息中的 thinking 即使是空串或 False 也应报错，缓存阶段跳过该样本。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world", "thinking": value}]
+        item = {"messages": messages}
+        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+            DeepseekV41ChatMessages.from_sample(messages, item)
+        fn = build()
+        fn.set_state("cache")
+        assert fn(item)["num_tokens"] == 0
+        fn.set_state("runtime")
+        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+            fn(item)
+
     def test_nullable_thinking_options(self, build):
-        # 顶层空列允许保留，助手消息的 thinking 与 reasoning_content 应生成相同的 token 和监督。
+        # 顶层和消息中的 None 空列均不影响标准推理内容的编码和监督。
         from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
 
         user = {"role": "user", "content": "Hello"}
-        assistant = {"role": "assistant", "content": "world"}
-        messages = [user, {**assistant, "thinking": "thanks"}]
+        assistant = {"role": "assistant", "content": "world", "reasoning_content": "thanks"}
+        messages = [user, {**assistant, "thinking": None}]
         item = {"thinking": None, "enable_thinking": None, "messages": messages}
         assert f"{THINK_START}thanks{THINK_END}" in DeepseekV41ChatMessages.from_sample(messages, item).get_prompt()
         fn = build()
         actual = fn(item)
-        expected = fn({"messages": [user, {**assistant, "reasoning_content": "thanks"}]})
+        expected = fn({"messages": [user, assistant]})
         assert actual["input_ids"] == expected["input_ids"]
         assert actual["labels"] == expected["labels"]
 

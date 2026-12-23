@@ -112,7 +112,7 @@ class TestThinkingAndTools:
         # 区分历史推理、当前推理和普通对话。
         messages = [
             {"role": "user", "content": "Hello"},
-            {"role": "assistant", "thinking": "old", "content": "world"},
+            {"role": "assistant", "reasoning_content": "old", "content": "world"},
             {"role": "system", "content": "system"},
             {"role": "assistant", "reasoning_content": "new", "content": "Sure"},
         ]
@@ -124,8 +124,8 @@ class TestThinkingAndTools:
         assert "<think>old</think>" in chat.model_copy(update={"drop_thinking": False}).get_prompt()
         plain = chat.model_copy(update={"thinking_mode": "chat"}).get_prompt()
         assert "Reasoning Effort" not in plain and "<think>" not in plain and "new" not in plain
-        with pytest.raises(ValueError, match="Conflicting"):
-            DeepseekV41ChatMessages(messages=[{**messages[1], "reasoning_content": "other"}]).get_prompt()
+        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+            DeepseekV41ChatMessages(messages=[{**messages[1], "thinking": "old"}]).get_prompt()
 
     def test_sft_supervises_reasoning_calls_answer_and_eos(self) -> None:
         # 只监督助手的推理、工具调用、回答和结束符。
@@ -329,7 +329,7 @@ class TestStructuredSFT:
         row = {
             "messages": [
                 {"role": "user", "content": "Hello"},
-                {"role": "assistant", "thinking": f"world{EOS}thanks", "content": "Sure"},
+                {"role": "assistant", "reasoning_content": f"world{EOS}thanks", "content": "Sure"},
             ]
         }
         full = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", literal_special_tokens=False).build(
