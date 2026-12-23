@@ -13,6 +13,9 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from xtuner._testing.deepseek_v41_checkpoint import RELEASED_TEXT
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config
+
 
 SCRIPT = Path("xtuner/tools/model_converters/make_deepseek_v41_crop.py")
 INDEX = "model.safetensors.index.json"
@@ -72,7 +75,12 @@ def write_release(path: Path) -> None:
             {
                 "model_type": "deepseek_v41",
                 "image_token_id": 129264,
-                "text_config": {"num_hidden_layers": LAYERS, "hidden_size": 4, "engram_layer_ids": [1, 2]},
+                "text_config": {
+                    "num_hidden_layers": LAYERS,
+                    "hidden_size": 4,
+                    "engram_layer_ids": [1, 2],
+                    "engram_num_embeddings": [30, 40],
+                },
                 "vision_config": {"num_hidden_layers": 2, "hidden_size": 4},
             }
         )
@@ -132,6 +140,7 @@ def check_index_and_config(save: Path):
         "hidden_size": 4,
         # Layer 2 is past the crop: its Engram table would be named but never held.
         "engram_layer_ids": [1],
+        "engram_num_embeddings": [30],
     }
     assert config["vision_config"] == {"num_hidden_layers": 2, "hidden_size": 4}
     assert config["image_token_id"] == 129264
@@ -259,3 +268,39 @@ class TestCrop:
         assert set(after) == set(tensors_before)
         for key, tensor in after.items():
             assert torch.equal(tensor, tensors_before[key]) and tensor.dtype == tensors_before[key].dtype, key
+
+    def test_the_cropped_config_loads_with_its_engram_tables_paired(self, tmp_path: Path):
+        # 裁掉的层带走的表要从 engram_num_embeddings 里一起去掉：层号和行数描述的是同一组表，原来只裁
+        # 层号，裁出来的配置一对不上，模型配置一构建就报"每个层号要有一个行数"。
+        source = tmp_path / "release"
+        write_release(source)
+        text = RELEASED_TEXT | {
+            "vocab_size": 11,
+            "num_hidden_layers": LAYERS,
+            "engram_layer_ids": [1, 2],
+            "engram_num_embeddings": [30, 40],
+        }
+        (source / "config.json").write_text(
+            json.dumps({"model_type": "deepseek_v41", "pad_token_id": 2, "eos_token_id": 1, "text_config": text})
+        )
+        save = tmp_path / "crop"
+
+        result = run(source, save)
+
+        assert result.returncode == 0, result.stderr
+        engram = DeepseekV41Config.from_hf(save).engram
+        assert engram.layer_ids == [1] and engram.num_embeddings == [30]
+
+    def test_a_config_with_its_text_fields_at_the_top_level_is_cropped_too(self, release: Path, tmp_path: Path):
+        # 只有文本主干的检查点把字段放在 config.json 的顶层：和模型的 from_hf 一样读得到。
+        config = json.loads((release / "config.json").read_text())
+        flat = {name: value for name, value in config.items() if name != "text_config"} | config["text_config"]
+        (release / "config.json").write_text(json.dumps(flat))
+        save = tmp_path / "flat"
+
+        result = run(release, save)
+
+        assert result.returncode == 0, result.stderr
+        config = json.loads((save / "config.json").read_text())
+        assert config["num_hidden_layers"] == KEPT
+        assert config["engram_layer_ids"] == [1] and config["engram_num_embeddings"] == [30]
