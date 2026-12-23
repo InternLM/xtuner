@@ -74,6 +74,7 @@ class DeepseekV41MTPConfig(BaseModel):
     num_experts_per_tok: int = Field(default=3, gt=0)
     num_anchors: int = Field(default=16, gt=0)
     tokens_per_anchor: int | None = Field(default=None, gt=0)
+    prioritize_spans: bool = False
     attn_backend: Literal["sdpa", "eager"] = "sdpa"
     enable_confidence_head: bool = True
     confidence_head_stop_gradient: bool = False
@@ -259,23 +260,37 @@ def build_anchor_candidate_mask(
 def _prioritize_documents(
     order: torch.Tensor,
     valid_counts: torch.Tensor,
-    doc_remaining: torch.Tensor,
+    doc_remaining: torch.Tensor | None,
     limit: int,
     generator: torch.Generator | None,
+    span_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Give each eligible document one random draw before filling the remaining
-    slots."""
-    # 同一文档的候选位置共享结束下标。用随机排列的整数名次选代表，避免浮点随机数并列。
+    """Give each eligible document a draw, then optionally cover distinct
+    supervised spans."""
     n = order.size(1)
     rank = torch.arange(n, device=order.device).expand_as(order)
-    ends = (rank + doc_remaining[:, :n]).gather(1, order)
-    first = order.new_full((order.size(0), n + 1), n)
-    first.scatter_reduce_(1, ends, rank.masked_fill(rank >= valid_counts[:, None], n), reduce="amin")
-    representative = first.gather(1, ends) == rank
+    valid_rank = rank.masked_fill(rank >= valid_counts[:, None], n)
+
+    def representatives(groups: torch.Tensor) -> torch.Tensor:
+        # 按随机排列中的整数名次选每组首个有效位置，避免浮点随机数并列。
+        group = groups.gather(1, order)
+        first = order.new_full((order.size(0), n + 1), n)
+        first.scatter_reduce_(1, group, valid_rank, reduce="amin")
+        return first.gather(1, group) == rank
+
+    # 同一文档的候选位置共享结束下标。未提供组包信息时整行视作一个文档。
+    ends = rank + doc_remaining[:, :n] if doc_remaining is not None else torch.zeros_like(rank)
+    representative = representatives(ends)
 
     # 行上限小于文档数时按文档等概率抽取，避免长文档凭候选数量抢占首轮名额。
     tie_break = torch.rand(order.shape, dtype=torch.float32, device=order.device, generator=generator)
-    priority = torch.where(representative, tie_break, rank + 1)
+    priority = rank + 1
+    if span_mask is not None:
+        # 文档末尾和无监督区间均无候选位置。每篇文档已选的位置也代表所在片段。
+        starts = span_mask & ~F.pad(span_mask[:, :-1], (1, 0), value=False)
+        span_first = representatives(starts.cumsum(dim=1))
+        priority = torch.where(span_first, tie_break + 1, rank + 2)
+    priority = torch.where(representative, tie_break, priority)
     selected = priority.topk(min(limit, n), dim=1, largest=False).indices
     return order.gather(1, selected), representative.sum(dim=1)
 
@@ -289,11 +304,14 @@ def sample_anchor_positions(
     doc_remaining: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
     tokens_per_anchor: int | None = None,
+    prioritize_spans: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample sorted positions without replacement, uniformly by default.
 
     With a token budget, round the eligible position count up to whole blocks and cover each eligible document once if
-    the row cap permits. Unused slots stay masked so all ranks keep the same draft shape.
+    the row cap permits. With ``prioritize_spans``, cover documents first and spend remaining slots on distinct
+    contiguous runs of eligible positions before drawing additional anchors. This does not increase the row budget.
+    Unused slots stay masked so all ranks keep the same draft shape.
     """
     if tokens_per_anchor is not None and tokens_per_anchor <= 0:
         raise ValueError("tokens_per_anchor must be positive")
@@ -316,13 +334,15 @@ def sample_anchor_positions(
     random_vals = torch.rand(bsz, num_candidates, device=device, generator=generator)
     random_vals = torch.where(valid, random_vals, torch.full_like(random_vals, 2.0))
     _, sorted_idx = random_vals.sort(dim=1)
+    budget = valid_counts
     if tokens_per_anchor is not None:
         # 只按可监督的相邻文本位置分配预算，忽略提示、图像、补齐和跨文档位置。
         budget = (valid_counts + tokens_per_anchor - 1) // tokens_per_anchor
-        if doc_remaining is not None:
-            sorted_idx, documents = _prioritize_documents(sorted_idx, valid_counts, doc_remaining, max_n, generator)
-            budget = torch.maximum(budget, documents)
-        valid_counts = budget
+    if prioritize_spans or (tokens_per_anchor is not None and doc_remaining is not None):
+        sorted_idx, documents = _prioritize_documents(
+            sorted_idx, valid_counts, doc_remaining, max_n, generator, valid if prioritize_spans else None
+        )
+        budget = torch.maximum(budget, documents)
     gathered = torch.gather(masked_indices, 1, sorted_idx)
     if num_candidates < max_n:
         pad = torch.full(
@@ -332,9 +352,9 @@ def sample_anchor_positions(
             device=device,
         )
         gathered = torch.cat([gathered, pad], dim=1)
-    keep_mask = torch.arange(max_n, device=device).unsqueeze(0) < valid_counts.unsqueeze(1)
+    keep_mask = torch.arange(max_n, device=device).unsqueeze(0) < budget.unsqueeze(1)
     selected = gathered[:, :max_n]
-    if tokens_per_anchor is not None:
+    if tokens_per_anchor is not None or prioritize_spans:
         # 先截取随机顺序中的有效名额，再按位置排序，否则短行会偏向开头。
         selected = selected.masked_fill(~keep_mask, seq_len + 1)
     anchors = selected.sort(dim=1).values
@@ -1301,6 +1321,7 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
                 loss_mask=token_loss_mask,
                 num_anchors=dspark.num_anchors,
                 tokens_per_anchor=dspark.tokens_per_anchor,
+                prioritize_spans=dspark.prioritize_spans,
                 device=input_ids.device,
                 doc_remaining=doc_remaining,
                 generator=dspark.anchor_generator(input_ids.device, data.get("global_row_index")),
