@@ -280,3 +280,28 @@ def test_a_split_table_initializes_its_rows_without_gathering_them(tmp_path, mon
         assert torch.equal(rows, whole.weight)
     finally:
         dist.destroy_process_group()
+
+
+def test_a_table_split_again_keeps_its_rows_and_a_failed_split_leaves_no_trace(tmp_path):
+    # 已经按行切过的表再切一次，会拿全局的 [start:end] 去切本卡已有的那一段，表就坏了。切到一半失败
+    # 也不该留下"已切分"的标记，否则重试会静默跳过剩下的表。
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+    try:
+        table = EngramTable(64, 4, initializer_range=0.5)
+        table.init_weights()  # finite rows to compare: the table is uninitialized memory before
+        with pytest.raises(ValueError, match="one-dimensional"):
+            table.shard_rows(init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "ep")))
+        assert not table.split_by_rows and table.rows_per_rank == 64
+
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("ep",))
+        table.shard_rows(mesh)
+        rows, rows_ptr = table.weight.to_local(), table.weight.to_local().data_ptr()
+        table.shard_rows(mesh)
+        # The same storage, not a copy: nothing was cut again.
+        assert table.weight.to_local().data_ptr() == rows_ptr and torch.equal(table.weight.to_local(), rows)
+        assert table.split_by_rows
+    finally:
+        dist.destroy_process_group()

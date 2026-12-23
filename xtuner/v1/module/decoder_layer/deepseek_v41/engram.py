@@ -464,19 +464,27 @@ class EngramTable(nn.Module):
         splits. Whatever shards the model after that has to leave the parameter alone: nothing casts
         it for the forward and nothing reduces its gradient.
 
+        Splitting a table that is split already over the same mesh does nothing. A table whose split
+        failed halfway is not marked as split: the next call splits what is left.
+
         Args:
             device_mesh (DeviceMesh): One-dimensional mesh of the ranks that split the table.
             dtype (torch.dtype | None): Storage dtype of a table that is not trained, which has no
                 master weights. A table that is trained keeps the dtype it has. Rows of the table
                 that do not reach every rank of the mesh raise ``ValueError``.
         """
+        if device_mesh.ndim != 1:
+            raise ValueError(f"shard_rows takes a one-dimensional mesh, got one of {device_mesh.ndim} dimensions")
+        if self.split_by_rows:
+            # The weight holds this rank's rows only now: cutting it again would take them for the table.
+            if not torch.equal(device_mesh.mesh, cast(DTensor, self.weight).device_mesh.mesh):
+                raise RuntimeError("This Engram table is split by rows over another mesh already.")
+            return
         world_size = device_mesh.size()
         start, end = shard_row_range(device_mesh.get_local_rank(), self.num_embeddings, world_size)
         full = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
         if dtype is not None and not self.weight.requires_grad:
             full = full.to(dtype)
-        self.rows_per_rank = -(-self.num_embeddings // world_size)
-        self.split_by_rows = True
         self.register_parameter(
             "weight",
             nn.Parameter(
@@ -492,6 +500,8 @@ class EngramTable(nn.Module):
                 requires_grad=self.weight.requires_grad,
             ),
         )
+        self.rows_per_rank = -(-self.num_embeddings // world_size)
+        self.split_by_rows = True
 
     def forward(self, rows: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
         """Look up table rows.
