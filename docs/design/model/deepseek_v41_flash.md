@@ -1185,7 +1185,8 @@ patch through the vision side on every rank, under both settings.
 
 ### 9.5 Against the references
 
-All on the CPU, in FP32, on 2026-12-12, with the blocks of the tower eager.
+All on the CPU, in FP32, on 2026-12-12, with the blocks of the tower eager; the
+vision gradients of the table re-measured on 2026-12-23.
 
 The vision side (a tower of three blocks, a head of width 16) is the same as
 AutoModel's, bit for bit. With the released weights (32 blocks) it is within
@@ -1199,16 +1200,19 @@ within 1e-4 of the larger of its norm and 1e-5.
 
 | Row | Logits, relative L2 | Text gradients, worst as a part of what is allowed | Vision gradients, worst |
 |---|---|---|---|
-| One document, two images | 1.6e-7 | 0.23 | 9.4e-8 |
-| The same, with Engram | 1.3e-7 | 0.16 | 6.2e-8 |
-| Three documents on compression boundaries | 1.5e-7 | 0.14 | 9.0e-8 |
-| The same, with Engram and a right padding of 2 | 1.5e-7 | 0.10 | 5.8e-8 |
-| Three documents, the third off a boundary | 1.5e-7 | 0.15 | 6.8e-8 |
-| The same, with a right padding of 3 | 1.6e-7 | 0.19 | 5.8e-8 |
+| One document, two images | 1.6e-7 | 0.23 | 4.0e-7 |
+| The same, with Engram | 1.3e-7 | 0.16 | 3.4e-7 |
+| Three documents on compression boundaries | 1.5e-7 | 0.14 | 4.2e-7 |
+| The same, with Engram and a right padding of 2 | 1.5e-7 | 0.10 | 3.2e-7 |
+| Three documents, the third off a boundary | 1.5e-7 | 0.15 | 3.3e-7 |
+| The same, with a right padding of 3 | 1.6e-7 | 0.19 | 5.4e-7 |
 
 The last column is the relative L2 of a tensor whose norm is above the floor
 and the difference over the floor below it. The two vision sides give the same
-features bit for bit on these rows.
+features bit for bit on these rows. The vision column was re-measured on
+2026-12-23: the check that produced the earlier numbers read the best of the
+sorted differences instead of the worst, so they were the smallest values, not
+the largest (§9.6); every value stays far inside the 1e-4 rule either way.
 
 A row without images gives the logits of the text-only backbone bit for bit,
 with the same weights. Two and four interpreters over gloo give the loss, the
