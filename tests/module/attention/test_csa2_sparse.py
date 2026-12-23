@@ -26,9 +26,6 @@ def test_window_slots_follow_the_causal_window():
         position_ids=torch.arange(6).unsqueeze(0),
         positions=torch.arange(6),
         window_size=3,
-        window_length=6,
-        kv_length=6,
-        main_width=0,
         topk_indices=None,
         pad_multiple=4,
     )
@@ -61,9 +58,6 @@ def test_the_slot_count_is_a_multiple_of_128_by_default(sequence, main_width, to
         position_ids=torch.arange(sequence).unsqueeze(0),
         positions=torch.arange(sequence),
         window_size=128,
-        window_length=sequence,
-        kv_length=sequence + main_width,
-        main_width=main_width,
         topk_indices=indices if topk else None,
     )
     expected = min(sequence, 128) + topk
@@ -79,9 +73,6 @@ def test_window_never_crosses_a_document_boundary():
         position_ids=position_ids,
         positions=torch.arange(6),
         window_size=4,
-        window_length=6,
-        kv_length=6,
-        main_width=0,
         topk_indices=None,
         pad_multiple=1,
     )
@@ -106,9 +97,6 @@ def test_main_kv_slots_are_shifted_past_the_window_and_padded_queries_get_nothin
         position_ids=torch.tensor([[0, 1, 2, 0, 1, 2]]),
         positions=torch.arange(6),
         window_size=2,
-        window_length=6,
-        kv_length=8,
-        main_width=2,
         topk_indices=topk_indices,
         pad_multiple=4,
     )
