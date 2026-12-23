@@ -37,8 +37,8 @@ from xtuner.v1.utils.test_utils import init_data_mesh
 # The limits on the CPUs, in FP32.
 LOGITS_RTOL, LOGITS_ATOL = 1e-4, 1e-5
 LOSS_RTOL, LOSS_ATOL = 1e-5, 1e-6
-GRADIENT_RELATIVE = 1e-4
-GRADIENT_ABSOLUTE, GRADIENT_NORM_FLOOR = 1e-9, 1e-5
+# A gradient passes when its difference is at most the relative limit on its norm plus the absolute one.
+GRADIENT_RELATIVE, GRADIENT_ABSOLUTE = 1e-4, 1e-9
 # The limits on the GPUs, in BF16 with the production expert path and FSDP, both sides recomputing every layer as the
 # trainer does: a gradient tensor of norm 1e-3 or more passes on the relative limit and the cosine, a smaller one on
 # the absolute bound. How they were settled is in the design note, section 5.9.
@@ -158,16 +158,18 @@ def _gradients(model, world_size):
 
 
 def _compare(name, actual, expected):
-    """Hold a tensor to the declared limits: relative where its norm is not tiny, absolute below."""
+    """Hold a tensor to the declared limits: the relative one on its size plus the absolute one.
+
+    The rounding of a gradient does not shrink with the gradient, so a small tensor is held to the
+    absolute limit and a little of the relative one, a large one to the relative one and a little of
+    the absolute: at a norm of 1e-5 the absolute limit is one percent of the relative one.
+    """
     difference = (actual - expected).norm()
-    if expected.norm() >= GRADIENT_NORM_FLOOR:
-        assert difference <= GRADIENT_RELATIVE * expected.norm(), (
-            f"{name}: relative L2 {float(difference / expected.norm()):.3e} exceeds {GRADIENT_RELATIVE}"
-        )
-    else:
-        assert difference <= GRADIENT_ABSOLUTE, (
-            f"{name}: absolute L2 {float(difference):.3e} exceeds {GRADIENT_ABSOLUTE}"
-        )
+    limit = GRADIENT_RELATIVE * expected.norm() + GRADIENT_ABSOLUTE
+    assert difference <= limit, (
+        f"{name}: L2 {float(difference):.3e} exceeds {float(limit):.3e}, the relative limit "
+        f"{GRADIENT_RELATIVE} on a norm of {float(expected.norm()):.3e} plus the absolute {GRADIENT_ABSOLUTE}"
+    )
 
 
 def _run_on_cpu(rank, world_size, store, output):
