@@ -42,6 +42,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.module.decoder_layer.deepseek_v41 import engram
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     EngramConfig,
     EngramTable,
@@ -363,6 +364,23 @@ def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
     torch.testing.assert_close(table(rows), whole[rows], rtol=0, atol=0)
 
 
+def _check_a_table_initialized_after_its_split(mesh: DeviceMesh):
+    # 先切分、后从零初始化的表，每个 rank 手里的行要和整表初始化留在那些位置的行相同：从零训练时
+    # 表的内容不随切分变化。块取得比表小，让一个 rank 的行从一块的中间开始。
+    rank, world_size = mesh.get_local_rank(), mesh.size()
+    assert rank is not None
+    with patch.object(engram, "_ROWS_PER_BLOCK", 16, create=True):
+        torch.manual_seed(7)
+        whole = EngramTable(113, 4, initializer_range=0.5)
+        whole.init_weights()
+        torch.manual_seed(7)
+        table = EngramTable(113, 4, initializer_range=0.5)
+        table.shard_rows(mesh)
+        table.init_weights()
+    start, end = shard_row_range(rank, 113, world_size)
+    assert torch.equal(table.weight.to_local(), whole.weight[start:end])
+
+
 def _check_a_failed_split_is_retried(mesh: DeviceMesh):
     # 切到一半失败不该留下"已切分"的标记：重试要把剩下的表切完，而不是静默跳过。
     with patch("torch.cuda.Stream"):
@@ -391,6 +409,7 @@ def _run_on_cpu(rank, world_size, store, released, output):
         mesh = init_device_mesh("cpu", (world_size,))
         _check_a_table_split_by_something_else_is_refused(mesh)
         _check_split_table(mesh)
+        _check_a_table_initialized_after_its_split(mesh)
         _check_model_with_split_tables(mesh)
         _check_released_table_is_loaded_by_rows(mesh, Path(released))
         _check_a_failed_split_is_retried(mesh)
@@ -454,7 +473,9 @@ def _loss_and_table_gradient(split, ep_size, hooks):
             param_dtype=torch.bfloat16, reduce_dtype=torch.float32, torch_compile=False, ep_size=ep_size
         )
     )
-    model.init_weights()
+    # 块取得比表小：从零填出来的切分表跨了好几块，下面拿它的损失和整表的比。
+    with patch.object(engram, "_ROWS_PER_BLOCK", 16, create=True):
+        model.init_weights()
     table = model.layers["1"].engram.embed
     weight = table.weight
     start, end = shard_row_range(rank, table.num_embeddings, world_size)

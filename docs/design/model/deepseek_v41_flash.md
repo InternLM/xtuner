@@ -274,8 +274,15 @@ table stays where the other parameters are).
   which is what `Shard(0)` and `torch.chunk` give it. The first table of the
   release divides by eight; the second does not, so its last rank owns six
   rows fewer. The split is the one the rest of XTuner assumes for a `Shard(0)`, so
-  the initialization and the checkpoint code of the base class cut the table
-  the same way. A table whose rows do not reach every rank is rejected.
+  the checkpoint code of the base class cuts the table the same way. A table
+  whose rows do not reach every rank is rejected.
+- **Initialization.** `EngramTable.init_weights` fills the rows of the rank
+  without gathering the table: the generic initializer would materialize the
+  whole logical table first, 732 GiB on the largest released table. The rows
+  come in blocks of 65,536, every block from a generator seeded with the seed
+  of the run and the first row of the block, and a rank draws whole blocks and
+  keeps its rows of them. A row is the same whichever rank holds it, as it is
+  for a parameter the generic initializer fills.
 - **Parameter.** The weight becomes a `Shard(0)` DTensor on a mesh of all the
   ranks, and FSDP leaves it alone through the new `BaseModel._fsdp_ignored_params`
   hook: it is not sharded again, not cast for the forward, and its gradient is
