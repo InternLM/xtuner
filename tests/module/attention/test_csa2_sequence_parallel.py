@@ -63,6 +63,13 @@ def _check_stretches(rank, world_size, store, output):
         first, second = whole.split(mesh), whole.split(mesh)
         assert torch.equal(whole.position_ids, positions) and whole.position_ids.shape == positions.shape
         assert torch.equal(first.input_ids, second.input_ids) and torch.equal(first.position_ids, second.position_ids)
+        # Nor does it remember the mesh: it is still a whole row, whose raw ids are its own and which
+        # ``cat`` takes back.
+        assert whole.sequence_parallel_mesh is None and first.sequence_parallel_mesh is mesh
+        assert whole.raw_input_ids is whole.input_ids
+        whole = row([3, 5])
+        whole.split(mesh)
+        assert torch.equal(SequenceContext.cat([whole]).input_ids, whole.input_ids)
         # The second row's padding crosses into a shard that holds nothing else on four ranks; the
         # row's padding count is still the whole row's.
         for lengths, padding, alignment in (
