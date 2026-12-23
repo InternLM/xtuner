@@ -626,6 +626,9 @@ class Trainer:
         self._snapshot_interval = snapshot_interval
         self._check_health_interval = check_health_interval
         self._hf_max_keep = hf_max_keep
+        # A negative interval has every step for a multiple: it would export at each step.
+        if hf_interval is not None and hf_interval < 0:
+            raise ValueError(f"hf_interval must be None or not negative, got {hf_interval}")
         self._hf_interval = hf_interval or None  # 0: never
 
         if fsdp_cfg is None:
@@ -749,7 +752,8 @@ class Trainer:
             assert_info = (
                 f"`hf_interval`: {hf_interval}, `hf_max_keep`: {hf_max_keep} and "
                 f"`async_hf_export`: {async_hf_export} "
-                f"should be None when `load_from` is not a Huggingface model path, "
+                f"should be off (hf_interval None or 0, hf_max_keep None, async_hf_export False) when "
+                f"`load_from` is not a Huggingface model path, "
             )
             if is_hf_path is False and error_info is not None:
                 assert_info += f", HF path load error Info: {error_info}"

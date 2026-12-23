@@ -162,9 +162,10 @@ trainer = TrainerConfig(
     sp_size=SP_SIZE,
     checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    # Zero never exports: save_hf refuses the Engram tables once they are split by rows.
+    # Zero never exports and keeps nothing: save_hf refuses the Engram tables once they are split
+    # by rows, and a keep count is refused when `load_from` is not a Huggingface model path.
     hf_interval=int(os.environ.get("HF_INTERVAL", "0")),
-    hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
+    hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "0")) or None,
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],

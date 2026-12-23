@@ -243,6 +243,34 @@ class TestTrainerSaveHF(DistributedTestBase):
         assert trainer._engine.save_hf_calls == []
 
     @patch("xtuner.v1.train.trainer.is_hf_model_path", Mock(return_value=True))
+    @prepare
+    def test_hf_interval_refuses_a_negative_interval(self):
+        """A negative ``hf_interval`` has every step for a multiple: it would export at each step."""
+        # The check comes before anything that needs a process group.
+        with self.assertRaisesRegex(ValueError, "hf_interval must be None or not negative, got -1"):
+            Trainer(
+                load_from=str(self.fake_hf_model_dir),
+                model_cfg=Qwen3MoE30BA3Config(),
+                optim_cfg=AdamWConfig(lr=1e-4, weight_decay=0.01),
+                fsdp_cfg=FSDPConfig(tp_size=1),
+                dataset_cfg=[
+                    {
+                        "dataset": DatasetConfig(name="alpaca", anno_path=self.alpaca_path, sample_ratio=1.0),
+                        "tokenize_fn": FTDPTokenizeFnConfig(),
+                    },
+                ],
+                dataloader_cfg=DataloaderConfig(),
+                lr_cfg=LRConfig(lr_type="constant", warmup_ratio=0.1, lr_min=1e-6),
+                tokenizer_path=self.tokenizer_path,
+                global_batch_size=2,
+                total_step=10,
+                work_dir=str(self.work_dir),
+                hf_interval=-1,
+                seed=42,
+                debug=False,
+            )
+
+    @patch("xtuner.v1.train.trainer.is_hf_model_path", Mock(return_value=True))
     @patch("xtuner.v1.train.trainer.Trainer.build_engine", Mock(side_effect=lambda *args, **kwargs: FakeEngine()))
     @patch("xtuner.v1.train.trainer.Trainer._prepare_model_input", Mock(return_value=[]))
     @prepare
