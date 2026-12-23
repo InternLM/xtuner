@@ -3,7 +3,7 @@ from typing import Any, Literal, Optional, Tuple
 
 import torch.distributed as dist
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from torch import Tensor
 from typing_extensions import Annotated
 
@@ -124,6 +124,18 @@ class MuonConfig(OptimConfig):
             "to at least this many bytes; the rest stays on the device. None keeps all of it on the host"
         ),
     ] = None
+
+    @model_validator(mode="after")
+    def _validate_swap_budget(self) -> "MuonConfig":
+        # The same rule the optimizer's constructor holds, refused at the configuration already: a
+        # budget only with the swap on, and positive (a zero budget swaps nothing).
+        if self.swap_optimizer_bytes is not None and (not self.swap_optimizer or self.swap_optimizer_bytes <= 0):
+            raise ValueError(
+                f"Invalid swap_optimizer_bytes: {self.swap_optimizer_bytes}; it needs swap_optimizer=True and a "
+                "positive budget"
+            )
+        return self
+
     moe_gate_up_joint: Annotated[
         bool,
         Parameter(help="Orthogonalize each expert's fused gate and up projections as one matrix (default: two)"),

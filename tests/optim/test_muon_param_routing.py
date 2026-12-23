@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -133,3 +134,11 @@ class TestMuonParamRouting:
         assert groups[id(model.lookup.table.weight)].get("algorithm") == "adamw"
         assert groups[id(model.lookup.scale)].get("algorithm") == "adamw"
         assert "algorithm" not in groups[id(model.lookup.matrix.weight)]
+
+
+def test_the_config_refuses_a_swap_budget_without_the_swap():
+    # 配置层就拒绝：预算为 0 或负数、或没开 swap_optimizer 就给预算，都和构造器同一条规则。
+    for swap, budget in ((False, 1024), (True, 0), (True, -1)):
+        with pytest.raises(ValueError, match="Invalid swap_optimizer_bytes"):
+            MuonConfig(swap_optimizer=swap, swap_optimizer_bytes=budget)
+    assert MuonConfig(swap_optimizer=True, swap_optimizer_bytes=1024).swap_optimizer_bytes == 1024
