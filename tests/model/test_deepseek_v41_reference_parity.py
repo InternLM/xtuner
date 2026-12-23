@@ -11,7 +11,6 @@ The acceptance limits below were declared before any whole-model comparison was 
 
 import json
 import os
-from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -714,14 +713,10 @@ RELEASED_WEIGHTS = "XTUNER_TEST_DEEPSEEK_V41_WEIGHTS"
 def load_on_cpu(model, source):
     """Load a checkpoint into a model that lives on the CPU.
 
-    The base class profiles accelerator memory while loading and synchronizes the accelerator afterwards; a CPU-only
-    process has neither.
+    Nothing is patched: without an accelerator the base class takes its own CPU path, and with one its profiling
+    and its wait for the accelerator run as they are.
     """
-    with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
-        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
-    ):
-        return model.from_hf(source, strict=True)
+    return model.from_hf(source, strict=True)
 
 
 def reference_decode(checkpoint, key, reference):
