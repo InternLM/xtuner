@@ -9,16 +9,15 @@ therefore receives the previous site's ``pre`` and returns its own for the next 
 
 The cross-layer state travels the same way through
 :class:`~xtuner.v1.module.attention.csa2.state.CSA2State`: in through ``csa2_state`` (main KV,
-indexer keys, selection, Engram hash rows), out through the layer output. Only
-:meth:`_pre_moe_forward` / :meth:`_post_moe_forward` / :meth:`_build_output` are overridden, so
-the expert dispatch and combine pipeline of the base class runs unchanged and treats
-:class:`_V41Residual` as an opaque payload.
+indexer keys, selection, Engram hash rows), out through the layer output. The ``forward`` is
+written out: the attention does not add to a residual the way the base class expects, and the
+MoE site's coefficients are not a residual either. The expert dispatch and combine, and the
+shared experts, are the base class's.
 """
 
-from typing import Any, Callable, NamedTuple, cast
+from typing import Any, Callable, cast
 
 import torch
-from typing_extensions import override
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module import AttnOutputs, RouterResults
@@ -31,18 +30,8 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     MoEDecoderLayerOutput,
     _prepare_rollout_routed_experts_for_router,
 )
-from xtuner.v1.utils import ForwardState
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
-
-
-class _V41Residual(NamedTuple):
-    """Opaque payload the base class passes from ``_pre_moe_forward`` to
-    ``_post_moe_forward``."""
-
-    streams: torch.Tensor  # [batch, sequence, hc_mult, hidden_size], after the attention write-back
-    post: torch.Tensor
-    comb: torch.Tensor
 
 
 class DeepseekV41DecoderLayerOutput(MoEDecoderLayerOutput):
@@ -74,10 +63,10 @@ def _init_hc_params(module: torch.nn.Module, site: str, initializer_range: float
 
 
 def _hc_params(module: torch.nn.Module, site: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Materialize one site's ``(fn, base, scale)`` as plain tensors."""
+    """Materialize one site's ``(fn, scale, base)`` as plain tensors."""
     tensors = [
         materialize_full(cast(torch.Tensor, getattr(module, f"hc_{site}_{s}")), name=f"hc_{site}_{s}")
-        for s in ("fn", "base", "scale")
+        for s in ("fn", "scale", "base")
     ]
     return tensors[0], tensors[1], tensors[2]
 
@@ -155,31 +144,6 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         assert not isinstance(position_embeddings, list)
         if self.engram is not None and (csa2_state is None or csa2_state.engram_hash_ids is None):
             raise ValueError("An Engram block requires the Engram hash rows in the CSA2 state")
-        attention_kwargs: dict[str, object] = {"pre_mix": pre_mix, "csa2_state": csa2_state}
-        return cast(
-            DeepseekV41DecoderLayerOutput,
-            self._forward(
-                hidden_states=hidden_states,
-                seq_ctx=seq_ctx,
-                position_embeddings=position_embeddings,
-                attention_kwargs=attention_kwargs,
-            ),
-        )
-
-    @override
-    def _pre_moe_forward(  # type: ignore[override]
-        self,
-        hidden_states: torch.Tensor,
-        seq_ctx: SequenceContext,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        state: ForwardState,
-        past_key_values: list[list[torch.Tensor]] | None = None,
-        attention_kwargs: dict[str, object] | None = None,
-    ) -> tuple[_V41Residual, torch.Tensor, RouterResults, dict[str, Any]]:
-        assert state == ForwardState.TRAINING, "DeepSeek-V4.1 decoder layers only support training"
-        kwargs = attention_kwargs or {}
-        pre_mix = cast("torch.Tensor | None", kwargs.get("pre_mix"))
-        csa2_state = cast("CSA2State | None", kwargs.get("csa2_state"))
 
         streams = hidden_states
         if self.engram is not None:
@@ -207,53 +171,32 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
 
         # ---- MoE site: collapse with the attention site's pre
         ffn_mix = self._site_mix(streams, "ffn", self.post_attention_layernorm.variance_epsilon)
-        hidden_states = self.post_attention_layernorm(hc_collapse(streams, attn_mix.pre))
+        moe_input = self.post_attention_layernorm(hc_collapse(streams, attn_mix.pre))
 
         if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
             rollout_routed_experts = seq_ctx.rollout_routed_experts[:, self.layer_idx, :]
             rollout_routed_experts = _prepare_rollout_routed_experts_for_router(
                 rollout_routed_experts,
-                hidden_states,
+                moe_input,
                 offload_rollout_routed_experts=seq_ctx.offload_rollout_routed_experts,
             )
         else:
             rollout_routed_experts = None
-        router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
+        router_results: RouterResults = self.gate(moe_input, rollout_routed_experts)
 
-        # The MoE-site pre belongs to the next site; ride it out next to the attention outputs.
-        outputs: dict[str, Any] = {**attn_outputs, "pre_mix": ffn_mix.pre}
-        return _V41Residual(streams, ffn_mix.post, ffn_mix.comb), hidden_states, router_results, outputs
-
-    @override
-    def _post_moe_forward(
-        self,
-        combined_hidden_states: torch.Tensor,
-        residual: torch.Tensor | _V41Residual,
-        shared_experts_out: torch.Tensor | None,
-    ) -> torch.Tensor:
-        assert isinstance(residual, _V41Residual)
+        combined = self._routed_experts(moe_input, router_results)
         if self.n_shared_experts > 0:
-            assert shared_experts_out is not None
-            combined_hidden_states = combined_hidden_states + shared_experts_out
-        combined_hidden_states = combined_hidden_states * self.hidden_factor
-        return hc_post(combined_hidden_states, residual.streams, residual.post, residual.comb)
+            combined = combined + self._shared_experts_forward(hidden_states=moe_input)
+        streams = hc_post(combined * self.hidden_factor, streams, ffn_mix.post, ffn_mix.comb)
 
-    @override
-    def _build_output(
-        self,
-        *,
-        hidden_states: torch.Tensor,
-        router_results: RouterResults,
-        attn_outputs: AttnOutputs,
-    ) -> DeepseekV41DecoderLayerOutput:
-        output = super()._build_output(
-            hidden_states=hidden_states, router_results=router_results, attn_outputs=attn_outputs
-        )
-        # The base type lists the shared keys only; the two DeepSeek-V4.1 keys ride along in the same dict.
+        # The base type lists the shared keys only; the CSA² state rides along in the same dict.
         extra = cast(dict[str, Any], attn_outputs)
         return DeepseekV41DecoderLayerOutput(
-            **output,
-            pre_mix=cast(torch.Tensor, extra["pre_mix"]),
+            hidden_states=streams,
+            router_logits=router_results["logits"],
+            router_weights=router_results["router_weights"],
+            router_topk_ids=router_results["topk_ids"],
+            pre_mix=ffn_mix.pre,
             csa2_state=cast(CSA2State, extra["csa2_state"]),
         )
 
