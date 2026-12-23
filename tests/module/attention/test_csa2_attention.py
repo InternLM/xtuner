@@ -456,7 +456,7 @@ def _flash_mla_cudnn_available() -> bool:
     try:
         from xtuner.v1.ops.sparse_mla import ensure_flash_mla_cudnn_runtime_available
 
-        ensure_flash_mla_cudnn_runtime_available()
+        ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
         return True
     except Exception:
         return False
@@ -484,7 +484,7 @@ def test_kernel_backend_matches_the_torch_backend(layer_idx, monkeypatch):
     # refuses the kernel backend under it, so lift it where both read it.
     monkeypatch.setattr(cudnn_dsa, "XTUNER_DETERMINISTIC", False)
     monkeypatch.setattr("xtuner.v1.utils.XTUNER_DETERMINISTIC", False)
-    sparse_mla.ensure_flash_mla_cudnn_runtime_available()
+    sparse_mla.ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
     torch.manual_seed(0)
     reference = build_released(layer_idx, "torch")
     kernel = build_released(layer_idx, "flash_mla_cudnn")
