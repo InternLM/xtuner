@@ -80,12 +80,16 @@ class TestDSparkVisionLanguage:
             assert all(torch.isfinite(g).all() for g in grads)
             assert any(g.count_nonzero() for g in grads) == trainable
 
-    @pytest.mark.parametrize("explicit", [False, True])
-    def test_image_spans_are_not_draft_tokens(self, explicit: bool) -> None:
+    @pytest.mark.parametrize(
+        ("explicit", "stride", "spans"), [(False, None, False), (False, 3, False), (False, 3, True), (True, 3, True)]
+    )
+    def test_image_spans_are_not_draft_tokens(self, explicit: bool, stride: int | None, spans: bool) -> None:
         # 即使标签覆盖整行，图片及其边界也不能成为草稿锚点或监督目标。
         row = image_row([WITH_TWO_IMAGES])
         cfg = vision_language_config(tiny_mtp_config(vocab_size=64), compile_cfg=False)
         cfg.text_config.dspark.num_anchors = row.input_ids.numel()
+        cfg.text_config.dspark.tokens_per_anchor = stride
+        cfg.text_config.dspark.prioritize_spans = spans
         batch = [{"seq_ctx": row, "shifted_labels": row.input_ids.roll(-1, dims=1)}]
         if explicit:
             batch[0]["anchor_positions"] = torch.arange(row.input_ids.numel() - 1).unsqueeze(0)
@@ -173,6 +177,7 @@ class TestDSparkVisionLanguage:
         if node_rank:
             env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", REFERENCE_NUMERICS="1", MTP_ANCHOR_SEED="9")
             env["PACK_LENGTH_BUCKETS"] = "16384,32768"
+            env.update(MTP_TOKENS_PER_ANCHOR="1024", MTP_PRIORITIZE_SPANS="1")
             if vl:
                 env.update(VL_MIN_PIXELS="7056", VL_MAX_PIXELS="262144", VL_MAX_IMAGE_TOKENS="128", CACHE_TAG="custom")
         proc = subprocess.run(
@@ -200,6 +205,8 @@ class TestDSparkVisionLanguage:
         assert text.freeze_backbone and text.dspark.num_anchors == 16 and text.reference_numerics == bool(node_rank)
         assert text.dspark.anchor_seed == (9 if node_rank else 101)
         assert text.dspark.anchor_mode == ("fixed" if node_rank else "dynamic")
+        assert text.dspark.tokens_per_anchor == (1024 if node_rank else None)
+        assert text.dspark.prioritize_spans is bool(node_rank)
         assert trainer.sp_size == trainer.global_batch_size == 8 and trainer.total_step == 20
         assert trainer.fsdp_cfg.ep_size == text.ep_size == 2 and trainer.debug_skip_save
         assert trainer.fsdp_cfg.reduce_dtype == torch.float32 and trainer.fsdp_cfg.fp32_lm_head
