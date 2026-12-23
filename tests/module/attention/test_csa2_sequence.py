@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row
+from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row, document_offsets
 
 
 def row(lengths, padding=0):
@@ -25,6 +25,23 @@ def row(lengths, padding=0):
         num_padding=padding,
         device="cpu",
     )
+
+
+def test_a_row_without_ids_takes_its_length_from_the_embeds():
+    ctx = row([4, 8], padding=3).copy(input_ids=None, inputs_embeds=torch.zeros(1, 15, 4))
+    assert document_offsets(ctx) == (0, 4, 12)
+
+
+def test_a_misaligned_row_of_a_rollout_is_refused_rather_than_rerouted():
+    # The second document starts at token 5, off a boundary of 2: the row would be re-laid-out.
+    ctx = row([5, 8])
+    ctx.rollout_routed_experts = torch.zeros(1)
+    with pytest.raises(NotImplementedError, match="routed experts"):
+        compression_aligned_row(ctx, alignment=2)
+    # A row already on boundaries keeps its context, rollout experts and all.
+    ctx = row([4, 8])
+    ctx.rollout_routed_experts = torch.zeros(1)
+    assert compression_aligned_row(ctx, alignment=2) is None
 
 
 @pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 3), ([6, 2, 8], 5)])
