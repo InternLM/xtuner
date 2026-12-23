@@ -7,6 +7,8 @@ from collections.abc import Sequence
 
 import torch
 
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import llm_grid
+
 
 def check_image_grid(num_patches: int, grid_thw: torch.Tensor) -> list[tuple[int, int]]:
     """The patch grid of every image of a pack, checked against the patches.
@@ -111,8 +113,9 @@ def host_grid(grids: Sequence[tuple[int, int]]) -> torch.Tensor:
 
 
 def merged_tokens(grids: Sequence[tuple[int, int]], ratio: int) -> list[int]:
-    """The tokens the aligner makes of every image of a pack: one per square of ``ratio x ratio``
-    patches, and a last row or column of patches that does not fill a square makes one all the same.
+    """The tokens the aligner makes of every image of a pack: the cells of
+    the token grid the data pipeline lays the image span out on
+    (``llm_grid``), without the markers of the span.
 
     Args:
         grids (Sequence[tuple[int, int]]): Patch rows and patch columns of every image, in the order
@@ -122,4 +125,4 @@ def merged_tokens(grids: Sequence[tuple[int, int]], ratio: int) -> list[int]:
     Returns:
         list[int]: Tokens of every image, in the order of the images.
     """
-    return [-(-height // ratio) * -(-width // ratio) for height, width in grids]
+    return [rows * columns for rows, columns in (llm_grid(height, width, ratio) for height, width in grids)]
