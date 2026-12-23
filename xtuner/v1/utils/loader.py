@@ -163,4 +163,9 @@ class HFCheckpointLoader:
         path = os.path.join(self.model_path, self.weight_map[key])
         if path not in self._safetensor_cache:
             self._safetensor_cache[path] = safe_open(path, framework="pt")
-        return self._safetensor_cache[path].get_slice(key)[start:end]
+        piece = self._safetensor_cache[path].get_slice(key)
+        shape = piece.get_shape()
+        # A range outside the tensor would come back wrapped around or short, without a word.
+        if not shape or not 0 <= start <= end <= shape[0]:
+            raise ValueError(f"Rows [{start}, {end}) of {key} are outside its shape {shape}")
+        return piece[start:end]

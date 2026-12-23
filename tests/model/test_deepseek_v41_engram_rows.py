@@ -188,6 +188,10 @@ def test_the_loader_reads_a_range_of_rows(tmp_path):
     assert torch.equal(loader.load_rows("table.scale", 3, 7), scale[3:7])
     assert loader.load_rows("table.weight", 10, 10).shape == (0, 5)
     assert loader.load_rows("missing.weight", 0, 3) is None
+    # 超出范围的行号明确报错，不是回绕到末尾或者悄悄少给。
+    for start, end in ((7, 3), (-1, 3), (0, 11)):
+        with pytest.raises(ValueError, match="outside its shape"):
+            loader.load_rows("table.weight", start, end)
 
 
 def test_rows_cannot_be_read_from_a_bin_checkpoint(tmp_path):
