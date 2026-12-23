@@ -5,6 +5,7 @@ activation; the experts' outputs come back and are added in float32.
 
 - ``test_all2all_applies_the_weights_to_the_right_rows``：两张卡、专家并行，每个 token 的结果等于它的四个专家各自乘上权重后的和。
 - ``test_naive_without_expert_parallelism``：不切分专家时同样。
+- ``test_the_post_dispatch_result_can_be_compiled``：开着 ``torch.compile`` 时派发的收尾这一步在两种模式下都能被完整追踪，结果和逐行执行逐位相同。
 - ``test_async_op_is_refused``：异步派发不带路由权重。
 
 - ``test_routing_weights_by_row_follows_permutes_order``：helper 给每一行的权重和逆映射，顺序和 ``permute`` 一致。
@@ -97,6 +98,24 @@ class TestRouterWeightInActivation(DeterministicDDPTestCase):
         dispatcher = NaiveDispatcher(n_routed_experts=EXPERTS, router_weight_in_activation=True)
         out = _run(dispatcher, hidden_states, topk_ids, topk_weights, weights_in_activation=True)
         torch.testing.assert_close(out.float(), _reference(hidden_states, topk_weights).float(), rtol=2**-8, atol=0)
+
+    def test_the_post_dispatch_result_can_be_compiled(self):
+        # 开着 torch.compile 时派发的收尾这一步能被完整追踪、不留断点：结果里的键要一直在，带可选键的 TypedDict 会被编译器拒绝。
+        self.create_pg("cuda")
+        for weights_in_activation in (False, True):
+            hidden_states, topk_ids, topk_weights = _inputs("cuda")
+            dispatcher = NaiveDispatcher(n_routed_experts=EXPERTS, router_weight_in_activation=weights_in_activation)
+            pre_dispatched = dispatcher.dispatch_preprocess(
+                hidden_states=hidden_states, topk_ids=topk_ids, topk_weights=topk_weights
+            )
+            dispatched = dispatcher.dispatch(pre_dispatched=pre_dispatched, topk_weights=topk_weights, decoding=False)
+            eager = dispatcher.dispatch_postprocess(pre_dispatched=pre_dispatched, dispatched=dispatched)
+            compiled = torch.compile(dispatcher.dispatch_postprocess, fullgraph=True)(
+                pre_dispatched=pre_dispatched, dispatched=dispatched
+            )
+            for key in ("hidden_states", "row_ids_map", "tokens_per_expert"):
+                torch.testing.assert_close(compiled[key], eager[key], rtol=0, atol=0)
+            assert (compiled["router_weights"] is None) == (not weights_in_activation)
 
     def test_async_op_is_refused(self):
         """The asynchronous dispatch does not carry the routing weights."""

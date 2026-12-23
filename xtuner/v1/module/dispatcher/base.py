@@ -7,7 +7,7 @@ from typing import (
 )
 
 import torch
-from typing_extensions import NotRequired, TypedDict, override
+from typing_extensions import TypedDict, override
 
 from xtuner.v1.ops import permute, unpermute
 from xtuner.v1.ops.moe.cuda.permute_unpermute import routing_weights_by_row, token_unpermute_sum_fp32
@@ -60,11 +60,10 @@ class PostDispatchResult(TypedDict):
     # TODO:
     hidden_states: torch.Tensor
     tokens_per_expert: torch.Tensor
-    # The routing weight of every dispatched row, in the rows' order, and, for every (token, slot),
-    # the row that holds it; a dispatcher gives them when the weights are to be applied in the
-    # experts' activation rather than when combining.
-    router_weights: NotRequired[torch.Tensor | None]
-    row_of_slot: NotRequired[torch.Tensor | None]
+    # The routing weight of every dispatched row, in the rows' order, when the weights are to be applied in
+    # the experts' activation rather than when combining; None otherwise. The key is always there: a dispatcher
+    # runs under torch.compile, which does not trace a TypedDict with optional keys.
+    router_weights: torch.Tensor | None
 
 
 class PreCombineResult(TypedDict):
@@ -210,6 +209,9 @@ class NaiveDispatchResult(DispatchResult):
 
 class NaivePostDispatchResult(PostDispatchResult):
     row_ids_map: torch.Tensor
+    # For every (token, slot), the row of ``router_weights`` that holds it; None when the weights are
+    # applied while combining.
+    row_of_slot: torch.Tensor | None
 
 
 class NaivePreCombineResult(PreCombineResult):
@@ -425,17 +427,20 @@ class NaiveDispatcher(
 
         if decoding:
             raise NotImplementedError
+        router_weights: torch.Tensor | None
+        row_of_slot: torch.Tensor | None
+        if self._router_weight_in_activation:
+            # The weights follow the rows ``permute`` made (see ``combine_preprocess``).
+            router_weights, row_of_slot = routing_weights_by_row(topk_ids, dispatched["topk_weights"])
         else:
-            result = NaivePostDispatchResult(
-                hidden_states=hidden_states,
-                row_ids_map=row_id_maps,
-                tokens_per_expert=tokens_per_expert,
-            )
-            if self._router_weight_in_activation:
-                result["router_weights"], result["row_of_slot"] = routing_weights_by_row(
-                    topk_ids, dispatched["topk_weights"]
-                )
-            return result
+            router_weights = row_of_slot = None
+        return NaivePostDispatchResult(
+            hidden_states=hidden_states,
+            row_ids_map=row_id_maps,
+            tokens_per_expert=tokens_per_expert,
+            router_weights=router_weights,
+            row_of_slot=row_of_slot,
+        )
 
     @override
     def combine_preprocess(
