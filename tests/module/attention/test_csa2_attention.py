@@ -292,6 +292,10 @@ def test_every_compressed_layer_has_a_same_ratio_source_at_or_before_it():
             "index_source_layer_ids": [2, 3, 4, 5],
         }
     )
+    # The source that counts is the nearest one before the layer: layer 5 compresses like layer
+    # 2, but it reads the keys layer 4 published, at another ratio.
+    with pytest.raises(ValueError, match="Compressed layer 5 .* same ratio"):
+        CSA2Config(**{**TINY, "compress_ratios": [0, 0, 2, 2, 1, 2]})
 
 
 def test_the_kernel_backend_takes_one_head_dimension():
