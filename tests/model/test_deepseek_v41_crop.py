@@ -105,6 +105,14 @@ def tensors_of(directory: Path) -> dict[str, torch.Tensor]:
     return loaded
 
 
+def truncate_after_header(shard: Path) -> None:
+    """Cut a shard's data short but keep its header: the tool reads the tensor sizes from the
+    header alone, so the failure lands in the middle of the copy instead of at startup."""
+    raw = shard.read_bytes()
+    length = int.from_bytes(raw[:8], "little")
+    shard.write_bytes(raw[: 8 + length + 8])
+
+
 @pytest.fixture
 def release(tmp_path: Path) -> Path:
     source = tmp_path / "release"
@@ -227,3 +235,27 @@ class TestCrop:
         assert [path.name for path in save.iterdir()] == ["mine"]
         assert run(release, save, "--mode", "symlink", "--overwrite").returncode == 0
         assert not (save / "mine").exists()
+
+    def test_an_interrupted_crop_leaves_no_half_written_save(self, release: Path, tmp_path: Path):
+        # The mixed shard's data is cut short, as an interrupted download would leave it: the
+        # header still names every tensor, so the tool only fails once it reads the data.
+        truncate_after_header(release / "model-00002-of-00003.safetensors")
+        save = tmp_path / "save"
+        result = run(release, save)
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        # Neither a half-written save nor the staging directory survives the failure.
+        assert [path.name for path in tmp_path.iterdir()] == ["release"]
+
+    def test_a_failed_overwrite_keeps_the_previous_crop(self, release: Path, tmp_path: Path):
+        save = tmp_path / "save"
+        assert run(release, save).returncode == 0
+        tensors_before = tensors_of(save)
+        truncate_after_header(release / "model-00002-of-00003.safetensors")
+        result = run(release, save, "--overwrite")
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        # The previous crop is still there, whole: the old directory is only removed once the
+        # new one is complete.
+        after = tensors_of(save)
+        assert set(after) == set(tensors_before)
+        for key, tensor in after.items():
+            assert torch.equal(tensor, tensors_before[key]) and tensor.dtype == tensors_before[key].dtype, key

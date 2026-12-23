@@ -24,6 +24,7 @@ Usage::
 
 import argparse
 import json
+import os
 import re
 import shutil
 from collections import OrderedDict, defaultdict
@@ -192,19 +193,31 @@ def main():
     if args.dry_run:
         print(crop.describe())
         return
-    if args.save.exists():
-        if not args.overwrite:
-            raise SystemExit(f"{args.save} exists; give --overwrite or another directory")
-        shutil.rmtree(args.save)
-    args.save.mkdir(parents=True)
-    if args.mode == "symlink":
-        # Every file of the release is linked, the tokenizer and the rest included: a small file
-        # copied here first would be in the way of its own link.
-        crop.link(args.save)
-    else:
-        crop.copy_small_files(args.save)
-        crop.copy(args.save, args.shard_bytes)
-    crop.write_index_and_config(args.save)
+    if args.save.exists() and not args.overwrite:
+        raise SystemExit(f"{args.save} exists; give --overwrite or another directory")
+    # Everything is built in a staging sibling and renamed into place at the end, so an
+    # interrupted crop never leaves a half-written <save> that would load as a checkpoint; a
+    # failed --overwrite keeps the previous crop, because the old directory is only removed
+    # once the new one is complete.
+    staging = args.save.with_name(f".{args.save.name}.staging-{os.getpid()}")
+    if staging.exists():
+        shutil.rmtree(staging)
+    try:
+        staging.mkdir(parents=True)
+        if args.mode == "symlink":
+            # Every file of the release is linked, the tokenizer and the rest included: a small file
+            # copied here first would be in the way of its own link.
+            crop.link(staging)
+        else:
+            crop.copy_small_files(staging)
+            crop.copy(staging, args.shard_bytes)
+        crop.write_index_and_config(staging)
+        if args.save.exists():
+            shutil.rmtree(args.save)
+        staging.rename(args.save)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
     print(crop.describe())
     print(f"{args.save}: {len(crop.weight_map)} keys of the first {args.layers} layers")
 
