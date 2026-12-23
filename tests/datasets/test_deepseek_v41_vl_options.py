@@ -565,8 +565,9 @@ class TestOfficial1214Parity:
         with pytest.raises(ValueError, match="task"):
             DeepseekV41ChatMessages(messages=[{"role": "system", "content": "s", "task": "query"}]).get_prompt()
 
-    def test_official_image_block_formats(self, build, tmp_path):
-        # 兼容官方字符串 image_url、扁平 image、Anthropic source 与 raw base64（带 image_wh 时 cache/runtime 一致）。
+    @pytest.mark.parametrize("with_size", [True, False])
+    def test_official_image_block_formats(self, build, tmp_path, with_size):
+        # 官方简写格式有无 image_wh 均与标准格式的缓存长度和训练结果一致。
         import base64
         import io
 
@@ -596,9 +597,13 @@ class TestOfficial1214Parity:
                 "image_wh": [28, 28],
             },
         ):
+            if not with_size:
+                del block["image_wh"]
             sample = {"messages": [{"role": "user", "content": [block]}, {"role": "assistant", "content": "ok"}]}
             fn.set_state("cache")
-            assert fn(sample)["num_tokens"] == len(ref["input_ids"])
+            cached = fn(sample, media_root=str(tmp_path))
+            assert cached["num_tokens"] == len(ref["input_ids"])
+            assert cached["num_img_tokens"] == ref["num_img_tokens"]
             fn.set_state("runtime")
             out = fn(sample, media_root=str(tmp_path))
             assert out["input_ids"] == ref["input_ids"]

@@ -2,15 +2,15 @@
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
 Each image block is rendered as a placeholder and expanded into its unsupervised
-image span. The span length follows from the pixel size of the image alone, so the cache path counts
-the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
-runtime path reads the images and produces their patches. Both paths tokenize the conversation the
-same way.
+image span. The cache uses ``image_wh`` when present and reads only the header of a local or embedded
+image otherwise. Remote images require ``image_wh``. The runtime produces the patches and checks
+any supplied sizes. Both paths tokenize the conversation the same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """
 
 from collections.abc import Mapping, Sequence
+from io import BytesIO
 from pathlib import Path
 from typing import Tuple
 
@@ -41,7 +41,7 @@ from .base_mllm_tokenize_fn import (
     load_image,
 )
 from .deepseek_v41_image import ImageGrid, load_image_sizing, plan_image_grid, preprocess_image
-from .image_data_uri import is_data_uri, load_image_data_uri
+from .image_data_uri import decode_image_data_uri, is_data_uri, load_image_data_uri
 from .qwen3_vl_utils import Qwen3VLOSSLoader
 
 
@@ -52,21 +52,18 @@ _VIDEO_TYPES = ("video", "video_url")
 
 
 def _normalize_image_block(block: Mapping) -> dict:
-    """Normalize official DeepSeek-V4.1 image blocks (OpenAI/Anthropic/flat) to XTuner's image_url dict.
-
-    Note: XTuner's cache path requires ``image_wh`` on each image block (or top-level on shorthand blocks).
-    """
+    """Normalize official DeepSeek-V4.1 image blocks, preserving optional size metadata."""
     extra = {"image_wh": block["image_wh"]} if "image_wh" in block else {}
     if block.get("type") == "image_url":
         image_url = block.get("image_url")
         if isinstance(image_url, str):
             return {"type": "image_url", "image_url": {"url": image_url, **extra}}
         if isinstance(image_url, Mapping):
-            return dict(block)
+            return {"type": "image_url", "image_url": {**extra, **image_url}}
         raise ValueError("Image block does not contain a valid image_url")
     inner = block.get("image")
     if isinstance(inner, Mapping) and inner.get("url"):
-        return dict(block)
+        return {"type": "image", "image": {**extra, **inner}}
     if isinstance(block.get("url"), str) and block["url"]:
         return {"type": "image_url", "image_url": {"url": block["url"], **extra}}
     if isinstance(block.get("data"), str) and block["data"]:
@@ -158,6 +155,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 **oss_loader_cfg.backend_kwargs,
             )
         self.data_name = Path(anno_name).name
+        self._warned_missing_image_wh = False
         sizing = self.sizing
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
         # only thing that invalidates the on-disk length cache. The directory of the checkpoint is
@@ -168,7 +166,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
             f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
-            f"deepseek_v41_chat_v7"
+            f"deepseek_v41_chat_v8"
         )
         super().__init__(
             tokenizer,
@@ -187,25 +185,44 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     # ---- images ----
 
     def calc_num_tokens_multi_modal_get_item(self, data_item: dict) -> CacheItem:
-        if len(self._image_wh_list) != len(self._image_path):
-            raise RuntimeError(
-                f"Every image block needs its image_wh ([width, height]): the tokens of a sample are counted "
-                f"before the images are read; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
-            )
-        grids = [plan_image_grid(width, height, self.sizing) for width, height in self._image_wh_list]
+        grids = []
+        for image_file, size in zip(self._image_path, self._image_wh_list, strict=True):
+            width, height = size or self._read_image_size(image_file)
+            grids.append(plan_image_grid(width, height, self.sizing))
         input_ids, _, _, kept = self._tokenize(data_item, grids)
         # A cut that drops every image leaves an item that counts zero image tokens, as a text item does.
         return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]] or [0]}
 
+    def _read_image_size(self, image_file: str) -> tuple[int, int]:
+        if not isinstance(image_file, str):
+            raise RuntimeError("Expected an image path or data URI")
+        embedded = is_data_uri(image_file)
+        path = "data URI" if embedded else get_image_path(image_file, self._media_root)
+        if "://" in path:
+            raise RuntimeError(f"Remote images require image_wh: {path}")
+        try:
+            source = BytesIO(decode_image_data_uri(image_file)) if embedded else path
+            with Image.open(source) as image:
+                # 与运行时一致，直接使用 Pillow 的宽高，不额外按 EXIF 旋转。
+                size = image.size
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise RuntimeError(f"Missing image_wh and cannot read image header: {path}") from exc
+        if not self._warned_missing_image_wh:
+            logger.warning(
+                f"{self.data_name}: reading image headers for missing image_wh. Supply [width, height] to avoid cache I/O."
+            )
+            self._warned_missing_image_wh = True
+        return size
+
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> DeepseekV41VLDataItem:
         patches_list: list[torch.Tensor] = []
         grids: list[ImageGrid] = []
-        for index, image_file in enumerate(self._image_path):
+        for image_file, size in zip(self._image_path, self._image_wh_list, strict=True):
             # One image at a time: the decoded image is dropped before the next one is read.
             image = self._load_image(image_file, media_root)
-            if self._image_wh_list and [image.width, image.height] != list(self._image_wh_list[index]):
+            if size and [image.width, image.height] != list(size):
                 raise RuntimeError(
-                    f"image_wh {self._image_wh_list[index]} does not match the {image.width} x {image.height} "
+                    f"image_wh {size} does not match the {image.width} x {image.height} "
                     f"image {image_file}; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
                 )
             patches, grid = preprocess_image(image, self.sizing)
@@ -263,7 +280,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                     )
                 if kind in _IMAGE_TYPES:
                     images.append(_normalize_image_block(block))
-        return collect_image_video_paths_and_extra([{"role": "user", "content": images}])
+        return collect_image_video_paths_and_extra([{"role": "user", "content": images}], allow_missing_image_wh=True)
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
         if is_data_uri(image_file):

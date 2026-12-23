@@ -29,7 +29,9 @@ IMAGE_TOKEN_ALIAS = "XTUNER-ALIAS-ALIAS-XTUNER-2025"
 _DIRTY_DATA_ERRORS = (RuntimeError, KeyError, ValueError, IndexError, TypeError, ZeroDivisionError)
 
 
-def collect_image_video_paths_and_extra(messages: list[dict], allow_all_roles: bool = False):
+def collect_image_video_paths_and_extra(
+    messages: list[dict], allow_all_roles: bool = False, *, allow_missing_image_wh: bool = False
+):
     # 单条样本的脏数据（缺 wh、wh 形状/数量不对等）一律抛 RuntimeError：cache 阶段由
     # BaseMLLMTokenizeFunction.__call__ 捕获并按损坏样本丢弃（num_tokens=0），runtime 由上游
     # 数据集换成无 loss 占位样本——不能抛 AssertionError，否则 cache 构建的 worker 进程直接死亡。
@@ -50,7 +52,10 @@ def collect_image_video_paths_and_extra(messages: list[dict], allow_all_roles: b
                     if ctype in ("image_url", "image"):
                         key = "image_url" if "image_url" in c else "image"
                         image_paths.append(c[key]["url"])
-                        if "image_wh" in c[key]:
+                        if allow_missing_image_wh and c[key].get("image_wh") is None:
+                            # 支持从图片头补尺寸的模型需保留空位，避免后续尺寸错配到前一张图。
+                            image_wh_list.append([])
+                        elif "image_wh" in c[key]:
                             image_wh = c[key]["image_wh"]
                             if isinstance(image_wh[0], (list, tuple)):
                                 if len(image_wh) != 1:
@@ -183,6 +188,7 @@ class BaseMLLMTokenizeFunction(CachableTokenizeFunction[T]):
         self.chat_template = chat_template
         self.data_name = data_name
 
+        self._media_root = ""
         self._image_path: list[str] = []
         self._video_path: list[str] = []
         self._image_wh_list: list[list] = []
@@ -246,6 +252,7 @@ class BaseMLLMTokenizeFunction(CachableTokenizeFunction[T]):
         # 公开接口按“采集媒体 → 拒绝不支持的组合 → cache 或 runtime → 返回”线性展开：状态判断
         # 只出现一次，cache 的异常出口（try 包住三种计算）与 runtime 的内存整理各自只出现一次。
         try:
+            self._media_root = media_root
             self._image_path, self._video_path, extra_info = self._collect_media(item)
             self._image_wh_list = extra_info["image_wh"]
             self._video_wh_list = extra_info["video_wh"]

@@ -636,10 +636,11 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
     @staticmethod
     def _tokenize_by_offset(
         data: bytes,
-        tokenize_fn: Callable[[dict], CacheItem | BaseModel],
+        tokenize_fn: Callable[..., CacheItem | BaseModel],
+        media_root: str = "",
     ) -> dict:
-        line = data.decode()
-        tokenized = tokenize_fn(json.loads(line))
+        item = json.loads(data.decode())
+        tokenized = tokenize_fn(item, media_root=media_root) if media_root else tokenize_fn(item)
         if isinstance(tokenized, dict):
             res = {"num_tokens": tokenized["num_tokens"], "proxy_attn_flops": tokenized["proxy_attn_flops"]}
             res.update(getattr(tokenize_fn, "cache_extra_item", _empty_cache_extras)(tokenized))
@@ -690,7 +691,10 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         assert self._shared_memory is not None and self._shared_memory.name is not None
         shm_name = self._shared_memory.name
-        worker = partial(JsonlDataset._tokenize_by_offset, tokenize_fn=self.tokenize_fn)
+        # VLMJsonlDataset 的相对图片路径在缓存和训练时须使用同一个根目录。
+        worker = partial(
+            JsonlDataset._tokenize_by_offset, tokenize_fn=self.tokenize_fn, media_root=getattr(self, "media_root", "")
+        )
 
         if self.tokenizer_workers > 1:
             chunked_size = XTUNER_TOKENIZE_CHUNK_SIZE
