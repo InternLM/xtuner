@@ -457,6 +457,18 @@ class TestImageSpans:
         with pytest.raises(ValueError, match="vision_enabled"):
             model(ctx, None, images=images)
 
+    def test_a_forward_that_fails_does_not_keep_its_images(self, monkeypatch):
+        def boom(**_kwargs):
+            raise RuntimeError("a failure inside the stack")
+
+        model = build()
+        monkeypatch.setattr(model.language_model, "_decoder_stack", boom)
+        ctx = image_row([[("text", 4)]])
+        embeddings = crafted_images(ctx, model.config.text_config.hidden_size)
+        with pytest.raises(RuntimeError, match="a failure inside the stack"):
+            model.language_model(ctx, None, images=embeddings)
+        assert model.language_model.images is None
+
     @pytest.mark.parametrize("packed", [False, True])
     def test_an_image_span_ends_every_n_gram(self, packed):
         """The text after an image hashes its n-grams as if the image were not there: nothing looks
