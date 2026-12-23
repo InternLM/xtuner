@@ -155,7 +155,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 they made (:meth:`_align_sharded`), or every rank encodes all of them when the vision
                 config turns the sharing off. A row without images runs an empty patch through the
                 vision side on every rank. The collator gives a row with image spans its images; a
-                row that marks image spans and carries none is not told apart here.
+                row that marks image spans and carries none is refused by the merge, not filled with
+                the features of the empty patch.
 
         Returns:
             ImageEmbeddings: The features of the image tokens of the row and the embeddings of the
@@ -166,9 +167,13 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
             if seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None:
                 raise ValueError("Images need both `pixel_values` and `image_grid_thw` on the row")
             # One empty patch: nothing reads it, and the vision side runs all the same, so that its
-            # parameters are in the forward and the backward pass on every rank.
+            # parameters are in the forward and the backward pass on every rank. Its features are
+            # cut away, so that nothing can write them over the tokens of an image span.
             patches, grid = self._empty_image()
             aligned = self._align(patches, grid)
+            aligned = AlignedImages(
+                aligned.features[:0], aligned.image_start, aligned.image_end, aligned.image_newline
+            )
         else:
             if token_types is None:
                 raise ValueError("Images need `mm_token_type_ids` on the row")
