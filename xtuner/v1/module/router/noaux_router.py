@@ -42,6 +42,7 @@ class NoAuxRouterConfig(BaseModel):
     router_bias_update_speed: float = 0.001
     use_grouped_router: bool = False
     router_n_groups: int | None = None
+    vision_bias: bool = False
 
     def build(
         self,
@@ -52,6 +53,8 @@ class NoAuxRouterConfig(BaseModel):
         use_grouped_router = cfg.pop("use_grouped_router")
         router_n_groups = cfg.pop("router_n_groups")
         if use_grouped_router:
+            if self.vision_bias:
+                raise NotImplementedError("The bias of the image tokens needs the router without groups")
             print("Using NoAuxGroupedRouter")
             assert router_n_groups is not None, "router_n_groups must be specified for NoAuxGroupedRouter"
             return NoAuxGroupedRouter(
@@ -69,7 +72,24 @@ class NoAuxRouterConfig(BaseModel):
 
 
 class NoAuxRouter(nn.Module, RouterProtocol):
+    """The aux-loss-free router: the scores pick the weights, the correction bias only picks the
+    experts.
+
+    Args:
+        n_routed_experts (int): Experts to choose among.
+        num_experts_per_tok (int): Experts every token goes to.
+        router_scaling_factor (float): Scale applied to the routing weights.
+        scoring_func (str): ``sigmoid``, ``softmax`` or ``sqrtsoftplus``.
+        n_group (int): Groups the experts are cut into for the group selection.
+        topk_group (int): Groups kept by the group selection.
+        norm_topk_prob (bool): Normalize the routing weights of a token to sum to one.
+        router_bias_update_speed (float): Speed of the update of the correction bias.
+        vision_bias (bool): Also carry the bias of the tokens inside an image span, read where
+            ``forward`` gets an ``image_mask``.
+    """
+
     e_score_correction_bias: torch.FloatTensor
+    e_score_correction_bias_vl: torch.FloatTensor
 
     def __init__(
         self,
@@ -82,6 +102,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         topk_group: int,
         norm_topk_prob: bool = True,
         router_bias_update_speed: float = 0.001,
+        vision_bias: bool = False,
     ):
         super().__init__()
         self.top_k = num_experts_per_tok
@@ -97,9 +118,33 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         )
         # The bias is accumulated after every optimizer step, so bf16 would eat the update; read by
         # `BaseModel.precision` to keep it out of dtype casts and write it back as fp32.
-        self.fp32_buffer_names = ("e_score_correction_bias",)
+        self.fp32_buffer_names: tuple[str, ...] = ("e_score_correction_bias",)
+        if vision_bias:
+            self.register_buffer(
+                "e_score_correction_bias_vl",
+                torch.empty((self.n_routed_experts,), device=get_device(), dtype=torch.float32),
+            )
+            self.fp32_buffer_names = ("e_score_correction_bias", "e_score_correction_bias_vl")
 
-    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
+    def forward(
+        self,
+        logits: torch.Tensor,
+        rollout_routed_experts: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
+    ) -> RouterResults:
+        """Pick the experts of every token.
+
+        Args:
+            logits (torch.Tensor): Router logits, ``[tokens, experts]``.
+            rollout_routed_experts (torch.Tensor | None): Experts chosen elsewhere, ``[tokens,
+                experts_per_token]``; given, they replace the selection.
+            image_mask (torch.Tensor | None): Bool tensor, ``True`` at the tokens inside an image
+                span; they pick their experts with ``e_score_correction_bias_vl``.
+
+        Returns:
+            RouterResults: The logits, the normalized scores, the weights and the IDs of the chosen
+            experts, and the number of tokens per expert.
+        """
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
         elif self.scoring_func == "sqrtsoftplus":
@@ -108,7 +153,16 @@ class NoAuxRouter(nn.Module, RouterProtocol):
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
 
-        scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
+        if image_mask is None:
+            scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
+        else:
+            assert image_mask.shape == logits.shape[:1], (
+                f"image_mask shape {image_mask.shape} does not match the {logits.shape[0]} routed tokens"
+            )
+            # The bias picks the experts but does not scale them: the weights come from the scores.
+            scores_for_choice = scores + torch.where(
+                image_mask.unsqueeze(-1), self.e_score_correction_bias_vl, self.e_score_correction_bias
+            )
 
         if os.getenv("XTUNER_ROUTER_DEBUG") == "true":
             noise = torch.randn_like(scores) * 50
@@ -191,6 +245,7 @@ class NoAuxGroupedRouter(NoAuxRouter):
         topk_group: int,
         norm_topk_prob: bool = True,
         router_bias_update_speed: float = 0.001,
+        vision_bias: bool = False,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
@@ -201,10 +256,15 @@ class NoAuxGroupedRouter(NoAuxRouter):
             topk_group=topk_group,
             norm_topk_prob=norm_topk_prob,
             router_bias_update_speed=router_bias_update_speed,
+            vision_bias=vision_bias,
         )
         self.router_n_groups = router_n_groups
 
-    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
+    def forward(
+        self, logits, rollout_routed_experts: torch.Tensor | None = None, image_mask: torch.Tensor | None = None
+    ) -> RouterResults:
+        if image_mask is not None:
+            raise NotImplementedError("The grouped router has no bias for the image tokens")
         seq, ne = logits.shape
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()

@@ -36,6 +36,9 @@ class CSA2State:
             real tokens.
         seq_ids (torch.Tensor | None): Document IDs of shape ``[batch, sequence]``, zero for
             padding. ``None`` only before the first layer numbers the documents of the row.
+        image_mask (torch.Tensor | None): Bool tensor of shape ``[batch, sequence]``, ``True`` at
+            every token of an image span. The router reads its image-token bias there, and Engram
+            keeps off these tokens.
         compressed_kv (torch.Tensor | None): Main KV of shape ``[batch, main_width, head_dim]``.
         index_keys (torch.Tensor | None): Indexer keys of shape
             ``[batch, main_width, index_head_dim]``.
@@ -62,6 +65,7 @@ class CSA2State:
 
     token_valid: torch.Tensor | None = None
     seq_ids: torch.Tensor | None = None
+    image_mask: torch.Tensor | None = None
     compressed_kv: torch.Tensor | None = None
     index_keys: torch.Tensor | None = None
     compressed_valid: torch.Tensor | None = None

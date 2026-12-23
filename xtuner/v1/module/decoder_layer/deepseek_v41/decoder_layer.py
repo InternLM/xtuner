@@ -184,10 +184,15 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         streams = hidden_states
         if self.engram is not None:
             assert csa2_state is not None and csa2_state.engram_hash_ids is not None
+            # The tokens of an image take no part in an n-gram and get no Engram contribution.
+            token_mask = csa2_state.token_valid
+            if csa2_state.image_mask is not None:
+                assert token_mask is not None
+                token_mask = token_mask & ~csa2_state.image_mask
             streams = self.engram(
                 streams,
                 csa2_state.engram_hash_ids[:, :, self.engram.layer_hash_index],
-                token_mask=csa2_state.token_valid,
+                token_mask=token_mask,
             )
 
         # ---- attention site: collapse with the previous site's pre, write back with its own post/comb
@@ -218,7 +223,9 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             )
         else:
             rollout_routed_experts = None
-        router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
+        # The tokens of an image pick their experts with a bias of their own.
+        image_mask = None if csa2_state is None else csa2_state.image_mask
+        router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts, image_mask=image_mask)
 
         # The MoE-site pre belongs to the next site; ride it out next to the attention outputs.
         outputs: dict[str, Any] = {**attn_outputs, "pre_mix": ffn_mix.pre}

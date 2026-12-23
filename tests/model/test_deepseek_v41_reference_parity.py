@@ -889,12 +889,8 @@ def test_released_checkpoint_tensors_decode_like_reference(reference):
             checkpoint[key], checkpoint[key.removesuffix(".weight") + ".scale"], rowwise=".engram.embed." in key
         )
         assert torch.equal(mine, reference_decode(checkpoint, key, reference)), key
-        print(
-            f"{key}: {checkpoint[key].dtype} {tuple(checkpoint[key].shape)} decoded, max |w| {float(mine.float().abs().max()):.4g}"
-        )
     # Engram hashes with the checkpoint's own tokenizer.
     engram = cast("EngramConfig | None", DeepseekV41Config.from_hf(root).engram)
     assert engram is not None
     token_map, distinct = load_token_map(engram)
     assert len(token_map) == 129280 and distinct == engram.compressed_vocab_size == 99092
-    print(f"tokenizer: {len(token_map)} ids, {distinct} compressed keys")
