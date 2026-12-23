@@ -26,7 +26,6 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     IMAGE,
     IMAGE_NEW_LINE,
     IMAGE_PLACEHOLDER,
-    SPECIAL_TOKENS,
     SYSTEM,
     TEXT,
     THINK_END,

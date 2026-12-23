@@ -475,8 +475,8 @@ like on a gradient that is a cancelling sum, but it is not a proof. The largest
 absolute difference on an mHC tensor in the eight cases is 3.8e-10, on a tensor
 of norm 8.7e-6 that passes the relative limit; the largest difference among the
 worst tensors of the eight cases is 1.3e-8, on a tensor of norm 6.3e-4 whose
-limit is 6.3e-8. The file gives 35 passed and 1 skipped, the 4-layer comparison
-with the released weights, which needs `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`.
+limit is 6.3e-8. The file gives 35 passed and 1 skipped, the decode of a
+released checkpoint's tensors, which needs `XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`.
 
 ### 5.1 Differences that are by design
 
@@ -516,8 +516,9 @@ Checked on the CPU against the reference decoder:
   fine-tuned model, loads the same way.
 
 `from_hf` and `save_hf` of the base class profile accelerator memory and
-synchronize the accelerator, so the CPU tests patch those two calls for
-loading. Saving is left to the GPU tests.
+synchronize the accelerator, so the CPU tests patch those two calls, for
+loading here and for the saves the CPU checks too (`save_on_cpu`, §9.2). The
+saves of the text backbone are left to the GPU tests.
 
 ### 5.3 Chat template (stage 2)
 
@@ -1023,7 +1024,7 @@ checked on its own (pydantic check, its tests) before the next:
 Sections 1 to 8 are the text backbone alone. This section is what came after,
 in the last three layers of the stack: the data (7), the vision tower and the
 aligner (8), and the model that reads images, with the documentation and the
-examples (9). Status (2026-12-15): checked on the CPU, in FP32, on small
+examples (9). Status (2026-12-23): checked on the CPU, in FP32, on small
 configurations, against the released `inference` code and against AutoModel,
 and on one node of eight H200: on the small configurations, and on the
 released weights of the first four layers with their vision side, over twenty
@@ -1073,9 +1074,11 @@ against its patch grids after the truncation of the pack.
 computes it. Every patch of an image attends to every other patch of that
 image; `cu_seqlens` keeps the attention inside the image, so the images of a
 pack are encoded in one call. The position is a 2D rotary embedding (base
-10000): along the table the angles come in pairs, the first of a pair growing
-with the row of the patch and the second with its column; the table is laid on
-both halves of a head dimension, and it restarts at the corner of every image.
+10000): the table of a patch has two halves over the same frequencies, the
+angles of the first half growing with the row of the patch and those of the
+second half with its column; a rotation pairs entry `i` of a head dimension
+with entry `i + rope_dim`, and the table restarts at the corner of every
+image.
 The
 RMSNorms keep float32 statistics. The MLP is a SwiGLU without biases, `w1`
 holding the gate and the up projection.
@@ -1095,14 +1098,12 @@ The modules keep the names of the checkpoint (`vision.*`, `aligner.*`,
 declares one block per projection and `w1` one per gate and up
 (`get_muon_split_sizes`, read when `MuonConfig.split_fused_projections` is on).
 
-The blocks compile by default
-(`DEEPSEEK_V41_VISION_COMPILE_CFG`, `fullgraph=False`), as the blocks of the
-GLM-5.3 tower do, when a model is built outside the trainer. The
-vision-language example sets `compile_cfg` of the model to false, the blocks of
-the text backbone and of the tower included; `FSDPConfig.torch_compile` is on
-its way out. A compiled block rounds differently from the eager one, on the
-CPU, which matters to the tests (§9.5), and on the GPUs (§9.5). The example
-configuration leaves them eager.
+The blocks stay eager by default (`default_compile_cfg` is empty): the
+patches of a row vary with its images, and compiling swaps the forward on the
+class for the whole process, so one model's compile configuration would
+reach models built after it. A caller who wants the blocks compiled passes a
+`compile_cfg` of its own. A compiled block rounds differently from the eager
+one, on the CPU, which matters to the tests (§9.5), and on the GPUs (§9.5).
 
 The weights of the RMSNorms are fp32 parameters (`fp32_param_names`): under
 bfloat16 mixed precision the forward reads the float32 master instead of its
@@ -1223,10 +1224,11 @@ of a row under sequence parallelism then differed from the whole row's by 1e-4
 to 3e-5 relative, differently on every run. `DeepseekV41.init_weights` zeroes
 it, and a test holds both biases to zero after the initialization.
 
-**The blocks are compiled, and for the whole process.** `BaseModel._compile_overwrite`
+**A compiled block is compiled for the whole process.** `BaseModel._compile_overwrite`
 does not wrap the blocks of the model being built: it replaces `forward` on
 the class, so that every block built afterwards in the process is compiled,
-whatever its own configuration says. A compiled block rounds differently from
+whatever its own configuration says — the reason the tower now compiles
+nothing by default. A compiled block rounds differently from
 the eager one. With the same weights, on the six rows above: the features
 differ by 1.1e-7 to 1.7e-7 relative from the eager ones, the logits of the
 first row by 1.5e-6 relative L2, and the gradient of `layers.3.hc_attn_scale`
