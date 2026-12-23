@@ -53,11 +53,8 @@ def build_dispatcher(
     Returns:
         DispacherInterface: The dispatcher.
     """
-    if router_weight_in_activation:
-        if dispatcher not in ("all2all", None):
-            raise NotImplementedError("router_weight_in_activation needs the all2all dispatcher")
-        if tp_group is not None and tp_group.size() > 1:
-            raise NotImplementedError("router_weight_in_activation is not implemented with expert tensor parallelism")
+    if router_weight_in_activation and tp_group is not None and tp_group.size() > 1:
+        raise NotImplementedError("router_weight_in_activation is not implemented with expert tensor parallelism")
     if ep_group is None or ep_group.size() == 1:
         if dispatcher is not None:
             log_rank0.warning(f"{dispatcher} will not be used because the ep group is None.")
@@ -72,6 +69,9 @@ def build_dispatcher(
 
     if dispatcher is None:
         dispatcher = "all2all"
+
+    if router_weight_in_activation and dispatcher != "all2all":
+        raise NotImplementedError("router_weight_in_activation needs the all2all dispatcher")
 
     if dispatcher == "deepep":
         # TODO: remove ignore

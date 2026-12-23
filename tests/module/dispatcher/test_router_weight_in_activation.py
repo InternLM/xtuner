@@ -190,7 +190,10 @@ def test_build_dispatcher_refuses_deepep():
     """Only the all2all dispatcher, and the naive one without expert parallelism, carries the
     routing weights; the builder says so before it builds anything."""
     with pytest.raises(NotImplementedError, match="needs the all2all dispatcher"):
-        build_dispatcher("deepep", n_routed_experts=EXPERTS, router_weight_in_activation=True)
+        build_dispatcher("deepep", n_routed_experts=EXPERTS, ep_group=_TwoRanks(), router_weight_in_activation=True)
+    # Without expert parallelism the builder does not build DeepEP at all, with or without the weights.
+    dispatcher = build_dispatcher("deepep", n_routed_experts=EXPERTS, router_weight_in_activation=True)
+    assert isinstance(dispatcher, NaiveDispatcher) and dispatcher._router_weight_in_activation
 
 
 class _TwoRanks:
@@ -198,6 +201,23 @@ class _TwoRanks:
 
     def size(self):
         return 2
+
+
+@pytest.mark.gpu
+def test_permute_and_routing_weights_by_row_agree_on_the_order_of_the_rows():
+    """``permute`` sorts in C++ and ``routing_weights_by_row`` with torch's stable argsort: the
+    (token, slot) pairs of an expert come in the same order from both, so that each row gets its
+    own weight. Checked against the kernel on one card."""
+    from xtuner.v1.ops import permute
+    from xtuner.v1.ops.moe.cuda.permute_unpermute import permuted_rows_of
+
+    torch.manual_seed(29)
+    tokens, topk, experts = 2048, TOPK, EXPERTS
+    hidden_states = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, experts, (tokens, topk), device="cuda", dtype=torch.int32)
+    permuted, _ = permute(hidden_states, topk_ids)
+    rows_in_order = permuted_rows_of(topk_ids).to(hidden_states.device)
+    torch.testing.assert_close(permuted, hidden_states[rows_in_order // topk], rtol=0, atol=0)
 
 
 def test_build_dispatcher_refuses_expert_tensor_parallelism():

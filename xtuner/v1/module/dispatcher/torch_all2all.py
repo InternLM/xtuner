@@ -378,9 +378,11 @@ class TorchAll2AllDispatcher(
         *,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,  # noqa: ARG002 — kept for interface compatibility; not used here
+        topk_weights: torch.Tensor,  # read when the routing weights travel with the activations
         async_op: bool = False,
     ) -> TorchAll2AllPreDispatchResult:
+        if async_op and self._router_weight_in_activation:
+            raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
         permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
 
         if async_op:
