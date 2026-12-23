@@ -22,6 +22,9 @@ sink; cuDNN's backward returns the gradients of the query, of the K/V and of the
 ``attn_sink`` nothing changes for GLM.
 """
 
+import inspect
+from typing import Any
+
 import torch
 from torch import Tensor
 
@@ -115,20 +118,24 @@ def _flash_mla_cudnn_forward(
     # FlashMLA returns a natural-log LSE over the keys, sink or not. cuDNN's backward (below) takes that
     # one, since b03bf018 switched _cudnn_dsa_sparse_mla_backward_op off the log2 contract; the third
     # slot keeps the legacy log2 value only for custom-op schema stability.
+    # An installed FlashMLA without the sink does not take the argument: it goes in with a sink only.
+    forward_kwargs: dict[str, Any] = {"d_v": value_dim}
+    if attn_sink is not None:
+        forward_kwargs["attn_sink"] = attn_sink
     raw_output, _, softmax_lse = flash_mla_sparse_fwd(
-        q.contiguous(),
-        kv.contiguous(),
-        indices.to(torch.int32).contiguous(),
-        scaling,
-        d_v=value_dim,
-        attn_sink=attn_sink,
+        q.contiguous(), kv.contiguous(), indices.to(torch.int32).contiguous(), scaling, **forward_kwargs
     )
     return raw_output, softmax_lse, softmax_lse * 1.4426950408889634
 
 
 @_flash_mla_cudnn_forward.register_fake
 def _(
-    q: Tensor, kv: Tensor, indices: Tensor, scaling: float, value_dim: int, attn_sink: Tensor | None
+    q: Tensor,
+    kv: Tensor,
+    indices: Tensor,
+    scaling: float,
+    value_dim: int,
+    attn_sink: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     out = q.new_empty((*q.shape[:-1], value_dim))
     softmax_lse = q.new_empty(q.shape[:-1], dtype=torch.float32)
@@ -161,6 +168,20 @@ _flash_mla_cudnn_forward.register_autograd(
 )
 
 
-def ensure_flash_mla_cudnn_runtime_available() -> None:
+def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
+    """Say whether the flash_mla_cudnn backend can run on this machine.
+
+    Args:
+        attn_sink (bool): Whether the model passes an attention sink, which the installed FlashMLA has to take.
+    """
     ensure_flash_mla_runtime_available()
     ensure_cudnn_dsa_runtime_available()
+    if attn_sink:
+        from flash_mla import flash_mla_sparse_fwd
+
+        try:
+            takes_the_sink = "attn_sink" in inspect.signature(flash_mla_sparse_fwd).parameters
+        except ValueError:
+            takes_the_sink = False
+        if not takes_the_sink:
+            raise RuntimeError("The attention sink needs a flash_mla whose flash_mla_sparse_fwd takes attn_sink.")
