@@ -70,6 +70,13 @@ def _check_stretches(rank, world_size, store, output):
         whole = row([3, 5])
         whole.split(mesh)
         assert torch.equal(SequenceContext.cat([whole]).input_ids, whole.input_ids)
+        # A row without input_ids has nothing to cut. Its shard is a copy that knows the mesh and
+        # this rank's place in it; the row itself stays as it was.
+        embeds = row([4]).copy(input_ids=None, inputs_embeds=torch.zeros(1, 4, 3))
+        shard = embeds.split(mesh)
+        assert embeds.sequence_parallel_mesh is None
+        assert shard.sequence_parallel_mesh is mesh and shard.sp_rank == rank
+        assert shard.inputs_embeds is embeds.inputs_embeds
         # The second row's padding crosses into a shard that holds nothing else on four ranks; the
         # row's padding count is still the whole row's. The two short rows pin the extreme: with
         # two real tokens in twelve, a rank's whole shard is row padding — the split still hands it
