@@ -43,6 +43,7 @@ too.
 """  # noqa: E501
 
 import gc
+import importlib
 import json
 import os
 import re
@@ -1221,7 +1222,11 @@ class TestTheComparisonOnASmallModel(unittest.TestCase):
 
     def test_every_mode_runs_and_the_models_are_left_as_they_were(self):
         from nemo_automodel.components.models.common import BackendConfig
-        from test_deepseek_v41_reference_parity import load_automodel_deepseek_v41, pair
+
+        # The parity test next to this file, under the name the runner gave it: the tests of this
+        # directory are a package, so the file is not importable by its name alone.
+        parity = importlib.import_module(".test_deepseek_v41_reference_parity", package=__package__)
+        load_automodel_deepseek_v41, pair = parity.load_automodel_deepseek_v41, parity.pair
 
         backend = BackendConfig(
             attn="eager", linear="torch", rms_norm="torch_fp32", experts="torch_mm", dispatcher="torch"
