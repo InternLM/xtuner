@@ -390,6 +390,16 @@ class TestCachePath:
         assert cached["num_tokens"] == runtime["num_tokens"]
         assert cached["num_img_tokens"] == runtime["num_img_tokens"]
 
+    def test_a_cut_before_every_image_counts_zero_image_tokens(self, tokenizer, model_path, images):
+        path = images[100, 100]
+        item = _item([(100, 100, path)])
+        function = build(tokenizer, model_path, max_length=2)
+        runtime = function(item, media_root=str(path.parent))
+        assert runtime["num_img_tokens"] == [0] and runtime["num_imgs"] == [0]
+        assert "pixel_values" not in runtime
+        function.set_state("cache")
+        assert function(item)["num_img_tokens"] == [0]
+
     def test_a_video_is_discarded(self, tokenizer, model_path):
         """A video is damaged data for this model: an error the cache workers
         survive, and a sample the runtime refuses."""
@@ -507,6 +517,10 @@ class TestConstruction:
         ):
             assert function.hash() != reference
         assert build(tokenizer, model_path, hash="mine").hash() == "mine"
+        # The directory of the checkpoint is not part of it: a symlink to it changes nothing.
+        link = tmp_path / "link"
+        link.symlink_to(model_path)
+        assert build(tokenizer, link).hash() == reference
 
 
 # ---- the reference implementations ----

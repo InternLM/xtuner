@@ -114,10 +114,11 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         self.data_name = Path(anno_name).name
         sizing = self.sizing
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
-        # only thing that invalidates the on-disk length cache.
+        # only thing that invalidates the on-disk length cache. The directory of the checkpoint is
+        # not one: the settings read from it are, and a path changes with a symlink.
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_image_tokens}_"
-            f"image_token_id:{self.image_token_id}_model_path:{model_path}_max_length:{max_length}_"
+            f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
             f"system_message:{system_message}_deepseek_v41_chat_v1"
         )
         super().__init__(
@@ -144,7 +145,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             )
         grids = [plan_image_grid(width, height, self.sizing) for width, height in self._image_wh_list]
         input_ids, _, _, kept = self._tokenize(data_item, grids)
-        return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]]}
+        # A cut that drops every image leaves an item that counts zero image tokens, as a text item does.
+        return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]] or [0]}
 
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> DeepseekV41VLDataItem:
         patches_list: list[torch.Tensor] = []
@@ -169,7 +171,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             "labels": labels,
             "num_tokens": len(input_ids),
             "num_imgs": [kept],
-            "num_img_tokens": [grid.num_patches for grid in grids],
+            "num_img_tokens": [grid.num_patches for grid in grids] or [0],  # a cut that drops every image
             "mm_token_type_ids": torch.tensor([token_types], dtype=torch.long),
         }
         if kept:
