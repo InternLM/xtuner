@@ -41,6 +41,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     image_span,
 )
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41BaseConfig
+from xtuner.v1.model.compose.deepseek_v41 import modeling_aligner, modeling_deepseek_v41, modeling_vision
 from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import AlignedImages
 from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41VisionBlock
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41, DeepseekV41Config
@@ -499,6 +500,46 @@ class TestImageSpans:
         types = with_image.mm_token_type_ids[0]
         expected = model._row_state(without, None).engram_hash_ids[0, without.mm_token_type_ids[0] == TEXT]
         torch.testing.assert_close(state[types == TEXT], expected, rtol=0, atol=0)
+
+
+# --------------------------------------------------------------------------- the grid of the row
+
+
+class TestReadingTheGrid:
+    """The patch grids of a row are read on the host, once, and the empty patch
+    has the shape of a patch of the data."""
+
+    def test_the_tower_and_the_aligner_read_a_copy_of_the_grid_on_the_host(self, monkeypatch):
+        """The grid of a row may lie on the device, and reading it there makes the host wait. The
+        model reads it once; the tower and the aligner read the copy it made on the host."""
+        model = build()
+        ctx = image_row([WITH_TWO_IMAGES])
+        modules = (modeling_deepseek_v41, modeling_vision, modeling_aligner)
+        read = []
+        for module in modules:
+            original = module.check_image_grid
+
+            def check(num_patches, grid_thw, _read=read, _original=original):
+                _read.append(grid_thw)
+                return _original(num_patches, grid_thw)
+
+            monkeypatch.setattr(module, "check_image_grid", check)
+        with torch_moe_path():
+            model(ctx, None)
+        # Once in the model, then in the tower and in the aligner.
+        assert len(read) == 3 and read[0] is ctx.image_grid_thw
+        assert all(grid is not ctx.image_grid_thw and grid.device.type == "cpu" for grid in read[1:])
+        torch.testing.assert_close(read[1], ctx.image_grid_thw)
+
+    def test_the_empty_image_is_one_patch_of_the_shape_the_data_makes(self):
+        """A row without images runs one empty patch through the vision side: shaped like a patch
+        of the data, with its grid on the host."""
+        model = build()
+        patches, grid = model._empty_image()
+        patch_size = model.vision_tower.config.patch_size
+        assert patches.shape == (1, 3, patch_size, patch_size) and not patches.any()
+        assert grid.tolist() == [[1, 1, 1]] and grid.device.type == "cpu"
+
 
 
 # --------------------------------------------------------------------------- the router bias of the image tokens

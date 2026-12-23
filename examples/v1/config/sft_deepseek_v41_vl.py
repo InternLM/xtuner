@@ -39,9 +39,9 @@ gradient norm spikes in one update of some runs, two of the six that day; it is 
 design note, §9.7).
 
 Nothing is compiled: ``TORCH_COMPILE`` is refused as in the text configuration, and ``compile_cfg``
-is off on the model and on the text backbone, the blocks of the vision tower included. Those blocks
-compile on their own by default otherwise, and change the numbers when they do: in the run above
-with them compiled, the first loss differed by
+is off on the model, the blocks of the vision tower included. Nothing compiles by default either; a
+configuration that compiles those blocks changes the numbers: in the run above with them compiled,
+the first loss differed by
 2.3e-4 relative and an update took 14.6 s at the median against 15.2 s and 16.1 s with them eager
 (on the stack before the re-cut, the same day: 14.7 s against 15.9 s and 15.8 s).
 
@@ -109,8 +109,8 @@ loss_cfg = CELossConfig(
 )
 
 model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH)
-# Off on the whole model: the blocks of the vision tower compile on their own otherwise, and
-# change the numbers when they do (the docstring).
+# Off on the whole model, spelled out: compiled blocks of the vision tower change the numbers (the
+# docstring).
 model_cfg.compile_cfg = False
 # The settings of the text backbone are those of the text configuration.
 text = model_cfg.text_config

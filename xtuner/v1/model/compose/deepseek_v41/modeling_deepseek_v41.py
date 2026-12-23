@@ -9,11 +9,10 @@ hashes them for Engram and lays its attention out from them, and it runs on ``in
 wherever a row carries them.
 
 Under sequence parallelism the ranks of a group share the images of a row: each one encodes one run
-of them, and they exchange what they made (:class:`_GatherImages`).
+of them, and they exchange what they made (:meth:`_align_sharded`).
 """
 
 import torch
-import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import override
 
@@ -22,44 +21,12 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE, IMAGE_END, IM
 from xtuner.v1.model import TorchCompileOption
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41
 from xtuner.v1.model.moe.moe import MoELossContextDict, MoEModelOutputs
+from xtuner.v1.ops.comm import gather_for_sequence_parallel
 
 from ..base import BaseComposeModel
 from .deepseek_v41_config import DeepseekV41BaseConfig
 from .modeling_aligner import AlignedImages
-from .vision_utils import check_image_grid, image_shards, merged_tokens
-
-
-class _GatherImages(torch.autograd.Function):
-    """All-gather the ranks' features of their runs of the images of a row,
-    padded to the same length.
-
-    The backward is the transpose: the gradient of the features of every run is cut back into the
-    parts of the ranks and reduce-scattered. The sum is made in float32 whatever the dtype of the
-    features, as a safeguard that here changes no bit: the backbone writes every row of the
-    features over the tokens of one rank, so one addend of each sum is not zero. A rank gets what
-    the loss of every rank contributed to the tokens of its own run; with every rank encoding
-    every image it got what its own loss contributed to the tokens of every image. Summed over
-    the ranks, both are the gradient of the vision side, in another order.
-
-    Not ``all_gather_stretch`` of the text backbone, which gathers the same way but pads to the
-    capacity inside and reduce-scatters in the dtype of the gradient.
-    """
-
-    @staticmethod
-    def forward(ctx, local: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-        stretches = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
-        dist.all_gather(stretches, local.contiguous(), group=group)
-        ctx.group = group
-        return torch.cat(stretches, dim=0)
-
-    @staticmethod
-    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None]:
-        # The contributions of the ranks are summed in float32, whatever the dtype of the features.
-        whole = gradient.float()
-        size = whole.shape[0] // dist.get_world_size(ctx.group)
-        reduced = torch.empty([size, *whole.shape[1:]], dtype=whole.dtype, device=whole.device)
-        dist.reduce_scatter_tensor(reduced, whole.contiguous(), group=ctx.group)
-        return reduced.to(gradient.dtype), None
+from .vision_utils import check_image_grid, host_grid, image_shards, merged_tokens
 
 
 def _linked(embedded: torch.Tensor, images: AlignedImages) -> torch.Tensor:
@@ -87,7 +54,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        # The text backbone runs eagerly; the vision tower compiles its blocks on its own.
+        # Nothing is compiled by default, the text backbone and the vision tower alike.
         return {}
 
     def _align(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> AlignedImages:
@@ -95,21 +62,25 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         tokens.
 
         Args:
-            pixel_values (torch.Tensor): Pixel patches of every image, ``[patches, 3 * patch_size ** 2]``.
+            pixel_values (torch.Tensor): Pixel patches of every image, ``[patches, 3, patch_size, patch_size]``.
             image_grid_thw (torch.Tensor): ``[images, 3]`` rows: frames, patch rows and patch columns.
 
         Returns:
             AlignedImages: The features of the image tokens, ``[tokens, hidden_size]``, image by image
             and in reading order inside every image, and the delimiters of the spans.
         """
-        return self.multi_modal_projector(self.vision_tower(pixel_values, image_grid_thw), image_grid_thw)
+        grids = check_image_grid(pixel_values.shape[0], image_grid_thw)
+        # The tower and the aligner read the grid again: from a copy on the host that costs no wait
+        # for the device, where the grid of the row may lie.
+        grid = host_grid(grids)
+        return self.multi_modal_projector(self.vision_tower(pixel_values, grid), grid)
 
     def get_visual_features(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
         """Features of the image tokens of a row, ``[tokens, hidden_size]``, in
         the order of the image tokens of the row.
 
         Args:
-            pixel_values (torch.Tensor): Pixel patches of every image, ``[patches, 3 * patch_size ** 2]``.
+            pixel_values (torch.Tensor): Pixel patches of every image, ``[patches, 3, patch_size, patch_size]``.
             image_grid_thw (torch.Tensor): ``[images, 3]`` rows: frames, patch rows and patch columns.
 
         Returns:
@@ -131,7 +102,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
 
         Args:
             pixel_values (torch.Tensor): Pixel patches of every image of the row, whole on every rank,
-                ``[patches, 3 * patch_size ** 2]``.
+                ``[patches, 3, patch_size, patch_size]``.
             image_grid_thw (torch.Tensor): ``[images, 3]`` rows: frames, patch rows and patch columns.
             sp_mesh (DeviceMesh): The mesh of the sequence-parallel group of the row.
 
@@ -146,7 +117,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
             # The patches of the run only: the patches of the row may still lie on the CPU.
             start = sum(height * width for height, width in grids[:first])
             count = sum(height * width for height, width in grids[first:last])
-            aligned = self._align(pixel_values[start : start + count], image_grid_thw[first:last])
+            aligned = self._align(pixel_values[start : start + count], host_grid(grids)[first:last])
         else:
             # No image in this run: the vision side runs on an empty patch all the same, and the
             # token it makes is dropped.
@@ -155,10 +126,12 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         kept = [sum(tokens[start:stop]) for start, stop in shards]
         features = aligned.features[: sum(tokens[first:last])]
         # Every rank hands out the same number of tokens, so that the gather finds the run of a rank at
-        # the same place on every rank; the padding is cut off again.
+        # the same place on every rank; the padding is cut off again. The features of a token come
+        # from one rank only, so the sum the gather makes of the gradients in the backward pass has
+        # one addend that is not zero.
         capacity = max(kept)
         padding = features.new_zeros(capacity - features.shape[0], features.shape[1])
-        gathered = _GatherImages.apply(torch.cat((features, padding)), sp_mesh.get_group())
+        gathered = gather_for_sequence_parallel(torch.cat((features, padding)), 0, sp_mesh)
         features = torch.cat([gathered[rank * capacity : rank * capacity + size] for rank, size in enumerate(kept)])
         return AlignedImages(features, aligned.image_start, aligned.image_end, aligned.image_newline)
 
@@ -261,14 +234,14 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         the forward and the backward pass on every rank.
 
         Returns:
-            tuple[torch.Tensor, torch.Tensor]: The patch, ``[1, 3 * patch_size ** 2]``, and its grid,
-            ``[[1, 1, 1]]``.
+            tuple[torch.Tensor, torch.Tensor]: The patch, ``[1, 3, patch_size, patch_size]``, and its
+            grid, ``[[1, 1, 1]]``, on the host.
         """
-        patch_embed = self.vision_tower.patch_embed.proj
-        size = patch_embed.weight.shape[1]
+        weight = self.vision_tower.patch_embed.proj.weight
+        size = self.vision_tower.config.patch_size
         return (
-            torch.zeros(1, size, device=patch_embed.weight.device, dtype=patch_embed.weight.dtype),
-            torch.ones(1, 3, dtype=torch.long, device=patch_embed.weight.device),
+            torch.zeros(1, 3, size, size, device=weight.device, dtype=weight.dtype),
+            torch.ones(1, 3, dtype=torch.long),
         )
 
     def forward(
