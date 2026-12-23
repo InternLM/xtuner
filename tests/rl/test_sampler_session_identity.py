@@ -83,6 +83,7 @@ def test_sampler_assigns_fresh_ids_and_preserves_replay_and_resume(tmp_path, mon
             # 旧快照没有逻辑轮次，整轮偏移取模后为零，首次取样仍应进入第二轮。
             state = torch.load(tmp_path / "dataloader", map_location="cpu")
             state.pop("rollout_next_epoch")
+            state["sampler"].pop("at_epoch_start", None)
             state["sampler"].update(step=0, epoch=0)
             torch.save(state, tmp_path / "dataloader")
             restored.resume(tmp_path)

@@ -140,7 +140,11 @@ class _DatasetSampler:
 def _at_epoch_boundary(state: dict) -> bool:
     # 兼容旧版整轮取模后的零偏移，以及最后一批刚交付时保存的完整轮长。
     sampler = state["sampler"]
-    return state.get("total_consumed_samples", 0) > 0 and sampler["step"] in (0, sampler.get("total_size"))
+    return (
+        state.get("total_consumed_samples", 0) > 0
+        and not sampler.get("at_epoch_start")
+        and sampler["step"] in (0, sampler.get("total_size"))
+    )
 
 
 class Sampler(_DatasetSampler):

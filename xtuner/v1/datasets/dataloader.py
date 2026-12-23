@@ -69,6 +69,7 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         self._dp_mesh = dp_mesh
         self._init_total_samples = 0
         self._local_samples = 0
+        self._epoch_origin = 0
 
     def will_consume_base_seed(self) -> bool:
         """Report whether the next underlying iterator creation draws a base
@@ -90,15 +91,22 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         dataset = self.dataset
         sampler_state = state_dict["sampler"]
         consumed = int(state_dict["total_consumed_samples"])
-        # 旧版 sampler 在整轮边界将 step 存成 0。仅在相同轮长且恰好消费完整轮时恢复耗尽状态。
-        if (
-            isinstance(sampler, (ParallelSampler, LengthGroupedSampler))
-            and sampler_state.get("step") == 0
-            and consumed > 0
-            and sampler_state.get("total_size") == sampler.total_size > 0
-            and consumed % sampler.total_size == 0
-        ):
-            sampler_state = {**sampler_state, "step": sampler.total_size}
+        if isinstance(sampler, (ParallelSampler, LengthGroupedSampler)):
+            saved_size = sampler_state.get("total_size")
+            # 旧快照在轮末把偏移存成 0。显式切到新一轮后保存的零偏移必须保留。
+            legacy_end = (
+                sampler_state["step"] == 0
+                and not sampler_state.get("at_epoch_start")
+                and saved_size is not None
+                and saved_size > 0
+                and consumed > 0
+                and consumed % saved_size == 0
+            )
+            # 更改全局批量后补齐长度可能不同，已耗尽的旧轮不能再次交付补齐样本。
+            if legacy_end or (saved_size and sampler_state["step"] == saved_size):
+                sampler_state = {**sampler_state, "step": sampler.total_size}
+            # 轮内偏移相对当前补齐长度，历史实际交付数保持不变。
+            self._epoch_origin = consumed - sampler_state["step"]
 
         if not hasattr(sampler, "load_state_dict"):
             log_rank0.warning(f"Resuming from {type(sampler)} is risky.")
@@ -124,7 +132,10 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         if not hasattr(sampler, "load_state_dict") or not hasattr(sampler, "get_state_dict"):
             log_rank0.warning(f"Resuming from {type(sampler)} is risky.")
         else:
-            dataloader_state["sampler"].update(sampler.get_state_dict(total_steps))
+            epoch_steps = total_steps - self._epoch_origin
+            dataloader_state["sampler"].update(sampler.get_state_dict(epoch_steps))
+            if epoch_steps == 0 and total_steps > 0:
+                dataloader_state["sampler"]["at_epoch_start"] = True
 
         if not hasattr(dataset, "load_state_dict") or not hasattr(dataset, "get_state_dict"):
             log_rank0.warning(f"Resuming from {type(dataset)} is risky.")
@@ -146,3 +157,6 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
     def set_epoch(self, epoch: int) -> None:
         assert hasattr(self.sampler, "set_epoch"), "Sampler must have `set_epoch` method"
         self.sampler.set_epoch(epoch)
+        if isinstance(self.sampler, (ParallelSampler, LengthGroupedSampler)) and self.sampler.step == 0:
+            # 两种采样器每个 DP 分片等长。只记录已交付的样本，避免在 set_epoch 处增加集合通信。
+            self._epoch_origin = self._init_total_samples + self._local_samples * self.sampler.world_size

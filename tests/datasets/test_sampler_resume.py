@@ -3,6 +3,7 @@
 
 TestSamplerResume:
     test_epoch_end: Resume the last delivered batch with and without prefetch, including legacy checkpoints.
+    test_epoch_transition: Distinguish the old end from the new start across changes in batch padding.
     test_start_and_middle: Preserve the first batch and the in-epoch suffix.
 """
 
@@ -34,8 +35,8 @@ def _config(tmp_path: Path, grouped: bool, workers: int = 0, round_up: bool = Tr
     )
 
 
-def _loader(config: DataloaderConfig) -> Dataloader:
-    return config.build(UTF8ByteTokenizer(), dp_mesh=None, global_batch_size=2, micro_batch_size=2, seed=42)
+def _loader(config: DataloaderConfig, batch: int = 2) -> Dataloader:
+    return config.build(UTF8ByteTokenizer(), dp_mesh=None, global_batch_size=batch, micro_batch_size=batch, seed=42)
 
 
 def _batches(loader: Dataloader) -> list:
@@ -73,6 +74,37 @@ class TestSamplerResume:
             assert next(iter(resumed), None) is None
             resumed.set_epoch(3)
             assert _batches(resumed) == expected
+
+    @pytest.mark.parametrize("grouped", [True, False])
+    @pytest.mark.parametrize(("old", "new"), [(2, 2), (2, 4), (4, 2)])
+    def test_epoch_transition(self, tmp_path: Path, grouped: bool, old: int, new: int) -> None:
+        # 同一累计交付数，切换轮次前后必须分别恢复到旧轮末尾和新轮首批。
+        config = _config(tmp_path, grouped)
+        loader = _loader(config, old)
+        _batches(loader)
+        end = loader.get_state_dict()
+        loader.set_epoch(1)
+        start = loader.get_state_dict()
+        assert end["total_consumed_samples"] == start["total_consumed_samples"]
+        reference = _loader(config, new)
+        reference.set_epoch(1)
+        expected = _batches(reference)
+        assert expected
+        for step in (end["sampler"]["total_size"], 0):
+            end["sampler"]["step"] = step
+            resumed = _loader(config, new)
+            resumed.load_state_dict(end)
+            assert next(iter(resumed), None) is None
+            resumed.set_epoch(1)
+            assert _batches(resumed) == expected
+        # 切轮后尚未取样，再次保存和恢复也必须保留首批。
+        resumed = _loader(config, new)
+        resumed.load_state_dict(start)
+        resumed.load_state_dict(resumed.get_state_dict())
+        assert _batches(resumed) == expected
+        saved = resumed.get_state_dict()
+        assert saved["sampler"]["step"] == saved["sampler"]["total_size"]
+        assert saved["total_consumed_samples"] == start["total_consumed_samples"] + len(expected) * new
 
     @pytest.mark.parametrize("grouped", [True, False])
     def test_start_and_middle(self, tmp_path: Path, grouped: bool) -> None:
