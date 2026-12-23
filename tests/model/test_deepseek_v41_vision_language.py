@@ -1313,3 +1313,10 @@ class TestTheModelOnGpus(DeterministicDDPTestCase):
                     assert cosine > GPU_GRADIENT_COSINE, f"{name}: cosine {cosine:.6f}"
                 else:
                     assert difference <= GPU_GRADIENT_ABSOLUTE, f"{name}: differs by {difference:.3e}"
+
+
+def test_the_vision_language_config_is_exported_by_the_model_package():
+    from xtuner.v1 import model as model_package
+
+    assert model_package.DeepseekV41BaseConfig is DeepseekV41BaseConfig
+    assert "DeepseekV41BaseConfig" in model_package.__all__
