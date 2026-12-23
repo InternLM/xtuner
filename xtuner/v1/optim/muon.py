@@ -568,29 +568,6 @@ class Muon(Optimizer):
             loaded_group["clip_grad"] = current_group.get("clip_grad", True)
         return state_dict
 
-    def put_state_to_device(self, device: torch.device | str) -> bool:
-        """Move the state that lives on the device to ``device``; the part in
-        pinned host memory stays.
-
-        Args:
-            device (torch.device | str): Target device. An accelerator without an index is the current device.
-
-        Returns:
-            bool: Whether any state tensor moved. Nothing moves when every parameter's state is on the host.
-        """
-        if not self._swap_optimizer:
-            return super().put_state_to_device(device)
-        if self._host_state_params is None:
-            return False
-        # The base method moves every tensor it finds: hide the states on the host from it for a while.
-        on_host = {param: state for param, state in self.state.items() if self.keeps_state_on_host(param)}
-        for param in on_host:
-            del self.state[param]
-        try:
-            return super().put_state_to_device(device)
-        finally:
-            self.state.update(on_host)
-
     @overload
     def step(self, closure: None = None) -> None: ...
 

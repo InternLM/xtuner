@@ -33,7 +33,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import distribute_tensor
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.distributed.tensor.placement_types import Shard
 
 from xtuner._testing.testcase import DeterministicDDPTestCase
@@ -42,7 +42,7 @@ from xtuner.v1.config.optim import AdamWConfig, MuonConfig
 from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
-from xtuner.v1.optim import AdamW, SwapAdamW
+from xtuner.v1.optim import AdamW, Optimizer, SwapAdamW
 from xtuner.v1.optim.muon import (
     Muon,
     _muonsplit_newton_schulz,
@@ -465,6 +465,29 @@ def test_muon_swap_budget_validation():
         with pytest.raises(ValueError, match="Invalid swap_optimizer_bytes"):
             Muon([param], swap_optimizer=swap, swap_optimizer_bytes=swap_bytes)
     Muon([param], swap_optimizer=True, swap_optimizer_bytes=1024)
+
+
+@pytest.mark.gpu
+def test_put_state_to_device_leaves_host_state_alone():
+    # 基类搬状态时跳过常驻主机的参数：优化器只声明 keeps_state_on_host，不用把状态从字典里删掉再加回去。
+    host = nn.Parameter(torch.empty(2))
+
+    class HostOptimizer(Optimizer):
+        def keeps_state_on_host(self, param: torch.Tensor) -> bool:
+            return param is host
+
+    device = nn.Parameter(torch.empty(2))
+    optimizer = HostOptimizer([host, device], {})
+    host_state = torch.zeros(2)
+    optimizer.state[host] = {"momentum": host_state}
+    optimizer.state[device] = {"momentum": torch.zeros(2)}
+
+    assert optimizer.put_state_to_device("cuda") is True
+    assert optimizer.state[host]["momentum"] is host_state
+    assert optimizer.state[device]["momentum"].device.type == "cuda"
+    # The device state is there already: only the state kept on the host is left, and it does not move.
+    assert optimizer.put_state_to_device("cuda") is False
+    assert optimizer.state[host]["momentum"] is host_state
 
 
 def test_muon_remainder_strategy_defaults_to_pad_all2all():
