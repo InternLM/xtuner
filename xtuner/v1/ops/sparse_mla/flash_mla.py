@@ -8,8 +8,6 @@ from .tilelang import _tilelang_sparse_mla_backward_op, validate_sparse_mla_inpu
 
 
 _FLASH_MLA_HEAD_ALIGNMENT = 64
-# The sparse kernel is built for one head dimension; other shapes are not its arithmetic.
-_FLASH_MLA_HEAD_DIM = 512
 
 
 def flash_mla_sparse_mla(

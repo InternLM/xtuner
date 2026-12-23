@@ -11,13 +11,17 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT, _FLASH_MLA_HEAD_DIM
+from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
 
 
 if TYPE_CHECKING:
     from .attention import CSA2Attention
 
 CSA2SparseAttnBackend = Literal["torch", "flash_mla_cudnn"]
+
+# The kernel backend hands the head width to FlashMLA as the value width, and the kernel's value
+# width is 512: a head with a rope tail on top is not this backend's arithmetic.
+_FLASH_MLA_CUDNN_HEAD_DIM = 512
 
 # The released Flash configuration applies YaRN with these parameters to the query, window-KV and
 # indexer rotations. Only the frequencies are adjusted; no attention factor multiplies the logits.
@@ -168,10 +172,10 @@ class CSA2Config(BaseModel):
                 "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
                 f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {self.num_attention_heads}."
             )
-        if self.sparse_attn_backend == "flash_mla_cudnn" and self.head_dim != _FLASH_MLA_HEAD_DIM:
+        if self.sparse_attn_backend == "flash_mla_cudnn" and self.head_dim != _FLASH_MLA_CUDNN_HEAD_DIM:
             raise ValueError(
                 "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires head_dim "
-                f"== {_FLASH_MLA_HEAD_DIM}, got {self.head_dim}."
+                f"== {_FLASH_MLA_CUDNN_HEAD_DIM}, got {self.head_dim}."
             )
         return self
 
