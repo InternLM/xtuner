@@ -9,6 +9,7 @@ so a matrix product may sum in another order: the forward is held to a small tol
 import os
 import subprocess
 import sys
+import unittest
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -318,6 +319,10 @@ def _reduced_gradients(model, world_size):
 
 
 @pytest.mark.gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8")),
+    "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
+)
 class TestSequenceParallelUnderFSDP(DeterministicDDPTestCase):
     """Stretches of a row under FSDP and expert parallelism give the loss, the
     logits and the gradients of the whole row."""
