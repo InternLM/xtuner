@@ -31,7 +31,13 @@ def document_offsets(seq_ctx: SequenceContext) -> tuple[int, ...]:
         offsets = [int(offset) for offset in cu_seq_lens.tolist()]
     else:
         offsets = [int(offset) for offset in seq_ctx.cu_seq_lens_q.tolist()]
-    last_valid = seq_ctx.input_ids.shape[-1] - seq_ctx.num_padding if seq_ctx.input_ids is not None else 0
+    if seq_ctx.input_ids is not None:
+        length = seq_ctx.input_ids.shape[-1]
+    elif seq_ctx.inputs_embeds is not None:
+        length = seq_ctx.inputs_embeds.shape[1]
+    else:
+        length = 0
+    last_valid = length - seq_ctx.num_padding
     offsets = [offset for offset in offsets if offset <= last_valid]
     if offsets[-1] != last_valid:
         offsets.append(last_valid)
