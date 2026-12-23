@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row
+from xtuner.v1.module.attention.csa2.sequence import compression_aligned_row, document_offsets
 
 
 def row(lengths, padding=0):
@@ -25,6 +25,11 @@ def row(lengths, padding=0):
         num_padding=padding,
         device="cpu",
     )
+
+
+def test_a_row_without_ids_takes_its_length_from_the_embeds():
+    ctx = row([4, 8], padding=3).copy(input_ids=None, inputs_embeds=torch.zeros(1, 15, 4))
+    assert document_offsets(ctx) == (0, 4, 12)
 
 
 @pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 3), ([6, 2, 8], 5)])
