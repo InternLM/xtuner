@@ -1,0 +1,93 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Straight-through quantize/dequantize of the DeepSeek-V4.1 KV and indexer
+caches.
+
+The released DeepSeek-V4.1-Flash keeps quantize/dequantize boundaries in every forward: the
+sliding-window KV is FP8 E4M3 with power-of-two block scales, indexer queries and keys are MXFP4,
+and the shared main KV is NVFP4. Training runs the same rounding (quantization-aware training) and
+passes the activation gradient through unchanged. The rounding rules follow the reference training
+implementation (NVIDIA NeMo AutoModel ``deepseek_v41/quantization.py``, Apache-2.0).
+"""
+
+from typing import Literal
+
+import torch
+from torch.autograd.function import FunctionCtx
+from torch.nn import functional as F
+
+
+CacheQuantFormat = Literal["fp8", "mxfp4", "nvfp4"]
+
+# E2M1 magnitude levels and the midpoints between them. A value exactly on a midpoint rounds to
+# the even-indexed level.
+_FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_FP4_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _power_of_two_ceiling(value: torch.Tensor) -> torch.Tensor:
+    bits = value.contiguous().view(torch.int32)
+    exponent = (bits >> 23) & 255
+    increment = (bits & ((1 << 23) - 1)) != 0
+    return ((exponent + increment.to(torch.int32)) << 23).view(torch.float32)
+
+
+def _round_groups(grouped: torch.Tensor, maximum: torch.Tensor, format: CacheQuantFormat) -> torch.Tensor:
+    """Round one block of channel groups in ``float32``."""
+    if format == "fp8":
+        scale = _power_of_two_ceiling(maximum.clamp_min(1e-4) * (1 / 448))
+        rounded = (grouped / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    else:
+        if format == "nvfp4":
+            scale = (maximum.clamp_min(6 * 2**-9) / 6).to(torch.float8_e4m3fn).float()
+        else:
+            scale = _power_of_two_ceiling(maximum.clamp_min(6 * 2**-126) * (1 / 6))
+        normalized = (grouped / scale).clamp(-6, 6)
+        magnitude = normalized.abs()
+        midpoints = torch.tensor(_FP4_MIDPOINTS, dtype=torch.float32, device=grouped.device)
+        levels = torch.tensor(_FP4_LEVELS, dtype=torch.float32, device=grouped.device)
+        lower = torch.bucketize(magnitude, midpoints)
+        tie = magnitude == midpoints[lower.clamp_max(6)]
+        selected = lower + (tie & (lower % 2 == 1)).to(lower.dtype)
+        rounded = torch.copysign(levels[selected], normalized)
+    return (rounded * scale).flatten(-2)
+
+
+class _CacheQuantization(torch.autograd.Function):
+    """Quantize cache values in the forward and pass the activation gradient
+    through."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, values: torch.Tensor, block_size: int, format: str) -> torch.Tensor:
+        channels = values.shape[-1]
+        padding = -channels % block_size
+        if padding:
+            # Scaled-down configurations only; the released shapes are multiples of the block size.
+            values = F.pad(values, (0, padding))
+        grouped = values.float().unflatten(-1, (-1, block_size))
+        maximum = grouped.abs().amax(-1, keepdim=True)
+        rounded = _round_groups(grouped, maximum, format)  # type: ignore[arg-type]
+        return rounded[..., :channels].to(values.dtype)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, gradient: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        return gradient, None, None
+
+
+def quantize_cache(values: torch.Tensor, *, format: CacheQuantFormat, block_size: int) -> torch.Tensor:
+    """Apply the released model's quantize/dequantize cache representation.
+
+    Args:
+        values (torch.Tensor): Tensor of shape ``[..., channels]``. A final partial block is
+            zero-padded internally for scaled-down configurations.
+        format (Literal["fp8", "mxfp4", "nvfp4"]): ``"fp8"`` for the sliding-window KV,
+            ``"mxfp4"`` for the indexer queries and keys, ``"nvfp4"`` for the shared main KV.
+        block_size (int): Channels per scale: 32 for the window KV and the indexer, 16 for the
+            main KV.
+
+    Returns:
+        torch.Tensor: Tensor of shape ``[..., channels]`` in the dtype of ``values``, with a
+        straight-through gradient.
+    """
+    if format not in ("fp8", "mxfp4", "nvfp4") or block_size <= 0:
+        raise ValueError("Cache quantization requires fp8/mxfp4/nvfp4 and a positive block_size")
+    return _CacheQuantization.apply(values, block_size, format)
