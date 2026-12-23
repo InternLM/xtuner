@@ -146,7 +146,7 @@ def _linked(embedded: torch.Tensor, images: ImageEmbeddings) -> torch.Tensor:
     rank alike.
     """
     added = (
-        images.features[:1].sum()
+        images.features.sum()
         + images.image_start[:1].sum()
         + images.image_end[:1].sum()
         + images.image_newline[:1].sum()
@@ -442,10 +442,18 @@ class DeepseekV41(MoE):
         embedded = hidden_states[0]
         # Where the tokens of this row (this shard) sit among the image tokens of the whole row.
         whole_image = torch.nonzero(raw_types == IMAGE).flatten()
+        if whole_image.numel() and images.features.shape[0] != whole_image.numel():
+            raise ValueError(
+                f"The row marks {whole_image.numel()} image tokens, the images of the row make "
+                f"{images.features.shape[0]}"
+            )
         image_index = torch.zeros(raw_types.shape, dtype=torch.long, device=raw_types.device)
         image_index[whole_image] = torch.arange(whole_image.numel(), device=raw_types.device)
         local_image = torch.nonzero(types == IMAGE).flatten()
-        embedded = embedded.index_copy(0, local_image, images.features[image_index[local_image + seq_ctx.shard_start]])
+        # The aligner may hand out its features in another dtype than the token embeddings, e.g.
+        # float32 features under a bfloat16 embedding table.
+        features = images.features[image_index[local_image + seq_ctx.shard_start]].to(embedded.dtype)
+        embedded = embedded.index_copy(0, local_image, features)
         delimiters = (
             (IMAGE_START, images.image_start),
             (IMAGE_NEW_LINE, images.image_newline),
