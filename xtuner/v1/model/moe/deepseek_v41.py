@@ -35,7 +35,14 @@ from xtuner.v1.model.base import HeadLoadPlan, TorchCompileOption
 from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig
 from xtuner.v1.model.utils import module_dict_repr
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.attention.csa2.sequence import AlignedRow, compression_aligned_row, initial_state
+from xtuner.v1.module.attention.csa2.sequence import (
+    AlignedRow,
+    ShardAlignedRow,
+    compression_aligned_row,
+    document_ids,
+    initial_state,
+    shard_aligned_row,
+)
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import (
     DeepseekV41DecoderLayer,
@@ -214,6 +221,46 @@ class DeepseekV41(MoE):
         hash_ids = self.engram_hash(input_ids, token_mask=state.token_valid, sequence_ids=state.seq_ids)
         return replace(state, engram_hash_ids=hash_ids)
 
+    def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2State:
+        """Build the state of the aligned row for a rank that holds a stretch
+        of it.
+
+        Every rank derives the validity and the document IDs of the whole row, and its Engram hash
+        rows, from what the split kept of the row: the hash of a token looks back at the tokens
+        before it, across the start of the stretch.
+
+        Args:
+            seq_ctx (SequenceContext): Context of the caller's shard.
+            shard (ShardAlignedRow): The rank's stretch of the aligned row.
+
+        Returns:
+            CSA2State: Validity and document IDs of the stretch; the document offsets, the validity
+            and the document IDs of the whole row; the Engram hash rows of the stretch; and the
+            maps of the stretches.
+        """
+        maps, raw_input_ids = shard.maps, seq_ctx.raw_input_ids
+        assert raw_input_ids is not None
+        mask = torch.ones(raw_input_ids.shape[-1], dtype=torch.bool, device=raw_input_ids.device)
+        mask[raw_input_ids.shape[-1] - shard.num_padding :] = False
+        kept = maps.source >= 0
+        token_valid = torch.where(kept, mask[maps.source.clamp_min(0)], False)
+        seq_ids = document_ids(maps.offsets, maps.length, token_valid)
+        stretch = slice(shard.start, shard.start + shard.length)
+        hash_ids = None
+        if self.engram_hash is not None:
+            ids = torch.where(kept, raw_input_ids[0, maps.source.clamp_min(0)], 0)
+            hash_ids = self.engram_hash(ids, token_mask=token_valid, sequence_ids=seq_ids)[:, stretch]
+        return CSA2State(
+            token_valid=token_valid[:, stretch],
+            seq_ids=seq_ids[:, stretch],
+            doc_offsets=maps.offsets,
+            engram_hash_ids=hash_ids,
+            row_token_valid=token_valid,
+            row_seq_ids=seq_ids,
+            query_start=shard.start,
+            shard=shard,
+        )
+
     @override
     def _decoder_stack(
         self,
@@ -236,12 +283,27 @@ class DeepseekV41(MoE):
             .expand(*hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1])
             .contiguous()
         )
-        # The stack runs on the aligned row; only what leaves it goes back to the caller's row.
-        row = compression_aligned_row(seq_ctx, self._compression_alignment())
+        # The stack runs on the aligned row; only what leaves it goes back to the caller's row. Under
+        # sequence parallelism every rank runs on its stretch of that row and the layers gather what
+        # the ranks share.
+        row, shard = None, None
+        sp_mesh = seq_ctx.sequence_parallel_mesh
+        if sp_mesh is not None and sp_mesh.size() > 1:
+            shard = shard_aligned_row(seq_ctx, self._compression_alignment(), sp_mesh)
+        else:
+            row = compression_aligned_row(seq_ctx, self._compression_alignment())
         previous: DeepseekV41DecoderLayerOutput = cast(
-            DeepseekV41DecoderLayerOutput, {"pre_mix": None, "csa2_state": self._row_state(seq_ctx, row)}
+            DeepseekV41DecoderLayerOutput,
+            {
+                "pre_mix": None,
+                "csa2_state": self._shard_row_state(seq_ctx, shard) if shard else self._row_state(seq_ctx, row),
+            },
         )
-        if row is not None:
+        if shard is not None:
+            streams = shard.gather(streams)
+            seq_ctx = shard.context(seq_ctx)
+            nonpad_indices = shard.aligned_positions(nonpad_indices)
+        elif row is not None:
             streams = row.gather(streams)
             seq_ctx = row.context
             nonpad_indices = row.aligned_positions(nonpad_indices)
@@ -263,10 +325,11 @@ class DeepseekV41(MoE):
             pre_mix = layer_results["pre_mix"]
             if keep_router:
                 router_logits, router_weights = layer_results["router_logits"], layer_results["router_weights"]
-                if row is not None:
+                layout = shard if shard is not None else row
+                if layout is not None:
                     router_logits, router_weights = (
-                        row.restore_tokens(router_logits),
-                        row.restore_tokens(router_weights),
+                        layout.restore_tokens(router_logits),
+                        layout.restore_tokens(router_weights),
                     )
                 output["router_logits"][f"layer{idx}"] = self._maybe_offload_router(router_logits)
                 output["router_weights"][f"layer{idx}"] = self._maybe_offload_router(router_weights)
@@ -290,6 +353,8 @@ class DeepseekV41(MoE):
         # The final norm reads one stream: collapse with the last site's pre.
         assert pre_mix is not None
         hidden_states = hc_collapse(streams, pre_mix)
+        if shard is not None:
+            return shard.restore(hidden_states)
         return hidden_states if row is None else row.restore(hidden_states)
 
     @override

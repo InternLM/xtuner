@@ -8,18 +8,13 @@ the full ``from_hf`` → forward → loss → backward → optimizer step → FS
 reduce chain, on the released weights. What it keeps of a layer is everything; what it says about
 the release is limited to its first four layers.
 
-The defaults are the one profile this was measured on: every packed row of 8192 tokens on one GPU
-(``SP_SIZE`` is 1 here), expert parallelism 8, the Engram table frozen (training it does not fit
-a node) and Muon with 26 GiB of optimizer state per rank left on the host. On eight H200 the
-loss went from 14.17 to 11.57 over the 20 updates, the first rank held 114.9 GiB at the most by
-the trainer's record and the largest of the eight 116.8 GiB, and an update took 4.8 s after the
-first at the median (3.7 s to 9.1 s); the first update, which loads the weights, took 81 s
-(2026-12-15). Nothing is saved.
-
-``SP_SIZE`` above one is refused: the trainer would split every row over that many GPUs, and the
-modules of this model read the documents of a row off the row they are given, so on a split row
-they would lose what lies on the other GPUs, without a word. A row split over GPUs comes with a
-later change, which lifts the refusal.
+The defaults are the one profile this was measured on: every packed row of 8192 tokens is split
+over two GPUs (``SP_SIZE``), expert parallelism 8, the Engram table frozen (training it does not
+fit a node) and Muon with 26 GiB of optimizer state per rank left on the host. On eight H200 the
+loss went from 14.12 to 11.56 over the 20 updates, the peak was 120 GiB and an update took 11.5 s
+after the first, which loads the weights (112 s with the files cached; 2026-12-02). With
+``PROJECTION_BLOCK_SIZE=256`` the same run took 14.8 s an update and its loss differed by 1e-4
+relative at the first update. Nothing is saved.
 
 Usage (single node, 8 GPUs), from the root of the repository::
 
@@ -44,12 +39,8 @@ from xtuner.v1.train import TrainerConfig
 DEEPSEEK_V41_MODEL_PATH = os.environ["DEEPSEEK_V41_MODEL_PATH"]
 ALPACA_PATH = os.environ["ALPACA_PATH"]
 # With SP_SIZE > 1 every row is split over that many GPUs; the global batch counts the rows the
-# GPUs hold at once. The model does not read a split row yet (the docstring): refused, not run wrong.
-SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
-if SP_SIZE != 1:
-    raise NotImplementedError(
-        f"SP_SIZE={SP_SIZE}: a row split over GPUs is not read right by this model yet; keep SP_SIZE at 1"
-    )
+# GPUs hold at once.
+SP_SIZE = int(os.environ.get("SP_SIZE", "2"))
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 PACK_MAX_LENGTH = int(os.environ.get("PACK_MAX_LENGTH", "8192"))
 TOTAL_STEP = int(os.environ.get("TOTAL_STEP", "20"))
