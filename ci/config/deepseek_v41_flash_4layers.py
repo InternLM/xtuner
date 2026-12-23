@@ -11,10 +11,10 @@ the release is limited to its first four layers.
 The defaults are the one profile this was measured on: every packed row of 8192 tokens is split
 over two GPUs (``SP_SIZE``), expert parallelism 8, the Engram table frozen (training it does not
 fit a node) and Muon with 26 GiB of optimizer state per rank left on the host. On eight H200 the
-loss went from 14.12 to 11.56 over the 20 updates, the peak was 120 GiB and an update took 11.5 s
-after the first, which loads the weights (112 s with the files cached; 2026-12-02). With
-``PROJECTION_BLOCK_SIZE=256`` the same run took 14.8 s an update and its loss differed by 1e-4
-relative at the first update. Nothing is saved.
+loss went from 14.12 to 11.55 over the 20 updates, the peak was 120 GiB and an update took 8.3 s
+after the first, which loads the weights (111 s; 2026-12-23). With ``PROJECTION_BLOCK_SIZE=256``
+the same run took 10.3 s an update and its loss differed by 1e-4 relative at the first update.
+Nothing is saved.
 
 Usage (single node, 8 GPUs), from the root of the repository::
 

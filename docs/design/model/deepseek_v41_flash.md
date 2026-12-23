@@ -258,8 +258,8 @@ first four layers on one node: the crop that
 `xtuner/tools/model_converters/make_deepseek_v41_crop.py` writes (one Engram
 table), eight-way expert parallelism, the table frozen, Muon with 26 GiB of
 optimizer state per rank on the host, and every row of 8192 tokens split over
-two GPUs. Over twenty updates on eight H200 the loss went from 14.12 to 11.56
-at a peak of 120 GiB and 11.5 s an update at the median (2026-12-02). It saves
+two GPUs. Over twenty updates on eight H200 the loss went from 14.12 to 11.55
+at a peak of 120 GiB and 8.3 s an update at the median (2026-12-23). It saves
 nothing.
 
 Not planned: intra-layer micro-batches and `return_hidden_states` (both
