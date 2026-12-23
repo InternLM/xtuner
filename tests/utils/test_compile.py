@@ -20,12 +20,16 @@ from xtuner.v1.model.moe.qwen3_5_text import (
     Qwen3_5_VLTextMoE,
     Qwen3_5_VLTextMoE35BA3BConfig,
 )
+from xtuner.v1.module.dispatcher.agrs import MoEAGRSPostDispatchResult
 from xtuner.v1.module.dispatcher.base import (
     NaiveCombineResult,
     NaiveDispatchResult,
+    NaivePostDispatchResult,
     NaivePreCombineResult,
     NaivePreDispatchResult,
+    PostDispatchResult,
 )
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllPostDispatchResult
 from xtuner.v1.utils import get_logger
 
 
@@ -119,3 +123,11 @@ def test_naive_dispatcher_compile_result_typeddicts_have_no_optional_keys():
     assert NaiveDispatchResult.__optional_keys__ == frozenset()
     assert NaivePreCombineResult.__optional_keys__ == frozenset()
     assert NaiveCombineResult.__optional_keys__ == frozenset()
+    # 派发收尾的结果同样：路由权重这个键必须总在，不用时给 None，否则 non-EP 的 MoE 编译不了。
+    for result in (
+        PostDispatchResult,
+        NaivePostDispatchResult,
+        TorchAll2AllPostDispatchResult,
+        MoEAGRSPostDispatchResult,
+    ):
+        assert result.__optional_keys__ == frozenset()
