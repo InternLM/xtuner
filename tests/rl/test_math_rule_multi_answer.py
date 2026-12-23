@@ -20,6 +20,8 @@ class TestMultiAnswer(unittest.TestCase):
             with self.subTest(answer=answer):
                 result = judge_symbolic(rf"\boxed{{{answer}}}", "(1,2), (3,4)", is_multiple_answer=True)
                 self.assertFalse(result.correct, result)
+        result = judge_symbolic(r"\boxed{(1,1), (2,2)}", "(1,2), (2,1)", is_multiple_answer=True)
+        self.assertFalse(result.correct, result)
         result = judge_symbolic(r"\boxed{[1,4], [3,2]}", "[1,2], [3,4]", is_multiple_answer=True)
         self.assertFalse(result.correct, result)
 
