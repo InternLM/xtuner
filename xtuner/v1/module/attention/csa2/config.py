@@ -185,7 +185,7 @@ class CSA2Config(BaseModel):
             from xtuner.v1.ops.sparse_mla import ensure_flash_mla_cudnn_runtime_available
             from xtuner.v1.utils import XTUNER_DETERMINISTIC
 
-            ensure_flash_mla_cudnn_runtime_available()
+            ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
             if XTUNER_DETERMINISTIC:
                 raise NotImplementedError(
                     "flash_mla_cudnn has no deterministic backward for the attention sink; run with "

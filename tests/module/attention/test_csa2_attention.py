@@ -281,7 +281,7 @@ def test_the_kernel_backend_needs_its_runtime_and_a_nondeterministic_run(monkeyp
     # itself, which holds the availability check, is taken from ``sys.modules``.
     sparse_mla = importlib.import_module("xtuner.v1.ops.sparse_mla")
 
-    def missing():
+    def missing(**kwargs):
         raise RuntimeError("FlashMLA is not installed")
 
     def build_kernel():
@@ -293,7 +293,7 @@ def test_the_kernel_backend_needs_its_runtime_and_a_nondeterministic_run(monkeyp
     # Fails where the configuration is built, not at the first forward inside the kernel.
     with pytest.raises(RuntimeError, match="FlashMLA is not installed"):
         build_kernel()
-    monkeypatch.setattr(sparse_mla, "ensure_flash_mla_cudnn_runtime_available", lambda: None)
+    monkeypatch.setattr(sparse_mla, "ensure_flash_mla_cudnn_runtime_available", lambda **kwargs: None)
     monkeypatch.setattr(utils, "XTUNER_DETERMINISTIC", True)
     # No deterministic backward exists for the sink: refused before the first backward.
     with pytest.raises(NotImplementedError, match="deterministic backward"):
