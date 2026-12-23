@@ -133,6 +133,14 @@ def test_an_answer_can_be_left_out_of_the_loss():
     assert not any(supervised(labels))
 
 
+def test_an_answer_whose_loss_is_null_is_supervised():
+    # 序列化过的消息把没写的 loss 写成 null：这条回答照常参与损失，和没写这个键一样。
+    tokenizer = tiny_tokenizer()
+    messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world", "loss": None}]
+    _, labels = tokenize_deepseek_v41_chat(tokenizer, messages)
+    assert any(supervised(labels))
+
+
 def test_only_the_last_answer_is_supervised_when_the_template_says_so():
     tokenizer = tiny_tokenizer()
     messages = CONVERSATIONS["no_system_two_turns"]
