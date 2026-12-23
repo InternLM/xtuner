@@ -56,7 +56,8 @@ class SequenceContext:
     # Glm53VL
     pixel_values_videos: torch.FloatTensor | None
     video_grid_thw: torch.Tensor | None
-    mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids
+    mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids.
+    # DeepSeek-V4.1 writes 1 to 4 inside an image span (messages/deepseek_v41_chat.py).
 
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
