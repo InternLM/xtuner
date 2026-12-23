@@ -467,6 +467,19 @@ def test_muon_swap_budget_validation():
     Muon([param], swap_optimizer=True, swap_optimizer_bytes=1024)
 
 
+def test_muon_swap_budget_skips_frozen_parameters():
+    # 冻结的参数永远不会有优化器状态，不该占换出预算：冻结的表往往是最大的，原来一进预算就把预算吃光。
+    frozen = nn.Parameter(torch.empty(64, 64))
+    frozen.requires_grad_(False)
+    trained = nn.Parameter(torch.empty(2, 2))
+    budget = muon_state_bytes(trained, "muon")
+
+    optimizer = Muon([frozen, trained], swap_optimizer=True, swap_optimizer_bytes=budget)
+
+    assert not optimizer.keeps_state_on_host(frozen)
+    assert optimizer.keeps_state_on_host(trained)
+
+
 @pytest.mark.gpu
 def test_put_state_to_device_leaves_host_state_alone():
     # 基类搬状态时跳过常驻主机的参数：优化器只声明 keeps_state_on_host，不用把状态从字典里删掉再加回去。
@@ -552,6 +565,36 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
                                 assert momentum.device.type == "cpu" and momentum.is_pinned()
                 optimizer.zero_grad()
                 expected_optimizer.zero_grad()
+
+    @pytest.mark.gpu
+    def test_swapped_state_is_created_on_the_host(self) -> None:
+        """The state of a swapped parameter is allocated on the host directly.
+
+        Created on the device first, it is a copy of a table that is swapped out because its state
+        does not fit next to it: it would not fit at the first step either.
+        """
+        self.create_pg("cuda")
+        torch.manual_seed(42)
+        model = ToyMoEModelConfig(compile_cfg=False).build().to("cuda")
+        model.fully_shard(FSDPConfig(param_dtype=torch.float32, reduce_dtype=torch.float32, torch_compile=False))
+        optimizer = MuonConfig(lr=0.01, swap_optimizer=True).build(model)
+        host_params = {id(param) for group in optimizer.param_groups for param in group["params"]}
+        created: list[tuple[bool, str, bool]] = []
+        zeros_like = torch.zeros_like
+
+        def recording_zeros_like(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+            created_tensor = zeros_like(tensor, *args, **kwargs)
+            local = created_tensor.to_local() if isinstance(created_tensor, DTensor) else created_tensor
+            created.append((id(tensor) in host_params, local.device.type, local.is_pinned()))
+            return created_tensor
+
+        with patch("torch.zeros_like", recording_zeros_like):
+            model(torch.randint(0, model.config.vocab_size, (1, 8), device="cuda")).backward()
+            optimizer.step()
+
+        of_host_params = [entry for entry in created if entry[0]]
+        assert of_host_params, "the first step creates the state of every parameter"
+        assert all(entry[1:] == ("cpu", True) for entry in of_host_params), of_host_params
 
     def test_muon_single_gpu_matches_reference(self):
         """On a single GPU, production Muon must match the reference for every

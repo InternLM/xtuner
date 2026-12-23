@@ -492,7 +492,8 @@ class Muon(Optimizer):
                 f"Invalid swap_optimizer_bytes: {swap_optimizer_bytes}; "
                 "it needs swap_optimizer=True and a positive budget"
             )
-        # None swaps every parameter's state; otherwise only the largest ones, until their state fills the budget.
+        # None swaps every parameter's state; otherwise only the largest ones, until their state fills
+        # the budget. A frozen parameter never gets any state, so it does not spend the budget either.
         self._host_state_params: set[Tensor] | None = None
         if swap_optimizer and swap_optimizer_bytes is not None:
             sized = sorted(
@@ -500,6 +501,7 @@ class Muon(Optimizer):
                     (param, muon_state_bytes(param, group["algorithm"]))
                     for group in self.param_groups
                     for param in group["params"]
+                    if param.requires_grad
                 ),
                 key=lambda item: -item[1],
             )
@@ -617,13 +619,12 @@ class Muon(Optimizer):
         initialize it if it doesn't exist."""
         state = self.state[param]
         if "momentum" not in state:
-            state["momentum"] = torch.zeros_like(param)
+            # The parameters picked for swapping are the ones whose state does not fit on the device next
+            # to them: allocate that state on the host instead of on the device first.
+            where: dict[str, Any] = {"device": "cpu", "pin_memory": True} if self.keeps_state_on_host(param) else {}
+            state["momentum"] = torch.zeros_like(param, **where)
             if algo == "adamw":
-                state["variance"] = torch.zeros_like(param)
-            if self.keeps_state_on_host(param):
-                state["momentum"] = _to_pinned_host(state["momentum"])
-                if algo == "adamw":
-                    state["variance"] = _to_pinned_host(state["variance"])
+                state["variance"] = torch.zeros_like(param, **where)
         return state
 
     def keeps_state_on_host(self, param: Tensor) -> bool:
