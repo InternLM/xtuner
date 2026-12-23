@@ -227,11 +227,15 @@ def is_complete_turn(response: dict | None, fmt: str = FMT_OPENAI) -> bool:
     if not isinstance(response, dict):
         return False
     if fmt == FMT_ANTHROPIC:
-        return response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
+        return (
+            response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
+        )
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
-    return all(isinstance(choice, dict) and choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
+    return all(
+        isinstance(choice, dict) and choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices
+    )
 
 
 def extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
@@ -591,9 +595,7 @@ def parse_openai_stream(events: list[dict], *, saw_done: bool) -> dict | None:
                 message["choices"][0]["routed_experts"] = choice["routed_experts"]
 
             if choice.get("output_token_logprobs") is not None:
-                message["choices"][0].setdefault("output_token_logprobs", []).extend(
-                    choice["output_token_logprobs"]
-                )
+                message["choices"][0].setdefault("output_token_logprobs", []).extend(choice["output_token_logprobs"])
 
             if delta.get("reasoning_content"):
                 assistant_msg = message["choices"][0]["message"]
@@ -683,9 +685,7 @@ def parse_anthropic_stream(events: list[dict]) -> dict | None:
                 current_block["signature"] = current_block.get("signature", "") + delta.get("signature", "")
             elif dtype == "input_json_delta":
                 current_block.setdefault("type", "tool_use")
-                current_block["_partial_json"] = current_block.get("_partial_json", "") + delta.get(
-                    "partial_json", ""
-                )
+                current_block["_partial_json"] = current_block.get("_partial_json", "") + delta.get("partial_json", "")
 
             if event.get("output_ids"):
                 output_ids.extend(event["output_ids"])
@@ -748,7 +748,8 @@ def _openai_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
     if not choices or not isinstance(choices[0], dict):
         raise RuntimeError("Backend OpenAI response has no choices")
     choice = choices[0]
-    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    raw_message = choice.get("message")
+    message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
     base = {
         "id": worker_resp.get("id", "chatcmpl-fake"),
         "object": "chat.completion.chunk",
@@ -767,7 +768,7 @@ def _openai_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
         if extra_choice:
             payload_choice.update(extra_choice)
         payload = {**base, "choices": [payload_choice]}
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
 
     deltas: list[dict[str, Any]] = []
     reasoning = message.get("reasoning_content")
@@ -784,7 +785,8 @@ def _openai_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
     for index, tool_call in enumerate(tool_calls):
         if not isinstance(tool_call, dict):
             continue
-        function = tool_call.get("function") if isinstance(tool_call.get("function"), dict) else {}
+        raw_function = tool_call.get("function")
+        function: dict[str, Any] = raw_function if isinstance(raw_function, dict) else {}
         arguments = function.get("arguments", "")
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
@@ -961,7 +963,7 @@ def _anthropic_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
     events.append(("message_stop", {"type": "message_stop"}))
 
     return [
-        f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
         for event_name, payload in events
     ]
 

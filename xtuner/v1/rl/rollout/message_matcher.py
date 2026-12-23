@@ -1,7 +1,6 @@
 """只读消息等价层（I2/I3）。
 
-在线续写、多模态衔接、离线回滚与方案 C 旧 Loop 导出共用同一套 MessageMatcher；
-所有方法只返回 bool，绝不修改传入的消息或参数字典。
+在线续写、多模态衔接、离线回滚与方案 C 旧 Loop 导出共用同一套 MessageMatcher； 所有方法只返回 bool，绝不修改传入的消息或参数字典。
 """
 
 from __future__ import annotations
@@ -189,8 +188,7 @@ class StrictMessageMatcher:
 class ClaudeCodeMessageMatcher(StrictMessageMatcher):
     """面向 Claude Code harness 的显式只读宽松匹配器（J-07 白名单）。
 
-    仅放行：助手纯空白正文等价；外层唯一键 JSON 键序重排与严格单层 json.loads()
-    等价转义；tool schema 显式等价默认值（Edit.replace_all=False）。
+    仅放行：助手纯空白正文等价；外层唯一键 JSON 键序重排与严格单层 json.loads() 等价转义；tool schema 显式等价默认值（Edit.replace_all=False）。
     """
 
     SCHEMA_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -220,9 +218,7 @@ class ClaudeCodeMessageMatcher(StrictMessageMatcher):
             state_b, parsed_b = _load_json_strict(raw_b)
             if "forbidden" in (state_a, state_b) or state_a != "ok" or state_b != "ok":
                 return False
-            return _json_equal(
-                self._with_defaults(tool_name, parsed_a), self._with_defaults(tool_name, parsed_b)
-            )
+            return _json_equal(self._with_defaults(tool_name, parsed_a), self._with_defaults(tool_name, parsed_b))
         if isinstance(raw_a, dict) and isinstance(raw_b, dict):
             if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
                 return False
@@ -239,9 +235,7 @@ class ClaudeCodeMessageMatcher(StrictMessageMatcher):
         state, parsed = _load_json_strict(raw)
         if state != "ok" or not isinstance(parsed, dict) or _contains_non_finite(mapping):
             return False
-        return _json_equal(
-            self._with_defaults(tool_name, parsed), self._with_defaults(tool_name, mapping)
-        )
+        return _json_equal(self._with_defaults(tool_name, parsed), self._with_defaults(tool_name, mapping))
 
 
 def matcher_name(matcher: MessageMatcher) -> str:

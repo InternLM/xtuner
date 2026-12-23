@@ -224,7 +224,8 @@ class SessionForest:
         matcher: MessageMatcher,
         require_multimodal_eligible: bool = False,
     ) -> PrefixMatch:
-        """自顶向下按 MessageMatcher + tools + template_args + media_keys 找最深匹配节点。"""
+        """自顶向下按 MessageMatcher + tools + template_args + media_keys
+        找最深匹配节点。"""
         if self.phase is not SessionPhase.ACTIVE:
             return PrefixMatch.empty(rejected_phase=self.phase)
 
@@ -257,6 +258,7 @@ class SessionForest:
                 stack.append((self.nodes[seq], next_path, next_msg, next_med))
 
         best_key = max((key for key, path in matches.items() if path is not None), default=None)
+        mismatch_reason: str | None = None
         if best_key is None:
             if not self.nodes:
                 mismatch_reason = "new_root"
@@ -278,15 +280,14 @@ class SessionForest:
                 mismatch_reason=mismatch_reason,
             )
         msg_cnt, med_cnt = best_key
-        path = matches[best_key]
-        assert path is not None
-        mismatch_reason: str | None = None
-        if self.children.get(path[-1].seq):
+        best_path = matches[best_key]
+        assert best_path is not None
+        if self.children.get(best_path[-1].seq):
             if any(p is None and score > best_key for score, p in matches.items()):
                 mismatch_reason = "ambiguous_sibling"
             else:
                 mismatch_reason = _classify_mismatch_reason(
-                    [self.nodes[seq] for seq in self.children[path[-1].seq]],
+                    [self.nodes[seq] for seq in self.children[best_path[-1].seq]],
                     messages=messages[msg_cnt:],
                     tools=tools,
                     template_args=template_args,
@@ -294,20 +295,20 @@ class SessionForest:
                     matcher=matcher,
                     require_multimodal_eligible=require_multimodal_eligible,
                 )
-        chunks = [c for n in path for c in (n.prompt_delta_ids, n.completion_ids) if c]
-        full_msgs = tuple(m for n in path for m in n.delta_messages)
+        chunks = [c for n in best_path for c in (n.prompt_delta_ids, n.completion_ids) if c]
+        full_msgs = tuple(m for n in best_path for m in n.delta_messages)
         return PrefixMatch(
-            parent_seq=path[-1].seq,
+            parent_seq=best_path[-1].seq,
             matched_message_count=msg_cnt,
             matched_media_count=med_cnt,
-            token_count=sum(n.total_tokens for n in path),
-            routed=all(n.expert_ref is not None for n in path),
-            expert_layout=path[-1].expert_layout,
-            multimodal_prefix_eligible=all(n.multimodal_prefix_eligible for n in path),
-            shared_stop_text=path[-1].shared_stop_text,
+            token_count=sum(n.total_tokens for n in best_path),
+            routed=all(n.expert_ref is not None for n in best_path),
+            expert_layout=best_path[-1].expert_layout,
+            multimodal_prefix_eligible=all(n.multimodal_prefix_eligible for n in best_path),
+            shared_stop_text=best_path[-1].shared_stop_text,
             token_ids_bytes=pack_token_ids(chunks),
             parent_messages=full_msgs,
-            parent_finish_reason=path[-1].finish_reason,
+            parent_finish_reason=best_path[-1].finish_reason,
             has_committed_nodes=bool(self.nodes),
             mismatch_reason=mismatch_reason,
         )
@@ -374,7 +375,8 @@ class SessionForest:
         return all(matcher.matches(stored, incoming) for stored, incoming in zip(full_msgs, messages))
 
     def get_turn_tokens(self, request_id: str) -> dict[str, Any]:
-        """对齐 5b3ea5b1 trace_store.get_turn_tokens：返回 output_ids 与至多 3 个前置上下文 token。"""
+        """对齐 5b3ea5b1 trace_store.get_turn_tokens：返回 output_ids 与至多 3 个前置上下文
+        token。"""
         seq = self.by_request_id.get(request_id) if request_id else None
         if seq is None:
             raise ValueError("Expected one committed leased turn")
