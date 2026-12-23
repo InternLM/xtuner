@@ -181,7 +181,8 @@ class RolloutTraceStore:
         picker: LeafPicker | None = None,
         clean_leaf_first_tie_break: bool = False,
     ):
-        """Return exported traces, Failure when incomplete, or (traces, stats) when requested."""
+        """Return exported traces, Failure when incomplete, or (traces, stats)
+        when requested."""
         pipeline = ExportPipeline.from_legacy_flags(
             matcher=self.matcher,
             enable_last_assistant_rollback=enable_last_assistant_rollback,
@@ -333,13 +334,11 @@ def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None 
 
     for attempt in range(10):
         try:
-            _handle_cache = RolloutTraceStore.options(
+            _handle_cache = RolloutTraceStore.options(  # type: ignore[attr-defined]
                 name=_STORE_NAME,
                 namespace=_STORE_NAMESPACE,
             ).remote(matcher=matcher)
-            get_logger().info(
-                f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}"
-            )
+            get_logger().info(f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}")
             return _handle_cache
         except ValueError as exc:
             try:

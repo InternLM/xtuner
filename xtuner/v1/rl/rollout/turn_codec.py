@@ -1,7 +1,6 @@
 """模型族 chat template、停机符边界与多模态占位编解码层（TurnCodec）。
 
-集中隐藏模板渲染、stop token 去重、并行 tool_result 排序探针与多模态 TITO 占位折叠；
-不依赖 Ray / aiohttp，供 SessionServer 与后续森林链路共用。
+集中隐藏模板渲染、stop token 去重、并行 tool_result 排序探针与多模态 TITO 占位折叠； 不依赖 Ray / aiohttp，供 SessionServer 与后续森林链路共用。
 """
 
 from __future__ import annotations
@@ -367,7 +366,8 @@ class TurnCodec:
 
 
 def resolve_stop_words(tokenizer_path: str | None, tokenizer: Any) -> tuple[str, ...]:
-    """对齐现网解析逻辑：汇总 tokenizer eos_token 与 generation_config eos_token_id（去重，长词优先）。"""
+    """对齐现网解析逻辑：汇总 tokenizer eos_token 与 generation_config
+    eos_token_id（去重，长词优先）。"""
     candidates: list[str] = []
     eos_token = getattr(tokenizer, "eos_token", None)
     if isinstance(eos_token, str) and eos_token.strip():
@@ -418,9 +418,7 @@ def strip_stop_words(content: Any, stop_words: tuple[str, ...]) -> tuple[Any, bo
         for idx in range(len(content) - 1, -1, -1):
             part = content[idx]
             if not (
-                isinstance(part, dict)
-                and part.get("type", "text") == "text"
-                and isinstance(part.get("text"), str)
+                isinstance(part, dict) and part.get("type", "text") == "text" and isinstance(part.get("text"), str)
             ):
                 if seen_text:
                     break

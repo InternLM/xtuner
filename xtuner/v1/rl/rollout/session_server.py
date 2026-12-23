@@ -300,9 +300,7 @@ class SessionServer:
         """委托 TurnCodec 探针：模板是否按前置 tool_calls 重排连续 tool 结果。"""
         return self._turn_codec.reorders_parallel_tool_results
 
-    def _parse_trace_request(
-        self, req_body: dict, fmt: str, *, skip_images: bool = False
-    ) -> _TraceRequest:
+    def _parse_trace_request(self, req_body: dict, fmt: str, *, skip_images: bool = False) -> _TraceRequest:
         """解析 OpenAI / Anthropic 请求并规范化消息（过滤 stop word、排序并行工具结果、脱敏多模态 URL）。"""
         if fmt == FMT_ANTHROPIC:
             try:
@@ -421,9 +419,7 @@ class SessionServer:
         )
         return prepared, input_ids
 
-    def _build_multimodal_prepared(
-        self, session_id: str, ctx: _TraceRequest, match: PrefixMatch
-    ) -> PreparedTurn:
+    def _build_multimodal_prepared(self, session_id: str, ctx: _TraceRequest, match: PrefixMatch) -> PreparedTurn:
         if match.parent_seq is not None:
             prefix_ids = tuple(unpack_token_ids(match.token_ids_bytes))
             return PreparedTurn(
@@ -511,7 +507,8 @@ class SessionServer:
         trace_enabled: bool = True,
         request_state: dict[str, Any] | None = None,
     ) -> dict:
-        """Normalize the request to drive the 2-RPC prefix lookup and TITO input.
+        """Normalize the request to drive the 2-RPC prefix lookup and TITO
+        input.
 
         Evaluate path (``trace_enabled=False``) forwards the request unchanged
         except for parameter-name hygiene. Trace path makes exactly one
@@ -587,9 +584,7 @@ class SessionServer:
                 prefix_token_ids=(),
             )
         messages = list(ctx.messages)
-        encoded = self._turn_codec.encode_full(
-            messages=messages, tools=ctx.tools, template_args=ctx.template_args
-        )
+        encoded = self._turn_codec.encode_full(messages=messages, tools=ctx.tools, template_args=ctx.template_args)
         delta_ids = list(encoded.token_ids)
         return PreparedTurn(
             session_id=session_id,
@@ -761,7 +756,8 @@ class SessionServer:
         raw_routed_expert: Any,
         assistant_msg: dict,
     ) -> dict:
-        """纯文本 on_response：校验增量 R3 与资格后单次 commit_turn，无条件落盘 tools/finish_reason。"""
+        """纯文本 on_response：校验增量 R3 与资格后单次 commit_turn，无条件落盘
+        tools/finish_reason。"""
         messages = list(prepared.messages)
         tools = prepared.tools
         render_options = prepared.template_args
@@ -850,7 +846,8 @@ class SessionServer:
         is_multimodal: bool | None = None,
         prepared: PreparedTurn | None = None,
     ) -> dict:
-        """Trace the assistant turn into trace_store with a single commit_turn RPC."""
+        """Trace the assistant turn into trace_store with a single commit_turn
+        RPC."""
         turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
         if turn_finish is None and (lease is not None or worker_resp.get("stop_reason") == "pause_turn"):
             reason = (
@@ -1239,9 +1236,7 @@ class SessionServer:
                     if lease is not None:
                         lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
                     return web.json_response(
-                        error_payload(
-                            fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"
-                        ),
+                        error_payload(fmt, message, status=HTTPStatus.BAD_REQUEST, error_type="invalid_request_error"),
                         status=HTTPStatus.BAD_REQUEST,
                     )
                 except SessionRetiredError:
