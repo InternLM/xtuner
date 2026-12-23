@@ -235,3 +235,20 @@ def test_documents_must_start_on_a_compression_group():
     )
     with pytest.raises(ValueError, match="compression groups"):
         indexer(state=state, **inputs)
+
+
+def test_more_than_one_row_is_refused():
+    # 接口的形状写着 batch，实现只处理一行：给了两行就明确报错，不是悄悄只算第一行。
+    from dataclasses import replace
+
+    indexer = CSA2Indexer(16, _config(), layer_idx=2)
+    _randomize(indexer)
+    inputs = {
+        name: torch.cat([value, value]) if torch.is_tensor(value) and value.shape[0] == 1 else value
+        for name, value in _inputs(0).items()
+    }
+    state = replace(
+        _base_state(2), token_valid=torch.ones(2, 12, dtype=torch.bool), seq_ids=torch.ones(2, 12, dtype=torch.long)
+    )
+    with pytest.raises(NotImplementedError, match="one row"):
+        indexer(state=state, **inputs)
