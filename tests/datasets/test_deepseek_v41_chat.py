@@ -7,6 +7,8 @@ the reference checkout; it runs when ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a che
 ``XTUNER_TEST_AUTOMODEL_DIR`` are set.
 """
 
+import hashlib
+import inspect
 import os
 from pathlib import Path
 
@@ -29,7 +31,11 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     tokenize_deepseek_v41_chat,
 )
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
-from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunction
+from xtuner.v1.datasets.sft_tokenize_fn.openai import (
+    DeepseekV41TokenizeFunction,
+    OpenaiTokenizeFunction,
+    OpenaiTokenizeFunctionConfig,
+)
 from xtuner.v1.utils import IGNORE_INDEX
 
 
@@ -195,14 +201,29 @@ def test_pieces_tokenize_like_the_whole_conversation():
 
 def test_sft_tokenize_function_uses_the_template():
     tokenizer = tiny_tokenizer()
-    function = OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1")
+    function = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
+    assert isinstance(function, DeepseekV41TokenizeFunction)
     item = {"messages": CONVERSATIONS["system_and_one_turn"]}
     tokenized = function(item)
     expected_ids, expected_labels = tokenize_deepseek_v41_chat(tokenizer, item["messages"])
     assert tokenized["input_ids"] == expected_ids and tokenized["labels"] == expected_labels
     assert tokenized["num_tokens"] == len(expected_ids)
-    truncated = OpenaiTokenizeFunction(tokenizer, chat_template="deepseek-v4.1", max_length=5)(item)
+    truncated = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=5).build(tokenizer)(item)
     assert truncated["input_ids"] == expected_ids[:5] and truncated["labels"] == expected_labels[:5]
+
+
+def test_the_entry_point_of_the_other_templates_keeps_its_hash():
+    # OpenaiTokenizeFunction.hash 把 __call__ 和 __init__ 的源码算进去：模板要是加在这两个方法里，别的
+    # 模型的数据集缓存就全废了。这两串是上游这两个方法的源码哈希。
+    source_hash = "".join(
+        hashlib.sha256(inspect.getsource(method).encode()).hexdigest()[:16]
+        for method in (OpenaiTokenizeFunction.__call__, OpenaiTokenizeFunction.__init__)
+    )
+    assert source_hash == "03f39bf4364d3db106466b9f0237573b"
+    tokenizer = tiny_tokenizer()
+    others = OpenaiTokenizeFunction(tokenizer, "qwen3", tokenizer_hash="test").hash()
+    deepseek = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
+    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v1")
 
 
 needs_reference = pytest.mark.skipif(
