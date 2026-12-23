@@ -71,13 +71,18 @@ def _check_stretches(rank, world_size, store, output):
         whole.split(mesh)
         assert torch.equal(SequenceContext.cat([whole]).input_ids, whole.input_ids)
         # The second row's padding crosses into a shard that holds nothing else on four ranks; the
-        # row's padding count is still the whole row's.
+        # row's padding count is still the whole row's. The two short rows pin the extreme: with
+        # two real tokens in twelve, a rank's whole shard is row padding — the split still hands it
+        # its tokens (appended ones included), the stretch is never empty, and every index of
+        # gather and restore stays inside it.
         for lengths, padding, alignment in (
             ([3, 5], 0, 2),
             ([5, 2, 7], 3, 2),
             ([4, 8], 0, 2),
             ([6, 1], 0, 4),
             ([5], 4, 2),
+            ([2], 10, 2),
+            ([1], 11, 2),
         ):
             context = row(lengths, padding).split(mesh)
             shard = shard_aligned_row(context, alignment, mesh)
