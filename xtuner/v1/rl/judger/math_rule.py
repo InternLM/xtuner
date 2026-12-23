@@ -33,6 +33,7 @@ _FRAC_COMMANDS = ("\\dfrac", "\\tfrac", "\\frac")
 _UNIT_SUFFIX_RE = re.compile(r"(?<=[\d}\)])\s*\\(?:text|mbox|mathrm)\s*\{[^{}]*\}\s*$")
 _CHOICE_PAREN_RE = re.compile(r"^\(\s*([A-Za-z])\s*\)$")
 _VAR_PREFIX_RE = re.compile(r"^[A-Za-z]\s*(?:\\in|=|\\to)\s*(?=\S)")
+_MULTI_ANSWER_SEP_RE = re.compile(r"\s*(?:,|;|\\quad|\\qquad|\sor\s|、)\s*")
 
 
 @dataclass
@@ -288,7 +289,22 @@ def judge_latex(response: str, ground_truth: str) -> JudgeResult:
 
 
 def _split_multi_answer(text: str) -> list[str]:
-    parts = re.split(r"\s*(?:,|;|\\quad|\\qquad|\sor\s|、)\s*", text)
+    # Split only on top-level separators so tuples and intervals such as ``(1, 2)`` stay whole.
+    depth = 0
+    depths: list[int] = []
+    for char in text:
+        depths.append(depth)
+        if char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+    parts: list[str] = []
+    start = 0
+    for match in _MULTI_ANSWER_SEP_RE.finditer(text):
+        if depths[match.start()] == 0:
+            parts.append(text[start : match.start()])
+            start = match.end()
+    parts.append(text[start:])
     return [part.strip() for part in parts if part.strip()]
 
 
