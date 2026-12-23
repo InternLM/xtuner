@@ -97,6 +97,8 @@ class DeepseekV41VisionConfig(XTunerBaseModelConfig):
             intermediate_size=vision["intermediate_size"],
             patch_size=vision["patch_size"],
             rope_theta=vision["rope_theta"],
+            # Checkpoints before the field appeared run with the class's default.
+            rms_norm_eps=vision.get("rms_norm_eps", 1e-6),
         )
 
 

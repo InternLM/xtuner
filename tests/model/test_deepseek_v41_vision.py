@@ -228,8 +228,14 @@ class TestVisionConfig:
         vision = DeepseekV41VisionConfig.from_hf(directory)
         assert vision.num_hidden_layers == 3 and vision.hidden_size == 64 and vision.num_attention_heads == 4
         assert (vision.intermediate_size, vision.patch_size, vision.rope_theta) == (96, 7, 10000.0)
+        # A checkpoint without the epsilon runs with the class's default.
+        assert vision.rms_norm_eps == 1e-6
         aligner = DeepseekV41AlignerConfig.from_hf(directory)
         assert (aligner.vision_hidden_size, aligner.downsample_ratio, aligner.out_hidden_size) == (64, 2, 80)
+
+    def test_the_norm_epsilon_of_the_checkpoint_is_read(self, tmp_path):
+        directory, _ = write_vision_checkpoint(tmp_path / "checkpoint", {**VISION, "rms_norm_eps": 1e-5}, TEXT_HIDDEN)
+        assert DeepseekV41VisionConfig.from_hf(directory).rms_norm_eps == 1e-5
 
     def test_another_checkpoint_is_refused(self, tmp_path):
         (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v3"}))
