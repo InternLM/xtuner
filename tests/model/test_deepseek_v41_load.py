@@ -171,3 +171,28 @@ def test_unquantized_layout_loads_intact(tmp_path):
         assert torch.equal(
             parameter.reshape(parameter.shape[0], -1).to(torch.bfloat16), expected.reshape(expected.shape[0], -1)
         ), name
+
+
+def test_a_load_rebuilds_the_hash_buffers_left_as_uninitialized_memory(tmp_path):
+    """``to_empty`` leaves the buffers of a module as uninitialized memory and the checkpoint has
+    nothing for the ones of the Engram hash: the load that follows rebuilds them."""
+    directory, source, _ = checkpoint_of(tmp_path)
+    model = build(DeepseekV41Config.from_hf(directory))
+    expected = {name: buffer.clone() for name, buffer in source.engram_hash.named_buffers()}
+    assert expected and set(expected) == {name for name, _ in model.engram_hash.named_buffers()}
+    model.to_empty(device="cpu")  # what a materialization on another device does, to every buffer
+    for _, buffer in model.engram_hash.named_buffers():
+        buffer.fill_(-12345)
+    load_on_cpu(model, directory)
+    for name, buffer in model.engram_hash.named_buffers():
+        assert torch.equal(buffer, expected[name]), name
+
+
+def test_cpu_offload_is_refused_for_the_split_engram_tables(tmp_path):
+    """The Engram tables are split outside FSDP and stay on the device, which CPU offload cannot
+    move: refused before anything is sharded."""
+    from torch.distributed.fsdp import CPUOffloadPolicy
+
+    model = build(DeepseekV41Config.from_hf(checkpoint_of(tmp_path)[0]))
+    with pytest.raises(NotImplementedError, match="CPU offload"):
+        model._fully_shard(None, True, CPUOffloadPolicy())

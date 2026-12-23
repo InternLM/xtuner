@@ -417,6 +417,10 @@ class DeepseekV41(MoE):
         offload_policy: CPUOffloadPolicy | None,
         module: nn.Module | None = None,
     ) -> None:
+        if offload_policy is not None:
+            raise NotImplementedError(
+                "CPU offload is not supported: the Engram tables are split outside FSDP and stay on the device"
+            )
         # The tables have to be split before the first `fully_shard` call reads the layers.
         self._shard_engram_tables()
         super()._fully_shard(mesh, reshard_after_forward, offload_policy, module)
@@ -480,6 +484,36 @@ class DeepseekV41(MoE):
         if tail == "ffn.experts.fused_w2.weight":
             return [f"{prefix}ffn.experts.{expert}.w2.weight" for expert in range(n_routed_experts)]
         return [prefix + tail]
+
+    @override
+    def from_hf(
+        self,
+        hf_path: str | Path,
+        strict: bool = True,
+        *,
+        load_device: torch.device | str | None = None,
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Read a released checkpoint, then rebuild the buffers of the Engram
+        hash.
+
+        A ``to_empty`` that came before leaves every buffer of the model as uninitialized memory, and
+        the checkpoint has nothing for these: they are rebuilt from the tokenizer, on the device they
+        are on.
+
+        Args:
+            hf_path (str | Path): Model directory.
+            strict (bool): Whether a key of the checkpoint that the model does not build is an error.
+            load_device (torch.device | str | None): Where to materialize the parameters; the default is
+                the accelerator.
+
+        Returns:
+            tuple[set[str], set[str], set[str]]: The keys loaded, the keys of the checkpoint the model does
+                not build, and the keys of the model the checkpoint does not hold.
+        """
+        loaded = super().from_hf(hf_path, strict=strict, load_device=load_device)
+        if self.engram_hash is not None:
+            self.engram_hash.init_weights()
+        return loaded
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
