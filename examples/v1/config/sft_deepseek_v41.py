@@ -24,6 +24,10 @@ node; this configuration was exercised on a crop of its first four layers
 Required environment: ``DEEPSEEK_V41_MODEL_PATH`` and ``ALPACA_PATH``.
 
 Packed rows are aligned to the compression groups inside the model, so any pack length works.
+
+Set ``RESUME_FROM`` to a training checkpoint directory or ``AUTO_RESUME=1`` to resume the
+latest checkpoint in ``WORK_DIR``. Keep the same source model for frozen parameters, input
+data, packing settings and total training schedule. A HuggingFace export has no optimizer state.
 """
 
 import os
@@ -33,7 +37,7 @@ from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.train import TrainerConfig
+from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
 def _get_bool_env(name: str, default: bool = False) -> bool:
@@ -49,6 +53,11 @@ ALPACA_PATH = os.environ["ALPACA_PATH"]
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
+resume_from = os.environ.get("RESUME_FROM") or None
+auto_resume = _get_bool_env("AUTO_RESUME")
+if auto_resume and resume_from:
+    raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
+
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
 sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
 pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
@@ -152,11 +161,19 @@ trainer = TrainerConfig(
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
     sp_size=int(os.environ.get("SP_SIZE", "1")),
-    checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
+    # A rolling snapshot alone should not also create a second full training checkpoint at the end.
+    checkpoint_interval=(
+        None
+        if "SNAPSHOT_INTERVAL" in os.environ and "CHECKPOINT_INTERVAL" not in os.environ
+        else int(os.environ.get("CHECKPOINT_INTERVAL", "200"))
+    ),
+    snapshot_interval=int(os.environ["SNAPSHOT_INTERVAL"]) if "SNAPSHOT_INTERVAL" in os.environ else None,
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
     hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
     work_dir=work_dir,
+    auto_resume=auto_resume,
+    load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
     debug_skip_save=_get_bool_env("DEBUG_SKIP_SAVE", False),

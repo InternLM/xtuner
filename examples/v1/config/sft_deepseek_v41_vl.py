@@ -45,14 +45,18 @@ and change the numbers when they do: in the run above with them compiled, the fi
 2.3e-4 relative and an update took 14.6 s at the median against 15.2 s and 16.1 s with them eager
 (on the stack before the re-cut, the same day: 14.7 s against 15.9 s and 15.8 s).
 
-Nothing is saved unless an interval is given in the environment (``CHECKPOINT_INTERVAL``,
-``HF_INTERVAL``, ``SNAPSHOT_INTERVAL``): the trainer would save once, at the last step, were it given
-no interval at all. An interval for the training state alone (``CHECKPOINT_INTERVAL`` or
-``SNAPSHOT_INTERVAL`` without ``HF_INTERVAL``) is refused: the trainer would then still write the
-model in HuggingFace format once, at the last step, which the released model does not fit on one
-node (``docs/design/model/deepseek_v41_flash.md``, §9.7). The trainer's switch is
-``DEBUG_SKIP_SAVE``, on here unless an interval is given; given as off with no interval it is
-refused, since the trainer would then save once, at the last step.
+To export Hugging Face weights, set ``HF_INTERVAL`` and leave ``DEBUG_SKIP_SAVE`` unset or set it
+to 0. The row-sharded Engram tables are written directly to a shared filesystem. Each released
+table takes about 183 GiB of disk in BF16, even when frozen. Allow space for the rest of the
+model as well. See ``docs/design/model/deepseek_v41_flash.md``, sections 3.11 and 9.7.
+
+Saving is off by default. An interval for the training state alone (``CHECKPOINT_INTERVAL``
+or ``SNAPSHOT_INTERVAL``) would also trigger a final HF export, so this example requires an
+explicit ``HF_INTERVAL`` in that case.
+
+Set ``RESUME_FROM`` to a training checkpoint directory or ``AUTO_RESUME=1`` to resume the
+latest checkpoint in ``WORK_DIR``. Keep the same source model for frozen parameters, input
+data, packing settings and total training schedule. A HuggingFace export has no optimizer state.
 """
 
 import os
@@ -62,7 +66,7 @@ from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
-from xtuner.v1.train import TrainerConfig
+from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
 def _get_bool_env(name: str, default: bool = False) -> bool:
@@ -86,8 +90,8 @@ save_asked = any(name in os.environ for name in SAVE_INTERVALS)
 if any(name in os.environ for name in STATE_INTERVALS) and "HF_INTERVAL" not in os.environ:
     raise ValueError(
         "CHECKPOINT_INTERVAL and SNAPSHOT_INTERVAL save the training state, and the trainer then writes the "
-        "model in HuggingFace format once more, at the last step; the released model does not fit on one node "
-        "that way. Give HF_INTERVAL too, or save nothing (docs/design/model/deepseek_v41_flash.md, §9.7)."
+        "model in HuggingFace format at the last step. Set HF_INTERVAL to request that export explicitly "
+        "and allow about 183 GiB of shared disk per released Engram table plus the other weights."
     )
 # `DEBUG_SKIP_SAVE` is what the trainer reads. It is on here unless an interval is given; given as off
 # with no interval, it would have the trainer save once, at the last step, like no switch at all.
@@ -105,6 +109,11 @@ VL_MEDIA_ROOT = os.environ.get("VL_MEDIA_ROOT", VL_DATA_PATH)
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_vl_sft")
+resume_from = os.environ.get("RESUME_FROM") or None
+auto_resume = _get_bool_env("AUTO_RESUME")
+if auto_resume and resume_from:
+    raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
+
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
 sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
 pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
@@ -208,6 +217,8 @@ trainer = TrainerConfig(
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
     snapshot_interval=_get_interval_env("SNAPSHOT_INTERVAL"),
     work_dir=work_dir,
+    auto_resume=auto_resume,
+    load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
     debug_skip_save=skip_save,
