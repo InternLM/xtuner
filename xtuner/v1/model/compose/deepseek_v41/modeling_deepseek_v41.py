@@ -2,11 +2,11 @@
 """DeepSeek-V4.1-Flash vision-language model, see
 docs/design/model/deepseek_v41_flash.md.
 
-An image never reaches the text backbone as tokens. The vision tower and the aligner turn its
-patches into features, and the backbone writes them over the embeddings of its image spans itself
-(:meth:`xtuner.v1.model.moe.deepseek_v41.DeepseekV41.forward`): it needs the token IDs of the row
-for Engram and for the layout of its attention, so this model cannot hand it ``inputs_embeds`` the
-way the other vision-language models of XTuner do.
+The model embeds the tokens of the row, the vision tower and the aligner turn the patches of its
+images into features, the model writes them over the embeddings of the image spans, and the text
+backbone runs on the result. The row keeps its token IDs next to the embeddings: the backbone
+hashes them for Engram and lays its attention out from them, and it runs on ``inputs_embeds``
+wherever a row carries them.
 
 Under sequence parallelism the ranks of a group share the images of a row: each one encodes one run
 of them, and they exchange what they made (:class:`_GatherImages`).
@@ -18,9 +18,9 @@ from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import override
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START
 from xtuner.v1.model import TorchCompileOption
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41, ImageEmbeddings
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41
 from xtuner.v1.model.moe.moe import MoELossContextDict, MoEModelOutputs
 
 from ..base import BaseComposeModel
@@ -60,6 +60,22 @@ class _GatherImages(torch.autograd.Function):
         reduced = torch.empty([size, *whole.shape[1:]], dtype=whole.dtype, device=whole.device)
         dist.reduce_scatter_tensor(reduced, whole.contiguous(), group=ctx.group)
         return reduced.to(gradient.dtype), None
+
+
+def _linked(embedded: torch.Tensor, images: AlignedImages) -> torch.Tensor:
+    """``embedded`` with every tensor of the vision side added as a zero.
+
+    A row, or the stretch of one a rank holds under sequence parallelism, may read none of them. The zero keeps them in
+    the graph all the same, so that the backward pass of the vision side runs wherever its parameters are, on every
+    rank alike.
+    """
+    added = (
+        images.features.sum()
+        + images.image_start[:1].sum()
+        + images.image_end[:1].sum()
+        + images.image_newline[:1].sum()
+    )
+    return embedded + added * 0.0
 
 
 class DeepseekV41ForConditionalGeneration(BaseComposeModel):
@@ -146,7 +162,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         features = torch.cat([gathered[rank * capacity : rank * capacity + size] for rank, size in enumerate(kept)])
         return AlignedImages(features, aligned.image_start, aligned.image_end, aligned.image_newline)
 
-    def _image_embeddings(self, seq_ctx: SequenceContext) -> ImageEmbeddings:
+    def _images(self, seq_ctx: SequenceContext) -> AlignedImages:
         """Encode the images of the row, or one empty patch when it has none.
 
         Args:
@@ -159,8 +175,8 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 the features of the empty patch.
 
         Returns:
-            ImageEmbeddings: The features of the image tokens of the row and the embeddings of the
-            delimiters of the image spans.
+            AlignedImages: The features of the image tokens of the row, none for a row without
+                images, and the embeddings of the delimiters of the image spans.
         """
         token_types = seq_ctx.raw_mm_token_type_ids
         if seq_ctx.pixel_values is None or seq_ctx.image_grid_thw is None:
@@ -187,22 +203,56 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 aligned = self._align_sharded(patches, grid, sp_mesh)
             else:
                 aligned = self._align(patches, grid)
-        if token_types is not None and seq_ctx.image_grid_thw is not None:
-            # One wait of the host for the device a step, on rows with images: the count has to be
-            # known before the backbone writes the features over the tokens they belong to.
-            image_tokens = int((token_types == IMAGE).sum().item())
-            if aligned.features.shape[0] != image_tokens:
-                raise ValueError(
-                    f"The images of the row make {aligned.features.shape[0]} tokens, `mm_token_type_ids` marks "
-                    f"{image_tokens}"
-                )
-        # The delimiters are read in the forward of the aligner, which hands them out whole.
-        return ImageEmbeddings(
-            features=aligned.features,
-            image_start=aligned.image_start,
-            image_end=aligned.image_end,
-            image_newline=aligned.image_newline,
+        return aligned
+
+    def _merge_images(
+        self, embedded: torch.Tensor, seq_ctx: SequenceContext, images: AlignedImages
+    ) -> torch.Tensor:
+        """Write what the vision side made of the images over the embeddings of
+        the image spans.
+
+        Args:
+            embedded (torch.Tensor): Embeddings of the tokens of the caller's row, ``[1, sequence,
+                hidden_size]``.
+            seq_ctx (SequenceContext): Context of the caller's row. Under sequence parallelism it
+                is the rank's shard: the tokens of its image spans are the same tokens as in the
+                whole row, at the same positions.
+            images (AlignedImages): Features of the image tokens of the whole row, and the
+                embeddings of the span markers.
+
+        Returns:
+            torch.Tensor: The embeddings of the row with every image span filled in, the vision side
+                added as a zero (see :func:`_linked`). A row without token types has no image span: its
+                embeddings come back as they are, linked all the same.
+        """
+        types, raw_types = seq_ctx.mm_token_type_ids, seq_ctx.raw_mm_token_type_ids
+        if types is None or raw_types is None:
+            return _linked(embedded, images)
+        types, raw_types = types[0], raw_types[0]
+        # Where the tokens of this row (this shard) sit among the image tokens of the whole row.
+        whole_image = torch.nonzero(raw_types == IMAGE).flatten()
+        if images.features.shape[0] != whole_image.numel():
+            raise ValueError(
+                f"The row marks {whole_image.numel()} image tokens in `mm_token_type_ids`, the images "
+                f"of the row make {images.features.shape[0]}"
+            )
+        image_index = torch.zeros(raw_types.shape, dtype=torch.long, device=raw_types.device)
+        image_index[whole_image] = torch.arange(whole_image.numel(), device=raw_types.device)
+        local_image = torch.nonzero(types == IMAGE).flatten()
+        # The aligner may hand out its features in another dtype than the token embeddings, e.g.
+        # float32 features under a bfloat16 embedding table.
+        features = images.features[image_index[local_image + seq_ctx.shard_start]].to(embedded.dtype)
+        merged = embedded[0].index_copy(0, local_image, features)
+        delimiters = (
+            (IMAGE_START, images.image_start),
+            (IMAGE_NEW_LINE, images.image_newline),
+            (IMAGE_END, images.image_end),
         )
+        for marker, delimiter in delimiters:
+            # Picked token by token: a boolean index would ask the device how many tokens carry the
+            # marker, and the host would wait for the answer.
+            merged = torch.where((types == marker).unsqueeze(-1), delimiter.to(merged.dtype), merged)
+        return _linked(merged, images).unsqueeze(0)
 
     def _empty_image(self) -> tuple[torch.Tensor, torch.Tensor]:
         """One patch of zeros: nothing reads it.
@@ -226,10 +276,11 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         seq_ctx: SequenceContext | list[SequenceContext],
         loss_ctx: MoELossContextDict | None = None,
     ) -> MoEModelOutputs:
-        """Run the vision side, then the text backbone.
+        """Run the vision side, write what it made over the embeddings of the
+        image spans, then run the text backbone.
 
         Args:
-            seq_ctx (SequenceContext | list[SequenceContext]): The packed row.
+            seq_ctx (SequenceContext | list[SequenceContext]): The packed row, with its token IDs.
             loss_ctx (MoELossContextDict | None): What the loss of the row reads.
 
         Returns:
@@ -238,4 +289,9 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         if isinstance(seq_ctx, list):
             raise NotImplementedError("DeepSeek-V4.1 does not support intra-layer micro-batches yet")
         assert isinstance(seq_ctx, SequenceContext)
-        return self.language_model(seq_ctx, loss_ctx, images=self._image_embeddings(seq_ctx))
+        # The row keeps its token IDs: the backbone hashes them for Engram and lays its attention
+        # out from them. What it runs on is the embeddings of the row with the images written in.
+        assert seq_ctx.input_ids is not None, "the row of DeepSeek-V4.1 needs its token IDs"
+        embedded = self.language_model.embed_tokens(seq_ctx.input_ids)
+        embedded = self._merge_images(embedded, seq_ctx, self._images(seq_ctx))
+        return self.language_model(seq_ctx.copy(inputs_embeds=embedded), loss_ctx)

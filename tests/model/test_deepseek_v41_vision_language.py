@@ -41,8 +41,9 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     image_span,
 )
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41BaseConfig
+from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import AlignedImages
 from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41VisionBlock
-from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, ImageEmbeddings
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41, DeepseekV41Config
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import EngramConfig, compressed_token_map
 from xtuner.v1.utils.compile import is_compiled_function
 from xtuner.v1.utils.test_utils import init_data_mesh
@@ -218,7 +219,7 @@ def crafted_images(ctx, width):
     numbers per image token, and one value per delimiter."""
     tokens = int((ctx.mm_token_type_ids == IMAGE).sum())
     delimiters = {name: torch.full((width,), value) for name, value in DELIMITER_VALUES.items()}
-    return ImageEmbeddings(
+    return AlignedImages(
         features=torch.arange(tokens * width, dtype=torch.float32).view(tokens, width),
         image_start=delimiters[IMAGE_START],
         image_end=delimiters[IMAGE_END],
@@ -287,8 +288,8 @@ def eager_vision_blocks():
 
 
 class TestImageSpans:
-    """The merge of :meth:`DeepseekV41._merge_images`, on the whole row and on
-    a stretch of it."""
+    """The merge of :meth:`DeepseekV41ForConditionalGeneration._merge_images`,
+    on the whole row and on a stretch of it."""
 
     def test_the_features_are_written_over_the_image_tokens_and_the_markers(self):
         model = build()
@@ -296,7 +297,7 @@ class TestImageSpans:
         types = ctx.mm_token_type_ids[0]
         hidden = torch.randn(1, types.numel(), model.config.text_config.hidden_size)
         untouched = hidden.clone()
-        merged = model.language_model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
+        merged = model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
         tokens = int((types == IMAGE).sum())
         expected = torch.arange(tokens * hidden.shape[-1], dtype=torch.float32).view(tokens, hidden.shape[-1])
         # The image tokens take the features, image by image and in reading order.
@@ -313,7 +314,7 @@ class TestImageSpans:
         ctx = image_row([WITH_TWO_IMAGES])
         types = ctx.mm_token_type_ids[0]
         hidden = torch.randn(1, types.numel(), model.config.text_config.hidden_size, dtype=torch.bfloat16)
-        merged = model.language_model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
+        merged = model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
         assert merged.dtype == torch.bfloat16
         tokens = int((types == IMAGE).sum())
         expected = torch.arange(tokens * hidden.shape[-1], dtype=torch.float32)
@@ -338,7 +339,7 @@ class TestImageSpans:
         types = ctx.mm_token_type_ids
         hidden = torch.randn(1, types.shape[1], model.config.text_config.hidden_size)
         images = crafted_images(ctx, hidden.shape[-1])
-        whole = model.language_model._merge_images(hidden, ctx, images)
+        whole = model._merge_images(hidden, ctx, images)
         # The stretch of one sequence-parallel rank, padded with text tokens the way the split of a
         # row pads it; the last stretch holds no image token.
         padding = 3
@@ -354,7 +355,7 @@ class TestImageSpans:
             shard_start=start,
         )
         stretched = F.pad(hidden[:, start : start + length], (0, 0, 0, padding))
-        merged = model.language_model._merge_images(stretched, stretch, images)
+        merged = model._merge_images(stretched, stretch, images)
         torch.testing.assert_close(merged[:, :length], whole[:, start : start + length], rtol=0, atol=0)
         torch.testing.assert_close(merged[:, length:], stretched[:, length:], rtol=0, atol=0)
 
@@ -383,7 +384,7 @@ class TestImageSpans:
     def test_a_stretch_that_reads_no_image_keeps_the_vision_side_in_the_backward_pass(self):
         model = build()
         ctx = image_row([[("text", 4), ("image", *GRIDS[1]), ("text", 6)]])
-        images = model._image_embeddings(ctx)
+        images = model._images(ctx)
         # The six tokens after the image span: no image token and no marker.
         stretch = SequenceContext(
             input_ids=ctx.input_ids[:, 12:],
@@ -397,7 +398,7 @@ class TestImageSpans:
             shard_start=12,
         )
         hidden = torch.randn(1, 6, model.config.text_config.hidden_size, requires_grad=True)
-        model.language_model._merge_images(hidden, stretch, images).sum().backward()
+        model._merge_images(hidden, stretch, images).sum().backward()
         # Every parameter of the vision side has a gradient, and each is zero.
         for part in VISION_PARTS:
             for name, parameter in getattr(model, part).named_parameters():
@@ -445,29 +446,39 @@ class TestImageSpans:
         with torch_moe_path():
             model.language_model(ctx, None)
 
-    def test_images_on_a_backbone_without_them_are_refused(self):
-        model = build_xtuner(tiny_xtuner_config())
-        ctx = image_row([[("text", 4)]])
-        images = ImageEmbeddings(
-            features=torch.zeros(2, model.config.hidden_size),
-            image_start=torch.zeros(model.config.hidden_size),
-            image_end=torch.zeros(model.config.hidden_size),
-            image_newline=torch.zeros(model.config.hidden_size),
-        )
-        with pytest.raises(ValueError, match="vision_enabled"):
-            model(ctx, None, images=images)
+    def test_the_backbone_runs_on_the_embeddings_of_a_row_that_also_carries_its_token_ids(self):
+        """What the vision-language model hands over: the row with its token IDs and, next to them,
+        the embeddings with the images written in. The embeddings are what the stack runs on."""
+        model = build_xtuner(tiny_xtuner_config(vision_enabled=True))
+        ctx = image_row([[("text", 8)]])
+        embeddings = torch.randn(1, 8, model.config.hidden_size)
+        with torch_moe_path():
+            first = model(ctx.copy(inputs_embeds=embeddings), None).logits
+            second = model(ctx.copy(inputs_embeds=torch.randn_like(embeddings)), None).logits
+            from_ids = model(ctx, None).logits
+        assert not torch.equal(first, second)
+        assert not torch.equal(first, from_ids) and not torch.equal(second, from_ids)
 
-    def test_a_forward_that_fails_does_not_keep_its_images(self, monkeypatch):
-        def boom(**_kwargs):
-            raise RuntimeError("a failure inside the stack")
-
+    def test_the_backbone_gets_the_row_with_its_token_ids_next_to_its_embeddings(self, monkeypatch):
+        """The model hands the backbone the row as it is, token IDs and the types of the whole row
+        included, with the embeddings written in."""
         model = build()
-        monkeypatch.setattr(model.language_model, "_decoder_stack", boom)
-        ctx = image_row([[("text", 4)]])
-        embeddings = crafted_images(ctx, model.config.text_config.hidden_size)
-        with pytest.raises(RuntimeError, match="a failure inside the stack"):
-            model.language_model(ctx, None, images=embeddings)
-        assert model.language_model.images is None
+        ctx = image_row([WITH_TWO_IMAGES])
+        seen = {}
+
+        def spy(seq_ctx, loss_ctx, return_router_logits=False):
+            seen["ids"], seen["embeddings"], seen["raw_types"] = (
+                seq_ctx.input_ids,
+                seq_ctx.inputs_embeds,
+                seq_ctx.raw_mm_token_type_ids,
+            )
+            return DeepseekV41.forward(model.language_model, seq_ctx, loss_ctx, return_router_logits)
+
+        monkeypatch.setattr(model.language_model, "forward", spy)
+        with torch_moe_path():
+            model(ctx, None)
+        assert seen["ids"] is ctx.input_ids and seen["raw_types"] is ctx.mm_token_type_ids
+        assert seen["embeddings"].shape == (*ctx.input_ids.shape, model.config.text_config.hidden_size)
 
     @pytest.mark.parametrize("packed", [False, True])
     def test_an_image_span_ends_every_n_gram(self, packed):

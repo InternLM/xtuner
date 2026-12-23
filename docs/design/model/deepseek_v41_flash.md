@@ -1127,18 +1127,20 @@ added up to half a gap. The recipes of AutoModel keep these norms in float32
 too. A checkpoint that XTuner writes holds these `2L + 1` tensors in float32
 and everything else of the tower in bfloat16.
 
-### 9.3 The merge: the backbone embeds, then writes
+### 9.3 The merge: the model embeds, writes, then hands the row over
 
 The other vision-language models of XTuner hand the backbone `inputs_embeds`
-and no `input_ids`. DeepSeek-V4.1 cannot take that: Engram hashes the token
-IDs, and the layout of the attention is built from them. So the vision side
-hands the backbone what it made of the images, `ImageEmbeddings`: the features
-of the image tokens of the row, in the order of the tokens, and the three
-delimiters. The backbone embeds the row, writes the features over the
-embeddings of the image tokens and the delimiters over the markers
-(`DeepseekV41._merge_images`), and only then re-lays the row out as §3.6 has
-it. `DeepseekV41Config.vision_enabled` turns it on; `DeepseekV41BaseConfig`
-turns it on for its text backbone whatever the text configuration says.
+and no `input_ids`. DeepSeek-V4.1 keeps both: Engram hashes the token IDs,
+and the layout of the attention is built from them. The model embeds the row,
+the vision side makes the features of the image tokens of the row, in the
+order of the tokens, and the three delimiters, and the model writes the
+features over the embeddings of the image tokens and the delimiters over the
+markers (`DeepseekV41ForConditionalGeneration._merge_images`). It hands the
+backbone the row with these embeddings: `MoE` runs on `inputs_embeds` wherever
+a row carries them, next to its token IDs or not. `DeepseekV41Config.vision_enabled`
+turns the reading of the image spans on; `DeepseekV41BaseConfig`
+turns it on for its text backbone whatever the text configuration says. A row
+with image spans and no embeddings is refused.
 
 Three things in the backbone read the image spans:
 
