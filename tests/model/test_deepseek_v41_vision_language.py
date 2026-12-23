@@ -9,6 +9,7 @@ The comparison with the AutoModel recipes needs a source checkout of AutoModel i
 """
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -660,16 +661,89 @@ def check_vision_gradients(mine, theirs):
     assert mine_gradients.keys() == theirs_gradients.keys(), sorted(mine_gradients.keys() ^ theirs_gradients.keys())
     worst = sorted(
         (
-            relative_l2(mine_gradients[key], expected)
-            if float(expected.norm()) >= GRADIENT_NORM_FLOOR
-            # below the floor the rule is an absolute one
-            else float((mine_gradients[key] - expected).norm()) / GRADIENT_NORM_FLOOR,
-            key,
-        )
-        for key, expected in theirs_gradients.items()
+            (
+                relative_l2(mine_gradients[key], expected)
+                if float(expected.norm()) >= GRADIENT_NORM_FLOOR
+                # below the floor the rule is an absolute one
+                else float((mine_gradients[key] - expected).norm()) / GRADIENT_NORM_FLOOR,
+                key,
+            )
+            for key, expected in theirs_gradients.items()
+        ),
+        reverse=True,
     )
     print("vision side: worst gradient relative L2 " + "; ".join(f"{value:.3e} at {key}" for value, key in worst[:5]))
-    assert worst[0][0] <= GRADIENT_MAX_RELATIVE_L2
+    # NaN compares false against everything, which sorted() would silently place anywhere: every
+    # parameter is held to the rule on its own, not only the first of the sorted differences.
+    for value, key in worst:
+        assert math.isfinite(value) and value <= GRADIENT_MAX_RELATIVE_L2, f"{key} at {value:.3e}"
+
+
+class _CheckedPart:
+    """One part of a model, as :func:`check_vision_gradients` reads it."""
+
+    def __init__(self, prefix, parameters):
+        self.prefix, self._parameters = prefix, parameters
+
+    def named_parameters(self):
+        return self._parameters.items()
+
+    def to_hf_key_list(self, name):
+        return [f"{self.prefix}.{name}"]
+
+
+class _CheckedModel:
+    """A model, as :func:`check_vision_gradients` reads it."""
+
+    def __init__(self, vision_tower, multi_modal_projector):
+        self.vision_tower, self.multi_modal_projector = vision_tower, multi_modal_projector
+
+
+class _CheckedReference:
+    """The reference side of the check, with the identity state-dict adapter."""
+
+    def __init__(self, parameters):
+        self._parameters = parameters
+        self.state_dict_adapter = self
+
+    def named_parameters(self):
+        return self._parameters.items()
+
+    def to_hf(self, gradients):
+        return gradients
+
+
+class TestCheckVisionGradients:
+    """:func:`check_vision_gradients` holds every parameter to the rule, not
+    only the best one."""
+
+    @staticmethod
+    def _sides(deviation):
+        """A model of two vision parameters against its reference, ``deviation`` away on the
+        second one."""
+        reference = {
+            "model.vision.weight": torch.nn.Parameter(torch.ones(3)),
+            "model.aligner.bias": torch.nn.Parameter(torch.ones(3)),
+        }
+        for parameter in reference.values():
+            parameter.grad = torch.ones(3)
+        mine = _CheckedModel(
+            vision_tower=_CheckedPart("model.vision", {"weight": torch.nn.Parameter(torch.ones(3))}),
+            multi_modal_projector=_CheckedPart("model.aligner", {"bias": torch.nn.Parameter(torch.ones(3))}),
+        )
+        for part in (mine.vision_tower, mine.multi_modal_projector):
+            for parameter in part._parameters.values():
+                parameter.grad = torch.ones(3)
+        mine.multi_modal_projector._parameters["bias"].grad = torch.full((3,), 1.0 + deviation)
+        return mine, _CheckedReference(reference)
+
+    def test_matching_gradients_pass(self):
+        check_vision_gradients(*self._sides(deviation=0.0))
+
+    def test_one_deviation_of_half_fails(self):
+        mine, theirs = self._sides(deviation=0.5)
+        with pytest.raises(AssertionError, match="model.aligner.bias"):
+            check_vision_gradients(mine, theirs)
 
 
 def reference_vision_logits(reference_model, ctx, pixel_values=None):
