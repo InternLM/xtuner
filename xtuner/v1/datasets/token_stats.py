@@ -11,8 +11,12 @@ from .config import BaseTokenizeFnConfig
 from .data_item import CacheItem, DataItem
 from .ftdp import MAX_LEN, FtdpTokenizeFunction
 from .pt_tokenize_fn.text import PretrainTokenizeFunction
-from .sft_tokenize_fn.openai import OpenaiTokenizeFunction
+from .sft_tokenize_fn.openai import DeepseekV41TokenizeFunction, OpenaiTokenizeFunction
 from .utils import CachableTokenizeFunction, with_proxy_attention_flops
+
+
+# The entry points that cut a tokenized item down to ``max_length`` the same way.
+OPENAI_TOKENIZE_FUNCTIONS = (OpenaiTokenizeFunction, DeepseekV41TokenizeFunction)
 
 
 class TokenStatsTokenizeFunction(CachableTokenizeFunction[DataItem]):
@@ -24,7 +28,7 @@ class TokenStatsTokenizeFunction(CachableTokenizeFunction[DataItem]):
 
     def __init__(self, tokenize_fn: CachableTokenizeFunction[DataItem]) -> None:
         # Subclasses may truncate before returning token IDs.
-        if type(tokenize_fn) not in (OpenaiTokenizeFunction, FtdpTokenizeFunction, PretrainTokenizeFunction):
+        if type(tokenize_fn) not in (*OPENAI_TOKENIZE_FUNCTIONS, FtdpTokenizeFunction, PretrainTokenizeFunction):
             raise TypeError(f"Token statistics do not support {type(tokenize_fn).__name__}")
         super().__init__(
             tokenize_fn.tokenizer,
@@ -34,7 +38,7 @@ class TokenStatsTokenizeFunction(CachableTokenizeFunction[DataItem]):
         self._source = tokenize_fn
         self._full = copy.copy(tokenize_fn)
         self.max_length: int | None = None
-        if type(tokenize_fn) is OpenaiTokenizeFunction:
+        if type(tokenize_fn) is DeepseekV41TokenizeFunction or type(tokenize_fn) is OpenaiTokenizeFunction:
             self.max_length = tokenize_fn.max_length
             cast(OpenaiTokenizeFunction, self._full).max_length = None
         elif type(tokenize_fn) is FtdpTokenizeFunction:
