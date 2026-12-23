@@ -11,9 +11,30 @@ from xtuner.v1.utils.device import get_device
 from .protocol import RouterProtocol, RouterResults
 
 
+# Below this logit the sqrt branch is swapped for its asymptote exp(x / 2) (see _sqrt_softplus).
+_SQRT_SOFTPLUS_STABLE_BELOW = -20.0
+
+
+def _sqrt_softplus(logits: torch.Tensor) -> torch.Tensor:
+    """DeepSeek-V4's router scoring, stable for very negative logits.
+
+    For ``x < -20`` the softplus underflows towards zero (from about ``-104`` on it is exactly zero
+    in float32), and the backward of ``sqrt`` then divides by zero; the asymptote ``exp(x / 2)``
+    agrees with ``sqrt(softplus(x))`` to about 1e-9 relative there and has the clean gradient
+    ``exp(x / 2) / 2``. Both branches are bounded before evaluation — the sqrt branch below, the
+    asymptote above at the threshold — so an unselected ``torch.where`` branch cannot introduce a
+    singular backward: ``exp`` overflows, and its gradient turns into NaN, above a logit of 177.
+    """
+    is_tail = logits < _SQRT_SOFTPLUS_STABLE_BELOW
+    threshold = torch.full_like(logits, _SQRT_SOFTPLUS_STABLE_BELOW)
+    plain = torch.nn.functional.softplus(torch.where(is_tail, threshold, logits)).sqrt()
+    tail = torch.exp(torch.where(is_tail, logits, threshold) * 0.5)
+    return torch.where(is_tail, tail, plain)
+
+
 class NoAuxRouterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    scoring_func: Annotated[Literal["sigmoid", "softmax"], Parameter(group="router")]
+    scoring_func: Annotated[Literal["sigmoid", "softmax", "sqrtsoftplus"], Parameter(group="router")]
     router_scaling_factor: Annotated[float, Parameter(group="router")]
     norm_topk_prob: Annotated[bool, Parameter(group="router")]
     n_group: int
@@ -56,7 +77,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         n_routed_experts: int,
         num_experts_per_tok: int,
         router_scaling_factor: float,
-        scoring_func: Literal["sigmoid", "softmax"],
+        scoring_func: Literal["sigmoid", "softmax", "sqrtsoftplus"],
         n_group: int,
         topk_group: int,
         norm_topk_prob: bool = True,
@@ -81,6 +102,8 @@ class NoAuxRouter(nn.Module, RouterProtocol):
     def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
+        elif self.scoring_func == "sqrtsoftplus":
+            scores = _sqrt_softplus(logits)
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
@@ -163,7 +186,7 @@ class NoAuxGroupedRouter(NoAuxRouter):
         num_experts_per_tok: int,
         router_scaling_factor: float,
         router_n_groups: int,
-        scoring_func: Literal["sigmoid", "softmax"],
+        scoring_func: Literal["sigmoid", "softmax", "sqrtsoftplus"],
         n_group: int,
         topk_group: int,
         norm_topk_prob: bool = True,
@@ -185,6 +208,8 @@ class NoAuxGroupedRouter(NoAuxRouter):
         seq, ne = logits.shape
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
+        elif self.scoring_func == "sqrtsoftplus":
+            scores = _sqrt_softplus(logits)
         else:
             # TODO: (yehaochen)support softmax
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
