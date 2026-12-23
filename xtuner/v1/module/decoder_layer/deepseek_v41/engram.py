@@ -252,6 +252,9 @@ class EngramNgramHash(nn.Module):
         """
         if input_ids.ndim != 2 or input_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Engram input_ids must be an int32/int64 tensor of shape [batch, sequence]")
+        if self.token_map.device != input_ids.device:
+            # Built on the meta device and left there while the parameters moved: the buffers follow the input.
+            self._register_buffers(input_ids.device)
         compressed = self.token_map[input_ids.long()]
         if token_mask is not None:
             if token_mask.shape != input_ids.shape or token_mask.dtype != torch.bool:
