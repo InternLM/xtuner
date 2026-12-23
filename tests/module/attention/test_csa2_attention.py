@@ -97,6 +97,13 @@ def test_full_layer_returns_the_projection_and_the_shared_state():
     assert state.compressed_kv.requires_grad and state.compressed_kv.grad_fn is not None
 
 
+def test_more_than_one_row_is_refused():
+    # 实现只处理一行：一次给两行就明确报错，不是悄悄只算第一行。
+    attention = build(2)
+    with pytest.raises(NotImplementedError, match="one row"):
+        attention(torch.randn(2, 12, HIDDEN), None, seq_ctx(12))
+
+
 def test_reuse_layer_consumes_the_same_main_kv_and_selection():
     torch.manual_seed(0)
     full, reuse = build(2), build(3)

@@ -148,6 +148,8 @@ class CSA2Attention(nn.Module):
             padded queries zeroed, and ``csa2_state``, the state the following layers consume.
         """
         batch, sequence, _ = hidden_states.shape
+        if batch != 1:
+            raise NotImplementedError(f"CSA² takes one row at a time, got a batch of {batch}")
         if csa2_state is None:
             csa2_state = initial_state(seq_ctx)
         if csa2_state.token_valid is None or csa2_state.seq_ids is None or csa2_state.doc_offsets is None:
