@@ -492,6 +492,9 @@ class DeepseekV41ChatMessages(BaseModel):
         Returns:
             DeepseekV41ChatMessages: The conversation with its rendering options.
         """
+        for key in ("thinking", "enable_thinking"):
+            if sample.get(key) is not None:
+                raise ValueError(f"Unsupported top-level {key!r}. Use 'thinking_mode' instead.")
         chat = cls(
             messages=messages,
             tools=sample.get("tools"),
@@ -505,6 +508,8 @@ class DeepseekV41ChatMessages(BaseModel):
                 raise ValueError("reasoning_effort='none' conflicts with thinking mode or reasoning content")
             chat.thinking_mode = "chat"
             chat.reasoning_effort = None
+        elif chat.reasoning_effort is not None:
+            _effort_prefix(chat.reasoning_effort)
         return chat
 
     def get_prompt(self, chat_template=None, add_generation_prompt: bool = False) -> str:

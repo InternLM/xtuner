@@ -8,6 +8,8 @@ TestImageBudget:
 TestReasoningEffort:
     test_none_is_chat  数据显式关闭思考时在图文与纯文两条路径均按普通对话处理
     test_none_rejects_thinking  拒绝互相冲突的思考标记和内容
+    test_reject_jinja_aliases  样本解析、图文缓存和训练均拒绝 Jinja 专属别名
+    test_nullable_thinking_options  顶层空列不影响助手消息中的思考内容
 TestToolImages:
     test_grouped_outputs  聚合工具结果与逐条返回的文本、监督及图片顺序一致
     test_bad_outputs  拒绝歧义、不完整或错误编号的工具回复
@@ -130,7 +132,7 @@ class TestImageBudget:
 
 
 class TestReasoningEffort:
-    """验证 JSONL 数据中的非思考对话。"""
+    """验证 JSONL 样本的思考模式和预算。"""
 
     @pytest.mark.parametrize("with_image", [False, True])
     def test_none_is_chat(self, build, tmp_path, with_image):
@@ -174,6 +176,49 @@ class TestReasoningEffort:
         fn.set_state("runtime")
         with pytest.raises(ValueError, match="reasoning_effort"):
             fn(item)
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("thinking", True),
+            ("thinking", False),
+            ("enable_thinking", True),
+            ("enable_thinking", False),
+            ("reasoning_effort", "minimal"),
+            ("reasoning_effort", "medium"),
+            ("reasoning_effort", "xhigh"),
+        ],
+    )
+    def test_reject_jinja_aliases(self, build, key, value):
+        # 顶层别名不得静默生效或被忽略，缓存跳过该样本，直接读取时提示标准字段。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]
+        item = {key: value, "messages": messages}
+        field = "reasoning_effort" if key == "reasoning_effort" else "thinking_mode"
+        with pytest.raises(ValueError, match=field):
+            DeepseekV41ChatMessages.from_sample(messages, item)
+        fn = build()
+        fn.set_state("cache")
+        assert fn(item)["num_tokens"] == 0
+        fn.set_state("runtime")
+        with pytest.raises(ValueError, match=field):
+            fn(item)
+
+    def test_nullable_thinking_options(self, build):
+        # 顶层空列允许保留，助手消息的 thinking 与 reasoning_content 应生成相同的 token 和监督。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
+
+        user = {"role": "user", "content": "Hello"}
+        assistant = {"role": "assistant", "content": "world"}
+        messages = [user, {**assistant, "thinking": "thanks"}]
+        item = {"thinking": None, "enable_thinking": None, "messages": messages}
+        assert f"{THINK_START}thanks{THINK_END}" in DeepseekV41ChatMessages.from_sample(messages, item).get_prompt()
+        fn = build()
+        actual = fn(item)
+        expected = fn({"messages": [user, {**assistant, "reasoning_content": "thanks"}]})
+        assert actual["input_ids"] == expected["input_ids"]
+        assert actual["labels"] == expected["labels"]
 
 
 def _with_replies(outputs):
