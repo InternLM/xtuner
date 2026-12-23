@@ -715,8 +715,21 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
         assert engine.put_optimizer_to_device("cuda") is True
         assert engine.put_optimizer_to_device("cuda") is False
         engine.optimizer = swap_optimizer
-        assert engine.put_optimizer_to_device("cpu") is False
-        assert engine.put_optimizer_to_device("cuda") is False
+        # 只换出一部分时，留在显卡上的状态跟着搬，锁页主机上的不动；全部换出时什么都不搬。
+        moved = budget is not None
+        assert engine.put_optimizer_to_device("cpu") is moved
+        for parameter, state in swap_optimizer.state.items():
+            on_host = swap_optimizer.keeps_state_on_host(parameter)
+            for value in state.values():
+                if isinstance(value, torch.Tensor):
+                    assert value.to_local().device.type == "cpu"
+                    assert value.to_local().is_pinned() == on_host
+        assert engine.put_optimizer_to_device("cuda") is moved
+        assert all(
+            state["momentum"].to_local().device.type
+            == ("cpu" if swap_optimizer.keeps_state_on_host(param) else "cuda")
+            for param, state in swap_optimizer.state.items()
+        )
 
         for group, swap_group in zip(optimizer.param_groups, swap_optimizer.param_groups):
             assert group["algorithm"] == swap_group["algorithm"]
