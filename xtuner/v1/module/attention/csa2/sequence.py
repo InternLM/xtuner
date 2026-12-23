@@ -239,6 +239,13 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
     documents = maps.documents
     if all(aligned_start == start for start, aligned_start, _ in documents):
         return None
+    if seq_ctx.rollout_routed_experts is not None:
+        # The stack runs on the aligned row and its context carries no routed experts: the decoder
+        # would silently route an aligned row of a rollout as a fresh one.
+        raise NotImplementedError(
+            "A row of a rollout whose documents sit off compression boundaries would lose its routed "
+            "experts to the alignment"
+        )
 
     aligned_length = maps.length
     source = maps.source
@@ -388,6 +395,10 @@ def shard_aligned_row(seq_ctx: SequenceContext, alignment: int, sp_mesh: DeviceM
         of the gathered shards behind every token of the aligned row.
     """
     assert seq_ctx.input_ids is not None
+    if seq_ctx.rollout_routed_experts is not None:
+        # The stretch's context carries no routed experts whatever the row's alignment (see
+        # compression_aligned_row), and the ranks would slice them besides.
+        raise NotImplementedError("Sequence parallelism does not carry the routed experts of a rollout")
     raw_input_ids = seq_ctx.raw_input_ids
     assert raw_input_ids is not None
     cu_seq_lens = seq_ctx.cu_seq_lens_q_cpu
