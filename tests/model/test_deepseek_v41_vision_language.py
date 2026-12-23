@@ -308,6 +308,31 @@ class TestImageSpans:
         torch.testing.assert_close(merged[types == TEXT], hidden[0, types == TEXT], rtol=0, atol=0)
         torch.testing.assert_close(hidden, untouched, rtol=0, atol=0)
 
+    def test_the_features_take_the_dtype_of_the_token_embeddings(self):
+        """A bfloat16 embedding table with float32 features: the mix the vision side hands out when
+        the aligner keeps float32 parameters."""
+        model = build()
+        ctx = image_row([WITH_TWO_IMAGES])
+        types = ctx.mm_token_type_ids[0]
+        hidden = torch.randn(1, types.numel(), model.config.text_config.hidden_size, dtype=torch.bfloat16)
+        merged = model.language_model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
+        assert merged.dtype == torch.bfloat16
+        tokens = int((types == IMAGE).sum())
+        expected = torch.arange(tokens * hidden.shape[-1], dtype=torch.float32)
+        torch.testing.assert_close(
+            merged[types == IMAGE], expected.view(tokens, -1).to(torch.bfloat16), rtol=0, atol=0
+        )
+
+    def test_a_row_that_marks_an_image_span_but_carries_no_images_is_refused(self):
+        model = build()
+        ctx = image_row([WITH_TWO_IMAGES]).copy(pixel_values=None, image_grid_thw=None)
+        with pytest.raises(ValueError, match="image tokens"):
+            model(ctx, None)
+        # A row without image spans needs nothing: the empty patch runs, nothing is written over it.
+        with torch_moe_path():
+            logits = model(image_row([[("text", 8)]]), None).logits
+        assert torch.isfinite(logits).all()
+
     @pytest.mark.parametrize("start, length", [(0, 10), (10, 14), (24, 10), (30, 4)])
     def test_a_stretch_of_the_row_takes_the_features_of_its_own_tokens(self, start, length):
         model = build()
