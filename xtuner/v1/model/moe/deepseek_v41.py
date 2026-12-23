@@ -399,7 +399,6 @@ class DeepseekV41(MoE):
         """
         if self.engram_tables_split:
             return
-        self.engram_tables_split = True
         config = self.config.engram
         tables = self._engram_tables() if config is not None and config.shard_rows else []
         world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -415,6 +414,8 @@ class DeepseekV41(MoE):
         # model already, torch attaches a DTensor given a mesh of a name that is taken to the mesh of
         # that name, over the same ranks.
         self.engram_mesh = cast(DTensor, tables[0].weight).device_mesh
+        # Marked once every table is split: a call that fails halfway is repeated, and splits what is left.
+        self.engram_tables_split = True
 
     @override
     def _fully_shard(

@@ -363,6 +363,24 @@ def _check_a_table_split_by_something_else_is_refused(mesh: DeviceMesh):
     torch.testing.assert_close(table(rows), whole[rows], rtol=0, atol=0)
 
 
+def _check_a_failed_split_is_retried(mesh: DeviceMesh):
+    # 切到一半失败不该留下"已切分"的标记：重试要把剩下的表切完，而不是静默跳过。
+    with patch("torch.cuda.Stream"):
+        model = _tiny_config().build()
+    table = model.layers["1"].engram.embed
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("cut short")
+
+    with patch.object(table, "shard_rows", failing):
+        with pytest.raises(RuntimeError, match="cut short"):
+            model._shard_engram_tables("cpu")
+    assert not model.engram_tables_split and not table.is_sharded
+    model._shard_engram_tables("cpu")
+    assert table.is_sharded and model.engram_tables_split
+    assert table.weight.device_mesh.size() == mesh.size()
+
+
 def _run_on_cpu(rank, world_size, store, released, output):
     """One process of three."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
@@ -375,6 +393,7 @@ def _run_on_cpu(rank, world_size, store, released, output):
         _check_split_table(mesh)
         _check_model_with_split_tables(mesh)
         _check_released_table_is_loaded_by_rows(mesh, Path(released))
+        _check_a_failed_split_is_retried(mesh)
         dist.barrier()
         if rank == 0:
             Path(output).write_text("ok")
