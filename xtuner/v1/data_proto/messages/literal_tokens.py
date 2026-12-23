@@ -41,11 +41,20 @@ def encode_with_literal_spans(
 ):
     """Encode as usual unless a tokenizer-added token overlaps a literal data
     field."""
-    try:
-        encoded = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
-        input_ids, offsets = encoded["input_ids"], encoded["offset_mapping"]
-    except Exception:
-        input_ids, offsets = get_offset_mapping(tokenizer, text)
+    raw_backend = getattr(tokenizer, "backend_tokenizer", None)
+    if raw_backend is not None and (raw_backend.padding is not None or raw_backend.truncation is not None):
+        # Match official encoding.py: never let caller batch padding/truncation corrupt single pieces.
+        clean = type(raw_backend).from_str(raw_backend.to_str())
+        clean.no_padding()
+        clean.no_truncation()
+        encoded = clean.encode(text, add_special_tokens=False)
+        input_ids, offsets = encoded.ids, encoded.offsets
+    else:
+        try:
+            encoded = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
+            input_ids, offsets = encoded["input_ids"], encoded["offset_mapping"]
+        except Exception:
+            input_ids, offsets = get_offset_mapping(tokenizer, text)
     if not literal_spans:
         return input_ids, offsets
 
@@ -70,6 +79,12 @@ def encode_with_literal_spans(
 
     # Only genuine controls delimit BPE runs. Literal spellings stay with their context.
     backend = _content_tokenizer(tokenizer)
+    if raw_backend is not None and (
+        backend.get_vocab_size(with_added_tokens=False) != raw_backend.get_vocab_size(with_added_tokens=False)
+        or len(backend.get_added_tokens_decoder()) != len(raw_backend.get_added_tokens_decoder())
+    ):
+        _content_tokenizer.cache_clear()
+        backend = _content_tokenizer(tokenizer)
     input_ids, offsets = [], []
     cursor = 0
     for token_id, start, end in [*controls, (None, len(text), len(text))]:

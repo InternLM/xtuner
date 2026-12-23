@@ -24,7 +24,6 @@ dataset pipeline gives each one its image span with :func:`tokenize_deepseek_v41
 """
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, Tuple
 
@@ -34,7 +33,13 @@ from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.templates import HybridChatTemplate
 from xtuner.v1.utils import IGNORE_INDEX
 
-from .deepseek_v41_tools import iter_content_parts, merge_tool_results, render_tool_calls, render_tool_schemas
+from .deepseek_v41_tools import (
+    append_assistant_literal,
+    iter_content_parts,
+    merge_tool_results,
+    render_tool_calls,
+    render_tool_schemas,
+)
 from .literal_tokens import append_literal, encode_with_literal_spans
 
 
@@ -69,18 +74,6 @@ _TASK_TOKENS = {
     "title": "<｜title｜>",
     "read_url": "<｜read_url｜>",
 }
-# Official encoding.py preserves these eight visual grounding markers in assistant outputs and arguments.
-_GROUNDING_TOKENS = (
-    "<｜/polygon｜>",
-    "<｜polygon｜>",
-    "<｜/point｜>",
-    "<｜point｜>",
-    "<｜/box｜>",
-    "<｜box｜>",
-    "<｜/ref｜>",
-    "<｜ref｜>",
-)
-_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in _GROUNDING_TOKENS))
 ThinkingMode = Literal["chat", "thinking"]
 
 
@@ -115,22 +108,6 @@ def _literal_spans(text: str, enabled: bool, offset: int = 0) -> list[tuple[int,
     if not enabled:
         return None
     return [(offset, offset + len(text))] if text else []
-
-
-def _exclude_grounding_spans(text: str, spans: list[tuple[int, int]] | None) -> list[tuple[int, int]] | None:
-    """Subtract the 8 official visual grounding markers from assistant literal spans so they keep control IDs."""
-    if not spans:
-        return spans
-    trimmed: list[tuple[int, int]] = []
-    for start, end in spans:
-        cursor = start
-        for match in _GROUNDING_PATTERN.finditer(text, start, end):
-            if match.start() > cursor:
-                trimmed.append((cursor, match.start()))
-            cursor = match.end()
-        if cursor < end:
-            trimmed.append((cursor, end))
-    return trimmed
 
 
 def _starts_turn(index: int, message: dict[str, Any]) -> bool:
@@ -261,7 +238,10 @@ def render_deepseek_v41_chat(
     last_user = max((i for i, m in enumerate(messages) if _starts_turn(i, m)), default=-1)
     pieces = [Piece(BOS, False, True)]
     if thinking and messages and messages[0]["role"] != "system":
-        pieces += [Piece(SYSTEM, False, True), Piece(effort, False, False)]
+        pieces += [
+            Piece(SYSTEM, False, True),
+            Piece(effort, False, False, literal_spans=[] if literal_special_tokens else None),
+        ]
     for i, message in enumerate(messages):
         role = message["role"]
         content = _content_pieces(message, literal_special_tokens)
@@ -311,12 +291,14 @@ def render_deepseek_v41_chat(
             if not prev_has_task and (i == 0 or messages[i - 1]["role"] != "assistant"):
                 pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if keep else THINK_END, False, True)]
             if keep:
-                spans = _exclude_grounding_spans(reason, _literal_spans(reason, literal_special_tokens))
+                spans: list[tuple[int, int]] | None = [] if literal_special_tokens else None
+                append_assistant_literal("", reason, spans)
                 pieces += [Piece(reason, supervised, False, literal_spans=spans), Piece(THINK_END, supervised, True)]
-            # 答案和工具调用共享 BPE 边界，仅模板生成的 DSML 标记与 8 类官方视觉定位符保留控制符 ID。
-            spans = _literal_spans(text, literal_special_tokens)
+            # 答案和工具调用共享 BPE 边界；仅模板 DSML、正文/思考与参数键值中的 8 类视觉定位符保留控制符 ID。
+            spans = [] if literal_special_tokens else None
+            append_assistant_literal("", text, spans)
             text += render_tool_calls(message.get("tool_calls") or [], literal_spans=spans, offset=len(text))
-            pieces.append(Piece(text, supervised, False, literal_spans=_exclude_grounding_spans(text, spans)))
+            pieces.append(Piece(text, supervised, False, literal_spans=spans))
             if not message.get("wo_eos", False):
                 pieces.append(Piece(EOS, supervised, True))
     if add_generation_prompt and not (messages and messages[-1].get("task") is not None):
@@ -340,7 +322,7 @@ def check_special_tokens(tokenizer: PreTrainedTokenizer) -> set[int]:
     """
     added = tokenizer.get_added_vocab()
     for token in SPECIAL_TOKENS:
-        ids = tokenizer.encode(token, add_special_tokens=False)
+        ids, _ = encode_with_literal_spans(tokenizer, token)
         if token not in added or len(ids) != 1 or ids[0] != added[token]:
             raise ValueError(f"The tokenizer does not carry {token} as a single added token")
     return set(added.values())
@@ -430,6 +412,7 @@ def tokenize_deepseek_v41_pieces(
         raise RuntimeError(
             f"The conversation has {placeholders} image placeholders, got {len(image_spans)} image spans"
         )
+    added_vocab = tokenizer.get_added_vocab()
     added_ids = check_special_tokens(tokenizer)
     input_ids: List[int] = []
     labels: List[int] = []
@@ -440,8 +423,11 @@ def tokenize_deepseek_v41_pieces(
             ids, types = image_spans[next_image]
             next_image += 1
         elif piece.special:
-            ids, types = [tokenizer.convert_tokens_to_ids(piece.text)], []
-        elif piece.literal_spans:
+            token_id = added_vocab.get(piece.text)
+            if token_id is None:
+                raise ValueError(f"Tokenizer does not define control token {piece.text!r}")
+            ids, types = [token_id], []
+        elif piece.text and piece.literal_spans is not None:
             ids, _ = encode_with_literal_spans(tokenizer, piece.text, piece.literal_spans, added_ids=added_ids)
             types = []
         elif piece.text:

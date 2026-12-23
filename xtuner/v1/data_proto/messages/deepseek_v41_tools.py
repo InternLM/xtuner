@@ -24,11 +24,40 @@
 """DeepSeek-V4.1 tool schemas, DSML calls and ordered tool results for SFT."""
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from itertools import groupby
 from typing import Any
 
 from .literal_tokens import append_literal
+
+
+# Official encoding.py preserves these eight visual grounding markers in assistant outputs and arguments.
+GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in GROUNDING_TOKENS))
+
+
+def append_assistant_literal(text: str, value: str, spans: list[tuple[int, int]] | None, offset: int = 0) -> str:
+    """Append an assistant data field like official ``_assistant_content``: literal except for grounding tokens."""
+    if spans is not None and value:
+        base = offset + len(text)
+        cursor = 0
+        for match in _GROUNDING_PATTERN.finditer(value):
+            if match.start() > cursor:
+                spans.append((base + cursor, base + match.start()))
+            cursor = match.end()
+        if cursor < len(value):
+            spans.append((base + cursor, base + len(value)))
+    return text + value
 
 
 # Keep whitespace, Unicode and JSON key order identical to the published prompt.
@@ -111,16 +140,17 @@ def render_tool_calls(
         if "arguments" not in function:
             raise ValueError("A DeepSeek-V4.1 tool call needs function.arguments")
         text += '\n<｜DSML｜ invoke name="'
+        # Match official encoding.py: tool name stays literal; parameter keys/values keep grounding IDs.
         text = append_literal(text, function["name"], literal_spans, offset) + '">\n'
         for i, (name, value) in enumerate(_arguments(function["arguments"]).items()):
             if i:
                 text += "\n"
             text += '<｜DSML｜ parameter name="'
-            text = append_literal(text, str(name), literal_spans, offset)
+            text = append_assistant_literal(text, str(name), literal_spans, offset)
             is_string = isinstance(value, str)
             text += f'" string="{str(is_string).lower()}">'
             value = value if is_string else json.dumps(value, ensure_ascii=False)
-            text = append_literal(text, value, literal_spans, offset) + "</｜DSML｜ parameter>"
+            text = append_assistant_literal(text, value, literal_spans, offset) + "</｜DSML｜ parameter>"
         # Even an empty argument list has a line of its own.
         text += "\n</｜DSML｜ invoke>"
     return text + "\n</｜DSML｜ calls>"

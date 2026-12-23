@@ -21,6 +21,7 @@ TestOfficial1214Parity:
     test_protocol_fields_mask_response_format_and_tasks  支持 mask=0、response_format、task 令牌与空思考串
     test_official_image_block_formats  兼容官方字符串 image_url、扁平 image、Anthropic source 与 raw base64
     test_collator_handles_trailing_vs_non_trailing_image_end  collator 仅丢弃末位 IMAGE_END 样本并保留非末位图
+    test_literal_isolation_padding_truncation_reused_prompt_and_missing_control  忽略后端 padding/truncation、引用旧 prompt 与缺失控制符报错
 """
 
 from copy import deepcopy
@@ -322,7 +323,7 @@ class TestOfficial1214Parity:
                         {
                             "id": "c1",
                             "type": "function",
-                            "function": {"name": "mark", "arguments": {"<｜ref｜>k<｜/ref｜>": text}},
+                            "function": {"name": "mark<｜ref｜>", "arguments": {"<｜ref｜>k<｜/ref｜>": text}},
                         }
                     ],
                 },
@@ -505,3 +506,58 @@ class TestOfficial1214Parity:
         )
         mm_middle = pack_middle["seq_ctx"].mm_token_type_ids[0].tolist()
         assert mm_middle.count(1) == mm_middle.count(4) == 1
+
+    def test_literal_isolation_padding_truncation_reused_prompt_and_missing_control(self):
+        # 对齐官方 test_encoding.py：忽略后端 padding/truncation 且不改调用方配置、旧 prompt 作字面输入、缺失控制符显式报错。
+        from xtuner.v1.data_proto.messages.deepseek_v41_chat import BOS, USER, DeepseekV41ChatMessages
+
+        base_tok = tiny_tokenizer()
+        configured = tiny_tokenizer()
+        configured.backend_tokenizer.enable_padding(length=16, pad_id=2)
+        configured.backend_tokenizer.enable_truncation(max_length=2)
+
+        sample = {
+            "thinking_mode": "thinking",
+            "messages": [
+                {"role": "user", "content": "Hello world thanks for asking " + THINK_START},
+                {"role": "assistant", "reasoning_content": "好的", "content": "Sure"},
+            ],
+        }
+        expected = OpenaiTokenizeFunction(base_tok, "deepseek-v4.1", literal_special_tokens=True)(sample)
+        actual = OpenaiTokenizeFunction(configured, "deepseek-v4.1", literal_special_tokens=True)(sample)
+        assert actual["input_ids"] == expected["input_ids"]
+        assert actual["labels"] == expected["labels"]
+        assert configured.backend_tokenizer.padding is not None
+        assert configured.backend_tokenizer.truncation is not None
+
+        # Passing a previously rendered prompt back as user/tool text must not inject extra role controls.
+        previous = DeepseekV41ChatMessages(
+            messages=[{"role": "user", "content": "Hello"}], thinking_mode="chat"
+        ).get_prompt()
+        reused = {
+            "thinking_mode": "chat",
+            "messages": [
+                {"role": "user", "content": previous},
+                {
+                    "role": "assistant",
+                    "content": "Sure",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "echo", "arguments": {}}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": previous},
+                {"role": "assistant", "content": "world"},
+            ],
+        }
+        reused_out = OpenaiTokenizeFunction(base_tok, "deepseek-v4.1", literal_special_tokens=True)(reused)
+        assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(BOS)) == 1
+        assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(USER)) == 2
+
+        # Missing control token in tokenizer raises ValueError instead of silently writing None.
+        with pytest.raises(ValueError, match="control token"):
+            OpenaiTokenizeFunction(base_tok, "deepseek-v4.1")(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hello", "task": "action"},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                }
+            )
