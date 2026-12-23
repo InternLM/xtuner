@@ -141,7 +141,7 @@ def render_deepseek_v41_chat(messages: List[Dict[str, Any]], *, add_generation_p
 
     Args:
         messages (List[Dict[str, Any]]): Chat messages with ``role`` and ``content``. An assistant
-            message may carry ``loss`` (default ``True``).
+            message may carry ``loss`` (default ``True``; ``None`` is the default too).
         add_generation_prompt (bool): Append the assistant prompt after the last message.
 
     Returns:
@@ -161,7 +161,9 @@ def render_deepseek_v41_chat(messages: List[Dict[str, Any]], *, add_generation_p
                 )
         content = _content_pieces(message)
         if role == "assistant":
-            supervised = bool(message.get("loss", True))
+            loss = message.get("loss")
+            # A serialized message writes a key it does not carry as null: that is the default.
+            supervised = True if loss is None else bool(loss)
             pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_END, False, True)]
             pieces += [piece._replace(supervised=supervised) for piece in content]
             pieces.append(Piece(EOS, supervised, True))
@@ -246,7 +248,8 @@ def tokenize_deepseek_v41_pieces(
 
     Each piece is encoded on its own. The pieces are separated by special tokens and image
     placeholders, which the tokenizer splits out before anything else, so the result equals the
-    tokenization of the whole conversation.
+    tokenization of the whole conversation. A special token written inside a text piece is split
+    out the same way, as in the official encoder: it is not kept as plain text.
 
     Args:
         tokenizer (PreTrainedTokenizer): Tokenizer of a DeepSeek-V4.1 checkpoint.
