@@ -144,10 +144,10 @@ def test_an_orphan_scale_fails_the_strict_load(tmp_path):
     """A scale of a weight that is not quantized is not tolerated: the scales strict loading
     accepts are the scales of the weights the model expects to be quantized, and nothing else."""
     directory, _, checkpoint = checkpoint_of(tmp_path)
-    checkpoint["norm.weight.scale"] = torch.zeros(1, 2, dtype=torch.bfloat16)
+    checkpoint["norm.scale"] = torch.zeros(1, 2, dtype=torch.bfloat16)
     save_file(checkpoint, directory / "model.safetensors")
     mine = build(DeepseekV41Config.from_hf(directory))
-    with pytest.raises(RuntimeError, match="norm.weight.scale"):
+    with pytest.raises(RuntimeError, match="norm.scale"):
         load_on_cpu(mine, directory)
 
 

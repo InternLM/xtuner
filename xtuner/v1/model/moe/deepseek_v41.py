@@ -108,6 +108,13 @@ _UNBUILT_CHECKPOINT_KEY = re.compile(
     r"^(?:vision\.|aligner\.|mtp\.|image_(?:start|end|newline)$|layers\.\d+\.ffn\.gate\.bias_vl$)"
 )
 
+# The weights the release stores quantized, with a scale in a companion ``.scale`` tensor: the
+# attention projections, the experts and the Engram tables.
+_QUANTIZED_WEIGHT = re.compile(
+    r"^layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
+    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))\.weight$"
+)
+
 
 class DeepseekV41(MoE):
     """DeepSeek-V4.1-Flash text backbone."""
@@ -520,9 +527,10 @@ class DeepseekV41(MoE):
         """Let strict loading accept the checkpoint tensors that are read
         indirectly or not built.
 
-        The scale of a quantized weight is read together with that weight, so it is not a key of any load
-        spec. The vision tower, the aligner, the image tokens, the draft module and the image-token
-        router bias have no counterpart in the text backbone.
+        The scale of a weight the release stores quantized is read together with that weight, so it is
+        not a key of any load spec; a scale next to any other weight is nobody's and fails the load.
+        The vision tower, the aligner, the image tokens, the draft module and the image-token router
+        bias have no counterpart in the text backbone.
 
         Args:
             checkpoint_loader (HFCheckpointLoader): Loader of the checkpoint.
@@ -533,12 +541,12 @@ class DeepseekV41(MoE):
         """
         head_load = super()._prepare_head_load(checkpoint_loader)
         expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
-        tolerated = {
-            key
-            for key in checkpoint_loader.weight_map
-            if _UNBUILT_CHECKPOINT_KEY.match(key)
-            or (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in expected)
+        scales = {
+            key.removesuffix(".weight") + ".scale"
+            for key in expected
+            if _QUANTIZED_WEIGHT.match(key) and key.removesuffix(".weight") + ".scale" in checkpoint_loader.weight_map
         }
+        tolerated = {key for key in checkpoint_loader.weight_map if _UNBUILT_CHECKPOINT_KEY.match(key)} | scales
         return HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | tolerated)
 
     @override
@@ -601,7 +609,8 @@ class DeepseekV41(MoE):
             scale = checkpoint_loader.load_rows(scale_key, *rows)
         if scale is None:
             return None
-        return dequantize_released_weight(tensor, scale, rowwise=".engram.embed." in hf_key)
+        # The tables alone have a scale per row; every other quantized weight has one per block.
+        return dequantize_released_weight(tensor, scale, rowwise=hf_key.endswith(".engram.embed.weight"))
 
 
 class DeepseekV41Config(MoEConfig):
