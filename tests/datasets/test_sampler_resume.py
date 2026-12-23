@@ -5,6 +5,7 @@ TestSamplerResume:
     test_epoch_end: Resume the last delivered batch with and without prefetch, including legacy checkpoints.
     test_epoch_transition: Distinguish the old end from the new start across changes in batch padding.
     test_start_and_middle: Preserve the first batch and the in-epoch suffix.
+    test_advance_after_resume: Advance after the last delivery without polling the restored iterator again.
 """
 
 import json
@@ -39,8 +40,12 @@ def _loader(config: DataloaderConfig, batch: int = 2) -> Dataloader:
     return config.build(UTF8ByteTokenizer(), dp_mesh=None, global_batch_size=batch, micro_batch_size=batch, seed=42)
 
 
+def _batch_ids(batch: list) -> list:
+    return [row["seq_ctx"].input_ids.tolist() for row in batch]
+
+
 def _batches(loader: Dataloader) -> list:
-    return [[row["seq_ctx"].input_ids.tolist() for row in batch] for batch in loader]
+    return [_batch_ids(batch) for batch in loader]
 
 
 class TestSamplerResume:
@@ -120,3 +125,26 @@ class TestSamplerResume:
             resumed = _loader(config)
             resumed.load_state_dict(state)
             assert _batches(resumed) == expected[offset:]
+
+    @pytest.mark.parametrize("grouped", [True, False])
+    def test_advance_after_resume(self, tmp_path: Path, grouped: bool) -> None:
+        # 轮中恢复时保留同一轮的偏移，最后一批交付后立即切轮则必须清零。
+        config = _config(tmp_path, grouped)
+        loader = _loader(config)
+        batches = iter(loader)
+        next(batches)
+        resumed = _loader(config)
+        resumed.load_state_dict(loader.get_state_dict())
+        resumed.set_epoch(0)
+        tail = iter(resumed)
+        for batch in batches:
+            assert _batch_ids(next(tail)) == _batch_ids(batch)
+
+        loader.set_epoch(1)
+        expected = _batches(loader)
+        resumed.set_epoch(1)
+        start = resumed.get_state_dict()
+        assert _batches(resumed) == expected
+        restored = _loader(config)
+        restored.load_state_dict(start)
+        assert _batches(restored) == expected

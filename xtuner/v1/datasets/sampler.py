@@ -140,8 +140,8 @@ class ParallelSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
-        # 某些调用方会在恢复后显式进入新一轮，无需再消耗一次空迭代器。
-        if self.step == self.total_size:
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
             self.step = 0
         self.epoch = epoch
 
@@ -289,8 +289,8 @@ class LengthGroupedSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
-        # 某些调用方会在恢复后显式进入新一轮，无需再消耗一次空迭代器。
-        if self.step == self.total_size:
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
             self.step = 0
         self.epoch = epoch
 
