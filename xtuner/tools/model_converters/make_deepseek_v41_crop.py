@@ -1,5 +1,5 @@
-# Copyright (c) OpenMMLab. All rights reserved.
 #!/usr/bin/env python3
+# Copyright (c) OpenMMLab. All rights reserved.
 """Crop the published DeepSeek-V4.1-Flash checkpoint to its first layers for
 single-node validation.
 
@@ -134,6 +134,10 @@ class Crop:
         )
         config = json.loads((self.source / "config.json").read_text())
         config["text_config"]["num_hidden_layers"] = self.layers
+        # A table past the crop would leave the config naming a layer the checkpoint does not hold.
+        engram_layer_ids = config["text_config"].get("engram_layer_ids")
+        if engram_layer_ids:
+            config["text_config"]["engram_layer_ids"] = [i for i in engram_layer_ids if i < self.layers]
         (target / "config.json").write_text(json.dumps(config, indent=2))
 
     def link(self, target: Path):
@@ -179,6 +183,11 @@ class Crop:
 
 def main():
     args = parse_args()
+    available = json.loads((args.source / "config.json").read_text())["text_config"]["num_hidden_layers"]
+    if not 1 <= args.layers <= available:
+        raise SystemExit(f"--layers must be between 1 and the checkpoint's {available} layers, got {args.layers}")
+    if args.shard_bytes <= 0:
+        raise SystemExit(f"--shard-bytes must be positive, got {args.shard_bytes}")
     crop = Crop(args.source, args.layers)
     if args.dry_run:
         print(crop.describe())
