@@ -27,7 +27,12 @@ from typing import Any
 
 import pytest
 import ray
-from session_server_harness import (
+
+from xtuner.v1.rl.rollout import trace_store as ts
+from xtuner.v1.rl.rollout.session_server import SessionServer, SessionServerActor
+from xtuner.v1.rl.rollout.worker import RolloutConfig
+
+from .harness import (
     A1,
     A2,
     A3,
@@ -40,10 +45,6 @@ from session_server_harness import (
     create_env,
     make_routed_experts,
 )
-
-from xtuner.v1.rl.rollout import trace_store as ts
-from xtuner.v1.rl.rollout.session_server import SessionServer, SessionServerActor
-from xtuner.v1.rl.rollout.worker import RolloutConfig
 
 
 TOOLS_PARALLEL = [
