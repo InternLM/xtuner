@@ -28,16 +28,6 @@ from .deepseek_v41_config import DeepseekV41VisionConfig
 from .vision_utils import check_image_grid
 
 
-# The block forward is the whole ViT layer (norm -> attention -> norm -> SwiGLU); compiling it fuses the
-# elementwise chains. `fullgraph=False`: the attention dispatches into a kernel (flash/eager) that
-# dynamo cannot trace through.
-DEEPSEEK_V41_VISION_COMPILE_CFG: dict[str, TorchCompileOption] = {
-    "xtuner.v1.model.compose.deepseek_v41.modeling_vision.DeepseekV41VisionBlock.forward": TorchCompileOption(
-        fullgraph=False
-    ),
-}
-
-
 def vision_cos_sin(
     n_h: int, n_w: int, rope_dim: int, theta: float, device: torch.device | str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -240,7 +230,9 @@ class DeepseekV41VisionModel(BaseModel):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        return DEEPSEEK_V41_VISION_COMPILE_CFG
+        # Nothing by default: the patches change shape from image to image, and compiling swaps the
+        # forward on the class, which reaches every tower built later in the process.
+        return {}
 
     def _model_hf_keys(self, key: str) -> list[str]:
         return [self._hf_prefix + key]

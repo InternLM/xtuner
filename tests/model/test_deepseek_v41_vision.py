@@ -205,6 +205,12 @@ class TestVisionConfig:
         aligner = DeepseekV41AlignerConfig()
         assert (aligner.vision_hidden_size, aligner.downsample_ratio, aligner.out_hidden_size) == (1024, 3, 5120)
 
+    def test_nothing_is_compiled_by_default(self):
+        # 视觉块默认不编译：补丁的形状一张图一个样，带视觉侧的示例配置也把编译整个关掉。
+        tiny = dict(hidden_size=64, intermediate_size=96, patch_size=7, num_attention_heads=4, num_hidden_layers=1)
+        tower = DeepseekV41VisionConfig(**tiny).build()
+        assert tower.default_compile_cfg == {}
+
     @pytest.mark.parametrize("hidden_size, num_attention_heads", [(60, 4), (64, 3), (66, 4), (64, 0)])
     def test_a_head_dimension_without_the_rotary_pairs_is_refused(self, hidden_size, num_attention_heads):
         with pytest.raises(ValueError):
