@@ -153,6 +153,23 @@ def test_an_incomplete_trailing_group_gets_no_main_kv_slot():
     torch.testing.assert_close(state.compressed_kv, shorter["csa2_state"].compressed_kv, rtol=1e-5, atol=1e-6)
 
 
+def test_a_window_only_layer_after_a_full_layer_reads_no_main_kv():
+    # 只看窗口的层排在 Full 层之后时，状态里带着上一层的选择：它没有主 KV 可读，输出要和空状态时一模一样。
+    torch.manual_seed(0)
+    schedule = CSA2Config(**{**TINY, "compress_ratios": [0, 0, 2, 0, 1, 1]})
+    full = schedule.build(hidden_size=HIDDEN, layer_idx=2)
+    window = schedule.build(hidden_size=HIDDEN, layer_idx=3)
+    x, ctx = torch.randn(1, 12, HIDDEN), seq_ctx(12)
+    state = full(x, None, ctx)["csa2_state"]
+    assert state.topk_indices is not None
+    torch.testing.assert_close(
+        window(x, None, ctx, csa2_state=state)["projected_output"],
+        window(x, None, ctx)["projected_output"],
+        rtol=0,
+        atol=0,
+    )
+
+
 def test_padding_queries_return_zeros_and_no_slots():
     torch.manual_seed(0)
     attention = build(2)

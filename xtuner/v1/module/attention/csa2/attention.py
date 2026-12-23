@@ -219,10 +219,9 @@ class CSA2Attention(nn.Module):
             position_ids=position_ids,
             positions=positions,
             window_size=self.window_size,
-            window_length=sequence,
-            kv_length=kv.shape[1],
-            main_width=kv.shape[1] - sequence,
-            topk_indices=csa2_state.topk_indices,
+            # A layer that attends to its window only has no main K/V, whatever selection the layer
+            # before it left in the state.
+            topk_indices=csa2_state.topk_indices if self.compress_ratio else None,
         )
         attended, log_sum = sparse_attention(
             query,

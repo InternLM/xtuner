@@ -18,9 +18,6 @@ def plan_sparse_slots(
     position_ids: torch.Tensor,
     positions: torch.Tensor,
     window_size: int,
-    window_length: int,
-    kv_length: int,
-    main_width: int,
     topk_indices: torch.Tensor | None,
     pad_multiple: int = 128,
 ) -> torch.Tensor:
@@ -37,11 +34,10 @@ def plan_sparse_slots(
         position_ids (torch.Tensor): Document-local positions of shape ``[batch, sequence]``.
         positions (torch.Tensor): Global physical positions of shape ``[sequence]``.
         window_size (int): Causal window width, including the query's own token.
-        window_length (int): Number of window K/V rows (the local sequence length).
-        kv_length (int): Number of K/V rows of the concatenated window and main KV.
-        main_width (int): Number of main-KV positions; zero for a window-only layer.
         topk_indices (torch.Tensor | None): Selected main-KV positions of shape
-            ``[batch, sequence, index_topk]`` with ``-1`` for absent slots.
+            ``[batch, sequence, index_topk]`` with ``-1`` for absent slots; ``None`` for a layer
+            that attends to its window only. The K/V tensor puts the main KV after the window KV,
+            one row per query token.
         pad_multiple (int): The slot count per query is padded to a multiple of this. The sparse
             prefill kernel of FlashMLA reads the slots in blocks of 128.
 
@@ -61,11 +57,9 @@ def plan_sparse_slots(
         key_seq_ids = seq_ids.gather(1, safe_slots.flatten(1)).view_as(slots)
         visible = visible & (key_seq_ids == seq_ids.unsqueeze(-1))
     indices = torch.where(visible, slots, -1)
-    if main_width and topk_indices is not None:
-        # Main-KV rows follow the window rows in the K/V tensor.
-        indices = torch.cat(
-            (indices, torch.where(topk_indices >= 0, topk_indices + kv_length - main_width, -1)), dim=-1
-        )
+    if topk_indices is not None:
+        # Main-KV rows follow the window rows in the K/V tensor, one per token of the row.
+        indices = torch.cat((indices, torch.where(topk_indices >= 0, topk_indices + sequence, -1)), dim=-1)
     indices = indices.masked_fill(~token_valid.unsqueeze(-1), -1)
     return torch.nn.functional.pad(indices, (0, -indices.shape[-1] % pad_multiple), value=-1)
 
