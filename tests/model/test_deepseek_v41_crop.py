@@ -72,7 +72,7 @@ def write_release(path: Path) -> None:
             {
                 "model_type": "deepseek_v41",
                 "image_token_id": 129264,
-                "text_config": {"num_hidden_layers": LAYERS, "hidden_size": 4},
+                "text_config": {"num_hidden_layers": LAYERS, "hidden_size": 4, "engram_layer_ids": [1, 2]},
                 "vision_config": {"num_hidden_layers": 2, "hidden_size": 4},
             }
         )
@@ -121,13 +121,43 @@ def check_index_and_config(save: Path):
     config = json.loads((save / "config.json").read_text())
     assert config["text_config"]["num_hidden_layers"] == KEPT
     assert {name: value for name, value in config["text_config"].items() if name != "num_hidden_layers"} == {
-        "hidden_size": 4
+        "hidden_size": 4,
+        # Layer 2 is past the crop: its Engram table would be named but never held.
+        "engram_layer_ids": [1],
     }
     assert config["vision_config"] == {"num_hidden_layers": 2, "hidden_size": 4}
     assert config["image_token_id"] == 129264
 
 
 class TestCrop:
+    def test_the_layer_count_and_the_shard_size_are_checked_before_anything_runs(self, release: Path, tmp_path: Path):
+        for extra, message in (
+            ("--layers 0", "between 1"),
+            (f"--layers {LAYERS + 1}", "between 1"),
+            ("--shard-bytes 0", "positive"),
+        ):
+            layers = extra.split()[-1] if extra.startswith("--layers") else str(KEPT)
+            shards = extra.split()[-1] if extra.startswith("--shard-bytes") else str(5 * 2**30)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--source",
+                    str(release),
+                    "--save",
+                    str(tmp_path / "never"),
+                    "--layers",
+                    layers,
+                    "--shard-bytes",
+                    shards,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert result.returncode != 0 and message in result.stderr, (extra, result.stderr)
+        assert not (tmp_path / "never").exists()
+
     def test_a_directory_of_links_keeps_every_file_and_filters_the_index(self, release: Path, tmp_path: Path):
         save = tmp_path / "links"
         result = run(release, save, "--mode", "symlink")
