@@ -125,6 +125,15 @@ def test_hash_uses_every_hashed_row_as_a_valid_table_row():
     assert int(hashed[..., 0, :].max()) < 113 and int(hashed[..., 1, :].max()) < 253
 
 
+def test_the_buffers_follow_the_input_when_they_were_left_behind():
+    # 在 meta 设备上建出来、没跟着参数搬走的哈希表：第一次前向把 buffer 挪到输入所在的设备。
+    hash_module = EngramNgramHash(tiny_engram_config(), compressed_token_map(tiny_tokenizer())[0])
+    assert all(buffer.device.type == "cpu" for buffer in hash_module.buffers())
+    hashed = hash_module(torch.tensor([[1, 7, 2, 0]], device="meta"))
+    assert hashed.shape == (1, 4, 2, 6)
+    assert {buffer.device.type for buffer in hash_module.buffers()} == {"meta"}
+
+
 def test_table_lookup_is_a_dense_embedding():
     torch.manual_seed(0)
     table = EngramTable(7, 3)
