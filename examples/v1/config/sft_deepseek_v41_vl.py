@@ -263,7 +263,12 @@ elif optimizer == "adamw":
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
+recompute_ratio = float(os.environ.get("RECOMPUTE_RATIO", "1.0"))
+if not 0 <= recompute_ratio <= 1:
+    raise ValueError("RECOMPUTE_RATIO must be between 0 and 1")
+
 fsdp_cfg = FSDPConfig(
+    recompute_ratio=recompute_ratio,
     cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
     torch_compile=False,
     ep_size=EP_SIZE,
