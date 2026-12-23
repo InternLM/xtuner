@@ -255,10 +255,13 @@ class EngramNgramHash(nn.Module):
         if self.token_map.device != input_ids.device:
             # Built on the meta device and left there while the parameters moved: the buffers follow the input.
             self._register_buffers(input_ids.device)
-        compressed = self.token_map[input_ids.long()]
+        if token_mask is not None and (token_mask.shape != input_ids.shape or token_mask.dtype != torch.bool):
+            raise ValueError("Engram token_mask must be bool with the same [batch, sequence] shape as input_ids")
+        # A masked-out position may carry any id, one outside the table included: read the table
+        # with a kept id there, then block the position as one without a compression.
+        safe_ids = torch.where(token_mask, input_ids.long(), 0) if token_mask is not None else input_ids.long()
+        compressed = self.token_map[safe_ids]
         if token_mask is not None:
-            if token_mask.shape != input_ids.shape or token_mask.dtype != torch.bool:
-                raise ValueError("Engram token_mask must be bool with the same [batch, sequence] shape as input_ids")
             compressed = torch.where(token_mask, compressed, -1)
         batch, sequence = input_ids.shape
         positions = torch.arange(sequence, device=input_ids.device).expand(batch, sequence)
