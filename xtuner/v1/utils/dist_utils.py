@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Utilities for distributed training: local world size, local-rank checks, and node process groups."""
+"""Utilities for distributed training: local world size, local-rank checks, node process groups, and cached meshes."""
 
 import datetime
 import os
@@ -7,12 +7,16 @@ from threading import Lock
 from typing import cast
 
 from torch import distributed as dist
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from xtuner.v1.utils.device import get_torch_device_module
 
 
 _LOCK = Lock()
+_DEVICE_MESH_LOCK = Lock()
 _LOCAL_PROCESS_GROUP: dist.ProcessGroup | None = None
+_DEVICE_MESH_CACHE_WORLD: dist.ProcessGroup | None = None
+_DEVICE_MESH_CACHE: dict[tuple[str, tuple[int, ...], tuple[str, ...] | None], DeviceMesh] = {}
 
 
 def get_local_world_size() -> int:
@@ -93,3 +97,49 @@ def get_local_process_group() -> dist.ProcessGroup:
                     local_group = g
             _LOCAL_PROCESS_GROUP = local_group
     return cast(dist.ProcessGroup, _LOCAL_PROCESS_GROUP)
+
+
+def get_device_mesh(
+    device_type: str,
+    mesh_shape: tuple[int, ...],
+    *,
+    mesh_dim_names: tuple[str, ...] | None = None,
+) -> DeviceMesh:
+    """Return a cached ``DeviceMesh`` for the requested process topology.
+
+    PyTorch ``init_device_mesh`` allocates new process groups on every call for
+    multi-dimensional meshes, and destroying them later leaves stale entries in
+    PyTorch's ``DTensor`` sharding-propagator cache. Caching per topology reuses
+    the same communicators across repeated model builds without leaks or crashes.
+
+    The cache lives for the lifetime of the current ``dist.group.WORLD`` and is
+    cleared automatically if distributed is re-initialized. Returned meshes and
+    their underlying process groups are owned by this cache and must not be
+    destroyed by callers.
+
+    Args:
+        device_type (str): Device type used to build the mesh, e.g. ``"cuda"`` or ``"cpu"``.
+        mesh_shape (tuple[int, ...]): Mesh shape for each parallelism dimension.
+        mesh_dim_names (tuple[str, ...] | None): Optional names for each mesh dimension.
+
+    Returns:
+        DeviceMesh: Cached device mesh shared by callers requesting the same topology.
+    """
+    global _DEVICE_MESH_CACHE_WORLD
+    normalized_device_type = str(device_type)
+    normalized_shape = tuple(mesh_shape)
+    normalized_names = tuple(mesh_dim_names) if mesh_dim_names is not None else None
+    with _DEVICE_MESH_LOCK:
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError("torch.distributed is not initialized.")
+        world = dist.group.WORLD
+        # 当分布式默认通信组重建（如单测重新 init_process_group）时自动失效旧缓存。
+        if world is not _DEVICE_MESH_CACHE_WORLD:
+            _DEVICE_MESH_CACHE.clear()
+            _DEVICE_MESH_CACHE_WORLD = world
+        key = (normalized_device_type, normalized_shape, normalized_names)
+        mesh = _DEVICE_MESH_CACHE.get(key)
+        if mesh is None:
+            mesh = init_device_mesh(normalized_device_type, normalized_shape, mesh_dim_names=normalized_names)
+            _DEVICE_MESH_CACHE[key] = mesh
+        return mesh

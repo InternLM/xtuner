@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._tensor import DTensor
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.float8.config import ScalingGranularity
 from xtuner.v1.float8.fsdp_utils import (
@@ -15,6 +15,7 @@ from xtuner.v1.float8.fsdp_utils import (
     precompute_tilewise_float8_scale_for_fsdp,
 )
 from xtuner.v1.utils import get_logger, is_evenly_distributed, log_rank0
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 from .fsdp_utils import WeightWithDynamicTensorWiseFloat8CastTensor, WeightWithDynamicTilewiseFloat8CastTensor
@@ -167,7 +168,7 @@ class Float8Handler:
             f"Currently only support fsdp_shard_size % 2 == 0, got fsdp_mesh.shape {fsdp_mesh.shape}."
         )
 
-        device_mesh = init_device_mesh(
+        device_mesh = get_device_mesh(
             "cuda",
             (fsdp_mesh.size() // 2, 2, world_size // fsdp_mesh.size()),
             mesh_dim_names=("_", "reduce", "ep_or_tp"),
@@ -214,7 +215,7 @@ class Float8Handler:
                     f"got fsdp_mesh.size(-1) = {fsdp_mesh.size(-1)}, reduce_world_size = {reduce_world_size}. Please contact us."
                 )
 
-                device_mesh = init_device_mesh(
+                device_mesh = get_device_mesh(
                     "cuda",
                     (fsdp_mesh.size() // reduce_world_size, reduce_world_size, world_size // fsdp_mesh.size()),
                     mesh_dim_names=("_", "tilewise_reduce", "ep_or_tp"),

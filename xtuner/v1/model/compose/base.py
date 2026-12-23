@@ -9,7 +9,7 @@ from typing import Self, Sequence, cast
 import torch
 import torch.distributed as dist
 from pydantic import ConfigDict
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -31,6 +31,7 @@ from xtuner.v1.model.base import (
     XTunerBaseModelConfig,
 )
 from xtuner.v1.utils import get_device, get_logger, log_rank0
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.process import set_async_save_process_qos
 
 from ..utils.misc import update_weight_map_from_safetensors_index
@@ -59,7 +60,7 @@ def init_world_mesh():
     world_size = dist.get_world_size()
 
     # TODO: Support hsdp_sharding_size
-    fsdp_mesh = init_device_mesh(device, (world_size,))
+    fsdp_mesh = get_device_mesh(device, (world_size,))
     return fsdp_mesh
 
 

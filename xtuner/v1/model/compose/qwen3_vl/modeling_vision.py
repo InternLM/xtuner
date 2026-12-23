@@ -21,7 +21,7 @@ from torch.distributed.fsdp import (
 from math import ceil
 from transformers.models.llama.modeling_llama import repeat_kv
 from xtuner.v1.float8.float8_handler import Float8Handler
-from torch.distributed.device_mesh import init_device_mesh
+from xtuner.v1.utils.dist_utils import get_device_mesh
 import torch.distributed as dist
 from xtuner.v1.utils.compile import maybe_compile
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
@@ -40,7 +40,7 @@ def init_world_mesh():
     world_size = dist.get_world_size()
 
     # TODO: Support hsdp_sharding_size
-    fsdp_mesh = init_device_mesh(device, (world_size,))
+    fsdp_mesh = get_device_mesh(device, (world_size,))
     return fsdp_mesh
 
 
