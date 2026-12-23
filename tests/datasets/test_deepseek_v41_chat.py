@@ -265,10 +265,6 @@ def test_matches_the_reference_training_template(name, add_generation_prompt):
     # Piece by piece is the whole conversation.
     prompt = DeepseekV41ChatMessages(messages=messages).get_prompt(add_generation_prompt=add_generation_prompt)
     assert tokenizer.decode(input_ids) == prompt
-    print(
-        f"{name}, generation prompt={add_generation_prompt}: {len(input_ids)} tokens, "
-        f"{sum(supervised(labels))} supervised"
-    )
 
 
 @needs_reference
@@ -277,7 +273,6 @@ def test_special_tokens_are_single_tokens_of_the_released_tokenizer():
     tokenizer."""
     tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, trust_remote_code=False)
     check_special_tokens(tokenizer)
-    print("special token IDs:", {token: tokenizer.convert_tokens_to_ids(token) for token in SPECIAL_TOKENS})
 
 
 needs_checkpoint = pytest.mark.skipif(not CHECKPOINT, reason="set XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
