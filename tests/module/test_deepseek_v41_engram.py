@@ -117,6 +117,18 @@ def test_hash_matches_a_loop_over_the_formula(with_documents):
         assert torch.equal(hashed[0, 5, :, :2], alone[0, 0, :, :2])
 
 
+def test_a_masked_out_position_may_carry_an_id_outside_the_table():
+    torch.manual_seed(0)
+    hash_module = EngramNgramHash(tiny_engram_config(), compressed_token_map(tiny_tokenizer())[0])
+    input_ids = torch.tensor([[1, 7, 2, 0, 8, 6, 3, 4, 5, 7, 1, 2]])
+    token_mask = torch.ones(1, 12, dtype=torch.bool)
+    token_mask[0, 4] = False
+    outside = input_ids.clone()
+    outside[0, 4] = hash_module.token_map.shape[0] + 5  # anything may sit behind a mask
+    hashed = hash_module(outside, token_mask=token_mask)
+    assert torch.equal(hashed, _hash_loop(hash_module, input_ids, token_mask, None))
+
+
 def test_hash_uses_every_hashed_row_as_a_valid_table_row():
     hash_module = EngramNgramHash(tiny_engram_config(), compressed_token_map(tiny_tokenizer())[0])
     input_ids = torch.randint(0, 9, (2, 64))
