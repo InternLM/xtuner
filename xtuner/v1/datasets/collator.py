@@ -356,7 +356,8 @@ def _mm_type_vl_sft_collator(
         image_token_id (int): Image placeholder token id, re-checked against the media after
             pack-level truncation.
         pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
-        pad_chunk_size (int): Padding granularity when ``pack_to_max_length`` is off.
+        pad_chunk_size (int): Size of the pieces the padding of a pack is cut into, when
+            ``pack_to_max_length`` is on.
         expected_span_tokens (Callable[[D], int]): Tokens the media of one item take in the
             text, per model.
         model (str): Model name for the warnings and asserts.
@@ -486,7 +487,8 @@ def glm53_vl_sft_collator(
             count after pack-level truncation.
         merge_unit (int): Vision tower spatial-merge unit (``spatial_merge_size ** 2``).
         pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
-        pad_chunk_size (int): Padding granularity when ``pack_to_max_length`` is off.
+        pad_chunk_size (int): Size of the pieces the padding of a pack is cut into, when
+            ``pack_to_max_length`` is on.
         media_dtype (torch.dtype): Transport dtype applied element-wise to image/video
             patches before the pack-level concat (worker side, pre-IPC). Keep it equal to
             the vision tower's parameter dtype (bf16 by default); a lower-precision value
@@ -570,7 +572,8 @@ def deepseek_v41_vl_sft_collator(
         downsample_ratio (int): Patch square edge the aligner merges into one token; it turns the
             patch grids into the lengths of the image spans.
         pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
-        pad_chunk_size (int): Padding granularity when ``pack_to_max_length`` is off.
+        pad_chunk_size (int): Size of the pieces the padding of a pack is cut into, when
+            ``pack_to_max_length`` is on.
         media_dtype (torch.dtype): Transport dtype of the image patches, applied before the pack-level
             concat (worker side, pre-IPC). Keep it equal to the vision tower's parameter dtype
             (bf16 by default).
