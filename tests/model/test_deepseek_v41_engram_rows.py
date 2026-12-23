@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -463,6 +464,10 @@ def _loss_and_table_gradient(split, ep_size, hooks):
 
 
 @pytest.mark.gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8")),
+    "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
+)
 class TestEngramRowsUnderFSDP(DeterministicDDPTestCase):
     """A split table under FSDP gives the loss of a whole one, and the gradient
     of the formula."""
