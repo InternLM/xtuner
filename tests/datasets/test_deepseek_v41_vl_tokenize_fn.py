@@ -5,6 +5,11 @@ with images.
 The comparison with the preprocessor of the official inference code needs ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a
 checkpoint directory); the one with the processor of the AutoModel recipes also needs a source checkout of AutoModel in
 ``XTUNER_TEST_AUTOMODEL_DIR``.
+
+TestCachePath:
+    test_images_across_roles  缓存与运行时按消息顺序展开多角色图片
+TestAgainstTheOfficialInferenceCode:
+    test_system_and_assistant_image_ids  对照官方编码器检查图文、字面控制符和工具调用
 """
 
 import base64
@@ -28,6 +33,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT_TOKEN,
     BOS,
     EOS,
+    IMAGE,
     IMAGE_END,
     IMAGE_PLACEHOLDER,
     IMAGE_START,
@@ -284,6 +290,8 @@ class TestRuntimeItem:
 
 
 class TestCachePath:
+    """检查缓存计数与运行时图文展开的一致性。"""
+
     @pytest.mark.parametrize(
         "sizes",
         [((100, 100),), ((896, 672),), ((1920, 1080),), ((100, 100), (896, 672), (1920, 1080))],
@@ -461,17 +469,26 @@ class TestCachePath:
         with pytest.raises(RuntimeError, match="spells the image placeholder"):
             function(item)
 
-    @pytest.mark.parametrize("role", ["system", "assistant"])
-    def test_an_image_outside_a_user_message_is_discarded(self, tokenizer, model_path, images, role):
-        path = images[100, 100]
-        item = _item([(100, 100, path)])
-        item["messages"][0]["role"] = role
+    def test_images_across_roles(self, tokenizer, image_token_id, model_path, images):
+        # 三种尺寸分别来自系统、用户和助手，展开后的图片槽位全部屏蔽。
+        sizes = [(100, 100), (896, 672), (1920, 1080)]
+        system, user, assistant = sizes
+        item = _item(
+            [(*user, images[user])],
+            system=[_image_block(images[system], system)],
+            answer=[_text("Sure"), _image_block(images[assistant], assistant), _text("!")],
+        )
         function = build(tokenizer, model_path)
         function.set_state("cache")
-        assert _discarded(function(item))
+        cached = function(item)
         function.set_state("runtime")
-        with pytest.raises(RuntimeError, match="user messages only"):
-            function(item, media_root=str(path.parent))
+        runtime = function(item, media_root=str(images[user].parent))
+        _check_item(runtime, tokenizer, image_token_id, sizes, tail=[])
+        assert cached["num_tokens"] == runtime["num_tokens"]
+        assert cached["num_img_tokens"] == runtime["num_img_tokens"]
+        for token, label in zip(runtime["input_ids"], runtime["labels"], strict=True):
+            if token == image_token_id:
+                assert label == IGNORE_INDEX
 
     @pytest.mark.parametrize("content", [f"Look {IMAGE_PLACEHOLDER}", [_text(f"Look {IMAGE_PLACEHOLDER}")]])
     def test_a_text_that_spells_the_placeholder_is_discarded(self, tokenizer, model_path, content):
@@ -644,6 +661,39 @@ class TestAgainstTheOfficialInferenceCode:
     """The released ``encoding.py`` renders the conversation and the released
     ``inference/image_processor.py`` expands the images: token for token and
     patch for patch."""
+
+    @needs_checkpoint
+    def test_system_and_assistant_image_ids(self, release):
+        # 直接对照 1214 的字面编码，图片后的工具调用和 EOS 仍参与监督。
+        encoder, _ = release
+        tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, trust_remote_code=False)
+        messages = [
+            {
+                "role": "system",
+                "content": [_text("<think>"), _image_block("ref.png", (100, 100)), _text("<｜ref｜>")],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+            },
+            {"role": "user", "content": "Compare <think> and <｜ref｜>:"},
+            {
+                "role": "assistant",
+                "content": [_text("<think> <｜ref｜>"), _image_block("answer.png", (100, 100))],
+                "tool_calls": [{"type": "function", "function": {"name": "lookup", "arguments": {}}}],
+            },
+        ]
+        prompt, media = encoder.encode_messages(messages, thinking_mode="thinking", return_multi_modal_data=True)
+        assert [image["url"] for image in media["images"]] == ["ref.png", "answer.png"]
+        image_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        chat = DeepseekV41ChatMessages(messages=messages)
+        assert (
+            chat.get_prompt()
+            == prompt
+            == tokenizer.apply_chat_template(messages, tokenize=False, thinking_mode="thinking")
+        )
+        item = chat.tokenize_with_images(tokenizer, image_spans=[([image_id], [IMAGE])] * 2)
+        assert item["input_ids"] == encoder.tokenize_prompt(prompt, tokenizer)
+        first_image, last_image = [i for i, token in enumerate(item["input_ids"]) if token == image_id]
+        assert item["labels"][first_image] == item["labels"][last_image] == IGNORE_INDEX
+        assert item["labels"][last_image + 1 :] == item["input_ids"][last_image + 1 :]
 
     @needs_checkpoint
     @pytest.mark.parametrize("name", CONVERSATIONS)

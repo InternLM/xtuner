@@ -10,14 +10,14 @@ Every message is rendered in place: a system message, also in the middle of a co
 ``<｜System｜>`` and its content; a user message is ``<｜User｜>`` and its content; an assistant message
 is the prompt ``<｜Assistant｜></think>`` followed by its content and ``<｜end▁of▁sentence｜>``.
 
-Only the content of an assistant message and its ``<｜end▁of▁sentence｜>`` are supervised. The prompt
+Only the text of an assistant message and its ``<｜end▁of▁sentence｜>`` are supervised. The prompt
 ``<｜Assistant｜></think>`` is what the model is given at inference and stays outside the supervised
 span.
 
 In thinking mode the prompt ends with ``<think>``. The assistant generates its reasoning,
 ``</think>``, answer, DSML calls and EOS. Tool definitions and results stay outside the loss.
 
-An image block of a user message renders as the image placeholder ``<｜deepseek_image｜>``, with the
+An image block renders as an unsupervised placeholder ``<｜deepseek_image｜>``, with the
 text blocks around it joined by blank lines as the official encoder does. Text containing the
 placeholder is rejected regardless of ``literal_special_tokens``. The text backbone takes no
 images, so :func:`tokenize_deepseek_v41_chat` rejects the placeholder. The VL tokenize function of the
@@ -64,7 +64,6 @@ TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 _ROLES = ("system", "user", "assistant", "tool", "latest_reminder")
-# Images travel in user messages, where the dataset's media collector looks for them.
 _IMAGE_TYPES = ("image", "image_url")
 _EFFORT = {"low": 50, "high": 75, "max": 100}
 _TASK_TOKENS = {
@@ -105,12 +104,6 @@ def _reject_placeholder(text: str) -> None:
         )
 
 
-def _literal_spans(text: str, enabled: bool, offset: int = 0) -> list[tuple[int, int]] | None:
-    if not enabled:
-        return None
-    return [(offset, offset + len(text))] if text else []
-
-
 def _starts_turn(index: int, message: dict[str, Any]) -> bool:
     """Match official find_last_user_index: mid-system starts a turn; pure tool_result user does not."""
     role = message["role"]
@@ -126,16 +119,30 @@ def _starts_turn(index: int, message: dict[str, Any]) -> bool:
     )
 
 
-def _content_pieces(message: dict[str, Any], literal_special_tokens: bool) -> list[Piece]:
-    # Keep adjacent text (including tool_result tags) together so that BPE sees every token boundary.
-    pieces = []
+def _content_pieces(
+    message: dict[str, Any], literal_special_tokens: bool, *, prefix: str = "", supervised: bool = False
+) -> list[Piece]:
+    # 图片切分 BPE 文本段，模板前缀和工具后缀分别与首尾正文一起编码。
+    role = message["role"]
+    append_text = append_assistant_literal if role == "assistant" else append_literal
+    pieces: list[Piece] = []
     texts: list[str] = []
 
-    def flush_text() -> None:
-        if texts:
-            text = "".join(texts)
-            pieces.append(Piece(text, False, False, literal_spans=_literal_spans(text, literal_special_tokens)))
-            texts.clear()
+    def flush_text(*, final: bool = False) -> None:
+        spans: list[tuple[int, int]] | None = [] if literal_special_tokens else None
+        text = append_text("" if pieces else prefix, "".join(texts), spans)
+        texts.clear()
+        if final and role == "system":
+            if message.get("tools"):
+                text += "\n\n"
+                text += render_tool_schemas(message["tools"], literal_spans=spans, offset=len(text))
+            if message.get("response_format"):
+                text += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"
+                text = append_literal(text, json.dumps(message["response_format"], ensure_ascii=False), spans, 0)
+        if final and role == "assistant" and message.get("tool_calls"):
+            text += render_tool_calls(message["tool_calls"], literal_spans=spans, offset=len(text))
+        if text:
+            pieces.append(Piece(text, supervised, False, literal_spans=spans))
 
     for part in iter_content_parts(message):
         if isinstance(part, str):
@@ -145,14 +152,11 @@ def _content_pieces(message: dict[str, Any], literal_special_tokens: bool) -> li
             raise NotImplementedError(
                 f"DeepSeek-V4.1 chat template renders text and image blocks, got a {part.get('type')!r} block"
             )
-        if message.get("role") != "user":
-            raise NotImplementedError(
-                "DeepSeek-V4.1 chat template renders image blocks in user messages only, got a "
-                f"{message.get('role')!r} message"
-            )
+        if role == "latest_reminder":
+            raise NotImplementedError("DeepSeek-V4.1 latest_reminder accepts text only")
         flush_text()
         pieces.append(Piece(IMAGE_PLACEHOLDER, False, True, image=True))
-    flush_text()
+    flush_text(final=True)
     return pieces
 
 
@@ -239,9 +243,9 @@ def render_deepseek_v41_chat(
         ]
     for i, message in enumerate(messages):
         role = message["role"]
-        content = _content_pieces(message, literal_special_tokens)
         if role == "user":
-            pieces += [Piece(USER, False, True), *content]
+            pieces.append(Piece(USER, False, True))
+            pieces.extend(_content_pieces(message, literal_special_tokens))
             task = message.get("task")
             if task is not None and (
                 i + 1 == len(messages) or messages[i + 1]["role"] in ("assistant", "latest_reminder")
@@ -253,22 +257,12 @@ def render_deepseek_v41_chat(
                     ]
                 pieces.append(Piece(_TASK_TOKENS[task], False, True))
             continue
-        text = "".join(piece.text for piece in content)
         if role == "system":
+            pieces.append(Piece(SYSTEM, False, True))
             prefix = effort if thinking and i == 0 else ""
-            spans = _literal_spans(text, literal_special_tokens, len(prefix))
-            text = prefix + text
-            if message.get("tools"):
-                text += "\n\n"
-                text += render_tool_schemas(message["tools"], literal_spans=spans, offset=len(text))
-            if message.get("response_format"):
-                text += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"
-                text = append_literal(text, json.dumps(message["response_format"], ensure_ascii=False), spans, 0)
-            pieces += [Piece(SYSTEM, False, True), Piece(text, False, False, literal_spans=spans)]
+            pieces.extend(_content_pieces(message, literal_special_tokens, prefix=prefix))
         elif role == "latest_reminder":
-            prefix = "<｜latest_reminder｜>"
-            spans = _literal_spans(text, literal_special_tokens, len(prefix))
-            pieces.append(Piece(prefix + text, False, False, literal_spans=spans))
+            pieces.extend(_content_pieces(message, literal_special_tokens, prefix="<｜latest_reminder｜>"))
         else:
             prev_has_task = i > 0 and messages[i - 1].get("task") is not None
             reason = _reasoning(message)
@@ -289,11 +283,7 @@ def render_deepseek_v41_chat(
                 spans: list[tuple[int, int]] | None = [] if literal_special_tokens else None
                 append_assistant_literal("", reason, spans)
                 pieces += [Piece(reason, supervised, False, literal_spans=spans), Piece(THINK_END, supervised, True)]
-            # 答案和工具调用共享 BPE 边界；仅模板 DSML、正文/思考与参数键值中的 8 类视觉定位符保留控制符 ID。
-            spans = [] if literal_special_tokens else None
-            append_assistant_literal("", text, spans)
-            text += render_tool_calls(message.get("tool_calls") or [], literal_spans=spans, offset=len(text))
-            pieces.append(Piece(text, supervised, False, literal_spans=spans))
+            pieces.extend(_content_pieces(message, literal_special_tokens, supervised=supervised))
             if not message.get("wo_eos", False):
                 pieces.append(Piece(EOS, supervised, True))
     if add_generation_prompt and not (messages and messages[-1].get("task") is not None):

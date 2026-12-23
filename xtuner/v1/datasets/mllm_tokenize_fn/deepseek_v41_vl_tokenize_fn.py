@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block in a user message or tool reply is rendered as a placeholder and expanded into its
+Each image block is rendered as a placeholder and expanded into its unsupervised
 image span. The span length follows from the pixel size of the image alone, so the cache path counts
 the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
 runtime path reads the images and produces their patches. Both paths tokenize the conversation the
@@ -259,12 +259,6 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 if kind in _VIDEO_TYPES:
                     raise RuntimeError(
                         f"DeepSeek-V4.1 takes images, not videos; data_name: {self.data_name}, "
-                        f"data_id: {item.get('id', '')}"
-                    )
-                if kind in _IMAGE_TYPES and message.get("role") != "user":
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 renders image blocks in user messages only, got a "
-                        f"{message.get('role')!r} message; data_name: {self.data_name}, "
                         f"data_id: {item.get('id', '')}"
                     )
                 if kind in _IMAGE_TYPES:
