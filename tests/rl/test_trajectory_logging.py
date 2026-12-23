@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -424,6 +425,7 @@ class TestTrajectoryLogging(unittest.TestCase):
         summary, *rows = self._load_jsonl(train_path)
         self.assertEqual(summary["total_len"], 4)
         self.assertAlmostEqual(summary["reward_mean"], 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(summary["reward_std"], math.sqrt(2.0 / 9.0), places=6)
         self.assertAlmostEqual(summary["session_reward_mean"], 0.5, places=6)
         self.assertEqual([row["agent"]["terminal"] for row in rows], ["Complete", "Complete", "MaxTurns", None])
 
@@ -433,6 +435,8 @@ class TestTrajectoryLogging(unittest.TestCase):
         self.assertNotIn("NaN", opd_raw)
         opd_summary = json.loads(opd_raw)
         self.assertEqual(opd_summary["total_len"], 1)
+        self.assertEqual(opd_summary["reward_std"], 0.0)
+        self.assertEqual(opd_summary["response_len_std"], 0.0)
         self.assertEqual(opd_summary["session_reward_mean"], 0.0)
 
         eval_path = self.output_dir / "eval_rollout_terminal.jsonl"
