@@ -94,6 +94,22 @@ def image_shards(grids: Sequence[tuple[int, int]], num_shards: int) -> list[tupl
     return list(zip(bounds, bounds[1:], strict=False))
 
 
+def host_grid(grids: Sequence[tuple[int, int]]) -> torch.Tensor:
+    """The patch grids of a pack as the data pipeline writes them, on the host.
+
+    The tower and the aligner read the grid of every call. A grid on the host
+    costs no wait for the device, where the grid of a row may lie.
+
+    Args:
+        grids (Sequence[tuple[int, int]]): Patch rows and patch columns of every image, in the order
+            of the patches.
+
+    Returns:
+        torch.Tensor: ``[images, 3]`` rows: frames, patch rows and patch columns, one frame per image.
+    """
+    return torch.tensor([(1, height, width) for height, width in grids], dtype=torch.long)
+
+
 def merged_tokens(grids: Sequence[tuple[int, int]], ratio: int) -> list[int]:
     """The tokens the aligner makes of every image of a pack: one per square of ``ratio x ratio``
     patches, and a last row or column of patches that does not fill a square makes one all the same.
