@@ -15,6 +15,7 @@ follow: the first 170 tokens of a
 number tells a wrong kernel from a right one. The forward is checked where a mistake shows and noise does not:
 
 - what was loaded is what the release has, decoded here again;
+- the expert counts across ranks account for every routing decision in every layer;
 - the same forward twice gives the same logits;
 - in every layer, the kernel backend of the attention against the torch backend on the inputs the layer had;
 - in every layer, the routed experts as dispatch, grouped GEMM and combine produce them, against a plain FP32 loop;
@@ -75,6 +76,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.module.attention.csa2.config import CSA2Config
+from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import DeepseekV41DecoderLayer
 from xtuner.v1.module.decoder_layer.mhc import _hc_post_eager
 from xtuner.v1.ops.kv_cache_quant import quantize_cache
 from xtuner.v1.ops.weight_dequant import dequantize_released_weight
@@ -316,6 +318,17 @@ def _frozen_model(cropped, config):
     return model
 
 
+def _distributed_logits(model, context):
+    """Check the asynchronous expert counts before discarding the rest of the model output."""
+    output = model(context, None)
+    # Each rank runs the same unpadded sequence. Reading the counts waits for their all-reduce.
+    expected = context.input_ids.numel() * model.config.num_experts_per_tok * dist.get_world_size()
+    totals = output.tokens_per_expert_global.sum(-1)
+    assert totals.shape == (len(model.layers),)
+    assert (totals == expected).all(), (totals, expected)
+    return output.logits
+
+
 def _forward(model, ids, backend):
     """The logits of one sequence, from the torch path or from the kernel
     path."""
@@ -326,7 +339,7 @@ def _forward(model, ids, backend):
     torch.cuda.synchronize()
     started = time.perf_counter()
     with torch.no_grad():
-        logits = model(context, None).logits
+        logits = _distributed_logits(model, context)
     torch.cuda.synchronize()
     if isinstance(logits, DTensor):
         logits = logits.to_local()
@@ -375,22 +388,18 @@ class _Audit:
         self._hooks = []
 
     def install(self):
-        import xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer as decoder_layer_module
-
-        original_hc_post = decoder_layer_module.hc_post
-
-        def audited_hc_post(x, residual, post, comb):
-            production = original_hc_post(x, residual, post, comb)
-            reference = _hc_post_eager(x, residual, post, comb)
-            self.write_back.append(float(_relative_l2(production, reference).max()))
-            return production
-
-        decoder_layer_module.hc_post = audited_hc_post
-        self._restore_write_back = lambda: setattr(decoder_layer_module, "hc_post", original_hc_post)
-
-        for index, layer in enumerate(self.model.layers.values()):
+        for index, wrapped in enumerate(self.model.layers.values()):
+            # 每层在构造时就选定了写回函数，必须在重计算包装内部记录实际调用。
+            (layer,) = (m for m in wrapped.modules() if isinstance(m, DeepseekV41DecoderLayer))
+            original_hc_post = layer._hc_post
             original_gate = layer.gate.forward
             original_post = layer.dispatcher.combine_postprocess
+
+            def audited_hc_post(x, residual, post, comb, _original=original_hc_post):
+                production = _original(x, residual, post, comb)
+                reference = _hc_post_eager(x, residual, post, comb)
+                self.write_back.append(float(_relative_l2(production, reference).max()))
+                return production
 
             def gate_forward(
                 self_gate,
@@ -410,9 +419,10 @@ class _Audit:
                 self.combined[_index] = result["hidden_states"]
                 return result
 
+            layer._hc_post = audited_hc_post
             layer.gate.forward = types.MethodType(gate_forward, layer.gate)
             layer.dispatcher.combine_postprocess = combine_postprocess
-            self._layers.append((layer, original_gate, original_post))
+            self._layers.append((layer, original_gate, original_post, original_hc_post))
             self._hooks.append(layer.self_attn.register_forward_hook(self._replay, with_kwargs=True))
         return self
 
@@ -452,10 +462,10 @@ class _Audit:
         return None
 
     def remove(self):
-        self._restore_write_back()
         for hook in self._hooks:
             hook.remove()
-        for layer, original_gate, original_post in self._layers:
+        for layer, original_gate, original_post, original_hc_post in self._layers:
+            layer._hc_post = original_hc_post
             layer.gate.forward = original_gate
             layer.dispatcher.combine_postprocess = original_post
         self._hooks.clear()
@@ -731,7 +741,7 @@ class TestLayerZeroAgainstAutoModel(DeterministicDDPTestCase):
         loaded, unloaded, missing = mine.from_hf(cropped, strict=True)
         assert not unloaded and not missing
         with torch.no_grad(), torch_moe_path():
-            mine_logits = mine(context, None).logits[0].float().cpu()
+            mine_logits = _distributed_logits(mine, context)[0].float().cpu()
         del mine, loaded
         # The memory comes back with a collection: the modules hold each other in reference cycles.
         gc.collect()
