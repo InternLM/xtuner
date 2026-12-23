@@ -226,7 +226,8 @@ class SequenceContext:
         """This rank's shard of the row as a new context; the context itself is
         left as it is, so it can be split again.
 
-        A context without ``input_ids`` is its own shard and remembers the mesh.
+        A context without ``input_ids`` has nothing to cut: its shard is a
+        copy of it that remembers the mesh.
         """
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
@@ -354,9 +355,8 @@ class SequenceContext:
             assert self._rollout_routed_experts_sp_meta is None, (
                 "Pre-sharded rollout_routed_experts requires input_ids in split()"
             )
-            # This context comes back as the shard itself: it is the one that has to remember the mesh.
-            self.sequence_parallel_mesh = sequence_parallel_mesh
-            return self
+            # Nothing to cut: the shard is a copy of the row that remembers the mesh and its rank in it.
+            return self.copy().set_sp_mesh(sequence_parallel_mesh)
 
     @classmethod
     def cat(cls, sequence_context_list: list["SequenceContext"]) -> "SequenceContext":
