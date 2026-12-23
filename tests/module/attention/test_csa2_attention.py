@@ -251,6 +251,54 @@ def test_a_source_layer_must_compress_the_sequence():
         CSA2Config(**{**TINY, "kv_source_layer_ids": [2, 4], "compress_ratios": [0, 0, 2, 0, 0, 1]})
 
 
+def test_dimensions_and_layer_numbers_are_non_negative():
+    with pytest.raises(ValueError, match="non-negative"):
+        CSA2Config(**{**TINY, "compress_ratios": [0, 0, -2, 2, 1, 1]})
+    with pytest.raises(ValueError, match="non-negative"):
+        CSA2Config(**{**TINY, "kv_source_layer_ids": [2, 4], "index_source_layer_ids": [2, 4, -5]})
+    with pytest.raises(ValueError, match="positive integer"):
+        CSA2Config(**{**TINY, "index_topk": 0})
+    with pytest.raises(ValueError, match="positive integer"):
+        CSA2Config(**{**TINY, "candidate_block_size": 0})
+    with pytest.raises(ValueError, match="-1 or a layer index"):
+        CSA2Config(**{**TINY, "candidate_source_layer_id": -2})
+
+
+def test_a_kv_source_may_not_sit_after_the_candidate():
+    # Layer 5 publishes keys that a selection made at layer 4 has never seen.
+    with pytest.raises(ValueError, match="after candidate_source_layer_id"):
+        CSA2Config(**{**TINY, "kv_source_layer_ids": [2, 4, 5], "index_source_layer_ids": [2, 4, 5]})
+    # Moving the candidate up covers every source again.
+    assert CSA2Config(
+        **{
+            **TINY,
+            "kv_source_layer_ids": [2, 4, 5],
+            "index_source_layer_ids": [2, 4, 5],
+            "candidate_source_layer_id": 5,
+        }
+    )
+
+
+def test_every_compressed_layer_has_a_same_ratio_source_at_or_before_it():
+    # Ratio 3 first appears at layer 3 with no source of its own ratio at or before it.
+    with pytest.raises(ValueError, match="same ratio"):
+        CSA2Config(**{**TINY, "compress_ratios": [0, 0, 2, 3, 1, 1]})
+    # The first layer compressed at a new ratio must itself be a source.
+    assert CSA2Config(
+        **{
+            **TINY,
+            "compress_ratios": [0, 0, 2, 3, 1, 1],
+            "kv_source_layer_ids": [2, 3, 4],
+            "index_source_layer_ids": [2, 3, 4, 5],
+        }
+    )
+
+
+def test_the_kernel_backend_takes_one_head_dimension():
+    with pytest.raises(ValueError, match="requires head_dim"):
+        CSA2Config(**{**RELEASED, "head_dim": 256}, sparse_attn_backend="flash_mla_cudnn")
+
+
 def test_scaling_is_validated_by_the_rope_parameters():
     config = CSA2Config(**TINY)
     assert isinstance(config.rope_scaling, RopeParametersConfig)

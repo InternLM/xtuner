@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from xtuner.v1.module.rope import RopeParametersConfig
-from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
+from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT, _FLASH_MLA_HEAD_DIM
 
 
 if TYPE_CHECKING:
@@ -113,10 +113,26 @@ class CSA2Config(BaseModel):
             raise ValueError("qk_rope_head_dim must be positive and even")
         if self.qk_rope_head_dim > min(self.head_dim, self.index_head_dim):
             raise ValueError("qk_rope_head_dim must not exceed head_dim or index_head_dim")
+        if any(ratio < 0 for ratio in self.compress_ratios):
+            raise ValueError("compress_ratios must be non-negative")
+        for name in ("kv_source_layer_ids", "index_source_layer_ids"):
+            if any(layer < 0 for layer in getattr(self, name)):
+                raise ValueError(f"{name} must be non-negative layer indices")
+        for name in ("index_n_heads", "index_head_dim", "index_topk", "candidate_topk_blocks", "candidate_block_size"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.candidate_source_layer_id < -1:
+            raise ValueError("candidate_source_layer_id must be -1 or a layer index")
         if not set(self.kv_source_layer_ids) <= set(self.index_source_layer_ids):
             raise ValueError("Every KV source must also be an index source")
         if self.candidate_source_layer_id >= 0 and self.candidate_source_layer_id not in (self.kv_source_layer_ids):
             raise ValueError("candidate_source_layer_id must be -1 or a KV source layer")
+        # A layer that reuses the candidate selection reads keys published up to the candidate:
+        # a KV source after it would publish keys the selection never saw.
+        if self.candidate_source_layer_id >= 0 and any(
+            source > self.candidate_source_layer_id for source in self.kv_source_layer_ids
+        ):
+            raise ValueError("kv_source_layer_ids must not name a layer after candidate_source_layer_id")
         # A source layer without compression has no main KV to publish or to index: its compressor
         # or indexer would be built and never run.
         for layer_idx in sorted(set(self.kv_source_layer_ids) | set(self.index_source_layer_ids)):
@@ -124,6 +140,17 @@ class CSA2Config(BaseModel):
                 raise ValueError(
                     f"KV and index source layer {layer_idx} must compress the sequence: compress_ratios does "
                     "not cover it, or is 0 there"
+                )
+        # Every compressed layer reads the main KV of a source with its own compression ratio: a
+        # ratio without an earlier source of the same ratio has nothing to read.
+        for layer_idx, ratio in enumerate(self.compress_ratios):
+            if ratio and not any(
+                source <= layer_idx and self.compress_ratios[source] == ratio
+                for source in set(self.kv_source_layer_ids) | set(self.index_source_layer_ids)
+            ):
+                raise ValueError(
+                    f"Compressed layer {layer_idx} (ratio {ratio}) has no source layer of the same ratio at "
+                    "or before it"
                 )
         if self.rope_scaling is not None:
             if self.rope_scaling.rope_type not in ("default", "yarn"):
@@ -139,6 +166,11 @@ class CSA2Config(BaseModel):
             raise ValueError(
                 "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
                 f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {self.num_attention_heads}."
+            )
+        if self.sparse_attn_backend == "flash_mla_cudnn" and self.head_dim != _FLASH_MLA_HEAD_DIM:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires head_dim "
+                f"== {_FLASH_MLA_HEAD_DIM}, got {self.head_dim}."
             )
         return self
 
