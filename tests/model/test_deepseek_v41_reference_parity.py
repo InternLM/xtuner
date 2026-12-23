@@ -217,8 +217,8 @@ def test_hyper_connection_matches_reference(reference):
     mine = hc_coefficients(
         streams,
         theirs.fn,
-        theirs.base,
         theirs.scale,
+        theirs.base,
         hc_mult=config.hc_mult,
         norm_eps=config.rms_norm_eps,
         iters=config.hc_sinkhorn_iters,
