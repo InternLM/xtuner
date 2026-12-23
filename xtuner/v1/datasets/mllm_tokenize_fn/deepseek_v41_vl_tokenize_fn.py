@@ -16,7 +16,7 @@ from typing import Tuple
 
 import torch
 from PIL import Image
-from pydantic import ConfigDict
+from pydantic import ConfigDict, model_validator
 
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
@@ -41,7 +41,7 @@ from .base_mllm_tokenize_fn import (
 )
 from .deepseek_v41_image import ImageGrid, load_image_sizing, plan_image_grid, preprocess_image
 from .image_data_uri import is_data_uri, load_image_data_uri
-from .qwen3_vl_utils import Qwen3VLOSSLoader, pil_loader
+from .qwen3_vl_utils import Qwen3VLOSSLoader
 
 
 logger = get_logger()
@@ -230,7 +230,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         if "s3://" not in path:
             return load_image(path)
         assert self.oss_loader is not None, "Please use oss_loader_cfg to load images from s3."
-        return pil_loader(self.oss_loader.client.get(path))
+        # Through the loader's own call, not its client: the call is what logs slow reads.
+        return self.oss_loader(path, image_type="image")
 
     def _tokenize(self, data_item: dict, grids: Sequence[ImageGrid]) -> Tuple[list[int], list[int], list[int], int]:
         spans = [image_span(grid.n_llm_h, grid.n_llm_w, self.image_token_id) for grid in grids]
@@ -273,8 +274,8 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     """Dataset configuration of DeepSeek-V4.1 chats with images.
 
     Args:
-        chat_template (str): Unused beyond its default: ``DeepseekV41ChatMessages`` renders the
-            layout. The base class declares the field.
+        chat_template (str): Only the default is accepted: ``DeepseekV41ChatMessages`` renders the
+            layout, so another value would be silently ignored (the base class declares the field).
         model_path (str): Directory of the checkpoint. Its ``config.json`` carries the image settings
             and the image token ID.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
@@ -284,6 +285,23 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     chat_template: str = "deepseek-v4.1"
     model_path: str
     oss_loader_cfg: OSSLoaderConfig | None = None
+
+    @model_validator(mode="after")
+    def _refuse_ignored_knobs(self):
+        # The base class declares chat_template, add_bos_token and add_eos_token for the other
+        # tokenizers; here the chat's own renderer lays the sample out and writes the special
+        # tokens, so a non-default value would be silently ignored instead of taking effect.
+        if self.chat_template != "deepseek-v4.1":
+            raise ValueError(
+                f"chat_template={self.chat_template!r} has no effect here: DeepseekV41ChatMessages "
+                "renders the layout. Drop the field."
+            )
+        if self.add_bos_token or not self.add_eos_token:
+            raise ValueError(
+                f"add_bos_token={self.add_bos_token}, add_eos_token={self.add_eos_token} have no "
+                "effect here: the chat renderer writes the special tokens. Drop the fields."
+            )
+        return self
 
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str = "", **kwargs
