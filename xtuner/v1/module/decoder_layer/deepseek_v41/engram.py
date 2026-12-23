@@ -35,8 +35,8 @@ class EngramConfig(BaseModel):
         compressed_vocab_size (int): Number of distinct keys of the compressed vocabulary; the
             hash multipliers depend on it.
         initializer_range (float): Carried over from the released configuration, which also hands it to
-            ``from_hf``; the projection ``wkv`` takes the model's default initialization instead, a
-            normal distribution with a standard deviation of 0.02.
+            ``from_hf``; it is the standard deviation of a from-scratch table's rows, while the
+            projection ``wkv`` takes the model's default initialization instead.
         tokenizer_path (str | None): Fast tokenizer whose normalized vocabulary builds the
             compressed token map. Required when ``token_map`` is not given.
         token_map (list[int] | None): Compressed ID of every tokenizer ID, when it is supplied
@@ -375,6 +375,30 @@ class _OwnerShardedEmbedding(torch.autograd.Function):
         return weight_gradient, None, None, None, None
 
 
+# Rows a table draws at a time when it initializes itself: a block is what a rank materializes instead of the table.
+_ROWS_PER_BLOCK = 1 << 16
+
+
+def _first_row(weight: torch.Tensor) -> int:
+    """First of the rows of a table that the shard on this rank holds.
+
+    Args:
+        weight (torch.Tensor): The parameter of the table, whole or a ``DTensor`` split as
+            :func:`shard_row_range` splits, which is what ``Shard(0)`` applies.
+
+    Returns:
+        int: The first row. A parameter that is not split by rows starts at the first row of the table.
+    """
+    if isinstance(weight, DTensor):
+        mesh = weight.device_mesh
+        for dim, placement in enumerate(weight.placements):
+            if is_sharded_placement(placement) and placement.dim == 0:
+                rank, world_size = mesh.get_local_rank(dim), mesh.size(dim)
+                assert rank is not None
+                return shard_row_range(rank, weight.shape[0], world_size)[0]
+    return 0
+
+
 class EngramTable(nn.Module):
     """One Engram embedding table.
 
@@ -383,18 +407,48 @@ class EngramTable(nn.Module):
     Args:
         num_embeddings (int): Logical rows of the table.
         embedding_dim (int): Width of one row.
+        initializer_range (float): Standard deviation of the from-scratch initialization of one
+            row; the released configuration carries the field.
     """
 
-    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+    def __init__(self, num_embeddings: int, embedding_dim: int, initializer_range: float = 0.02) -> None:
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
+        self.initializer_range = initializer_range
         self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
         # Rows each rank of the group that splits the table takes; the whole table until then.
         self.rows_per_rank = num_embeddings
         # Whether :meth:`shard_rows` split the table. A sharded weight that it did not split was
         # split by something else, FSDP, which the lookup cannot serve.
         self.split_by_rows = False
+
+    def init_weights(self) -> None:
+        """Fill the rows this rank owns with the rows a whole fill leaves,
+        without gathering the table.
+
+        The generic initializer materializes a sharded parameter's full logical shape before filling it, which for the
+        largest released table is 732 GiB per rank that tries. The table draws its rows in blocks instead, every block
+        from a generator of its own seeded with the seed of the run and the first row of the block, and a rank draws
+        the blocks its rows lie in, whole, and keeps its rows of them. A row is the same whichever rank holds it; drawn
+        from the generator of the run alone, every rank's rows would be the rows at the head of its stream.
+        """
+        weight = self.weight
+        local = weight.to_local() if isinstance(weight, DTensor) else weight
+        first_row = _first_row(weight)
+        row, stop = first_row, first_row + local.shape[0]
+        generator = torch.Generator(device=local.device)
+        seed = torch.initial_seed()
+        with torch.no_grad():
+            while row < stop:
+                first = row - row % _ROWS_PER_BLOCK
+                last = min(stop, first + _ROWS_PER_BLOCK)
+                generator.manual_seed((seed + first) % 2**64)
+                # A whole block every time: its values depend on its shape too, on the host.
+                block = torch.empty((_ROWS_PER_BLOCK, self.embedding_dim), device=local.device, dtype=local.dtype)
+                block.normal_(mean=0.0, std=self.initializer_range, generator=generator)
+                local[row - first_row : last - first_row].copy_(block[row - first : last - first])
+                row = last
 
     @property
     def is_sharded(self) -> bool:
@@ -511,7 +565,9 @@ class DeepseekV41Engram(nn.Module):
         self.hc_mult = hc_mult
         self.hash_heads = (config.max_ngram_size - 1) * config.n_heads
         self.eps = rms_norm_eps
-        self.embed = EngramTable(config.num_embeddings[self.layer_hash_index], config.head_dim)
+        self.embed = EngramTable(
+            config.num_embeddings[self.layer_hash_index], config.head_dim, initializer_range=config.initializer_range
+        )
         self.wkv = build_linear(self.hash_heads * config.head_dim, hidden_size * (hc_mult + 1), bias=False)
         self.q_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
         self.k_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))

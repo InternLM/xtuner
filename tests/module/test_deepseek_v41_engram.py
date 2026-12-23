@@ -242,3 +242,41 @@ def test_module_splits_the_projection_into_per_stream_keys_and_one_value():
     out.sum().backward()
     for name, parameter in module.named_parameters():
         assert parameter.grad is not None and bool(torch.isfinite(parameter.grad).all()), name
+
+
+def test_a_split_table_initializes_its_rows_without_gathering_them(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    # 通用初始化会先把 DTensor 参数的完整逻辑形状物化出来再填：在最大的发布表上是每卡
+    # 732 GiB。表自己按块填本卡的行，不物化整张表；填出来的行和整表初始化留下的逐个相同。
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
+
+    from xtuner.v1.module.decoder_layer.deepseek_v41 import engram
+
+    # 块比表小：这张表跨四块，最后一块不满。
+    monkeypatch.setattr(engram, "_ROWS_PER_BLOCK", 16, raising=False)
+    torch.manual_seed(11)
+    whole = EngramTable(64, 4, initializer_range=0.5)
+    whole.init_weights()
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+    try:
+        table = EngramTable(64, 4, initializer_range=0.5)
+        table.shard_rows(init_device_mesh("cpu", (1,), mesh_dim_names=("ep",)))
+        assert table.is_sharded
+
+        def gathered_anyway(self, *args, **kwargs):
+            raise AssertionError("initializing the table gathered the full logical tensor")
+
+        monkeypatch.setattr(DTensor, "full_tensor", gathered_anyway)
+        # 遍历的根模块不走自己的 init_weights（那是给整模型留的），把表挂在父模块下走真实路径。
+        parent = torch.nn.Sequential(table)
+        before = table.weight.to_local().clone()
+        torch.manual_seed(11)
+        default_init_weights(parent)
+        rows = table.weight.to_local()
+        assert rows.shape == (64, 4)
+        assert not torch.equal(rows, before)  # 填过，不是留下的未初始化字节
+        assert torch.equal(rows, whole.weight)
+    finally:
+        dist.destroy_process_group()
