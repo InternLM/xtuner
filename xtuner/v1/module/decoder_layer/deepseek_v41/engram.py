@@ -35,8 +35,8 @@ class EngramConfig(BaseModel):
         compressed_vocab_size (int): Number of distinct keys of the compressed vocabulary; the
             hash multipliers depend on it.
         initializer_range (float): Carried over from the released configuration, which also hands it to
-            ``from_hf``; the projection ``wkv`` takes the model's default initialization instead, a
-            normal distribution with a standard deviation of 0.02.
+            ``from_hf``; it is the standard deviation of a from-scratch table's rows, while the
+            projection ``wkv`` takes the model's default initialization instead.
         tokenizer_path (str | None): Fast tokenizer whose normalized vocabulary builds the
             compressed token map. Required when ``token_map`` is not given.
         token_map (list[int] | None): Compressed ID of every tokenizer ID, when it is supplied
@@ -383,18 +383,34 @@ class EngramTable(nn.Module):
     Args:
         num_embeddings (int): Logical rows of the table.
         embedding_dim (int): Width of one row.
+        initializer_range (float): Standard deviation of the from-scratch initialization of one
+            row; the released configuration carries the field.
     """
 
-    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+    def __init__(self, num_embeddings: int, embedding_dim: int, initializer_range: float = 0.02) -> None:
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
+        self.initializer_range = initializer_range
         self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
         # Rows each rank of the group that splits the table takes; the whole table until then.
         self.rows_per_rank = num_embeddings
         # Whether :meth:`shard_rows` split the table. A sharded weight that it did not split was
         # split by something else, FSDP, which the lookup cannot serve.
         self.split_by_rows = False
+
+    def init_weights(self) -> None:
+        """Fill the rows this rank owns, without gathering the table.
+
+        The generic initializer materializes a sharded parameter's full logical shape before filling it, which for the
+        largest released table is 732 GiB per rank that tries. A normal fill is elementwise, so the rows the rank
+        already holds are the same values the gathered fill would leave in them.
+        """
+        nn.init.normal_(
+            self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight,
+            mean=0.0,
+            std=self.initializer_range,
+        )
 
     @property
     def is_sharded(self) -> bool:
@@ -511,7 +527,9 @@ class DeepseekV41Engram(nn.Module):
         self.hc_mult = hc_mult
         self.hash_heads = (config.max_ngram_size - 1) * config.n_heads
         self.eps = rms_norm_eps
-        self.embed = EngramTable(config.num_embeddings[self.layer_hash_index], config.head_dim)
+        self.embed = EngramTable(
+            config.num_embeddings[self.layer_hash_index], config.head_dim, initializer_range=config.initializer_range
+        )
         self.wkv = build_linear(self.hash_heads * config.head_dim, hidden_size * (hc_mult + 1), bias=False)
         self.q_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
         self.k_weight = nn.Parameter(torch.empty((hc_mult, hidden_size)))
