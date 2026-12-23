@@ -13,6 +13,7 @@ import math
 import os
 import subprocess
 import sys
+import unittest
 from datetime import timedelta
 from pathlib import Path
 
@@ -39,7 +40,6 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     TEXT,
     image_span,
 )
-from xtuner.v1.model import BaseModel
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41BaseConfig
 from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41VisionBlock
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, ImageEmbeddings
@@ -271,16 +271,14 @@ def write_checkpoint(model, directory, without=()):
 def eager_vision_blocks():
     """Compare the eager blocks of the vision tower, whatever was built before.
 
-    Building the vision-language model turns torch.compile on for its vision blocks, and does so for
-    the whole process: the compiled forward replaces the eager one on the class. A compiled block
-    rounds differently from the eager one (1e-7 to 2e-7 relative on the features), which is nothing
-    in a forward and can be more than the rule allows in a gradient that cancels. No model built in
-    this module turns torch.compile on, and the forward is put back should another module have
-    compiled it.
+    torch.compile is process-wide: a model built by another module of the test session may have
+    replaced the eager forward with a compiled one on the class. A compiled block rounds differently
+    from the eager one (1e-7 to 2e-7 relative on the features), which is nothing in a forward and
+    can be more than the rule allows in a gradient that cancels. No model built in this module
+    turns torch.compile on, and the forward is put back should another module have compiled it.
     """
     assert not is_compiled_function(EAGER_BLOCK_FORWARD), "a vision block was compiled before this module was imported"
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(BaseModel, "_maybe_enable_compile", lambda self, compile_cfg: None)
         monkeypatch.setattr(DeepseekV41VisionBlock, "forward", EAGER_BLOCK_FORWARD)
         yield
 
@@ -1208,6 +1206,10 @@ def local_shard(value):
 
 
 @pytest.mark.gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8")),
+    "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
+)
 class TestTheModelOnGpus(DeterministicDDPTestCase):
     """The model with images on the GPUs, in bfloat16 under FSDP and expert
     parallelism."""
