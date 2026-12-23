@@ -154,6 +154,8 @@ class CSA2Indexer(nn.Module):
         if keys is None:
             raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
         batch, sequence, _ = hidden_states.shape
+        if batch != 1:
+            raise NotImplementedError(f"CSA² takes one row at a time, got a batch of {batch}")
         width = keys.shape[1]
         ratio = state.compression_ratio
         candidates = state.candidates
