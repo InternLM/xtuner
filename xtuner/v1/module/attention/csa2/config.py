@@ -1,0 +1,194 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Configuration of the DeepSeek-V4.1 CSA² attention.
+
+The configuration imports nothing from the model package, so the model base class can name it in
+its ``attention`` union without an import cycle; the rope parameters come from the rope module,
+which the base class imports as well.
+"""
+
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from xtuner.v1.module.rope import RopeParametersConfig
+from xtuner.v1.ops.sparse_mla.flash_mla import _FLASH_MLA_HEAD_ALIGNMENT
+
+
+if TYPE_CHECKING:
+    from .attention import CSA2Attention
+
+CSA2SparseAttnBackend = Literal["torch", "flash_mla_cudnn"]
+
+# The released Flash configuration applies YaRN with these parameters to the query, window-KV and
+# indexer rotations. Only the frequencies are adjusted; no attention factor multiplies the logits.
+DEFAULT_ROPE_SCALING: dict[str, Any] = {
+    "rope_type": "yarn",
+    "factor": 16,
+    "beta_fast": 32,
+    "beta_slow": 1,
+    "original_max_position_embeddings": 65536,
+}
+
+
+class CSA2Config(BaseModel):
+    """DeepSeek-V4.1 CSA² attention.
+
+    One instance describes every layer of the stack; the per-layer behaviour is selected by
+    ``layer_idx`` through ``compress_ratios``, ``kv_source_layer_ids`` and
+    ``index_source_layer_ids``.
+
+    Args:
+        num_attention_heads (int): Number of query heads.
+        num_key_value_heads (int): Always one; every head shares a single 512-wide KV vector.
+        head_dim (int): Width of one query head and of the shared KV vector.
+        qk_rope_head_dim (int): Number of rotated channels at the end of each head (even).
+        q_lora_rank (int): Rank of the query bottleneck.
+        o_lora_rank (int): Output rank of each output group.
+        o_groups (int): Number of block-diagonal groups of the output projection.
+        sliding_window (int): Causal window width, including the query's own token.
+        rms_norm_eps (float): Epsilon of every RMSNorm in the attention.
+        rope_theta (float): Base of the query, window-KV and indexer rotation.
+        rope_scaling (RopeParametersConfig | None): YaRN parameters of that rotation; only the
+            ``"yarn"`` and ``"default"`` types are implemented, and only the frequencies are
+            scaled. ``None`` disables scaling; the released configuration uses
+            :data:`DEFAULT_ROPE_SCALING`.
+        compress_ratios (list[int]): Tokens per main-KV position for every backbone layer. Zero
+            marks a window-only layer.
+        compress_rope_theta (float): Base of the rotation of a layer that compresses the sequence
+            (``compress_ratios`` above zero): its queries, window KV, main KV and indexer all use it
+            with the ``rope_scaling`` frequency adjustment. A window-only layer uses ``rope_theta``
+            without scaling.
+        kv_source_layer_ids (list[int]): Full-mode layers that publish a main KV.
+        index_source_layer_ids (list[int]): Layers that run the indexer (Full or Reindex mode).
+        index_n_heads (int): Indexer heads.
+        index_head_dim (int): Indexer head width.
+        index_topk (int): Main-KV positions selected per query.
+        candidate_source_layer_id (int): Layer that builds the hierarchical candidate pool, or -1
+            to disable the pool.
+        candidate_topk_blocks (int): Candidate blocks kept per query.
+        candidate_block_size (int): Main-KV positions per candidate block.
+        sparse_attn_backend (Literal["torch", "flash_mla_cudnn"]): Kernel of the sparse attention
+            core. ``"torch"`` is the reference path. ``"flash_mla_cudnn"`` needs a head count that
+            is a multiple of 64, FlashMLA and cuDNN's DSA, and has no deterministic backward for
+            the attention sink.
+    """
+
+    # Backends are commonly selected from the environment after construction; without
+    # ``validate_assignment`` the choice would not be checked again and a typo would surface
+    # inside a kernel.
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+    num_attention_heads: int
+    num_key_value_heads: int = 1
+    head_dim: int
+    qk_rope_head_dim: int
+    q_lora_rank: int
+    o_lora_rank: int
+    o_groups: int
+    sliding_window: int
+    rms_norm_eps: float
+    rope_theta: float
+    rope_scaling: RopeParametersConfig | None = None
+    compress_ratios: list[int]
+    compress_rope_theta: float
+    kv_source_layer_ids: list[int]
+    index_source_layer_ids: list[int]
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    candidate_source_layer_id: int
+    candidate_topk_blocks: int
+    candidate_block_size: int
+    sparse_attn_backend: CSA2SparseAttnBackend = "torch"
+
+    @model_validator(mode="after")
+    def _validate(self) -> "CSA2Config":
+        if self.num_key_value_heads != 1:
+            raise ValueError("DeepSeek-V4.1 requires num_key_value_heads=1 for the shared KV vector")
+        if self.num_attention_heads % self.o_groups:
+            raise ValueError("num_attention_heads must be divisible by o_groups")
+        if self.head_dim % self.o_groups:
+            raise ValueError("head_dim must be divisible by o_groups")
+        if self.qk_rope_head_dim <= 0 or self.qk_rope_head_dim % 2:
+            raise ValueError("qk_rope_head_dim must be positive and even")
+        if self.qk_rope_head_dim > min(self.head_dim, self.index_head_dim):
+            raise ValueError("qk_rope_head_dim must not exceed head_dim or index_head_dim")
+        if not set(self.kv_source_layer_ids) <= set(self.index_source_layer_ids):
+            raise ValueError("Every KV source must also be an index source")
+        if self.candidate_source_layer_id >= 0 and self.candidate_source_layer_id not in (self.kv_source_layer_ids):
+            raise ValueError("candidate_source_layer_id must be -1 or a KV source layer")
+        # A source layer without compression has no main KV to publish or to index: its compressor
+        # or indexer would be built and never run.
+        for layer_idx in sorted(set(self.kv_source_layer_ids) | set(self.index_source_layer_ids)):
+            if layer_idx >= len(self.compress_ratios) or self.compress_ratios[layer_idx] == 0:
+                raise ValueError(
+                    f"KV and index source layer {layer_idx} must compress the sequence: compress_ratios does "
+                    "not cover it, or is 0 there"
+                )
+        if self.rope_scaling is not None:
+            if self.rope_scaling.rope_type not in ("default", "yarn"):
+                raise NotImplementedError(
+                    "CSA² scales the frequencies with YaRN only; got "
+                    f"rope_scaling.rope_type={self.rope_scaling.rope_type!r}"
+                )
+            if self.rope_scaling.rope_type == "yarn" and not (
+                self.rope_scaling.factor and self.rope_scaling.original_max_position_embeddings
+            ):
+                raise ValueError("YaRN needs rope_scaling.factor and rope_scaling.original_max_position_embeddings")
+        if self.sparse_attn_backend == "flash_mla_cudnn" and self.num_attention_heads % _FLASH_MLA_HEAD_ALIGNMENT != 0:
+            raise ValueError(
+                "sparse_attn_backend='flash_mla_cudnn' (FlashMLA forward) requires num_attention_heads "
+                f"to be divisible by {_FLASH_MLA_HEAD_ALIGNMENT}, got {self.num_attention_heads}."
+            )
+        return self
+
+    def build(
+        self,
+        *,
+        hidden_size: int,
+        layer_type: Literal["full_attention", "sliding_attention"] | None = None,
+        layer_idx: int = 0,
+        rope_scaling_cfg: Any = None,
+        generate_config: Any = None,
+        float8_cfg: Any = None,
+    ) -> "CSA2Attention":
+        """Build the attention module of one decoder layer.
+
+        Args:
+            hidden_size (int): Model hidden size.
+            layer_type (Literal["full_attention", "sliding_attention"] | None): Accepted for the
+                shared decoder-layer calling convention and ignored; the window is part of the
+                attention itself.
+            layer_idx (int): Index of the decoder layer that owns the attention.
+            rope_scaling_cfg (Any): Accepted for the shared calling convention and ignored; the
+                rotation takes its scaling from :attr:`rope_scaling`.
+            generate_config (Any): Accepted for the shared calling convention; the attention has
+                no generation path.
+            float8_cfg (Any): Accepted for the shared calling convention; the attention's
+                projections have no FP8 path.
+
+        Returns:
+            CSA2Attention: The attention of decoder layer ``layer_idx``.
+        """
+        from .attention import CSA2Attention
+
+        del layer_type, rope_scaling_cfg
+        if layer_idx >= len(self.compress_ratios):
+            raise NotImplementedError(f"compress_ratios does not cover decoder layer {layer_idx}")
+        if generate_config is not None:
+            raise NotImplementedError("CSA² attention only supports training; generate_config must be None")
+        if float8_cfg is not None and getattr(float8_cfg, "enable_float8", False):
+            raise NotImplementedError(
+                "CSA² attention has no FP8 path; only the experts would run in FP8. Set float8_cfg=None."
+            )
+        if self.sparse_attn_backend == "flash_mla_cudnn":
+            from xtuner.v1.ops.sparse_mla import ensure_flash_mla_cudnn_runtime_available
+            from xtuner.v1.utils import XTUNER_DETERMINISTIC
+
+            ensure_flash_mla_cudnn_runtime_available()
+            if XTUNER_DETERMINISTIC:
+                raise NotImplementedError(
+                    "flash_mla_cudnn has no deterministic backward for the attention sink; run with "
+                    "XTUNER_DETERMINISTIC=false or sparse_attn_backend='torch'."
+                )
+        return CSA2Attention(hidden_size=hidden_size, layer_idx=layer_idx, config=self)
