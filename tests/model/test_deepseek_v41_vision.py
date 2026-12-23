@@ -10,6 +10,7 @@ of the AutoModel recipes also needs a source checkout of AutoModel in ``XTUNER_T
 import importlib.util
 import json
 import os
+import unittest
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
@@ -485,6 +486,10 @@ class TestTheTowerOnGpu:
 
 
 @pytest.mark.gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2")),
+    "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
+)
 class TestTheNormsOnGpus(DeterministicDDPTestCase):
     """The norm weights under FSDP in bfloat16 mixed precision."""
 
