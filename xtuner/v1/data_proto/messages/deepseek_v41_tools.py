@@ -177,32 +177,27 @@ def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     pending = _call_ids(message.get("tool_calls") or [])
                 merged.append(message)
             continue
-        # Match official encoding.py: a user message with task starts a new boundary (prev.task is None to merge).
-        runs: list[tuple[list[dict[str, Any]], str | None]] = []
+        slots = []
         for message in group:
-            blocks = _user_blocks(message)
-            task = message.get("task")
-            if runs and runs[-1][1] is None and task is None:
-                runs[-1][0].extend(blocks)
-            else:
-                runs.append((list(blocks), task))
-        # Match pending tool results across the entire user/tool group before emitting task-split runs.
-        slots = [
-            (r_idx, b_idx)
-            for r_idx, (content, _) in enumerate(runs)
-            for b_idx, block in enumerate(content)
-            if isinstance(block, Mapping) and block.get("type") == "tool_result"
-        ]
+            if (
+                not merged
+                or merged[-1]["role"] != "user"
+                or (message["role"] != "tool" and merged[-1].get("task") is not None)
+            ):
+                entry: dict[str, Any] = {"role": "user", "content": []}
+                if message.get("task") is not None:
+                    entry["task"] = message["task"]
+                merged.append(entry)
+            content = merged[-1]["content"]
+            for block in _user_blocks(message):
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    slots.append((content, len(content)))
+                content.append(block)
         if slots or pending:
-            results = _ordered_results(pending, [runs[r][0][b] for r, b in slots])
-            for (r_idx, b_idx), result in zip(slots, results, strict=True):
-                runs[r_idx][0][b_idx] = result
+            results = _ordered_results(pending, [content[index] for content, index in slots])
+            for (content, index), result in zip(slots, results, strict=True):
+                content[index] = result
             pending = []
-        for content, task in runs:
-            entry: dict[str, Any] = {"role": "user", "content": content}
-            if task is not None:
-                entry["task"] = task
-            merged.append(entry)
     return merged
 
 

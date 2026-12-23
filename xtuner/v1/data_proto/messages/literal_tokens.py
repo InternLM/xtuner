@@ -15,21 +15,31 @@ def append_literal(text: str, value: str, spans: list[tuple[int, int]] | None, o
     return text + value
 
 
+def _backend_version(backend):
+    return backend, backend.get_vocab_size(with_added_tokens=False), len(backend.get_added_tokens_decoder())
+
+
 @lru_cache(maxsize=8)
-def _content_tokenizer(tokenizer):
-    """Private encode-only backend; do not change the tokenizer used for decode
-    or VL."""
-    if not hasattr(tokenizer, "backend_tokenizer"):
-        raise ValueError("Special-token literals require a fast tokenizer with a tokenizers backend.")
-    backend = copy.deepcopy(tokenizer.backend_tokenizer)
-    backend.add_special_tokens(list(tokenizer.added_tokens_decoder.values()))
-    assert all(token.special for token in backend.get_added_tokens_decoder().values()), (
+def _clean_tokenizer(backend, base_vocab_size, added_len):
+    """Snapshot without caller batch settings, retaining normal control tokens."""
+    clean = copy.deepcopy(backend)
+    clean.no_padding()
+    clean.no_truncation()
+    return clean
+
+
+@lru_cache(maxsize=8)
+def _content_tokenizer(backend, base_vocab_size, added_len):
+    """A separate snapshot that treats added tokens as ordinary content."""
+    content = copy.deepcopy(backend)
+    content.add_special_tokens(list(backend.get_added_tokens_decoder().values()))
+    assert all(token.special for token in content.get_added_tokens_decoder().values()), (
         "The content tokenizer must mark every added token as special before encoding literals."
     )
-    backend.encode_special_tokens = True
-    backend.no_padding()
-    backend.no_truncation()
-    return backend
+    content.encode_special_tokens = True
+    content.no_padding()
+    content.no_truncation()
+    return content
 
 
 def encode_with_literal_spans(
@@ -44,9 +54,7 @@ def encode_with_literal_spans(
     raw_backend = getattr(tokenizer, "backend_tokenizer", None)
     if raw_backend is not None and (raw_backend.padding is not None or raw_backend.truncation is not None):
         # Match official encoding.py: never let caller batch padding/truncation corrupt single pieces.
-        clean = type(raw_backend).from_str(raw_backend.to_str())
-        clean.no_padding()
-        clean.no_truncation()
+        clean = _clean_tokenizer(*_backend_version(raw_backend))
         encoded = clean.encode(text, add_special_tokens=False)
         input_ids, offsets = encoded.ids, encoded.offsets
     else:
@@ -78,13 +86,9 @@ def encode_with_literal_spans(
         return input_ids, offsets
 
     # Only genuine controls delimit BPE runs. Literal spellings stay with their context.
-    backend = _content_tokenizer(tokenizer)
-    if raw_backend is not None and (
-        backend.get_vocab_size(with_added_tokens=False) != raw_backend.get_vocab_size(with_added_tokens=False)
-        or len(backend.get_added_tokens_decoder()) != len(raw_backend.get_added_tokens_decoder())
-    ):
-        _content_tokenizer.cache_clear()
-        backend = _content_tokenizer(tokenizer)
+    if raw_backend is None:
+        raise ValueError("Special-token literals require a fast tokenizer with a tokenizers backend.")
+    backend = _content_tokenizer(*_backend_version(raw_backend))
     input_ids, offsets = [], []
     cursor = 0
     for token_id, start, end in [*controls, (None, len(text), len(text))]:

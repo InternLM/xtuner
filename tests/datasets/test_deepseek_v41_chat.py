@@ -252,6 +252,8 @@ def test_sft_tokenize_function_uses_the_template():
     expected_ids, expected_labels = tokenize_deepseek_v41_chat(tokenizer, item["messages"])
     assert tokenized["input_ids"] == expected_ids and tokenized["labels"] == expected_labels
     assert tokenized["num_tokens"] == len(expected_ids)
+    item["thinking_mode"] = "chat"
+    expected_ids, expected_labels = tokenize_deepseek_v41_chat(tokenizer, item["messages"], thinking_mode="chat")
     truncated = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=5).build(tokenizer)(item)
     assert truncated["input_ids"] == expected_ids[:5] and truncated["labels"] == expected_labels[:5]
 

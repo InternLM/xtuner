@@ -7,6 +7,10 @@ checkpoint directory); the one with the processor of the AutoModel recipes also 
 ``XTUNER_TEST_AUTOMODEL_DIR``.
 
 TestCachePath:
+    test_cache_key_includes_media_root  切换图片根目录后重建长度缓存，复用字节偏移
+    test_assistant_image_cutoff  助手图像各处截断均回退到前一条完整回复
+    test_image_source_validation  校验内外层尺寸、空地址和原始占位符
+    test_image_errors_hide_source  图片错误不包含签名或内嵌载荷
     test_supplied_sizes_skip_image_io  预填尺寸时不打开图片
     test_missing_size_reads_only_header  本地和内嵌图片只读文件头，计数与训练一致且每实例只告警一次
     test_mixed_sizes_in_dataset  数据集缓存保留混合尺寸样本，并按路径顺序验证已填尺寸
@@ -355,6 +359,106 @@ class TestCachePath:
         assert cached["num_tokens"] == runtime["num_tokens"] == len(runtime["input_ids"]) > 0
         assert cached["num_img_tokens"] == runtime["num_img_tokens"] == [27]
         assert runtime["image_grid_thw"].tolist() == [[1, 3, 9]]
+
+    @pytest.mark.parametrize("tag", [None, "fixed"])
+    def test_cache_key_includes_media_root(self, tokenizer, model_path, tmp_path, monkeypatch, tag):
+        # 同一份标注在 A 缺图，在 B 有图，两次切换均不能复用另一个根目录的过滤结果。
+        monkeypatch.setenv("XTUNER_TOKENIZE_WORKERS", "1")
+        empty, valid = tmp_path / "empty", tmp_path / "valid"
+        empty.mkdir()
+        valid.mkdir()
+        Image.new("RGB", (84, 42)).save(valid / "a.png")
+        annotation = tmp_path / "images.jsonl"
+        row = _item(blocks_before=[{"type": "image_url", "image_url": "a.png"}])
+        annotation.write_text(json.dumps(_item()) + "\n" + json.dumps(row) + "\n")
+        cache = tmp_path / "cache"
+        fn = build(tokenizer, model_path, min_pixels=1)
+
+        def dataset(root):
+            return VLMJsonlDataset(
+                anno_path=annotation,
+                tokenize_fn=fn,
+                media_root=str(root),
+                cache_dir=cache,
+                cache_tag=tag,
+                enable_mmap_shared=True,
+            )
+
+        monkeypatch.chdir(empty)
+        assert len(dataset("")) == 1
+        loaded = dataset(valid)
+        assert len(loaded) == 2 and loaded.num_tokens[1] == loaded[1]["num_tokens"]
+        assert loaded[1]["num_img_tokens"] == [18]
+        assert len(dataset(empty)) == 1
+        assert len(list(cache.glob("*/offsets.npy"))) == 1
+        assert len(list(cache.glob("*/*/jsonl_meta"))) == 2
+
+    def test_assistant_image_cutoff(self, tokenizer, model_path, tmp_path):
+        # 图前、图内、图后和 EOS 前的上限都必须连同本轮文本和图像一起回退。
+        Image.new("RGB", (42, 42)).save(tmp_path / "a.png")
+        Image.new("RGB", (84, 42)).save(tmp_path / "b.png")
+        first = _item([(42, 42, "a.png")])["messages"]
+        second = [_text("Sure"), _image_block("b.png", (84, 42)), _text("world !")]
+        row = {
+            "messages": [*first, {"role": "user", "content": "Hello"}, {"role": "assistant", "content": second}],
+            "drop_thinking": False,
+        }
+        fn = build(tokenizer, model_path, min_pixels=1)
+        prefix = fn({**row, "messages": first}, media_root=str(tmp_path))
+        full = fn(row, media_root=str(tmp_path))
+        types = full["mm_token_type_ids"][0].tolist()
+        start = types.index(IMAGE_START, prefix["num_tokens"])
+        end = types.index(IMAGE_END, start) + 1
+        for limit in (start, start + 1, end, full["num_tokens"] - 1):
+            limited = build(tokenizer, model_path, min_pixels=1, max_length=limit)
+            result = limited(row, media_root=str(tmp_path))
+            for key in ("input_ids", "labels", "num_tokens", "num_imgs", "num_img_tokens"):
+                assert result[key] == prefix[key]
+            for key in ("mm_token_type_ids", "pixel_values", "image_grid_thw"):
+                assert torch.equal(result[key], prefix[key])
+            limited.set_state("cache")
+            cached = limited(row)
+            assert cached["num_tokens"] == prefix["num_tokens"] and cached["num_img_tokens"] == [9]
+
+    def test_image_source_validation(self, tokenizer, model_path):
+        # 内层空尺寸保留外层有效值，错误的地址、尺寸冲突及被覆盖的占位符必须拒绝。
+        fn = build(tokenizer, model_path, min_pixels=1)
+        fn.set_state("cache")
+        source = {"url": "https://host/a.png", "image_wh": None}
+        block = {"type": "image_url", "image_url": source, "image_wh": [[84, 42]]}
+        row = _item(blocks_before=[block])
+        assert fn(row)["num_img_tokens"] == [18]
+        source["image_wh"] = [42, 42]
+        assert _discarded(fn(row))
+        source["image_wh"] = None
+        for url in (None, "", "  "):
+            source["url"] = url
+            assert _discarded(fn(row))
+        row["messages"][0] = {"role": "user", "content": IMAGE_PLACEHOLDER, "content_blocks": [_text("clean")]}
+        assert _discarded(fn(row))
+
+    def test_image_errors_hide_source(self, tokenizer, model_path, tmp_path):
+        # 远程缺尺寸警告与内嵌图尺寸不符异常均不得泄露原始图片数据。
+        fn = build(tokenizer, model_path)
+        fn.set_state("cache")
+        warnings = []
+        logger = get_logger()
+        sink = logger.add(warnings.append, level="WARNING")
+        try:
+            assert _discarded(
+                fn(_item(blocks_before=[{"type": "image_url", "image_url": "https://host/a?sig=SECRET"}]))
+            )
+        finally:
+            logger.remove(sink)
+        assert "require image_wh" in "".join(warnings) and "SECRET" not in "".join(warnings)
+        path = tmp_path / "a.png"
+        Image.new("RGB", (42, 42)).save(path)
+        payload = base64.b64encode(path.read_bytes()).decode()
+        fn.set_state("runtime")
+        block = {"type": "image", "data": payload, "image_wh": [84, 42]}
+        with pytest.raises(RuntimeError, match="does not match") as error:
+            fn(_item(blocks_before=[block]))
+        assert payload not in str(error.value)
 
     def test_mixed_sizes_in_dataset(self, tokenizer, model_path, tmp_path, monkeypatch):
         # 前后两张缺尺寸时，中间一张仍按自己的尺寸校验，JSONL 缓存与训练复用相同的 media_root。

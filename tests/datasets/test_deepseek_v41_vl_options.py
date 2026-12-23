@@ -7,6 +7,8 @@ TestImageBudget:
     test_cache_keys  改变图像预算后重新计算样本长度
 TestReasoningEffort:
     test_none_is_chat  数据显式关闭思考时在图文与纯文两条路径均按普通对话处理
+    test_cutoff_uses_effective_mode  缺省与显式思考模式只保留完整回复
+    test_consecutive_assistant_cutoff  仅带 EOS 的前一段构成独立回复
     test_none_rejects_thinking  拒绝互相冲突的思考标记和内容
     test_reject_jinja_aliases  样本解析、图文缓存和训练均拒绝 Jinja 专属别名
     test_reject_message_thinking  拒绝消息中的非空 thinking 别名并提示标准字段
@@ -26,6 +28,7 @@ TestOfficial1214Parity:
     test_released_literal_ids  默认文本和图文路径逐 ID 对齐官方编码器
     test_grounding_tokens_preserved_only_in_assistant  八类视觉定位符仅在 assistant 侧保留单 token ID
     test_drop_thinking_without_tools_and_dropped_turn_masking  纯 tool_result 不开新轮且历史去思考轮不计 loss
+    test_header_transitions  转场紧跟用户或任务，提醒和首条系统消息不补助手头
     test_terminal_idless_parallel_calls_and_consecutive_users  支持末尾无 id 并行调用与无工具连续 user 合并
     test_protocol_fields_mask_response_format_and_tasks  支持 mask=0、response_format、task 令牌与空思考串
     test_official_image_block_formats  兼容官方字符串 image_url、扁平 image、Anthropic source 与 raw base64
@@ -45,9 +48,17 @@ from tokenizers.normalizers import Lowercase
 
 from transformers import AutoTokenizer
 from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import EOS, IMAGE_PLACEHOLDER, TEXT, THINK_END, THINK_START
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
+    BOS,
+    EOS,
+    IMAGE_PLACEHOLDER,
+    TEXT,
+    THINK_END,
+    THINK_START,
+    USER,
+    DeepseekV41ChatMessages,
+)
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_vl_tokenize_fn import DeepseekV41VLTokenizeFnConfig
-from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunction, OpenaiTokenizeFunctionConfig
 from xtuner.v1.utils import IGNORE_INDEX
 
 
@@ -160,8 +171,42 @@ class TestReasoningEffort:
         assert actual["labels"] == chat["labels"]
         assert sum(x != IGNORE_INDEX for x in actual["labels"]) == 2
         if not with_image:
-            text = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tiny_tokenizer())(item)
+            text = DeepseekV41ChatMessages.from_sample(item["messages"], item).tokenize(fn.tokenizer)
             assert text["input_ids"] == actual["input_ids"] and text["labels"] == actual["labels"]
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {},
+            {"thinking_mode": None},
+            {"thinking_mode": "thinking"},
+            {"reasoning_effort": "none"},
+            {"thinking_mode": "chat"},
+        ],
+    )
+    def test_cutoff_uses_effective_mode(self, build, options):
+        # 缺少最后一个 EOS 时，只有显式关闭思考的普通对话允许硬截断。
+        row = {
+            **options,
+            "messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Sure world"}],
+        }
+        full = build()(row)
+        length = full["num_tokens"]
+        assert build(max_length=length)(row)["labels"] == full["labels"]
+        end = length - 1 if options.get("thinking_mode") == "chat" or options.get("reasoning_effort") == "none" else 0
+        fn = build(max_length=length - 1)
+        assert fn(row)["labels"] == full["labels"][:end]
+        fn.set_state("cache")
+        assert fn(row)["num_tokens"] == end
+
+    @pytest.mark.parametrize("wo_eos", [False, True])
+    def test_consecutive_assistant_cutoff(self, build, wo_eos):
+        # 连续助手回复按真实终点截断，无 EOS 的续写与下一段合成一条回复。
+        first = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world", "wo_eos": wo_eos}]
+        row = {"messages": [*first, {"role": "assistant", "content": "Sure !"}]}
+        full = build()(row)
+        expected = [] if wo_eos else build()({"messages": first})["labels"]
+        assert build(max_length=full["num_tokens"] - 1)(row)["labels"] == expected
 
     @pytest.mark.parametrize("conflict", ["thinking_mode", "reasoning_content"])
     def test_none_rejects_thinking(self, build, conflict):
@@ -175,7 +220,7 @@ class TestReasoningEffort:
         fn.set_state("cache")
         assert fn(item)["num_tokens"] == 0
         fn.set_state("runtime")
-        with pytest.raises(ValueError, match="reasoning_effort"):
+        with pytest.raises(RuntimeError, match="reasoning_effort"):
             fn(item)
 
     @pytest.mark.parametrize(
@@ -192,8 +237,6 @@ class TestReasoningEffort:
     )
     def test_reject_jinja_aliases(self, build, key, value):
         # 顶层别名不得静默生效或被忽略，缓存跳过该样本，直接读取时提示标准字段。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]
         item = {key: value, "messages": messages}
         field = "reasoning_effort" if key == "reasoning_effort" else "thinking_mode"
@@ -203,14 +246,12 @@ class TestReasoningEffort:
         fn.set_state("cache")
         assert fn(item)["num_tokens"] == 0
         fn.set_state("runtime")
-        with pytest.raises(ValueError, match=field):
+        with pytest.raises(RuntimeError, match=field):
             fn(item)
 
     @pytest.mark.parametrize("value", ["thanks", "", False])
     def test_reject_message_thinking(self, build, value):
         # 消息中的 thinking 即使是空串或 False 也应报错，缓存阶段跳过该样本。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world", "thinking": value}]
         item = {"messages": messages}
         with pytest.raises(ValueError, match="thinking.*reasoning_content"):
@@ -219,13 +260,11 @@ class TestReasoningEffort:
         fn.set_state("cache")
         assert fn(item)["num_tokens"] == 0
         fn.set_state("runtime")
-        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+        with pytest.raises(RuntimeError, match="thinking.*reasoning_content"):
             fn(item)
 
     def test_nullable_thinking_options(self, build):
         # 顶层和消息中的 None 空列均不影响标准推理内容的编码和监督。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         user = {"role": "user", "content": "Hello"}
         assistant = {"role": "assistant", "content": "world", "reasoning_content": "thanks"}
         messages = [user, {**assistant, "thinking": None}]
@@ -346,39 +385,32 @@ class TestLiteralControls:
             {"role": "user", "content": "next"},
         ]
         messages[index][field] = "before" + IMAGE_PLACEHOLDER + "after"
-        fn = OpenaiTokenizeFunction(tiny_tokenizer(), "deepseek-v4.1", literal_special_tokens=literal)
         with pytest.raises(ValueError, match="image placeholder"):
-            fn(messages)
+            DeepseekV41ChatMessages(messages=messages).tokenize(tiny_tokenizer(), literal_special_tokens=literal)
 
     def test_literal_hash(self, build):
-        # 文本与图文缓存键都使用实际生效的字面编码开关。
+        # 缓存键使用实际生效的字面编码开关。
         assert (
             build().hash() == build(literal_special_tokens=True).hash() != build(literal_special_tokens=False).hash()
         )
-        tokenizer = tiny_tokenizer()
 
-        def text_hash(**options):
-            return OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", **options).build(tokenizer).hash()
-
-        assert text_hash() == text_hash(literal_special_tokens=True) != text_hash(literal_special_tokens=False)
-
-    def test_added_tokens_refresh_literal_encoding(self):
+    def test_added_tokens_refresh_literal_encoding(self, build):
         # 先填充缓存，再用大小写归一化区分扩词前后的后端快照。
-        tokenizer = tiny_tokenizer()
-        fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")
-        fn([{"role": "user", "content": THINK_START}])
+        fn = build()
+        tokenizer = fn.tokenizer
+        fn({"messages": [{"role": "user", "content": THINK_START}]})
         tokenizer.backend_tokenizer.normalizer = Lowercase()
         tokenizer.add_tokens(["<new>"])
-        ids = fn([{"role": "user", "content": "WORLD <new>"}])["input_ids"]
+        ids = fn({"messages": [{"role": "user", "content": "WORLD <new>"}]})["input_ids"]
         assert tokenizer.convert_tokens_to_ids("world") in ids
         assert tokenizer.convert_tokens_to_ids("<new>") not in ids
 
     @pytest.mark.parametrize("text", ["中文é👩‍💻" + THINK_START + "🌍", "", THINK_START + THINK_END + EOS])
-    def test_literal_boundaries(self, text):
+    def test_literal_boundaries(self, text, build):
         # 用户与助手的字面控制符均不进入控制序列，空回答仍监督思考结束符和 EOS。
-        tokenizer = tiny_tokenizer()
-        fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")
-        out = fn([{"role": "user", "content": text}, {"role": "assistant", "content": text}])
+        fn = build()
+        tokenizer = fn.tokenizer
+        out = fn({"messages": [{"role": "user", "content": text}, {"role": "assistant", "content": text}]})
         controls = tokenizer.convert_tokens_to_ids([THINK_START, THINK_END, EOS])
         assert [i for i in out["input_ids"] if i in controls] == controls
         labels = [i for i in out["labels"] if i != IGNORE_INDEX]
@@ -425,8 +457,6 @@ class TestOfficial1214Parity:
 
     def test_none_thinking_mode_defaults_to_thinking(self):
         # 未提供推理文本和预算时，显式 None 也应开启思考并监督 </think>。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         tokenizer = tiny_tokenizer()
         messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]
         chat = DeepseekV41ChatMessages(messages=messages, thinking_mode=None)
@@ -452,7 +482,7 @@ class TestOfficial1214Parity:
         ]
         prompt = encoder["encode_messages"](messages, thinking_mode="thinking")
         expected = encoder["tokenize_prompt"](prompt, tokenizer)
-        assert OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(messages)["input_ids"] == expected
+        assert DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer)["input_ids"] == expected
         vl = DeepseekV41VLTokenizeFnConfig(model_path=location).build(tokenizer)
         assert vl({"messages": messages})["input_ids"] == expected
 
@@ -477,7 +507,7 @@ class TestOfficial1214Parity:
             ],
         }
         vl_out = vl_fn(item)
-        text_out = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(item)
+        text_out = DeepseekV41ChatMessages.from_sample(item["messages"], item).tokenize(tokenizer)
         ids = tokenizer.convert_tokens_to_ids(grounding)
         for field in ("input_ids", "labels"):
             assert vl_out[field] == text_out[field]
@@ -486,8 +516,6 @@ class TestOfficial1214Parity:
 
     def test_drop_thinking_without_tools_and_dropped_turn_masking(self):
         # 纯 tool_result 合并消息不开启新轮次；被剥离思考的历史轮不参与 loss，避免训推前缀冲突。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         tokenizer = tiny_tokenizer()
         item = {
             "thinking_mode": "thinking",
@@ -508,14 +536,36 @@ class TestOfficial1214Parity:
         }
         prompt = DeepseekV41ChatMessages.from_sample(item["messages"], item).get_prompt()
         assert "asking" not in prompt and "<think>好的</think>" in prompt and "<think>for</think>" in prompt
-        out = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")(item)
+        out = DeepseekV41ChatMessages.from_sample(item["messages"], item).tokenize(tokenizer)
         supervised = tokenizer.decode([t for t in out["labels"] if t != IGNORE_INDEX], skip_special_tokens=False)
         assert "world" not in supervised and "好的" in supervised and "Sure" in supervised
 
+    def test_header_transitions(self):
+        # 转场属于前一条消息，合并时保留首条 user 的任务元数据。
+        user = {"role": "user", "content": "Hello"}
+        query = {**user, "task": "query"}
+        reminder = {"role": "latest_reminder", "content": "remember!"}
+        answer = {"role": "assistant", "content": "Sure"}
+        tokenizer = tiny_tokenizer()
+        tokenizer.add_tokens(["<｜query｜>", "<｜latest_reminder｜>"])
+        for prefix, expected in (
+            ([user, query], f"{USER}Hello\n\nHello<｜Assistant｜></think>"),
+            ([user, reminder], f"{USER}Hello<｜Assistant｜></think><｜latest_reminder｜>remember!"),
+            ([query, reminder], f"{USER}Hello<｜query｜><｜latest_reminder｜>remember!"),
+            ([{"role": "system", "content": "Hello!"}], "<｜System｜>Hello!"),
+        ):
+            chat = DeepseekV41ChatMessages(messages=[*prefix, answer], thinking_mode="chat")
+            prompt = f"{BOS}{expected}Sure{EOS}"
+            assert chat.get_prompt() == prompt
+            if prefix[-1] == reminder:
+                inference = DeepseekV41ChatMessages(messages=prefix, thinking_mode="chat")
+                assert inference.get_prompt(add_generation_prompt=True) == f"{BOS}{expected}"
+            out = chat.tokenize(tokenizer)
+            assert out["input_ids"] == tokenizer.encode(prompt, add_special_tokens=False)
+            assert [i for i in out["labels"] if i != IGNORE_INDEX] == tokenizer.convert_tokens_to_ids(["Sure", EOS])
+
     def test_terminal_idless_parallel_calls_and_consecutive_users(self):
         # 支持末尾无 id 的并行 DSML 调用与无工具场景下连续 user 合并。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         parallel = {
             "thinking_mode": "chat",
             "messages": [
@@ -536,13 +586,11 @@ class TestOfficial1214Parity:
 
     def test_protocol_fields_mask_response_format_and_tasks(self):
         # 支持 mask=0、response_format、action/query 等 task 令牌、空 reasoning_content=""，并拒绝非 user 的 task。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
-
         tokenizer = tiny_tokenizer()
         tokenizer.add_tokens(["<｜action｜>", "<｜query｜>"])
-        fn = OpenaiTokenizeFunction(tokenizer, "deepseek-v4.1")
 
         proto = {
+            "drop_thinking": False,
             "messages": [
                 {"role": "system", "content": "sys", "response_format": {"type": "object"}},
                 {"role": "user", "content": "Hello"},
@@ -553,7 +601,7 @@ class TestOfficial1214Parity:
         }
         prompt = DeepseekV41ChatMessages.from_sample(proto["messages"], proto).get_prompt()
         assert "## Response Format:" in prompt and "<｜action｜>" in prompt and "Reasoning Effort:" in prompt
-        out = fn(proto)
+        out = DeepseekV41ChatMessages.from_sample(proto["messages"], proto).tokenize(tokenizer)
         supervised = tokenizer.decode([t for t in out["labels"] if t != IGNORE_INDEX], skip_special_tokens=False)
         assert "thanks" not in supervised and "Sure" in supervised
 
@@ -662,8 +710,6 @@ class TestOfficial1214Parity:
 
     def test_literal_isolation_padding_truncation_reused_prompt_and_missing_control(self):
         # 对齐官方 test_encoding.py：忽略后端 padding/truncation 且不改调用方配置、旧 prompt 作字面输入、缺失控制符显式报错。
-        from xtuner.v1.data_proto.messages.deepseek_v41_chat import BOS, USER, DeepseekV41ChatMessages
-
         base_tok = tiny_tokenizer()
         configured = tiny_tokenizer()
         configured.backend_tokenizer.enable_padding(length=16, pad_id=2)
@@ -676,8 +722,9 @@ class TestOfficial1214Parity:
                 {"role": "assistant", "reasoning_content": "好的", "content": "Sure"},
             ],
         }
-        expected = OpenaiTokenizeFunction(base_tok, "deepseek-v4.1", literal_special_tokens=True)(sample)
-        actual = OpenaiTokenizeFunction(configured, "deepseek-v4.1", literal_special_tokens=True)(sample)
+        chat = DeepseekV41ChatMessages.from_sample(sample["messages"], sample)
+        expected = chat.tokenize(base_tok)
+        actual = chat.tokenize(configured)
         assert actual["input_ids"] == expected["input_ids"]
         assert actual["labels"] == expected["labels"]
         assert configured.backend_tokenizer.padding is not None
@@ -700,17 +747,15 @@ class TestOfficial1214Parity:
                 {"role": "assistant", "content": "world"},
             ],
         }
-        reused_out = OpenaiTokenizeFunction(base_tok, "deepseek-v4.1", literal_special_tokens=True)(reused)
+        reused_out = DeepseekV41ChatMessages.from_sample(reused["messages"], reused).tokenize(base_tok)
         assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(BOS)) == 1
         assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(USER)) == 2
 
         # Missing control token in tokenizer raises ValueError instead of silently writing None.
         with pytest.raises(ValueError, match="control token"):
-            OpenaiTokenizeFunction(base_tok, "deepseek-v4.1")(
-                {
-                    "messages": [
-                        {"role": "user", "content": "Hello", "task": "action"},
-                        {"role": "assistant", "content": "Sure"},
-                    ]
-                }
-            )
+            DeepseekV41ChatMessages(
+                messages=[
+                    {"role": "user", "content": "Hello", "task": "action"},
+                    {"role": "assistant", "content": "Sure"},
+                ]
+            ).tokenize(base_tok)

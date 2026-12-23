@@ -27,7 +27,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     check_special_tokens,
     image_span,
 )
-from xtuner.v1.data_proto.messages.deepseek_v41_tools import iter_content_parts, merge_tool_results
+from xtuner.v1.data_proto.messages.deepseek_v41_tools import iter_content_parts
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.utils import get_logger
 
@@ -36,7 +36,6 @@ from .base_mllm_tokenize_fn import (
     BaseMLLMTokenizeFnConfig,
     BaseMLLMTokenizeFunction,
     OSSLoaderConfig,
-    collect_image_video_paths_and_extra,
     get_image_path,
     load_image,
 )
@@ -51,31 +50,36 @@ _IMAGE_TYPES = ("image", "image_url")
 _VIDEO_TYPES = ("video", "video_url")
 
 
-def _normalize_image_block(block: Mapping) -> dict:
-    """Normalize official DeepSeek-V4.1 image blocks, preserving optional size metadata."""
-    extra = {"image_wh": block["image_wh"]} if "image_wh" in block else {}
-    if block.get("type") == "image_url":
-        image_url = block.get("image_url")
-        if isinstance(image_url, str):
-            return {"type": "image_url", "image_url": {"url": image_url, **extra}}
-        if isinstance(image_url, Mapping):
-            return {"type": "image_url", "image_url": {**extra, **image_url}}
-        raise ValueError("Image block does not contain a valid image_url")
-    inner = block.get("image")
-    if isinstance(inner, Mapping) and inner.get("url"):
-        return {"type": "image", "image": {**extra, **inner}}
-    if isinstance(block.get("url"), str) and block["url"]:
-        return {"type": "image_url", "image_url": {"url": block["url"], **extra}}
-    if isinstance(block.get("data"), str) and block["data"]:
-        return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{block['data']}", **extra}}
-    source = block.get("source")
+def _image_size(value) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, (list, tuple)) or len(value) != 2 or not all(type(n) is int and n > 0 for n in value):
+        raise ValueError("image_wh must be [width, height] in positive whole pixels")
+    return list(value)
+
+
+def _image_source(block: Mapping) -> tuple[str, list[int] | None]:
+    """Extract the source and optional size without losing outer metadata."""
+    if block["type"] == "image_url":
+        source = block.get("image_url")
+    else:
+        source = block.get("image") or (block if "url" in block or "data" in block else block.get("source"))
+    outer = _image_size(block.get("image_wh"))
     if isinstance(source, Mapping):
-        if isinstance(source.get("url"), str) and source["url"]:
-            return {"type": "image_url", "image_url": {"url": source["url"], **extra}}
-        if isinstance(source.get("data"), str) and source["data"]:
-            media_type = source.get("media_type") or "image/png"
-            return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{source['data']}", **extra}}
-    raise ValueError("Image block does not contain a valid source")
+        inner = _image_size(source.get("image_wh")) if source is not block else None
+        if inner and outer and inner != outer:
+            raise ValueError("Conflicting image_wh values")
+        outer = inner or outer
+        url = source.get("url")
+        if "url" not in source and isinstance(data := source.get("data"), str) and data.strip():
+            url = f"data:{source.get('media_type') or 'image/png'};base64,{data}"
+    else:
+        url = source
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Image block does not contain a valid URL or data")
+    return url, outer
 
 
 class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
@@ -166,7 +170,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
             f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
-            f"deepseek_v41_chat_v8"
+            f"deepseek_v41_chat_v9"
         )
         super().__init__(
             tokenizer,
@@ -182,31 +186,33 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             trim_memory_interval=trim_memory_interval,
         )
 
+    def __call__(self, item: dict, media_root: str = "", **kwargs) -> DeepseekV41VLDataItem | CacheItem:
+        # 解析后的消息和媒体根目录仅在本次采集与编码之间共享。
+        return super().__call__({**item, "_media_root": media_root}, media_root=media_root, **kwargs)
+
     # ---- images ----
 
     def calc_num_tokens_multi_modal_get_item(self, data_item: dict) -> CacheItem:
         grids = []
         for image_file, size in zip(self._image_path, self._image_wh_list, strict=True):
-            width, height = size or self._read_image_size(image_file)
+            width, height = size or self._read_image_size(image_file, data_item["_media_root"])
             grids.append(plan_image_grid(width, height, self.sizing))
         input_ids, _, _, kept = self._tokenize(data_item, grids)
         # A cut that drops every image leaves an item that counts zero image tokens, as a text item does.
         return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]] or [0]}
 
-    def _read_image_size(self, image_file: str) -> tuple[int, int]:
-        if not isinstance(image_file, str):
-            raise RuntimeError("Expected an image path or data URI")
+    def _read_image_size(self, image_file: str, media_root: str) -> tuple[int, int]:
         embedded = is_data_uri(image_file)
-        path = "data URI" if embedded else get_image_path(image_file, self._media_root)
+        path = "data URI" if embedded else get_image_path(image_file, media_root)
         if "://" in path:
-            raise RuntimeError(f"Remote images require image_wh: {path}")
+            raise RuntimeError("Remote images require image_wh")
         try:
             source = BytesIO(decode_image_data_uri(image_file)) if embedded else path
             with Image.open(source) as image:
                 # 与运行时一致，直接使用 Pillow 的宽高，不额外按 EXIF 旋转。
                 size = image.size
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-            raise RuntimeError(f"Missing image_wh and cannot read image header: {path}") from exc
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            raise RuntimeError("Missing image_wh and cannot read image header") from None
         if not self._warned_missing_image_wh:
             logger.warning(
                 f"{self.data_name}: reading image headers for missing image_wh. Supply [width, height] to avoid cache I/O."
@@ -217,13 +223,26 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> DeepseekV41VLDataItem:
         patches_list: list[torch.Tensor] = []
         grids: list[ImageGrid] = []
-        for image_file, size in zip(self._image_path, self._image_wh_list, strict=True):
+        for index, (image_file, size) in enumerate(zip(self._image_path, self._image_wh_list, strict=True)):
             # One image at a time: the decoded image is dropped before the next one is read.
-            image = self._load_image(image_file, media_root)
+            try:
+                image = self._load_image(image_file, media_root)
+            except Exception as exc:
+                if (
+                    not is_data_uri(image_file)
+                    and "://" not in image_file
+                    and "://" not in media_root
+                    and "?" not in image_file
+                ):
+                    raise
+                # 加载器异常可能带签名 URL 或内嵌载荷，只记录样本和图片序号。
+                raise RuntimeError(
+                    f"Cannot load image {index} of {self.data_name}, data_id: {data_item.get('id', '')} ({type(exc).__name__})"
+                ) from None
             if size and [image.width, image.height] != list(size):
                 raise RuntimeError(
                     f"image_wh {size} does not match the {image.width} x {image.height} "
-                    f"image {image_file}; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
+                    f"image {index}; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
                 )
             patches, grid = preprocess_image(image, self.sizing)
             del image
@@ -265,10 +284,15 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     # ---- shared by the cache and the runtime paths ----
 
     def _collect_media(self, item: dict) -> tuple[list[str], list[str], dict]:
-        # Collect images after ordering the results of parallel calls. An image returned by a tool
-        # must occupy the same slot in the patch sequence and the rendered conversation.
-        images = []
-        for message in merge_tool_results(item["messages"]):
+        messages = item["messages"]
+        if not all(isinstance(message, Mapping) for message in messages):
+            raise TypeError("Expected a list of messages")
+        if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
+            messages = [{"role": "system", "content": self.system_message}, *messages]
+        chat = DeepseekV41ChatMessages.from_sample(messages, item)
+        item["_chat"] = chat
+        paths, sizes = [], []
+        for message in chat.ordered_messages:
             for block in iter_content_parts(message):
                 if not isinstance(block, Mapping):
                     continue
@@ -279,8 +303,10 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                         f"data_id: {item.get('id', '')}"
                     )
                 if kind in _IMAGE_TYPES:
-                    images.append(_normalize_image_block(block))
-        return collect_image_video_paths_and_extra([{"role": "user", "content": images}], allow_missing_image_wh=True)
+                    url, size = _image_source(block)
+                    paths.append(url)
+                    sizes.append(size)
+        return paths, [], {"image_wh": sizes, "video_wh": [], "video_extra_info": []}
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
         if is_data_uri(image_file):
@@ -294,10 +320,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
 
     def _tokenize(self, data_item: dict, grids: Sequence[ImageGrid]) -> Tuple[list[int], list[int], list[int], int]:
         spans = [image_span(grid.n_llm_h, grid.n_llm_w, self.image_token_id) for grid in grids]
-        messages = list(data_item["messages"])
-        if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
-            messages = [{"role": "system", "content": self.system_message}, *messages]
-        chat = DeepseekV41ChatMessages.from_sample(messages, data_item)
+        chat: DeepseekV41ChatMessages = data_item["_chat"]
         tokenized = chat.tokenize_with_images(
             self.tokenizer, self.chat_template, image_spans=spans, literal_special_tokens=self.literal_special_tokens
         )

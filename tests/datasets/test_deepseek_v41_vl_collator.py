@@ -1,6 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 VL collator: image patches and token types through packing,
-padding and the split for sequence parallelism."""
+padding and the split for sequence parallelism.
+
+TestDeepseekV41VlSftCollator:
+    test_image_end_exposed_by_budget  裁剪或丢弃尾项后避免切掉图像结束符
+    test_visual_types_match_ids  移位后的图像位置须与类型一致
+"""
 
 from functools import partial
 from unittest.mock import Mock
@@ -58,6 +63,8 @@ def _collate(instances, pack_max_length=32, **kwargs):
 
 
 class TestDeepseekV41VlSftCollator:
+    """图文混排、预算裁剪与移位后的视觉位置对齐。"""
+
     def test_a_pack_with_an_image_carries_its_patches_and_types(self):
         # A 6 x 9 patch grid is a 2 x 3 token grid: a span of 2 * (3 + 1) + 2 = 10 tokens.
         item = _item([(6, 9)])
@@ -168,6 +175,25 @@ class TestDeepseekV41VlSftCollator:
         item = _item([(6, 9)])
         with pytest.raises(AssertionError, match="after pack truncation"):
             _collate([[item]], pack_max_length=8)
+
+    @pytest.mark.parametrize("drop_last", [False, True])
+    def test_image_end_exposed_by_budget(self, drop_last):
+        # 单条截到第 12 位或丢弃末尾文本后，移位不能留下缺少结束符的图像。
+        pack = [_item([(6, 9)], tail=0), _item()] if drop_last else [_item([(6, 9)])]
+        result = _collate([pack], pack_max_length=12)
+        ctx = result["seq_ctx"]
+        assert ctx.image_grid_thw is None and ctx.pixel_values is None
+        assert not (ctx.input_ids == IMAGE_TOKEN_ID).any() and not ctx.mm_token_type_ids.any()
+        assert (result["shifted_labels"] == IGNORE_INDEX).all()
+        intact = _collate([pack], pack_max_length=13 if not drop_last else 14)["seq_ctx"]
+        assert (intact.input_ids == IMAGE_TOKEN_ID).sum() == intact.mm_token_type_ids.count_nonzero() == 10
+
+    def test_visual_types_match_ids(self):
+        # 图像 ID 数量正确但类型缺位时必须暴露不一致。
+        item = _item([(6, 9)])
+        item["mm_token_type_ids"][0, 3] = 0
+        with pytest.raises(AssertionError, match="after pack truncation"):
+            _collate([[item]])
 
     def test_the_collator_is_reachable_by_name(self):
         config = DataloaderConfig(
