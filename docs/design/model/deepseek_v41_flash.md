@@ -47,7 +47,7 @@ are out of scope.
 | Need | Existing on `main` | How it is used |
 | --- | --- | --- |
 | Cross-layer state | `MoE._decoder_stack` / `_call_decoder_layer(previous_layer_results=)` | `csa2_state` goes into every layer as a keyword argument and comes back in the layer output |
-| Custom layer | `MoEDecoderLayer._pre_moe_forward` / `_post_moe_forward` / `_build_output` | only these three are overridden; routing, dispatch and the expert merge are inherited |
+| Custom layer | `MoEDecoderLayer._routed_experts` / `_shared_experts_forward` | the layer's `forward` is written out site by site; routing, dispatch and the expert merge are inherited |
 | mHC write-back | `module/decoder_layer/mhc.py::hc_post` | reused for both sites |
 | mHC coefficients | `mhc.py::hc_split_sinkhorn` | **not** reused: V4.1 is single-pass and follows a different operation order; `deepseek_v41/hc.py` follows the reference implementation |
 | Router | `module/router/noaux_router.py` | `router_bias_update_speed=0` keeps `e_score_correction_bias` frozen; `"sqrtsoftplus"` was added to the scoring functions |
@@ -1181,12 +1181,14 @@ a rank without an image on an empty patch, so that the ranks run the
 collectives of the vision side in the same order. The ranks all-gather their
 features, padded to the same number of tokens, and cut the real parts out one
 after the other, in the order of the ranks: those are the features of the whole
-row (`_GatherImages`). `SequenceContext` leaves the patches on the CPU; a rank
-moves its run to the GPU inside the tower.
+row (`ops.comm.gather_for_sequence_parallel`, the gather the text backbone
+uses for its stretches too). `SequenceContext` leaves the patches on the CPU;
+a rank moves its run to the GPU inside the tower.
 
 The gradients are those of the whole row. The loss of a rank reads the features
 of every run, so the backward of the gather reduce-scatters their gradient
-with a sum, in float32: a rank gets what the loss of every rank contributed to
+with a sum, in the dtype of the gradient, in which one addend of every sum is
+not zero: a rank gets what the loss of every rank contributed to
 the tokens of its own run. FSDP then averages the gradients of the parameters
 over the ranks as it does for any parameter, and the ranks' backward through
 their own images, summed, is the backward of the whole row through all of them.
