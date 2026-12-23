@@ -230,7 +230,12 @@ class DeepseekV41(MoE):
             MoEModelOutputs: The outputs of :class:`~xtuner.v1.model.moe.moe.MoE`.
         """
         self.images = images
-        return super().forward(seq_ctx, loss_ctx, return_router_logits)
+        try:
+            return super().forward(seq_ctx, loss_ctx, return_router_logits)
+        finally:
+            # A forward that fails before consuming them would otherwise hold the vision side's
+            # graph alive on the model, and hand it to the next row.
+            self.images = None
 
     @override
     @torch.no_grad()
