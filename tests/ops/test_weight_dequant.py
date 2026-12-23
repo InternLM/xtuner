@@ -92,3 +92,18 @@ def test_scales_must_cover_the_blocks_of_the_weight():
         dequantize_released_weight(weight[0], e8m0(torch.zeros(1, dtype=torch.int64)))
     with pytest.raises(TypeError, match="float8_e4m3fn"):
         dequantize_released_weight(torch.zeros(40, 64), e8m0(torch.zeros(2, 2, dtype=torch.int64)))
+
+
+def test_the_scales_live_on_the_weight_s_device_and_in_a_floating_dtype():
+    weight = torch.zeros(4, 64).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="live on"):
+        dequantize_released_weight(weight, e8m0(torch.zeros(1, 2)).to("meta"))
+    with pytest.raises(TypeError, match="floating point"):
+        # The bytes of an integer tensor would be read as a scale's bit pattern.
+        dequantize_released_weight(weight, torch.zeros(1, 2, dtype=torch.uint8))
+
+
+def test_a_weight_without_columns_decodes_to_nothing():
+    weight = torch.zeros(4, 0).to(torch.float8_e4m3fn)
+    decoded = dequantize_released_weight(weight, torch.zeros(1, 0))
+    assert decoded.shape == (4, 0) and decoded.dtype == torch.bfloat16

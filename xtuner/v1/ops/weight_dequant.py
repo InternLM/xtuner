@@ -39,15 +39,24 @@ def dequantize_released_weight(
         torch.Tensor: Decoded matrix of shape ``[rows, columns]`` in ``dtype``.
 
     Raises:
-        TypeError: If ``weight`` is neither packed ``int8`` nor ``float8_e4m3fn``.
-        ValueError: If the tensors are not two-dimensional or the scales do not cover the weight's blocks.
+        TypeError: If ``weight`` is neither packed ``int8`` nor ``float8_e4m3fn``, or ``scale`` is
+            not floating point.
+        ValueError: If the tensors are not two-dimensional, live on different devices, or the scales
+            do not cover the weight's blocks.
     """
     if weight.ndim != 2 or scale.ndim != 2:
         raise ValueError(f"A released weight {tuple(weight.shape)} and its scales {tuple(scale.shape)} must be 2-D")
+    if scale.device != weight.device:
+        raise ValueError(f"The scales live on {scale.device}, the weight on {weight.device}")
+    if not scale.dtype.is_floating_point:
+        # Integer bytes read as a scale would decode the weight by their bit pattern instead.
+        raise TypeError(f"The scales must be floating point, got {scale.dtype}")
     packed = weight.dtype == torch.int8
     if not packed and weight.dtype != torch.float8_e4m3fn:
         raise TypeError(f"Expected a packed int8 FP4 or a float8_e4m3fn weight, got {weight.dtype}")
     columns = weight.shape[1] * (2 if packed else 1)
+    if columns == 0:
+        return torch.empty((weight.shape[0], 0), dtype=dtype, device=weight.device)
     row_block = 1 if packed or rowwise else _SCALE_ROWS
     expected = ((weight.shape[0] + row_block - 1) // row_block, (columns + _SCALE_COLUMNS - 1) // _SCALE_COLUMNS)
     if tuple(scale.shape) != expected:
