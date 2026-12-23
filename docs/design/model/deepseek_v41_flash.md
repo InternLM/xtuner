@@ -1003,39 +1003,41 @@ allocator's account was not located.
 
 ## 8. Commit plan (stacked)
 
-The integration is nine stacked PRs on `main`, #2467 to #2475; each one is
-checked on its own (pydantic check, its tests) before the next:
+The integration is six stacked PRs on `main`, #2467, #2468, #2470, #2472,
+#2474 and #2475; each one is checked on its own (pydantic check, its tests)
+before the next. It was cut into nine at first; the three layers in between
+were folded into the layer above them, and the numbers of the six that
+remain did not change.
 
 1. **Operations and router** (#2467): the cache quantization, the weight
    dequantization, the FP32 clamped SwiGLU with the routing weight and the
-   FP32 unpermute-sum; the attention sink on the `flash_mla_cudnn` backend;
-   `sqrtsoftplus` scoring and the routing weight carried into the experts'
-   activation, with the dispatchers and `_routed_experts`.
+   FP32 unpermute-sum; `sqrtsoftplus` scoring and the routing weight carried
+   into the experts' activation, with the dispatchers and `_routed_experts`.
 2. **Muon** (#2468): non-matrix parameters kept out of Muon, gate and up as
    one matrix, fused projections whole (`get_muon_excluded_params`,
    `moe_gate_up_joint`, `split_fused_projections`); the AdamW step's
    intermediates released early and Newton-Schulz's buffers in place;
    `swap_optimizer_bytes`.
-3. **The CSA² attention modules** (#2469).
-4. **The single-pass mHC and Engram modules** (#2470).
-5. **The text backbone** (#2471): the model; the parity tests against
-   AutoModel and the released weights; the chat template; the SFT example, the
-   single-node example on the first four layers and this note.
-6. **Sequence parallelism** (#2472): local queries with gathered K/V under
-   `SP_SIZE`, the 8-GPU parity test.
-7. **The vision-language data** (#2473): the image blocks of the chat
-   template, the tokenize function and the collator.
-8. **The vision tower and the aligner** (#2474).
-9. **The vision-language model** (#2475): images in the backbone, the
+3. **The attention side** (#2470): the CSA² attention modules with the
+   attention sink on the `flash_mla_cudnn` backend, then the single-pass mHC
+   and Engram modules.
+4. **The text backbone under sequence parallelism** (#2472): the model; the
+   parity tests against AutoModel and the released weights; the chat
+   template; the SFT example, the single-node example on the first four
+   layers and this note; local queries with gathered K/V under `SP_SIZE`,
+   the 8-GPU parity test.
+5. **The vision side** (#2474): the image blocks of the chat template, the
+   tokenize function and the collator; the vision tower and the aligner.
+6. **The vision-language model** (#2475): images in the backbone, the
    documentation and the examples, and the images of a row shared over the
    sequence-parallel ranks (§9).
 
 ## 9. Vision: images in the backbone
 
-Sections 1 to 8 are the text backbone alone. This section is what came after,
-in the last three layers of the stack: the data (7), the vision tower and the
-aligner (8), and the model that reads images, with the documentation and the
-examples (9). Status (2026-12-23): checked on the CPU, in FP32, on small
+Sections 1 to 8 are the text backbone alone. This section is what came
+after, in the last two layers of the stack: the vision side, that is the
+data, the vision tower and the aligner (5), and the model that reads images,
+with the documentation and the examples (6). Status (2026-12-23): checked on the CPU, in FP32, on small
 configurations, against the released `inference` code and against AutoModel,
 and on one node of eight H200: on the small configurations, and on the
 released weights of the first four layers with their vision side, over twenty
