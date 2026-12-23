@@ -32,6 +32,18 @@ def test_a_row_without_ids_takes_its_length_from_the_embeds():
     assert document_offsets(ctx) == (0, 4, 12)
 
 
+def test_a_misaligned_row_of_a_rollout_is_refused_rather_than_rerouted():
+    # The second document starts at token 5, off a boundary of 2: the row would be re-laid-out.
+    ctx = row([5, 8])
+    ctx.rollout_routed_experts = torch.zeros(1)
+    with pytest.raises(NotImplementedError, match="routed experts"):
+        compression_aligned_row(ctx, alignment=2)
+    # A row already on boundaries keeps its context, rollout experts and all.
+    ctx = row([4, 8])
+    ctx.rollout_routed_experts = torch.zeros(1)
+    assert compression_aligned_row(ctx, alignment=2) is None
+
+
 @pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 3), ([6, 2, 8], 5)])
 def test_a_row_whose_documents_start_on_boundaries_is_left_alone(lengths, padding):
     assert compression_aligned_row(row(lengths, padding), alignment=2) is None
