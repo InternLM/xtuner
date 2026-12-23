@@ -133,13 +133,11 @@ class _TowerUnderAShardingParent(BaseModel):
 
 
 def load_on_cpu(model, source, strict: bool = False):
-    """Load a checkpoint into a model on the CPU: the base class profiles accelerator memory while
-    loading and synchronizes the accelerator afterwards; a CPU-only process has neither."""
-    with (
-        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
-        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
-    ):
-        return model.from_hf(source, strict=strict)
+    """Load a checkpoint into a model that lives on the CPU. Nothing is
+    patched: without an accelerator the base class takes its own CPU path,
+    and with one its profiling and its wait for the accelerator run as they
+    are."""
+    return model.from_hf(source, strict=strict)
 
 
 def save_on_cpu(model, target):
