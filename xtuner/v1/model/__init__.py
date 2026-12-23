@@ -5,6 +5,7 @@ from transformers import AutoConfig
 from xtuner.v1.module.router.greedy import GreedyRouterConfig
 
 from .base import DEFAULT_FLOAT8_CFG, BaseModel, TorchCompileOption, TransformerConfig, XTunerBaseModelConfig
+from .compose.deepseek_v41 import DeepseekV41BaseConfig
 from .compose.intern_s1 import InternS1BaseConfig, InternS1Config, InternS1MiniConfig
 from .compose.internvl import (
     InternVL3P5Dense1BConfig,
@@ -108,6 +109,7 @@ __all__ = [
     "Glm52MoEConfig",
     "Glm53TextMoEConfig",
     "DeepseekV41Config",
+    "DeepseekV41BaseConfig",
     "InternS1Config",
     "InternS1MiniConfig",
     "InternS1BaseConfig",
