@@ -224,11 +224,12 @@ class SequenceContext:
 
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
         """This rank's shard of the row as a new context; the context itself is
-        left as it is, apart from the mesh it remembers, so it can be split
-        again."""
+        left as it is, so it can be split again.
+
+        A context without ``input_ids`` is its own shard and remembers the mesh.
+        """
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
-        self.sequence_parallel_mesh = sequence_parallel_mesh
 
         if sequence_parallel_mesh is None:
             assert self._rollout_routed_experts_sp_meta is None, (
@@ -353,6 +354,8 @@ class SequenceContext:
             assert self._rollout_routed_experts_sp_meta is None, (
                 "Pre-sharded rollout_routed_experts requires input_ids in split()"
             )
+            # This context comes back as the shard itself: it is the one that has to remember the mesh.
+            self.sequence_parallel_mesh = sequence_parallel_mesh
             return self
 
     @classmethod
