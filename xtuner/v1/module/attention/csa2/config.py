@@ -141,13 +141,14 @@ class CSA2Config(BaseModel):
                     f"KV and index source layer {layer_idx} must compress the sequence: compress_ratios does "
                     "not cover it, or is 0 there"
                 )
-        # Every compressed layer reads the main KV of a source with its own compression ratio: a
-        # ratio without an earlier source of the same ratio has nothing to read.
+        # Every compressed layer reads the main KV that the source nearest before it published, and
+        # compresses with that source's ratio. A source of the layer's own ratio further back does
+        # not help: the attention would refuse the layer at its first forward.
         for layer_idx, ratio in enumerate(self.compress_ratios):
-            if ratio and not any(
-                source <= layer_idx and self.compress_ratios[source] == ratio
-                for source in set(self.kv_source_layer_ids) | set(self.index_source_layer_ids)
-            ):
+            if not ratio:
+                continue
+            source = max((candidate for candidate in self.kv_source_layer_ids if candidate <= layer_idx), default=None)
+            if source is None or self.compress_ratios[source] != ratio:
                 raise ValueError(
                     f"Compressed layer {layer_idx} (ratio {ratio}) has no source layer of the same ratio at "
                     "or before it"
