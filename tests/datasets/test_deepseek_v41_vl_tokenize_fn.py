@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from PIL import Image
+from pydantic import ValidationError
 from tokenizers import Tokenizer, models
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
@@ -680,3 +681,37 @@ class TestAgainstTheAutoModelRecipes:
             batch["pixel_values"],
             batch["image_grid_hws"].tolist(),
         )
+
+
+class _RecordingOssLoader:
+    """Stands in for the singleton loader: records the call and hands back a small image."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, path, image_type="image", **kwargs):
+        self.calls.append((path, image_type))
+        return Image.new("RGB", (4, 4))
+
+
+class TestS3ImagesAndTheIgnoredKnobs:
+    def test_an_s3_read_goes_through_the_loaders_call(self, tokenizer, model_path):
+        # 走 loader 的 __call__ 而不是直接摸它的 client：慢读的 debug 计时只在 call 里。
+        fn = build(tokenizer, model_path)
+        loader = _RecordingOssLoader()
+        fn.oss_loader = loader
+        image = fn._load_image("s3://bucket/img.png", "")
+        assert loader.calls == [("s3://bucket/img.png", "image")]
+        assert image.size == (4, 4)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [("chat_template", "qwen"), ("add_bos_token", True), ("add_eos_token", False)],
+    )
+    def test_a_knob_the_chat_renderer_ignores_is_refused(self, model_path, field, value):
+        # 基类带着给别的分词器用的三个旋钮；在这里它们不起作用，非默认值当场拒绝，不静默吞掉。
+        with pytest.raises(ValidationError, match="no effect here"):
+            DeepseekV41VLTokenizeFnConfig(model_path=str(model_path), **{field: value})
+
+    def test_the_default_knobs_still_build(self, tokenizer, model_path):
+        build(tokenizer, model_path)
