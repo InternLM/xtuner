@@ -5,19 +5,18 @@ DeepSeek-V4.1."""
 from typing import NamedTuple
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field
 
-from xtuner.v1.module.decoder_layer.mhc import sinkhorn_normalize
+from xtuner.v1.module.decoder_layer.mhc import MHCConfig, sinkhorn_normalize
 from xtuner.v1.ops.fp32_linear import fp32_linear
 
 
-class SinglePassHCConfig(BaseModel):
-    """Single-pass mHC residual streams.
+class SinglePassHCConfig(MHCConfig):
+    """Single-pass mHC residual streams: the fields of :class:`MHCConfig`, with
+    the four streams of the release by default. The arithmetic that reads them
+    is this module's, not the one of GLM-5.3.
 
     Args:
         hc_mult (int): Number of residual streams.
-        hc_eps (float): Stabilizer of the Sinkhorn normalization and of the input-mixing weights.
-        hc_sinkhorn_iters (int): Rounds of Sinkhorn normalization applied to the mixing matrix.
         projection_block_size (int): Row count of every GEMM of the FP32 coefficient projection;
             zero keeps the native row count. A positive size runs every GEMM with that many rows,
             so the projection's forward does not depend on the stretch of the row a GPU holds under
@@ -26,12 +25,7 @@ class SinglePassHCConfig(BaseModel):
             under sequence parallelism are the same with and without it.
     """
 
-    model_config = ConfigDict(extra="forbid")
-
     hc_mult: int = 4
-    hc_eps: float = 1e-6
-    hc_sinkhorn_iters: int = 20
-    projection_block_size: int = Field(default=0, ge=0)
 
 
 class HCMix(NamedTuple):
@@ -45,8 +39,8 @@ class HCMix(NamedTuple):
 def hc_coefficients(
     streams: torch.Tensor,
     fn: torch.Tensor,
-    base: torch.Tensor,
     scale: torch.Tensor,
+    base: torch.Tensor,
     *,
     hc_mult: int,
     norm_eps: float,
@@ -64,8 +58,8 @@ def hc_coefficients(
     Args:
         streams (torch.Tensor): Residual streams of shape ``[batch, sequence, hc_mult, hidden]``.
         fn (torch.Tensor): Projection of shape ``[(2 + hc_mult) * hc_mult, hc_mult * hidden]``.
-        base (torch.Tensor): Affine offsets of shape ``[(2 + hc_mult) * hc_mult]``.
         scale (torch.Tensor): Per-group scales of shape ``[3]``.
+        base (torch.Tensor): Affine offsets of shape ``[(2 + hc_mult) * hc_mult]``.
         hc_mult (int): Number of residual streams.
         norm_eps (float): Epsilon of the RMS rescale of the flattened streams.
         iters (int): Sinkhorn rounds.

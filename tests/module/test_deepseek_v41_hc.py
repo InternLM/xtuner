@@ -30,7 +30,7 @@ def test_coefficients_match_the_projection_then_rms_formula():
     torch.manual_seed(0)
     streams = torch.randn(1, 7, 4, 16)
     fn, base, scale = _params(streams, 4, seed=1)
-    mix = hc_coefficients(streams, fn, base, scale, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6)
+    mix = hc_coefficients(streams, fn, scale, base, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6)
     flat = streams.flatten(2)
     logits = base + (flat @ fn.T) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-20) * torch.cat(
         [scale[0].expand(4), scale[1].expand(4), scale[2].expand(16)]
@@ -121,9 +121,9 @@ def test_blocked_projection_is_the_plain_math():
     torch.manual_seed(0)
     streams = torch.randn(1, 131, 4, 16)  # 131 rows: not a multiple of the block, the last one is padded
     fn, base, scale = _params(streams, 4, seed=1)
-    plain = hc_coefficients(streams, fn, base, scale, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6)
+    plain = hc_coefficients(streams, fn, scale, base, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6)
     blocked = hc_coefficients(
-        streams, fn, base, scale, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6, projection_block_size=64
+        streams, fn, scale, base, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6, projection_block_size=64
     )
     for name in ("pre", "post", "comb"):
         torch.testing.assert_close(getattr(blocked, name), getattr(plain, name), rtol=2e-5, atol=2e-5)
@@ -131,7 +131,7 @@ def test_blocked_projection_is_the_plain_math():
     # stretches: that is what sequence parallelism needs from it.
     middle = streams[:, 40:100]
     stretch = hc_coefficients(
-        middle, fn, base, scale, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6, projection_block_size=64
+        middle, fn, scale, base, hc_mult=4, norm_eps=1e-20, iters=20, eps=1e-6, projection_block_size=64
     )
     torch.testing.assert_close(stretch.pre, blocked.pre[:, 40:100], rtol=0, atol=0)
     torch.testing.assert_close(stretch.comb, blocked.comb[:, 40:100], rtol=0, atol=0)
