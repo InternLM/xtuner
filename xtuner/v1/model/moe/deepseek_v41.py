@@ -849,6 +849,7 @@ class DeepseekV41(MoE):
                 seq_len=sequence,
                 loss_mask=loss_mask,
                 num_anchors=dspark.num_anchors,
+                tokens_per_anchor=dspark.tokens_per_anchor,
                 device=input_ids.device,
                 doc_remaining=doc_remaining if packed else None,
                 generator=dspark.anchor_generator(input_ids.device, global_row_index),
