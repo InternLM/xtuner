@@ -1073,8 +1073,8 @@ image span.
 `mm_token_type_ids` numbers the positions of a span 1 to 4 and text 0. These
 are the reference's numbers (text -1, span 0 to 3) shifted by one: 0 has to
 stay "text", because the field is padded with 0 when packs are concatenated.
-Under sequence parallelism the padding at the end of the last stretch is -1,
-which is no image either: the backbone tests `> 0`.
+Under sequence parallelism the split pads the last stretch with 0 as well:
+the backbone only looks for the markers of an image (`> 0`).
 
 The collator `deepseek_v41_vl_sft_collator` concatenates the patches of a pack
 (`pixel_values`, `[patches, 3, 14, 14]`) and their grids (`image_grid_thw`, rows
