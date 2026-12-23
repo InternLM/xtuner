@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, patch
 import ray
 
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
-from xtuner.v1.rl.rollout.session_forest import TurnNode
+from xtuner.v1.rl.rollout.session_forest import SessionPhase, TurnNode
 from xtuner.v1.rl.rollout.trace_store import (
     RolloutTraceStore,
     _free_ray_refs,
@@ -263,11 +263,27 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
         try:
             ray.get(store.commit_turn.remote("s", _turn(prompt_ids=(1, 2))))
             # attempt 1:长链 P -> a1 -> a2 -> a3,先写入。
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)))
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=1, completion_ids=(4,), logprobs=(0.2,), tool_call_count=1)))
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=2, completion_ids=(5,), logprobs=(0.3,), tool_call_count=1)))
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)
+                )
+            )
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=1, completion_ids=(4,), logprobs=(0.2,), tool_call_count=1)
+                )
+            )
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=2, completion_ids=(5,), logprobs=(0.3,), tool_call_count=1)
+                )
+            )
             # attempt 2:与上次逐字相同的前缀作为新兄弟节点提交,随后超时(只写完 a1)。
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)))
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)
+                )
+            )
 
             trace = ray.get(store.export_partial_training_trace.remote("s"))
 
@@ -354,9 +370,17 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
         store = RolloutTraceStore.remote()
         try:
             ray.get(store.commit_turn.remote("s", _turn(prompt_ids=(1, 2))))
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)))
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=0, completion_ids=(3,), logprobs=(0.1,), tool_call_count=1)
+                )
+            )
             ray.get(store.commit_turn.remote("s", _turn(parent_seq=1, prompt_ids=(4, 5), finish_reason=None)))
-            ray.get(store.commit_turn.remote("s", _turn(parent_seq=2, completion_ids=(6,), logprobs=(0.2,), tool_call_count=0)))
+            ray.get(
+                store.commit_turn.remote(
+                    "s", _turn(parent_seq=2, completion_ids=(6,), logprobs=(0.2,), tool_call_count=0)
+                )
+            )
 
             trace = ray.get(store.export_partial_training_trace.remote("s"))
 
@@ -369,3 +393,34 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
             self.assertEqual(trace["tool_call_count"], 1)
         finally:
             ray.kill(store)
+
+    def test_bounded_lru_tombstone_evicts_oldest(self):
+        # 行为:墓碑表超限时按 LRU 淘汰最旧项;近期访问项延长存活,被淘汰会话可重新建森林
+        store = RolloutTraceStore.__ray_metadata__.modified_class(max_discarded_tombstones=2)
+        store.release_sessions(["s1"], discard=True)
+        store.release_sessions(["s2"], discard=True)
+        self.assertIs(
+            store.prepare_turn("s1", messages=[], tools=None, template_args={}, media_keys=()).rejected_phase,
+            SessionPhase.ABORTED,
+        )
+        store.release_sessions(["s3"], discard=True)
+        self.assertIsNone(
+            store.prepare_turn("s2", messages=[], tools=None, template_args={}, media_keys=()).rejected_phase
+        )
+        self.assertIs(
+            store.prepare_turn("s1", messages=[], tools=None, template_args={}, media_keys=()).rejected_phase,
+            SessionPhase.ABORTED,
+        )
+        self.assertIs(
+            store.prepare_turn("s3", messages=[], tools=None, template_args={}, media_keys=()).rejected_phase,
+            SessionPhase.ABORTED,
+        )
+
+    def test_export_training_trace_rejects_legacy_string_and_none_messages(self):
+        # 行为:P0-b 下线 prompt_text 兼容;传入字符串或 messages=None 均显式抛 ValueError
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        store.commit_turn("s", _turn(request_id="r0", model_step=0, prompt_ids=(1,), completion_ids=(2,)))
+        with self.assertRaisesRegex(ValueError, "requires structured messages"):
+            store.export_training_trace("s", "<user>hi<assistant>ok")
+        with self.assertRaisesRegex(ValueError, "requires structured messages"):
+            store.export_training_trace("s", messages=None)
