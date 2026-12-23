@@ -16,6 +16,7 @@ activation; the experts' outputs come back and are added in float32.
 """
 
 import os
+import unittest
 
 import pytest
 import torch
@@ -72,6 +73,10 @@ def _run(dispatcher, hidden_states, topk_ids, topk_weights, weights_in_activatio
 
 
 @pytest.mark.gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2")),
+    "needs the GPUs of XTUNER_TEST_WORLD_SIZE",
+)
 class TestRouterWeightInActivation(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
