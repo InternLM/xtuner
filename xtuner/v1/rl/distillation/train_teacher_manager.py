@@ -224,7 +224,6 @@ class TrainTeacherManager:
         self._prefetch_teacher_index = None
         teacher_name = self._teacher_names[teacher_index]
         wait_begin = time.monotonic()
-        teacher: FrozenModel | None = None
         try:
             model, prepared = future.result()
             teacher = materialize_frozen_model(
@@ -237,7 +236,6 @@ class TrainTeacherManager:
                 f"[TrainTeacher] prefetch unavailable, falling back to GPU load: teacher={teacher_name}, "
                 f"wait={time.monotonic() - wait_begin:.3f}s"
             )
-        if teacher is None:
             return None
         logger.info(
             f"[TrainTeacher] prefetch ready: teacher={teacher_name}, wait={time.monotonic() - wait_begin:.3f}s"

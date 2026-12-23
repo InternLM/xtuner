@@ -27,11 +27,13 @@ Coverage map (one level per TestClass, one level per test):
   - test_lifecycle_timings_are_recorded_for_every_teacher
   - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
   - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
+  - test_disk_teacher_prefetch_not_implemented_falls_back_to_sync_build
   - test_disk_teacher_is_dropped_when_compute_fails
 - TestDeviceMeshReuse: cached DeviceMesh reuse across repeated FSDP rebuilds
   and distributed re-initialization.
   - test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit
   - test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds
+  - test_xtuner_v1_uses_cached_get_device_mesh
 - TestTeacherOutputRegroupAndScatter: sample regrouping, dynamic padding,
   SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
@@ -59,6 +61,7 @@ Coverage map (one level per TestClass, one level per test):
   - test_direct_gkd_loss_and_grad_identical_without_old_logprobs
 """
 
+import ast
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -686,6 +689,35 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         self.assertIsNone(manager._prefetch_future)
         self.assertIsNone(manager._prefetch_teacher_index)
 
+    def test_disk_teacher_prefetch_not_implemented_falls_back_to_sync_build(self) -> None:
+        # 行为:后台 prepare_hf 对 FP8 checkpoint 抛出 NotImplementedError 时,清空预取状态并回退到同步 GPU 加载。
+        manager = self._make_disk_manager()
+        fallback_teacher = MagicMock()
+        future: Future[tuple[MagicMock, MagicMock]] = Future()
+        future.set_exception(NotImplementedError("Loading FP8 checkpoint tensors directly to CPU is not supported"))
+        manager._prefetch_executor = MagicMock()
+        manager._prefetch_future = future
+        manager._prefetch_teacher_index = 0
+
+        with (
+            patch("xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model") as materialize,
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+                return_value=fallback_teacher,
+            ) as sync_build,
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_empty_device_cache"),
+        ):
+            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher") as teacher:
+                self.assertIs(teacher, fallback_teacher)
+
+        materialize.assert_not_called()
+        sync_build.assert_called_once()
+        fallback_teacher.to_device.assert_called_once()
+        self.assertIsNone(manager._prefetch_future)
+        self.assertIsNone(manager._prefetch_teacher_index)
+        self.assertIsNone(manager._teachers[0])
+
     def test_disk_teacher_is_dropped_when_compute_fails(self) -> None:
         # 行为:Teacher 前向异常时 disk Teacher 被丢弃并回收设备缓存。
         manager = self._make_disk_manager()
@@ -714,9 +746,19 @@ class TestDeviceMeshReuse(unittest.TestCase):
             self.skipTest("Requires isolated single-rank gloo process group")
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
 
+    @staticmethod
+    def _clear_dtensor_sharding_cache() -> None:
+        dispatcher = getattr(DTensor, "_op_dispatcher", None)
+        propagator = getattr(dispatcher, "sharding_propagator", None)
+        propagate_fn = getattr(propagator, "propagate_op_sharding", None)
+        cache = getattr(propagate_fn, "cache", None)
+        if hasattr(cache, "cache_clear"):
+            cache.cache_clear()
+
     def tearDown(self) -> None:
         if dist.is_initialized():
             dist.destroy_process_group()
+        self._clear_dtensor_sharding_cache()
 
     @staticmethod
     def _make_tiny_dense_cfg(hidden_size: int) -> Qwen3Dense4BConfig:
@@ -786,6 +828,9 @@ class TestDeviceMeshReuse(unittest.TestCase):
     def test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds(self) -> None:
         # 行为:异构 Dense/MoE disk Teacher 经由 TrainTeacherManager 跨两轮重建与释放,
         # 第 2 轮不再新建通信组且 DTensor 通信组解析持续有效。
+        # 改前:每轮重建新建多维 DeviceMesh 并在释放后 destroy_process_group,第 2 轮命中
+        # DTensor ShardingPropagator LRU 缓存绑上已销毁通信组而抛 RuntimeError。
+        # 改后:按拓扑复用进程级 DeviceMesh,第 2 轮 0 新增通信组且 DTensor 组解析一致。
         student_cfg = self._make_tiny_dense_cfg(hidden_size=32)
         dense_teacher_cfg = self._make_tiny_dense_cfg(hidden_size=64)
         moe_teacher_cfg = self._make_tiny_moe_cfg(hidden_size=64)
@@ -859,6 +904,29 @@ class TestDeviceMeshReuse(unittest.TestCase):
 
             # 第 2 轮重建 Dense 与 MoE Teacher 全部命中缓存,不再调用 init_device_mesh 新建组。
             self.assertEqual(init_mesh_spy.call_count, calls_after_step1)
+
+    def test_xtuner_v1_uses_cached_get_device_mesh(self) -> None:
+        # 行为:xtuner/v1 生产代码禁止绕过 get_device_mesh 直接导入或调用 init_device_mesh,
+        # 防止未来新增模型(含被 ruff 排除的 modeling_*)静默重新引入通信组泄漏。
+        repo_root = Path(__file__).resolve().parents[2]
+        allowed = {
+            repo_root / "xtuner/v1/utils/dist_utils.py",
+            repo_root / "xtuner/v1/utils/test_utils.py",
+        }
+        violations: list[str] = []
+        for path in sorted((repo_root / "xtuner/v1").rglob("*.py")):
+            if path in allowed:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and any(alias.name == "init_device_mesh" for alias in node.names):
+                    violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+                elif isinstance(node, ast.Call) and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "init_device_mesh")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "init_device_mesh")
+                ):
+                    violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+        self.assertEqual(violations, [], f"Direct init_device_mesh usage found: {violations}")
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):

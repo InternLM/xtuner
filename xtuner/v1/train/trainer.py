@@ -34,7 +34,6 @@ from mmengine.dist import get_rank, get_world_size
 from mmengine.runner import set_random_seed
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_serializer, model_validator
 from torch.distributed import init_process_group
-from torch.distributed.device_mesh import init_device_mesh
 from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
 from typing_extensions import NotRequired, Self, TypedDict
 
@@ -72,6 +71,7 @@ from xtuner.v1.utils import (
 from xtuner.v1.utils.async_save_monitor import AsyncSaveMonitor, AsyncSaveWatchItem
 from xtuner.v1.utils.check_health import check_health
 from xtuner.v1.utils.device import get_device, get_device_memory_stats, get_torch_device_module
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.internal_metrics import (
     InternalMetrics,
     InternalMetricsConfig,
@@ -1162,7 +1162,7 @@ class Trainer:
         # TODO: fsdp_config could be None
         device = str(DEVICE) if self._fsdp_config.cpu_offload else "cpu"
 
-        data_mesh = init_device_mesh(
+        data_mesh = get_device_mesh(
             device,
             (dp_size, sp_size, tp_size),
             mesh_dim_names=("dp", "sp", "tp"),
