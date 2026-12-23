@@ -285,6 +285,20 @@ class TestFlashMlaCudnnSparseMLASink:
                 attn_sink=torch.zeros(64, device="cuda", dtype=torch.bfloat16),
             )
 
+    @pytest.mark.gpu
+    def test_rejects_a_slot_count_the_kernel_cannot_read(self):
+        """FlashMLA reads the slots of a query in pairs of 64: a multiple of 64
+        alone does not reach the kernel."""
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        q = torch.randn(64, 64, 512, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(64, 1, 512, device="cuda", dtype=torch.bfloat16)
+        indices = torch.zeros(64, 1, 64, device="cuda", dtype=torch.int32)
+        with pytest.raises(RuntimeError, match="divisible by 128"):
+            flash_mla_cudnn_sparse_mla(
+                q, kv, indices, scaling=1.0, value_dim=512, attn_sink=torch.zeros(64, device="cuda")
+            )
+
 
 class TestFlashMlaCudnnSinkContract:
     """加进 attention sink 之后，不带 sink 的调用（GLM 的路径）什么都不该变。"""

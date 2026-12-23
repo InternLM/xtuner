@@ -83,6 +83,9 @@ def flash_mla_cudnn_sparse_mla(
         raise RuntimeError("flash_mla_cudnn SparseMLA currently supports kv_group=1 only.")
     if attn_sink is not None and (attn_sink.dtype != torch.float32 or attn_sink.shape != (num_q_heads,)):
         raise RuntimeError(f"attn_sink must be an FP32 tensor of shape ({num_q_heads},), got {attn_sink.shape}.")
+    # FlashMLA reads the slots of a query in pairs of 64; the shared check above asks for 64.
+    if indices.shape[-1] % 128 != 0:
+        raise RuntimeError(f"FlashMLA requires topk to be divisible by 128, got {indices.shape[-1]}.")
 
     indices = indices.to(torch.int32).contiguous()
     scale = float(scaling) if scaling is not None else q.shape[-1] ** -0.5
