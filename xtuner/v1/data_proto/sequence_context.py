@@ -69,6 +69,7 @@ class SequenceContext:
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
     _raw_inputs_embeds: torch.FloatTensor | None
+    _raw_mm_token_type_ids: torch.Tensor | None
     _shard_start: int
     _shard_size: int
 
@@ -755,6 +756,8 @@ class SequenceContext:
         # out a tensor of another device than the one the context says it is on.
         if self._raw_input_ids is not None:
             self._raw_input_ids = self._raw_input_ids.to(device)  # type: ignore
+        if self._raw_inputs_embeds is not None:
+            self._raw_inputs_embeds = self._raw_inputs_embeds.to(device)  # type: ignore[assignment]
         if self._raw_mm_token_type_ids is not None:
             self._raw_mm_token_type_ids = self._raw_mm_token_type_ids.to(device)  # type: ignore
 
@@ -802,6 +805,13 @@ class SequenceContext:
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
             "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
+            # The shard's metadata: a context rebuilt from this dict is this rank's shard again, not a
+            # row that starts at token zero.
+            "raw_input_ids": self._raw_input_ids,
+            "raw_inputs_embeds": self._raw_inputs_embeds,
+            "raw_mm_token_type_ids": self._raw_mm_token_type_ids,
+            "shard_start": self._shard_start,
+            "shard_size": self._shard_size,
         }
 
     @classmethod

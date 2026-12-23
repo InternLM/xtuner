@@ -339,8 +339,8 @@ class TestImageSpans:
         hidden = torch.randn(1, types.shape[1], model.config.text_config.hidden_size)
         images = crafted_images(ctx, hidden.shape[-1])
         whole = model.language_model._merge_images(hidden, ctx, images)
-        # The stretch of one sequence-parallel rank, padded with tokens of no type the way the split
-        # of a row pads it; the last stretch holds no image token.
+        # The stretch of one sequence-parallel rank, padded with text tokens the way the split of a
+        # row pads it; the last stretch holds no image token.
         padding = 3
         stretch = SequenceContext(
             input_ids=F.pad(ctx.input_ids[:, start : start + length], (0, padding), value=2),
@@ -349,7 +349,7 @@ class TestImageSpans:
             max_length_q=int(ctx.cu_seq_lens_q[-1]),
             max_length_k=int(ctx.cu_seq_lens_q[-1]),
             device="cpu",
-            mm_token_type_ids=F.pad(types[:, start : start + length], (0, padding), value=-1),
+            mm_token_type_ids=F.pad(types[:, start : start + length], (0, padding), value=0),
             raw_mm_token_type_ids=types,
             shard_start=start,
         )
