@@ -11,6 +11,10 @@ TestFlashMlaCudnnSparseMLASink
     test_rows_without_a_valid_slot_get_zero_gradients               全部为空行时梯度为零且不卡死
     test_deterministic_mode_rejects_a_sink                          确定性模式下的反向不支持 sink，明确报错
     test_rejects_a_sink_of_the_wrong_shape                          sink 的形状或类型不对时报错
+TestFlashMlaCudnnSinkContract
+    test_fake_tensors_trace_with_and_without_a_sink          不带 sink 的调用在 FakeTensorMode 里也追得进去
+    test_the_kernel_takes_the_sink_only_when_there_is_one     没有 sink 时不给 flash_mla 传 attn_sink
+    test_the_runtime_check_asks_for_a_kernel_with_the_sink    要 sink 时装的 flash_mla 不认 attn_sink 就报错
 TestDeterministicSparseMLABackward
     test_deterministic_mode_backward_bitwise_repeatable   确定性模式下反向逐位可重复
     test_deterministic_mode_multilaunch_bitwise_repeatable 多 launch（含整 chunk 与尾块边界）逐位可重复
@@ -24,11 +28,13 @@ TestDeterministicSparseMLABackward
 """
 
 import importlib.util
+import sys
+import types
 
 import pytest
 import torch
 
-from xtuner.v1.ops.sparse_mla import sparse_mla
+from xtuner.v1.ops.sparse_mla import ensure_flash_mla_cudnn_runtime_available, sparse_mla
 from xtuner.v1.ops.sparse_mla.flash_mla_cudnn import flash_mla_cudnn_sparse_mla
 
 
@@ -278,6 +284,66 @@ class TestFlashMlaCudnnSparseMLASink:
                 value_dim=512,
                 attn_sink=torch.zeros(64, device="cuda", dtype=torch.bfloat16),
             )
+
+
+class TestFlashMlaCudnnSinkContract:
+    """加进 attention sink 之后，不带 sink 的调用（GLM 的路径）什么都不该变。"""
+
+    def test_fake_tensors_trace_with_and_without_a_sink(self):
+        # 编译和导出走 FakeTensorMode：fake 函数的 sink 参数要有默认值，不带 sink 的调用才追得进去。
+        from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+        from xtuner.v1.ops.sparse_mla.flash_mla_cudnn import _flash_mla_cudnn_forward
+
+        def traced(sink):
+            with FakeTensorMode():
+                q = torch.zeros(64, 64, 512, dtype=torch.bfloat16, device="cuda")
+                kv = torch.zeros(64, 1, 512, dtype=torch.bfloat16, device="cuda")
+                indices = torch.zeros(64, 1, 512, dtype=torch.int32, device="cuda")
+                if sink:
+                    return _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512, torch.zeros(64, device="cuda"))
+                return _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512)
+
+        out, lse, _ = traced(sink=False)
+        assert isinstance(out, FakeTensor) and out.shape == (64, 64, 512) and lse.shape == (64, 64)
+        out, lse, _ = traced(sink=True)
+        assert isinstance(out, FakeTensor) and out.shape == (64, 64, 512) and lse.shape == (64, 64)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _flash_mla_cudnn_available(), reason="requires FlashMLA + cuDNN DSA runtimes")
+    def test_the_kernel_takes_the_sink_only_when_there_is_one(self, monkeypatch):
+        # 没有 sink 时不给 flash_mla_sparse_fwd 传 attn_sink：旧版的 flash_mla 没有这个参数。
+        import flash_mla
+
+        from xtuner.v1.ops.sparse_mla.flash_mla_cudnn import _flash_mla_cudnn_forward
+
+        calls = []
+        kernel = flash_mla.flash_mla_sparse_fwd
+
+        def recording_kernel(*args, **kwargs):
+            calls.append(kwargs)
+            return kernel(*args, **kwargs)
+
+        monkeypatch.setattr(flash_mla, "flash_mla_sparse_fwd", recording_kernel)
+        q = torch.zeros(64, 64, 512, dtype=torch.bfloat16, device="cuda")
+        kv = torch.zeros(64, 1, 512, dtype=torch.bfloat16, device="cuda")
+        indices = _sparse_indices(64, topk=512)
+        _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512)
+        _flash_mla_cudnn_forward(q, kv, indices, 0.044, 512, torch.zeros(64, device="cuda"))
+        assert [sorted(call) for call in calls] == [["d_v"], ["attn_sink", "d_v"]]
+
+    def test_the_runtime_check_asks_for_a_kernel_with_the_sink(self, monkeypatch):
+        # 要 sink 时，装的 flash_mla 不认 attn_sink 就在建配置时报错，不是训到第一步才炸。
+        from xtuner.v1.ops.sparse_mla import flash_mla_cudnn
+
+        def without_a_sink(q, kv, indices, scaling, **kwargs):
+            return q, None, q
+
+        monkeypatch.setitem(sys.modules, "flash_mla", types.SimpleNamespace(flash_mla_sparse_fwd=without_a_sink))
+        monkeypatch.setattr(flash_mla_cudnn, "ensure_cudnn_dsa_runtime_available", lambda: None)
+        ensure_flash_mla_cudnn_runtime_available()
+        with pytest.raises(RuntimeError, match="attn_sink"):
+            ensure_flash_mla_cudnn_runtime_available(attn_sink=True)
 
 
 class TestDeterministicSparseMLABackward:
