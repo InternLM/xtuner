@@ -176,6 +176,7 @@ class TestDSparkVisionLanguage:
         }
         if node_rank:
             env.update(NNODES="2", MASTER_ADDR="node0", NODE_RANK="1", REFERENCE_NUMERICS="1", MTP_ANCHOR_SEED="9")
+            env.update(SWAP_OPTIMIZER="0", RECOMPUTE_RATIO="0")
             env["PACK_LENGTH_BUCKETS"] = "16384,32768"
             env.update(MTP_TOKENS_PER_ANCHOR="1024", MTP_PRIORITIZE_SPANS="1")
             if vl:
@@ -201,6 +202,10 @@ class TestDSparkVisionLanguage:
         assert settings["PYTHONPATH"] == str(checkout)
         with patch.dict(os.environ, settings, clear=True):
             trainer = Config.fromfile(checkout / args[-1])["trainer"]
+            if node_rank:
+                os.environ["RECOMPUTE_RATIO"] = "1.5"
+                with pytest.raises(ValueError, match="RECOMPUTE_RATIO"):
+                    Config.fromfile(checkout / args[-1])
         text = trainer.model_cfg.text_config if vl else trainer.model_cfg
         assert text.freeze_backbone and text.dspark.num_anchors == 16 and text.reference_numerics == bool(node_rank)
         assert text.dspark.anchor_seed == (9 if node_rank else 101)
@@ -210,7 +215,10 @@ class TestDSparkVisionLanguage:
         assert trainer.sp_size == trainer.global_batch_size == 8 and trainer.total_step == 20
         assert trainer.fsdp_cfg.ep_size == text.ep_size == 2 and trainer.debug_skip_save
         assert trainer.fsdp_cfg.reduce_dtype == torch.float32 and trainer.fsdp_cfg.fp32_lm_head
-        assert trainer.optim_cfg.weight_decay == 0.01 and trainer.optim_cfg.swap_optimizer_bytes == 6 * 2**30
+        assert trainer.fsdp_cfg.recompute_ratio == (0.0 if node_rank else 1.0)
+        assert trainer.optim_cfg.weight_decay == 0.01
+        assert trainer.optim_cfg.swap_optimizer is (not node_rank)
+        assert trainer.optim_cfg.swap_optimizer_bytes == (None if node_rank else 6 * 2**30)
         width = 32768 if node_rank else (16384 if vl else 4096)
         assert trainer.dataloader_cfg.pack_length_buckets == ([16384, 32768] if node_rank else None)
         assert trainer.dataloader_cfg.pack_max_length == width

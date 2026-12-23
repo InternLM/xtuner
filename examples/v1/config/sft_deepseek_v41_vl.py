@@ -235,6 +235,7 @@ dataloader_config = DataloaderConfig(
 
 lr = float(os.environ.get("LR", "1e-6"))
 optimizer = os.environ.get("OPTIMIZER", "adamw").lower()
+swap_optimizer = _get_bool_env("SWAP_OPTIMIZER")
 if _get_bool_env("TORCH_COMPILE", False):
     raise NotImplementedError("torch.compile is not validated for DeepSeek-V4.1; unset TORCH_COMPILE")
 if optimizer == "muon":
@@ -249,20 +250,25 @@ if optimizer == "muon":
         embed_weight_decay=0.0,
         lm_head_weight_decay=0.0,
         moe_gate_up_joint=True,
-        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
-        swap_optimizer_bytes=_get_gib_env("SWAP_OPTIMIZER_GIB"),
+        swap_optimizer=swap_optimizer,
+        swap_optimizer_bytes=_get_gib_env("SWAP_OPTIMIZER_GIB") if swap_optimizer else None,
     )
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
         lr=lr,
         weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.01")),
         foreach=_get_bool_env("ADAMW_FOREACH", False),
-        swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
+        swap_optimizer=swap_optimizer,
     )
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
+recompute_ratio = float(os.environ.get("RECOMPUTE_RATIO", "1.0"))
+if not 0 <= recompute_ratio <= 1:
+    raise ValueError("RECOMPUTE_RATIO must be between 0 and 1")
+
 fsdp_cfg = FSDPConfig(
+    recompute_ratio=recompute_ratio,
     cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
     torch_compile=False,
     ep_size=EP_SIZE,
