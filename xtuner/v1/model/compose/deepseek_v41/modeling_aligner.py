@@ -71,7 +71,7 @@ class DeepseekV41Aligner(BaseModel):
         for delimiter in (self.image_start, self.image_end, self.image_newline):
             nn.init.normal_(delimiter, mean=0.0, std=0.02)
         initialized.update(_DELIMITERS)
-        if missing := {name for name, _ in self.named_parameters()} - initialized:
+        if missing := {self._clean_param_name(name) for name, _ in self.named_parameters()} - initialized:
             raise RuntimeError(f"{missing} is not initialized")
 
     @override

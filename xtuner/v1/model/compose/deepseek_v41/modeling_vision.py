@@ -278,6 +278,10 @@ class DeepseekV41VisionModel(BaseModel):
                     offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
                     module=block,
                 )
+            # Each block gathers its parameters for the next one while it computes, as the other
+            # vision towers do; without the chain every gather waits for the block before it.
+            for block, following in zip(self.blocks[:-1], self.blocks[1:]):
+                block.set_modules_to_forward_prefetch([following])
             self._fully_shard(
                 mesh=self.fsdp_mesh,
                 reshard_after_forward=True,

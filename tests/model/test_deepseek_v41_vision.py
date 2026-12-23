@@ -325,6 +325,29 @@ class TestVisionTower:
         assert tower.patch_embed.proj.weight.is_meta
         assert len(tower.blocks) == 3
 
+    def test_each_block_prefetches_the_next_one(self, tmp_path):
+        # 32 个块各自分片、各自聚合参数：没有块间预取链，每个块的聚合都暴露在前后两个块的计算之间。
+        from unittest.mock import patch
+
+        import torch.distributed as dist
+        from torch.distributed.fsdp import FSDPModule
+
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+        try:
+            tower = initialized(vision_config(fully_shard=True).build())
+            asked = []
+
+            def recording(module, targets):
+                asked.append((module, list(targets)))
+
+            with patch.object(FSDPModule, "set_modules_to_forward_prefetch", autospec=True, side_effect=recording):
+                tower.fully_shard(FSDPConfig(param_dtype=torch.float32, reduce_dtype=torch.float32, torch_compile=False))
+            # The chain is set once every block is sharded: `tower.blocks` holds the sharded modules.
+            asked = [(module, targets[0]) for module, targets in asked]
+            assert asked == [(tower.blocks[i], tower.blocks[i + 1]) for i in range(len(tower.blocks) - 1)]
+        finally:
+            dist.destroy_process_group()
+
     def test_the_weights_initialize_under_the_wrapper_of_the_recomputation(self):
         """``fully_shard`` wraps the blocks it recomputes, and their parameters are then named under
         the wrapper: the check of what was initialized reads through it."""
