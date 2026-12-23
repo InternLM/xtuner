@@ -28,7 +28,10 @@ def _power_of_two_ceiling(value: torch.Tensor) -> torch.Tensor:
     bits = value.contiguous().view(torch.int32)
     exponent = (bits >> 23) & 255
     increment = (bits & ((1 << 23) - 1)) != 0
-    return ((exponent + increment.to(torch.int32)) << 23).view(torch.float32)
+    ceiling = ((exponent + increment.to(torch.int32)) << 23).view(torch.float32)
+    # A NaN has the exponent 255: the carry of the shift lands in the sign bit, which would make the scale
+    # -0.0 and with it every value of a diverged block 0.0.
+    return torch.where(torch.isnan(value), value, ceiling)
 
 
 def _round_groups(grouped: torch.Tensor, maximum: torch.Tensor, format: CacheQuantFormat) -> torch.Tensor:
@@ -38,7 +41,8 @@ def _round_groups(grouped: torch.Tensor, maximum: torch.Tensor, format: CacheQua
         rounded = (grouped / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
     else:
         if format == "nvfp4":
-            scale = (maximum.clamp_min(6 * 2**-9) / 6).to(torch.float8_e4m3fn).float()
+            # float8_e4m3fn has no infinity: a scale past 448 would be NaN for the whole block.
+            scale = (maximum.clamp(6 * 2**-9, 6 * 448) / 6).to(torch.float8_e4m3fn).float()
         else:
             scale = _power_of_two_ceiling(maximum.clamp_min(6 * 2**-126) * (1 / 6))
         normalized = (grouped / scale).clamp(-6, 6)

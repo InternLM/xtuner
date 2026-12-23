@@ -45,7 +45,7 @@ def _naive_fp4(values: torch.Tensor, block_size: int, fmt: str) -> torch.Tensor:
         block = blocks[row]
         amax = block.abs().max().item()
         if fmt == "nvfp4":
-            scale = torch.tensor(max(amax, 6 * 2**-9) / 6).to(torch.float8_e4m3fn).float().item()
+            scale = torch.tensor(min(max(amax, 6 * 2**-9), 6 * 448) / 6).to(torch.float8_e4m3fn).float().item()
         else:
             scale = _power_of_two_ceiling(max(amax, 6 * 2**-126) / 6)
         for offset, value in enumerate(block.tolist()):
@@ -114,3 +114,22 @@ def test_rejects_unknown_format_and_non_positive_block():
         quantize_cache(values, format="int8", block_size=32)
     with pytest.raises(ValueError):
         quantize_cache(values, format="fp8", block_size=0)
+
+
+class TestOverflowAndNaN:
+    """溢出的块和发散的块：输出要么有限，要么把 NaN 留下来，不能悄悄变成零。"""
+
+    def test_nvfp4_stays_finite_beyond_the_largest_scale(self):
+        # 一个通道 3000，超出 float8_e4m3fn 能表示的最大缩放（6 × 448 = 2688）：缩放封顶在 448，整块仍然有限。
+        values = torch.tensor([[3000.0] + [1.0] * 15])
+        quantized = quantize_cache(values, format="nvfp4", block_size=16)
+        assert torch.isfinite(quantized).all()
+
+    @pytest.mark.parametrize("fmt, block_size", [("fp8", 32), ("mxfp4", 32), ("nvfp4", 16)])
+    def test_a_diverged_block_stays_nan(self, fmt, block_size):
+        # 块里有一个 NaN：整块都是 NaN，别的块不受影响。
+        values = torch.ones(2, block_size)
+        values[1, 0] = float("nan")
+        quantized = quantize_cache(values, format=fmt, block_size=block_size)
+        assert torch.isnan(quantized[1]).all()
+        assert torch.isfinite(quantized[0]).all()
