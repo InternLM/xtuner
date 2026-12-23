@@ -111,7 +111,7 @@ def _item(paths=(), *, blocks_before=(), system=None, answer="Sure !"):
     messages = [] if system is None else [{"role": "system", "content": system}]
     messages.append({"role": "user", "content": blocks})
     messages.append({"role": "assistant", "content": answer})
-    return {"id": 7, "messages": messages}
+    return {"id": 7, "messages": messages, "thinking_mode": "chat"}
 
 
 def _discarded(cached):
@@ -265,7 +265,9 @@ class TestRuntimeItem:
             {"role": "user", "content": "Thanks"},
             {"role": "assistant", "content": "Last ."},
         ]
-        item = build(tokenizer, model_path)({"messages": messages}, media_root=str(path.parent))
+        item = build(tokenizer, model_path)(
+            {"messages": messages, "thinking_mode": "chat"}, media_root=str(path.parent)
+        )
         kept = [token for token, label in zip(item["input_ids"], item["labels"]) if label != IGNORE_INDEX]
         assert kept == tokenizer.encode(f"Last .{EOS}", add_special_tokens=False)
         assert item["num_img_tokens"] == [39 * 39]
@@ -450,7 +452,8 @@ class TestCachePath:
         spelling = "<｜another_image｜>"
         tokenizer.add_tokens([spelling])
         image_token_id = tokenizer.convert_tokens_to_ids(spelling)
-        function = build(tokenizer, write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id))
+        model_path = write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id)
+        function = build(tokenizer, model_path, literal_special_tokens=False)
         item = {"messages": [{"role": "user", "content": f"Look {spelling}"}, {"role": "assistant", "content": "x"}]}
         function.set_state("cache")
         assert _discarded(function(item))
@@ -595,7 +598,7 @@ def _with_sizes(messages, root):
 
 def _ours(tokenizer, messages, root):
     function = DeepseekV41VLTokenizeFnConfig(model_path=CHECKPOINT).build(tokenizer, anno_name="a.jsonl")
-    return function({"messages": messages}, media_root=str(root))
+    return function({"messages": messages, "thinking_mode": "chat"}, media_root=str(root))
 
 
 def _check_against(ours, tokens, token_types, patches, grids):
@@ -651,7 +654,7 @@ class TestAgainstTheOfficialInferenceCode:
         messages = _conversation(name, root)
 
         prompt, media = encoder.encode_messages(messages, thinking_mode="chat", return_multi_modal_data=True)
-        assert prompt == DeepseekV41ChatMessages(messages=messages).get_prompt()
+        assert prompt == DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
         arguments = SimpleNamespace(
             vision_patch_size=14,
             vision_max_wh_ratio=None,
@@ -690,7 +693,7 @@ class TestAgainstTheAutoModelRecipes:
             theirs = DeepseekV41Processor(tokenizer, DeepseekV41Config(**json.load(file)))
         messages = _conversation(name, root)
         assert theirs.apply_chat_template(messages, tokenize=False, add_generation_prompt=False) == (
-            DeepseekV41ChatMessages(messages=messages).get_prompt()
+            DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
         )
         batch = theirs.apply_chat_template(messages, tokenize=True, return_dict=True, add_generation_prompt=False)
         _check_against(

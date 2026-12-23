@@ -102,7 +102,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Defaults to True.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -125,7 +125,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         min_pixels: int | None = None,
         max_pixels: int | None = None,
         max_image_tokens: int | None = None,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> None:
         if max_length is not None and max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -168,7 +168,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
             f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
-            f"deepseek_v41_chat_v6"
+            f"deepseek_v41_chat_v7"
         )
         super().__init__(
             tokenizer,
@@ -330,7 +330,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Defaults to True.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -340,7 +340,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     min_pixels: int | None = Field(default=None, gt=0)
     max_pixels: int | None = Field(default=None, gt=0)
     max_image_tokens: int | None = Field(default=None, ge=4)
-    literal_special_tokens: bool = False
+    literal_special_tokens: bool = True
     oss_loader_cfg: OSSLoaderConfig | None = None
 
     @model_validator(mode="after")

@@ -18,7 +18,8 @@ In thinking mode the prompt ends with ``<think>``. The assistant generates its r
 ``</think>``, answer, DSML calls and EOS. Tool definitions and results stay outside the loss.
 
 An image block of a user message renders as the image placeholder ``<｜deepseek_image｜>``, with the
-text blocks around it joined by blank lines as the official encoder does. The text backbone takes no
+text blocks around it joined by blank lines as the official encoder does. Text containing the
+placeholder is rejected regardless of ``literal_special_tokens``. The text backbone takes no
 images, so :func:`tokenize_deepseek_v41_chat` rejects the placeholder. The VL tokenize function of the
 dataset pipeline gives each one its image span with :func:`tokenize_deepseek_v41_pieces`.
 """
@@ -207,7 +208,7 @@ def render_deepseek_v41_chat(
     thinking_mode: ThinkingMode | None = None,
     reasoning_effort: str | int | None = None,
     drop_thinking: bool = True,
-    literal_special_tokens: bool = False,
+    literal_special_tokens: bool = True,
 ) -> list[Piece]:
     """Render the prompt and its assistant supervision boundaries.
 
@@ -215,10 +216,10 @@ def render_deepseek_v41_chat(
         messages (list[dict[str, Any]]): OpenAI messages with optional assistant ``loss`` flags.
         add_generation_prompt (bool): Append an unsupervised assistant header.
         tools (list[dict[str, Any]] | None): Function schemas for the first system message.
-        thinking_mode (ThinkingMode | None): Infer thinking from reasoning or effort when omitted.
+        thinking_mode (ThinkingMode | None): Defaults to ``"thinking"`` when omitted (official DeepSeek-V4.1 default).
         reasoning_effort (str | int | None): Budget from 1 to 100, low, high or max (default in thinking mode).
         drop_thinking (bool): Drop historical reasoning in conversations without tool schemas.
-        literal_special_tokens (bool): Encode added-token spellings in data as ordinary text.
+        literal_special_tokens (bool): Encode control-token spellings in data as ordinary text by default.
 
     Returns:
         list[Piece]: Rendered conversation, beginning with BOS.
@@ -226,13 +227,7 @@ def render_deepseek_v41_chat(
     if thinking_mode not in (None, "chat", "thinking"):
         raise ValueError("thinking_mode must be chat or thinking")
     messages = _prepare_messages(messages, tools)
-    thinking = thinking_mode == "thinking" or (
-        thinking_mode is None
-        and (
-            reasoning_effort is not None
-            or any(m.get("reasoning_content") is not None or m.get("thinking") is not None for m in messages)
-        )
-    )
+    thinking = thinking_mode != "chat"
     effort = _effort_prefix(reasoning_effort)
     drop_history = drop_thinking and not any(m.get("tools") for m in messages)
     last_user = max((i for i, m in enumerate(messages) if _starts_turn(i, m)), default=-1)
@@ -277,8 +272,8 @@ def render_deepseek_v41_chat(
         else:
             prev_has_task = i > 0 and messages[i - 1].get("task") is not None
             reason = _reasoning(message)
-            if not literal_special_tokens:
-                _reject_placeholder(reason)
+            # 历史推理可能不生成 Piece，丢弃前也要检查占位符。
+            _reject_placeholder(reason)
             keep = thinking and not prev_has_task and (not drop_history or i > last_user)
             # A missing loss flag can be serialized as null. Both forms keep supervision.
             # Do not supervise historical thinking turns whose reasoning was stripped (prefix is </think>, not <think>).
@@ -303,10 +298,9 @@ def render_deepseek_v41_chat(
                 pieces.append(Piece(EOS, supervised, True))
     if add_generation_prompt and not (messages and messages[-1].get("task") is not None):
         pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if thinking else THINK_END, False, True)]
-    if not literal_special_tokens:
-        for piece in pieces:
-            if not piece.image:
-                _reject_placeholder(piece.text)
+    for piece in pieces:
+        if not piece.image:
+            _reject_placeholder(piece.text)
     return pieces
 
 
@@ -449,7 +443,7 @@ def tokenize_deepseek_v41_chat(
     thinking_mode: ThinkingMode | None = None,
     reasoning_effort: str | int | None = None,
     drop_thinking: bool = True,
-    literal_special_tokens: bool = False,
+    literal_special_tokens: bool = True,
 ) -> tuple[list[int], list[int]]:
     """Tokenize a text-only conversation.
 
@@ -461,7 +455,7 @@ def tokenize_deepseek_v41_chat(
         thinking_mode (ThinkingMode | None): Chat or thinking mode, inferred if absent.
         reasoning_effort (str | int | None): Reasoning budget, defaulting to max in thinking mode.
         drop_thinking (bool): Drop historical reasoning without tool schemas.
-        literal_special_tokens (bool): Preserve literal control-token spellings in data.
+        literal_special_tokens (bool): Encode control-token spellings in data as ordinary text by default.
 
     Returns:
         tuple[list[int], list[int]]: Input IDs and assistant-only labels.
@@ -542,7 +536,7 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template=None,
         *,
         add_generation_prompt: bool = False,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
         **kwargs,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with the labels of the supervised tokens.
@@ -552,7 +546,7 @@ class DeepseekV41ChatMessages(BaseModel):
             chat_template (Optional[HybridChatTemplate]): Its ``only_last_assistant_loss`` keeps the
                 loss on the last assistant message only.
             add_generation_prompt (bool): Append the assistant prompt after the last message.
-            literal_special_tokens (bool): Preserve literal control-token spellings in data.
+            literal_special_tokens (bool): Encode control-token spellings in data as ordinary text by default.
 
         Returns:
             Dict[str, List[int]]: ``input_ids`` and ``labels`` of the conversation.
@@ -567,7 +561,7 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template: Optional[HybridChatTemplate] = None,
         *,
         image_spans: Sequence[Tuple[List[int], List[int]]],
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with its images expanded into their spans.
 
@@ -577,7 +571,7 @@ class DeepseekV41ChatMessages(BaseModel):
                 loss on the last assistant message only.
             image_spans (Sequence[Tuple[List[int], List[int]]]): Token IDs and token types of the
                 images, in the order of the image blocks; see :func:`image_span`.
-            literal_special_tokens (bool): Preserve literal control-token spellings in data.
+            literal_special_tokens (bool): Encode control-token spellings in data as ordinary text by default.
 
         Returns:
             Dict[str, List[int]]: ``input_ids``, ``labels`` and ``token_types`` (matching official
@@ -646,7 +640,7 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template: HybridChatTemplate | None,
         add_generation_prompt: bool = False,
         *,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> list[Piece]:
         return render_deepseek_v41_chat(
             self._loss_messages(chat_template),

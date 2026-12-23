@@ -32,6 +32,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     SYSTEM,
     TEXT,
     THINK_END,
+    THINK_START,
     USER,
     check_special_tokens,
     image_span,
@@ -50,6 +51,9 @@ from xtuner.v1.utils import IGNORE_INDEX
 CHECKPOINT = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
 REFERENCE = os.environ.get("XTUNER_TEST_AUTOMODEL_DIR")
 REFERENCE_TEMPLATE = "examples/llm_finetune/deepseek_v41/tulu3_chat_template.jinja"
+DEFAULT_PREFIX = (
+    f"{BOS}{SYSTEM}Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+)
 
 
 CONVERSATIONS = {
@@ -94,23 +98,25 @@ def words(count, generator):
 
 
 def test_renders_every_message_in_place():
+    # 默认开启思考，历史轮丢弃思考内容，当前轮即使没有推理文本也保留空思考段。
+    assistant = f"{ASSISTANT_TOKEN}{THINK_START}{THINK_END}"
     messages = CONVERSATIONS["no_system_two_turns"]
     prompt = DeepseekV41ChatMessages(messages=messages).get_prompt()
-    assert prompt == f"{BOS}{USER}Hello{ASSISTANT}world{EOS}{USER}thanks for asking{ASSISTANT}好的 。{EOS}"
+    assert prompt == f"{DEFAULT_PREFIX}{USER}Hello{ASSISTANT}world{EOS}{USER}thanks for asking{assistant}好的 。{EOS}"
     with_system = CONVERSATIONS["system_and_one_turn"]
     assert DeepseekV41ChatMessages(messages=with_system).get_prompt() == (
-        f"{BOS}{SYSTEM}You are helpful.{USER}Hello world{ASSISTANT}Sure !{EOS}"
+        f"{DEFAULT_PREFIX}You are helpful.{USER}Hello world{assistant}Sure !{EOS}"
     )
     middle = CONVERSATIONS["system_in_the_middle_and_empty_answer"]
     assert DeepseekV41ChatMessages(messages=middle).get_prompt() == (
-        f"{BOS}{USER}Hello{ASSISTANT}{EOS}{SYSTEM}New policy{ASSISTANT}world{EOS}"
+        f"{DEFAULT_PREFIX}{USER}Hello{ASSISTANT}{EOS}{SYSTEM}New policy{assistant}world{EOS}"
     )
 
 
 def test_generation_prompt_is_the_assistant_prompt():
     messages = CONVERSATIONS["prompt_only"]
     assert DeepseekV41ChatMessages(messages=messages).get_prompt(add_generation_prompt=True) == (
-        f"{BOS}{USER}Hello world{ASSISTANT}"
+        f"{DEFAULT_PREFIX}{USER}Hello world{ASSISTANT_TOKEN}{THINK_START}"
     )
 
 
@@ -151,7 +157,7 @@ def test_only_the_last_answer_is_supervised_when_the_template_says_so():
     tokenizer = tiny_tokenizer()
     messages = CONVERSATIONS["no_system_two_turns"]
     template = CHAT_TEMPLATE_MAP["deepseek-v4.1"].model_copy(update={"only_last_assistant_loss": True})
-    tokenized = DeepseekV41ChatMessages(messages=messages).tokenize(tokenizer, template)
+    tokenized = DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").tokenize(tokenizer, template)
     kept = [token for token, label in zip(tokenized["input_ids"], tokenized["labels"]) if label != IGNORE_INDEX]
     assert kept == tokenizer.encode(f"好的 。{EOS}", add_special_tokens=False)
     # The caller's messages are not modified.
@@ -163,7 +169,8 @@ def test_text_blocks_are_joined_by_blank_lines():
         {"role": "user", "content": [{"type": "text", "text": "Hello"}, {"type": "text", "text": "world"}]},
         {"role": "assistant", "content": "Sure"},
     ]
-    assert DeepseekV41ChatMessages(messages=messages).get_prompt() == f"{BOS}{USER}Hello\n\nworld{ASSISTANT}Sure{EOS}"
+    prompt = DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
+    assert prompt == f"{BOS}{USER}Hello\n\nworld{ASSISTANT}Sure{EOS}"
 
 
 @pytest.mark.parametrize(
@@ -281,11 +288,14 @@ def test_matches_the_reference_training_template(name, add_generation_prompt):
         return_assistant_tokens_mask=True,
         add_generation_prompt=add_generation_prompt,
     )
-    input_ids, labels = tokenize_deepseek_v41_chat(tokenizer, messages, add_generation_prompt=add_generation_prompt)
+    input_ids, labels = tokenize_deepseek_v41_chat(
+        tokenizer, messages, thinking_mode="chat", add_generation_prompt=add_generation_prompt
+    )
     assert input_ids == theirs["input_ids"]
     assert supervised(labels) == [bool(mask) for mask in theirs["assistant_masks"]]
     # Piece by piece is the whole conversation.
-    prompt = DeepseekV41ChatMessages(messages=messages).get_prompt(add_generation_prompt=add_generation_prompt)
+    chat = DeepseekV41ChatMessages(messages=messages, thinking_mode="chat")
+    prompt = chat.get_prompt(add_generation_prompt=add_generation_prompt)
     assert tokenizer.decode(input_ids) == prompt
     print(
         f"{name}, generation prompt={add_generation_prompt}: {len(input_ids)} tokens, "
@@ -320,7 +330,8 @@ class TestImageBlocks:
         ]
         for blocks, rendered in cases:
             messages = [{"role": "user", "content": blocks}, answer]
-            assert DeepseekV41ChatMessages(messages=messages).get_prompt() == f"{BOS}{rendered}{ASSISTANT}Sure{EOS}"
+            prompt = DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
+            assert prompt == f"{BOS}{rendered}{ASSISTANT}Sure{EOS}"
 
     def test_the_text_template_takes_no_images(self):
         tokenizer = tiny_tokenizer()
@@ -356,7 +367,7 @@ class TestImageBlocks:
             {"role": "user", "content": "thanks"},
             {"role": "assistant", "content": "world"},
         ]
-        chat = DeepseekV41ChatMessages(messages=messages)
+        chat = DeepseekV41ChatMessages(messages=messages, thinking_mode="chat")
         tokenized = chat.tokenize_with_images(tokenizer, image_spans=[image_span(1, 2, 99), image_span(2, 1, 99)])
         expected = [
             _special(tokenizer, BOS),
