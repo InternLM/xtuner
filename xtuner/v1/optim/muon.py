@@ -48,17 +48,21 @@ from .optimizer import Optimizer
 DEVICE_MODULE = get_torch_device_module()
 
 
+def _local_tensor(value: Tensor) -> Tensor:
+    return value.to_local() if isinstance(value, DTensor) else value
+
+
 def maybe_to_local(tensor: list[Tensor]) -> list[Tensor]:
-    return [t.to_local() if isinstance(t, DTensor) else t for t in tensor]
+    return [_local_tensor(t) for t in tensor]
 
 
-def _to_pinned_host(tensor: Tensor) -> Tensor:
-    if isinstance(tensor, DTensor):
-        # Preserve the DTensor wrapper and placements for optimizer checkpoints.
-        host = cast(DTensor, tensor.to("cpu"))
-        host._local_tensor = host._local_tensor.pin_memory()
-        return host
-    return tensor.to("cpu").pin_memory()
+def _moment_keys(algorithm: str) -> tuple[str, ...]:
+    return ("momentum", "variance") if algorithm == "adamw" else ("momentum",)
+
+
+def _empty_host_moment(param: Tensor) -> Tensor:
+    # As in SwapAdamW, empty_like preserves DTensor placement without a temporary device allocation.
+    return torch.empty_like(param, device="cpu", memory_format=torch.preserve_format, pin_memory=True)
 
 
 def create_param_batches(
@@ -288,7 +292,9 @@ def adamw_update_foreach(  # type: ignore
     # V = beta2 * V + (1 - beta2) * G * G
     G_square = torch._foreach_mul(G, G)
     G_square_v = [g.to(dtype=V_dtype) for g in G_square]
+    del G  # the cast copies, if there were any, are not needed any more
     torch._foreach_lerp_(V, G_square_v, [1 - beta2] * batch_size)
+    del G_square, G_square_v
 
     # Bias correction
     bias_correction1 = 1 - beta1**step
@@ -314,9 +320,12 @@ def adamw_update_foreach(  # type: ignore
 
     # Weight update
     # X = X - adj_lr * M / denom
-    M_div = torch._foreach_div(M, denom)
-    torch._foreach_mul_(M_div, adj_lr)
-    torch._foreach_sub_(X, M_div)
+    # M / denom is written into denom, which is not read again: the momentum M is, by the next
+    # step. A second list of the batch's size beside the first is what does not fit when the batch
+    # is the embedding or the head, a few GiB each.
+    update = [torch.div(buffer, denominator, out=denominator) for buffer, denominator in zip(M, denom)]
+    torch._foreach_mul_(update, adj_lr)
+    torch._foreach_sub_(X, update)
 
 
 # "ragged_all_to_all" is chosen per batch, not per mesh group; every other value can come
@@ -337,6 +346,74 @@ class _MuonMeshCommPlan:
     # divided to get the FSDP-visible size (non-1 only when EP shards that same dim).
     non_fsdp_shard_factor: int
     num_experts: int  # Local expert count after accounting for EP sharding.
+
+
+# Local views of weights, gradients, first moments and second moments, in matching order.
+_AdamWBatch = tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]]
+
+
+def _swapped_adamw_batches(batch: _AdamWBatch) -> Iterator[_AdamWBatch]:
+    """Stage about 64 MiB per moment at a time, with at least one row per
+    update.
+
+    AdamW is elementwise. Splitting all four local tensors at the same row boundaries preserves parameter storage, bias
+    correction and pinned state layout, including on uneven FSDP shards.
+    """
+    limit = 64 * 2**20
+    if sum(m.nbytes for m in batch[2] if m.is_cpu) <= limit:
+        yield batch
+        return
+
+    pending: _AdamWBatch = ([], [], [], [])
+    staged = 0
+    for weight, grad, momentum, variance in zip(*batch, strict=True):
+        size = momentum.nbytes if momentum.is_cpu else 0
+        if pending[0] and staged + size > limit:
+            yield pending
+            pending = ([], [], [], [])
+            staged = 0
+        if size > limit:
+            # 词嵌入与输出头的单个状态就可能有数 GiB，必须在搬入显卡前切分。
+            rows = max(1, momentum.size(0) * limit // size)
+            for x, g, m, v in zip(
+                weight.split(rows), grad.split(rows), momentum.split(rows), variance.split(rows), strict=True
+            ):
+                yield [x], [g], [m], [v]
+            continue
+        for items, value in zip(pending, (weight, grad, momentum, variance), strict=True):
+            items.append(value)
+        staged += size
+    if pending[0]:
+        yield pending
+
+
+def _swap_in(host: list[Tensor], targets: list[Tensor]) -> tuple[list[Tensor], list[Tensor]]:
+    """Stage one batch and retain its pinned destinations for asynchronous
+    copy-back."""
+    return host, [m.to(t.device, non_blocking=True) for m, t in zip(host, targets, strict=True)]
+
+
+def _local_expert_batches(
+    weights: list[Tensor], grads: list[Tensor], moments: list[Tensor], plan: _MuonMeshCommPlan
+) -> Iterator[tuple[list[Tensor], list[Tensor], list[Tensor], int]]:
+    """Bound device staging for a host momentum containing multiple complete
+    local experts."""
+    limit = 256 * 2**20
+    if plan.comm_strategy != "local" or plan.world_size != 1 or plan.num_experts <= 1 or not moments[0].is_cpu:
+        yield weights, grads, moments, plan.num_experts
+        return
+    state = maybe_to_local(moments)[0]
+    if weights[0].is_cpu or state.nbytes <= limit:
+        yield weights, grads, moments, plan.num_experts
+        return
+
+    # 每个专家独立正交化。只在完整专家边界切分，保留原始学习率和全局参数布局。
+    assert state.ndim == 2 and state.shape[0] % plan.num_experts == 0
+    rows = state.shape[0] // plan.num_experts
+    batch_rows = rows * max(1, plan.num_experts * limit // state.nbytes)
+    weight, grad = maybe_to_local([weights[0], grads[0]])
+    for x, g, m in zip(weight.split(batch_rows), grad.split(batch_rows), state.split(batch_rows), strict=True):
+        yield [x], [g], [m], x.shape[0] // rows
 
 
 class Muon(Optimizer):
@@ -441,15 +518,13 @@ class Muon(Optimizer):
             num_experts=1,  # Default: no MoE expert handling
         )
         super().__init__(params, defaults)
-        # Keep fresh state empty so DCP can initialize it through its zero-gradient step.
+        # Keep fresh state lazy until training starts or DCP needs destination shards.
         self._enable_all2all = enable_all2all
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
         self._swap_optimizer = swap_optimizer
         self.register_state_dict_post_hook(self._remove_clip_grad_policy)
         self.register_load_state_dict_pre_hook(self._restore_clip_grad_policy)
-        if swap_optimizer:
-            self.register_load_state_dict_post_hook(self._swap_loaded_states_to_host)
 
         # Validate MuonSplit before any optimizer update or collective.
         for group in self.param_groups:
@@ -560,26 +635,87 @@ class Muon(Optimizer):
         initialize it if it doesn't exist."""
         state = self.state[param]
         if "momentum" not in state:
-            state["momentum"] = torch.zeros_like(param)
-            if algo == "adamw":
-                state["variance"] = torch.zeros_like(param)
-            if self._swap_optimizer:
-                state["momentum"] = _to_pinned_host(state["momentum"])
-                if algo == "adamw":
-                    state["variance"] = _to_pinned_host(state["variance"])
+            for key in _moment_keys(algo):
+                if self._swap_optimizer:
+                    state[key] = _empty_host_moment(param)
+                    _local_tensor(state[key]).zero_()
+                else:
+                    state[key] = torch.zeros_like(param)
         return state
 
-    @staticmethod
-    def _swap_loaded_states_to_host(optimizer: TorchOptimizer) -> None:
-        # load_state_dict casts state tensors to the parameter device; restore host residency.
-        for group in optimizer.param_groups:
-            keys = ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",)
+    @torch.no_grad()
+    def prepare_for_dcp_load(self) -> bool:
+        """Prepare swapped optimizer shards for a direct DCP restore.
+
+        Returns:
+            bool: Whether DCP can fill the existing model and optimizer shards in place.
+        """
+        if not self._swap_optimizer:
+            return False
+        # get_optimizer_state_dict otherwise runs a dummy zero-gradient optimizer step. Construct the
+        # same state layout directly, without gradients, temporary device copies or a group step.
+        for group in self.param_groups:
+            algorithm = group["algorithm"]
             for param in group["params"]:
-                state = optimizer.state[param]
-                for key in keys:
-                    value = state.get(key)
-                    if isinstance(value, Tensor):
-                        state[key] = _to_pinned_host(value)
+                if not param.requires_grad:
+                    continue
+                state = self._get_or_initialize_state(param, algorithm)
+                if algorithm == "muon":
+                    state.setdefault("lr_ratio", self._param_lr_ratio(param, group))
+        return True
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Reuse swapped moments when restoring optimizer state.
+
+        Args:
+            state_dict (dict[str, Any]): Serialized optimizer state and parameter groups.
+        """
+        if not self._swap_optimizer:
+            super().load_state_dict(state_dict)
+            return
+
+        # Torch loads the parameter groups and scalar metadata. Its default cast would move all
+        # moments to the parameter device, so set them aside until the cast is complete.
+        pending: list[tuple[Tensor, str, Tensor, Tensor | None]] = []
+
+        def take_host_moments(optimizer: TorchOptimizer, saved: dict[str, Any]) -> dict[str, Any]:
+            states = saved["state"].copy()
+            for current, loaded in zip(optimizer.param_groups, saved["param_groups"]):
+                for param, index in zip(current["params"], loaded["params"]):
+                    if not states.get(index):
+                        continue
+                    entry = states[index] = states[index].copy()
+                    previous = self.state.get(param, {})
+                    for key in _moment_keys(loaded.get("algorithm", current["algorithm"])):
+                        source = entry.pop(key, None)
+                        if not isinstance(source, Tensor):
+                            raise ValueError(f"Missing Muon {key} tensor for parameter {index}")
+                        expected = _local_tensor(param).shape
+                        actual = _local_tensor(source).shape
+                        if actual != expected:
+                            raise ValueError(
+                                f"Muon {key} for parameter {index} has shape {actual}, expected {expected}"
+                            )
+                        pending.append((param, key, source, previous.get(key)))
+            return {**saved, "state": states}
+
+        def restore_host_moments(optimizer: TorchOptimizer) -> None:
+            for param, key, source, target in pending:
+                if target is None:
+                    target = _empty_host_moment(param)
+                # DCP already wrote into these tensors. Independent state dicts need a real copy.
+                if source is not target:
+                    _local_tensor(target).copy_(_local_tensor(source))
+                optimizer.state[param][key] = target
+
+        # User pre-hooks see the complete incoming state, and post-hooks see its final placement.
+        # The scoped handles also release the saved tensors on validation errors.
+        with (
+            self.register_load_state_dict_pre_hook(take_host_moments),
+            self.register_load_state_dict_post_hook(restore_host_moments, prepend=True),
+        ):
+            super().load_state_dict(state_dict)
 
     @staticmethod
     def _find_fsdp_mesh_dim(device_mesh: DeviceMesh) -> int | None:
@@ -731,7 +867,7 @@ class Muon(Optimizer):
                     batch_size=plan.world_size,
                     extra_group_key=self._muon_split_sizes.get,
                 ):
-                    yield self._build_muon_task(group, params, plan, algo_name)
+                    yield AsyncTask(self._build_muon_task(group, params, plan, algo_name))
 
     def _resolve_mesh_comm_plan(
         self,
@@ -888,9 +1024,9 @@ class Muon(Optimizer):
         params: list[Tensor],
         plan: _MuonMeshCommPlan,
         algo_name: str,
-    ) -> "AsyncTask":
-        """Resolve batch-specific (shape-dependent) metadata and build the
-        AsyncTask for one shape-homogeneous batch of Muon parameters."""
+    ) -> Generator[None, None, None]:
+        """Run one shape-homogeneous batch of Muon parameters, yielding at
+        communication points."""
         # Step 1: resolve the FSDP-visible shard dimension for this batch's shape
         # (the EP-adjusted `non_fsdp_shard_factor` itself is shape-independent).
         # None when this mesh group isn't sharded on a tensor dim ("local" strategy);
@@ -907,10 +1043,6 @@ class Muon(Optimizer):
 
         states = [self._get_or_initialize_state(p, algo_name) for p in params]
         momentums = [s["momentum"] for s in states]
-        host_momentums = None
-        if self._swap_optimizer:
-            host_momentums = maybe_to_local(momentums)
-            momentums = [m.to(g.device, non_blocking=True) for m, g in zip(host_momentums, gradients)]
         # Use original global shapes before communication or to_local(), and the
         # current group configuration (including values restored from a checkpoint).
         lr_ratios = [self._param_lr_ratio(p, group) for p in params]
@@ -946,13 +1078,15 @@ class Muon(Optimizer):
                 batch_comm_strategy = self._remainder_strategy
         batch_size = None if batch_comm_strategy in ("agrs", "ragged_all_to_all") else plan.world_size
 
-        # Step 5: assemble the AsyncTask, which starts running immediately up to its
-        # first yielded communication point (see `AsyncTask.__init__`).
-        return AsyncTask(
-            muon_update_batch_async(
-                X=params,
-                G=gradients,
-                M=momentums,
+        # Stage each local expert batch just before its update. Communication plans keep the full batch.
+        for weights, grads, moments, experts in _local_expert_batches(params, gradients, momentums, plan):
+            host_momentums = None
+            if self._swap_optimizer:
+                host_momentums, moments = _swap_in(maybe_to_local(moments), grads)
+            yield from muon_update_batch_async(
+                X=weights,
+                G=grads,
+                M=moments,
                 batch_size=batch_size,
                 lr=torch.tensor(group["lr"]),
                 lr_ratio=lr_ratios[0],
@@ -965,11 +1099,10 @@ class Muon(Optimizer):
                 comm_strategy=batch_comm_strategy,
                 shard_dim=plan.sharded_tensor_dim,
                 process_group=plan.comm_pg,
-                num_experts=plan.num_experts,
+                num_experts=experts,
                 global_shard_dim_size=global_shard_dim_size,
                 M_host=host_momentums,
             )
-        )
 
     def _create_adamw_tasks(
         self,
@@ -986,44 +1119,39 @@ class Muon(Optimizer):
             if not params:
                 continue
 
-            gradients = [p.grad for p in params]
             states = [self._get_or_initialize_state(p, algo_name) for p in params]
-
-            local_params = maybe_to_local(params)
-            momentums = maybe_to_local([s["momentum"] for s in states])
-            variances = maybe_to_local([s["variance"] for s in states])
-            host_momentums = None
-            host_variances = None
-            if self._swap_optimizer:
-                host_momentums = momentums
-                host_variances = variances
-                momentums = [m.to(p.device, non_blocking=True) for m, p in zip(momentums, local_params)]
-                variances = [v.to(p.device, non_blocking=True) for v, p in zip(variances, local_params)]
-
+            batch: _AdamWBatch = (
+                maybe_to_local(params),
+                maybe_to_local([p.grad for p in params]),
+                maybe_to_local([s["momentum"] for s in states]),
+                maybe_to_local([s["variance"] for s in states]),
+            )
             lr = torch.tensor(group["lr"])
             beta1 = torch.tensor(group["beta1"])
             beta2 = torch.tensor(group["beta2"])
             weight_decay = torch.tensor(group["weight_decay"])
-            epsilon = group["epsilon"]  # Keep as float
-
-            step = group["step"]  # Keep as int
-
-            yield AsyncTask(
-                adamw_update_foreach_async(
-                    X=local_params,
-                    G=maybe_to_local(gradients),
-                    M=momentums,
-                    V=variances,
-                    lr=lr,
-                    beta1=beta1,
-                    beta2=beta2,
-                    weight_decay=weight_decay,
-                    step=step,
-                    epsilon=epsilon,
-                    M_host=host_momentums,
-                    V_host=host_variances,
+            batches = _swapped_adamw_batches(batch) if self._swap_optimizer else (batch,)
+            for weights, grads, momentums, variances in batches:
+                host_momentums = host_variances = None
+                if self._swap_optimizer:
+                    host_momentums, momentums = _swap_in(momentums, weights)
+                    host_variances, variances = _swap_in(variances, weights)
+                yield AsyncTask(
+                    adamw_update_foreach_async(
+                        X=weights,
+                        G=grads,
+                        M=momentums,
+                        V=variances,
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        weight_decay=weight_decay,
+                        step=group["step"],
+                        epsilon=group["epsilon"],
+                        M_host=host_momentums,
+                        V_host=host_variances,
+                    )
                 )
-            )
 
 
 def muon_update_batch_async(
@@ -1855,11 +1983,23 @@ def zeropower_via_newtonschulz5(G: Tensor, epsilon: float = 1e-7):
     # Ensure spectral norm is at most 1 for each matrix independently
     X = X / (X.norm(dim=(-2, -1), keepdim=True) + epsilon)
 
-    # Newton-Schulz iteration over independent batch matrices via `@`
+    # Newton-Schulz iteration over independent batch matrices via `@`. Every product and sum here
+    # is the one of ``B = b * A + c * (A @ A)`` and ``X = a * X + B @ X``, rounded once as before;
+    # they are written into the buffers that are not read again (``A``, ``A @ A`` and the old ``X``),
+    # which halves what the iteration needs on top of its input: for a batch of 48 expert matrices of
+    # 4608 x 5120 in bfloat16, 6 GiB instead of 12.
     for a, b, c in ns_consts:
         A = X @ X.mT
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        A2 = A @ A
+        A *= b
+        A2 *= c
+        A += A2
+        del A2
+        A2 = A @ X
+        del A
+        X *= a
+        X += A2
+        del A2
 
     if need_transpose:
         X = X.mT
