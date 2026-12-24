@@ -759,3 +759,29 @@ class TestOfficial1214Parity:
                     {"role": "assistant", "content": "Sure"},
                 ]
             ).tokenize(base_tok)
+
+    def test_vl_tokenize_fn_defaults_drop_thinking_false_and_hashes_it(self, tmp_path: Path) -> None:
+        # VL 训练入口默认 drop_thinking=False（完整保留历史思考），显式 True 时剥离并变更缓存 hash。
+        tokenizer = tiny_tokenizer()
+        model_dir = write_checkpoint_config(
+            tmp_path, image_token_id=tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        )
+        sample = {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "reasoning_content": "asking", "content": "world"},
+                {"role": "user", "content": "thanks"},
+                {"role": "assistant", "reasoning_content": "for", "content": "Sure"},
+            ]
+        }
+        keep_fn = DeepseekV41VLTokenizeFnConfig(model_path=str(model_dir)).build(tokenizer)
+        drop_fn = DeepseekV41VLTokenizeFnConfig(model_path=str(model_dir), drop_thinking=True).build(tokenizer)
+        assert keep_fn.drop_thinking is False
+        assert keep_fn.hash() != drop_fn.hash()
+
+        keep_out = keep_fn(sample)
+        drop_out = drop_fn(sample)
+        asking_id = tokenizer.convert_tokens_to_ids("asking")
+        assert asking_id in keep_out["input_ids"]
+        assert asking_id in keep_out["labels"]
+        assert asking_id not in drop_out["input_ids"]

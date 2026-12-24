@@ -127,6 +127,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         max_pixels: int | None = None,
         max_image_tokens: int | None = None,
         literal_special_tokens: bool = True,
+        drop_thinking: bool = False,
     ) -> None:
         if max_length is not None and max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -147,6 +148,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         if literal_special_tokens and not hasattr(tokenizer, "backend_tokenizer"):
             raise ValueError("literal_special_tokens requires a fast tokenizer")
         self.literal_special_tokens = literal_special_tokens
+        self.drop_thinking = drop_thinking
         self.system_message = system_message
         self.debug = debug
         self.oss_time_log_thr = oss_time_log_thr
@@ -168,9 +170,10 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_pixels}_"
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
+            f"drop_thinking:{drop_thinking}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
             f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
-            f"deepseek_v41_chat_v9"
+            f"deepseek_v41_chat_v10"
         )
         super().__init__(
             tokenizer,
@@ -289,7 +292,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             raise TypeError("Expected a list of messages")
         if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
             messages = [{"role": "system", "content": self.system_message}, *messages]
-        chat = DeepseekV41ChatMessages.from_sample(messages, item)
+        chat = DeepseekV41ChatMessages.from_sample(messages, item, default_drop_thinking=self.drop_thinking)
         item["_chat"] = chat
         paths, sizes = [], []
         for message in chat.ordered_messages:
@@ -375,6 +378,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     max_pixels: int | None = Field(default=None, gt=0)
     max_image_tokens: int | None = Field(default=None, ge=4)
     literal_special_tokens: bool = True
+    drop_thinking: bool = False
     oss_loader_cfg: OSSLoaderConfig | None = None
 
     @model_validator(mode="after")
@@ -405,6 +409,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             max_pixels=self.max_pixels,
             max_image_tokens=self.max_image_tokens,
             literal_special_tokens=self.literal_special_tokens,
+            drop_thinking=self.drop_thinking,
             system_message=self.system_message,
             max_length=self.max_length,
             llm_pack_weight=self.llm_pack_weight,

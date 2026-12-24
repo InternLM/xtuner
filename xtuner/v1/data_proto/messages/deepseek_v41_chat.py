@@ -526,12 +526,19 @@ class DeepseekV41ChatMessages(BaseModel):
         return _prepare_messages(self.messages, self.tools)
 
     @classmethod
-    def from_sample(cls, messages: list[dict[str, Any]], sample: dict[str, Any]) -> "DeepseekV41ChatMessages":
+    def from_sample(
+        cls,
+        messages: list[dict[str, Any]],
+        sample: dict[str, Any],
+        *,
+        default_drop_thinking: bool = True,
+    ) -> "DeepseekV41ChatMessages":
         """Read the same per-sample options on the text and image paths.
 
         Args:
             messages (list[dict[str, Any]]): Messages after any dataset system prompt insertion.
             sample (dict[str, Any]): The original JSONL row.
+            default_drop_thinking (bool): Fallback when ``sample`` omits ``drop_thinking``.
 
         Returns:
             DeepseekV41ChatMessages: The conversation with its rendering options.
@@ -544,7 +551,7 @@ class DeepseekV41ChatMessages(BaseModel):
             tools=sample.get("tools"),
             thinking_mode=sample.get("thinking_mode"),
             reasoning_effort=sample.get("reasoning_effort"),
-            drop_thinking=sample.get("drop_thinking", True),
+            drop_thinking=sample.get("drop_thinking", default_drop_thinking),
         )
         # 逐条校验，避免前一条推理内容使后续消息的 thinking 别名漏检。
         has_reasoning = False
