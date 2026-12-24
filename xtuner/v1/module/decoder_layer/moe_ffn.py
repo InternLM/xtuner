@@ -107,6 +107,7 @@ class MoEFFNConfig(BaseModel):
     with_shared_expert_gate: bool = False
     hidden_act: str = "silu"
     swiglu_limit: float | None = None
+    act_in_fp32: bool = False
     mlp_bias: bool = False
     gate_bias: bool = False
     moe_bias: bool = False
@@ -237,6 +238,7 @@ class MoEFFN(nn.Module):
             ep_tp_mesh=ep_tp_mesh,
             is_gated=resolved_cfg.is_gated,
             act_fn=resolved_cfg.act_fn,
+            act_takes_router_weights=resolved_cfg.moe_act_fn_cfg.takes_router_weights,
         )
         self.shared_experts: MoEMLP | None = None
         self.shared_expert_gate: nn.Module | None = None
@@ -248,6 +250,7 @@ class MoEFFN(nn.Module):
                 hidden_act=resolved_cfg.hidden_act,
                 mlp_bias=resolved_cfg.mlp_bias,
                 swiglu_limit=resolved_cfg.swiglu_limit,
+                act_in_fp32=resolved_cfg.act_in_fp32,
                 float8_cfg=float8_cfg,
             )
             if resolved_cfg.with_shared_expert_gate:

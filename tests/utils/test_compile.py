@@ -1,5 +1,5 @@
-from ast import literal_eval
 import re
+from ast import literal_eval
 
 import pytest
 import torch
@@ -16,30 +16,41 @@ from xtuner.v1.model import (
 from xtuner.v1.model.moe.moe import MOE_EP_COMPILE_CFG, MOE_NON_EP_COMPILE_CFG, MoE
 from xtuner.v1.model.moe.qwen3_5_text import (
     MOE_EP_COMPILE_CFG as QWEN35_MOE_EP_COMPILE_CFG,
+)
+from xtuner.v1.model.moe.qwen3_5_text import (
     MOE_NON_EP_COMPILE_CFG as QWEN35_MOE_NON_EP_COMPILE_CFG,
+)
+from xtuner.v1.model.moe.qwen3_5_text import (
     Qwen3_5_VLTextMoE,
     Qwen3_5_VLTextMoE35BA3BConfig,
 )
+from xtuner.v1.module.dispatcher.agrs import MoEAGRSPostDispatchResult
 from xtuner.v1.module.dispatcher.base import (
     NaiveCombineResult,
     NaiveDispatchResult,
+    NaivePostDispatchResult,
     NaivePreCombineResult,
     NaivePreDispatchResult,
+    PostDispatchResult,
 )
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllPostDispatchResult
 from xtuner.v1.utils import get_logger
 
 
 logger = get_logger()
 
 
-@pytest.mark.parametrize("model_cfg", [
-    Qwen3Dense8BConfig,
-    Qwen3MoE30BA3Config,
-    Qwen3VLMoE30BA3Config,
-    GptOss21BA3P6Config,
-    InternVL3P5Dense1BConfig,
-    DeepSeekV3Config,
-])
+@pytest.mark.parametrize(
+    "model_cfg",
+    [
+        Qwen3Dense8BConfig,
+        Qwen3MoE30BA3Config,
+        Qwen3VLMoE30BA3Config,
+        GptOss21BA3P6Config,
+        InternVL3P5Dense1BConfig,
+        DeepSeekV3Config,
+    ],
+)
 @pytest.mark.parametrize("compile", [None, False])
 def test_compile_model(model_cfg, compile):
     with LogCapture(logger) as cap:
@@ -62,7 +73,6 @@ def test_compile_model(model_cfg, compile):
     for key, val in matched:
         matched_compile_cfg[key] = literal_eval(val)
 
-
     compile_cfg = model.compile_cfg
     assert matched_compile_cfg == compile_cfg
 
@@ -80,7 +90,9 @@ def test_compile_model_exception():
 
     with pytest.raises(Exception):
         with torch.device("meta"):
-            Qwen3Dense8BConfig(compile_cfg={"xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.fuck": {}}).build()
+            Qwen3Dense8BConfig(
+                compile_cfg={"xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.fuck": {}}
+            ).build()
 
 
 @pytest.mark.parametrize(
@@ -119,3 +131,11 @@ def test_naive_dispatcher_compile_result_typeddicts_have_no_optional_keys():
     assert NaiveDispatchResult.__optional_keys__ == frozenset()
     assert NaivePreCombineResult.__optional_keys__ == frozenset()
     assert NaiveCombineResult.__optional_keys__ == frozenset()
+    # 派发收尾的结果同样：路由权重这个键必须总在，不用时给 None，否则 non-EP 的 MoE 编译不了。
+    for result in (
+        PostDispatchResult,
+        NaivePostDispatchResult,
+        TorchAll2AllPostDispatchResult,
+        MoEAGRSPostDispatchResult,
+    ):
+        assert result.__optional_keys__ == frozenset()
