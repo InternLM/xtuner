@@ -13,5 +13,7 @@ def cal_grad_norm(grads: List[DTensor], dtype=torch.float32):
         total_norm = cal_total_norm(grads, norm_type=2.0, foreach=True, dtype=dtype)
         total_norms.append(total_norm)
     grad_norm = torch.linalg.vector_norm(torch.stack(total_norms), ord=2.0, dtype=dtype)
-    grad_norm = grad_norm.to(grads[0].dtype)
+    # 显式选择 FP64 时保留范数精度，裁剪系数在乘入实际梯度时再转为梯度精度。
+    if dtype != torch.float64:
+        grad_norm = grad_norm.to(grads[0].dtype)
     return grad_norm, grouped_grads

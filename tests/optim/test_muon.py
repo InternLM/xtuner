@@ -12,6 +12,15 @@
                           (all_to_all, agrs, local, subgroup_allgather).
 4. TestMuonConfigBackend — CPU optimizer construction.
     test_muon_nesterov_build                 默认开启或显式关闭 Nesterov 时，各参数组继承配置
+    test_swapped_local_expert_step  分批更新完整专家，检查末批、动量和每步显存峰值
+TestMuonSwapStaging — Host-to-device batches of initialized optimizer states.
+    test_large_adamw_swap_step               大矩阵分块搬运、更新和锁页状态
+
+5. TestMuonHostLoad — Restore swapped moments without temporary device copies.
+    test_prepare_swapped_state_without_a_step  准备 DCP 目标缓冲区时跳过冻结参数且不推进步数
+    test_external_state_hooks_and_retry  普通状态字典保留加载钩子，失败后可以重试
+    test_disabled_keeps_torch_loading  禁用换出时保留原有加载行为
+
 """
 
 import copy
@@ -29,7 +38,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import distribute_tensor
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.distributed.tensor.placement_types import Shard
 
 from xtuner._testing.testcase import DeterministicDDPTestCase
@@ -39,7 +48,7 @@ from xtuner.v1.engine.train_engine import TrainEngine
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseMLP
 from xtuner.v1.optim import AdamW, SwapAdamW
-from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, zeropower_via_newtonschulz5
+from xtuner.v1.optim.muon import Muon, _muonsplit_newton_schulz, adamw_update_foreach, zeropower_via_newtonschulz5
 
 
 # ─── Test: Newton-Schulz functions ───────────────────────────────────────────
@@ -78,6 +87,90 @@ class TestNewtonSchulz(DeterministicDDPTestCase):
             assert not torch.isnan(result1).any()
             assert not torch.isnan(result2).any()
             torch.testing.assert_close(result1, result2, atol=3e-2, rtol=3e-2)
+
+    @pytest.mark.gpu
+    def test_pytorch_iteration_is_its_formulas(self):
+        """The iteration writes its buffers in place; the result is that of the
+        formulas it stands for, bit for bit."""
+        self.create_pg("cuda")
+        constants = [
+            (4.0848, -6.8946, 2.9270),
+            (3.9505, -6.3029, 2.6377),
+            (3.7418, -5.5913, 2.3037),
+            (2.8769, -3.1427, 1.2046),
+            (2.8366, -3.0525, 1.2012),
+        ]
+
+        def formulas(gradient, epsilon):
+            x = gradient.to(dtype=torch.bfloat16)
+            transposed = x.size(-2) > x.size(-1)
+            if transposed:
+                x = x.mT
+            x = x / (x.norm(dim=(-2, -1), keepdim=True) + epsilon)
+            for a, b, c in constants:
+                gram = x @ x.mT
+                scaled = b * gram + c * (gram @ gram)
+                x = a * x + scaled @ x
+            return x.mT if transposed else x
+
+        torch.manual_seed(0)
+        # A wide matrix, a tall one, a batch of square ones and a batch of wide ones.
+        for shape in ((64, 128), (128, 64), (3, 96, 96), (2, 64, 128)):
+            gradient = torch.randn(*shape, device="cuda", dtype=torch.float32)
+            result = zeropower_via_newtonschulz5(gradient, epsilon=1e-7)
+            assert torch.equal(result, formulas(gradient, 1e-7)), shape
+
+    @pytest.mark.gpu
+    def test_adamw_step_is_its_formulas(self):
+        """The step releases its intermediates early and reuses the
+        denominator's buffers; weights, momentum and variance are those of the
+        formulas it stands for, bit for bit."""
+        self.create_pg("cuda")
+
+        def formulas(weights, gradients, momentum, variance, lr, beta1, beta2, weight_decay, step, epsilon):
+            weights = [weight.clone() for weight in weights]
+            momentum = [buffer.clone() for buffer in momentum]
+            variance = [buffer.clone() for buffer in variance]
+            size = len(weights)
+            cast = [gradient.to(dtype=momentum[0].dtype) for gradient in gradients]
+            torch._foreach_lerp_(momentum, cast, [1 - beta1] * size)
+            squares = torch._foreach_mul(cast, cast)
+            squares = [square.to(dtype=variance[0].dtype) for square in squares]
+            torch._foreach_lerp_(variance, squares, [1 - beta2] * size)
+            denominator = torch._foreach_sqrt(variance)
+            torch._foreach_div_(denominator, (1 - beta2**step).sqrt())
+            torch._foreach_add_(denominator, [epsilon] * size)
+            torch._foreach_mul_(weights, 1 - lr * weight_decay)
+            update = torch._foreach_div(momentum, denominator)
+            torch._foreach_mul_(update, lr / (1 - beta1**step))
+            torch._foreach_sub_(weights, update)
+            return weights, momentum, variance
+
+        lr, beta1, beta2, decay = (torch.tensor(value, device="cuda") for value in (1e-3, 0.9, 0.95, 0.01))
+        torch.manual_seed(0)
+        shapes = [(1024, 512), (512, 1024), (777, 333), (4096,)]
+        # Gradients in the parameters' dtype, and gradients in bfloat16 for float32 parameters.
+        for gradient_dtype in (torch.float32, torch.bfloat16):
+            weights = [torch.randn(*shape, device="cuda") for shape in shapes]
+            momentum = [torch.randn(*shape, device="cuda") * 0.1 for shape in shapes]
+            variance = [torch.rand(*shape, device="cuda") for shape in shapes]
+            expected = (
+                [weight.clone() for weight in weights],
+                [buffer.clone() for buffer in momentum],
+                [buffer.clone() for buffer in variance],
+            )
+            for step in (1, 2, 3):
+                gradients = [torch.randn(*shape, device="cuda", dtype=gradient_dtype) for shape in shapes]
+                copies = [gradient.clone() for gradient in gradients]
+                adamw_update_foreach(weights, gradients, momentum, variance, lr, beta1, beta2, decay, step, 1e-8)
+                expected = formulas(
+                    expected[0], gradients, expected[1], expected[2], lr, beta1, beta2, decay, step, 1e-8
+                )
+                for actual, reference in zip(weights + momentum + variance, expected[0] + expected[1] + expected[2]):
+                    assert torch.equal(actual, reference), (gradient_dtype, step)
+                # The gradients are read, not written.
+                for gradient, copy in zip(gradients, copies):
+                    assert torch.equal(gradient, copy)
 
     def test_muonsplit_matches_independent_blocks(self):
         # 行为：MuonSplit 必须逐逻辑块独立正交化、按块施加 lr 缩放，尾部多余行保持为零
@@ -189,7 +282,9 @@ class ToyMoEModel(BaseModel):
         expert_out = torch.einsum("...ei,ehi->...eh", hidden, w2).sum(-2)
         h = h + expert_out
         logits = self.lm_head(h)
-        return logits.sum()
+        # Nonlinear loss keeps w2 grads full-rank for Newton-Schulz; sum over batch (divide only by
+        # non-batch dims) so ref_loss / ws matches FSDP's averaged local gradients.
+        return logits.square().sum() / logits.shape[-1]
 
     @overload  # type:ignore
     def __call__(self, input_ids: torch.Tensor) -> torch.Tensor: ...  # type:ignore
@@ -409,10 +504,140 @@ def test_muon_remainder_strategy_defaults_to_pad_all2all():
     assert Muon([param], enable_all2all=False)._remainder_strategy == "agrs"
 
 
+class TestMuonHostLoad:
+    """Restore moments on the host while preserving optimizer state and hooks."""
+
+    @pytest.mark.gpu
+    def test_prepare_swapped_state_without_a_step(self) -> None:
+        # 准备 DCP 目标缓冲区时跳过冻结参数且不推进步数。
+        x = nn.Parameter(torch.randn(4, 5))
+        y = nn.Parameter(torch.randn(3))
+        frozen = nn.Parameter(torch.empty(1), requires_grad=False)
+        opt = Muon(
+            [{"params": [x], "algorithm": "muon"}, {"params": [y, frozen], "algorithm": "adamw"}],
+            swap_optimizer=True,
+        )
+        assert not opt.state
+        assert opt.prepare_for_dcp_load()
+        assert set(opt.state[x]) == {"momentum", "lr_ratio"}
+        assert set(opt.state[y]) == {"momentum", "variance"}
+        assert frozen not in opt.state
+        for param in (x, y):
+            for key in ("momentum", "variance") if param is y else ("momentum",):
+                value = opt.state[param][key]
+                assert value.is_pinned() and not value.count_nonzero()
+        assert x.grad is None and y.grad is None
+        assert all(group["step"] == 0 for group in opt.param_groups)
+        moment = opt.state[x]["momentum"]
+        moment.fill_(3)
+        assert opt.prepare_for_dcp_load()
+        assert opt.state[x]["momentum"] is moment
+        assert torch.equal(moment, torch.full_like(x, 3))
+
+    @pytest.mark.gpu
+    def test_external_state_hooks_and_retry(self) -> None:
+        # 普通状态字典保留加载钩子，遇到不完整的 AdamW 状态后可重试。
+        x = nn.Parameter(torch.empty(5, 3))
+        y = nn.Parameter(torch.empty(2))
+        groups: list[dict[str, object]] = [
+            {"params": [x], "algorithm": "muon", "clip_grad": True},
+            {"params": [y], "algorithm": "adamw"},
+        ]
+        optimizer = Muon(groups, swap_optimizer=True)
+        saved = optimizer.state_dict()
+        saved["param_groups"][0].update(lr=0.25, step=5, params=["weight"])
+        saved["param_groups"][1].update(step=5, params=["bias"])
+        saved["state"] = {
+            "weight": {"momentum": torch.ones_like(x, dtype=torch.float64), "lr_ratio": 0.5},
+            "bias": {"momentum": torch.full_like(y, 2), "variance": torch.full_like(y, 3)},
+        }
+        events = []
+
+        def before(_optim, payload):
+            events.append("before")
+            assert "momentum" in payload["state"]["weight"]
+            return payload.copy()
+
+        def after(optim):
+            events.append("after")
+            assert torch.equal(optim.state[y]["variance"], saved["state"]["bias"]["variance"])
+
+        with optimizer.register_load_state_dict_pre_hook(before), optimizer.register_load_state_dict_post_hook(after):
+            optimizer.load_state_dict(saved)
+            assert optimizer.param_groups[0]["lr"] == 0.25
+            assert optimizer.param_groups[0]["step"] == 5
+            assert optimizer.param_groups[0]["clip_grad"]
+            assert optimizer.state[x]["lr_ratio"] == 0.5
+            original = optimizer.state[x]["momentum"]
+            assert original.dtype == x.dtype and torch.equal(original, torch.ones_like(x))
+
+            # A malformed late entry must leave earlier host buffers and the input dict untouched.
+            saved["state"]["weight"]["momentum"].fill_(4)
+            broken = copy.deepcopy(saved)
+            broken["state"]["bias"]["variance"] = torch.ones(1)
+            with pytest.raises(ValueError, match="variance"):
+                optimizer.load_state_dict(broken)
+            assert torch.equal(original, torch.ones_like(x))
+            del broken["state"]["bias"]["variance"]
+            with pytest.raises(ValueError, match="Missing Muon variance"):
+                optimizer.load_state_dict(broken)
+            assert torch.equal(original, torch.ones_like(x))
+            saved["state"]["bias"]["variance"].fill_(6)
+            optimizer.load_state_dict(saved)
+            assert optimizer.state[x]["momentum"] is original
+            assert torch.equal(original, torch.full_like(x, 4))
+        assert events == ["before", "after", "before", "before", "before", "after"]
+        assert saved["state"]["weight"]["momentum"].dtype == torch.float64
+        assert "clip_grad" not in saved["param_groups"][0]
+        optimizer.load_state_dict({**saved, "state": {}})
+        assert not optimizer.state
+
+    def test_disabled_keeps_torch_loading(self) -> None:
+        # 关闭换出时不预分配状态，由 PyTorch 根据参数的 dtype 恢复。
+        param = nn.Parameter(torch.empty(3, 3))
+        optimizer = Muon([param], swap_optimizer=False)
+        assert not optimizer.prepare_for_dcp_load() and not optimizer.state
+        saved = optimizer.state_dict()
+        saved["state"][0] = {"momentum": torch.ones_like(param, dtype=torch.float64)}
+        optimizer.load_state_dict(saved)
+        assert optimizer.state[param]["momentum"].dtype == param.dtype
+        assert torch.equal(optimizer.state[param]["momentum"], torch.ones_like(param))
+
+
 class TestMuonSingleGPU(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
         return 1
+
+    @pytest.mark.gpu
+    def test_swapped_local_expert_step(self) -> None:
+        # 本卡独占的专家数无法均分，逐步检查参数和动量与常驻版本一致。
+        self.create_pg("cuda")
+        mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("fsdp",))
+        experts = 33
+        data = torch.randn(experts * 1024, 4096, device="cuda")
+        param = nn.Parameter(distribute_tensor(data, mesh, [Shard(0)]))
+        expected = nn.Parameter(param.detach().clone())
+        optimizer = Muon([{"params": [param], "num_experts": experts}], nesterov=True, swap_optimizer=True)
+        resident = Muon([{"params": [expected], "num_experts": experts}], nesterov=True)
+        for _ in range(2):
+            param.grad = torch.randn_like(param)
+            expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            extra = torch.cuda.max_memory_allocated() - baseline
+            assert extra < 2 * data.nbytes, (extra, data.nbytes)
+            p_local = param.to_local() if isinstance(param, DTensor) else param
+            e_local = expected.to_local() if isinstance(expected, DTensor) else expected
+            assert torch.equal(p_local, e_local)
+            raw_m = optimizer.state[param]["momentum"]
+            momentum = raw_m.to_local() if isinstance(raw_m, DTensor) else raw_m
+            raw_ref_m = resident.state[expected]["momentum"]
+            ref_momentum = raw_ref_m.to_local() if isinstance(raw_ref_m, DTensor) else raw_ref_m
+            assert momentum.is_pinned()
+            assert torch.equal(momentum.cuda(), ref_momentum)
 
     def test_triton_optimizer_step(self) -> None:
         """Compare three sharded updates from identical gradients with an
@@ -520,6 +745,7 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             )
 
     @parametrize.parametrize("use_triton", [False, True])
+    @pytest.mark.gpu
     def test_swap_optimizer_matches_device_state_and_loads_pinned(self, use_triton: bool) -> None:
         """Keep nonzero momentum and identical next updates across swap and DCP
         resume."""
@@ -587,7 +813,23 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             loaded_engine.model_cfg = loaded_model.config
             loaded_engine.optimizer = loaded_optimizer
             loaded_engine.has_freeze_params = False
-            loaded_engine.load_dcp(Path(directory) / "checkpoint")
+            # 记录 DCP 写入的目标缓冲区，确认恢复超参数时不再替换这份锁页内存。
+            pinned = {}
+
+            def capture_pinned(optim, _state):
+                for param, state in optim.state.items():
+                    for key, value in state.items():
+                        if key in ("momentum", "variance"):
+                            pinned[param, key] = value
+
+            with (
+                loaded_optimizer.register_load_state_dict_pre_hook(capture_pinned),
+                patch.object(loaded_optimizer, "step", side_effect=AssertionError("unexpected optimizer step")),
+            ):
+                loaded_engine.load_dcp(Path(directory) / "checkpoint")
+            assert pinned
+            for (param, key), previous in pinned.items():
+                assert loaded_optimizer.state[param][key] is previous
 
         for p, q in zip(swap_model.parameters(), loaded_model.parameters()):
             assert torch.equal(p.to_local(), q.to_local())
@@ -1130,3 +1372,39 @@ class TestMuonFSDP(DeterministicDDPTestCase):
                 atol=1e-2,
                 rtol=1e-2,
             )
+
+
+class TestMuonSwapStaging:
+    """Bound the device buffers of swapped AdamW states."""
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_large_adamw_swap_step(self) -> None:
+        # 大矩阵末块不满，逐步核对不同尺寸参数的更新和锁页状态。
+        large = nn.Parameter(torch.randn(8193, 8192, device="cuda"))
+        small = nn.Parameter(torch.randn(13, device="cuda"))
+        params = [small, large]
+        reference = [nn.Parameter(p.detach().clone()) for p in params]
+        optimizer = Muon(
+            [{"params": params, "algorithm": "adamw"}],
+            swap_optimizer=True,
+        )
+        resident = Muon([{"params": reference, "algorithm": "adamw"}])
+        for step in range(3):
+            for param, expected in zip(params, reference):
+                param.grad = torch.randn_like(param)
+                expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            peak = torch.cuda.max_memory_allocated() - baseline
+            # 第一步还包括优化器状态的延迟创建。之后的每一步都只应分块搬入已存在的两个矩。
+            if step:
+                assert peak < 2 * large.nbytes, (peak, large.nbytes)
+            for param, expected in zip(params, reference):
+                assert torch.equal(param, expected)
+                for key in ("momentum", "variance"):
+                    actual = optimizer.state[param][key]
+                    assert actual.is_pinned()
+                    assert torch.equal(actual.to(expected.device), resident.state[expected][key])
