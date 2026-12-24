@@ -12,6 +12,9 @@ Under sequence parallelism the ranks of a group share the images of a row: each 
 of them, and they exchange what they made (:meth:`_align_sharded`).
 """
 
+from collections.abc import Mapping
+from pathlib import Path
+
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import override
@@ -50,6 +53,12 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
 
     config: DeepseekV41BaseConfig
     language_model: DeepseekV41
+
+    @override
+    def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
+        # The last submodule can copy the source config again. Reconcile the
+        # final config once the index includes vision, aligner and text weights.
+        self.language_model._write_hf_index(hf_dir, weight_map)
 
     @property
     @override
@@ -178,9 +187,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 aligned = self._align(patches, grid)
         return aligned
 
-    def _merge_images(
-        self, embedded: torch.Tensor, seq_ctx: SequenceContext, images: AlignedImages
-    ) -> torch.Tensor:
+    def _merge_images(self, embedded: torch.Tensor, seq_ctx: SequenceContext, images: AlignedImages) -> torch.Tensor:
         """Write what the vision side made of the images over the embeddings of
         the image spans.
 

@@ -45,13 +45,12 @@ the first loss differed by
 2.3e-4 relative and an update took 14.6 s at the median against 15.2 s and 16.1 s with them eager
 (on the stack before the re-cut, the same day: 14.7 s against 15.9 s and 15.8 s).
 
-Nothing is saved unless an interval is given in the environment (``CHECKPOINT_INTERVAL`` or
-``SNAPSHOT_INTERVAL``): the trainer would save once, at the last step, were it given no interval at
-all. The model is not exported in the HuggingFace format: its Engram tables are split by rows over
-the GPUs, which the export refuses, so ``HF_INTERVAL`` is refused here too
-(``docs/design/model/deepseek_v41_flash.md``, §9.7). The trainer's switch is
-``DEBUG_SKIP_SAVE``, on here unless an interval is given; given as off with no interval it is
-refused, since the trainer would then save once, at the last step.
+Saving is off by default. Set ``CHECKPOINT_INTERVAL`` or ``SNAPSHOT_INTERVAL`` to save training
+state independently of Hugging Face exports. ``DEBUG_SKIP_SAVE=1`` disables both.
+Set ``HF_INTERVAL`` to a positive number to export weights to a shared filesystem. Each rank
+writes its own Engram rows. A full release table takes about 183 GiB of disk in BF16.
+Use ``RESUME_FROM`` for a DCP checkpoint or ``AUTO_RESUME=1`` for the latest training state in
+``WORK_DIR``. Keep the source weights for frozen parameters. HF exports omit optimizer state.
 """
 
 import os
@@ -61,7 +60,7 @@ from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
-from xtuner.v1.train import TrainerConfig
+from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
 def _get_bool_env(name: str, default: bool = False) -> bool:
@@ -72,23 +71,13 @@ def _get_interval_env(name: str) -> int | None:
     return int(os.environ[name]) if name in os.environ else None
 
 
-# The trainer saves once, at the last step, when a model that can be saved is given no interval at
-# all. Here nothing is saved unless an interval is asked for. The model is never exported in the
-# HuggingFace format: the Engram tables are split by rows, which the export refuses.
-SAVE_INTERVALS = ("CHECKPOINT_INTERVAL", "SNAPSHOT_INTERVAL")
-if "HF_INTERVAL" in os.environ:
-    raise ValueError(
-        "HF_INTERVAL: the export in the HuggingFace format is refused while the Engram tables are split by "
-        "rows, as they are here; save the training state instead (docs/design/model/deepseek_v41_flash.md, §9.7)."
-    )
-save_asked = any(name in os.environ for name in SAVE_INTERVALS)
-# `DEBUG_SKIP_SAVE` is what the trainer reads. It is on here unless an interval is given; given as off
-# with no interval, it would have the trainer save once, at the last step, like no switch at all.
+# Pass zero rather than None to avoid an implicit final HF export on a DCP-only run.
+hf_interval = int(os.environ.get("HF_INTERVAL", "0"))
+save_asked = hf_interval > 0 or any(name in os.environ for name in ("CHECKPOINT_INTERVAL", "SNAPSHOT_INTERVAL"))
 skip_save = _get_bool_env("DEBUG_SKIP_SAVE", not save_asked)
 if "DEBUG_SKIP_SAVE" in os.environ and not skip_save and not save_asked:
     raise ValueError(
-        "DEBUG_SKIP_SAVE is off and no interval is given: the trainer would then write the model in "
-        "HuggingFace format once, at the last step. Give an interval, or leave DEBUG_SKIP_SAVE alone."
+        "DEBUG_SKIP_SAVE is off but no save interval is enabled. Give an interval or leave DEBUG_SKIP_SAVE unset."
     )
 
 
@@ -98,6 +87,11 @@ VL_MEDIA_ROOT = os.environ.get("VL_MEDIA_ROOT", VL_DATA_PATH)
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_vl_sft")
+resume_from = os.environ.get("RESUME_FROM") or None
+auto_resume = _get_bool_env("AUTO_RESUME")
+if auto_resume and resume_from:
+    raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
+
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
 sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
 pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
@@ -200,9 +194,11 @@ trainer = TrainerConfig(
     sp_size=int(os.environ.get("SP_SIZE", "1")),
     checkpoint_interval=_get_interval_env("CHECKPOINT_INTERVAL"),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    hf_interval=0,  # never: the export is refused, see above
+    hf_interval=hf_interval,
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
     snapshot_interval=_get_interval_env("SNAPSHOT_INTERVAL"),
+    auto_resume=auto_resume,
+    load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],

@@ -21,7 +21,7 @@ import json
 import math
 import os
 import re
-from concurrent.futures import Future
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -63,6 +63,7 @@ from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     load_token_map,
     shard_row_range,
 )
+from xtuner.v1.module.decoder_layer.deepseek_v41.engram_save import save_engram_rows
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import SinglePassHCConfig, hc_collapse
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.module.mtp import MTPConfig
@@ -125,6 +126,30 @@ _QUANTIZED_WEIGHT = re.compile(
     r"^layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
     r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))\.weight$"
 )
+
+
+def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
+    text = raw.get("text_config", raw)
+    # Released FP8/FP4 weights have a sibling .scale, XTuner FP8 uses
+    # .weight_scale_inv. A decoded BF16 export carries neither.
+    quantized = any(
+        (key.endswith(".scale") and key.removesuffix(".scale") + ".weight" in weight_map)
+        or (key.endswith("_scale_inv") and key.removesuffix("_scale_inv") in weight_map)
+        for key in weight_map
+    )
+    if not quantized:
+        raw.pop("quantization_config", None)
+        text.pop("quantization_config", None)
+
+    stages = {int(match[1]) for key in weight_map if (match := re.match(r"^mtp\.(\d+)\.", key))}
+    if stages != set(range(len(stages))):
+        raise ValueError("Exported DSpark stages must be contiguous starting at mtp.0")
+    if stages or "num_nextn_predict_layers" in text:
+        text["num_nextn_predict_layers"] = len(stages)
+    if not stages:
+        for field in list(text):
+            if field.startswith("dspark_"):
+                del text[field]
 
 
 class DeepseekV41(MoE):
@@ -220,23 +245,6 @@ class DeepseekV41(MoE):
             layers[str(layer_idx)] = layer
         layers.__class__.__repr__ = module_dict_repr  # type: ignore[method-assign]
         return layers
-
-    @override
-    def save_hf(self, hf_dir: Path | str, save_dtype: torch.dtype = torch.bfloat16, safetensors_prefix: str = "model"):
-        """Save in the released format; refused while the Engram tables are
-        split by rows."""
-        self._refuse_split_engram_tables()
-        super().save_hf(hf_dir, save_dtype, safetensors_prefix)
-
-    @override
-    def async_save_hf(
-        self,
-        hf_dir: Path | str,
-        save_dtype: torch.dtype = torch.bfloat16,
-        safetensors_prefix: str = "model",
-    ) -> Future[Path]:
-        self._refuse_split_engram_tables()
-        return super().async_save_hf(hf_dir, save_dtype, safetensors_prefix)
 
     def _compression_alignment(self) -> int:
         """The alignment of a packed row: the least common multiple of the compression ratios."""
@@ -482,26 +490,6 @@ class DeepseekV41(MoE):
                 tables.append(engram.embed)
         return tables
 
-    def _refuse_split_engram_tables(self) -> None:
-        """Both exports would gather every table whole; refused until they can
-        copy the released rows."""
-        if any(table.is_sharded for table in self._engram_tables()):
-            raise NotImplementedError("Engram tables split by rows cannot be exported in the released format yet")
-
-    @override
-    def _prepare_async_hf_snapshot(
-        self,
-        save_dtype: torch.dtype = torch.bfloat16,
-        safetensors_prefix: str = "model",
-        device: torch.device | str = DEVICE,
-    ) -> tuple[list[tuple[str, list[str]]], dict[str, str]]:
-        # A compose model exports through this hook of its parts, without going through
-        # ``async_save_hf`` of the language model.
-        self._refuse_split_engram_tables()
-        return super()._prepare_async_hf_snapshot(
-            save_dtype=save_dtype, safetensors_prefix=safetensors_prefix, device=device
-        )
-
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
         """Split every Engram table by rows over the ranks, once.
 
@@ -640,6 +628,43 @@ class DeepseekV41(MoE):
         if self.engram_hash is not None:
             self.engram_hash.init_weights()
         return loaded
+
+    @override
+    def _write_hf_index(self, hf_dir: Path, weight_map: Mapping[str, str]) -> None:
+        # Both sync and async exports have the global key set here. Async tensor
+        # files need not exist yet, so inspect names rather than opening shards.
+        path = hf_dir / "config.json"
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw.get("model_type") == "deepseek_v41":
+                _align_export_config(raw, weight_map)
+                path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        super()._write_hf_index(hf_dir, weight_map)
+
+    @override
+    def _prepare_hf_save_params(
+        self, hf_dir: Path, safetensors_prefix: str
+    ) -> tuple[list[tuple[torch.Tensor, LoadSpec]], dict[str, str]]:
+        params, weight_map = super()._prepare_hf_save_params(hf_dir, safetensors_prefix)
+        if not self.engram_tables_split:
+            if any(table.is_sharded for table in self._engram_tables()):
+                raise RuntimeError("Finish splitting the Engram tables before exporting the model")
+            return params, weight_map
+
+        # A single released table occupies 183 GiB in BF16. Even a one-item save bucket would
+        # exceed an H200. Write the row shards in place before the ordinary HF snapshot is staged.
+        remaining = []
+        for param, spec in params:
+            if not spec.name.endswith(".engram.embed.weight"):
+                remaining.append((param, spec))
+                continue
+            (key,) = spec.global_hf_keys
+            filename = f"{safetensors_prefix}-engram-{spec.name.split('.')[1]}.safetensors"
+            dtype = self.precision.save_dtype(spec.name, param.dtype, is_buffer=False)
+            save_engram_rows(hf_dir / filename, key, param, dtype, self.config.hf_save_cfg.bucket_size)
+            if dist.get_rank() == 0:
+                weight_map[key] = filename
+        return remaining, weight_map
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
@@ -966,5 +991,6 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The released configuration is copied verbatim when saving."""
+        """Start from the source config and align it with the exported
+        weights."""
         return None

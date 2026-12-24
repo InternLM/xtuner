@@ -40,8 +40,13 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     TEXT,
     image_span,
 )
-from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41AlignerConfig, DeepseekV41BaseConfig
-from xtuner.v1.model.compose.deepseek_v41 import modeling_aligner, modeling_deepseek_v41, modeling_vision
+from xtuner.v1.model.compose.deepseek_v41 import (
+    DeepseekV41AlignerConfig,
+    DeepseekV41BaseConfig,
+    modeling_aligner,
+    modeling_deepseek_v41,
+    modeling_vision,
+)
 from xtuner.v1.model.compose.deepseek_v41.modeling_aligner import AlignedImages
 from xtuner.v1.model.compose.deepseek_v41.modeling_vision import DeepseekV41VisionBlock
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41, DeepseekV41Config
@@ -541,7 +546,6 @@ class TestReadingTheGrid:
         assert grid.tolist() == [[1, 1, 1]] and grid.device.type == "cpu"
 
 
-
 # --------------------------------------------------------------------------- the router bias of the image tokens
 
 
@@ -645,6 +649,10 @@ class TestLoading:
         image-token router bias of every layer comes back bit for bit, in float32, and a tensor the
         cast put in bfloat16 comes back as its rounding."""
         source = write_checkpoint(build(), tmp_path / "source")
+        original_config = json.loads((source / "config.json").read_text())
+        raw = {**original_config, "quantization_config": {"quant_method": "fp8"}}
+        raw["text_config"] = {**raw["text_config"], "num_nextn_predict_layers": 3, "dspark_block_size": 5}
+        (source / "config.json").write_text(json.dumps(raw))
         model = build(DeepseekV41BaseConfig.from_hf(source))
         load_on_cpu(model, source, strict=True)
         parts = ("language_model", "vision_tower", "multi_modal_projector")
@@ -679,7 +687,10 @@ class TestLoading:
         finally:
             dist.destroy_process_group()
         assert (saved / "model.safetensors.index.json").is_file()
-        reloaded = build(DeepseekV41BaseConfig.from_hf(source))
+        assert json.loads((source / "config.json").read_text()) == raw
+        original_config["text_config"]["num_nextn_predict_layers"] = 0
+        assert json.loads((saved / "config.json").read_text()) == original_config
+        reloaded = build(DeepseekV41BaseConfig.from_hf(saved))
         load_on_cpu(reloaded, saved, strict=True)
         came_back = {"exact": 0, "rounded": 0}
         for part in parts:

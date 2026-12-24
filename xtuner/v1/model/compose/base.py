@@ -1,4 +1,3 @@
-import json
 import multiprocessing as py_mp
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -205,8 +204,7 @@ class BaseComposeModel(BaseModel):
         update_weight_map_from_safetensors_index(weight_map_dict, hf_dir)
 
         if dist.get_rank() == 0:
-            with open(hf_dir / "model.safetensors.index.json", "w") as f:
-                json.dump({"weight_map": weight_map_dict}, f, indent=4)
+            self._write_hf_index(hf_dir, weight_map_dict)
         dist.barrier()
 
     def async_save_hf(
@@ -245,6 +243,7 @@ class BaseComposeModel(BaseModel):
             (self.multi_modal_projector, "model-projector"),
         ):
             file_to_names, weight_map = module._prepare_async_hf_snapshot(
+                hf_dir=tmp_hf_dir,
                 save_dtype=save_dtype,
                 safetensors_prefix=prefix,
                 device=DEVICE,
