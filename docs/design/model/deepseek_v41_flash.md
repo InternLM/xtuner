@@ -160,8 +160,7 @@ old path.
   `get_muon_excluded_params` (§3.12), `moe_gate_up_joint`, and
   `split_fused_projections`; `optim/muon.py`: the AdamW step releases its
   intermediates early and Newton-Schulz keeps its buffers in place, both on
-  the default path of every Muon run (§3.12); `swap_optimizer_bytes`, part of
-  the state on the host.
+  the default path of every Muon run (§3.12).
 - `model/base.py`: `BaseModel._fsdp_ignored_params`, the parameters a model
   shards itself (§3.11).
 - `utils/loader.py`: `HFCheckpointLoader.load_rows` (§3.11).
@@ -348,9 +347,7 @@ counts. Two things in this model do not fit a rule by shape:
   `sqrt(rows / columns)`, about 400 times.
 
 The Muon state is one momentum per parameter, against two moments for AdamW;
-with `SWAP_OPTIMIZER=1` it stays in host memory, as AdamW's does, and
-`swap_optimizer_bytes` keeps only as many bytes of it there per rank as given,
-the largest parameters first. Two rewrites of the optimizer are on the default
+with `SWAP_OPTIMIZER=1` it stays in host memory, as AdamW's does. Two rewrites of the optimizer are on the default
 path of every Muon run and have no switch: the AdamW step releases its
 intermediates early and Newton-Schulz keeps its buffers in place. Both are
 bitwise equal to what they replace; on this model's eight-GPU Muon run the
@@ -1003,41 +1000,45 @@ allocator's account was not located.
 
 ## 8. Commit plan (stacked)
 
-The integration is six stacked PRs on `main`, #2467, #2468, #2470, #2472,
-#2474 and #2475; each one is checked on its own (pydantic check, its tests)
-before the next. It was cut into nine at first; the three layers in between
-were folded into the layer above them, and the numbers of the six that
-remain did not change.
+The integration is seven stacked PRs on `main`; each one is checked on its
+own (pydantic check, its tests) before the next. It was six at one point,
+with the Muon changes a layer of their own and the Engram tables inside the
+attention layer; the Engram tables moved out on their own, the Muon changes
+that stayed moved into the first layer, and the partial swap of the optimizer
+state was dropped: the stock `swap_optimizer` switch swaps all of it.
 
-1. **Operations and router** (#2467): the cache quantization, the weight
-   dequantization, the FP32 clamped SwiGLU with the routing weight and the
-   FP32 unpermute-sum; `sqrtsoftplus` scoring and the routing weight carried
-   into the experts' activation, with the dispatchers and `_routed_experts`.
-2. **Muon** (#2468): non-matrix parameters kept out of Muon, gate and up as
-   one matrix, fused projections whole (`get_muon_excluded_params`,
+1. **Operations, router and the Muon conventions**: the cache quantization,
+   the weight dequantization, the FP32 clamped SwiGLU with the routing weight
+   and the FP32 unpermute-sum; `sqrtsoftplus` scoring and the routing weight
+   carried into the experts' activation, with the dispatchers and
+   `_routed_experts`; the non-matrix parameters kept out of Muon, gate and up
+   as one matrix, fused projections whole (`get_muon_excluded_params`,
    `moe_gate_up_joint`, `split_fused_projections`); the AdamW step's
-   intermediates released early and Newton-Schulz's buffers in place;
-   `swap_optimizer_bytes`.
-3. **The attention side** (#2470): the CSA² attention modules with the
-   attention sink on the `flash_mla_cudnn` backend, then the single-pass mHC
-   and Engram modules.
-4. **The text backbone under sequence parallelism** (#2472): the model; the
-   parity tests against AutoModel and the released weights; the chat
-   template; the SFT example, the single-node example on the first four
-   layers and this note; local queries with gathered K/V under `SP_SIZE`,
-   the 8-GPU parity test.
-5. **The vision side** (#2474): the image blocks of the chat template, the
-   tokenize function and the collator; the vision tower and the aligner.
-6. **The vision-language model** (#2475): images in the backbone, the
-   documentation and the examples, and the images of a row shared over the
+   intermediates released early and Newton-Schulz's buffers in place.
+2. **The Engram tables**: the compressed token map, the N-gram hash into
+   logical rows, the row-sharded table and the gated block that hashes once
+   per forward.
+3. **The attention side**: the CSA² attention modules with the attention sink
+   on the `flash_mla_cudnn` backend, then the single-pass mHC and the decoder
+   layer.
+4. **The text backbone under sequence parallelism**: the model; the parity
+   tests against AutoModel and the released weights; the chat template; the
+   SFT example, the single-node example on the first four layers and this
+   note; local queries with gathered K/V under `SP_SIZE`, the 8-GPU parity
+   test.
+5. **The vision-language data**: the image blocks of the chat template, the
+   tokenize function and the collator.
+6. **The vision tower and the aligner**.
+7. **The vision-language model**: images in the backbone, the documentation
+   and the examples, and the images of a row shared over the
    sequence-parallel ranks (§9).
 
 ## 9. Vision: images in the backbone
 
 Sections 1 to 8 are the text backbone alone. This section is what came
-after, in the last two layers of the stack: the vision side, that is the
-data, the vision tower and the aligner (5), and the model that reads images,
-with the documentation and the examples (6). Status (2026-12-23): checked on the CPU, in FP32, on small
+after, in the last three layers of the stack: the vision-language data (5),
+the vision tower and the aligner (6), and the model that reads images, with
+the documentation and the examples (7). Status (2026-12-23): checked on the CPU, in FP32, on small
 configurations, against the released `inference` code and against AutoModel,
 and on one node of eight H200: on the small configurations, and on the
 released weights of the first four layers with their vision side, over twenty
