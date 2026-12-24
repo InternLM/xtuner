@@ -20,6 +20,8 @@ from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from xtuner.v1.config import FSDPConfig
+from xtuner.v1.float8.float8_linear_tile_wise import TileWiseFloat8Linear
+from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.utils.model_offload import offload_to_pinned_cpu
 from xtuner.v1.utils.pinned_memory import allocate_pinned_like
@@ -182,6 +184,173 @@ class TestModelOffloadCPU:
         offload_to_pinned_cpu(model)
         model.value.sum().backward()
         torch.testing.assert_close(model.value.grad, torch.ones(2))
+
+
+class TestTilewiseModelOffloadCPU:
+    """Tilewise FP8 wrapper offload pooling exercised without a CUDA driver."""
+
+    @pytest.fixture
+    def model_offload(self, monkeypatch: pytest.MonkeyPatch) -> Any:
+        module = importlib.import_module("xtuner.v1.utils.model_offload")
+        monkeypatch.setattr(module, "_is_cuda_tensor", lambda tensor: tensor.device.type in ("cpu", "cuda"))
+        original_empty = torch.empty
+
+        def empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+            kwargs.pop("pin_memory", None)
+            return original_empty(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", empty)
+        return module
+
+    def test_tilewise_wrapper_weights_pool_masters_and_preserve_metadata(self, model_offload: Any) -> None:
+        # 参数和非可微 buffer 共享主权重存储；与原生设备迁移一致，只保留量化类型和原始形状。
+        model = nn.Module()
+        values = [torch.arange(32.0).reshape(4, 8), torch.arange(32.0, 64.0).reshape(4, 8)]
+        for index, value in enumerate(values):
+            weight = nn.Parameter(WeightWithDynamicTilewiseFloat8CastTensor(value, torch.float8_e4m3fn, (2, 16)))
+            weight._precomputed_scale = torch.ones(1, 2)
+            model.register_parameter(f"w{index}", weight)
+        scale = torch.full((1, 2), 2.0)
+        precomputed_w = torch.ones(3, 4, dtype=torch.float8_e4m3fn)
+        model.register_buffer(
+            "b",
+            WeightWithDynamicTilewiseFloat8CastTensor(
+                torch.ones(4, 8), torch.float8_e4m3fn, (2, 16), scale, precomputed_w
+            ),
+        )
+        identities = {name: id(param) for name, param in model.named_parameters()}
+        model_offload.offload_to_pinned_cpu(model)
+        assert {name: id(param) for name, param in model.named_parameters()} == identities
+        weights = [model.w0, model.w1]
+        assert all(type(weight) is WeightWithDynamicTilewiseFloat8CastTensor for weight in weights)
+        assert all(weight._dtype == torch.float8_e4m3fn and weight._ori_shape == (2, 16) for weight in weights)
+        for weight, value in zip(weights, values, strict=True):
+            torch.testing.assert_close(weight._tensor, value)
+        assert weights[0]._tensor.untyped_storage().data_ptr() == weights[1]._tensor.untyped_storage().data_ptr()
+        assert type(model.b) is WeightWithDynamicTilewiseFloat8CastTensor
+        assert model.b._dtype == torch.float8_e4m3fn and model.b._ori_shape == (2, 16)
+        for wrapper in (*weights, model.b):
+            assert wrapper._precomputed_scale is None and wrapper._precomputed_w is None
+        torch.testing.assert_close(model.b._tensor, torch.ones(4, 8))
+        assert model.b._tensor.untyped_storage().data_ptr() == weights[0]._tensor.untyped_storage().data_ptr()
+
+    def test_fsdp_tilewise_weights_pool_padded_backing_views(self, model_offload: Any) -> None:
+        # FSDP 均分分片按 padded backing 分配，重包后的本地分片与 backing 共享 slab 存储并保留 spec。
+        dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
+        try:
+            mesh = init_device_mesh("cpu", (2,))
+            model = nn.Module()
+            model.a = TileWiseFloat8Linear(128, 128, bias=False)
+            model.b = TileWiseFloat8Linear(128, 128, bias=False)
+            fully_shard(model, mesh=mesh)
+            group = model._get_fsdp_state()._fsdp_param_group
+            assert group is not None
+            originals = [param.sharded_param._local_tensor._tensor.detach().clone() for param in group.fsdp_params]
+            specs = [param.sharded_param._spec for param in group.fsdp_params]
+            identities = {name: id(param) for name, param in model.named_parameters()}
+            model_offload.offload_to_pinned_cpu(model)
+            assert {name: id(param) for name, param in model.named_parameters()} == identities
+            local_masters = []
+            for param, original, spec in zip(group.fsdp_params, originals, specs, strict=True):
+                local = param.sharded_param._local_tensor
+                assert type(local) is WeightWithDynamicTilewiseFloat8CastTensor
+                assert local._dtype == torch.float8_e4m3fn and local._ori_shape == (128, 128)
+                assert param.sharded_param._spec is spec
+                torch.testing.assert_close(local._tensor, original)
+                backing = param._sharded_param_data
+                assert type(backing) is WeightWithDynamicTilewiseFloat8CastTensor
+                assert backing._tensor.numel() == param.padded_sharded_param_size.numel()
+                assert backing._tensor.untyped_storage().data_ptr() == local._tensor.untyped_storage().data_ptr()
+                local_masters.append(local._tensor)
+            assert len({tensor.untyped_storage().data_ptr() for tensor in local_masters}) == 1
+        finally:
+            dist.destroy_process_group()
+
+    @pytest.mark.parametrize("rows", [129, 1])
+    def test_fsdp_uneven_tilewise_shard_falls_back_without_pooling(
+        self, model_offload: Any, monkeypatch: pytest.MonkeyPatch, rows: int
+    ) -> None:
+        # 不均分和空分片都会触发 FSDP 重新填充，回退到原始迁移路径。
+        allocated: list[int] = []
+        original_allocate = model_offload.allocate_pinned_like
+
+        def allocate(tensors: list[torch.Tensor], **kwargs: Any) -> list[torch.Tensor]:
+            allocated.extend(tensor.numel() for tensor in tensors)
+            return original_allocate(tensors, **kwargs)
+
+        monkeypatch.setattr(model_offload, "allocate_pinned_like", allocate)
+        dist.init_process_group("fake", rank=1, world_size=2, store=FakeStore())
+        try:
+            mesh = init_device_mesh("cpu", (2,))
+            model = nn.Module()
+            model.even = TileWiseFloat8Linear(128, 128, bias=False)
+            model.uneven = TileWiseFloat8Linear(128, rows, bias=False)
+            fully_shard(model, mesh=mesh)
+            group = model._get_fsdp_state()._fsdp_param_group
+            assert group is not None
+            uneven = next(
+                param
+                for param in group.fsdp_params
+                if param.sharded_param._local_tensor.shape != param.padded_sharded_param_size
+            )
+            even = next(param for param in group.fsdp_params if param is not uneven)
+            even_numel = even.sharded_param._local_tensor.numel()
+            uneven_local = uneven.sharded_param._local_tensor
+            uneven_shape = uneven_local.shape
+            uneven_values = uneven_local._tensor.detach().clone()
+            uneven_spec = uneven.sharded_param._spec
+            uneven_identity = id(uneven.sharded_param)
+            model_offload.offload_to_pinned_cpu(model)
+            assert allocated == [even_numel]
+            assert id(uneven.sharded_param) == uneven_identity
+            local = uneven.sharded_param._local_tensor
+            assert type(local) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert local.shape == uneven_shape
+            assert local._dtype == torch.float8_e4m3fn and local._ori_shape == (rows, 128)
+            assert uneven.sharded_param._spec is uneven_spec
+            torch.testing.assert_close(local._tensor, uneven_values)
+            assert uneven._sharded_param_data._tensor.numel() == uneven.padded_sharded_param_size.numel()
+            assert (
+                uneven._sharded_param_data._tensor.untyped_storage().data_ptr()
+                == local._tensor.untyped_storage().data_ptr()
+            )
+            assert (
+                even.sharded_param._local_tensor._tensor.untyped_storage().data_ptr()
+                != local._tensor.untyped_storage().data_ptr()
+            )
+        finally:
+            dist.destroy_process_group()
+
+    def test_unknown_tilewise_subclass_falls_back(self, model_offload: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 未支持的 wrapper 子类不走池化路径，保持原始表示与存储。
+        class UnknownTilewise(WeightWithDynamicTilewiseFloat8CastTensor):
+            @classmethod
+            def __torch_dispatch__(cls, func: Any, types: Any, args: Any, kwargs: Any = None) -> Any:
+                if func == torch.ops.aten.detach.default:
+                    return UnknownTilewise(args[0]._tensor, args[0]._dtype, args[0]._ori_shape)
+                return super().__torch_dispatch__(func, types, args, kwargs)
+
+        sources: list[torch.Tensor] = []
+        original_allocate = model_offload.allocate_pinned_like
+
+        def allocate(tensors: list[torch.Tensor], **kwargs: Any) -> list[torch.Tensor]:
+            sources.extend(tensors)
+            return original_allocate(tensors, **kwargs)
+
+        monkeypatch.setattr(model_offload, "allocate_pinned_like", allocate)
+        model = nn.Module()
+        known_base = torch.arange(32.0).reshape(4, 8)
+        model.register_parameter(
+            "known", nn.Parameter(WeightWithDynamicTilewiseFloat8CastTensor(known_base, torch.float8_e4m3fn, (4, 8)))
+        )
+        unknown_base = torch.arange(32.0, 64.0).reshape(4, 8)
+        model.register_parameter("unknown", nn.Parameter(UnknownTilewise(unknown_base, torch.float8_e4m3fn, (4, 8))))
+        model_offload.offload_to_pinned_cpu(model)
+        assert len(sources) == 1 and torch.equal(sources[0], known_base)
+        assert type(model.known) is WeightWithDynamicTilewiseFloat8CastTensor
+        torch.testing.assert_close(model.known._tensor, known_base)
+        assert type(model.unknown) is UnknownTilewise
+        assert model.unknown._tensor is unknown_base
 
 
 @pytest.mark.gpu
@@ -456,5 +625,86 @@ class TestModelOffloadGPU:
                 optimizer.zero_grad(set_to_none=True)
                 expected.zero_grad(set_to_none=True)
             torch.testing.assert_close(model(inputs), reference(inputs))
+        finally:
+            dist.destroy_process_group()
+
+    def test_tilewise_wrapper_weights_pool_pinned_master_and_roundtrip(self, tmp_path: Path) -> None:
+        # Tilewise wrapper 的主权重进入 pinned slab，DTensor spec 与 FSDP backing alias 保持，往返 CUDA 数值不变。
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+        backend = "cpu:gloo,cuda:nccl"
+        if "RANK" in os.environ:
+            dist.init_process_group(backend)
+        else:
+            dist.init_process_group(backend, init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1)
+        try:
+            torch.manual_seed(42)
+            dense = nn.Module()
+            values = [torch.randn(8, 16, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+            for index, value in enumerate(values):
+                weight = nn.Parameter(WeightWithDynamicTilewiseFloat8CastTensor(value, torch.float8_e4m3fn, (8, 16)))
+                weight._precomputed_scale = torch.ones(1, 1, device="cuda")
+                dense.register_parameter(f"w{index}", weight)
+            dense.register_buffer(
+                "b",
+                WeightWithDynamicTilewiseFloat8CastTensor(
+                    torch.ones(4, 8, device="cuda"),
+                    torch.float8_e4m3fn,
+                    (4, 8),
+                    torch.full((1, 2), 2.0, device="cuda"),
+                ),
+            )
+            dense_identities = {name: id(param) for name, param in dense.named_parameters()}
+            offload_to_pinned_cpu(dense)
+            torch.cuda.synchronize()
+            assert {name: id(param) for name, param in dense.named_parameters()} == dense_identities
+            for name, weight in dense.named_parameters():
+                assert type(weight) is WeightWithDynamicTilewiseFloat8CastTensor
+                assert weight._dtype == torch.float8_e4m3fn and weight._ori_shape == (8, 16)
+                assert weight._tensor.device.type == "cpu" and weight._tensor.is_pinned()
+            for (_, weight), value in zip(dense.named_parameters(), values, strict=True):
+                torch.testing.assert_close(weight._tensor, value.cpu())
+            assert dense.w0._tensor.untyped_storage().data_ptr() == dense.w1._tensor.untyped_storage().data_ptr()
+            assert type(dense.b) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert dense.b._tensor.device.type == "cpu" and dense.b._tensor.is_pinned()
+            assert dense.b._precomputed_scale is None
+            torch.testing.assert_close(dense.b._tensor, torch.ones(4, 8))
+            dense.to("cuda", non_blocking=True)
+            torch.cuda.synchronize()
+            for (_, weight), value in zip(dense.named_parameters(), values, strict=True):
+                assert type(weight) is WeightWithDynamicTilewiseFloat8CastTensor
+                assert weight._tensor.device.type == "cuda" and weight._tensor.dtype == torch.bfloat16
+                torch.testing.assert_close(weight._tensor, value)
+            assert type(dense.b) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert dense.b._tensor.device.type == "cuda"
+            torch.testing.assert_close(dense.b._tensor.cpu(), torch.ones(4, 8))
+
+            mesh = init_device_mesh("cuda", (dist.get_world_size(),))
+            linear = TileWiseFloat8Linear(128, 128, bias=False, device="cuda")
+            fully_shard(linear, mesh=mesh)
+            group = linear._get_fsdp_state()._fsdp_param_group
+            assert group is not None
+            spec = linear.weight._spec
+            identity = id(linear.weight)
+            original = linear.weight._local_tensor._tensor.detach().cpu().clone()
+            offload_to_pinned_cpu(linear)
+            torch.cuda.synchronize()
+            assert id(linear.weight) == identity and linear.weight._spec is spec
+            local = linear.weight._local_tensor
+            assert type(local) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert local._dtype == torch.float8_e4m3fn and local._ori_shape == (128, 128)
+            assert local._tensor.device.type == "cpu" and local._tensor.is_pinned()
+            torch.testing.assert_close(local._tensor, original)
+            fsdp_param = group.fsdp_params[0]
+            backing = fsdp_param._sharded_param_data
+            assert type(backing) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert backing._tensor.is_pinned()
+            assert backing._tensor.numel() == fsdp_param.padded_sharded_param_size.numel()
+            assert backing._tensor.untyped_storage().data_ptr() == local._tensor.untyped_storage().data_ptr()
+            linear.to("cuda", non_blocking=True)
+            torch.cuda.synchronize()
+            local = linear.weight._local_tensor
+            assert type(local) is WeightWithDynamicTilewiseFloat8CastTensor
+            assert local._tensor.device.type == "cuda"
+            torch.testing.assert_close(local._tensor.cpu(), original)
         finally:
             dist.destroy_process_group()
