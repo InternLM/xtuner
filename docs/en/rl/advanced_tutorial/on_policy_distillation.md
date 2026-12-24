@@ -358,7 +358,7 @@ distillation_config = DistillationConfig(
 )
 ```
 
-`dynamic_pack_padding` applies per Teacher (default `False`). Setting it to `True` requires disabling Float8, `torch.compile`, and `flex_attention` (incompatible configurations raise `ValueError` at initialization; `dispatcher="agrs"` automatically falls back to fixed pack lengths).
+`dynamic_pack_padding` applies per Teacher (default `False`). Setting it to `True` requires disabling Float8, `torch.compile`, and `flex_attention` (incompatible configurations raise `ValueError` at initialization; `dispatcher="agrs"` automatically falls back to fixed pack lengths). On CUDA, if FlashAttention is unavailable and the model falls back to flex_attention, set `dynamic_pack_padding=False` in the Qwen3.5-35B disk and Qwen3-VL-2B training Teacher recipes.
 
 `model_cfg` must match the Teacher checkpoint, and it is recommended to use a configuration object separate from the Student configuration. The Teacher and Student may have different layer counts or hidden sizes, but they need compatible token-ID semantics. Current configuration validation requires them to have the same vocabulary size.
 

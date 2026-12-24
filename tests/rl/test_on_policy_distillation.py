@@ -334,6 +334,19 @@ class TestDistillationConfigProjection(unittest.TestCase):
         self.assertIsNone(manager_config.build.call_args.kwargs["rollout_teacher_scorer_config"])
 
 
+# Pin attention so missing FlashAttention cannot silently select flex_attention in these tests.
+def _eager_dense_cfg(**kwargs: Any) -> Qwen3Dense4BConfig:
+    cfg = Qwen3Dense4BConfig(**kwargs)
+    cfg.attention.attn_impl = "eager_attention"
+    return cfg
+
+
+def _eager_vl_cfg(**kwargs: Any) -> Qwen3VLDense4BConfig:
+    cfg = Qwen3VLDense4BConfig(**kwargs)
+    cfg.text_config.attention.attn_impl = cfg.vision_config.attn_impl = "eager_attention"
+    return cfg
+
+
 class TestTrainTeacherConfig(unittest.TestCase):
     """TrainTeacherConfig 的 FSDP 冻结归一化与 dynamic_pack_padding 门禁约束验证。"""
 
@@ -356,7 +369,8 @@ class TestTrainTeacherConfig(unittest.TestCase):
         )
 
         self.assertFalse(default_teacher.dynamic_pack_padding)
-        self.assertFalse(explicit_teacher.dynamic_pack_padding)
+        self.assertIsNone(default_teacher.model_cfg.compile_cfg)
+        self.assertIsNone(explicit_teacher.model_cfg.compile_cfg)
         for cfg, expect_offload in (
             (default_teacher.fsdp_cfg, False),
             (explicit_teacher.fsdp_cfg, True),
@@ -407,85 +421,35 @@ class TestTrainTeacherConfig(unittest.TestCase):
         )
 
     def test_dynamic_pack_padding_accepts_eager_bf16_and_isolates_shared_model_cfg(self) -> None:
-        # 行为:dynamic_pack_padding 默认为 False 且不改写 compile_cfg;开启时放行 BF16 eager(含未启用 Float8Config)并深拷贝隔离调用方共享配置及子配置(build 触发 _disable_compile_cfg 亦不污染原实例)。
-        from xtuner.v1.model.compose.qwen3_vl.qwen3_vl_config import (
-            Qwen3VLProjectorConfig,
-            Qwen3VLTextDense4BConfig,
-            Qwen3VLVisionConfig,
-        )
-
-        shared_dense_cfg = Qwen3Dense4BConfig()
-        # Default dynamic_pack_padding=False preserves legacy model_cfg.compile_cfg=None untouched.
-        default_pad_teacher = TrainTeacherConfig(
-            name="default_pad",
-            model_path="/models/teacher",
-            model_cfg=shared_dense_cfg,
-            fsdp_cfg=FSDPConfig(torch_compile=False),
-        )
-        self.assertFalse(default_pad_teacher.dynamic_pack_padding)
-        self.assertIsNone(default_pad_teacher.model_cfg.compile_cfg)
-        self.assertIsNone(shared_dense_cfg.compile_cfg)
-
-        tiny_shared_vl_cfg = Qwen3VLDense4BConfig(
-            compile_cfg=False,
-            vision_config=Qwen3VLVisionConfig(
-                depth=1, hidden_size=32, num_attention_heads=2, intermediate_size=64, deepstack_visual_indexes=[0]
-            ),
-            projector_config=Qwen3VLProjectorConfig(
-                vision_hidden_size=32, text_hidden_size=32, deepstack_visual_indexes=[0]
-            ),
-            text_config=Qwen3VLTextDense4BConfig(
-                vocab_size=64,
-                max_position_embeddings=64,
-                num_hidden_layers=1,
-                max_window_layers=1,
-                hidden_size=32,
-                intermediate_size=64,
-                attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=16, qk_norm=True),
-            ),
-        )
+        # 验证动态 Teacher 关闭编译，构建后也不改写调用方共享的配置。
+        shared_dense_cfg = _eager_dense_cfg()
+        tiny_shared_vl_cfg = _eager_vl_cfg(compile_cfg=False)
+        tiny_shared_vl_cfg.vision_config.depth = 1
+        tiny_shared_vl_cfg.vision_config.deepstack_visual_indexes = [0]
+        tiny_shared_vl_cfg.projector_config.deepstack_visual_indexes = [0]
+        tiny_shared_vl_cfg.text_config.num_hidden_layers = 1
+        tiny_shared_vl_cfg.text_config.max_window_layers = 1
         shared_vl_compile_none = tiny_shared_vl_cfg.model_copy(update={"compile_cfg": None}, deep=True)
-        self.assertIsNone(tiny_shared_vl_cfg.text_config.compile_cfg)
-        self.assertIsNone(shared_vl_compile_none.compile_cfg)
 
-        for name, valid_kwargs in (
-            (
-                "model_compile_false_fsdp_none",
-                {"model_cfg": Qwen3Dense4BConfig(compile_cfg=False), "fsdp_cfg": None},
-            ),
-            (
-                "disabled_float8_cfg_accepted",
-                {
-                    "model_cfg": Qwen3Dense4BConfig(compile_cfg=False, float8_cfg=Float8Config()),
-                    "fsdp_cfg": FSDPConfig(torch_compile=False),
-                },
-            ),
-            (
-                "fsdp_compile_false_propagates_to_dense_copy",
-                {"model_cfg": shared_dense_cfg, "fsdp_cfg": FSDPConfig(torch_compile=False)},
-            ),
-            (
-                "fsdp_compile_false_propagates_to_compose_copy",
-                {"model_cfg": shared_vl_compile_none, "fsdp_cfg": FSDPConfig(torch_compile=False)},
-            ),
-            (
-                "compose_compile_false_fsdp_none",
-                {"model_cfg": tiny_shared_vl_cfg, "fsdp_cfg": None},
-            ),
+        fsdp_off = FSDPConfig(torch_compile=False)
+        for name, model, fsdp in (
+            ("dense", _eager_dense_cfg(compile_cfg=False), None),
+            ("disabled_float8", _eager_dense_cfg(compile_cfg=False, float8_cfg=Float8Config()), fsdp_off),
+            ("dense_inherit", shared_dense_cfg, fsdp_off),
+            ("vl_inherit", shared_vl_compile_none, fsdp_off),
+            ("vl", tiny_shared_vl_cfg, None),
         ):
             with self.subTest(valid=name):
                 teacher = TrainTeacherConfig(
-                    name=name,
-                    model_path="/models/teacher",
-                    dynamic_pack_padding=True,
-                    **valid_kwargs,
+                    name=name, model_path="/models/teacher", model_cfg=model, fsdp_cfg=fsdp, dynamic_pack_padding=True
                 )
                 self.assertTrue(teacher.dynamic_pack_padding)
                 self.assertIs(teacher.model_cfg.compile_cfg, False)
                 assert teacher.fsdp_cfg is not None
                 self.assertFalse(teacher.fsdp_cfg.torch_compile)
-                if name == "compose_compile_false_fsdp_none":
-                    with torch.device("meta"):
+                if model is tiny_shared_vl_cfg:
+                    # 视觉模型在 meta 构建时仍会创建 CUDA offload stream。
+                    with torch.device("meta"), patch("torch.cuda.Stream", return_value=None):
                         teacher.model_cfg.build()
                     assert isinstance(teacher.model_cfg, Qwen3VLDense4BConfig)
                     self.assertIs(teacher.model_cfg.text_config.compile_cfg, False)
@@ -499,80 +463,38 @@ class TestTrainTeacherConfig(unittest.TestCase):
         self.assertIsNone(tiny_shared_vl_cfg.projector_config.compile_cfg)
 
     def test_dynamic_pack_padding_rejects_float8_flex_attention_and_torch_compile(self) -> None:
-        # 行为:dynamic_pack_padding=True 对主配置及任一子配置启用 Float8、flex_attention 或 torch.compile 均快速抛出 ValueError。
-        fp8_cfg = Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)
-        vl_text_fp8 = Qwen3VLDense4BConfig(compile_cfg=False)
-        vl_text_fp8.text_config.float8_cfg = fp8_cfg
-        vl_vision_fp8 = Qwen3VLDense4BConfig(compile_cfg=False)
-        vl_vision_fp8.vision_config.float8_cfg = fp8_cfg
-        vl_projector_fp8 = Qwen3VLDense4BConfig(compile_cfg=False)
-        vl_projector_fp8.projector_config.float8_cfg = fp8_cfg
+        # 验证动态 Teacher 拒绝 Float8、flex_attention 和实际生效的编译配置。
+        fp8 = Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)
+        fsdp_off = FSDPConfig(torch_compile=False)
+        vl_compile = _eager_vl_cfg()
+        vl_compile.text_config.compile_cfg = True
+        dense_flex = _eager_dense_cfg(compile_cfg=False)
+        dense_flex.attention.attn_impl = "flex_attention"
+        vision_flex = _eager_vl_cfg(compile_cfg=False)
+        vision_flex.vision_config.attn_impl = "flex_attention"
+        custom = {"xtuner.v1.module.rms_norm.RMSNorm.forward": {"fullgraph": True}}
 
-        dense_flex_cfg = Qwen3Dense4BConfig(compile_cfg=False)
-        dense_flex_cfg.attention.attn_impl = "flex_attention"
-        vl_vision_flex_cfg = Qwen3VLDense4BConfig(compile_cfg=False)
-        vl_vision_flex_cfg.vision_config.attn_impl = "flex_attention"
-
-        vl_empty_top_sub_default_compile = Qwen3VLDense4BConfig(compile_cfg={})
-        vl_none_top_sub_explicit_compile = Qwen3VLDense4BConfig()
-        vl_none_top_sub_explicit_compile.text_config.compile_cfg = True
-
-        invalid_cases: list[tuple[str, str, dict[str, Any]]] = [
-            (
-                "dense_fp8",
-                "does not support Float8",
-                {"model_cfg": Qwen3Dense4BConfig(compile_cfg=False, float8_cfg=fp8_cfg)},
-            ),
-            ("compose_text_fp8", "does not support Float8", {"model_cfg": vl_text_fp8}),
-            ("compose_vision_fp8", "does not support Float8", {"model_cfg": vl_vision_fp8}),
-            ("compose_projector_fp8", "does not support Float8", {"model_cfg": vl_projector_fp8}),
-            ("dense_flex_attention", "does not support flex_attention", {"model_cfg": dense_flex_cfg}),
-            ("compose_vision_flex_attention", "does not support flex_attention", {"model_cfg": vl_vision_flex_cfg}),
-            (
-                "default_compile_none_fsdp_none",
-                "does not support torch.compile",
-                {"model_cfg": Qwen3Dense4BConfig(), "fsdp_cfg": None},
-            ),
-            (
-                "model_compile_true",
-                "does not support torch.compile",
-                {"model_cfg": Qwen3Dense4BConfig(compile_cfg=True), "fsdp_cfg": FSDPConfig(torch_compile=False)},
-            ),
-            (
-                "model_compile_nonempty_dict",
-                "does not support torch.compile",
-                {
-                    "model_cfg": Qwen3Dense4BConfig(
-                        compile_cfg={"xtuner.v1.module.rms_norm.RMSNorm.forward": {"fullgraph": True}}
-                    ),
-                    "fsdp_cfg": FSDPConfig(torch_compile=False),
-                },
-            ),
-            (
-                "compose_empty_dict_with_sub_compile_default",
-                "does not support torch.compile",
-                {"model_cfg": vl_empty_top_sub_default_compile, "fsdp_cfg": FSDPConfig(torch_compile=False)},
-            ),
-            (
-                "compose_top_none_with_sub_compile_true_and_fsdp_false",
-                "does not support torch.compile",
-                {"model_cfg": vl_none_top_sub_explicit_compile, "fsdp_cfg": FSDPConfig(torch_compile=False)},
-            ),
-            (
-                "explicit_fsdp_torch_compile_true",
-                "does not support torch.compile",
-                {"model_cfg": Qwen3Dense4BConfig(compile_cfg=False), "fsdp_cfg": FSDPConfig(torch_compile=True)},
-            ),
+        cases: list[tuple[str, str, Qwen3Dense4BConfig | Qwen3VLDense4BConfig, FSDPConfig | None]] = [
+            ("dense_fp8", "Float8", _eager_dense_cfg(compile_cfg=False, float8_cfg=fp8), None),
+            ("dense_flex", "flex_attention", dense_flex, None),
+            ("vision_flex", "flex_attention", vision_flex, None),
+            ("default_compile", "torch.compile", _eager_dense_cfg(), None),
+            ("model_compile", "torch.compile", _eager_dense_cfg(compile_cfg=True), fsdp_off),
+            ("custom_compile", "torch.compile", _eager_dense_cfg(compile_cfg=custom), fsdp_off),
+            ("sub_default", "torch.compile", _eager_vl_cfg(compile_cfg={}), fsdp_off),
+            ("sub_explicit", "torch.compile", vl_compile, fsdp_off),
+            ("fsdp_compile", "torch.compile", _eager_dense_cfg(compile_cfg=False), FSDPConfig(torch_compile=True)),
         ]
-        for case_name, err_pattern, kwargs in invalid_cases:
-            with self.subTest(invalid=case_name):
-                with self.assertRaisesRegex(ValueError, err_pattern):
-                    TrainTeacherConfig(
-                        name=case_name,
-                        model_path="/models/teacher",
-                        dynamic_pack_padding=True,
-                        **kwargs,
-                    )
+        for field in ("text_config", "vision_config", "projector_config"):
+            vl = _eager_vl_cfg(compile_cfg=False)
+            getattr(vl, field).float8_cfg = fp8
+            cases.append((field, "Float8", vl, None))
+
+        for name, backend, model, fsdp in cases:
+            with self.subTest(invalid=name), self.assertRaisesRegex(ValueError, f"does not support {backend}"):
+                TrainTeacherConfig(
+                    name=name, model_path="/models/teacher", model_cfg=model, fsdp_cfg=fsdp, dynamic_pack_padding=True
+                )
 
 
 class TestFrozenModelFSDPConfig(unittest.TestCase):
@@ -1152,16 +1074,11 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         residencies: list[str] | None = None,
         use_real_logprob_config: bool = False,
         model_cfgs: list[Any] | None = None,
-        dynamic_pack_padding: bool | list[bool] = False,
+        dynamic_pack_padding: bool = False,
     ) -> TrainTeacherManager:
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         residencies = residencies or ["cpu"] * len(teachers)
         model_cfgs = model_cfgs or [SimpleNamespace() for _ in teachers]
-        dynamic_flags = (
-            [dynamic_pack_padding] * len(teachers)
-            if isinstance(dynamic_pack_padding, bool)
-            else list(dynamic_pack_padding)
-        )
         manager.target_config = TeacherTargetConfig(mode=mode, top_k=top_k)  # type: ignore[arg-type]
         if use_real_logprob_config:
             manager.logprob_config = LogProbConfig(chunk_size=None, mode="eager")
@@ -1183,9 +1100,9 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 model_cfg=cfg,
                 model_path=f"/m/{i}",
                 fsdp_cfg=None,
-                dynamic_pack_padding=dyn_pad,
+                dynamic_pack_padding=dynamic_pack_padding,
             )
-            for i, (residency, cfg, dyn_pad) in enumerate(zip(residencies, model_cfgs, dynamic_flags, strict=True))
+            for i, (residency, cfg) in enumerate(zip(residencies, model_cfgs, strict=True))
         ]
         manager._teacher_names = [f"teacher_{i}" for i in range(len(teachers))]
         manager._teacher_is_composed = [False] * len(teachers)
@@ -2097,46 +2014,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 self.assertEqual(seen["dummy"], [(expected_local, expected_local)])
 
     def test_compute_teacher_outputs_for_batch_default_and_mixed_dynamic_pack_padding(self) -> None:
-        # 行为:默认 TrainTeacherConfig(dynamic_pack_padding=False) 对真实包与 dummy 包均固定补齐到 pack_max_length;多 Teacher 混合配置 [False, True] 在真实 TrainBatch 下分别按固定分片与动态分片执行并正确回填。
-        pack_max_length, sp_size = 256, 16
-        sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
-
-        # 1. Default TrainTeacherConfig (dynamic_pack_padding=False): both real pack and dummy pack use fixed 256 (shard 16).
-        default_batch = self._make_distill_batch(
-            [(list(range(100, 120)), "a")], ["t0", "t1"], {"a": "t0", "b": "t1"}, pack_max_length
-        )
-        seen_default: dict[str, list[tuple[int, int]]] = {}
-        manager_cfg = TrainTeacherManagerConfig(
-            teachers=[
-                TrainTeacherConfig(name="t0", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig(), residency="disk"),
-                TrainTeacherConfig(name="t1", model_path="/tmp/t1", model_cfg=Qwen3Dense4BConfig(), residency="disk"),
-            ],
-            data_source_teacher_map={"a": "t0", "b": "t1"},
-            target_config=TeacherTargetConfig(mode="sampled_token"),
-            prefetch=False,
-        )
-        default_manager = TrainTeacherManager(manager_cfg, chunk_size=None)
-        default_manager._teachers = [
-            self._make_shard_recorder(seen_default, "real"),
-            self._make_shard_recorder(seen_default, "dummy"),
-        ]
-        self.assertTrue(all(not cfg.dynamic_pack_padding for cfg in default_manager._teacher_configs))
-        with (
-            self._patch_cpu_teacher_runtime(default_manager, global_max_count=[1, 1], sp_size=sp_size),
-            patch.object(default_manager, "_drop_teacher"),
-            patch.object(default_manager, "_collect_and_log_release"),
-        ):
-            default_manager.compute_teacher_outputs_for_batch(
-                batch=default_batch,
-                pack_indices=[[0]],
-                loss_ctx_by_pack={},
-                build_loss_ctx=lambda _fp: self._make_loss_ctx_stub(pack_max_length // sp_size),
-                sp_mesh=sp_mesh,
-                pack_max_length=pack_max_length,
-            )
-        self.assertEqual(seen_default, {"real": [(16, 16)], "dummy": [(16, 16)]})
-
-        # 2. Mixed [False, True] 2-Teacher real TrainBatch: Teacher 0 pads to 32 (shard 16), Teacher 1 pads to 4 (shard 2).
+        # 验证同批默认 Teacher 固定补齐，动态 Teacher 按实际长度切分，结果按原样本顺序回填。
         mixed_pack_max, mixed_sp_size = 32, 2
         mixed_sp_mesh = SimpleNamespace(size=lambda: mixed_sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
         mixed_batch = self._make_distill_batch(
@@ -2146,15 +2024,22 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             mixed_pack_max,
         )
         seen_mixed: dict[str, list[tuple[int, int]]] = {}
-        mixed_manager = self._make_grouped_manager(
+        cfg = TrainTeacherManagerConfig(
             teachers=[
-                self._make_shard_recorder(seen_mixed, "t_fixed"),
-                self._make_shard_recorder(seen_mixed, "t_dyn"),
+                TrainTeacherConfig(name="t_fixed", model_path="/tmp/fixed", model_cfg=_eager_dense_cfg()),
+                TrainTeacherConfig(
+                    name="t_dyn",
+                    model_path="/tmp/dyn",
+                    model_cfg=_eager_dense_cfg(compile_cfg=False),
+                    dynamic_pack_padding=True,
+                ),
             ],
-            mode="sampled_token",
-            use_real_logprob_config=True,
-            dynamic_pack_padding=[False, True],
+            data_source_teacher_map={"fixed": "t_fixed", "dyn": "t_dyn"},
+            target_config=TeacherTargetConfig(mode="sampled_token"),
         )
+        recorders = [self._make_shard_recorder(seen_mixed, t.name) for t in cfg.teachers]
+        with patch.object(train_teacher_manager_module, "build_frozen_model", side_effect=recorders):
+            mixed_manager = cfg.build(chunk_size=None)
         mixed_loss_ctx: dict[tuple[int, ...], Any] = {}
 
         def mixed_all_gather(t: torch.Tensor, group: Any = None) -> list[torch.Tensor]:

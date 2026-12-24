@@ -357,7 +357,7 @@ distillation_config = DistillationConfig(
 )
 ```
 
-`dynamic_pack_padding` 按 Teacher 独立生效（默认 `False`）；设为 `True` 时要求禁用 Float8、`torch.compile` 与 `flex_attention`（不兼容配置在初始化阶段直接抛 `ValueError`；`dispatcher="agrs"` 自动回退固定长度）。
+`dynamic_pack_padding` 按 Teacher 独立生效（默认 `False`）；设为 `True` 时要求禁用 Float8、`torch.compile` 与 `flex_attention`（不兼容配置在初始化阶段直接抛 `ValueError`；`dispatcher="agrs"` 自动回退固定长度）。在 CUDA 环境中，若缺少 FlashAttention 导致模型回退到 flex_attention，请将 Qwen3.5-35B disk 和 Qwen3-VL-2B 训练侧 Teacher 配方中的 `dynamic_pack_padding` 设为 `False`。
 
 `model_cfg` 必须与 Teacher checkpoint 匹配，并建议使用独立于 Student 的配置对象。Teacher 与 Student 可以有不同层数或 hidden size，但需要使用兼容的 token id 语义；当前配置校验要求二者 vocabulary size 相同。
 
