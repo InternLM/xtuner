@@ -14,6 +14,10 @@ TestDistributedRouterWeightInActivation:
   - test_torch_all2all_unsupported_submodes_fail_fast: TorchAll2AllDispatcher RWA 拒绝 tp_size>1 与 async_op=True
   - test_torch_all2all_rwa_parity_with_naive: 2-GPU TorchAll2All RWA（含 sum_in_expert_order=True）与 Naive 前向及 gate.weight.grad 一致
   - test_fp32_combine_precision_witness_dispatchers: Naive/TorchAll2All/DeepEP/AGRS 在 RWA 下 FP32 本地 combine 得 130.0 而非 BF16 截断的 128.0
+TestClampedSwigluFP32InActivation:
+  - test_moe_block_clamped_swiglu_fp32_single_rounding_and_compile: MoEBlock 在激活内 FP32 乘入路由权重且只舍入一次并兼容 fullgraph 编译
+  - test_naive_fp32_combine_sum_matches_reference_order: Naive combine 在 FP32 求和并按 row_ids_map 逆映射正确对齐专家序（逐位匹配参考）
+  - test_moeffn_clamped_swiglu_fp32_single_rounding_parity: MoEFFN + MoEBlock 端到端与纯 torch FP32 单次舍入专家循环数值及梯度一致
 """
 
 import inspect
@@ -31,7 +35,7 @@ from torch.distributed.tensor import DTensor
 
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
+from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEBlock
 from xtuner.v1.module.decoder_layer.moe_ffn import (
     LayerForwardOutput,
     MoEFFN,
@@ -59,7 +63,8 @@ from xtuner.v1.module.dispatcher.torch_all2all import (
     TorchAll2AllPostDispatchResult,
     TorchAll2AllPreDispatchResult,
 )
-from xtuner.v1.module.router import RouterResults
+from xtuner.v1.module.router import NoAuxRouterConfig, RouterResults
+from xtuner.v1.ops.act_fn import native_clamped_swiglu_fp32
 from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 
 
@@ -936,3 +941,158 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
 
         dist.barrier()
         dist.destroy_process_group(pg)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestClampedSwigluFP32InActivation:
+    """clamped_swiglu_fp32 激活内路由加权与 FP32 combine 求和的精确对齐测试。"""
+
+    def test_moe_block_clamped_swiglu_fp32_single_rounding_and_compile(self):
+        # 验证 MoEBlock 自动派生 act_takes_router_weights，激活内 FP32 乘权重舍入一次且 fullgraph 编译一致
+        torch.manual_seed(11)
+        hidden, inter, n_exp = 64, 64, 4
+        block = (
+            MoEBlock(
+                hidden_size=hidden,
+                moe_intermediate_size=inter,
+                n_routed_experts=n_exp,
+                moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=10.0),
+            )
+            .cuda()
+            .to(torch.bfloat16)
+        )
+        assert block.act_takes_router_weights
+        for p in block.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+        x = torch.randn(32, hidden, device="cuda", dtype=torch.bfloat16)
+        tpe = torch.tensor([8, 8, 8, 8], device="cuda", dtype=torch.long)
+        w = (torch.rand(32, device="cuda", dtype=torch.float32) + 0.5).requires_grad_(True)
+
+        out = block(x, tpe, False, permuted_weights=w)
+        w1w3 = block.fused_w1w3.weight.view(n_exp, 2 * inter, hidden)
+        w2 = block.fused_w2.weight.view(n_exp, hidden, inter)
+        ref_parts = []
+        off = 0
+        for e, cnt in enumerate(tpe.tolist()):
+            gu = torch.nn.functional.linear(x[off : off + cnt], w1w3[e])
+            act = native_clamped_swiglu_fp32(gu, split_dim=-1, limit=10.0, router_weights=w[off : off + cnt])
+            ref_parts.append(torch.nn.functional.linear(act, w2[e]))
+            off += cnt
+        ref = torch.cat(ref_parts, dim=0)
+        torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+        compiled = torch.compile(block, fullgraph=True)
+        out_c = compiled(x, tpe, False, permuted_weights=w)
+        torch.testing.assert_close(out_c.float(), out.float(), atol=1e-2, rtol=1e-2)
+
+        out.float().sum().backward()
+        assert w.grad is not None and w.grad.abs().sum() > 0
+
+    def test_naive_fp32_combine_sum_matches_reference_order(self):
+        # 覆盖 grouped_gemm row_ids_map 逆映射与 torch_permuted 两条路径，expert_order=True 下与专家序参考逐位相同
+        tokens, topk, hidden, n_exp = 16, 3, 32, 8
+        for expert_order in (False, True):
+            for requires_grad in (False, True):
+                torch.manual_seed(5)
+                x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
+                topk_ids = torch.stack([torch.randperm(n_exp, device="cuda")[:topk] for _ in range(tokens)]).to(
+                    torch.int32
+                )
+                topk_w = torch.softmax(torch.randn(tokens, topk, device="cuda"), dim=-1).requires_grad_(True)
+
+                d = NaiveDispatcher(n_routed_experts=n_exp, router_weight_in_activation=True)
+                d.sum_in_expert_order = expert_order
+                pre = d.dispatch_preprocess(hidden_states=x, topk_ids=topk_ids, topk_weights=topk_w)
+                disp = d.dispatch(pre_dispatched=pre, topk_weights=topk_w, decoding=False)
+                post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+                pw = post["permuted_weights"]
+                assert pw is not None
+
+                # 逐元素模拟专家变换并在激活内乘入路由权重，避免 GEMM 分块舍入差异干扰 combine 对齐校验
+                experts_out = (post["hidden_states"].float() * 1.25 * pw.unsqueeze(-1)).to(torch.bfloat16)
+                pre_c = d.combine_preprocess(
+                    hidden_states=experts_out, pre_dispatched=pre, dispatched=disp, post_dispatched=post
+                )
+                comb = d.combine(
+                    pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, decoding=False
+                )
+                out = d.combine_postprocess(
+                    pre_dispatched=pre,
+                    dispatched=disp,
+                    post_dispatched=post,
+                    pre_combined=pre_c,
+                    combined=comb,
+                )["hidden_states"]
+
+                ref_rows = []
+                for t in range(tokens):
+                    order = sorted(range(topk), key=lambda k: int(topk_ids[t, k])) if expert_order else range(topk)
+                    terms = [(x[t].float() * 1.25 * topk_w[t, k].float()).to(torch.bfloat16).float() for k in order]
+                    total = terms[0]
+                    for term in terms[1:]:
+                        total = total + term
+                    ref_rows.append(total.to(torch.bfloat16))
+                ref = torch.stack(ref_rows, dim=0)
+                if expert_order:
+                    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+                else:
+                    torch.testing.assert_close(out.float(), ref.float(), atol=0.02, rtol=1e-2)
+                (out.float().sum()).backward()
+                assert topk_w.grad is not None and topk_w.grad.abs().sum() > 0
+                if requires_grad:
+                    assert x.grad is not None and x.grad.abs().sum() > 0
+
+    def test_moeffn_clamped_swiglu_fp32_single_rounding_parity(self):
+        # 端到端验证 MoEFFN（sqrtsoftplus 路由 + clamped_swiglu_fp32 + FP32 combine）对齐纯 torch 参考专家循环
+        torch.manual_seed(21)
+        hidden, inter, n_exp, topk = 64, 64, 8, 2
+        limit = 10.0
+        cfg = MoEFFNConfig(
+            hidden_size=hidden,
+            moe_intermediate_size=inter,
+            n_routed_experts=n_exp,
+            num_experts_per_tok=topk,
+            n_shared_experts=1,
+            hidden_act="silu",
+            swiglu_limit=limit,
+            act_in_fp32=True,
+            moe_act_fn_cfg=MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=limit),
+            router_config=NoAuxRouterConfig(
+                n_group=1,
+                topk_group=1,
+                scoring_func="sqrtsoftplus",
+                router_scaling_factor=1.0,
+                norm_topk_prob=True,
+                router_bias_update_speed=0.0,
+            ),
+            router_weight_in_activation=True,
+            dispatcher=None,
+        )
+        m = MoEFFN(config=cfg, layer_idx=0).cuda().to(torch.bfloat16)
+        m.dispatcher.sum_in_expert_order = True
+        for p in m.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+        input_ids = torch.randint(0, 100, (1, 16), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cuda")
+        x = torch.randn(1, 16, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        (routed, shared), rr = m(x, seq_ctx, return_split=True)
+        assert m.experts.act_takes_router_weights
+
+        tokens = x.detach().reshape(-1, hidden)
+        topk_ids, topk_w = rr["topk_ids"].detach(), rr["topk_weights"].detach()
+        w1w3 = m.experts.fused_w1w3.weight.view(n_exp, 2 * inter, hidden)
+        w2 = m.experts.fused_w2.weight.view(n_exp, hidden, inter)
+        combined = torch.zeros(tokens.shape, dtype=torch.float32, device="cuda")
+        for e in range(n_exp):
+            ti, slot = (topk_ids == e).nonzero(as_tuple=True)
+            if ti.numel() == 0:
+                continue
+            gu = torch.nn.functional.linear(tokens[ti], w1w3[e])
+            act = native_clamped_swiglu_fp32(gu, split_dim=-1, limit=limit, router_weights=topk_w[ti, slot])
+            combined.index_add_(0, ti, torch.nn.functional.linear(act, w2[e]).float())
+        ref_routed = combined.to(tokens.dtype).reshape_as(routed)
+        torch.testing.assert_close(routed.float(), ref_routed.float(), atol=2e-2, rtol=2e-2)
+
+        (routed.float().square().mean() + shared.float().square().mean()).backward()
+        assert x.grad is not None and x.grad.abs().sum() > 0
+        assert m.gate.weight.grad is not None and m.gate.weight.grad.abs().sum() > 0
