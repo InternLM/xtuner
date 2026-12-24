@@ -16,9 +16,14 @@ selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
 table keeps float32 master weights and two moments on every rank, which does not fit a node; frozen,
 it is stored in the dtype of the forward. Set it to 0 to train them.
 
-Nothing is exported in the Huggingface format by default (``HF_INTERVAL=0``): the Engram tables are
-split by rows over the GPUs and ``save_hf`` and the asynchronous export refuse them. Checkpoints are saved in the DCP format
-every ``CHECKPOINT_INTERVAL`` steps. ``FP32_LM_HEAD`` and ``REDUCE_DTYPE`` open the arithmetic of
+HF exports are off by default. Use ``CHECKPOINT_INTERVAL`` for periodic DCP checkpoints or
+``SNAPSHOT_INTERVAL`` for rolling snapshots.
+Set ``HF_INTERVAL`` to a positive number to export weights to a shared filesystem. Each rank
+writes its own Engram rows. A full release table takes about 183 GiB of disk in BF16.
+Use ``RESUME_FROM`` for a DCP checkpoint or ``AUTO_RESUME=1`` for the latest training state in
+``WORK_DIR``. Keep the source weights for frozen parameters. HF exports omit optimizer state.
+
+``FP32_LM_HEAD`` and ``REDUCE_DTYPE`` open the arithmetic of
 the runs aligned with AutoModel, a float32 head and float32 reductions; both are off by default.
 
 What is not validated for this model is refused by the model's configuration rather than run another
@@ -38,7 +43,7 @@ from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.train import TrainerConfig
+from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
 def _get_bool_env(name: str, default: bool = False) -> bool:
@@ -52,6 +57,11 @@ SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
+resume_from = os.environ.get("RESUME_FROM") or None
+auto_resume = _get_bool_env("AUTO_RESUME")
+if auto_resume and resume_from:
+    raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
+
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
 sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
 pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
@@ -160,12 +170,18 @@ trainer = TrainerConfig(
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
     sp_size=SP_SIZE,
-    checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
+    # A rolling snapshot alone should not also create a full checkpoint at the end.
+    checkpoint_interval=(
+        None
+        if "SNAPSHOT_INTERVAL" in os.environ and "CHECKPOINT_INTERVAL" not in os.environ
+        else int(os.environ.get("CHECKPOINT_INTERVAL", "200"))
+    ),
+    snapshot_interval=int(os.environ["SNAPSHOT_INTERVAL"]) if "SNAPSHOT_INTERVAL" in os.environ else None,
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    # Zero never exports and keeps nothing: save_hf refuses the Engram tables once they are split
-    # by rows, and a keep count is refused when `load_from` is not a Huggingface model path.
     hf_interval=int(os.environ.get("HF_INTERVAL", "0")),
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "0")) or None,
+    auto_resume=auto_resume,
+    load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],

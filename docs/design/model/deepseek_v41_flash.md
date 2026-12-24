@@ -239,11 +239,19 @@ many GPUs (sequence parallelism, §3.13), `EP_SIZE` (eight by default) the route
 `MuonConfig`, and `PROJECTION_BLOCK_SIZE` (0 by default, the release's arithmetic) fixes the row count
 of the FP32 projections that decide routing and mixing. What is not validated
 for this model is refused rather than run another way: compile and FP8 by the
-model's configuration, `TORCH_COMPILE` by the example. It follows the
-repository's other examples and saves DCP checkpoints unless `DEBUG_SKIP_SAVE` is set; it exports
-in the Huggingface format only with a positive `HF_INTERVAL`, which the Engram tables split by
-rows refuse. The
-release does not fit one node; the configuration was exercised on a crop of
+model's configuration, `TORCH_COMPILE` by the example. The text example writes a DCP checkpoint every
+200 steps by default. Setting only `SNAPSHOT_INTERVAL` selects rolling snapshots
+without also writing a full checkpoint. The VL example skips saving until an
+interval is requested. Both examples accept `DEBUG_SKIP_SAVE=1` to skip all saves.
+
+For recovery, set `RESUME_FROM` to the DCP directory or `AUTO_RESUME=1` to
+resume from the latest training state in `WORK_DIR`. Choose one. Keep
+`DEEPSEEK_V41_MODEL_PATH` pointed at the original weights so the tokenizer
+and frozen tables remain available. Set `HF_INTERVAL` to a positive number
+to export model weights for inference. Its default of zero also skips the
+final HF export. The output directory must be shared by all ranks (§3.11).
+
+The release does not fit one node; the configuration was exercised on a crop of
 its first four layers, `ci/config/deepseek_v41_flash_4layers.py` below.
 
 `ci/config/deepseek_v41_flash.py` is a smoke test for one node. The released
@@ -304,8 +312,18 @@ table stays where the other parameters are).
   reads a range of rows of a safetensors tensor, and `DeepseekV41._load_hf_param`
   routes the tables there, with the rows of their scales. A released table is
   12 GB a rank on eight GPUs instead of 98 GB.
+- **Saving.** A released table decoded to BF16 is 183 GiB. The text and VL
+  models leave each split table out of the ordinary gather and the pinned
+  staging cache. Rank zero creates a temporary safetensors file with the
+  global shape. Each rank writes its own rows at the corresponding offsets,
+  in chunks capped at the smaller of 32 MiB and the save bucket (at least
+  one row). The ranks exchange errors before rank zero publishes the file.
+  Each table gets one entry in the HF index. Asynchronous export writes the
+  rows during staging, before the other shards are written in the background.
+  The exported config drops quantization settings for decoded weights and
+  records only the draft layers present in the index.
 - **Gradient norm and optimizer.** The gradient is a shard on the mesh of the
-  tables; `cal_grad_norm` groups by mesh and reduces it there, and the
+  tables. `cal_grad_norm` groups by mesh and reduces it there, and the
   optimizer sees a parameter like the others.
 - **Tables left out of training.** `freeze_engram_tables` on the model
   configuration marks the tables as not trained when the layers are built.
@@ -426,9 +444,10 @@ The results are in §5.9.
   model move under rounding-level noise (§5.8) and a difference of the
   kernels cannot be told from that noise at the logits. The numbers and the
   runs are in the alignment notes, not in this repository.
-- **Saving a model with split tables.** The export in the released format, synchronous or
-  not, is refused while the tables are split by rows; resuming from a DCP checkpoint that holds
-  them is not exercised.
+- **Saving a model with split tables.** Tests cover synchronous and asynchronous
+  text and VL exports on small tables, including strict reload and a failed
+  writer. The DCP test checks that the next update reproduces the uninterrupted
+  run (§5.7).
 - **The whole release on more than one node.** The release does not fit one
   node; the forty layers were never loaded anywhere. Fifteen layers load and
   run a forward on eight H200 (§5.8), without an optimizer step.
@@ -523,10 +542,8 @@ Checked on the CPU against the reference decoder:
 - A checkpoint of plain tensors under the released names, the layout of a
   fine-tuned model, loads the same way.
 
-`from_hf` and `save_hf` of the base class profile accelerator memory and
-synchronize the accelerator, so the CPU tests patch those two calls, for
-loading here and for the saves the CPU checks too (`save_on_cpu`, §9.2). The
-saves of the text backbone are left to the GPU tests.
+The CPU tests patch accelerator profiling and synchronization to exercise
+`from_hf` and `save_hf`, including the text and VL round trips in §5.7.
 
 ### 5.3 Chat template (stage 2)
 
@@ -634,9 +651,14 @@ adds them in FP32. The two runs then drift apart a little. A rank no longer
 holds the whole table four times over (weights, gradient and the two optimizer
 moments, 2.56 GB each), which is the 10 GB of the expert-parallel runs.
 
-Refused: the export in the released format of a model with split tables,
-synchronous or not. Not verified: expert TP, CPU offload and compile together
-with split tables. Rows cannot be read from a
+The three-process test also exports trainable and frozen tables, checks the
+index and the decoded rows with a standard safetensors reader and reloads the
+weights strictly. A simulated write failure on one rank leaves the previous
+table intact. The FSDP recovery test compares the table, AdamW moments and
+the next update before and after a DCP reload.
+
+Expert TP and compilation with split tables remain unverified. CPU offload
+is rejected. Rows cannot be read from a
 `.bin` checkpoint; the loader says so instead of reading it whole.
 
 ### 5.8 The released weights (stage 2, one H200 node)
@@ -856,7 +878,7 @@ allocator's account was not located.
   table against `torch.chunk` and the row counts of the two released tables.
 - `tests/model/test_deepseek_v41_engram_rows.py`: the loader reading rows
   (CPU); three CPU interpreters over gloo, a split table and a model with
-  split tables against whole ones and a released table loaded by rows (§5.7);
+  split tables against whole ones, row loading, text and VL saves, and DCP recovery (§5.7);
   eight GPUs (`gpu` mark), split tables under FSDP with data parallelism and
   with expert parallelism.
 - `tests/module/attention/test_csa2_sparse.py`, added: the slot count is a
@@ -1411,12 +1433,10 @@ of its row, and 13 % of the heaviest row's.
   the aligner (`multi_modal_projector.w1.weight`, 0.99985). The loss and the
   logits of that row passed. A float32 gradient reduction changed neither. The
   mechanism is not located.
-- Saving the vision-language model in HuggingFace format on the node: before
-  the export of split tables was refused, the save of the text backbone ran out
-  of memory there, asking for one buffer of 183 GiB, a whole Engram table in
-  BF16. The export in the released format is refused while the tables are split
-  by rows, synchronous or not (§3.11); the example refuses `HF_INTERVAL` and
-  saves the training state on its own when an interval is asked for.
+- Export across multiple nodes requires a shared filesystem that supports
+  concurrent writes to disjoint byte ranges. The row writer avoids the
+  183 GiB gather on one GPU (§3.11). Multi-node filesystem performance
+  remains unmeasured.
 - The vision side against AutoModel on GPUs.
 - The gradient norm spikes in one update of some runs (§9.5), and it is not
   located: the trainer logs the norm of the whole gradient only. On
