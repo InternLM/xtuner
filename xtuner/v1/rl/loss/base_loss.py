@@ -50,10 +50,12 @@ class BaseRLLossConfig(CELossConfig):
             Contains algorithm-specific parameters for rollout importance sampling.
             Defaults to RolloutImportanceSampling().
         skip_unused_old_logprobs (bool): Opt-in flag to skip the old-policy forward pass
-            when the active loss configuration does not use ``old_logprobs`` in its loss or
-            gradients (e.g. pure Direct GKD). When skipped, ``entropy/train`` stays ``0.0``
-            and ``entropy/rollout``, ``mismatch/*``, ``max_ratio``, and
-            ``reduced_train_policy_*`` metrics are omitted. Defaults to False.
+            when the active loss configuration cannot read ``old_logprobs`` in its loss,
+            gradients or masks (e.g. pure Direct GKD). The worker still reports step-0
+            ``train_entropy``, ``rollout_entropy``, ``mismatch/*`` and ``rollout_is/*``
+            from the first optimizer step's ``capture_start_logprobs`` forward; only the
+            old-vs-new ratio diagnostics (``max_ratio`` and ``reduced_train_policy_*``)
+            are omitted. Defaults to False.
     **Abstract Method:**
         loss_ctx_cls: Must be implemented by subclasses to return the appropriate
         loss context class for the specific RL algorithm.
@@ -98,17 +100,21 @@ class BaseRLLossConfig(CELossConfig):
     rollout_is: RolloutImportanceSampling = RolloutImportanceSampling()
     skip_unused_old_logprobs: bool = False
 
-    @property
-    def requires_old_logprobs(self) -> bool:
-        """Whether an old-policy forward pass is required before updates."""
-        return True
-
     def model_post_init(self, _context: Any) -> None:
         super().model_post_init(_context)
         if self.loss_reduction not in self._supported_reductions:
             raise ValueError(f"{type(self).__name__} supports loss_reduction in {self._supported_reductions}")
         if self.loss_reduction == "sample" and self.ignore_idx != -100:
             raise ValueError("Trial supervision counts require ignore_idx=-100")
+
+    @property
+    def requires_old_logprobs(self) -> bool:
+        """Whether old-policy logprobs can affect the loss, gradients or masks.
+
+        Configs that return False promise the training step never reads
+        ``old_logprobs``, so the worker may skip recomputing them.
+        """
+        return True
 
     @property
     def loss_ctx_cls(self) -> type["BaseRLLossContext"]:
@@ -273,16 +279,13 @@ class ActorSnapshotLike(Protocol):
     @property
     def ref_logprobs(self) -> torch.Tensor | None: ...
 
-    @property
-    def teacher_logprobs(self) -> torch.Tensor | None: ...
-
-    @property
-    def target_token_ids(self) -> torch.Tensor | None: ...
-
 
 class BaseRLLossContext(CELossContext):
     loss_cfg: BaseRLLossConfig  # type: ignore[assignment]
     loss_kwargs: BaseRLLossKwargs  # type: ignore[assignment]
+    # Set by the worker before the forward pass. Contexts that support it then
+    # record the start-policy logprobs for ``consume_captured_logprobs``.
+    capture_start_logprobs: bool = False
 
     def bind_actor_snapshot(self, snapshot: ActorSnapshotLike) -> None:
         """Bind one pack's frozen stage outputs to this local context.
@@ -291,8 +294,8 @@ class BaseRLLossContext(CELossContext):
         moved to the context device and never split again.
 
         Args:
-            snapshot (ActorSnapshotLike): Frozen labels, old/ref logprobs, IS
-                weights and teacher targets of this pack.
+            snapshot (ActorSnapshotLike): Frozen labels, old/ref logprobs and IS
+                weights of this pack.
 
         Returns:
             None
@@ -302,11 +305,17 @@ class BaseRLLossContext(CELossContext):
             raise ValueError("Snapshot belongs to a different local layout")
         device = kwargs.shifted_labels.device
         kwargs.shifted_labels = snapshot.shifted_labels.to(device)
+        # Omitted only for configs whose ``requires_old_logprobs`` is False.
         kwargs.old_logprobs = None if snapshot.old_logprobs is None else snapshot.old_logprobs.to(device)
-        for field in ("is_weights", "ref_logprobs", "teacher_logprobs", "target_token_ids"):
+        for field in ("is_weights", "ref_logprobs"):
             value = getattr(snapshot, field)
             if value is not None:
                 setattr(kwargs, field, value.to(device))
+
+    def consume_captured_logprobs(self) -> torch.Tensor:
+        """Return and clear the old-policy logprobs captured during the forward
+        pass."""
+        raise NotImplementedError
 
     def compute_rollout_is(
         self, sp_mesh: DeviceMesh | None, num_tokens: torch.Tensor
