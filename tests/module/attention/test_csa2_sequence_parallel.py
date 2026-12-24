@@ -34,16 +34,15 @@ def row(lengths, padding=0):
     )
 
 
-def test_the_maps_keep_the_padding_of_the_row_in_its_last_document():
-    # Under sequence parallelism the padding stays: a rank whose shard holds nothing else still has
-    # tokens to run on, and they are invalid like the padding the split appends.
+def test_the_maps_keep_the_row_width_without_mapping_padding_to_tokens():
+    # 补齐的槽位没有调用方位置，序列并行和单卡的有效 token 位置相同。
     context = row([3, 5], padding=3)
-    maps = aligned_row_maps(context.cu_seq_lens_q_cpu, 11, 11, 2, torch.device("cpu"))
-    assert maps.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, 8, 9, 10]]
-    assert maps.target.tolist() == [[0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]]
+    maps = aligned_row_maps(context.cu_seq_lens_q_cpu, 11, 8, 2, torch.device("cpu"))
+    assert maps.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, -1, -1, -1]]
+    assert maps.target.tolist() == [[0, 1, 2, 4, 5, 6, 7, 8, -1, -1, -1]]
     assert maps.cu_seq_lens.tolist() == [0, 4, 12]
     assert maps.offsets == (0, 4, 12) and maps.length == 12
-    assert maps.documents == ((0, 0, 3), (3, 4, 8))
+    assert maps.documents == ((0, 0, 3), (3, 4, 5))
 
 
 def _check_stretches(rank, world_size, store, output):
@@ -90,6 +89,8 @@ def _check_stretches(rank, world_size, store, output):
             ([5], 4, 2),
             ([2], 10, 2),
             ([1], 11, 2),
+            ([1], 10, 4),
+            ([1, 1, 1, 1, 1, 1], 2, 4),
         ):
             context = row(lengths, padding).split(mesh)
             shard = shard_aligned_row(context, alignment, mesh)
@@ -99,9 +100,10 @@ def _check_stretches(rank, world_size, store, output):
                 == aligned_row_maps(
                     context.cu_seq_lens_q_cpu,
                     context.raw_input_ids.shape[-1],
-                    context.raw_input_ids.shape[-1],
+                    sum(lengths),
                     alignment,
                     torch.device("cpu"),
+                    minimum_tail=shard.num_padding // context.input_ids.shape[-1],
                 ).length
             )
             assert shard.num_padding == context.raw_input_ids.shape[-1] - sum(lengths)
@@ -111,7 +113,9 @@ def _check_stretches(rank, world_size, store, output):
             lengths_all = [torch.tensor(0) for _ in range(world_size)]
             dist.all_gather(lengths_all, torch.tensor(shard.length))
             assert sum(int(length) for length in lengths_all) == maps.length
-            assert shard.length == context.input_ids.shape[-1] + int(shard.inserted.sum())
+            assert shard.length > 0 and shard.length == int(context.mask.sum()) + int(shard.inserted.sum())
+            assert maps.target[0, sum(lengths) :].eq(-1).all()
+            assert maps.length % alignment == 0
 
             # What the rank gathers from its shard is the aligned row over its stretch.
             source = maps.source[0]

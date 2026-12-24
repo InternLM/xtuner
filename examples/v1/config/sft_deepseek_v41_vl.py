@@ -1,5 +1,29 @@
 """Supervised fine-tuning of DeepSeek-V4.1-Flash with images: the vision tower,
-the aligner and the text backbone, all trained.
+the aligner and the text backbone.
+
+Set ``ENABLE_MTP=1`` to train the checkpoint's native DSpark drafter on assistant tokens.
+``MTP_NUM_ANCHORS`` sets the number of anchor positions sampled per row. For draft-only
+training, also set ``FREEZE_BACKBONE=1`` to freeze the text target, vision tower and aligner.
+
+Optionally set ``MTP_TOKENS_PER_ANCHOR=1024`` to allocate one anchor per 1024 eligible
+positions, rounded up per packed row. Each document with eligible positions gets one
+anchor first, subject to the ``MTP_NUM_ANCHORS`` cap. Unused slots stay masked.
+Optionally set ``MTP_PRIORITIZE_SPANS=1`` to cover documents first, then distinct
+supervised spans within the same budget. Leave both options unset for uniform
+sampling. Keep the settings unchanged when resuming.
+
+``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
+its zero-based position in the training stream. Keep the seed, global batch size and input order
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
+default with ``REFERENCE_NUMERICS=1``.
+
+With length-bucket packing support, set ``PACK_LENGTH_BUCKETS=16384,32768`` to group samples
+up to 16K separately from longer samples. The largest bucket sets both length limits. Each global
+batch uses one width. By default an incomplete batch repeats rows from its own bucket. Resume
+with the same bucket boundaries and packing settings.
+
+With the structured SFT renderer, thinking defaults to ``reasoning_effort="max"`` (100).
+Pass ``"high"`` (75) for the original release default. Plain chat stays in chat mode.
 
 Three things make this the vision-language counterpart of ``sft_deepseek_v41.py``.
 ``DeepseekV41BaseConfig.from_hf`` builds the vision tower, the aligner and the text backbone, where
@@ -20,6 +44,23 @@ message may carry image blocks::
 ``image_wh`` is the pixel size of the image. The number of tokens of a sample is counted from it,
 before the image is read; a sample whose image turns out to have another size is refused, and the
 dataset replaces it with a fake sample and logs a warning. Paths are relative to ``VL_MEDIA_ROOT``.
+
+A JSONL row with ``reasoning_effort="none"`` selects plain chat. Rows that also request thinking
+or supply reasoning content are rejected to keep that supervision from being silently discarded.
+
+The tiny launcher uses ``VL_MAX_PIXELS=auto``. With image budget support this caps each image at
+1048576 pixels including patch padding. With the original tokenizer, or when the variable is unset,
+the config uses the checkpoint's native sizing. ``VL_MIN_PIXELS`` sets the
+upscaling target. ``VL_MAX_IMAGE_TOKENS`` separately limits the image span in the language
+sequence, including two delimiters and one newline per row. Both ceilings take precedence
+over upscaling. Cache and runtime share the same resize plan. Changing either budget changes
+the tokenizer hash even when reusing a ``CACHE_TAG``.
+
+With the structured renderer a tool can also return images. Supply one reply per call with ``tool_call_id`` or group several
+results in one tool message as ``[{"id": "...", "output": [...]}]``. Text and images are paired
+in call order. This example encodes special-token spellings in message text, reasoning, tool
+schemas and arguments as literal text. Supply images as structured blocks. Template controls and
+real image spans still use their original IDs.
 
 A pack may hold images and text-only samples alike. The vision side runs on every pack, also on
 one without images, so that its parameters take part in the forward and the backward pass on every
@@ -93,8 +134,14 @@ if auto_resume and resume_from:
     raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
 
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
-sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
-pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
+bucket_spec = os.environ.get("PACK_LENGTH_BUCKETS")
+pack_length_buckets = [int(width) for width in bucket_spec.split(",")] if bucket_spec else None
+if pack_length_buckets and "pack_length_buckets" not in DataloaderConfig.model_fields:
+    raise ValueError("PACK_LENGTH_BUCKETS requires a dataloader with length-bucket packing support")
+pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", pack_length_buckets[-1] if pack_length_buckets else 16384))
+sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", pack_max_length if pack_length_buckets else 4096))
+if pack_length_buckets and sample_max_length > pack_max_length:
+    raise ValueError("SAMPLE_MAX_LENGTH cannot exceed PACK_MAX_LENGTH when using PACK_LENGTH_BUCKETS")
 total_step = int(os.environ.get("TOTAL_STEP", "10"))
 
 loss_cfg = CELossConfig(
@@ -102,7 +149,7 @@ loss_cfg = CELossConfig(
     chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
 )
 
-model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH)
+model_cfg = DeepseekV41BaseConfig.from_hf(DEEPSEEK_V41_MODEL_PATH, enable_mtp=_get_bool_env("ENABLE_MTP"))
 # Off on the whole model, spelled out: compiled blocks of the vision tower change the numbers (the
 # docstring).
 model_cfg.compile_cfg = False
@@ -111,11 +158,41 @@ text = model_cfg.text_config
 text.lm_loss_cfg = loss_cfg
 text.ep_size = EP_SIZE
 text.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+text.freeze_backbone = _get_bool_env("FREEZE_BACKBONE")
+if text.freeze_backbone:
+    if text.dspark is None:
+        raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
+    model_cfg.freeze_vision = model_cfg.freeze_projector = True
+text.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
+if text.dspark is not None:
+    if "MTP_NUM_ANCHORS" in os.environ:
+        text.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+    if "MTP_TOKENS_PER_ANCHOR" in os.environ:
+        text.dspark.tokens_per_anchor = int(os.environ["MTP_TOKENS_PER_ANCHOR"])
+    text.dspark.prioritize_spans = _get_bool_env("MTP_PRIORITIZE_SPANS")
+    text.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
+    text.dspark.anchor_mode = os.environ.get("MTP_ANCHOR_MODE", "fixed" if text.reference_numerics else "dynamic")
 text.compile_cfg = False
 text.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 block = int(os.environ.get("PROJECTION_BLOCK_SIZE", "0"))
 text.hc.projection_block_size = text.router_projection_block_size = block
-model_cfg.vision_config.attn_impl = os.environ.get("VISION_ATTN_IMPL", "flash_attention").strip().lower()
+vision_default = "sdpa" if text.reference_numerics else "flash_attention"
+model_cfg.vision_config.attn_impl = os.environ.get("VISION_ATTN_IMPL", vision_default).strip().lower()
+
+# A plain checkpoint also works with the original image processor. Apply explicit budgets
+# only through a tokenizer that can enforce them in both the cache and the runtime path.
+image_options = {}
+if "literal_special_tokens" in DeepseekV41VLTokenizeFnConfig.model_fields:
+    image_options["literal_special_tokens"] = True
+for field in ("min_pixels", "max_pixels", "max_image_tokens"):
+    option = "VL_" + field.upper()
+    value = os.environ.get(option)
+    if field == "max_pixels" and value == "auto":
+        value = "1048576" if field in DeepseekV41VLTokenizeFnConfig.model_fields else None
+    if value is not None:
+        if field not in DeepseekV41VLTokenizeFnConfig.model_fields:
+            raise ValueError(f"{option} requires a DeepSeek-V4.1 tokenizer with image budget support")
+        image_options[field] = int(value)
 
 dataset_config = [
     {
@@ -124,11 +201,15 @@ dataset_config = [
             anno_path=VL_DATA_PATH,
             class_name="VLMJsonlDataset",
             media_root=VL_MEDIA_ROOT,
-            sample_ratio=1.0,
+            sample_ratio=float(os.environ.get("DATASET_SAMPLE_RATIO", "1.0")),
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
-            cache_tag=f"deepseek_v41_vl_{sample_max_length}",
+            cache_tag=os.environ.get("CACHE_TAG", f"deepseek_v41_vl_{sample_max_length}"),
         ),
-        "tokenize_fn": DeepseekV41VLTokenizeFnConfig(model_path=DEEPSEEK_V41_MODEL_PATH, max_length=sample_max_length),
+        "tokenize_fn": DeepseekV41VLTokenizeFnConfig(
+            model_path=DEEPSEEK_V41_MODEL_PATH,
+            max_length=sample_max_length,
+            **image_options,
+        ),
     }
 ]
 
@@ -141,6 +222,7 @@ dataloader_config = DataloaderConfig(
     },
     pack_level=os.environ.get("PACK_LEVEL", "soft"),
     pack_max_length=pack_max_length,
+    **({"pack_length_buckets": pack_length_buckets} if pack_length_buckets else {}),
     pack_chunk_size=int(os.environ.get("PACK_CHUNK_SIZE", "10000")),
     pack_workers=int(os.environ.get("PACK_WORKERS", "4")),
     global_pack=_get_bool_env("GLOBAL_PACK", True),
@@ -158,6 +240,7 @@ if optimizer == "muon":
     # AutoModel settled on.
     optim_cfg = MuonConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.1")),
         clip_grad_mode="all",
         lm_head_lr=lr / (text.hidden_size**0.5),
         split_fused_projections=False,
@@ -169,13 +252,20 @@ if optimizer == "muon":
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.01")),
         foreach=_get_bool_env("ADAMW_FOREACH", False),
         swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
     )
 else:
     raise ValueError(f"Unsupported OPTIMIZER={optimizer!r}. Use adamw or muon.")
 lr_cfg = LRConfig(lr_type=os.environ.get("LR_TYPE", "cosine"), warmup_ratio=float(os.environ.get("WARMUP_RATIO", "0")))
-fsdp_cfg = FSDPConfig(cpu_offload=_get_bool_env("CPU_OFFLOAD", False), torch_compile=False, ep_size=EP_SIZE)
+fsdp_cfg = FSDPConfig(
+    cpu_offload=_get_bool_env("CPU_OFFLOAD", False),
+    torch_compile=False,
+    ep_size=EP_SIZE,
+    reduce_dtype=os.environ.get("REDUCE_DTYPE", "float32" if _get_bool_env("FP32_REDUCE") else "bfloat16"),
+    fp32_lm_head=_get_bool_env("FP32_LM_HEAD"),
+)
 
 trainer = TrainerConfig(
     model_cfg=model_cfg,
@@ -202,5 +292,6 @@ trainer = TrainerConfig(
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
+    profile_memory=_get_bool_env("PROFILE_MEMORY"),
     debug_skip_save=skip_save,
 )

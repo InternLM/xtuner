@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from xtuner.v1.module.attention.csa2.compressor import linear_as_input
 from xtuner.v1.module.attention.csa2.config import CSA2Config
@@ -122,6 +123,7 @@ class CSA2Indexer(nn.Module):
         positions: torch.Tensor,
         offsets: tuple[int, ...],
         query_start: int = 0,
+        projection_rows: int | None = None,
     ) -> CSA2State:
         """Publish the index keys of a Full layer, then replace the selection.
 
@@ -137,6 +139,8 @@ class CSA2Indexer(nn.Module):
             positions (torch.Tensor): Physical positions of the queries on the row, of shape
                 ``[sequence]``.
             offsets (tuple[int, ...]): Cumulative starts of the documents, padding excluded.
+            projection_rows (int | None): Optional unsharded row count for query and weight projections.
+                Extra rows are discarded before quantization and selection.
             query_start (int): Position of the first query on the row. Under sequence parallelism
                 the keys, the document offsets and the validity cover the whole row and the rank
                 scores the queries of its own stretch of every document; the selection of a query
@@ -175,9 +179,14 @@ class CSA2Indexer(nn.Module):
             if self.is_candidate_source:
                 candidates = torch.zeros(batch, sequence, 0, dtype=torch.bool, device=hidden_states.device)
             return replace(state, index_keys=keys, topk_indices=indices, candidates=candidates)
-        queries = self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim))
+        if projection_rows is not None and projection_rows > sequence:
+            padding = (0, 0, 0, projection_rows - sequence)
+            query_latent = F.pad(query_latent, padding)
+            hidden_states = F.pad(hidden_states, padding)
+        queries = self.wq_b(query_latent)[:, :sequence].unflatten(-1, (self.num_heads, self.head_dim))
         queries = quantize_cache(apply_tail_rope(queries, angles), format="mxfp4", block_size=32)
-        weights = linear_as_input(self.weights_proj, hidden_states) * (self.head_dim**-0.5 * self.num_heads**-0.5)
+        weights = linear_as_input(self.weights_proj, hidden_states)[:, :sequence]
+        weights = weights * (self.head_dim**-0.5 * self.num_heads**-0.5)
         if self.is_candidate_source:
             candidates = torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=hidden_states.device)
         # Only real tokens are queries. On an aligned row the padding that follows a document closes

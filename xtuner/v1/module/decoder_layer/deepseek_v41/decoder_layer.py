@@ -22,6 +22,7 @@ import torch
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module import AttnOutputs, RouterResults
 from xtuner.v1.module.attention.csa2.state import CSA2State
+from xtuner.v1.module.decoder_layer.deepseek_v41 import reference
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import DeepseekV41Engram, EngramConfig
 from xtuner.v1.module.decoder_layer.deepseek_v41.hc import HCMix, SinglePassHCConfig, hc_coefficients, hc_collapse
 from xtuner.v1.module.decoder_layer.mhc import hc_post
@@ -39,6 +40,7 @@ class DeepseekV41DecoderLayerOutput(MoEDecoderLayerOutput):
 
     pre_mix: torch.Tensor  # FP32 [batch, sequence, hc_mult]: the next site collapses with it
     csa2_state: CSA2State  # main KV, index keys and selection the following layers consume
+    dspark_feature: torch.Tensor | None  # optional [batch, sequence, hidden_size] pre-attention stream mean
 
 
 def _register_hc_params(module: torch.nn.Module, *, site: str, hc_cfg: SinglePassHCConfig, hidden_size: int) -> None:
@@ -81,15 +83,21 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         initializer_range (float): Standard deviation of the initialized mixing projections.
     """
 
+    # 主干和 DSpark 都会跨层传递 FP32 的 pre_mix。FSDP 若把它转成 BF16，层内再转回 FP32 也会丢精度。
+    fsdp_cast_forward_inputs = False
+
     def __init__(
         self,
         *,
         hc_cfg: SinglePassHCConfig,
         engram_cfg: EngramConfig | None,
         initializer_range: float,
+        reference_numerics: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.reference_numerics = reference_numerics
+        self._hc_post = reference.hc_post if reference_numerics else hc_post
         self.hc_cfg = hc_cfg
         self.initializer_range = initializer_range
         _register_hc_params(self, site="attn", hc_cfg=hc_cfg, hidden_size=self.hidden_size)
@@ -116,6 +124,8 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
         pre_mix: torch.Tensor | None = None,
         csa2_state: CSA2State | None = None,
+        capture_dspark_feature: bool = False,
+        detach_dspark_feature: bool = True,
     ) -> DeepseekV41DecoderLayerOutput:
         """Run one block.
 
@@ -130,6 +140,8 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
                 the previous site. ``None`` selects the first stream only.
             csa2_state (CSA2State | None): Cross-layer state published by the preceding layers.
                 An Engram layer reads its hash rows from it.
+            capture_dspark_feature (bool): Return the pre-attention stream mean for the draft.
+            detach_dspark_feature (bool): Stop draft gradients at the returned feature.
 
         Returns:
             DeepseekV41DecoderLayerOutput: Residual streams, router results, the ``pre`` weights
@@ -144,6 +156,11 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
         assert not isinstance(position_embeddings, list)
         if self.engram is not None and (csa2_state is None or csa2_state.engram_hash_ids is None):
             raise ValueError("An Engram block requires the Engram hash rows in the CSA2 state")
+        # Match the unsharded GEMM geometry. The width includes the holes between packed
+        # documents. DSpark runs on replicated anchors and keeps its own projection sizes.
+        projection_rows = None
+        if self.reference_numerics and csa2_state is not None and csa2_state.shard is not None:
+            projection_rows = csa2_state.shard.maps.length
 
         streams = hidden_states
         if self.engram is not None:
@@ -159,8 +176,13 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
                 token_mask=token_mask,
             )
 
+        dspark_feature: torch.Tensor | None = None
+        if capture_dspark_feature:
+            captured_streams = streams.detach() if detach_dspark_feature else streams
+            dspark_feature = captured_streams.mean(dim=-2)
+
         # ---- attention site: collapse with the previous site's pre, write back with its own post/comb
-        attn_mix = self._site_mix(streams, "attn", self.input_layernorm.variance_epsilon)
+        attn_mix = self._site_mix(streams, "attn", self.input_layernorm.variance_epsilon, projection_rows)
         if pre_mix is None:
             pre_mix = torch.zeros(*streams.shape[:2], self.hc_cfg.hc_mult, dtype=torch.float32, device=streams.device)
             pre_mix[..., 0] = 1.0
@@ -171,11 +193,12 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
             csa2_state=csa2_state,
+            reference_numerics=self.reference_numerics,
         )
-        streams = hc_post(attn_outputs["projected_output"], streams, attn_mix.post, attn_mix.comb)
+        streams = self._hc_post(attn_outputs["projected_output"], streams, attn_mix.post, attn_mix.comb)
 
         # ---- MoE site: collapse with the attention site's pre
-        ffn_mix = self._site_mix(streams, "ffn", self.post_attention_layernorm.variance_epsilon)
+        ffn_mix = self._site_mix(streams, "ffn", self.post_attention_layernorm.variance_epsilon, projection_rows)
         moe_input = self.post_attention_layernorm(hc_collapse(streams, attn_mix.pre))
 
         if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
@@ -189,12 +212,14 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             rollout_routed_experts = None
         # The tokens of an image pick their experts with a bias of their own.
         image_mask = None if csa2_state is None else csa2_state.image_mask
-        router_results: RouterResults = self.gate(moe_input, rollout_routed_experts, image_mask=image_mask)
+        router_results: RouterResults = self.gate(
+            moe_input, rollout_routed_experts, image_mask=image_mask, projection_block_size=projection_rows
+        )
 
         combined = self._routed_experts(moe_input, router_results)
         if self.n_shared_experts > 0:
             combined = combined + self._shared_experts_forward(hidden_states=moe_input)
-        streams = hc_post(combined * self.hidden_factor, streams, ffn_mix.post, ffn_mix.comb)
+        streams = self._hc_post(combined * self.hidden_factor, streams, ffn_mix.post, ffn_mix.comb)
 
         # The base type lists the shared keys only; the CSA² state rides along in the same dict.
         extra = cast(dict[str, Any], attn_outputs)
@@ -205,9 +230,12 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             router_topk_ids=router_results["topk_ids"],
             pre_mix=ffn_mix.pre,
             csa2_state=cast(CSA2State, extra["csa2_state"]),
+            dspark_feature=dspark_feature,
         )
 
-    def _site_mix(self, streams: torch.Tensor, site: str, norm_eps: float) -> HCMix:
+    def _site_mix(
+        self, streams: torch.Tensor, site: str, norm_eps: float, projection_rows: int | None = None
+    ) -> HCMix:
         return hc_coefficients(
             streams,
             *_hc_params(self, site),
@@ -215,5 +243,5 @@ class DeepseekV41DecoderLayer(MoEDecoderLayer):
             norm_eps=norm_eps,
             iters=self.hc_cfg.hc_sinkhorn_iters,
             eps=self.hc_cfg.hc_eps,
-            projection_block_size=self.hc_cfg.projection_block_size,
+            projection_block_size=projection_rows or self.hc_cfg.projection_block_size,
         )
