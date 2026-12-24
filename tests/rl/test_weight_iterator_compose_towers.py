@@ -140,7 +140,9 @@ class TestComposeHFWeightIteratorTowers:
     ) -> None:
         # 声明顺序 [projector, language, vision(None), extra_projector] 被严格执行，跳过 None 塔且仅末组在支持后端发结束包
         model = _build_model()
-        groups = [list(g) for g in _iterator(model, backend=backend, transport_type=transport_type).iter_batch_groups()]
+        groups = [
+            list(g) for g in _iterator(model, backend=backend, transport_type=transport_type).iter_batch_groups()
+        ]
 
         # 4 个 TowerSpec 中 vision_tower=None 被跳过，实际 3 个非 None 塔按声明顺序导出
         assert len(groups) == 3

@@ -142,10 +142,7 @@ class ImageFrameSharder:
                     global_offsets.append(offset)
                     offset += c
                 local_pv = torch.cat(
-                    [
-                        pixel_values[global_offsets[i] : global_offsets[i] + patch_counts[i]]
-                        for i in indices
-                    ],
+                    [pixel_values[global_offsets[i] : global_offsets[i] + patch_counts[i]] for i in indices],
                     dim=0,
                 )
             else:

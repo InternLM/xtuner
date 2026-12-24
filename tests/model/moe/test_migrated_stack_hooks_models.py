@@ -3,6 +3,7 @@
 TestMigratedStackHooksModels:
   - test_qwen3vl_deepstack_matches_manual_layer_loop: Qwen3VLTextMoE 的 DeepStack 经 StackHooks 注入与手动逐层参考完全一致
   - test_qwen3vl_deepstack_none_equals_base_moe_forward: 无 DeepStack 时 Qwen3VLTextMoE 行为与基类 MoE._forward 一致且已移除 _forward 覆写
+  - test_qwen3vl_deepstack_extra_matches_legacy_fields_bitwise: extras 中 DeepStackExtra 优先于旧顶层字段且前向输出与全部梯度逐位一致
   - test_glm52_dsa_single_and_microbatch_match_manual: GLM-5.2 DSA 共享经 StackHooks 在单批与微批下与手动参考一致
   - test_glm52_dsa_offload_only_at_last_consumers: GLM-5.2 DSA offload_tensors_for_layer 严格守末消费者约束
   - test_glm53_mhc_expand_collapse_matches_manual_and_supports_backward: GLM-5.3 mHC 4 流展开/折叠与手动参考一致且前反向正常
@@ -11,7 +12,7 @@ TestMigratedStackHooksModels:
 import pytest
 import torch
 
-from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.model.moe.glm52.dsa_mla import DSAMLAConfig
 from xtuner.v1.model.moe.glm52.dsa_topk_sharing import dsa_topk_source_layer
 from xtuner.v1.model.moe.glm52.glm52 import Glm52MoE, Glm52MoEConfig
@@ -220,6 +221,56 @@ class TestMigratedStackHooksModels:
         assert out_migrated.loss is not None and out_base.loss is not None
         torch.testing.assert_close(out_migrated.loss, out_base.loss, atol=0, rtol=0)
         torch.testing.assert_close(out_migrated.logits, out_base.logits, atol=0, rtol=0)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_qwen3vl_deepstack_extra_matches_legacy_fields_bitwise(self):
+        # 验证 extras["deepstack"] 优先于旧顶层字段且与纯旧字段路径的输出、参数梯度、输入梯度逐位一致
+        # 示例:
+        #   legacy: deepstack_visual_embeds=ds, visual_pos_masks=mask
+        #   extra:  with_extra("deepstack", DeepStackExtra(ds, mask))（同时给旧字段塞 0 干扰也应忽略）
+        torch.manual_seed(77)
+        cfg = _tiny_qwen3vl_cfg()
+        model = Qwen3VLTextMoE(cfg).cuda().to(torch.bfloat16)
+        model.init_weights()
+
+        ids = torch.randint(0, 64, (1, 12), device="cuda")
+        seq_base = SequenceContext.from_input_ids((ids,), device="cuda")
+        base_emb = torch.randn(1, 12, 32, device="cuda", dtype=torch.bfloat16)
+        mask = torch.zeros(1, 12, dtype=torch.bool, device="cuda")
+        mask[0, [1, 4, 8]] = True
+        base_visual = [torch.randn(3, 32, device="cuda", dtype=torch.bfloat16) * 0.5 for _ in range(2)]
+
+        def run(use_extra: bool):
+            model.zero_grad(set_to_none=True)
+            emb = base_emb.clone().requires_grad_(True)
+            ds = [v.clone().requires_grad_(True) for v in base_visual]
+            if use_extra:
+                extra = DeepStackExtra(visual_embeds=ds, visual_pos_masks=mask.clone())
+                seq_ctx = seq_base.copy(
+                    inputs_embeds=emb,
+                    deepstack_visual_embeds=[torch.zeros_like(v) for v in base_visual],
+                    visual_pos_masks=mask,
+                ).with_extra("deepstack", extra)
+            else:
+                seq_ctx = seq_base.copy(inputs_embeds=emb, deepstack_visual_embeds=ds, visual_pos_masks=mask)
+            data = {"seq_ctx": seq_ctx, "shifted_labels": ids.clone()}
+            loss_ctx = model.build_loss_ctx_batch([data], sp_mesh=None)[0]
+            out = model(seq_ctx=seq_ctx, loss_ctx=loss_ctx)
+            assert out.loss is not None
+            out.loss.backward()
+            grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+            return out.logits.detach().clone(), out.loss.detach().clone(), grads, emb.grad, [v.grad for v in ds]
+
+        logits_l, loss_l, pgrads_l, emb_grad_l, vis_grads_l = run(False)
+        logits_e, loss_e, pgrads_e, emb_grad_e, vis_grads_e = run(True)
+        torch.testing.assert_close(logits_e, logits_l, atol=0, rtol=0)
+        torch.testing.assert_close(loss_e, loss_l, atol=0, rtol=0)
+        assert len(pgrads_e) > 0 and set(pgrads_l) == set(pgrads_e)
+        for name in pgrads_l:
+            assert torch.equal(pgrads_e[name], pgrads_l[name]), f"param grad mismatch: {name}"
+        assert emb_grad_l is not None and emb_grad_e is not None and torch.equal(emb_grad_e, emb_grad_l)
+        for ge, gl in zip(vis_grads_e, vis_grads_l):
+            assert ge is not None and gl is not None and torch.equal(ge, gl) and ge.abs().sum() > 0
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_glm52_dsa_single_and_microbatch_match_manual(self):

@@ -46,6 +46,14 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
+## 模型架构与分布式训练防踩坑
+
+修改 `xtuner/v1/model/`、`xtuner/v1/module/`、`xtuner/v1/data_proto/`、`xtuner/v1/float8/` 或 `xtuner/v1/loss/` 前，先读 [模型维护与踩坑清单](xtuner/v1/model/README.md) 与 [共享模块契约与踩坑清单](xtuner/v1/module/README.md)（架构术语与演进设计见 [CONTEXT.md](CONTEXT.md)）：
+
+- **FSDP / SP / 广播**：`SequenceContext` 严禁 `@dataclass`（防 FSDP2 `dataclasses.replace`）且须保留普通 `__dict__`（兼容 `sp_batch_broadcast.py` `vars()`）；`pixel_values*` 在 `.to()` 刻意留 CPU，新增自定义类型字段必须同步支持 `sp_batch_broadcast.py`；VLM 空图回退必须跑 `dummy_visual * 0.0` 防 FSDP 死锁。
+- **Offload / AC / Compile**：`_saved_tensors_offload_ctx` 只传稠密 0-based 单调 `block_idx`（严禁物理 `layer_idx`），且因原地 `storage().resize_(0)`，跨层张量仅允许在末消费者层 offload；`reuse_during_recompute` 必须留在 `fullgraph=True` 之外并传稳定 callable；`PostDispatchResult` 禁 optional-key `TypedDict`。
+- **精度 / FP8 / Dispatcher**：`PrecisionPolicy.pin_unit` 只保计算 FP32、落盘仍为 BF16（需 FP32 落盘走 `fp32_param_names`）；`TileWiseFloat8Linear` 要求 `in_features % 128 == 0` 且 3D `[1, seq, din]` BF16 输入；`AGRS` 现网对 `topk_weights` 用不可微 `all_to_all_single`（若做激活内加权必补可微反向）；`xtuner/v1/module/` 禁止反向 import `xtuner/v1/model/`。
+
 ## 构建、文档与测试约定
 
 - **配置与构建分离（`XXX = XXXConfig.build(...)`）**：模块实例统一由对应 `XXXConfig.build(...)` 创建——静态配置项声明在 `XXXConfig` 字段中，运行期动态参数或来自上层模块的共享配置通过 `build(...)` 入参传入，便于用户在实验 `config.py` 中声明式配置。

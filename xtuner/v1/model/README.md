@@ -1,0 +1,37 @@
+# XTuner v1 模型层维护与防踩坑清单
+
+修改 `xtuner/v1/model/`、`xtuner/v1/data_proto/`、`xtuner/v1/loss/` 或接入新模型前，先核对以下源码级不变量（共享算子/Dispatcher/FP8/Attention/MTP 坑见 [module/README.md](../module/README.md)，重构术语与 ADR 见 [CONTEXT.md](../../../CONTEXT.md) 与 [compatibility_and_guardrails.md](../../../design/refactor_model/compatibility_and_guardrails.md)）。
+
+## 1. FSDP / HSDP 与 `PrecisionPolicy`
+
+- **`pin_unit` vs `fp32_param_names` 落盘精度不同**（`model/base.py:709-797`）：`pin_unit(mod)` 仅固定 **FP32 计算**，仍参与 HSDP 分片并避开 PyTorch 2.12 下 `ignored_params + AC + cpu_offload` 的 `opt_ready_stream && opt_parent_stream` 断言（`config/fsdp.py:21-29`），**但保存 HF checkpoint 仍为 BF16**；只有 `fp32_param_names` 会以 **FP32 落盘**（走 `Replicate` + `ignored_params` + `reduce_replicated_grads`）。不要为了避开 `ignored_params` 而把 HF 契约要求 FP32 存储的参数（如 mHC `base`/`scale`）盲目改成 `pin_unit`。
+- **EP / ETP 梯度缩放与 HSDP 前置**：专家参数在 EP + ETP 维度看到全量梯度和，须按 `ep_size * expert_tp_size` 缩放，其余 `Replicate` 副本走 `reduce_replicated_grads`（`model/moe/moe.py:1570-1588`）；`HSDP` 仅支持 `ep_size == 1` 且 `expert_tp_size == 1`（`config/fsdp.py:47-48`）。
+- **混合精度输入强转**：FSDP2 `MixedPrecisionPolicy` 默认 `cast_forward_inputs=True`，若未来引入 FP32 残差流需显式关闭并由分支 `RMSNorm` 降回 BF16；循环/共享物理层不可静态连线跨循环边界的线性 FSDP prefetch（`model/moe/moe.py:1486-1490`）。
+
+## 2. `SequenceContext` 与 Sequence Parallelism（SP）
+
+- **严禁 `@dataclass`，也不可改为无 `__dict__` 的 `__slots__`**：
+  - 加 `@dataclass` 会触发 PyTorch 2.8+ FSDP2 `_apply_to_tensors` 在每个 FSDP 边界调用 `dataclasses.replace`（`data_proto/sequence_context.py:12-16`）；
+  - `train/sp_batch_broadcast.py:70,88` 直接读写 `vars(value)` 与 `ctx.__dict__.update(...)`，若改为纯 `__slots__` 会在 SP 启动第一步报 `TypeError`。
+- **SP 广播白名单**（`train/sp_batch_broadcast.py:59-78`）：`extract()` 仅识别 `Tensor / SequenceContext / dict / list / tuple / 基础标量`，往 `SequenceContext` 新增自定义类字段（如未来的 `ContextExtra`）必须同步扩展 `sp_batch_broadcast.py` 递归提取内含 Tensor 走直接广播（绝不把 Tensor 塞进 pickle 元数据）。
+- **多模态大张量刻意留 CPU**（`data_proto/sequence_context.py:678-710`）：`SequenceContext.to(device)` 故意跳过 `pixel_values` 与 `pixel_values_videos`，由视觉 SP 切分后再按需 H2D；切勿放回 `.to()`，否则 VLM+SP 单步暴涨 4–5 GB 显存。
+- **单源元数据与尾部 padding**：`.to()` / `.copy()` / `.split()` / `.data` 须同步保留 `_shard_start`、`_shard_size`、`cu_seq_lens_q_cpu`（NPU 留 CPU）；SP 下 `num_padding` 只落在全局序列尾部的 rank，前部 rank 为 0，不可直接沿用全局值误掩有效 token。
+- **冻结 `mm_token_type_ids` 语义**：顶层 `mm_token_type_ids` 保留通用模态枚举（`0=TEXT, 1=IMAGE, 2=VIDEO, 3=AUDIO`），严禁单模型覆写整数语义导致冲突。
+
+## 3. 多模态 Compose 与视觉 SP
+
+- **保持 FSDP Prefetch 顺序**：`BaseComposeModel` 固定 `embed_tokens → vision_tower → projector → language_model` 链路，文本主干需要 `input_ids` 时应改为优先消费 `inputs_embeds` 同时保留 `input_ids`，严禁把 `vision_tower` 塞进文本主干导致 prefetch 颠倒。
+- **空图/脏样本必须 FSDP 对称**：任何 rank 上某 micro-batch 无图像（或截断脏样本回退无损占位）时，仍须执行 `dummy_visual * 0.0` 走通 `vision_tower` 与 `projector`，否则各 rank 集体通信不对称导致 FSDP 死锁。
+- **禁止热路径同步**：`image_grid_thw` / `video_grid_thw` 切分与边界计算尽量保留 CPU 副本，避免每层重复 `.cpu().tolist()` / `torch.nonzero` 触发 CUDA 同步风暴。
+
+## 4. Activation Offload 与 Recompute（AC）
+
+- **`block_idx` 严禁传物理 `layer_idx`**（`utils/activation_offload.py:35-61`）：`GetCnt` 在 `block_idx` 回退时直接重置状态，且 `get_prefetch_keys` 写死 `block_idx - 1`（跳号必坏预取）；调用 `_saved_tensors_offload_ctx` 必须维护稠密 0-based 单调递增序号（仅 `offload_tensors` 非空时 `+1`）。
+- **跨层张量末消费者才允许 offload**（`utils/activation_offload.py:100-108`）：`wait_d2h_finished` 会在下一窗口原地执行 `tensor.storage().resize_(0)`；跨层复用的激活/Carry 张量（如 DSA `topk_ids`、CSA² `compressed_kv`）只允许在最后一个消费者层加入 `offload_tensors`（或先 `clone()`），否则下游读取会被原地清零。
+- **重入式 AC 与 `reuse_during_recompute`**（`model/utils/checkpointing.py:51-72`）：跨层非张量元数据不得混入 AC PyTree 张量叶子；`reuse_during_recompute` 带 `@torch.compiler.disable(recursive=False)`，**禁止放进 `fullgraph=True` 函数内部**，且必须传稳定 callable（禁止临时 `lambda`）。
+
+## 5. Loss、AuxLoss 与权重同步
+
+- **`ChunkLoss` 梯度范围与 8 个 Loss 类一致性**：`loss/chunk_loss.py:48-52` 只对 `(hidden_states_chunk, head_weight)` 调 `autograd.grad`，额外可训练 logits 后处理参数会静默丢梯度；SFT/MTP/GRPO/OPD/LogProb 等 8 个 Loss 类各自调用 `F.linear`，新增 logits 变换须统一透传，且 `mode="liger"`（`loss/ce_loss.py:272-287`）不支持自定义变换须显式拦截。
+- **MoE `AuxLoss` 与 Domino 等价性**：`loss/aux_loss.py:203` 与 `loss/moe_loss.py:149` 的 `torch.stack` 假定每层专家数一致（异构专家需按 shape 分组）；Domino 多微批下须先合并非 pad token 池再算 `AuxLoss`，避免 `intra_layer_micro_batch` 改变数值。
+- **权重键与 RL 权重同步**：修改 `state_dict` 键名、`_model_hf_keys` 或 `LoadSpec` 后，须同时验证 HF round-trip 与 RL `WeightIterator`（HF bucket），并在 `__init__` 末尾调用 `_init_load_spec()`。

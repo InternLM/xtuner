@@ -70,7 +70,9 @@ class _TinyTower(BaseModel):
     def __init__(self, config: _TowerConfig) -> None:
         super().__init__(config)
         self.config: _TowerConfig = config
-        self.blocks = nn.ModuleList([nn.Linear(config.hidden, config.hidden, bias=False) for _ in range(config.n_blocks)])
+        self.blocks = nn.ModuleList(
+            [nn.Linear(config.hidden, config.hidden, bias=False) for _ in range(config.n_blocks)]
+        )
         self.proj = nn.Linear(config.hidden, config.hidden, bias=False)
         self._init_load_spec()
 
@@ -126,7 +128,9 @@ class _LanguageTower(_BlockTower):
             fully_shard(blk, mesh=self.fsdp_mesh, mp_policy=mp_policy)
         for layer in self.layers.values():
             fully_shard(layer, mesh=self.fsdp_mesh, mp_policy=mp_policy)
-        self._fully_shard(mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None)
+        self._fully_shard(
+            mesh=self.fsdp_mesh, reshard_after_forward=fsdp_config.reshard_after_forward, offload_policy=None
+        )
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -195,7 +199,9 @@ class _OmniComposeModel(BaseComposeModel):
         )
 
 
-def _named_module_names(chain: list[tuple[nn.Module, list[nn.Module]]], compose: BaseComposeModel) -> list[tuple[str, list[str]]]:
+def _named_module_names(
+    chain: list[tuple[nn.Module, list[nn.Module]]], compose: BaseComposeModel
+) -> list[tuple[str, list[str]]]:
     name_by_id: dict[int, str] = {}
     for mod_name, mod in compose.named_modules():
         name_by_id.setdefault(id(mod), mod_name)
@@ -207,7 +213,9 @@ class TestNamedTowersAndPrefetchChain:
 
     def test_default_three_tower_named_and_prefetch(self) -> None:
         # 默认 3 塔顺序为 language/vision/projector，预取链串接 embed_tokens -> ViT 首末块 -> projector -> LM -> layers.0
-        compose = _build_compose(_TowerConfig(hf_prefix="model.visual."), _TowerConfig(kind="plain", hf_prefix="model.visual.merger."))
+        compose = _build_compose(
+            _TowerConfig(hf_prefix="model.visual."), _TowerConfig(kind="plain", hf_prefix="model.visual.merger.")
+        )
         specs = compose.named_towers()
         assert [(s.name, s.hf_save_prefix, s.is_language) for s in specs] == [
             ("language_model", "model-language", True),
@@ -317,9 +325,7 @@ class TestShardVisionTowerGuards:
         fsdp_cfg = FSDPConfig(vision_recompute_ratio=0.5, torch_compile=False)
         blocks_copy = list(tower.blocks)
         with pytest.raises(TypeError, match="nn.ModuleList"):
-            shard_vision_tower(
-                tower, fsdp_cfg, blocks=blocks_copy, fsdp_mesh=cast(DeviceMesh, None)
-            )
+            shard_vision_tower(tower, fsdp_cfg, blocks=blocks_copy, fsdp_mesh=cast(DeviceMesh, None))
         assert tower.fsdp_config is None
         assert list(tower.blocks) == blocks_copy
 
@@ -345,7 +351,9 @@ class TestBaseComposeModelLifecycle:
         model = _OmniComposeModel(cfg)
         for idx, p in enumerate(model.parameters()):
             with torch.no_grad():
-                vals = torch.sin(torch.arange(p.numel(), dtype=torch.float32).reshape(p.shape) * 0.37 + idx * 1.3) + 2.0
+                vals = (
+                    torch.sin(torch.arange(p.numel(), dtype=torch.float32).reshape(p.shape) * 0.37 + idx * 1.3) + 2.0
+                )
                 p.copy_(vals)
         expected_params = {k: v.detach().clone() for k, v in model.named_parameters()}
 
@@ -400,9 +408,7 @@ class TestBaseComposeModelLifecycle:
             with torch.no_grad():
                 p.fill_(0.5 + idx)
         with tempfile.TemporaryDirectory() as tmp:
-            dist.init_process_group(
-                "gloo", rank=0, world_size=1, init_method=f"file://{Path(tmp) / 'pg_store'}"
-            )
+            dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{Path(tmp) / 'pg_store'}")
             try:
                 src_dir = Path(tmp) / "src_meta"
                 src_dir.mkdir()
@@ -423,7 +429,9 @@ class TestBaseComposeModelLifecycle:
             fresh.from_hf(async_dir, strict=True)
             expected_params = dict(model.named_parameters())
             for name, p in fresh.named_parameters():
-                assert torch.equal(p.detach().to(torch.bfloat16), expected_params[name].detach().to(torch.bfloat16)), name
+                assert torch.equal(p.detach().to(torch.bfloat16), expected_params[name].detach().to(torch.bfloat16)), (
+                    name
+                )
 
     def test_prepare_and_materialize_prepared_hf_skips_none(self) -> None:
         # 两阶段加载 prepare_hf/materialize_prepared_hf 以 spec.name 为键并跳过 None 塔
@@ -663,7 +671,9 @@ def _compose_none_and_dummy_fsdp_worker(rank: int, port: int) -> None:
         compose.scale_and_reduce_grad()
 
         # 纯 FSDP2 模块模拟视觉塔：rank 0 有图走真实前向，rank 1 空图走 dummy 前向；两者都必须触发 1 次塔 all-gather
-        vit: Any = _TinyTower(_TowerConfig(hidden=16, n_blocks=2, hf_prefix="model.vision_tower.")).to("cuda", torch.bfloat16)
+        vit: Any = _TinyTower(_TowerConfig(hidden=16, n_blocks=2, hf_prefix="model.vision_tower.")).to(
+            "cuda", torch.bfloat16
+        )
         vit.init_weights()
         fsdp_mesh = init_device_mesh("cuda", (2,))
         fully_shard(vit.blocks[0], mesh=fsdp_mesh)
