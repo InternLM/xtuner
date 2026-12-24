@@ -1,4 +1,4 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +10,10 @@ from xtuner.v1.utils.device import get_device
 
 from .base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
 from .utils import sp_split
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -29,6 +33,8 @@ class LogProbConfig(BaseLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "LogProbContext | None":
         """Build a log-prob context from full labels.
 
@@ -36,14 +42,15 @@ class LogProbConfig(BaseLossConfig):
             data (dict): Data dict containing full ``shifted_labels``.
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
             device (str | torch.device): Device of the returned labels.
+            like (SequenceContext | None): Already split pack context; supplies the
+                mesh and device.
 
         Returns:
             LogProbContext | None: The local context, or None without labels.
         """
         if "shifted_labels" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         loss_kwargs = LogProbKwargs(shifted_labels=data["shifted_labels"])
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)
@@ -136,7 +143,10 @@ class TopKLogProbConfig(BaseLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: torch.device | str | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "TopKLogProbContext":
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         del data, sp_mesh, device
         return self.loss_ctx_cls(self, self._loss_kwargs_cls())
 

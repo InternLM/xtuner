@@ -10,6 +10,7 @@
 | 服务失败联动与评分屏障           | 同一 README；`sandbox/runtime.py`、服务 OOM 和 Session finish 测试                                                                                                                                                                                                                                                                                  |
 | CLI、模板、worker wire           | [插件 README](plugins/mini_agent/README.md)；协议、Bridge、worker 测试                                                                                                                                                                                                                                                                              |
 | 诊断、统计与增量产物             | [观测 README](xtuner/v1/rl/observability/README.md)；`test_rollout_observability.py`                                                                                                                                                                                                                                                                |
+| 训练打包、Actor/Critic 阶段与 SP | [Trainer README](xtuner/v1/rl/trainer/README.md)；[DataProto README](xtuner/v1/data_proto/README.md)；`test_train_batch_contract.py`、`test_ppo_role_wiring.py`                                                                                                                                                                                     |
 | 在线/训练 Teacher 蒸馏与模型驻留 | [Distillation README](xtuner/v1/rl/distillation/README.md)；`test_on_policy_distillation.py`、`test_train_teacher_context.py`                                                                                                                                                                                                                       |
 
 Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPUT_TOKENS`。训练恢复由 `train_on_output_limit` 单独控制，见 [Trial 训练与评测](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md) 和 `test_timeout_eval_loop.py`。
@@ -28,6 +29,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 RL 训练与 OPD 硬不变量：
 
+- `TrainBatch` 对外禁止夹带未解析的 `ray.ObjectRef`，消费方只通过 `PackSpec` 获取成品张量；MoE `rollout_routed_experts` 在 `SequenceContext.split(sp_mesh)` 之后按本地 SP 区间预分片挂载，严禁在 `SequenceContext` 引入半切分标记。
+- 业务层禁止手写 `sp_split`/`sp_gather` 裁 pad，SP 往返只走 `SequenceContext.split()`/`gather_sequence()` 与 `LossConfig.build(..., like=seq_ctx)`（先 CPU 切分再上卡）。
 - 模型驻留与蒸馏：Teacher 生命周期只走 `ModelResidencyPool.with_model()` 回调，`disk` 模型必须在模型引用出栈后再 `gc.collect()`；禁止新增 `TrainTeacherManager.__new__` / `ModelResidencyPool.__new__` 单测。所有 FSDP/EP/SP 通信组由 `xtuner/v1/utils/dist_utils.py::get_device_mesh()` 按拓扑进程级缓存复用，`xtuner/v1/` 生产代码禁止直接调用 `init_device_mesh`，也禁止销毁已缓存的通信组。
 
 ## 错误处理与中文注释

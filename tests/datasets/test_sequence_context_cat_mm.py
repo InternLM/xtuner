@@ -1,11 +1,27 @@
-"""Modality IDs must cover text and padding segments in mixed sequence packs."""
+"""Modality IDs and SP round-trips for packed sequence contexts.
+
+Covered behavior:
+- TestSequenceContextPacking (module-level tests)
+    - test_cat_keeps_text_and_padding_offsets: 混合 pack 的文本/padding 模态补 0
+    - test_cat_then_split_keeps_odd_length_modality_alignment: 奇数长度 SP 切分的模态对齐
+    - test_split_records_global_seq_len_and_copy_preserves_it: split 记录并透传全长
+    - test_split_with_size_one_mesh_is_true_noop: sp_size=1 的 split 零克隆 no-op
+    - test_gather_sequence_trims_to_global_seq_len_without_sp: 无 SP 裁剪尾部 padding
+    - test_gather_sequence_rejects_short_tensor: 短于全长的张量直接报错
+- TestSequenceContextSP
+    - test_sp2_odd_length_gather_sequence_2d_and_3d: 真实 SP=2 下 2D/3D 张量 bit-identical 拼回
+"""
 
 from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.testing._internal.common_distributed import DistributedTestBase
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.utils.test_utils import init_data_mesh
 
 
 def make_context(length, token_types=None, padding=0):
@@ -110,3 +126,113 @@ def test_cat_does_not_silently_fill_missing_visual_modality_ids(media_field):
     setattr(visual, media_field, torch.ones(4, 3))
     with pytest.raises(ValueError, match="visual sequence without mm_token_type_ids"):
         SequenceContext.cat([make_context(2, [0, 0]), visual])
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_split_records_global_seq_len_and_copy_preserves_it(rank, monkeypatch):
+    # 行为：SP split 记录切分前全长，copy() 透传；split 后仍能按原始长度裁剪。
+    monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group: rank)
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = rank
+    packed = make_context(9)
+
+    shard = packed.split(mesh)
+
+    assert shard.global_seq_len == 9
+    assert shard.copy().global_seq_len == 9
+    assert shard.sp_mesh is mesh
+
+
+def test_gather_sequence_trims_to_global_seq_len_without_sp():
+    # 行为：无 SP 时 gather_sequence 零通信，仅裁掉超出原始全长的尾部 padding。
+    ctx = make_context(5)
+    ctx.split(None)
+    assert ctx.global_seq_len == 5
+
+    gathered = ctx.gather_sequence(torch.arange(8, dtype=torch.float32).view(1, -1))
+
+    assert gathered.tolist() == [[0.0, 1.0, 2.0, 3.0, 4.0]]
+    assert ctx.copy().global_seq_len == 5
+
+
+def test_gather_sequence_keeps_tensor_that_already_matches_global_length():
+    # 行为：本地张量未带 SP padding 时 gather_sequence 原样返回。
+    ctx = make_context(5)
+    ctx.split(None)
+    local = torch.arange(5, dtype=torch.float32).view(1, -1)
+
+    assert ctx.gather_sequence(local) is local
+
+
+def test_split_with_size_one_mesh_is_true_noop():
+    # 行为：sp_size=1 的 split 不克隆任何张量，仅记录 mesh 与全长。
+    ctx = make_context(5)
+    input_ids = ctx.input_ids
+    cu_seq_lens = ctx.cu_seq_lens_q
+    position_ids = ctx.position_ids
+    mesh = Mock()
+    mesh.size.return_value = 1
+
+    result = ctx.split(mesh)
+
+    assert result is ctx
+    assert ctx.input_ids is input_ids
+    assert ctx.cu_seq_lens_q is cu_seq_lens
+    assert ctx.position_ids is position_ids
+    assert ctx.sequence_parallel_mesh is mesh
+    assert ctx.sp_rank == 0
+    assert ctx.global_seq_len == 5
+
+
+def test_gather_sequence_rejects_short_tensor():
+    # 行为：gathered 张量短于 global_seq_len 说明上下文错配，必须报错而非静默返回。
+    ctx = make_context(5)
+    ctx.split(None)
+
+    with pytest.raises(ValueError, match="shorter than global_seq_len"):
+        ctx.gather_sequence(torch.zeros(1, 4))
+
+
+class TestSequenceContextSP(DistributedTestBase):
+    """真实 SP=2 下的 split/gather 往返（含奇数长度与 2D/3D 张量）。"""
+
+    def test_sp2_odd_length_gather_sequence_2d_and_3d(self):
+        # 行为：S=17 经 SP=2 切分后，2D (B,S) 与 3D (B,S,K) 张量都 bit-identical 拼回并裁掉 SP padding。
+        device = "cuda"
+        pg = self.create_pg(device)
+        if self.world_size < 2:
+            raise pytest.skip("SP parity tests need sp >= 2")
+        mesh = init_data_mesh(device, self.world_size)["sp"]
+        rank = dist.get_rank()
+        seq_len = 17
+        local_seq_len = 9
+
+        ids = torch.arange(seq_len, dtype=torch.long, device=device).view(1, seq_len)
+        ctx = SequenceContext.from_input_ids((ids,), device=device)
+        split_ctx = ctx.split(mesh)
+
+        assert split_ctx.input_ids.shape == (1, local_seq_len)
+        assert split_ctx.cu_seq_lens_q.tolist() == [0, 17, 18]
+        assert split_ctx.global_seq_len == 17
+        copied = split_ctx.copy()
+        assert copied.global_seq_len == 17
+        assert copied.sp_mesh is mesh
+
+        original_2d = torch.arange(seq_len, dtype=torch.float32, device=device).view(1, seq_len)
+        local_2d = F.pad(original_2d, (0, 1))[:, rank * local_seq_len : (rank + 1) * local_seq_len].contiguous()
+        assert torch.equal(split_ctx.gather_sequence(local_2d), original_2d)
+
+        original_3d = torch.arange(seq_len * 8, dtype=torch.float32, device=device).view(1, seq_len, 8)
+        local_3d = F.pad(original_3d, (0, 0, 0, 1))[
+            :, rank * local_seq_len : (rank + 1) * local_seq_len, :
+        ].contiguous()
+        assert torch.equal(split_ctx.gather_sequence(local_3d), original_3d)
+
+        with pytest.raises(ValueError, match="shorter than global_seq_len"):
+            split_ctx.gather_sequence(local_2d[:, :8])
+        dist.destroy_process_group(pg)
+
+    @property
+    def world_size(self) -> int:
+        return 2
