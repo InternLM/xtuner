@@ -218,10 +218,6 @@ def rms_norm_ref(
         return (out, out1) if not prenorm else (out, out1, x)
 
 
-@triton.autotune(
-    configs=triton_autotune_configs(),
-    key=["N", "HAS_RESIDUAL", "STORE_RESIDUAL_OUT", "IS_RMS_NORM", "HAS_BIAS", "HAS_X1", "HAS_W1", "HAS_B1"],
-)
 # torch compile doesn't like triton.heuristics, so we set these manually when calling the kernel
 # @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 # @triton.heuristics({"HAS_RESIDUAL": lambda args: args["RESIDUAL"] is not None})
@@ -253,7 +249,7 @@ def _layer_norm_fwd_1pass_kernel(
     stride_x1_row,
     stride_y1_row,
     M,  # number of rows in X
-    N,  # number of columns in X
+    N: tl.constexpr,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     dropout_p,  # Dropout probability
     zero_centered_weight,  # If true, add 1.0 to the weight
@@ -312,15 +308,17 @@ def _layer_norm_fwd_1pass_kernel(
         x += residual
     if STORE_RESIDUAL_OUT:
         tl.store(RESIDUAL_OUT + cols, x, mask=cols < N)
+    # LMDeploy's inference RMSNorm scales the sum by the reciprocal of N and uses `rsqrt`; the same formula here
+    # (plus the fixed warp count in `_fwd_launch`) keeps the zero-centered forward bitwise-equal to it.
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=0) / N
         tl.store(Mean + row, mean)
         xbar = tl.where(cols < N, x - mean, 0.0)
-        var = tl.sum(xbar * xbar, axis=0) / N
+        var = tl.sum(xbar * xbar, axis=0) * (1.0 / N)
     else:
         xbar = tl.where(cols < N, x, 0.0)
-        var = tl.sum(xbar * xbar, axis=0) / N
-    rstd = 1 / tl.sqrt(var + eps)
+        var = tl.sum(xbar * xbar, axis=0) * (1.0 / N)
+    rstd = tl.math.rsqrt(var + eps)
     tl.store(Rstd + row, rstd)
     # Normalize and apply linear transformation
     mask = cols < N
@@ -341,6 +339,14 @@ def _layer_norm_fwd_1pass_kernel(
             b1 = tl.load(B1 + cols, mask=mask).to(tl.float32)
         y1 = x_hat * w1 + b1 if HAS_B1 else x_hat * w1
         tl.store(Y1 + cols, y1, mask=mask)
+
+
+# The generic LayerNorm / RMSNorm entry points tune `num_warps` by timing. The zero-centered RMSNorm entry
+# point launches the bare kernel with a fixed warp count instead; see `_fwd_launch`.
+_layer_norm_fwd_1pass_kernel_autotune = triton.autotune(
+    configs=triton_autotune_configs(),
+    key=["N", "HAS_RESIDUAL", "STORE_RESIDUAL_OUT", "IS_RMS_NORM", "HAS_BIAS", "HAS_X1", "HAS_W1", "HAS_B1"],
+)(_layer_norm_fwd_1pass_kernel)
 
 
 def _layer_norm_fwd(
@@ -400,6 +406,16 @@ def _layer_norm_fwd(
     if residual_out is None:
         residual_out = x
     return out, y1, mean, rstd, residual_out, seeds, dropout_mask, dropout_mask1
+
+
+def _fwd_launch(zero_centered_weight: bool, block_n: int) -> tuple[Callable, dict[str, int]]:
+    # The reduction order of `tl.sum` depends on the warp count. LMDeploy's inference RMSNorm launches
+    # `min(cdiv(BLOCK_N, 2048), 4)` warps (4 for a 5120-wide row, 1 for the 256-wide q/k norms), so the
+    # zero-centered forward pins the same count instead of autotuning, which keeps it bitwise-equal to
+    # the inference kernel.
+    if not zero_centered_weight:
+        return _layer_norm_fwd_1pass_kernel_autotune, {}
+    return _layer_norm_fwd_1pass_kernel, {"num_warps": min(triton.cdiv(block_n, 2048), 4)}
 
 
 # [2025-04-28] torch.library.triton_op ignores the schema argument, but here we need the schema
@@ -478,8 +494,9 @@ def _layer_norm_fwd_impl(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
     if N > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+    kernel, launch_kwargs = _fwd_launch(zero_centered_weight, BLOCK_N)
     with torch.cuda.device(x.device.index):
-        torch.library.wrap_triton(_layer_norm_fwd_1pass_kernel)[(M,)](
+        torch.library.wrap_triton(kernel)[(M,)](
             x,
             out,
             weight,
@@ -519,6 +536,7 @@ def _layer_norm_fwd_impl(
             HAS_X1=x1 is not None,
             HAS_W1=weight1 is not None,
             HAS_B1=bias1 is not None,
+            **launch_kwargs,
         )
     return y1, mean, rstd, seeds, dropout_mask, dropout_mask1  # type: ignore
 

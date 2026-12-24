@@ -178,6 +178,8 @@ class GatedDeltaNet(nn.Module):
             raise _fused_rms_norm_gated_import_error
         assert FusedRMSNormGated is not None
         self.causal_conv1d_fn = get_causal_conv1d_fn()
+        # Both call sites keep the recurrent state value-first (`transpose_state_layout=True`), the layout of
+        # LMDeploy's inference kernel, so the training forward matches inference bitwise.
         self.chunk_gated_delta_rule = get_chunk_gated_delta_rule_fn()
         self.norm = FusedRMSNormGated(self.head_v_dim, eps=self.rms_norm_eps, activation=self.activation)
 
@@ -367,6 +369,7 @@ class GatedDeltaNet(nn.Module):
             output_final_state=False,
             use_qk_l2norm_in_kernel=True,
             cu_seqlens=seq_ctx.cu_seq_lens_q,
+            transpose_state_layout=True,
         )
 
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
@@ -469,6 +472,7 @@ class GatedDeltaNet(nn.Module):
             output_final_state=False,
             use_qk_l2norm_in_kernel=True,
             cu_seqlens=seq_ctx.cu_seq_lens_q,
+            transpose_state_layout=True,
         )
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
