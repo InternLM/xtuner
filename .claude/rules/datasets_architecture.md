@@ -1,6 +1,6 @@
 ---
 paths:
-  - "xtuner/v1/datasets/**/*"
+  - xtuner/v1/datasets/**/*
 ---
 
 # XTuner v1 Datasets Architecture Rules
@@ -8,6 +8,7 @@ paths:
 ## Core Data Contract (DataItem Protocol)
 
 Every dataset layer must produce/consume `DataItem`:
+
 ```python
 {
     "input_ids":  list[int],   # tokenized token IDs
@@ -23,10 +24,12 @@ Every dataset layer must produce/consume `DataItem`:
 ## Tokenization Functions
 
 **Standard pretrain**: `PretrainTokenizeFunction`
+
 - Accepts: `{"content": "text"}` or `{"messages": [{"role": "pretrain", "content": "text"}]}`
 - Hash: `"{tokenizer_hash}_{source_hash}_{add_bos_token}_{add_eos_token}"`
 
 **Long text pretrain**: `LongTextPretrainTokenizeFunction`
+
 - Two-phase: cache phase returns chunk metadata, runtime phase tokenizes specific char ranges
 - Parameters: `chunk_size`, `tokenizer_chunk_chars`, `overlap_chars`, `min_chunk_tokens`
 - BOS only at `char_start==0`, EOS only at document end
@@ -56,18 +59,21 @@ cache_dir/
 ```
 
 Cache key: `(file xxhash, tokenizer hash, tokenize_fn source hash)`
+
 - Tag-based lookup via `cache_tag` on `DatasetConfig`
 - Source hash auto-invalidates on code change
 
 ## Packing Strategies
 
 **HardPackDataset**:
+
 - Static pack_infos computed at init (deterministic from seed)
 - Returns `list[DataItem]` per pack
 - `global_pack=False`: per-dataset packing (default)
 - `global_pack=True`: concat all datasets then pack
 
 **PresetPackDataset**:
+
 - User-provided pack config (NPY directory + `paths.json`)
 - Validates structure and token ranges via vectorized numpy
 - Strategies for length mismatch: error/padding (short), error/truncate (long)
@@ -76,11 +82,13 @@ Cache key: `(file xxhash, tokenizer hash, tokenize_fn source hash)`
 ## Samplers
 
 **LengthGroupedSampler**:
+
 - Megabatch logic: group similar lengths, sort DESC, shuffle chunks
 - State: `{epoch, step, world_size, num_samples, total_size}`
 - `step` = `consumed_samples % total_size`
 
 **PresetSampler**:
+
 - User-provided order via `sampler_config_path` (`.npy` path only, mmap read)
 - Round-down to `global_batch_size * world_size` multiple (truncate tail; error if length too short)
 - Per-rank slice: `effective[local_rank::world_size]` on the truncated mmap-backed view (`self.global_order`)
@@ -110,18 +118,18 @@ dataloader.load_state_dict(state)
 
 ## Key Implementation Files
 
-| File | Purpose |
-|------|---------|
-| `config.py` | Pipeline orchestration via `DataloaderConfig.build()` |
-| `pt_tokenize_fn/text.py` | `PretrainTokenizeFunction` |
-| `pt_tokenize_fn/long_text.py` | `LongTextPretrainTokenizeFunction` |
-| `jsonl.py` | `JsonlDataset` with shared memory + offset table |
-| `packing.py` | `HardPackDataset`, `ExpandSoftPackDataset` |
-| `sampler.py` | `LengthGroupedSampler`, `ParallelSampler` |
-| `preset_pack.py` | `PresetPackDataset` |
-| `preset_sampler.py` | `PresetSampler` |
-| `dataloader.py` | `Dataloader` wrapper |
-| `data_item.py` | `DataItem` schema |
+| File                          | Purpose                                               |
+| ----------------------------- | ----------------------------------------------------- |
+| `config.py`                   | Pipeline orchestration via `DataloaderConfig.build()` |
+| `pt_tokenize_fn/text.py`      | `PretrainTokenizeFunction`                            |
+| `pt_tokenize_fn/long_text.py` | `LongTextPretrainTokenizeFunction`                    |
+| `jsonl.py`                    | `JsonlDataset` with shared memory + offset table      |
+| `packing.py`                  | `HardPackDataset`, `ExpandSoftPackDataset`            |
+| `sampler.py`                  | `LengthGroupedSampler`, `ParallelSampler`             |
+| `preset_pack.py`              | `PresetPackDataset`                                   |
+| `preset_sampler.py`           | `PresetSampler`                                       |
+| `dataloader.py`               | `Dataloader` wrapper                                  |
+| `data_item.py`                | `DataItem` schema                                     |
 
 ## Design Principles
 
@@ -130,3 +138,9 @@ dataloader.load_state_dict(state)
 3. **Deterministic**: Packing and sampling reproducible from seed/config
 4. **Resumable**: State dict pattern for checkpoint/resume
 5. **Composable**: Tokenize → Dataset → Pack → Sample → Collate pipeline
+
+## RL Tokenization Boundary (Reasoning RL vs Agent RL)
+
+- **Reasoning RL / direct multi-turn RL** pre-tokenizes offline in `xtuner/v1/datasets/rl_tokenize_fn/` and returns `RolloutState` (cache phase returns a length `CacheItem`), not the pretrain/SFT `DataItem`. Multimodal variants compose the stateless codecs in `xtuner/v1/datasets/mllm_tokenize_fn/` (currently `Glm53VLCodec`); see [rl_tokenize_fn/README.md](../../xtuner/v1/datasets/rl_tokenize_fn/README.md).
+- **Agent RL** (`TrialAgentLoop` / Sandbox / Localhost) tokenizes online in `xtuner/v1/rl/rollout/session_server.py`; its datasets should use `TaskMetadataTokenizeFnConfig` (zero image decode, zero tokenizer calls). Do not configure `RL*VLTokenizeFnConfig(ignore_multimodal_info=False)` for these tasks.
+- Dual-track overview and online TITO contract: [rl/README.md](../../xtuner/v1/rl/README.md), [rl/rollout/README.md](../../xtuner/v1/rl/rollout/README.md).

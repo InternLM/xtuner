@@ -1,108 +1,272 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""GLM53 RL prompts reuse the SFT processor's expanded training inputs."""
+"""GLM53 Reasoning RL 适配层：平级组合无状态 ``Glm53VLCodec``。
+
+Scope:
+    仅服务 Reasoning RL（``SingleTurnAgentLoop`` / token 直连多轮）的数据集离线预分词。
+    Agent RL（``TrialAgentLoop`` / Sandbox / Localhost）的在线分词归
+    ``rl/rollout/session_server.py``，其数据集应使用轻量 ``TaskMetadataTokenizeFn``。
+
+Invariants:
+    - 不继承 SFT ``Glm53VLTokenizeFunction``，不覆写截断钩子，不使用模块级 ``ContextVar``；
+    - 完整保留 ``CachableTokenizeFunction`` 协议与既有 ``hash()``（``rl_glm53_vl_v1_`` 前缀 +
+      SFT 等价 hash），避免线上数据集缓存失效；
+    - 完整捕获 ``(FileNotFoundError, UnidentifiedImageError, ValueError)`` 并交由
+      ``failed_image_rollout`` 按本样本路径判定后丢弃或重抛。
+"""
 
 import copy
-from contextvars import ContextVar
-from typing import Any, cast
+import os
+from typing import Any, Literal, cast
 
 import torch
 from PIL import UnidentifiedImageError
 
 from transformers import PreTrainedTokenizerBase
-from xtuner.v1.data_proto.messages.glm53_chat import _tokenize_with_loss_mask
 from xtuner.v1.data_proto.rl_data import MultimodalInfo, RolloutState
-from xtuner.v1.datasets.data_item import CacheItem, Glm53VLDataItem
-from xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn import get_image_path
-from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import (
-    Glm53VLTokenizeFnConfig,
-    Glm53VLTokenizeFunction,
+from xtuner.v1.datasets.data_item import CacheItem
+from xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn import (
+    _DIRTY_DATA_ERRORS,
+    OSSLoaderConfig,
+    get_image_path,
 )
+from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_codec import Glm53VLCodec, Glm53VLMedia, Glm53VLRenderedSample
+from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig
 from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import is_data_uri
+from xtuner.v1.datasets.utils import CachableTokenizeFunction
+from xtuner.v1.utils import get_logger, trim_memory
 
 from .failed_image import failed_image_rollout
 
 
-_CAPTURED_RAW_PROMPT: ContextVar[list[tuple[str, list[bool], list[tuple[int, int]]]] | None] = ContextVar(
-    "_CAPTURED_RAW_PROMPT", default=None
-)
+logger = get_logger()
 
 
-class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
+class RLGlm53VLTokenizeFunction(CachableTokenizeFunction[RolloutState]):
     """Produce GLM53 image/text rollout state and multimodal training metadata.
 
     Video outputs are for training replay; built-in online rollout transports reject them explicitly.
     """
 
     supports_fake_data_fallback = False
+    allow_all_roles = True
 
-    # 复用 SFT 的渲染和多模态展开，只在外层适配 RL 的输入、缓存和 RolloutState。
     def __init__(
-        self, *args: Any, ignore_multimodal_info: bool = False, data_judger_mapping: dict | None = None, **kwargs: Any
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        processor_path: str,
+        anno_name: str,
+        min_pixels: int | None = None,
+        max_pixels: int | None = None,
+        fps: float | None = None,
+        max_frames: int | None = None,
+        system_message: str | None = None,
+        max_length: int | None = None,
+        llm_pack_weight: float = 1.0,
+        visual_pack_weight: float = 1.0,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = True,
+        reasoning_effort: Literal["low", "high", "max"] = "max",
+        clear_thinking: bool = False,
+        tokenizer_hash: str | None = None,
+        hash: str | None = None,
+        debug: bool = False,
+        oss_time_log_thr: int = 10,
+        trim_memory_interval: int = 1,
+        oss_loader_cfg: OSSLoaderConfig | None = None,
+        ignore_multimodal_info: bool = False,
+        data_judger_mapping: dict | None = None,
     ) -> None:
+        super().__init__(tokenizer, llm_pack_weight=llm_pack_weight, visual_pack_weight=visual_pack_weight)
+        self.max_length = max_length
+        self.data_name = os.path.basename(anno_name)
         # 与 Qwen3VL RL tokenizer 保持相同的两项专属选项：媒体元信息开关、数据源到评分器权重的映射。
         self.ignore_multimodal_info = ignore_multimodal_info
         self.data_judger_mapping = data_judger_mapping
-        super().__init__(*args, **kwargs)
+        self._tokenizer_hash = tokenizer_hash
+        self._hash_override = hash
+        self._hash: str | None = None
+        self._trim_memory_interval = trim_memory_interval
+        self._trim_memory_counter = 0
 
-    def _render_base(
-        self, data_item: dict, literal_spans: list[tuple[int, int]] | None = None
-    ) -> tuple[str, list[bool]]:
-        text, loss_mask = super()._render_base(data_item, literal_spans)
-        captured = _CAPTURED_RAW_PROMPT.get()
-        if captured is not None:
-            captured.append((text, list(loss_mask), list(literal_spans) if literal_spans is not None else []))
-        return text, loss_mask
+        self.codec = Glm53VLCodec(
+            tokenizer,
+            processor_path,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+            fps=fps,
+            max_frames=max_frames,
+            system_message=system_message,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            clear_thinking=clear_thinking,
+            debug=debug,
+            oss_time_log_thr=oss_time_log_thr,
+            oss_loader_cfg=oss_loader_cfg,
+            data_name=self.data_name,
+        )
+        # 显式 hash 在构造期解析，保持配置错误的可见时机；其余参数首次 hash() 时再计算。
+        if hash is not None:
+            self._hash = self.codec.resolve_cache_hash(
+                max_length=max_length,
+                llm_pack_weight=llm_pack_weight,
+                visual_pack_weight=visual_pack_weight,
+                tokenizer_hash=tokenizer_hash,
+                explicit_hash=hash,
+            )
+
+    # processor 配置只有一份真源（codec）；以下只读属性保留既有调用方的读取入口。
+    @property
+    def processor(self) -> Any:
+        return self.codec.processor
+
+    @property
+    def image_processor(self) -> Any:
+        return self.codec.image_processor
+
+    @property
+    def video_processor(self) -> Any:
+        return self.codec.video_processor
+
+    @property
+    def merge_unit(self) -> int:
+        return self.codec.merge_unit
+
+    def hash(self) -> str:
+        """Return the RL cache key covering the composed codec settings.
+
+        Returns:
+            str: ``rl_glm53_vl_v1_`` 前缀加与抽取 Codec 之前逐字节一致的 hash。
+        """
+        # 与 Qwen3VL 的 RL 缓存标识目的相同：隔离 RL/SFT 产物。Qwen 使用固定类名，这里用
+        # RL 前缀加 SFT 等价 hash，保留原有的缓存区分维度；v1 表示此 RL 命名空间的版本。
+        if self._hash is None:
+            self._hash = self.codec.resolve_cache_hash(
+                max_length=self.max_length,
+                llm_pack_weight=self.llm_pack_weight,
+                visual_pack_weight=self.visual_pack_weight,
+                tokenizer_hash=self._tokenizer_hash,
+                explicit_hash=self._hash_override,
+            )
+        return "rl_glm53_vl_v1_" + self._hash
 
     def __call__(self, item: dict, media_root: str = "", **kwargs: Any) -> RolloutState | CacheItem:
+        """Produce rollout state (runtime) or cached length metadata (cache).
+
+        Args:
+            item (dict): RL 数据行，含 ``prompt`` / ``data_source`` / 可选 ``extra_info``。
+            media_root (str): 相对媒体路径的前缀。
+            **kwargs (Any): 数据集透传参数，当前未使用。
+
+        Returns:
+            RolloutState | CacheItem: runtime 阶段的 rollout 输入，或 cache 阶段的长度元信息。
+        """
         # 1. 兼容 messages 列表和带 tools 的 prompt 字典；深拷贝后补 system，避免改动原始样本。
         prompt = copy.deepcopy(item["prompt"])
         messages = prompt["messages"] if isinstance(prompt, dict) else prompt
         tools = prompt.get("tools") if isinstance(prompt, dict) else item.get("tools")
-        if self.system_message and (not messages or messages[0]["role"] != "system"):
-            messages.insert(0, {"role": "system", "content": self.system_message})
-        sft_item = {"messages": messages, "tools": tools}
-        # 2. 复用 SFT 父类：runtime 生成展开后的训练 token 和媒体字段，cache 只计算长度等元信息。
-        captured_raw_prompt: list[tuple[str, list[bool], list[tuple[int, int]]]] = []
-        capture_token = _CAPTURED_RAW_PROMPT.set(captured_raw_prompt)
+        messages = self.codec.with_system_message(messages)
+        # 2. 媒体收集阶段的异常边界与 SFT 基类一致：cache 丢弃，runtime 包装脏数据/原样上抛。
         try:
-            data = super().__call__(sft_item, media_root=media_root)
-        except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
-            if self.state != "runtime":
+            media = self.codec.collect_media(messages)
+        except (NotImplementedError, *_DIRTY_DATA_ERRORS) as error:
+            if self.state == "cache":
+                return self._discard_damaged_sample(f"{type(error).__name__}: {error} of {self.data_name}")
+            if isinstance(error, NotImplementedError):
                 raise
+            raise RuntimeError(f"!!!! {type(error).__name__}: {error} of {self.data_name}") from error
+        # 3. 图文+视频混排是未支持边界：cache 丢弃、runtime 显式拒绝，均发生在任何媒体解码前。
+        if media.image_paths and media.video_paths:
+            reason = (
+                "Mixed image and video samples in one record are not supported by "
+                f"{type(self).__name__}; please split them into separate records. "
+                f"data_name: {self.data_name}, data_id: {item.get('id', '')}."
+            )
+            if self.state == "cache":
+                return self._discard_damaged_sample(reason)
+            raise NotImplementedError(reason)
+        # 4. 异因分流：cache 只处理脏样本丢弃，runtime 只把 codec.render 的受损图像转为 FAILED。
+        if self.state == "cache":
+            return self._encode_cache(item, messages, tools, media)
+        return self._encode_runtime(item, messages, tools, media, media_root)
+
+    def _encode_cache(
+        self, item: dict, messages: list[dict], tools: list[dict] | None, media: Glm53VLMedia
+    ) -> CacheItem:
+        # cache 与 Qwen3VL 一样只返回长度等元信息；GLM 额外以 num_tokens=0 标记超长样本供上层过滤。
+        # 只捕获脏数据边界：NotImplementedError 是 RuntimeError 子类，但属于代码缺陷，必须逃逸暴露。
+        try:
+            meta = self.codec.inspect(messages, media, tools=tools, max_length=None, data_id=item.get("id", ""))
+        except NotImplementedError:
+            raise
+        except _DIRTY_DATA_ERRORS as error:
+            return self._discard_damaged_sample(f"{type(error).__name__}: {error} of {self.data_name}")
+        too_long = self.max_length is not None and meta.num_tokens > self.max_length
+        return CacheItem(
+            num_tokens=0 if too_long else meta.num_tokens,
+            proxy_attn_flops=self.proxy_attention_flops(meta.num_tokens, meta.num_img_tokens),
+        )
+
+    def _encode_runtime(
+        self,
+        item: dict,
+        messages: list[dict],
+        tools: list[dict] | None,
+        media: Glm53VLMedia,
+        media_root: str,
+    ) -> RolloutState:
+        # 只有 render 阶段的图像读取/解码/data URI 解析失败才进入 failed_image_rollout。
+        try:
+            sample = self.codec.render(
+                messages,
+                media,
+                media_root,
+                tools=tools,
+                max_length=None,
+                data_id=item.get("id", ""),
+                include_raw_prompt_ids=True,
+            )
+        except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
             return failed_image_rollout(
                 error,
                 item=item,
                 messages=messages,
-                image_paths=self._image_path,
+                image_paths=media.image_paths,
                 media_root=media_root,
                 data_judger_mapping=self.data_judger_mapping,
             )
-        finally:
-            _CAPTURED_RAW_PROMPT.reset(capture_token)
-        num_tokens = data["num_tokens"]
-        too_long = self.max_length is not None and num_tokens > self.max_length
-        # 3. 与 Qwen3VL 一样，缓存阶段只返回长度等元信息，避免序列化完整 RolloutState。
-        # GLM 这里额外以 num_tokens=0 标记超长样本供上层过滤；runtime 再报错，暴露过滤遗漏。
-        if self.state == "cache":
-            return CacheItem(
-                num_tokens=0 if too_long else num_tokens,
-                proxy_attn_flops=data.get("proxy_attn_flops", float(num_tokens)),
-            )
-        if too_long:
+        # RL 不截断训练 prompt；超长与 RolloutState 构造都在兜底之外，暴露上层过滤遗漏。
+        num_tokens = len(sample.input_ids)
+        if self.max_length is not None and num_tokens > self.max_length:
             raise ValueError(f"GLM53 RL prompt length {num_tokens} exceeds max_length={self.max_length}")
-        data = cast(Glm53VLDataItem, data)
+        state = self._rollout_state(item, messages, tools, media, media_root, sample)
+        if media.image_paths or media.video_paths:
+            if self._trim_memory_counter % self._trim_memory_interval == 0:
+                trim_memory()
+            self._trim_memory_counter += 1
+        return state
+
+    def _rollout_state(
+        self,
+        item: dict,
+        messages: list[dict],
+        tools: list[dict] | None,
+        media: Glm53VLMedia,
+        media_root: str,
+        sample: Glm53VLRenderedSample,
+    ) -> RolloutState:
         # 4. rollout 使用未展开的媒体占位符，训练使用 HF 展开后的 token，两套 prompt 不能互换。
-        # 复用父类 _render_base 在第 2 步已渲染好的原始占位符文本，避免重复渲染。
-        assert captured_raw_prompt
-        raw_prompt, raw_loss_mask, raw_literal_spans = captured_raw_prompt[-1]
-        if not self._image_path and not self._video_path:
-            prompt_ids = list(data["input_ids"])
-        else:
-            prompt_ids, _ = _tokenize_with_loss_mask(self.tokenizer, raw_prompt, raw_loss_mask, raw_literal_spans)
-        extra = copy.deepcopy(item.get("extra_info", {}))
-        extra.update(raw_prompt=raw_prompt, train_prompt_ids=data["input_ids"])
-        # 5. 父类 __call__ 的媒体收集阶段已记录路径；补齐相对路径供 rollout 加载，图片 data URI 保持原样。
-        if self._image_path:
+        # prompt_ids 由 codec 在展开前快照 literal spans 后无状态产出，字面特殊 token 不会被误编码。
+        raw_prompt = sample.raw_prompt
+        prompt_ids = cast(list[int], sample.raw_prompt_ids)
+        # 与 TaskMetadataTokenizeFn / RLTextTokenizeFn 对齐：null extra_info 允许，非 dict 是配置错误。
+        raw_extra = item.get("extra_info")
+        extra = copy.deepcopy(raw_extra) if raw_extra is not None else {}
+        if not isinstance(extra, dict):
+            raise TypeError(f"RLGlm53VLTokenizeFunction expects dict extra_info, got {type(raw_extra).__name__}")
+        extra.update(raw_prompt=raw_prompt, train_prompt_ids=sample.input_ids)
+        # 5. 补齐相对路径供 rollout 加载，图片 data URI 保持原样。
+        if media.image_paths:
             # 导出实际生效的 HF 图片预算（含默认值）；GLM 的旧配置名 pixels 实际以视觉 token 为单位。
             # 只携带 processor 语义，请求层再转换为推理后端的字段结构。
             extra["image_processor_kwargs"] = {
@@ -110,57 +274,52 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
                 "max_image_tokens": self.image_processor.max_image_tokens,
             }
             extra["image_data"] = [
-                path if is_data_uri(path) else get_image_path(path, media_root) for path in self._image_path
+                path if is_data_uri(path) else get_image_path(path, media_root) for path in media.image_paths
             ]
-        if self._video_path:
+        if media.video_paths:
             # video_data 供在线入口识别并拒绝视频；训练回放使用 mm_info 中的像素、grid 和模态标记。
-            extra["video_data"] = [get_image_path(path, media_root) for path in self._video_path]
+            extra["video_data"] = [get_image_path(path, media_root) for path in media.video_paths]
         # 6. 保留原数据源供追踪；未配置评分器映射时，使用原数据源且权重为 1。
+        # 配置了映射却漏配该数据源是配置错误：立即 KeyError，不静默产出 None 让下游拿不到评分器。
         data_source = item["data_source"]
         extra["origin_data_source"] = data_source
-        mapped_source = (
-            self.data_judger_mapping.get(data_source) if self.data_judger_mapping is not None else {data_source: 1.0}
-        )
+        if self.data_judger_mapping is not None:
+            if data_source not in self.data_judger_mapping:
+                raise KeyError(f"data_source {data_source!r} is not in data_judger_mapping")
+            mapped_source: Any = self.data_judger_mapping[data_source]
+        else:
+            mapped_source = {data_source: 1.0}
         return RolloutState(
             message=messages,
             tools=tools,
             prompt_ids=prompt_ids,
-            num_tokens=num_tokens,
-            proxy_attn_flops=data.get("proxy_attn_flops", float(num_tokens)),
+            num_tokens=len(sample.input_ids),
+            proxy_attn_flops=float(len(sample.input_ids)),
             data_source=mapped_source,
-            reward_model=copy.deepcopy(item.get("reward_model", {})),
-            mm_info=None if self.ignore_multimodal_info else self._multimodal_info(data),
+            reward_model=copy.deepcopy(item.get("reward_model") or {}),
+            mm_info=None if self.ignore_multimodal_info else self._multimodal_info(sample),
             extra_fields=extra,
         )
 
-    def hash(self) -> str:
-        """Return an RL-specific cache key covering the inherited processor
-        settings.
-
-        Returns:
-            str: Cache key distinct from SFT tokenization.
-        """
-        # 与 Qwen3VL 的 RL 缓存标识目的相同：隔离 RL/SFT 产物。Qwen 使用固定类名，这里用
-        # RL 前缀加父类 hash，保留父类已有的缓存区分维度；v1 表示此 RL 命名空间的版本。
-        return "rl_glm53_vl_v1_" + super().hash()
-
-    def _truncated_input_and_labels(
-        self, input_ids: list[int], labels: list[int] | torch.Tensor | None = None
-    ) -> tuple[list[int], list[int] | torch.Tensor | None]:
-        # 与 SFT 的长度限制目标一致，但 RL 不能只截训练 prompt，而让 rollout 仍使用完整消息和媒体。
-        # 因此覆盖父类截断为原样返回，由 __call__ 按整条 prompt 过滤或拒绝，保持两侧条件一致。
-        return input_ids, labels
+    def _discard_damaged_sample(self, reason: str) -> CacheItem:
+        # cache worker 里任何逃逸异常都会杀死 worker 并挂住主进程：单条脏数据只警告并报 num_tokens=0。
+        logger.warning(f"{reason} Discard this data.")
+        return CacheItem(num_tokens=0, proxy_attn_flops=0.0)
 
     @staticmethod
-    def _multimodal_info(data: Glm53VLDataItem) -> MultimodalInfo:
+    def _multimodal_info(sample: Glm53VLRenderedSample) -> MultimodalInfo:
         # 与 Qwen3VL 在 __call__ 内逐字段组装 mm_info 的目的相同：向训练链路传递 CPU numpy 媒体数据。
         # 这里集中到静态方法统一转换，并额外传递视频像素、视频 grid 和 GLM 依赖的逐 token 模态标记。
-        # 纯文本或缺失模态对应的可选字段为 None 时不写入，像素、grid 和模态标记保持父类顺序。
-        info: dict[str, Any] = {"num_img_tokens": data["num_img_tokens"]}
-        for name in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw", "mm_token_type_ids"):
-            value = cast(torch.Tensor | None, data.get(name))
+        info: dict[str, Any] = {"num_img_tokens": sample.num_img_tokens}
+        for name, value in (
+            ("pixel_values", sample.pixel_values),
+            ("image_grid_thw", sample.image_grid_thw),
+            ("pixel_values_videos", sample.pixel_values_videos),
+            ("video_grid_thw", sample.video_grid_thw),
+        ):
             if value is not None:
                 info[name] = value.detach().cpu().numpy()
+        info["mm_token_type_ids"] = torch.tensor(sample.mm_token_type_ids, dtype=torch.long).unsqueeze(0).numpy()
         return cast(MultimodalInfo, info)
 
 
@@ -170,7 +329,8 @@ class RLGlm53VLTokenizeFnConfig(Glm53VLTokenizeFnConfig):
     ignore_multimodal_info: bool = False
     data_judger_mapping: dict | None = None
 
-    def build(
+    # RL 与 SFT 是平级的 codec 组合者，返回值不是 SFT 类的子类：这是刻意为之的覆盖。
+    def build(  # type: ignore[override]
         self, tokenizer: PreTrainedTokenizerBase, tokenizer_hash: str | None = None, anno_name: str = "", **kwargs: Any
     ) -> RLGlm53VLTokenizeFunction:
         # 与 Qwen3VL 手工列参同为把 config 传给 tokenizer；这里从 model_fields 收集继承和新增字段，
