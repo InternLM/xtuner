@@ -209,27 +209,50 @@ class MoEBlock(nn.Module):
         ep_mesh: DeviceMesh | None = None,
         expert_tp_mesh: DeviceMesh | None = None,
         float8_cfg: Float8Config | None = None,
-        moe_act_fn_cfg: MoEActFnConfig,
+        moe_act_fn_cfg: MoEActFnConfig | None = None,
         ep_tp_mesh: DeviceMesh | None = None,
+        is_gated: bool = True,
+        act_fn: Callable[..., torch.Tensor] | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.intermediate_size = moe_intermediate_size
         self.num_routed_experts = n_routed_experts
         self.ep_mesh = ep_mesh
-        # self.fused_w1 = GroupedLinear(self.hidden_size, self.intermediate_size, self.num_routed_experts, ep_mesh)
-        # self.fused_w3 = GroupedLinear(self.hidden_size, self.intermediate_size, self.num_routed_experts, ep_mesh)
-        self.fused_w1w3 = build_grouped_linear(
-            self.hidden_size,
-            2 * self.intermediate_size,
-            self.num_routed_experts,
-            moe_bias=moe_bias,
-            ep_mesh=self.ep_mesh,
-            expert_tp_mesh=expert_tp_mesh,
-            parallel_style="column",
-            float8_cfg=float8_cfg,
-            ep_tp_mesh=ep_tp_mesh,
-            num_fused_projections=2,
+        # 预留非门控 2-proj MoE（False 时切单投影 fused_w1）与开放激活协议；默认 True + moe_act_fn_cfg SwiGLU
+        self.is_gated = is_gated
+        self.act_fn = act_fn
+        self.fused_w1w3 = (
+            build_grouped_linear(
+                self.hidden_size,
+                2 * self.intermediate_size,
+                self.num_routed_experts,
+                moe_bias=moe_bias,
+                ep_mesh=self.ep_mesh,
+                expert_tp_mesh=expert_tp_mesh,
+                parallel_style="column",
+                float8_cfg=float8_cfg,
+                ep_tp_mesh=ep_tp_mesh,
+                num_fused_projections=2,
+            )
+            if is_gated
+            else None
+        )
+        self.fused_w1 = (
+            build_grouped_linear(
+                self.hidden_size,
+                self.intermediate_size,
+                self.num_routed_experts,
+                moe_bias=moe_bias,
+                ep_mesh=self.ep_mesh,
+                expert_tp_mesh=expert_tp_mesh,
+                parallel_style="column",
+                float8_cfg=float8_cfg,
+                ep_tp_mesh=ep_tp_mesh,
+                num_fused_projections=1,
+            )
+            if not is_gated
+            else None
         )
         self.fused_w2 = build_grouped_linear(
             self.intermediate_size,
@@ -242,11 +265,31 @@ class MoEBlock(nn.Module):
             float8_cfg=float8_cfg,
             ep_tp_mesh=ep_tp_mesh,
         )
-        self.moe_act = moe_act_fn_cfg.build()
+        self.moe_act = (moe_act_fn_cfg or MoEActFnConfig()).build()
 
-    def forward(self, x, tokens_per_expert, decoding):
-        gate_up_out = self.fused_w1w3(x, tokens_per_expert, decoding)
-        out = self.moe_act(gate_up_out, split_dim=-1)
+    def forward(
+        self,
+        x: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        decoding: bool = False,
+        *,
+        permuted_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.is_gated:
+            assert self.fused_w1w3 is not None
+            gate_up_out = self.fused_w1w3(x, tokens_per_expert, decoding)
+        else:
+            assert self.fused_w1 is not None
+            gate_up_out = self.fused_w1(x, tokens_per_expert, decoding)
+        if self.act_fn is not None:
+            out = self.act_fn(gate_up_out)
+        elif self.is_gated:
+            out = self.moe_act(gate_up_out, split_dim=-1)
+        else:
+            out = F.relu(gate_up_out).square()
+        if permuted_weights is not None:
+            # 路由权重在激活上乘入（仅逐元素乘，fullgraph=True 安全）；combine 处不再重复乘 probs
+            out = out * permuted_weights.unsqueeze(-1).to(out.dtype)
         res = self.fused_w2(out, tokens_per_expert, decoding)
         return res
 
@@ -422,6 +465,7 @@ class MoEDecoderLayer(nn.Module):
     def _hf_expert_forward_for_debug(self, hidden_states: torch.Tensor, router_results: RouterResults, origin_shape):
         # xtuner: num_experts * 2 * expert_dim, hidden_size
         # hf: num_experts, 2 * expert_dim, hidden_size
+        assert self.experts.fused_w1w3 is not None
         origin_gate_up_proj = self.experts.fused_w1w3.weight
         gate_up_proj = origin_gate_up_proj.view(
             self.n_routed_experts, 2 * self.experts.intermediate_size, self.hidden_size

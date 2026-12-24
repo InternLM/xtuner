@@ -1,4 +1,4 @@
-from typing import Literal, TypeAlias, cast
+from typing import Any, Literal, TypeAlias, cast
 
 import torch
 import torch.distributed as dist
@@ -7,7 +7,6 @@ from torch.distributed._functional_collectives import (
     AsyncCollectiveTensor,
     all_gather_tensor,
     all_gather_tensor_autograd,
-    reduce_scatter_tensor,
     reduce_scatter_tensor_autograd,
 )
 from typing_extensions import override
@@ -24,6 +23,8 @@ from .base import (
     PostDispatchResult,
     PreCombineResult,
     PreDispatchResult,
+    _permute_topk_weights,
+    _unpermute_probs,
 )
 
 
@@ -89,10 +90,27 @@ def get_backward_hook(backward_finished_event: torch.cuda.Event, name: str | Non
     return _backward_hook
 
 
+class _WeightsAllToAll(Function):
+    """Differentiable equal-split ``all_to_all_single`` for 1D ``topk_weights`` payloads."""
+
+    @staticmethod
+    def forward(ctx: Any, weights: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:
+        ctx.process_group = process_group
+        out = torch.empty_like(weights)
+        dist.all_to_all_single(out, weights.contiguous(), group=process_group)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad_input = torch.empty_like(grad_output)
+        dist.all_to_all_single(grad_input, grad_output.contiguous(), group=ctx.process_group)
+        return grad_input, None
+
+
 class _AsyncDispatch(Function):
     @staticmethod
     def forward(
-        ctx,
+        ctx: Any,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -105,6 +123,10 @@ class _AsyncDispatch(Function):
     ):
         with torch.cuda.stream(comm_stream):
             comm_stream.wait_event(forward_previous_event)
+            # 原始 compute stream 输入张量在重绑定/视图切片前先 record_stream，防止分配器提前复用存储
+            hidden_states.record_stream(comm_stream)
+            topk_ids.record_stream(comm_stream)
+            topk_weights.record_stream(comm_stream)
 
             dispatched_hidden_states = all_gather_tensor_autograd(hidden_states, gather_dim=0, group=process_group)
             if isinstance(dispatched_hidden_states, AsyncCollectiveTensor):
@@ -119,11 +141,12 @@ class _AsyncDispatch(Function):
                 group=process_group,
             )
             dispatched_topk_ids = dispatched_topk_ids.view(-1, 1)
-            topk_weights = topk_weights.T.flatten()
-            dispatched_topk_weights = torch.empty_like(topk_weights)
+            # 与 forward 的 (K, S) 转置拉平保持严格互逆，backward 用反向 all_to_all + view(K, S).t() 还原
+            topk_weights_flat = topk_weights.T.flatten().contiguous()
+            dispatched_topk_weights = torch.empty_like(topk_weights_flat)
             dist.all_to_all_single(
                 dispatched_topk_weights,
-                topk_weights,
+                topk_weights_flat,
                 group=process_group,
             )
             dispatched_topk_weights = dispatched_topk_weights.view(-1, 1)
@@ -137,28 +160,60 @@ class _AsyncDispatch(Function):
         ctx.backward_finished_event = backward_finished_event
         ctx.process_group = process_group
         ctx.comm_stream = comm_stream
+        ctx.topk_weights_shape = topk_weights.shape
         return dispatched_hidden_states, dispatched_topk_ids, dispatched_topk_weights
 
     @staticmethod
     def backward(
-        ctx, grad_output: torch.Tensor, *args
-    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None, None, None]:
+        ctx: Any,
+        grad_hidden_states: torch.Tensor | None,
+        grad_topk_ids: torch.Tensor | None,
+        grad_topk_weights: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, None, torch.Tensor | None, None, None, None, None, None, None]:
+        seq_len, topk = ctx.topk_weights_shape
         world_size = dist.get_world_size(group=ctx.process_group)
         if world_size == 1:
-            return grad_output, None, None, None, None, None, None, None, None
+            grad_w = grad_topk_weights.reshape(-1).view(topk, seq_len).t() if grad_topk_weights is not None else None
+            return grad_hidden_states, None, grad_w, None, None, None, None, None, None
 
+        # 反向与正向同样走 comm_stream，反向 all_to_all_single 把 expert 侧 topk_weights 梯度送回源 rank
+        grad_ready_event = torch.cuda.Event()
+        grad_ready_event.record()
+        backward_comm_done = torch.cuda.Event()
+        combined_grad_output = None
+        grad_topk_out = None
         with torch.cuda.stream(ctx.comm_stream):
-            # ctx.comm_stream.wait_stream(compute_stream)
             if ctx.backward_previous_event is not None:
                 ctx.comm_stream.wait_event(ctx.backward_previous_event)
-            combined_grad_output = reduce_scatter_tensor(
-                grad_output, reduceOp="sum", scatter_dim=0, group=ctx.process_group
-            )
-            grad_output.record_stream(ctx.comm_stream)
-            combined_grad_output.record_stream(ctx.comm_stream)
+            ctx.comm_stream.wait_event(grad_ready_event)
+            # 传入梯度是 compute stream 张量，contiguous/reshape 前对原张量 record_stream 保活
+            if grad_hidden_states is not None:
+                grad_hidden_states.record_stream(ctx.comm_stream)
+                grad_h_send = grad_hidden_states.contiguous()
+                combined_grad_output = torch.empty(
+                    (grad_h_send.shape[0] // world_size, *grad_h_send.shape[1:]),
+                    dtype=grad_h_send.dtype,
+                    device=grad_h_send.device,
+                )
+                dist.reduce_scatter_tensor(
+                    combined_grad_output, grad_h_send, op=dist.ReduceOp.SUM, group=ctx.process_group
+                )
+                grad_h_send.record_stream(ctx.comm_stream)
+                combined_grad_output.record_stream(ctx.comm_stream)
+            if grad_topk_weights is not None:
+                grad_topk_weights.record_stream(ctx.comm_stream)
+                grad_w_send = grad_topk_weights.reshape(-1).contiguous()
+                grad_w_recv = torch.empty_like(grad_w_send)
+                dist.all_to_all_single(grad_w_recv, grad_w_send, group=ctx.process_group)
+                grad_w_send.record_stream(ctx.comm_stream)
+                grad_w_recv.record_stream(ctx.comm_stream)
+                grad_topk_out = grad_w_recv.view(topk, seq_len).t()
+            backward_comm_done.record(ctx.comm_stream)
             if ctx.backward_finished_event is not None:
                 ctx.backward_finished_event.record(ctx.comm_stream)
-        return combined_grad_output, None, None, None, None, None, None, None, None
+        # 关键同步：autograd 后续 AccumulateGrad 在 compute stream 读取返回梯度前必须等 comm_stream 通信写完
+        torch.cuda.current_stream().wait_event(backward_comm_done)
+        return combined_grad_output, None, grad_topk_out, None, None, None, None, None, None
 
 
 _async_dispatch = copy_method_signature(_AsyncDispatch.forward)(_AsyncDispatch.apply)
@@ -237,12 +292,14 @@ class MoEAGRSDispatcher(
         process_group: torch.distributed.ProcessGroup,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
             process_group=process_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "
@@ -313,14 +370,8 @@ class MoEAGRSDispatcher(
                 group=self._process_group,
             )
             dispatched_topk_ids = dispatched_topk_ids.view(-1, 1)
-            topk_weights = topk_weights.T.flatten()
-            dispatched_topk_weights = torch.empty_like(topk_weights)
-            dist.all_to_all_single(
-                dispatched_topk_weights,
-                topk_weights,
-                group=self._process_group,
-            )
-            dispatched_topk_weights = dispatched_topk_weights.view(-1, 1)
+            topk_weights_flat = topk_weights.T.flatten().contiguous()
+            dispatched_topk_weights = _WeightsAllToAll.apply(topk_weights_flat, self._process_group).view(-1, 1)
 
             return MoEAGRSDispatchResult(
                 hidden_states=cast(HiddenStates, dispatched_hidden_states),
@@ -392,10 +443,16 @@ class MoEAGRSDispatcher(
                     )
                 )
 
+        permuted_weights = (
+            _permute_topk_weights(dispatched["topk_weights"], row_ids_map, permuted_hidden_states.shape[0])
+            if self._router_weight_in_activation
+            else None
+        )
         return MoEAGRSPostDispatchResult(
             hidden_states=permuted_hidden_states,
             row_ids_map=row_ids_map,
             tokens_per_expert=tokens_per_expert,
+            permuted_weights=permuted_weights,
         )
 
     @override
@@ -412,7 +469,7 @@ class MoEAGRSDispatcher(
         hidden_states = unpermute(
             hidden_states,
             post_dispatched["row_ids_map"],
-            probs=dispatched["topk_weights"],
+            probs=_unpermute_probs(dispatched["topk_weights"], self._router_weight_in_activation),
         )
 
         if async_op:

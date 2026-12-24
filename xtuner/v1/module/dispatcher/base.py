@@ -52,13 +52,41 @@ class PostDispatchResult(TypedDict):
     Attributes:
         hidden_states: The hidden states after expert token routing and dispatching.
         tokens_per_expert: Count of tokens assigned to each expert in the current batch.
-        topk_weights: Expert routing weights used for scaling hidden states when combining results.
-        handle: An object that facilitates the combination of expert outputs after processing.
+        permuted_weights: Routing weights permuted into expert-sorted row order for in-activation
+            scaling, or `None` when `router_weight_in_activation=False`.
     """
 
-    # TODO:
     hidden_states: torch.Tensor
     tokens_per_expert: torch.Tensor
+    # 中文注释：必须为必填非 optional 键；torch.compile(Dynamo) 不支持 optional-key TypedDict。
+    permuted_weights: torch.Tensor | None
+
+
+def _permute_topk_weights(
+    topk_weights: torch.Tensor,
+    row_ids_map: torch.Tensor | None,
+    num_out_tokens: int,
+) -> torch.Tensor:
+    """Align ``topk_weights`` with permuted rows by reusing ``row_ids_map`` (no extra argsort)."""
+    if num_out_tokens == 0 or row_ids_map is None:
+        # 切片保留 autograd 连接，避免 0-token 时下游反向与 topk_weights 断链
+        return topk_weights.reshape(-1)[:0]
+    w_flat = topk_weights.reshape(-1)
+    if getattr(permute, "__name__", "") == "cuda_token_permute":
+        # grouped_gemm 的 row_ids_map 按 k-major (m = k*N + n) 存放原槽位的置换行号，-1 表示 DeepEP 丢弃槽位
+        w_km = topk_weights.t().reshape(-1) if topk_weights.dim() == 2 else w_flat
+        if row_ids_map.numel() != num_out_tokens:
+            valid = row_ids_map >= 0
+            row_ids_map = row_ids_map[valid]
+            w_km = w_km[valid]
+        return torch.index_copy(w_km.new_zeros(num_out_tokens), 0, row_ids_map.to(torch.int64), w_km)
+    # 纯 torch fallback / NPU 的 row_ids_map[p] 是置换第 p 行对应的原行主序扁平槽位号
+    return w_flat.index_select(0, row_ids_map.to(torch.int64))
+
+
+def _unpermute_probs(topk_weights: torch.Tensor, router_weight_in_activation: bool) -> torch.Tensor:
+    # 权重已在激活内乘过；grouped_gemm 的 unpermute(probs=None) 不按 topk 求和，故传全 1 常数仅做 topk 归约
+    return torch.ones_like(topk_weights) if router_weight_in_activation else topk_weights
 
 
 class PreCombineResult(TypedDict):
@@ -104,11 +132,13 @@ class GenericDispatcher(
         process_group: torch.distributed.ProcessGroup | None = None,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
         self._process_group = process_group
         self._n_routed_experts = n_routed_experts
         self._training_dtype = training_dtype
         self._generate_dtype = generate_dtype
+        self._router_weight_in_activation = router_weight_in_activation
 
     @abstractmethod
     def dispatch(
@@ -239,12 +269,14 @@ class NaiveDispatcher(
         tp_group: torch.distributed.ProcessGroup | None = None,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
             process_group=process_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )
         if self._process_group is not None:
             assert self._process_group.size() == 1, "Naive dispatcher is only for ep=1."
@@ -405,10 +437,21 @@ class NaiveDispatcher(
         if decoding:
             raise NotImplementedError
         else:
+            permuted_weights = (
+                _permute_topk_weights(dispatched["topk_weights"], row_id_maps, hidden_states.shape[0])
+                if self._router_weight_in_activation
+                else None
+            )
+            if async_op and permuted_weights is not None and permuted_weights.grad_fn is not None:
+                # 激活内加权时 topk_weights 梯度来自 experts 反向，需在 permuted_weights 完成反向后释放 TP 事件
+                topk_weights_backward_previous_event = dispatched["topk_weights_backward_previous_event"]
+                if topk_weights_backward_previous_event is not None:
+                    permuted_weights.grad_fn.register_hook(_get_backward_hook(topk_weights_backward_previous_event))
             return NaivePostDispatchResult(
                 hidden_states=hidden_states,
                 row_ids_map=row_id_maps,
                 tokens_per_expert=tokens_per_expert,
+                permuted_weights=permuted_weights,
             )
 
     @override
@@ -429,7 +472,7 @@ class NaiveDispatcher(
         hidden_states = unpermute(
             input_act=hidden_states,
             row_id_map=post_dispatched["row_ids_map"],
-            probs=dispatched["topk_weights"],
+            probs=_unpermute_probs(dispatched["topk_weights"], self._router_weight_in_activation),
         )
         if async_op:
             backward_previous_event = torch.cuda.Event()
@@ -437,9 +480,10 @@ class NaiveDispatcher(
             forward_finished_event.record()
             if hidden_states.grad_fn is not None:
                 hidden_states.grad_fn.register_prehook(_get_backward_pre_hook(backward_previous_event))
-                topk_weights_backward_previous_event = dispatched["topk_weights_backward_previous_event"]
-                assert topk_weights_backward_previous_event is not None, "Use async_op=True for dispatch!"
-                hidden_states.grad_fn.register_hook(_get_backward_hook(topk_weights_backward_previous_event))
+                if not self._router_weight_in_activation:
+                    topk_weights_backward_previous_event = dispatched["topk_weights_backward_previous_event"]
+                    assert topk_weights_backward_previous_event is not None, "Use async_op=True for dispatch!"
+                    hidden_states.grad_fn.register_hook(_get_backward_hook(topk_weights_backward_previous_event))
         else:
             backward_previous_event = None
             forward_finished_event = None

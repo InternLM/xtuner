@@ -3,7 +3,7 @@ import contextlib
 import os
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Callable, Literal, Self, Sequence, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, Self, Sequence, TypedDict, cast
 
 import torch
 import torch.distributed as dist
@@ -48,6 +48,7 @@ from xtuner.v1.model.base import (
     TransformerConfig,
     reduce_replicated_grads,
 )
+from xtuner.v1.model.moe.stack_hooks import StackHooks
 from xtuner.v1.model.utils import (
     ModelForwardExtraLogInfo,
     apply_activation_checkpointing,
@@ -77,6 +78,7 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     MoEDecoderLayerOutput,
     MoEGate,
 )
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN
 from xtuner.v1.module.mtp import MTPBlock, MTPLayer
 from xtuner.v1.module.mtp import MTPConfig as MTPConfig
 from xtuner.v1.utils import (
@@ -203,6 +205,27 @@ def use_moe_ep_compile_cfg(config: MoEConfig) -> bool:
     return config.ep_size > 1 or config.expert_tp_size > 1
 
 
+def _router_gate_of(module: nn.Module) -> nn.Module | None:
+    """Locate the router gate on a legacy ``MoEDecoderLayer`` or a ``MoEFFN`` (itself or ``layer.mlp``)."""
+    if isinstance(module, (MoEDecoderLayer, MoEFFN)):
+        return module.gate
+    mlp = getattr(module, "mlp", None)
+    if isinstance(mlp, MoEFFN):
+        return mlp.gate
+    gate = getattr(module, "gate", None)
+    return gate if isinstance(gate, nn.Module) else None
+
+
+def iter_moe_blocks(root: nn.Module) -> list[tuple[str, MoEBlock]]:
+    """Return all ``(fqn, MoEBlock)`` pairs under ``root`` by module type, independent of layer class."""
+    return [(fqn, mod) for fqn, mod in root.named_modules() if isinstance(mod, MoEBlock)]
+
+
+def iter_moe_ffns(root: nn.Module) -> list[tuple[str, MoEFFN]]:
+    """Return all ``(fqn, MoEFFN)`` pairs under ``root`` by module type, independent of layer class."""
+    return [(fqn, mod) for fqn, mod in root.named_modules() if isinstance(mod, MoEFFN)]
+
+
 class MoE(BaseModel):
     """Transformer decoder consisting of *config.num_hidden_layers* layers.
     Each layer is a [`InternLM3DecoderLayer`]
@@ -278,6 +301,7 @@ class MoE(BaseModel):
         if self.mtp_block is not None and not self._mtp_training_enabled:
             self.mtp_block.requires_grad_(False)
         self._configure_model_specific_layers()
+        self.stack_hooks: StackHooks[Any, Any] = self._build_stack_hooks()
         # Per-dispatch grouped-GEMM row counts of the current train step; None outside one.
         self._ep_recv_tokens: list[int] | None = None
 
@@ -309,6 +333,26 @@ class MoE(BaseModel):
 
     def _configure_model_specific_layers(self) -> None:
         return
+
+    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+        """Build the cross-layer ``StackHooks`` adapter (default: zero-behavior passthrough)."""
+        return StackHooks()
+
+    def iter_moe_blocks(self, root: nn.Module | None = None) -> list[tuple[str, MoEBlock]]:
+        """Find all ``MoEBlock`` units under ``root`` (default ``self``) regardless of layer class."""
+        return iter_moe_blocks(root if root is not None else self)
+
+    def iter_moe_ffns(self, root: nn.Module | None = None) -> list[tuple[str, MoEFFN]]:
+        """Find all ``MoEFFN`` units under ``root`` (default ``self``)."""
+        return iter_moe_ffns(root if root is not None else self)
+
+    def freeze_routers(self, freeze: bool = True) -> None:
+        """Freeze or unfreeze router gates on both legacy ``MoEDecoderLayer`` and ``MoEFFN``."""
+        for module in self.modules():
+            if isinstance(module, (MoEDecoderLayer, MoEFFN)):
+                module.gate.requires_grad_(not freeze)
+                if freeze:
+                    module.gate.eval()
 
     @property
     def _mtp_training_enabled(self) -> bool:
@@ -412,9 +456,12 @@ class MoE(BaseModel):
         for layer_idx, layer in self.layers.items():
             if int(layer_idx) < first_k_dense_replace:
                 continue
+            gate = _router_gate_of(layer)
+            if gate is None:
+                continue
             gate_loads.append(
                 (
-                    layer.gate,
+                    cast(MoEGate, gate),
                     total_expert_counts_pre_iter[stats_idx],
                     expected_loads[stats_idx],
                 )
@@ -426,9 +473,11 @@ class MoE(BaseModel):
             mtp_config = self.config.mtp_config
             if mtp_config.share_weights:
                 end = stats_idx + mtp_config.num_layers
+                mtp_gate = _router_gate_of(self.mtp_block.layers[0].decoder_layer)
+                assert mtp_gate is not None
                 gate_loads.append(
                     (
-                        self.mtp_block.layers[0].decoder_layer.gate,
+                        cast(MoEGate, mtp_gate),
                         total_expert_counts_pre_iter[stats_idx:end].sum(dim=0),
                         expected_loads[stats_idx:end].sum(dim=0),
                     )
@@ -436,9 +485,11 @@ class MoE(BaseModel):
                 stats_idx = end
             else:
                 for mtp_layer in self.mtp_block.layers:
+                    mtp_gate = _router_gate_of(mtp_layer.decoder_layer)
+                    assert mtp_gate is not None
                     gate_loads.append(
                         (
-                            mtp_layer.decoder_layer.gate,
+                            cast(MoEGate, mtp_gate),
                             total_expert_counts_pre_iter[stats_idx],
                             expected_loads[stats_idx],
                         )
@@ -618,7 +669,7 @@ class MoE(BaseModel):
 
     def _set_recv_tokens_hook(self, hook: Callable[[int], None] | None) -> None:
         for module in self.modules():
-            if isinstance(module, MoEDecoderLayer):
+            if isinstance(module, (MoEDecoderLayer, MoEFFN)):
                 module.recv_tokens_hook = hook
 
     def _ep_load_info(self) -> dict[str, float]:
@@ -690,12 +741,15 @@ class MoE(BaseModel):
             for seq_ctx in seq_ctx_list
         ), "intra-layer micro-batches must have the same local sequence length"
 
-        # Prepare input embeddings for all micro-batches
-        if seq_ctx_list[0].input_ids is None:
-            cat_hidden_states = torch.cat([ctx.inputs_embeds for ctx in seq_ctx_list], dim=1)  # type: ignore
-        else:
-            cat_input_ids = torch.cat([ctx.input_ids for ctx in seq_ctx_list], dim=1)  # type: ignore
+        # Prepare input embeddings for all micro-batches: 优先 inputs_embeds，同时保留 seq_ctx.input_ids
+        inputs_embeds_first = seq_ctx_list[0].inputs_embeds is not None
+        if inputs_embeds_first:
+            cat_hidden_states = torch.cat([cast(torch.Tensor, ctx.inputs_embeds) for ctx in seq_ctx_list], dim=1)
+        elif seq_ctx_list[0].input_ids is not None:
+            cat_input_ids = torch.cat([cast(torch.Tensor, ctx.input_ids) for ctx in seq_ctx_list], dim=1)
             cat_hidden_states = self.embed_tokens(cat_input_ids)
+        else:
+            raise AssertionError("Either inputs_embeds or input_ids must be provided in SequenceContext")
         # M-RoPE position_ids are 3D [axes, batch, seq] for VL while text-only ones are 2D
         # [batch, seq]; -1 selects the seq dim in both cases. Hard-coded dim=1 was a text-only
         # assumption and produced a wrong-length cos/sin for VL under intra_layer_micro_batch.
@@ -708,7 +762,7 @@ class MoE(BaseModel):
             )
         )
         hidden_states_list = list(cat_hidden_states.chunk(len(seq_ctx_list), dim=1))
-        if self.config.first_k_dense_replace == 0:
+        if self.config.first_k_dense_replace == 0 or inputs_embeds_first:
             # Activation offload resizes saved tensors after D2H. A chunk view
             # cannot release its shared embedding storage independently.
             hidden_states_list = [hidden_states.clone() for hidden_states in hidden_states_list]
@@ -906,10 +960,38 @@ class MoE(BaseModel):
         z_world_size: int,
     ) -> list[torch.Tensor]:
         """Run the main decoder stack for intra-layer micro-batches."""
-        previous_layer_results: DenseDecoderLayerMicroBatchOutput | MoEDecoderLayerMicroBatchOutput | None = None
+        hooks = self.stack_hooks
+        metas: list[Any] = []
+        carries: list[Any] = []
+        before_hiddens: list[torch.Tensor] = []
+        for i in range(len(hidden_states_list)):
+            h, meta, carry = hooks.before_stack(hidden_states_list[i], seq_ctx_list[i])
+            before_hiddens.append(h)
+            metas.append(meta)
+            carries.append(carry)
+        hidden_states_list = before_hiddens
 
-        for idx, decoder_layer in self.layers.items():
+        previous_layer_results: DenseDecoderLayerMicroBatchOutput | MoEDecoderLayerMicroBatchOutput | None = None
+        offload_block_idx = 0
+
+        for idx in hooks.layer_schedule(list(self.layers.keys())):
+            decoder_layer = self.layers[idx]
             layer_idx = int(idx)
+            kw_list = [hooks.layer_kwargs(layer_idx, metas[i], carries[i]) for i in range(len(hidden_states_list))]
+            if kw_list:
+                # 将逐微批 layer_kwargs 按所有微批键的有序并集合并（全 None 传 None，否则按微批组成 list，缺失键补 None）
+                all_keys = dict.fromkeys(k for kw in kw_list for k in kw)
+                extra_kwargs: dict[str, Any] = {
+                    k: None if all(kw.get(k) is None for kw in kw_list) else [kw.get(k) for kw in kw_list]
+                    for k in all_keys
+                }
+            else:
+                extra_kwargs = {}
+            extra_offload: list[torch.Tensor] = []
+            for i in range(len(hidden_states_list)):
+                extra_offload.extend(hooks.offload_tensors_for_layer(layer_idx, hidden_states_list[i], carries[i]))
+            offload_tensors = self._layer_offload_tensors(layer_idx, hidden_states_list, extra_offload)
+
             layer_results = self._call_decoder_layer(
                 decoder_layer=decoder_layer,
                 layer_idx=layer_idx,
@@ -917,7 +999,12 @@ class MoE(BaseModel):
                 position_embeddings=position_embeddings_list,
                 seq_ctx=seq_ctx_list,
                 previous_layer_results=previous_layer_results,
+                extra_kwargs=extra_kwargs,
+                offload_tensors=offload_tensors,
+                offload_block_idx=offload_block_idx,
             )
+            if offload_tensors:
+                offload_block_idx += 1
             previous_layer_results = cast(
                 DenseDecoderLayerMicroBatchOutput | MoEDecoderLayerMicroBatchOutput,
                 layer_results,
@@ -926,38 +1013,46 @@ class MoE(BaseModel):
                 # Keep each micro-batch in its own SequenceContext while issuing
                 # one outer layer call, so FSDP materializes dense weights once.
                 dense_results = cast(DenseDecoderLayerMicroBatchOutput, layer_results)
-                hidden_states_list = dense_results["hidden_states"]
-                continue
+                hidden_states_list = list(dense_results["hidden_states"])
+            else:
+                moe_results = cast(MoEDecoderLayerMicroBatchOutput, layer_results)
+                hidden_states = list(moe_results["hidden_states"])
+                router_logits = moe_results["router_logits"]
+                router_weights = moe_results["router_weights"]
+                router_topk_ids = moe_results["router_topk_ids"]
+                hidden_states_list = hidden_states
 
-            layer_results = cast(MoEDecoderLayerMicroBatchOutput, layer_results)
-            hidden_states = layer_results["hidden_states"]
-            router_logits = layer_results["router_logits"]
-            router_weights = layer_results["router_weights"]
-            router_topk_ids = layer_results["router_topk_ids"]
+                # Router weights are consumed immediately by aux loss; only logits
+                # requested by the caller are retained per micro-batch.
+                for i in range(len(hidden_states_list)):
+                    if keep_router:
+                        router_logits_list[i][f"layer{idx}"] = self._maybe_offload_router(router_logits[i])
 
-            # Router weights are consumed immediately by aux loss; only logits
-            # requested by the caller are retained per micro-batch.
-            for i, hidden_state in enumerate(hidden_states):
-                hidden_states_list[i] = hidden_state
-                if keep_router:
-                    router_logits_list[i][f"layer{idx}"] = self._maybe_offload_router(router_logits[i])
+                cat_router_weights = torch.cat(router_weights, dim=0)
+                cat_router_logits = torch.cat(router_logits, dim=0)
+                cat_router_topk_ids = torch.cat(router_topk_ids, dim=0)
+                hidden_states_list[0] = self.aux_loss.accumulate(
+                    selected_router_weights=cat_router_weights.index_select(0, nonpad_indices).contiguous().float(),
+                    selected_router_logits=cat_router_logits.index_select(0, nonpad_indices).contiguous().float(),
+                    selected_experts=cat_router_topk_ids.index_select(0, nonpad_indices).contiguous(),
+                    hidden_states=hidden_states_list[0],
+                    balancing_ctx=balancing_ctx,
+                    z_ctx=z_ctx,
+                    num_tokens_local=non_pad_token,
+                    num_tokens_global=num_tokens_global,
+                    world_size=z_world_size,
+                )
 
-            cat_router_weights = torch.cat(router_weights, dim=0)
-            cat_router_logits = torch.cat(router_logits, dim=0)
-            cat_router_topk_ids = torch.cat(router_topk_ids, dim=0)
-            hidden_states_list[0] = self.aux_loss.accumulate(
-                selected_router_weights=cat_router_weights.index_select(0, nonpad_indices).contiguous().float(),
-                selected_router_logits=cat_router_logits.index_select(0, nonpad_indices).contiguous().float(),
-                selected_experts=cat_router_topk_ids.index_select(0, nonpad_indices).contiguous(),
-                hidden_states=hidden_states_list[0],
-                balancing_ctx=balancing_ctx,
-                z_ctx=z_ctx,
-                num_tokens_local=non_pad_token,
-                num_tokens_global=num_tokens_global,
-                world_size=z_world_size,
-            )
+            after_hiddens: list[torch.Tensor] = []
+            for i in range(len(hidden_states_list)):
+                layer_out_i = {k: (v[i] if isinstance(v, list) else v) for k, v in layer_results.items()}
+                h_next, carries[i] = hooks.after_layer(
+                    layer_idx, hidden_states_list[i], layer_out_i, metas[i], carries[i]
+                )
+                after_hiddens.append(h_next)
+            hidden_states_list = after_hiddens
 
-        return hidden_states_list
+        return [hooks.after_stack(hidden_states_list[i], metas[i], carries[i]) for i in range(len(hidden_states_list))]
 
     def _forward(
         self,
@@ -968,10 +1063,8 @@ class MoE(BaseModel):
         input_ids = seq_ctx.input_ids
         position_ids = seq_ctx.position_ids
 
-        if input_ids is not None:
-            hidden_states = self.embed_tokens(input_ids)
-        else:
-            assert seq_ctx.inputs_embeds is not None, "inputs_embeds should not be None when input_ids is None"
+        # 优先消费 inputs_embeds，同时保持 seq_ctx.input_ids 不变（供 Engram、MTP 或路由回放继续读取）
+        if seq_ctx.inputs_embeds is not None:
             # The clone here is mainly for ActivationOffload. The current offload implementation modifies
             # the input tensor in-place, causing subsequent accesses to input_embeds to get a tensor with
             # empty storage and trigger errors. So we clone here to ensure later accesses to input_embeds
@@ -979,6 +1072,9 @@ class MoE(BaseModel):
             # 1. The extra clone may introduce a slight performance overhead.
             # 2. hidden_states itself still cannot be reused, as offload will leave it with empty storage.
             hidden_states = seq_ctx.inputs_embeds.clone()
+        else:
+            assert input_ids is not None, "input_ids should not be None when inputs_embeds is None"
+            hidden_states = self.embed_tokens(input_ids)
 
         # create position embeddings to be shared across the decoder layers
         assert position_ids is not None
@@ -1144,10 +1240,18 @@ class MoE(BaseModel):
         z_world_size: int,
     ) -> torch.Tensor:
         """Run the main decoder stack for one sequence context."""
+        hooks = self.stack_hooks
+        hidden_states, static_meta, carry = hooks.before_stack(hidden_states, seq_ctx)
         previous_layer_results: DenseDecoderLayerOutput | MoEDecoderLayerOutput | None = None
+        offload_block_idx = 0
 
-        for idx, decoder_layer in self.layers.items():
+        for idx in hooks.layer_schedule(list(self.layers.keys())):
+            decoder_layer = self.layers[idx]
             layer_idx = int(idx)
+            extra_kwargs = hooks.layer_kwargs(layer_idx, static_meta, carry)
+            extra_offload = hooks.offload_tensors_for_layer(layer_idx, hidden_states, carry)
+            offload_tensors = self._layer_offload_tensors(layer_idx, hidden_states, extra_offload)
+
             layer_results = self._call_decoder_layer(
                 decoder_layer=decoder_layer,
                 layer_idx=layer_idx,
@@ -1155,17 +1259,23 @@ class MoE(BaseModel):
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
                 previous_layer_results=previous_layer_results,
+                extra_kwargs=extra_kwargs,
+                offload_tensors=offload_tensors,
+                offload_block_idx=offload_block_idx,
             )
+            if offload_tensors:
+                # GetCnt 预取键写死 block_idx - 1，必须只在非空 offload 窗口后递增稠密 0-based 序号
+                offload_block_idx += 1
             previous_layer_results = cast(DenseDecoderLayerOutput | MoEDecoderLayerOutput, layer_results)
             if layer_idx < self.config.first_k_dense_replace:
                 dense_results = cast(DenseDecoderLayerOutput, layer_results)
                 hidden_states = dense_results["hidden_states"]
             else:
-                layer_results = cast(MoEDecoderLayerOutput, layer_results)
-                hidden_states = layer_results["hidden_states"]
-                router_results = layer_results["router_logits"]
-                router_weights = layer_results["router_weights"]
-                router_topk_ids = layer_results["router_topk_ids"]
+                moe_results = cast(MoEDecoderLayerOutput, layer_results)
+                hidden_states = moe_results["hidden_states"]
+                router_results = moe_results["router_logits"]
+                router_weights = moe_results["router_weights"]
+                router_topk_ids = moe_results["router_topk_ids"]
                 if keep_router:
                     output["router_logits"][f"layer{idx}"] = self._maybe_offload_router(router_results)
                     output["router_weights"][f"layer{idx}"] = self._maybe_offload_router(router_weights)
@@ -1181,10 +1291,27 @@ class MoE(BaseModel):
                     world_size=z_world_size,
                 )
 
+            hidden_states, carry = hooks.after_layer(
+                layer_idx, hidden_states, cast(dict[str, Any], layer_results), static_meta, carry
+            )
             if self.config.return_hidden_states:
                 output["hidden_states"].append(hidden_states)
 
-        return hidden_states
+        # after_stack 在 final norm 与 MTPBlock 之前执行（两者共享 _decoder_stack 的返回张量）
+        return hooks.after_stack(hidden_states, static_meta, carry)
+
+    def _layer_offload_tensors(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        extra_offload_tensors: list[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        """Combine default activation-offload tensors with ``StackHooks`` extra offload tensors."""
+        offload_tensors: list[torch.Tensor] = []
+        if layer_idx >= self.config.first_k_dense_replace and int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1:
+            offload_tensors.extend(hidden_states if isinstance(hidden_states, list) else [hidden_states])
+        offload_tensors.extend(extra_offload_tensors)
+        return offload_tensors
 
     def _call_decoder_layer(
         self,
@@ -1201,6 +1328,9 @@ class MoE(BaseModel):
             | MoEDecoderLayerMicroBatchOutput
             | None
         ),
+        extra_kwargs: dict[str, Any] | None = None,
+        offload_tensors: list[torch.Tensor] | None = None,
+        offload_block_idx: int | None = None,
     ) -> (
         DenseDecoderLayerOutput
         | DenseDecoderLayerMicroBatchOutput
@@ -1209,22 +1339,15 @@ class MoE(BaseModel):
     ):
         """Call one decoder layer and contain its activation-offload window.
 
-        ``previous_layer_results`` is intentionally unused by the generic model; subclasses may
-        consume private cross-layer fields without widening the common decoder API.
+        ``previous_layer_results`` is kept for external direct callers; cross-layer state is now
+        passed explicitly via ``StackHooks.layer_kwargs`` (``extra_kwargs``) and ``after_layer``.
         """
-        if layer_idx < self.config.first_k_dense_replace:
-            return decoder_layer(
-                hidden_states,
-                position_embeddings=position_embeddings,
-                seq_ctx=seq_ctx,
+        if offload_tensors is None:
+            offload_tensors = self._layer_offload_tensors(layer_idx, hidden_states, [])
+        if offload_block_idx is None:
+            offload_block_idx = sum(
+                self.config.first_k_dense_replace <= int(previous_idx) < layer_idx for previous_idx in self.layers
             )
-
-        offload_tensors = list(hidden_states) if isinstance(hidden_states, list) else [hidden_states]
-        if int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) != 1:
-            offload_tensors = []
-        offload_block_idx = sum(
-            self.config.first_k_dense_replace <= int(previous_idx) < layer_idx for previous_idx in self.layers
-        )
         with self._saved_tensors_offload_ctx(
             offload_block_idx,
             offload_tensors,
@@ -1233,6 +1356,7 @@ class MoE(BaseModel):
                 hidden_states,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
+                **(extra_kwargs or {}),
             )
 
     def build_embeddings(self, config: MoEConfig):
@@ -1302,8 +1426,10 @@ class MoE(BaseModel):
                     ep_tp_mesh=self.ep_tp_mesh,
                 )
                 if self.config.freeze_routers:
-                    layers[str(layer_idx)].gate.requires_grad_(False)
-                    layers[str(layer_idx)].gate.eval()
+                    gate = _router_gate_of(layers[str(layer_idx)])
+                    if gate is not None:
+                        gate.requires_grad_(False)
+                        gate.eval()
                     log_rank0.info(f"Freeze MoE Router in layer {layer_idx}")
 
         layers.__class__.__repr__ = module_dict_repr  # type: ignore[method-assign]
@@ -1572,6 +1698,8 @@ class MoE(BaseModel):
         # parameter (they are DTensors with a Replicate dimension), and reducing them twice would
         # square the mean.
         expert_parallel_size = (self.ep_mesh.size() if self.ep_mesh is not None else 1) * self.config.expert_tp_size
+        # 按 MoEBlock 组件身份识别专家参数，同时兼容挂在新 MoEFFN(layer.mlp.experts) 或自定义槽位下的 MoEBlock
+        expert_param_ids = {id(p) for _, blk in self.iter_moe_blocks() for p in blk.parameters()}
 
         def jobs():
             for name, param in self.trainable_parameters():
@@ -1579,7 +1707,7 @@ class MoE(BaseModel):
                     continue
                 # 中文注释：expert 参数会在 EP 和 expert TP 维度上看到全量 token 梯度和，
                 # 需要按参与该 expert 计算的 rank 数平均，才能对齐普通 DP/FSDP baseline。
-                if expert_parallel_size > 1 and ".experts" in name:
+                if expert_parallel_size > 1 and (id(param) in expert_param_ids or ".experts" in name):
                     param.grad.div_(expert_parallel_size)  # type: ignore
                     continue
                 yield name, param
