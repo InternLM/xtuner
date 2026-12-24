@@ -1,0 +1,660 @@
+"""共享 Dispatcher ``router_weight_in_activation`` 公开行为测试索引。
+
+TestPostDispatchResultContract:
+  - test_permuted_weights_key_is_required_non_optional: PostDispatchResult 及各子类均含必填非 optional 键 permuted_weights
+  - test_torch_all2all_fail_fast_not_implemented: TorchAll2AllDispatcher 显式抛出 NotImplementedError 不静默丢梯度
+TestNaiveCPUAndGPUActivationWeights:
+  - test_naive_cpu_forward_and_router_grad_parity: CPU 上 Naive 前向与 router 梯度在 True/False 间等价
+  - test_naive_gpu_moeffn_forward_and_gate_grad_parity: GPU 上真实 MoEBlock + MoEFFN 前向与 gate.weight.grad 等价
+  - test_moe_block_weight_in_activation_fullgraph_compile: MoEBlock.forward 在 fullgraph=True 与动态形状下兼容 permuted_weights
+  - test_zero_token_permuted_weights_autograd_edge: 0-token 时 permuted_weights 仍保留 autograd 连接且梯度可回传
+TestDistributedRouterWeightInActivation:
+  - test_naive_etp_sync_and_domino_parity: 2-GPU Naive+ETP 同步单批与 Domino 异步微批前向及 gate 梯度等价
+  - test_agrs_sync_and_domino_router_grad_nonzero_and_parity: 2-GPU AGRS 同步与 Domino 的 router 梯度非零且 True/False 等价
+  - test_deepep_sync_and_async_parity: 2-GPU DeepEP 同步、异步与 2 微批 Domino 前向及梯度等价且 backward 内部无同步 current_stream_wait
+"""
+
+import inspect
+import unittest
+from typing import Any
+from unittest import mock
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from mmengine.utils import is_installed
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
+
+from xtuner._testing import DeterministicDDPTestCase
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
+from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig, PreMoEOutput
+from xtuner.v1.module.dispatcher import (
+    PostDispatchResult,
+    build_dispatcher,
+)
+from xtuner.v1.module.dispatcher.agrs import MoEAGRSPostDispatchResult
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
+from xtuner.v1.module.dispatcher.deepep import DeepEPPostDispatchResult
+from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher, TorchAll2AllPostDispatchResult
+from xtuner.v1.module.router import RouterResults
+from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+
+
+class TestPostDispatchResultContract:
+    """TypedDict 契约与 fail-fast 边界测试。"""
+
+    def test_permuted_weights_key_is_required_non_optional(self):
+        # 验证所有 PostDispatchResult 变体的 permuted_weights 均为必填键而非 optional-key
+        for cls in (
+            PostDispatchResult,
+            NaivePostDispatchResult,
+            MoEAGRSPostDispatchResult,
+            DeepEPPostDispatchResult,
+            TorchAll2AllPostDispatchResult,
+        ):
+            assert "permuted_weights" in cls.__required_keys__, cls.__name__
+            assert "permuted_weights" not in cls.__optional_keys__, cls.__name__
+
+    def test_torch_all2all_fail_fast_not_implemented(self):
+        # 验证 TorchAll2All 未支持时显式 fail-fast 抛出指定 NotImplementedError
+        with pytest.raises(
+            NotImplementedError, match="TorchAll2AllDispatcher does not yet support router_weight_in_activation=True"
+        ):
+            TorchAll2AllDispatcher(n_routed_experts=4, process_group=None, router_weight_in_activation=True)  # type: ignore[arg-type]
+
+
+def _make_ffn_for_naive(rwa: bool) -> MoEFFN:
+    cfg = MoEFFNConfig(
+        hidden_size=64,
+        moe_intermediate_size=64,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        with_shared_expert_gate=True,
+        router_weight_in_activation=rwa,
+    )
+    torch.manual_seed(123)
+    m = MoEFFN(config=cfg, layer_idx=0)
+    for p in m.parameters():
+        torch.nn.init.normal_(p, std=0.05)
+    return m.cuda().to(torch.bfloat16)
+
+
+def _execute_moeffn_once(
+    m: MoEFFN, x: torch.Tensor | list[torch.Tensor], seq_ctx: SequenceContext | list[SequenceContext]
+):
+    ctx_list = seq_ctx if isinstance(seq_ctx, list) else [seq_ctx]
+
+    def pre_fn(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
+        normed = torch.nn.functional.rms_norm(h, (h.shape[-1],))
+        rr = m.route(normed, ctx_list[i])
+        return PreMoEOutput(ffn_input=normed, router_results=rr, carry=h)
+
+    def post_fn(i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor) -> torch.Tensor:
+        comb = routed + shared if shared is not None else routed
+        return carry + comb
+
+    return m.execute(
+        x,
+        pre_fn=pre_fn,
+        post_fn=post_fn,
+        pack_fn=lambda h, rr, c: (h, rr["logits"]),
+    )
+
+
+class TestNaiveCPUAndGPUActivationWeights:
+    """Naive CPU/GPU 端到端数值与 router 梯度奇偶测试。"""
+
+    def test_naive_cpu_forward_and_router_grad_parity(self):
+        # 验证 CPU 上 Naive（外部 CUDA grouped_gemm 边界替换为纯 torch permute）True/False 前向与 gate 梯度一致
+        torch.manual_seed(0)
+        seq_len, hidden_size, n_experts, topk = 12, 32, 4, 2
+        x0 = torch.randn(seq_len, hidden_size, dtype=torch.float32)
+        w_exp = torch.randn(n_experts, hidden_size, hidden_size, dtype=torch.float32) * 0.1
+
+        def run_once(rwa: bool):
+            torch.manual_seed(7)
+            gate = nn.Linear(hidden_size, n_experts, bias=False)
+            x = x0.clone().requires_grad_(True)
+            logits = gate(x)
+            probs = torch.softmax(logits, dim=-1)
+            topk_w, topk_ids = probs.topk(topk, dim=-1)
+            # CPU torch.histc 仅支持浮点输入；dispatcher 内部 permute 前会转回 int32
+            topk_ids = topk_ids.to(torch.float32)
+            d = NaiveDispatcher(n_routed_experts=n_experts, router_weight_in_activation=rwa)
+            pre = d.dispatch_preprocess(hidden_states=x, topk_ids=topk_ids, topk_weights=topk_w)
+            disp = d.dispatch(pre_dispatched=pre, topk_weights=topk_w, decoding=False)
+            post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+            assert "permuted_weights" in post
+            assert (post["permuted_weights"] is not None) == rwa
+            xp = post["hidden_states"]
+            tpe = [int(v) for v in post["tokens_per_expert"].tolist()]
+            slices = []
+            offset = 0
+            for e, cnt in enumerate(tpe):
+                if cnt:
+                    part = torch.nn.functional.linear(xp[offset : offset + cnt], w_exp[e])
+                    slices.append(part)
+                    offset += cnt
+            experts_out = torch.cat(slices, dim=0)
+            if post["permuted_weights"] is not None:
+                # 与 MoEBlock.forward 一致：在专家 down-proj 之前把路由权重乘入激活
+                experts_out = experts_out * post["permuted_weights"].unsqueeze(-1)
+            pre_c = d.combine_preprocess(
+                hidden_states=experts_out,
+                pre_dispatched=pre,
+                dispatched=disp,
+                post_dispatched=post,
+            )
+            comb = d.combine(
+                pre_dispatched=pre,
+                dispatched=disp,
+                post_dispatched=post,
+                pre_combined=pre_c,
+                decoding=False,
+            )
+            out = d.combine_postprocess(
+                pre_dispatched=pre,
+                dispatched=disp,
+                post_dispatched=post,
+                pre_combined=pre_c,
+                combined=comb,
+            )["hidden_states"]
+            out.square().mean().backward()
+            assert gate.weight.grad is not None and gate.weight.grad.abs().sum() > 0
+            return out, gate.weight.grad, x.grad
+
+        with (
+            mock.patch("xtuner.v1.module.dispatcher.base.permute", side_effect=cuda_token_permute_torch),
+            mock.patch("xtuner.v1.module.dispatcher.base.unpermute", side_effect=cuda_token_unpermute_torch),
+        ):
+            out_f, gw_f, xg_f = run_once(False)
+            out_t, gw_t, xg_t = run_once(True)
+
+        torch.testing.assert_close(out_t, out_f, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(gw_t, gw_f, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(xg_t, xg_f, atol=1e-5, rtol=1e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_naive_gpu_moeffn_forward_and_gate_grad_parity(self):
+        # 验证 GPU 上真实 MoEFFN + MoEBlock 在激活加权前后前向与 gate.weight.grad 非零且一致
+        m_false = _make_ffn_for_naive(False)
+        m_true = _make_ffn_for_naive(True)
+        m_true.load_state_dict(m_false.state_dict())
+        torch.manual_seed(99)
+        x0 = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        input_ids = torch.randint(0, 100, (1, 16), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cuda")
+
+        results = []
+        for m in (m_false, m_true):
+            out, _ = _execute_moeffn_once(m, x0.clone(), seq_ctx)
+            out.float().square().mean().backward()
+            assert m.gate.weight.grad is not None and m.gate.weight.grad.abs().sum() > 0
+            results.append((out, m.gate.weight.grad))
+
+        out_f, gw_f = results[0]
+        out_t, gw_t = results[1]
+        torch.testing.assert_close(out_t.float(), out_f.float(), atol=0.02, rtol=0.02)
+        rel_g = (gw_t.float() - gw_f.float()).norm() / gw_f.float().norm()
+        assert rel_g < 0.03, f"gate grad relative diff too large: {rel_g}"
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_moe_block_weight_in_activation_fullgraph_compile(self):
+        # 验证 MoEBlock.forward 在 fullgraph=True 编译下对 permuted_weights 做纯元素乘无 graph break
+        block = (
+            MoEBlock(
+                hidden_size=64,
+                moe_intermediate_size=64,
+                n_routed_experts=4,
+                is_gated=True,
+            )
+            .cuda()
+            .to(torch.bfloat16)
+        )
+        for p in block.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        tpe = torch.tensor([8, 8, 8, 8], device="cuda", dtype=torch.long)
+        w = torch.rand(32, device="cuda", dtype=torch.float32) + 0.5
+
+        eager_out = block(x, tpe, False, permuted_weights=w)
+        compiled = torch.compile(block, fullgraph=True)
+        compiled_out = compiled(x, tpe, False, permuted_weights=w)
+        torch.testing.assert_close(compiled_out.float(), eager_out.float(), atol=1e-2, rtol=1e-2)
+
+        # 动态形状回归：hidden_states 与 permuted_weights 同时 mark_dynamic 后跨 token 行数调用不触发约束冲突
+        dynamic_compiled = torch.compile(block, fullgraph=True)
+        for n in (16, 24, 1, 32):
+            x_dyn = torch.randn(n, 64, device="cuda", dtype=torch.bfloat16)
+            w_dyn = torch.rand(n, device="cuda", dtype=torch.float32) + 0.5
+            torch._dynamo.mark_dynamic(x_dyn, 0)
+            torch._dynamo.mark_dynamic(w_dyn, 0)
+            # 0 行输入不在 Triton group_gemm 支持范围内（内核内部 max 归约），0-token 权重路径由下一用例单独覆盖
+            tpe_dyn = torch.tensor([n // 4] * 3 + [n - (n // 4) * 3], device="cuda", dtype=torch.long)
+            eager_dyn = block(x_dyn, tpe_dyn, False, permuted_weights=w_dyn)
+            out_dyn = dynamic_compiled(x_dyn, tpe_dyn, False, permuted_weights=w_dyn)
+            torch.testing.assert_close(out_dyn.float(), eager_dyn.float(), atol=1e-2, rtol=1e-2)
+        torch.cuda.synchronize()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_zero_token_permuted_weights_autograd_edge(self):
+        # 验证 0-token 输入经公开 Naive dispatch_postprocess 返回的 permuted_weights 保持 autograd 连通并回传空梯度
+        d = NaiveDispatcher(n_routed_experts=4, router_weight_in_activation=True)
+        x0 = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16)
+        ids = torch.empty(0, 2, device="cuda", dtype=torch.int32)
+        w0 = torch.empty(0, 2, device="cuda", dtype=torch.float32, requires_grad=True)
+        pre = d.dispatch_preprocess(hidden_states=x0, topk_ids=ids, topk_weights=w0)
+        disp = d.dispatch(pre_dispatched=pre, topk_weights=w0)
+        post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+        pw = post["permuted_weights"]
+        assert pw is not None and pw.shape == (0,)
+        assert pw.grad_fn is not None
+        pw.sum().backward()
+        assert w0.grad is not None and w0.grad.shape == w0.shape
+
+
+class _GroupAlignedGate(nn.Module):
+    """Two-group router producing expert ids from disjoint expert groups per top-k column (AGRS layout)."""
+
+    def __init__(self, hidden_size: int, n_routed_experts: int) -> None:
+        super().__init__()
+        self.n_routed_experts = n_routed_experts
+        self.weight = nn.Parameter(torch.randn(n_routed_experts, hidden_size) * 0.2)
+        self.group_size = n_routed_experts // 2
+
+    def forward(
+        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None
+    ) -> RouterResults:
+        h = hidden_states.reshape(-1, hidden_states.shape[-1]).float()
+        logits = torch.nn.functional.linear(h, self.weight.float())
+        probs = torch.softmax(logits, dim=-1)
+        if rollout_routed_experts is not None:
+            topk_ids = rollout_routed_experts.to(device=h.device, dtype=torch.long)
+        else:
+            g0 = probs[:, : self.group_size].topk(1, dim=-1).indices
+            g1 = probs[:, self.group_size :].topk(1, dim=-1).indices + self.group_size
+            topk_ids = torch.cat((g0, g1), dim=-1)
+        topk_w = probs.gather(1, topk_ids)
+        return {
+            "logits": logits,
+            "router_weights": probs,
+            "topk_weights": topk_w,
+            "topk_ids": topk_ids,
+            "topkens_per_expert": torch.histc(
+                topk_ids.float(), bins=self.n_routed_experts, min=0, max=self.n_routed_experts
+            ),
+        }
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/NCCL")
+class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
+    """多卡 EP/ETP 下共享 Dispatcher 激活加权前向与反向梯度等价测试。"""
+
+    @property
+    def world_size(self) -> int:
+        import os
+
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
+
+    def _compare_runs(self, fn, label: str, grad_rtol_norm: float = 0.05, out_atol: float = 0.03) -> None:
+        ref = fn(False)
+        act = fn(True)
+        torch.cuda.synchronize()
+        for a, b in zip(ref[0], act[0]):
+            torch.testing.assert_close(b.float(), a.float(), atol=out_atol, rtol=0.03)
+        g_ref, g_act = ref[1], act[1]
+        assert g_ref is not None and g_ref.abs().sum() > 0, f"{label}: reference gate grad is zero/None"
+        assert g_act is not None and g_act.abs().sum() > 0, f"{label}: activation-weight gate grad is zero/None"
+        rel = (g_act.float() - g_ref.float()).norm() / g_ref.float().norm().clamp_min(1e-8)
+        assert rel < grad_rtol_norm, f"{label}: gate grad rel L2 diff {rel.item():.4f} >= {grad_rtol_norm}"
+
+    def test_naive_etp_sync_and_domino_parity(self):
+        # 验证 2-GPU Naive+ETP（含异步事件路径）同步单批与 Domino 微批的 True/False 前向与 gate 梯度等价
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+        world_size = dist.get_world_size(pg)
+        mesh = init_device_mesh("cuda", (1, 1, world_size), mesh_dim_names=("etp_dp", "etp_ep", "etp_etp"))
+        ep_mesh = mesh["etp_ep"]
+        etp_mesh = mesh["etp_etp"]
+        ep_tp_mesh = mesh["etp_ep", "etp_etp"]
+
+        def make(rwa: bool) -> MoEFFN:
+            cfg = MoEFFNConfig(
+                hidden_size=64,
+                moe_intermediate_size=64,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                n_shared_experts=0,
+                router_weight_in_activation=rwa,
+            )
+            m = MoEFFN(config=cfg, ep_mesh=ep_mesh, expert_tp_mesh=etp_mesh, ep_tp_mesh=ep_tp_mesh).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            torch.manual_seed(4321)
+            with torch.no_grad():
+                for p in m.parameters():
+                    local = p.to_local() if isinstance(p, DTensor) else p
+                    torch.nn.init.normal_(local, std=0.05)
+            m.gate.weight.grad = None
+            return m
+
+        torch.manual_seed(77)
+        x = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        x_list = [torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+        seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 16, dtype=torch.long, device="cuda"),), device="cuda")
+        seq_list = [
+            SequenceContext.from_input_ids((torch.ones(1, 16, dtype=torch.long, device="cuda"),), device="cuda")
+            for _ in range(2)
+        ]
+
+        def run_sync(rwa: bool):
+            m = make(rwa)
+            out, _ = _execute_moeffn_once(m, x.clone(), seq_ctx)
+            out.float().square().mean().backward()
+            return [out], m.gate.weight.grad
+
+        def run_domino(rwa: bool):
+            m = make(rwa)
+            outs, _ = _execute_moeffn_once(m, [h.clone() for h in x_list], seq_list)
+            sum(o.float().square().mean() for o in outs).backward()
+            return list(outs), m.gate.weight.grad
+
+        self._compare_runs(run_sync, "Naive+ETP sync")
+        self._compare_runs(run_domino, "Naive+ETP domino")
+
+        # 激活加权关闭时 post['permuted_weights'] 为 None，开启时为非空 Tensor
+        d_off = NaiveDispatcher(n_routed_experts=8, tp_group=pg, router_weight_in_activation=False)
+        local_x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(0, 8, (8, 2), device="cuda")
+        w = torch.softmax(torch.randn(8, 8, device="cuda"), dim=-1).gather(1, ids).contiguous()
+        pre = d_off.dispatch_preprocess(hidden_states=local_x, topk_ids=ids, topk_weights=w)
+        disp = d_off.dispatch(pre_dispatched=pre, topk_weights=w)
+        post_off = d_off.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+        assert post_off["permuted_weights"] is None
+
+        dist.barrier()
+        dist.destroy_process_group(pg)
+
+    def test_agrs_sync_and_domino_router_grad_nonzero_and_parity(self):
+        # 验证 2-GPU AGRS 同步与 Domino 异步微批在 True/False 下 router 梯度均非零且数值一致
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+        world_size = dist.get_world_size(pg)
+        mesh = init_device_mesh("cuda", (1, world_size), mesh_dim_names=("ag_fsdp", "ag_ep"))
+        ep_mesh = mesh["ag_ep"]
+
+        def make(rwa: bool) -> MoEFFN:
+            cfg = MoEFFNConfig(
+                hidden_size=64,
+                moe_intermediate_size=64,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+                router_weight_in_activation=rwa,
+                dispatcher="agrs",
+            )
+            gate = _GroupAlignedGate(64, 8).to(device="cuda", dtype=torch.bfloat16)
+            m = MoEFFN(config=cfg, ep_mesh=ep_mesh, gate_override=gate).to(device="cuda", dtype=torch.bfloat16)
+            torch.manual_seed(888 + rank)
+            with torch.no_grad():
+                for p in m.parameters():
+                    local = p.to_local() if isinstance(p, DTensor) else p
+                    torch.nn.init.normal_(local, std=0.05)
+            with torch.no_grad():
+                gate.weight.copy_(torch.randn_like(gate.weight) * 0.2)
+            m.gate.weight.grad = None
+            return m
+
+        # 让所有 AGRS 比较共用完全相同的初始权重
+        def make_pair(rwa: bool, ref_state: dict[str, Any] | None) -> tuple[MoEFFN, dict[str, Any]]:
+            m = make(rwa)
+            if ref_state is None:
+                ref_state = {k: v.detach().clone() for k, v in m.state_dict().items()}
+            m.load_state_dict(ref_state)
+            return m, ref_state
+
+        state_holder: list[dict[str, Any] | None] = [None]
+        x = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        x_list = [torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+        seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 16, dtype=torch.long, device="cuda"),), device="cuda")
+        seq_list = [
+            SequenceContext.from_input_ids((torch.ones(1, 16, dtype=torch.long, device="cuda"),), device="cuda")
+            for _ in range(2)
+        ]
+
+        def run_sync(rwa: bool):
+            m, st = make_pair(rwa, state_holder[0])
+            state_holder[0] = st
+            out, _ = _execute_moeffn_once(m, x.clone(), seq_ctx)
+            out.float().square().mean().backward()
+            return [out], m.gate.weight.grad
+
+        self._compare_runs(run_sync, "AGRS sync")
+
+        # 额外确认 Domino 异步路径在默认 False 与 True 下 router 梯度都非零且互相对齐（连续 3 轮压测跨流事件同步）
+        for _round in range(3):
+            async_grads: list[torch.Tensor] = []
+            for rwa in (False, True):
+                m, st = make_pair(rwa, state_holder[0])
+                outs, _ = _execute_moeffn_once(m, [h.clone() for h in x_list], seq_list)
+                torch.stack([o.float().square().mean() for o in outs]).sum().backward()
+                torch.cuda.synchronize()
+                assert m.gate.weight.grad is not None and m.gate.weight.grad.abs().sum() > 0
+                async_grads.append(m.gate.weight.grad.detach().clone())
+            rel_async = (async_grads[1].float() - async_grads[0].float()).norm() / async_grads[0].float().norm()
+            assert rel_async < 0.05, f"AGRS domino round {_round} gate grad rel diff {rel_async}"
+
+        with pytest.raises(NotImplementedError, match="TorchAll2AllDispatcher"):
+            build_dispatcher(
+                dispatcher="all2all",
+                n_routed_experts=8,
+                ep_group=pg,
+                router_weight_in_activation=True,
+            )
+
+        dist.barrier()
+        dist.destroy_process_group(pg)
+
+    @unittest.skipUnless(is_installed("deep_ep"), "deep_ep is not installed")
+    def test_deepep_sync_and_async_parity(self):
+        # 验证 2-GPU DeepEP（recv_topk_weights 已可微）同步与异步微批前向及 router 梯度等价
+        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+        world_size = dist.get_world_size(pg)
+        mesh = init_device_mesh("cuda", (1, world_size), mesh_dim_names=("de_fsdp", "de_ep"))
+        ep_mesh = mesh["de_ep"]
+
+        # 先直接验证 dispatcher 层 permuted_weights 非空且 combine 对齐
+        d_check = DeepEPDispatcher(n_routed_experts=4, process_group=pg, router_weight_in_activation=True)
+        bx = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        bw = (
+            torch.softmax(torch.randn(16, 4, device="cuda"), dim=-1)
+            .topk(2, dim=-1)
+            .values.contiguous()
+            .requires_grad_(True)
+        )
+        bids = torch.softmax(torch.randn(16, 4, device="cuda"), dim=-1).topk(2, dim=-1).indices.int().contiguous()
+        pre_c = d_check.dispatch_preprocess(hidden_states=bx, topk_ids=bids, topk_weights=bw)
+        disp_c = d_check.dispatch(pre_dispatched=pre_c, topk_weights=bw)
+        post_c = d_check.dispatch_postprocess(pre_dispatched=pre_c, dispatched=disp_c)
+        assert post_c["permuted_weights"] is not None
+        assert post_c["permuted_weights"].shape[0] == post_c["hidden_states"].shape[0]
+        post_c["permuted_weights"].sum().backward()
+        assert bw.grad is not None and bw.grad.abs().sum() > 0
+
+        def make(rwa: bool) -> MoEFFN:
+            cfg = MoEFFNConfig(
+                hidden_size=64,
+                moe_intermediate_size=64,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_shared_experts=0,
+                router_weight_in_activation=rwa,
+                dispatcher="deepep",
+            )
+            m = MoEFFN(config=cfg, ep_mesh=ep_mesh).to(device="cuda", dtype=torch.bfloat16)
+            torch.manual_seed(555)
+            with torch.no_grad():
+                for p in m.parameters():
+                    local = p.to_local() if isinstance(p, DTensor) else p
+                    torch.nn.init.normal_(local, std=0.05)
+            return m
+
+        torch.manual_seed(31)
+        x = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 16, dtype=torch.long, device="cuda"),), device="cuda")
+
+        def run_sync(rwa: bool):
+            m = make(rwa)
+            out, _ = _execute_moeffn_once(m, x.clone(), seq_ctx)
+            out.float().square().mean().backward()
+            return [out], m.gate.weight.grad
+
+        self._compare_runs(run_sync, "DeepEP sync", grad_rtol_norm=0.06)
+
+        # DeepEP 异步通信使用自旋 kernel，与 Triton group_gemm 首次 autotune 同步存在已知竞争；
+        # 异步路径用线性专家验证 DeepEPDispatcher 自身的 permuted_weights 与反向梯度契约。
+        def run_deepep_async_grad(rwa: bool):
+            torch.manual_seed(77)
+            # 用可微 softmax gather 构造非平凡可微权重
+            logits_leaf = torch.randn(16, 4, device="cuda", requires_grad=True)
+            probs = torch.softmax(logits_leaf, dim=-1)
+            tid = probs.topk(2, dim=-1).indices.int().contiguous()
+            tw = probs.gather(1, tid.long()).contiguous()
+            d = DeepEPDispatcher(n_routed_experts=4, process_group=pg, router_weight_in_activation=rwa)
+            xi = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16)
+            pre = d.dispatch_preprocess(hidden_states=xi, topk_ids=tid, topk_weights=tw, async_op=True)
+            disp = d.dispatch(pre_dispatched=pre, topk_weights=tw, async_op=True)
+            post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp, async_op=True)
+            ex = post["hidden_states"] * 1.5
+            if post["permuted_weights"] is not None:
+                ex = ex * post["permuted_weights"].to(ex.dtype).unsqueeze(-1)
+            pre_c = d.combine_preprocess(
+                hidden_states=ex, pre_dispatched=pre, dispatched=disp, post_dispatched=post, async_op=True
+            )
+            comb = d.combine(
+                pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, async_op=True
+            )
+            pc = d.combine_postprocess(
+                pre_dispatched=pre,
+                dispatched=disp,
+                post_dispatched=post,
+                pre_combined=pre_c,
+                combined=comb,
+                async_op=True,
+            )
+            pc["hidden_states"].float().square().mean().backward()
+            assert logits_leaf.grad is not None and logits_leaf.grad.abs().sum() > 0
+            return pc["hidden_states"], logits_leaf.grad
+
+        af, gf = run_deepep_async_grad(False)
+        at, gt = run_deepep_async_grad(True)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(at.float(), af.float(), atol=0.03, rtol=0.03)
+        torch.testing.assert_close(gt, gf, atol=0.02, rtol=0.05)
+
+        # 2 微批异步 Domino 奇偶：hidden_states 不设 requires_grad，专门检验 tp_size=1 下 topk_weights 的 prehook 等待；
+        # 同时断言 DeepEPDispatch/DeepEPCombine.backward 内部不直接调用 current_stream_wait，等待都在消费方 prehook 中
+        from deep_ep import EventOverlap
+
+        def run_domino_async(rwa: bool) -> tuple[list[torch.Tensor], torch.Tensor]:
+            torch.manual_seed(88)
+            gate_w = nn.Parameter(torch.randn(4, 64, device="cuda", dtype=torch.float32) * 0.3)
+            w_exp = torch.randn(4, 64, 64, device="cuda", dtype=torch.float32) * 0.05
+            d = DeepEPDispatcher(n_routed_experts=4, process_group=pg, router_weight_in_activation=rwa)
+            xs = [torch.randn(16, 64, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+
+            pre_list, tw_list = [], []
+            for xi in xs:
+                probs = torch.softmax(torch.nn.functional.linear(xi.float(), gate_w), dim=-1)
+                tw, tid = probs.topk(2, dim=-1)
+                tw = tw.contiguous()
+                pre = d.dispatch_preprocess(hidden_states=xi, topk_ids=tid, topk_weights=tw, async_op=True)
+                pre_list.append(pre)
+                tw_list.append(tw)
+
+            disp_list, post_list, pre_c_list = [], [], []
+            for i in range(2):
+                pre = pre_list[i]
+                disp = d.dispatch(pre_dispatched=pre, topk_weights=tw_list[i], async_op=True)
+                post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp, async_op=True)
+                xp = post["hidden_states"]
+                tpe = [int(v) for v in post["tokens_per_expert"].tolist()]
+                parts = []
+                off = 0
+                local_start = rank * 2
+                for local_e, cnt in enumerate(tpe):
+                    if cnt:
+                        parts.append(
+                            torch.nn.functional.linear(xp[off : off + cnt].float(), w_exp[local_start + local_e])
+                        )
+                        off += cnt
+                ex = torch.cat(parts, dim=0).to(torch.bfloat16)
+                if post["permuted_weights"] is not None:
+                    ex = ex * post["permuted_weights"].unsqueeze(-1).to(ex.dtype)
+                pre_c = d.combine_preprocess(
+                    hidden_states=ex, pre_dispatched=pre, dispatched=disp, post_dispatched=post, async_op=True
+                )
+                disp_list.append(disp)
+                post_list.append(post)
+                pre_c_list.append(pre_c)
+
+            combs = [
+                d.combine(
+                    pre_dispatched=pre_list[i],
+                    dispatched=disp_list[i],
+                    post_dispatched=post_list[i],
+                    pre_combined=pre_c_list[i],
+                    async_op=True,
+                )
+                for i in range(2)
+            ]
+            outs = [
+                d.combine_postprocess(
+                    pre_dispatched=pre_list[i],
+                    dispatched=disp_list[i],
+                    post_dispatched=post_list[i],
+                    pre_combined=pre_c_list[i],
+                    combined=combs[i],
+                    async_op=True,
+                )["hidden_states"]
+                for i in range(2)
+            ]
+
+            orig_wait = EventOverlap.current_stream_wait
+            wait_callers: list[str] = []
+
+            def _spy_wait(self: EventOverlap) -> None:
+                frame = inspect.currentframe()
+                assert frame is not None and frame.f_back is not None
+                wait_callers.append(frame.f_back.f_code.co_qualname)
+                orig_wait(self)
+
+            with mock.patch.object(EventOverlap, "current_stream_wait", _spy_wait):
+                torch.stack([o.float().square().mean() for o in outs]).sum().backward()
+
+            forbidden = [c for c in wait_callers if "DeepEPDispatch.backward" in c or "DeepEPCombine.backward" in c]
+            assert not forbidden, f"backward called current_stream_wait synchronously: {forbidden}"
+            prehook_waits = [c for c in wait_callers if "_backward_pre_hook" in c]
+            assert prehook_waits, f"expected consumer prehooks to call current_stream_wait, got {wait_callers}"
+            assert gate_w.grad is not None and gate_w.grad.abs().sum() > 0
+            torch.cuda.synchronize()
+            return outs, gate_w.grad.detach().clone()
+
+        outs_ref, gw_ref = run_domino_async(False)
+        outs_act, gw_act = run_domino_async(True)
+        for a, b in zip(outs_ref, outs_act):
+            torch.testing.assert_close(b.float(), a.float(), atol=0.03, rtol=0.03)
+        torch.testing.assert_close(gw_act, gw_ref, atol=0.03, rtol=0.08)
+
+        dist.barrier()
+        dist.destroy_process_group(pg)

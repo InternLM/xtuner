@@ -317,13 +317,17 @@ class TorchAll2AllDispatcher(
         tp_group: torch.distributed.ProcessGroup | None = None,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
         super().__init__(
             n_routed_experts=n_routed_experts,
             process_group=process_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )
+        if router_weight_in_activation:
+            raise NotImplementedError("TorchAll2AllDispatcher does not yet support router_weight_in_activation=True")
         assert self._process_group is not None, (
             "Process group must be provided for `TorchAll2AllDispatcher`. "
             "If you are training a MoE model, it means that `expert parallel` is not enabled in the config."
@@ -532,6 +536,7 @@ class TorchAll2AllDispatcher(
                 hidden_states=global_input_tokens,
                 row_ids_map=row_ids_map,
                 tokens_per_expert=tokens_per_expert,
+                permuted_weights=None,
             )
 
     @override
