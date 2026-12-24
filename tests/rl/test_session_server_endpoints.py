@@ -1,4 +1,5 @@
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -124,6 +125,31 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.upstream_calls[0]["query"], "beta=true")
         self.session_server.on_request.assert_not_awaited()
         self.session_server.on_response.assert_not_awaited()
+
+    async def test_accepted_request_socket_enables_tcp_keepalive(self):
+        if not hasattr(socket, "TCP_KEEPIDLE"):
+            self.skipTest("Linux TCP_KEEPIDLE required")
+        seen_opts = []
+
+        async def inspect_handler(request):
+            response = await self.session_server._handle_request(request)
+            sock = request.transport.get_extra_info("socket")
+            seen_opts.append(
+                (
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                )
+            )
+            return response
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", inspect_handler)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/v1/models")
+            self.assertEqual(response.status, 200)
+        self.assertEqual(seen_opts, [(1, 60, 15, 4)])
 
     async def test_generation_still_runs_both_hooks(self):
         self.upstream_body = json.dumps(

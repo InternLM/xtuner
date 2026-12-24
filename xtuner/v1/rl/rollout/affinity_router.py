@@ -25,6 +25,7 @@ from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     backend_host,
     bind_session_id,
+    enable_request_tcp_keepalive,
     split_session_path,
     validate_client_max_size,
 )
@@ -204,6 +205,7 @@ class SessionAffinityRouter:
         return url
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
+        enable_request_tcp_keepalive(request)
         try:
             path_session, path = split_session_path(request.path)
         except ValueError as exc:

@@ -1027,3 +1027,43 @@ class TestAnthropicContextLimitRecovery:
                 assert bridge.observed_request_ids == ["msg_1"]
 
         asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not hasattr(socket, "TCP_KEEPIDLE"), reason="Linux TCP_KEEPIDLE required")
+def test_bridge_outbound_socket_enables_tcp_keepalive_and_ignores_env_ssl(monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent-xtuner-keepalive-ca.pem")
+    seen_opts = []
+
+    async def model(req):
+        return web.json_response(
+            {
+                "id": "msg_ka",
+                "type": "message",
+                "role": "assistant",
+                "model": "actual-model",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+            }
+        )
+
+    async def capture_socket(response):
+        stream = response.extensions.get("network_stream")
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        assert sock is not None
+        seen_opts.append(
+            (
+                sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+            )
+        )
+
+    async def scenario():
+        async with model_server(model, "/v1/messages") as url, SessionBridge(request(url), "anthropic") as bridge:
+            bridge.http.event_hooks["response"].append(capture_socket)
+            reply = await bridge.generate({"messages": [{"role": "user", "content": "hi"}]})
+            assert isinstance(reply, dict) and reply["id"] == "msg_ka"
+        assert seen_opts == [(1, 60, 15, 4)]
+
+    asyncio.run(scenario())

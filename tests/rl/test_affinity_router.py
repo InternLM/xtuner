@@ -11,6 +11,7 @@ Bad Tests:
 
 import asyncio
 import json
+import socket
 import unittest
 
 import aiohttp
@@ -246,6 +247,35 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
         finally:
             for server in servers_a + servers_b:
                 await server.close()
+
+    async def test_accepted_request_socket_enables_tcp_keepalive(self):
+        if not hasattr(socket, "TCP_KEEPIDLE"):
+            self.skipTest("Linux TCP_KEEPIDLE required")
+        seen_opts = []
+
+        class _InspectingRouter(SessionAffinityRouter):
+            async def _handle(self, request: web.Request) -> web.StreamResponse:
+                response = await super()._handle(request)
+                sock = request.transport.get_extra_info("socket")
+                seen_opts.append(
+                    (
+                        sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                    )
+                )
+                return response
+
+        router = _InspectingRouter("127.0.0.1")
+        router.replace_backends(self.urls)
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.get(f"{router.url}/health") as response:
+                    self.assertEqual(response.status, 200)
+            self.assertEqual(seen_opts, [(1, 60, 15, 4)])
+        finally:
+            router.close()
 
 
 if __name__ == "__main__":
