@@ -7,6 +7,11 @@ Engram tables: the first fifteen layers, the embedding, the final norm and the h
 into a directory of symlinks whose index keeps the keys of those layers, so the load is a strict one. Nothing is
 trained and nothing is saved.
 
+The write-back audit also runs without a checkpoint:
+
+* TestWriteBackAudit
+  * test_write_back_is_checked_only_during_the_audited_forward covers both numerical paths on a tiny CPU model.
+
 What is compared, and why not the logits. The released router picks six experts by scores that lie close together
 for many tokens. A perturbation of the embedding at the level of BF16 rounding changes the six experts of 6 % of
 the tokens at layer 0 and of 92 % by layer 14 (counted with their order), and the logits of the cropped model
@@ -54,6 +59,7 @@ import traceback
 import types
 import unittest
 from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -75,6 +81,7 @@ from xtuner._testing.deepseek_v41_torch_moe import plain_routed_experts, torch_m
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.decoder_layer.mhc import _hc_post_eager
 from xtuner.v1.ops.kv_cache_quant import quantize_cache
@@ -360,8 +367,8 @@ class _Audit:
     the layer-by-layer checks.
 
     Installed on a model with :meth:`install`, read while the forward's inputs are still there, and
-    removed with :meth:`remove`. The attention of every layer is replayed inside its forward, on the
-    inputs it just had, with the backend it did not run.
+    removed with :meth:`remove`. When a replay backend is specified, the attention of every layer
+    is replayed on the same inputs inside its forward.
     """
 
     def __init__(self, model, replay_backend):
@@ -371,27 +378,33 @@ class _Audit:
         self.combined = {}
         self.attention = []
         self.write_back = []
+        self.write_back_counts: Counter[int] = Counter()
         self._inside = False
         self._layers = []
         self._hooks = []
 
     def install(self):
-        import xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer as decoder_layer_module
-
-        original_hc_post = decoder_layer_module.hc_post
-
-        def audited_hc_post(x, residual, post, comb):
-            production = original_hc_post(x, residual, post, comb)
-            reference = _hc_post_eager(x, residual, post, comb)
-            self.write_back.append(float(_relative_l2(production, reference).max()))
-            return production
-
-        decoder_layer_module.hc_post = audited_hc_post
-        self._restore_write_back = lambda: setattr(decoder_layer_module, "hc_post", original_hc_post)
-
-        for index, layer in enumerate(self.model.layers.values()):
+        for index, wrapped in enumerate(self.model.layers.values()):
+            # CheckpointWrapper forwards reads, but assigning _hc_post on it would shadow the decoder's function.
+            layer = getattr(wrapped, "_checkpoint_wrapped_module", wrapped)
             original_gate = layer.gate.forward
             original_post = layer.dispatcher.combine_postprocess
+            # Each layer selects its write-back function at construction time.
+            original_hc_post = layer._hc_post
+
+            def audited_hc_post(
+                x: torch.Tensor,
+                residual: torch.Tensor,
+                post: torch.Tensor,
+                comb: torch.Tensor,
+                _index: int = index,
+                _original: Callable[..., torch.Tensor] = original_hc_post,
+            ) -> torch.Tensor:
+                production = _original(x, residual, post, comb)
+                reference = _hc_post_eager(x, residual, post, comb)
+                self.write_back.append(float(_relative_l2(production, reference).max()))
+                self.write_back_counts[_index] += 1
+                return production
 
             def gate_forward(
                 self_gate,
@@ -413,8 +426,10 @@ class _Audit:
 
             layer.gate.forward = types.MethodType(gate_forward, layer.gate)
             layer.dispatcher.combine_postprocess = combine_postprocess
-            self._layers.append((layer, original_gate, original_post))
-            self._hooks.append(layer.self_attn.register_forward_hook(self._replay, with_kwargs=True))
+            layer._hc_post = audited_hc_post
+            self._layers.append((layer, original_gate, original_post, original_hc_post))
+            if self.replay_backend is not None:
+                self._hooks.append(layer.self_attn.register_forward_hook(self._replay, with_kwargs=True))
         return self
 
     def _replay(self, module, args, kwargs, output):
@@ -431,7 +446,7 @@ class _Audit:
                 csa2_state=kwargs["csa2_state"],
             )
             values = {}
-            for backend in (TORCH, KERNEL):
+            for backend in (TORCH, self.replay_backend):
                 module.config.sparse_attn_backend = backend
                 replay = module(hidden_states, **call)
                 values[backend] = {
@@ -439,7 +454,7 @@ class _Audit:
                 }
             module.config.sparse_attn_backend = TORCH
             reference = values[TORCH]
-            moved = values[KERNEL]
+            moved = values[self.replay_backend]
             projected = float(
                 (moved["projected_output"] - reference["projected_output"]).norm()
                 / reference["projected_output"].norm()
@@ -453,14 +468,41 @@ class _Audit:
         return None
 
     def remove(self):
-        self._restore_write_back()
         for hook in self._hooks:
             hook.remove()
-        for layer, original_gate, original_post in self._layers:
+        for layer, original_gate, original_post, original_hc_post in self._layers:
             layer.gate.forward = original_gate
             layer.dispatcher.combine_postprocess = original_post
+            layer._hc_post = original_hc_post
         self._hooks.clear()
         self._layers.clear()
+
+
+class TestWriteBackAudit:
+    """检查逐层 mHC 写回审计的覆盖范围和清理行为。"""
+
+    @pytest.mark.parametrize("reference_numerics", [False, True])
+    def test_write_back_is_checked_only_during_the_audited_forward(self, reference_numerics: bool) -> None:
+        # 每层的注意力、前馈各写回一次，移除审计后再次前向不应产生新记录。
+        from .test_deepseek_v41_moe import build, seq_ctx, tiny_config
+
+        torch.manual_seed(0)
+        model = build(tiny_config(reference_numerics=reference_numerics)).eval()
+        # Match the released model: checkpoint every layer except the last.
+        for key in list(model.layers)[:-1]:
+            model.layers[key] = apply_activation_checkpointing(model.layers[key])
+        context, _ = seq_ctx()
+        with torch.no_grad(), torch_moe_path():
+            audit = _Audit(model, replay_backend=None).install()
+            try:
+                logits = model(context, None).logits
+            finally:
+                audit.remove()
+            assert len(audit.write_back) == 2 * len(model.layers)
+            assert audit.write_back_counts == {i: 2 for i in range(len(model.layers))}
+            assert max(audit.write_back) <= WRITE_BACK_MAX_RELATIVE_L2
+            assert torch.equal(model(context, None).logits, logits)
+            assert len(audit.write_back) == 2 * len(model.layers)
 
 
 needs_release = unittest.skipUnless(os.environ.get(RELEASED_WEIGHTS), "needs the released weights on the shared disk")
@@ -537,13 +579,22 @@ class TestReleasedWeights(DeterministicDDPTestCase):
         # The audited forward runs the torch backend; the routed experts are compared by a loop that is
         # collective under expert parallelism, on every rank, while the inputs are still there.
         audit = _Audit(model, KERNEL).install()
-        torch_logits = _forward(model, short, TORCH)
+        try:
+            torch_logits = _forward(model, short, TORCH)
+        finally:
+            audit.remove()
+        self.assertEqual(len(audit.attention), LAYERS)
+        self.assertEqual(len(audit.write_back), 2 * LAYERS)
+        self.assertEqual(audit.write_back_counts, {i: 2 for i in range(LAYERS)})
+        print(
+            f"[rank {rank}] attention={len(audit.attention)} gate={len(audit.gate)} combined={len(audit.combined)} "
+            f"write_back={len(audit.write_back)} max_write_back_relative_l2={max(audit.write_back):.6e}",
+            flush=True,
+        )
         routed = [
             plain_routed_experts(layer, audit.gate[index][0], audit.gate[index][1], reduce=config.ep_size > 1)
             for index, layer in enumerate(model.layers.values())
         ]
-        audit.remove()
-        assert len(audit.attention) == LAYERS and len(audit.write_back) == 2 * LAYERS
 
         # The same forward twice gives the same logits, and the logits are finite.
         _same(f"{TORCH}: the forward twice", _forward(model, short, TORCH), torch_logits)
