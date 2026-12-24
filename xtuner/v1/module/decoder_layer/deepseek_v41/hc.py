@@ -7,6 +7,7 @@ from typing import NamedTuple
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
+from xtuner.v1.module.decoder_layer.mhc import sinkhorn_normalize
 from xtuner.v1.ops.fp32_linear import fp32_linear
 
 
@@ -39,25 +40,6 @@ class HCMix(NamedTuple):
     pre: torch.Tensor  # [batch, sequence, hc_mult]: weights the next site collapses with
     post: torch.Tensor  # [batch, sequence, hc_mult]: weights this site's sublayer output
     comb: torch.Tensor  # [batch, sequence, hc_mult, hc_mult]: mixes the residual streams
-
-
-def sinkhorn_normalize(logits: torch.Tensor, iters: int, eps: float) -> torch.Tensor:
-    """Normalize mixing logits into an approximately doubly stochastic matrix.
-
-    Args:
-        logits (torch.Tensor): Logits of shape ``[..., hc_mult, hc_mult]``.
-        iters (int): Number of row/column normalization rounds.
-        eps (float): Additive stabilizer of every normalization denominator.
-
-    Returns:
-        torch.Tensor: Tensor with the shape and dtype of ``logits``.
-    """
-    value = torch.softmax(logits, dim=-1) + eps
-    value = value / (value.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(iters - 1):
-        value = value / (value.sum(dim=-1, keepdim=True) + eps)
-        value = value / (value.sum(dim=-2, keepdim=True) + eps)
-    return value
 
 
 def hc_coefficients(
