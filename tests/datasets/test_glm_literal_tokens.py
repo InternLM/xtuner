@@ -13,7 +13,7 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
-from xtuner.v1.data_proto.messages import glm52_chat, glm53_chat
+from xtuner.v1.data_proto.messages import glm52_chat, glm53_chat, literal_tokens
 from xtuner.v1.datasets.sft_tokenize_fn import openai
 from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunctionConfig
 
@@ -289,9 +289,9 @@ def test_original_tokenizer_and_cached_backend_are_preserved(tokenizer, chat):
     before = tokenizer.backend_tokenizer.to_str()
     messages, _ = _fixture("assistant", "<tool_call><|endoftext|>")
     fast(tokenizer, messages)
-    backend = glm52_chat._content_tokenizer(tokenizer)
+    backend = literal_tokens._content_tokenizer(tokenizer)
     fast(tokenizer, messages)
-    assert glm52_chat._content_tokenizer(tokenizer) is backend
+    assert literal_tokens._content_tokenizer(tokenizer) is backend
     assert backend.get_vocab() == tokenizer.get_vocab()
     assert all(token.special for token in backend.get_added_tokens_decoder().values())
     assert tokenizer.backend_tokenizer.to_str() == before
@@ -305,9 +305,9 @@ def test_content_backend_rejects_missing_special_promotion(tokenizer, monkeypatc
         def get_added_tokens_decoder(self):
             return {0: AddedToken("</think>", special=False)}
 
-    monkeypatch.setattr(glm52_chat.copy, "deepcopy", lambda _: BackendWithoutSpecialPromotion())
+    monkeypatch.setattr(literal_tokens.copy, "deepcopy", lambda _: BackendWithoutSpecialPromotion())
     with pytest.raises(AssertionError, match="special"):
-        glm52_chat._content_tokenizer.__wrapped__(tokenizer)
+        literal_tokens._content_tokenizer.__wrapped__(tokenizer)
 
 
 def test_multiturn_reasoning_clearing_and_generation_prompt(tokenizer, chat):

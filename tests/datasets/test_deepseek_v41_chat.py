@@ -167,18 +167,19 @@ def test_text_blocks_are_joined_by_blank_lines():
 
 
 @pytest.mark.parametrize(
-    "message, tools",
+    "message",
     [
-        ({"role": "tool", "content": "42"}, None),
-        ({"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}, None),
-        ({"role": "assistant", "content": "x", "thinking": "let me think"}, None),
-        ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]}, None),
-        ({"role": "user", "content": "Hello"}, [{"type": "function", "function": {"name": "f"}}]),
+        {"role": "unknown", "content": "42"},
+        {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]},
+        {"role": "tool", "content": [{"type": "video_url", "video_url": {"url": "result.mp4"}}]},
     ],
 )
-def test_what_the_template_does_not_render_is_rejected(message, tools):
+def test_what_the_template_does_not_render_is_rejected(message):
+    messages = [message]
+    if message["role"] == "tool":
+        messages.insert(0, {"role": "assistant", "tool_calls": [{"function": {"name": "lookup", "arguments": {}}}]})
     with pytest.raises(NotImplementedError):
-        DeepseekV41ChatMessages(messages=[message], tools=tools).get_prompt()
+        DeepseekV41ChatMessages(messages=messages).get_prompt()
 
 
 def _image(url="a.png"):
@@ -255,7 +256,7 @@ def test_the_entry_point_of_the_other_templates_keeps_its_hash():
     tokenizer = tiny_tokenizer()
     others = OpenaiTokenizeFunction(tokenizer, "qwen3", tokenizer_hash="test").hash()
     deepseek = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
-    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v1")
+    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v5_None")
 
 
 needs_reference = pytest.mark.skipif(
