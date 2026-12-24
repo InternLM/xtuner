@@ -349,11 +349,15 @@ distillation_config = DistillationConfig(
             model_cfg=teacher_model_cfg,
             # 不传 fsdp_cfg 时，XTuner 会创建 requires_grad=False 的默认配置。
             fsdp_cfg=None,
+            # 默认 False（固定 pack_max_length）；BF16 Eager 场景可设为 True 按实际长度动态对齐并缩容空 DP 假包。
+            dynamic_pack_padding=False,
         )
     ],
     data_source_teacher_map={"math": "teacher"},
 )
 ```
+
+`dynamic_pack_padding` 按 Teacher 独立生效（默认 `False`）；设为 `True` 时要求禁用 Float8、`torch.compile` 与 `flex_attention`（不兼容配置在初始化阶段直接抛 `ValueError`；`dispatcher="agrs"` 自动回退固定长度）。
 
 `model_cfg` 必须与 Teacher checkpoint 匹配，并建议使用独立于 Student 的配置对象。Teacher 与 Student 可以有不同层数或 hidden size，但需要使用兼容的 token id 语义；当前配置校验要求二者 vocabulary size 相同。
 

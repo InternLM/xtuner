@@ -40,6 +40,7 @@ from xtuner.v1.data_proto.rl_data import SampleParams
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.datasets.rl_tokenize_fn import RLQwen3VLTokenizeFnConfig
 from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3VLDense2BConfig, Qwen3VLDense4BConfig
+from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.advantage import GRPOAdvantageConfig
 from xtuner.v1.rl.agent_loop import SingleTurnAgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager import (
@@ -59,7 +60,6 @@ from xtuner.v1.rl.utils import (
     AcceleratorResourcesConfig,
     CPUResourcesConfig,
 )
-from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.train.rl_trainer import RLColocateTrainerConfig
 
 
@@ -397,12 +397,14 @@ distillation_config = DistillationConfig(
             model_path=gsm8k_teacher_model_path,
             model_cfg=gsm8k_teacher_model_cfg,
             fsdp_cfg=deepcopy(teacher_fsdp_cfg),
+            dynamic_pack_padding=True,
         ),
         TrainTeacherConfig(
             name="geo3k_teacher",
             model_path=geo3k_teacher_model_path,
             model_cfg=geo3k_teacher_model_cfg,
             fsdp_cfg=deepcopy(teacher_fsdp_cfg),
+            dynamic_pack_padding=True,
         ),
     ],
     data_source_teacher_map={

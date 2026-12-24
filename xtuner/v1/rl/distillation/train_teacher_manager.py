@@ -4,7 +4,7 @@ import gc
 import math
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
@@ -151,7 +151,8 @@ class TrainTeacherManager:
         sp_mesh: Any,
         pack_max_length: int | None,
     ) -> int | None:
-        model_cfg = self._teacher_configs[teacher_index].model_cfg
+        teacher_cfg = self._teacher_configs[teacher_index]
+        model_cfg = teacher_cfg.model_cfg
         text_cfg = model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
         sp_size = sp_mesh.size() if sp_mesh is not None and sp_mesh.size() > 1 else 1
         required_length = 1
@@ -169,7 +170,7 @@ class TrainTeacherManager:
                     f"{math.ceil(pack_max_length / sp_size)}."
                 )
             required_length = sp_size * min_local_len
-        if getattr(text_cfg, "dispatcher", None) == "agrs":
+        if not teacher_cfg.dynamic_pack_padding or getattr(text_cfg, "dispatcher", None) == "agrs":
             return None if real_len is not None else (pack_max_length or required_length)
         base_length = (
             max(real_len, required_length)
@@ -375,6 +376,9 @@ class TrainTeacherManager:
            logical-pack output back to its original training pack.
         4. The global result is split again and stored in the original pack's
            loss context for the Actor update.
+
+        Callers supplying pre-materialized ``TrainTeacherPack`` instances control real pack lengths directly,
+        whereas ``compute_teacher_outputs_for_batch`` applies ``dynamic_pack_padding``.
         """
         # 为每个原始 pack 预分配输出缓冲区;top-k 模式额外分配 target_token_ids。
         sp_enabled = sp_mesh is not None and sp_mesh.size() > 1
@@ -471,6 +475,7 @@ class TrainTeacherManager:
                             self._run_teacher_pack(
                                 teacher,
                                 pack_entry,
+                                teacher_index=teacher_index,
                                 teacher_name=teacher_name,
                                 is_composed=is_composed,
                                 uses_topk=uses_topk,
@@ -523,6 +528,7 @@ class TrainTeacherManager:
         teacher: FrozenModel,
         pack_entry: TrainTeacherPack | Callable[[], TrainTeacherPack] | None,
         *,
+        teacher_index: int,
         teacher_name: str,
         is_composed: bool,
         uses_topk: bool,
@@ -588,10 +594,19 @@ class TrainTeacherManager:
             )
             assert loss_ctx is not None
 
-        output = teacher(
-            seq_ctx=seq_ctx,
-            loss_ctx={"lm": loss_ctx},
+        # BaseModel._compile_overwrite patches forward methods at the class level,
+        # so an opted-in dynamic-padding Teacher forces eager execution to avoid
+        # hitting a compiled graph installed by the Student or another Teacher.
+        eager_ctx = (
+            torch.compiler.set_stance("force_eager")
+            if self._teacher_configs[teacher_index].dynamic_pack_padding
+            else nullcontext()
         )
+        with eager_ctx:
+            output = teacher(
+                seq_ctx=seq_ctx,
+                loss_ctx={"lm": loss_ctx},
+            )
         if teacher_local_pack is None:
             return
 
