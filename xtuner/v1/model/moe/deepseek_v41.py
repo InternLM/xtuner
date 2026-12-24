@@ -14,9 +14,10 @@ The vision tower and the aligner live in ``xtuner.v1.model.compose.deepseek_v41`
 ``vision_enabled`` the tokens inside image spans route with a router bias of their own and take no
 part in Engram; what the vision side made of them is written into ``inputs_embeds`` of the row by
 the vision-language model before the backbone sees it.
-The DSpark draft (``mtp.*``) is out of scope.
+Set ``enable_mtp=True`` in ``from_hf`` to load the optional parallel DSpark drafter (``mtp.*``).
 """
 
+import contextlib
 import json
 import math
 import os
@@ -24,11 +25,12 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy
@@ -39,8 +41,8 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT
 from xtuner.v1.loss import BalancingLossContext, ZLossContext
 from xtuner.v1.model.base import HeadLoadPlan, TorchCompileOption
-from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig
-from xtuner.v1.model.utils import module_dict_repr
+from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig, MoELossContextDict, MoEModelOutputs
+from xtuner.v1.model.utils import ModelForwardExtraLogInfo, apply_activation_checkpointing, module_dict_repr
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.attention.csa2.sequence import (
     AlignedRow,
@@ -54,6 +56,24 @@ from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.decoder_layer.deepseek_v41.decoder_layer import (
     DeepseekV41DecoderLayer,
     DeepseekV41DecoderLayerOutput,
+)
+from xtuner.v1.module.decoder_layer.deepseek_v41.dspark import (
+    DeepseekV41DSparkBackboneOutput,
+    DeepseekV41DSparkConfig,
+    DeepseekV41DSparkForwardOutput,
+    DeepseekV41DSparkHeadInputs,
+    DeepseekV41DSparkLossConfig,
+    DeepseekV41DSparkLossContext,
+    DeepseekV41MTPConfig,
+    DeepseekV41MTPStage,
+    build_dspark_attention_mask,
+    build_dspark_position_ids,
+    build_eval_mask,
+    context_doc_ids,
+    create_noise_embed,
+    gather_sp_sequence,
+    run_dspark_stages,
+    sample_anchor_positions,
 )
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     DeepseekV41Engram,
@@ -72,6 +92,10 @@ from xtuner.v1.ops.weight_dequant import dequantize_released_weight
 from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.load_spec import LoadSpec
 from xtuner.v1.utils.loader import HFCheckpointLoader
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.datasets.collator import ColateItem
 
 
 DEVICE = get_device()
@@ -115,16 +139,18 @@ FLASH_ENGRAM: dict = {
 }
 
 # Checkpoint tensors without a counterpart in the text backbone: the vision tower, the aligner, the
-# image tokens and the DSpark draft. The router bias that only image tokens use is built when
-# `vision_enabled` is on, and tolerated when it is off.
-_UNBUILT_CHECKPOINT_KEY = re.compile(r"^(?:vision\.|aligner\.|mtp\.|image_(?:start|end|newline)$)")
-_UNBUILT_IMAGE_BIAS_KEY = re.compile(r"^layers\.\d+\.ffn\.gate\.bias_vl$")
+# image delimiters. Draft keys depend on the number of stages built. The image router bias follows
+# `vision_enabled` on both the target and the draft stages.
+_UNBUILT_CHECKPOINT_KEY = re.compile(r"^(?:vision\.|aligner\.|image_(?:start|end|newline)$)")
+_UNBUILT_IMAGE_BIAS_KEY = re.compile(r"^(?:layers|mtp)\.\d+\.ffn\.gate\.bias_vl$")
 
 # The weights the release stores quantized, with a scale in a companion ``.scale`` tensor: the
 # attention projections, the experts and the Engram tables.
 _QUANTIZED_WEIGHT = re.compile(
-    r"^layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
-    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))\.weight$"
+    r"^(?:layers\.\d+\.(?:attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)"
+    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]|engram\.(?:embed|wkv))"
+    r"|mtp\.\d+\.(?:main_proj|attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)"
+    r"|ffn\.(?:shared_experts|experts\.\d+)\.w[123]))\.weight$"
 )
 
 
@@ -153,7 +179,8 @@ def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
 
 
 class DeepseekV41(MoE):
-    """DeepSeek-V4.1-Flash text backbone."""
+    """DeepSeek-V4.1-Flash text backbone with optional native DSpark drafter
+    (``mtp.*``)."""
 
     # The layer constructor takes the mHC and Engram configurations on top of the generic MoE
     # decoder-layer arguments, so `build_layers` below is overridden rather than reused.
@@ -162,11 +189,37 @@ class DeepseekV41(MoE):
     config: "DeepseekV41Config"
     # Annotation on purpose, no class-level default: `nn.Module` keeps submodules outside the
     # instance `__dict__`, so a class attribute of the same name would shadow the registered
-    # hash module and silently disable Engram.
+    # submodule and silently disable Engram or DSpark.
     engram_hash: EngramNgramHash | None
+    mtp: nn.ModuleList | None
     # The mesh the Engram tables are split over, set once by `_shard_engram_tables`.
     engram_mesh: DeviceMesh | None
     engram_tables_split: bool
+
+    def __init__(self, config: "DeepseekV41Config") -> None:
+        super().__init__(config)
+        if config.reference_numerics:
+            from functools import partial
+
+            from xtuner.v1.module.decoder_layer.deepseek_v41 import reference
+            from xtuner.v1.module.rms_norm import RMSNorm
+
+            if config.moe_act_fn_cfg.act_type != "clamped_swiglu_fp32" or config.router_compute_dtype != "float32":
+                raise ValueError("reference_numerics requires clamped_swiglu_fp32 and FP32 routing")
+            # MoEActFnConfig 已校验 clamped_swiglu_fp32 必须提供限幅值。
+            clip_limit = config.moe_act_fn_cfg.clip_limit
+            assert clip_limit is not None
+            if config.hc.projection_block_size or config.router_projection_block_size:
+                raise ValueError("reference_numerics uses the aligned row width instead of fixed projection blocks")
+            for module in self.modules():
+                if isinstance(module, RMSNorm) and not module.zero_centered:
+                    module.rms_norm_fn = reference.rms_norm
+                if isinstance(module, DeepseekV41DecoderLayer):
+                    module.experts.moe_act = partial(reference.swiglu, limit=clip_limit)
+                    module.dispatcher.sum_in_expert_order = True
+                    # 主干和 DSpark 共享相同的舍入路径。SiLU 的微小差异也可能跨过 BF16 舍入边界。
+                    if module.shared_experts is not None:
+                        module.shared_experts.act_fn = partial(reference.shared_swiglu, limit=config.swiglu_limit)
 
     @override
     @torch.no_grad()
@@ -177,6 +230,17 @@ class DeepseekV41(MoE):
         for module in self.modules():
             if isinstance(module, NoAuxRouter) and hasattr(module, "e_score_correction_bias_vl"):
                 module.e_score_correction_bias_vl.zero_()
+
+    @property
+    def _dspark_training_enabled(self) -> bool:
+        dspark = self.config.dspark
+        return (
+            self.mtp is not None
+            and dspark is not None
+            and not dspark.frozen
+            and dspark.loss_scaling_factor > 0
+            and (dspark.ce_loss_alpha > 0 or dspark.l1_loss_alpha > 0 or dspark.confidence_head_alpha > 0)
+        )
 
     @property
     @override
@@ -193,6 +257,63 @@ class DeepseekV41(MoE):
         if engram is not None and any(layer_idx < self.config.num_hidden_layers for layer_idx in engram.layer_ids):
             token_map, _ = load_token_map(engram)
             self.engram_hash = EngramNgramHash(engram, token_map)
+        self.mtp = self._build_dspark_stages(self.config) if self.config.dspark is not None else None
+        if self.config.freeze_backbone:
+            for backbone_module in (self.embed_tokens, self.layers, self.norm, self.lm_head):
+                backbone_module.requires_grad_(False)
+        if self.mtp is not None and not self._dspark_training_enabled:
+            self.mtp.requires_grad_(False)
+
+    def _build_dspark_stages(self, config: "DeepseekV41Config") -> nn.ModuleList:
+        dspark = config.dspark
+        assert dspark is not None
+        stages = nn.ModuleList()
+        for stage_idx in range(dspark.num_layers):
+            stage = DeepseekV41MTPStage(
+                stage_idx=stage_idx,
+                dspark_cfg=dspark,
+                vocab_size=config.vocab_size,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                moe_intermediate_size=config.moe_intermediate_size,
+                mlp_bias=config.mlp_bias,
+                gate_bias=config.gate_bias,
+                moe_bias=config.moe_bias,
+                hidden_act=config.hidden_act,
+                swiglu_limit=config.swiglu_limit,
+                act_in_fp32=True,
+                router_weight_in_activation=True,
+                rms_norm_eps=config.rms_norm_eps,
+                rms_norm_type=config.rms_norm_type,
+                num_experts_per_tok=dspark.num_experts_per_tok,
+                n_routed_experts=dspark.n_routed_experts,
+                n_shared_experts=config.n_shared_experts,
+                with_shared_expert_gate=config.with_shared_expert_gate,
+                hidden_factor=config.hidden_factor,
+                layer_type="full_attention",
+                attention_config=config.attention,
+                rope_scaling_cfg=config.rope_scaling_cfg,
+                generate_config=config.generate_config,
+                router_config=config.router.model_copy(update={"vision_bias": config.vision_enabled}),
+                router_compute_dtype=config.router_compute_dtype,
+                router_projection_block_size=config.router_projection_block_size,
+                moe_act_fn_cfg=config.moe_act_fn_cfg,
+                float8_cfg=config.float8_cfg,
+                layer_idx=config.num_hidden_layers + stage_idx,
+                dispatcher=config.dispatcher,
+                ep_mesh=self.ep_mesh,
+                expert_tp_mesh=self.expert_tp_mesh,
+                ep_tp_mesh=self.ep_tp_mesh,
+                hc_cfg=config.hc,
+                reference_numerics=config.reference_numerics,
+                initializer_range=config.initializer_range,
+            )
+            if config.freeze_routers:
+                gate = cast(nn.Module, stage.gate)
+                gate.requires_grad_(False)
+                gate.eval()
+            stages.append(stage)
+        return stages
 
     @override
     def build_layers(self, config: "DeepseekV41Config") -> nn.ModuleDict:  # type: ignore[override]
@@ -233,6 +354,7 @@ class DeepseekV41(MoE):
                 expert_tp_mesh=self.expert_tp_mesh,
                 ep_tp_mesh=self.ep_tp_mesh,
                 hc_cfg=config.hc,
+                reference_numerics=config.reference_numerics,
                 engram_cfg=config.engram,
                 initializer_range=config.initializer_range,
             )
@@ -372,6 +494,14 @@ class DeepseekV41(MoE):
             .expand(*hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1])
             .contiguous()
         )
+        dspark = self.config.dspark if self.mtp is not None else None
+        capture_target = dspark is not None and output.get("_capture_dspark_target", False)
+        target_layer_set = set(dspark.target_layer_ids) if (capture_target and dspark is not None) else set()
+        detach_target = dspark.detach_target_features if dspark is not None else True
+        captured_dspark: dict[int, torch.Tensor] = {}
+        if capture_target and -1 in target_layer_set:
+            captured_dspark[-1] = (streams.detach() if detach_target else streams).mean(dim=-2)
+
         # The stack runs on the aligned row; only what leaves it goes back to the caller's row. Under
         # sequence parallelism every rank runs on its stretch of that row and the layers gather what
         # the ranks share.
@@ -386,6 +516,7 @@ class DeepseekV41(MoE):
             {
                 "pre_mix": None,
                 "csa2_state": self._shard_row_state(seq_ctx, shard) if shard else self._row_state(seq_ctx, row),
+                "dspark_feature": None,
             },
         )
         if shard is not None:
@@ -398,20 +529,31 @@ class DeepseekV41(MoE):
             nonpad_indices = row.aligned_positions(nonpad_indices)
         pre_mix = None
         for idx, decoder_layer in self.layers.items():
+            layer_idx_int = int(idx)
             layer_results = cast(
                 DeepseekV41DecoderLayerOutput,
                 self._call_decoder_layer(
                     decoder_layer=decoder_layer,
-                    layer_idx=int(idx),
+                    layer_idx=layer_idx_int,
                     hidden_states=streams,
                     position_embeddings=position_embeddings,
                     seq_ctx=seq_ctx,
                     previous_layer_results=previous,
+                    capture_dspark_feature=layer_idx_int in target_layer_set,
+                    detach_dspark_feature=detach_target,
                 ),
             )
             previous = layer_results
             streams = layer_results["hidden_states"]
             pre_mix = layer_results["pre_mix"]
+            if layer_idx_int in target_layer_set:
+                feature = layer_results.get("dspark_feature")
+                assert feature is not None
+                if shard is not None:
+                    feature = shard.restore(feature)
+                elif row is not None:
+                    feature = row.restore(feature)
+                captured_dspark[layer_idx_int] = feature
             if keep_router:
                 router_logits, router_weights = layer_results["router_logits"], layer_results["router_weights"]
                 layout = shard if shard is not None else row
@@ -442,6 +584,11 @@ class DeepseekV41(MoE):
         # The final norm reads one stream: collapse with the last site's pre.
         assert pre_mix is not None
         hidden_states = hc_collapse(streams, pre_mix)
+        if capture_target and dspark is not None:
+            output["_dspark_target_hidden_states"] = torch.cat(
+                [captured_dspark[layer_id] for layer_id in dspark.target_layer_ids],
+                dim=-1,
+            )
         if shard is not None:
             return shard.restore(hidden_states)
         return hidden_states if row is None else row.restore(hidden_states)
@@ -460,6 +607,8 @@ class DeepseekV41(MoE):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
         seq_ctx: SequenceContext | list[SequenceContext],
         previous_layer_results,
+        capture_dspark_feature: bool = False,
+        detach_dspark_feature: bool = True,
     ) -> DeepseekV41DecoderLayerOutput:
         """Hand the previous site's ``pre`` and the CSA² state to one decoder
         layer."""
@@ -479,7 +628,410 @@ class DeepseekV41(MoE):
                 seq_ctx=seq_ctx,
                 pre_mix=previous["pre_mix"],
                 csa2_state=previous["csa2_state"],
+                capture_dspark_feature=capture_dspark_feature,
+                detach_dspark_feature=detach_dspark_feature,
             )
+
+    @override
+    def build_loss_ctx_batch(  # type: ignore[override]
+        self,
+        data_batch: list["ColateItem"],
+        sp_mesh: DeviceMesh | None = None,
+    ) -> list[MoELossContextDict]:  # type: ignore[override]
+        res = super().build_loss_ctx_batch(data_batch, sp_mesh)
+        if not self._dspark_training_enabled:
+            for loss_ctx_dict in res:
+                loss_ctx_dict["dspark"] = None
+            return res
+
+        assert self.config.dspark is not None
+        _data_batch: list[dict] = data_batch  # type: ignore[assignment]
+        cu_seq_lens_list = [data["seq_ctx"].cu_seq_lens_k for data in data_batch]
+        dspark_loss_cfg = DeepseekV41DSparkLossConfig(
+            ignore_idx=self.config.lm_loss_cfg.ignore_idx,
+            dspark=self.config.dspark,
+            reference_numerics=self.config.reference_numerics,
+        )
+        model_device = next(self.parameters()).device
+        first_ctx = dspark_loss_cfg.build(data=_data_batch[0], sp_mesh=sp_mesh, device=model_device)
+        if first_ctx is not None:
+            raw_contexts = [first_ctx] + [
+                dspark_loss_cfg.build(data=d, sp_mesh=sp_mesh, device=model_device) for d in _data_batch[1:]
+            ]
+            dspark_ctx_list = DeepseekV41DSparkLossContext.build_batches(
+                cast(list[DeepseekV41DSparkLossContext], raw_contexts),
+                cu_seq_lens_list=cu_seq_lens_list,
+                sp_mesh=sp_mesh,
+            )
+            for idx, dspark_ctx in enumerate(dspark_ctx_list):
+                res[idx]["dspark"] = dspark_ctx
+        else:
+            for loss_ctx_dict in res:
+                loss_ctx_dict["dspark"] = None
+        return res
+
+    def forward_dspark_backbone(
+        self,
+        noise_embeddings: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        previous_token_ids: torch.Tensor | None = None,
+        enable_confidence_head: bool | None = None,
+        confidence_head_stop_gradient: bool | None = None,
+        keep_router: bool = False,
+    ) -> DeepseekV41DSparkBackboneOutput:
+        """Run the 3-stage cache-free DSpark backbone ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
+        if self.mtp is None or self.config.dspark is None:
+            raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
+        dspark = self.config.dspark
+        return run_dspark_stages(
+            self.mtp,
+            noise_embeddings,
+            target_hidden_states,
+            hc_mult=self.config.hc.hc_mult,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            previous_token_ids=previous_token_ids,
+            enable_confidence_head=dspark.enable_confidence_head
+            if enable_confidence_head is None
+            else enable_confidence_head,
+            confidence_head_stop_gradient=dspark.confidence_head_stop_gradient
+            if confidence_head_stop_gradient is None
+            else confidence_head_stop_gradient,
+            keep_router=keep_router,
+        )
+
+    def forward_dspark(
+        self,
+        input_ids: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        loss_mask: torch.Tensor,
+        *,
+        target_last_hidden_states: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        doc_remaining: torch.Tensor | None = None,
+        anchor_positions: torch.Tensor | None = None,
+        block_keep_mask: torch.Tensor | None = None,
+        global_row_index: int | None = None,
+    ) -> DeepseekV41DSparkForwardOutput:
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
+        if self.mtp is None or self.config.dspark is None:
+            raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
+        dspark = self.config.dspark
+        batch, sequence = input_ids.shape
+        if target_hidden_states.shape[:2] != (batch, sequence):
+            raise ValueError("target_hidden_states must match input_ids [batch, sequence]")
+        packed = seq_lens is not None
+        if anchor_positions is None:
+            anchor_positions, block_keep_mask = sample_anchor_positions(
+                seq_len=sequence,
+                loss_mask=loss_mask,
+                num_anchors=dspark.num_anchors,
+                tokens_per_anchor=dspark.tokens_per_anchor,
+                prioritize_spans=dspark.prioritize_spans,
+                device=input_ids.device,
+                doc_remaining=doc_remaining if packed else None,
+                generator=dspark.anchor_generator(input_ids.device, global_row_index),
+            )
+        elif block_keep_mask is None:
+            block_keep_mask = torch.ones_like(anchor_positions, dtype=torch.bool)
+
+        num_blocks = anchor_positions.shape[1]
+        block_size = dspark.block_size
+        offsets = torch.arange(1, block_size + 1, device=input_ids.device, dtype=torch.long).view(1, 1, -1)
+        label_indices = anchor_positions.unsqueeze(-1) + offsets
+        safe_label_indices = label_indices.clamp(max=max(sequence - 1, 0))
+        safe_label_indices = torch.where(
+            block_keep_mask.unsqueeze(-1),
+            safe_label_indices,
+            torch.zeros_like(safe_label_indices),
+        )
+        target_ids = torch.gather(
+            input_ids.unsqueeze(1).expand(-1, num_blocks, -1),
+            2,
+            safe_label_indices,
+        )
+        anchor_token_ids = torch.gather(input_ids, 1, anchor_positions)
+        previous_token_ids = torch.cat((anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]), dim=-1)
+        noise_embeddings = create_noise_embed(
+            self.embed_tokens,
+            input_ids,
+            anchor_positions,
+            block_keep_mask,
+            mask_token_id=dspark.noise_token_id,
+            block_size=block_size,
+            detach_embed=dspark.detach_embed_and_head,
+        )
+        full_position_ids = build_dspark_position_ids(
+            anchor_positions,
+            sequence,
+            block_size,
+            position_ids if packed else None,
+        )
+        doc_ids = context_doc_ids(seq_lens, sequence, input_ids.device) if packed and seq_lens is not None else None
+        attention_mask = build_dspark_attention_mask(
+            anchor_positions,
+            block_keep_mask,
+            context_sequence=sequence,
+            block_size=block_size,
+            sliding_window=self.config.attention.sliding_window,
+            dtype=noise_embeddings.dtype,
+            context_doc_ids_tensor=doc_ids,
+        )
+        target_in = target_hidden_states.detach() if dspark.detach_target_features else target_hidden_states
+        backbone_out = self.forward_dspark_backbone(
+            noise_embeddings,
+            target_in,
+            position_ids=full_position_ids,
+            attention_mask=attention_mask,
+            previous_token_ids=previous_token_ids.reshape(batch, -1),
+        )
+        normalized = backbone_out.normalized_hidden_states.reshape(batch, num_blocks, block_size, -1)
+        eval_mask = build_eval_mask(
+            seq_len=sequence,
+            loss_mask=loss_mask,
+            label_indices=label_indices,
+            safe_label_indices=safe_label_indices,
+            block_keep_mask=block_keep_mask,
+            doc_remaining=doc_remaining if packed else None,
+            anchor_positions=anchor_positions if packed else None,
+        )
+
+        lm_head_weight = (
+            self.lm_head.weight.to_local() if isinstance(self.lm_head.weight, DTensor) else self.lm_head.weight
+        )
+        draft_head_weight = lm_head_weight.detach() if dspark.detach_embed_and_head else lm_head_weight
+        with torch.autocast(device_type=normalized.device.type, enabled=False):
+            base_logits = F.linear(normalized.float(), draft_head_weight.float())
+            if backbone_out.transition_logits is None:
+                raise RuntimeError("The final DSpark stage did not produce Markov transition logits")
+            transition_logits = backbone_out.transition_logits.reshape(batch, num_blocks, block_size, -1)
+            draft_logits = base_logits + transition_logits.float()
+
+            aligned_target_logits = None
+            if target_last_hidden_states is not None:
+                if target_last_hidden_states.shape[:2] != (batch, sequence):
+                    raise ValueError("target_last_hidden_states must match input_ids [batch, sequence]")
+                target_pred_indices = (safe_label_indices - 1).clamp(min=0)
+                aligned_hidden = torch.gather(
+                    target_last_hidden_states.unsqueeze(1).expand(-1, num_blocks, -1, -1),
+                    2,
+                    target_pred_indices.unsqueeze(-1).expand(-1, -1, -1, target_last_hidden_states.shape[-1]),
+                )
+                with torch.no_grad():
+                    aligned_target_logits = F.linear(aligned_hidden.detach().float(), lm_head_weight.detach().float())
+
+        confidence_pred = (
+            backbone_out.confidence_pred.reshape(batch, num_blocks, block_size)
+            if backbone_out.confidence_pred is not None
+            else None
+        )
+        return DeepseekV41DSparkForwardOutput(
+            draft_logits=draft_logits,
+            target_ids=target_ids,
+            eval_mask=eval_mask,
+            block_keep_mask=block_keep_mask,
+            confidence_pred=confidence_pred,
+            aligned_target_logits=aligned_target_logits,
+        )
+
+    def _forward_dspark_training(
+        self,
+        *,
+        target_hidden_states: torch.Tensor,
+        target_last_hidden_states: torch.Tensor,
+        dspark_loss_ctx: DeepseekV41DSparkLossContext,
+        sp_mesh: DeviceMesh | None,
+        keep_router: bool,
+        output: dict,
+    ) -> tuple[torch.Tensor, ModelForwardExtraLogInfo]:
+        assert self.mtp is not None and self.config.dspark is not None
+        dspark = self.config.dspark
+        kwargs = dspark_loss_ctx.loss_kwargs
+        batch, full_seq_len = kwargs.input_ids.shape
+        num_blocks = kwargs.anchor_positions.shape[1]
+        block_size = dspark.block_size
+
+        target_features = target_hidden_states.detach() if dspark.detach_target_features else target_hidden_states
+        full_target_features = gather_sp_sequence(target_features, sp_mesh, full_seq_len)
+
+        aligned_target_hidden: torch.Tensor | None = None
+        if dspark.l1_loss_alpha > 0 or dspark.enable_confidence_head:
+            with torch.no_grad():
+                full_target_last = gather_sp_sequence(target_last_hidden_states.detach(), sp_mesh, full_seq_len)
+                target_pred_indices = (kwargs.safe_label_indices - 1).clamp(min=0)
+                aligned_target_hidden = torch.gather(
+                    full_target_last.unsqueeze(1).expand(-1, num_blocks, -1, -1),
+                    2,
+                    target_pred_indices.unsqueeze(-1).expand(-1, -1, -1, full_target_last.shape[-1]),
+                )
+
+        noise_embeddings = create_noise_embed(
+            self.embed_tokens,
+            kwargs.input_ids,
+            kwargs.anchor_positions,
+            kwargs.block_keep_mask,
+            mask_token_id=dspark.noise_token_id,
+            block_size=block_size,
+            detach_embed=dspark.detach_embed_and_head,
+        )
+        full_position_ids = build_dspark_position_ids(
+            kwargs.anchor_positions,
+            full_seq_len,
+            block_size,
+            kwargs.position_ids,
+        )
+        attention_mask = build_dspark_attention_mask(
+            kwargs.anchor_positions,
+            kwargs.block_keep_mask,
+            context_sequence=full_seq_len,
+            block_size=block_size,
+            sliding_window=self.config.attention.sliding_window,
+            dtype=noise_embeddings.dtype,
+            context_doc_ids_tensor=kwargs.doc_ids,
+        )
+        backbone_out = self.forward_dspark_backbone(
+            noise_embeddings,
+            full_target_features,
+            position_ids=full_position_ids,
+            attention_mask=attention_mask,
+            previous_token_ids=kwargs.previous_token_ids.reshape(batch, -1),
+            keep_router=keep_router,
+        )
+        if keep_router and backbone_out.router_logits is not None and backbone_out.router_weights is not None:
+            for layer_key, r_logits in backbone_out.router_logits.items():
+                output["router_logits"][layer_key] = self._maybe_offload_router(r_logits)
+            for layer_key, r_weights in backbone_out.router_weights.items():
+                output["router_weights"][layer_key] = self._maybe_offload_router(r_weights)
+
+        if backbone_out.transition_logits is None:
+            raise RuntimeError("The final DSpark stage did not produce Markov transition logits")
+        head_inputs = DeepseekV41DSparkHeadInputs(
+            normalized_hidden_states=backbone_out.normalized_hidden_states.reshape(batch, num_blocks, block_size, -1),
+            transition_logits=backbone_out.transition_logits.reshape(batch, num_blocks, block_size, -1),
+            confidence_pred=backbone_out.confidence_pred.reshape(batch, num_blocks, block_size)
+            if backbone_out.confidence_pred is not None
+            else None,
+            aligned_target_hidden_states=aligned_target_hidden,
+        )
+        dspark_loss, (_, dspark_extra) = self.lm_head(head_inputs, dspark_loss_ctx)  # type: ignore[arg-type]
+        return cast(torch.Tensor, dspark_loss), cast(ModelForwardExtraLogInfo, dspark_extra)
+
+    @override
+    def _forward(
+        self,
+        seq_ctx: SequenceContext,
+        loss_ctx: MoELossContextDict | None,
+        return_router_logits: bool = False,
+    ) -> MoEModelOutputs:
+        dspark_ctx = (
+            cast("DeepseekV41DSparkLossContext | None", loss_ctx.get("dspark")) if loss_ctx is not None else None
+        )
+        run_dspark = self._dspark_training_enabled and dspark_ctx is not None
+        if not run_dspark and not self.config.freeze_backbone:
+            return super()._forward(seq_ctx, loss_ctx, return_router_logits=return_router_logits)
+
+        input_ids = seq_ctx.input_ids
+        position_ids = seq_ctx.position_ids
+        assert position_ids is not None
+
+        backbone_trainable = any(
+            p.requires_grad for m in (self.embed_tokens, self.layers, self.norm, self.lm_head) for p in m.parameters()
+        )
+        if not backbone_trainable and seq_ctx.inputs_embeds is not None and seq_ctx.inputs_embeds.requires_grad:
+            backbone_trainable = True
+        backbone_grad_ctx = contextlib.nullcontext() if backbone_trainable else torch.no_grad()
+
+        output: dict = {"_capture_dspark_target": run_dspark}
+        if self.config.return_hidden_states:
+            output["hidden_states"] = []
+        keep_router = self.config.return_router_results or return_router_logits
+        if keep_router:
+            output["router_logits"] = {}
+            output["router_weights"] = {}
+        else:
+            output["router_logits"] = None
+            output["router_weights"] = None
+
+        self._mark_dynamic(seq_ctx)
+        balancing_ctx, z_ctx = self._extract_aux_loss_ctx(loss_ctx)
+        balancing_ctx = cast(BalancingLossContext | None, balancing_ctx)
+        z_ctx = cast(ZLossContext | None, z_ctx)
+        nonpad_indices = torch.nonzero(seq_ctx.mask, as_tuple=True)[1]
+        non_pad_token = nonpad_indices.numel()
+        num_tokens_global, z_world_size = self._z_loss_dist_token_count(z_ctx, non_pad_token, seq_ctx.mask.device)
+
+        with backbone_grad_ctx:
+            # The VL model keeps the IDs for Engram, but supplies the actual image features here.
+            if seq_ctx.inputs_embeds is not None:
+                hidden_states = seq_ctx.inputs_embeds.clone()
+            else:
+                assert input_ids is not None
+                hidden_states = self.embed_tokens(input_ids)
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
+            hidden_states = self._decoder_stack(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                seq_ctx=seq_ctx,
+                output=output,
+                keep_router=keep_router,
+                balancing_ctx=balancing_ctx,
+                z_ctx=z_ctx,
+                nonpad_indices=nonpad_indices,
+                non_pad_token=non_pad_token,
+                num_tokens_global=num_tokens_global,
+                z_world_size=z_world_size,
+            )
+            hidden_states = self.norm(hidden_states)
+            lm_loss_ctx = loss_ctx["lm"] if loss_ctx is not None else None
+            loss, (logits, extra_info) = self.lm_head(hidden_states, lm_loss_ctx)  # type: ignore
+
+        output.pop("_capture_dspark_target", None)
+        dspark_target = output.pop("_dspark_target_hidden_states", None)
+        output["loss"] = loss
+        output["logits"] = logits
+        output["extra_info"] = extra_info
+
+        if run_dspark:
+            assert dspark_ctx is not None and dspark_target is not None and self.config.dspark is not None
+            dspark_loss, dspark_extra_info = self._forward_dspark_training(
+                target_hidden_states=dspark_target,
+                target_last_hidden_states=hidden_states,
+                dspark_loss_ctx=dspark_ctx,
+                sp_mesh=seq_ctx.sequence_parallel_mesh,
+                keep_router=keep_router,
+                output=output,
+            )
+            output["mtp_loss"] = dspark_loss * self.config.dspark.loss_scaling_factor
+            if output["extra_info"] is None:
+                output["extra_info"] = dspark_extra_info
+            elif isinstance(output["extra_info"], dict):
+                output["extra_info"].update(dspark_extra_info)
+
+        split_aux_output = self.aux_loss.finalize(
+            balancing_ctx=balancing_ctx,
+            z_ctx=z_ctx,
+            non_pad_token=non_pad_token,
+        )
+        balancing_loss, z_loss, tokens_per_expert_global = split_aux_output
+        if balancing_loss is not None:
+            output["balancing_loss"] = balancing_loss
+        if z_loss is not None:
+            output["z_loss"] = z_loss
+        output["tokens_per_expert_global"] = tokens_per_expert_global
+
+        if keep_router:
+            for layer_name, router_logits in output["router_logits"].items():
+                output["router_logits"][layer_name] = router_logits.detach().unsqueeze(0)
+
+        return MoEModelOutputs(**output)
 
     def _engram_tables(self) -> list[EngramTable]:
         """The Engram tables of the built layers."""
@@ -521,6 +1073,45 @@ class DeepseekV41(MoE):
         # Marked once every table is split: a call that fails halfway is repeated, and splits what is left.
         self.engram_tables_split = True
 
+    def _shard_dspark_stages(
+        self,
+        mesh: DeviceMesh,
+        offload_policy: CPUOffloadPolicy | None,
+    ) -> None:
+        assert self.mtp is not None and self.fsdp_config is not None
+        preserve_rng = self.fsdp_config.checkpoint_preserve_rng_state
+        for mtp_idx, stage in enumerate(self.mtp):
+            if self._should_recompute(None, mtp_idx=mtp_idx):
+                stage = apply_activation_checkpointing(stage, preserve_rng_state=preserve_rng)
+                self.mtp[mtp_idx] = stage
+            stage_reshard = mtp_idx != len(self.mtp) - 1 and self.fsdp_config.reshard_after_forward
+            super()._fully_shard(
+                mesh=mesh,
+                reshard_after_forward=stage_reshard,
+                offload_policy=offload_policy,
+                module=stage,
+            )
+        for prev_stage, next_stage in zip(list(self.mtp)[:-1], list(self.mtp)[1:]):
+            prev_stage.set_modules_to_forward_prefetch([next_stage])  # type: ignore[attr-defined]
+
+    @override
+    def _should_recompute(self, layer_idx: int | None, mtp_idx: int | None) -> bool:
+        if self.config.dspark is None:
+            return super()._should_recompute(layer_idx, mtp_idx)
+        num_layers = self.config.num_hidden_layers
+        mtp_layers = self.config.dspark.num_layers
+        recompute_ratio = self.fsdp_config.recompute_ratio if self.fsdp_config is not None else 0.0
+        total_layers = num_layers + mtp_layers
+        num_recompute_layers = int(total_layers * recompute_ratio)
+        if layer_idx is not None:
+            global_idx = layer_idx
+        else:
+            assert mtp_idx is not None, "Either layer_idx or mtp_idx must be provided"
+            global_idx = num_layers + mtp_idx
+        if global_idx == total_layers - 1:
+            return False
+        return global_idx < num_recompute_layers
+
     @override
     def _fully_shard(
         self,
@@ -535,6 +1126,8 @@ class DeepseekV41(MoE):
             )
         # The tables have to be split before the first `fully_shard` call reads the layers.
         self._shard_engram_tables()
+        if module is None and self.mtp is not None:
+            self._shard_dspark_stages(mesh, offload_policy)
         super()._fully_shard(mesh, reshard_after_forward, offload_policy, module)
 
     @override
@@ -554,17 +1147,7 @@ class DeepseekV41(MoE):
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
-    def _model_hf_keys(self, key: str) -> list[str]:
-        if key == "embed_tokens.weight":
-            return ["embed.weight"]
-        if key == "norm.weight":
-            return ["norm.weight"]
-        if key == "lm_head.weight":
-            return ["head.weight"]
-        match = re.fullmatch(r"layers\.(\d+)\.(.+)", key)
-        if match is None:
-            raise ValueError(f"Unexpected DeepSeek-V4.1 key: {key}")
-        layer_idx, tail = match.group(1), match.group(2)
+    def _block_hf_keys(self, prefix: str, tail: str, n_routed_experts: int, *, allow_engram: bool) -> list[str]:
         if tail == "input_layernorm.weight":
             tail = "attn_norm.weight"
         elif tail == "post_attention_layernorm.weight":
@@ -585,10 +1168,8 @@ class DeepseekV41(MoE):
                 tail = tail.replace(f".{xtuner_name}.", f".{released_name}.")
         elif tail.startswith("experts."):
             tail = "ffn." + tail
-        elif not tail.startswith(("hc_", "engram.")):
-            raise ValueError(f"Unexpected DeepSeek-V4.1 layer key: {key}")
-        prefix = f"layers.{layer_idx}."
-        n_routed_experts = self.config.n_routed_experts
+        elif not (tail.startswith("hc_") or (allow_engram and tail.startswith("engram."))):
+            raise ValueError(f"Unexpected DeepSeek-V4.1 block key: {prefix}{tail}")
         if tail == "ffn.experts.fused_w1w3.weight":
             return [
                 f"{prefix}ffn.experts.{expert}.w{projection}.weight"
@@ -598,6 +1179,47 @@ class DeepseekV41(MoE):
         if tail == "ffn.experts.fused_w2.weight":
             return [f"{prefix}ffn.experts.{expert}.w2.weight" for expert in range(n_routed_experts)]
         return [prefix + tail]
+
+    def _model_hf_keys(self, key: str) -> list[str]:
+        if key == "embed_tokens.weight":
+            return ["embed.weight"]
+        if key == "norm.weight":
+            return ["norm.weight"]
+        if key == "lm_head.weight":
+            return ["head.weight"]
+        mtp_match = re.fullmatch(r"mtp\.(\d+)\.(.+)", key)
+        if mtp_match is not None:
+            if self.config.dspark is None:
+                raise ValueError(f"Unexpected DSpark key while config.dspark is None: {key}")
+            stage_idx, tail = int(mtp_match.group(1)), mtp_match.group(2)
+            prefix = f"mtp.{stage_idx}."
+            if stage_idx == 0 and tail in ("main_proj.weight", "main_norm.weight"):
+                return [prefix + tail]
+            if stage_idx == self.config.dspark.num_layers - 1 and tail in (
+                "norm.weight",
+                "markov_head.embed.weight",
+                "markov_head.head.weight",
+                "confidence_head.proj.weight",
+            ):
+                return [prefix + tail]
+            return self._block_hf_keys(prefix, tail, self.config.dspark.n_routed_experts, allow_engram=False)
+        match = re.fullmatch(r"layers\.(\d+)\.(.+)", key)
+        if match is None:
+            raise ValueError(f"Unexpected DeepSeek-V4.1 key: {key}")
+        layer_idx, tail = match.group(1), match.group(2)
+        return self._block_hf_keys(f"layers.{layer_idx}.", tail, self.config.n_routed_experts, allow_engram=True)
+
+    def _is_unbuilt_checkpoint_key(self, key: str) -> bool:
+        if _UNBUILT_CHECKPOINT_KEY.match(key) or (
+            not self.config.vision_enabled and _UNBUILT_IMAGE_BIAS_KEY.match(key)
+        ):
+            return True
+        if not key.startswith("mtp."):
+            return False
+        if self.mtp is None:
+            return True
+        mtp_match = re.match(r"^mtp\.(\d+)\.", key)
+        return mtp_match is not None and int(mtp_match.group(1)) >= len(self.mtp)
 
     @override
     def from_hf(
@@ -673,7 +1295,7 @@ class DeepseekV41(MoE):
 
         The scale of a weight the release stores quantized is read together with that weight, so it is
         not a key of any load spec; a scale next to any other weight is nobody's and fails the load.
-        The vision tower, the aligner, the image tokens and the draft module have no counterpart
+        The vision tower, the aligner, the image tokens and unused draft stages have no counterpart
         in the text backbone, nor has the image-token router bias when ``vision_enabled`` is off.
 
         Args:
@@ -690,11 +1312,7 @@ class DeepseekV41(MoE):
             for key in expected
             if _QUANTIZED_WEIGHT.match(key) and key.removesuffix(".weight") + ".scale" in checkpoint_loader.weight_map
         }
-        tolerated = {
-            key
-            for key in checkpoint_loader.weight_map
-            if _UNBUILT_CHECKPOINT_KEY.match(key) or _UNBUILT_IMAGE_BIAS_KEY.match(key)
-        } | scales
+        tolerated = {key for key in checkpoint_loader.weight_map if self._is_unbuilt_checkpoint_key(key)} | scales
         return HeadLoadPlan(head_load.allowed_missing, head_load.allowed_extra | tolerated)
 
     @override
@@ -775,7 +1393,9 @@ class DeepseekV41Config(MoEConfig):
         router (NoAuxRouterConfig): ``sqrtsoftplus`` router whose correction bias stays frozen. The
             release routes without groups (``n_group=topk_group=1``); ``build`` refuses the rest.
         balancing_loss_cfg (BalancingLossConfig | None): The model is auxiliary-loss free.
-        mtp_config (MTPConfig | None): Always ``None``; DSpark replaces MTP and is out of scope.
+        mtp_config (MTPConfig | None): Leave the generic sequential drafter disabled.
+        dspark (DeepseekV41MTPConfig | None): Optional native parallel draft stages.
+        freeze_backbone (bool): Freeze the text target, including its embeddings and language head.
             ``build`` refuses any other value.
         hc (SinglePassHCConfig): Single-pass mHC residual streams.
         engram (EngramConfig | None): Engram conditional memory; ``None`` disables it.
@@ -787,6 +1407,10 @@ class DeepseekV41Config(MoEConfig):
             ``hc.projection_block_size`` is the same for the mHC coefficients. Zero keeps the native
             row count. A positive size runs the projection in GEMMs of that many rows, so its forward
             does not depend on the stretch of the row a GPU holds under sequence parallelism.
+        reference_numerics (bool): Use full packed-row projection geometry, compact sparse slots,
+            explicit FP32 reductions and CUDA-compiled shared and routed SwiGLU in the backbone
+            and DSpark stages to diagnose BF16 differences.
+            Costs extra memory and compute. The default keeps the normal training kernels.
         vision_enabled (bool): The backbone reads images: every router also carries the bias of the
             image tokens (``layers.*.ffn.gate.bias_vl`` of the checkpoint), and the tokens inside
             image spans take no part in Engram. What the vision side made of the images reaches the
@@ -826,10 +1450,13 @@ class DeepseekV41Config(MoEConfig):
     )
     balancing_loss_cfg: BalancingLossConfig | None = None
     mtp_config: MTPConfig | None = None
+    dspark: DeepseekV41MTPConfig | None = None
+    freeze_backbone: bool = False
     hc: SinglePassHCConfig = SinglePassHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=20)
     engram: EngramConfig | None = EngramConfig(**FLASH_ENGRAM)
     freeze_engram_tables: bool = False
     router_projection_block_size: int = Field(default=0, ge=0)
+    reference_numerics: bool = False
     initializer_range: float = 0.02
     vision_enabled: bool = False
 
@@ -845,7 +1472,7 @@ class DeepseekV41Config(MoEConfig):
         The configuration is checked before anything is built: the schedules must cover every
         backbone layer, Engram needs a tokenizer source, per-layer hidden states are not returned,
         and what has not been validated for this model is refused rather than run another way
-        (``torch.compile``, FP8, an MTP block, dense layers, grouped routing).
+        (``torch.compile``, FP8, a sequential MTP block, dense layers, grouped routing).
 
         Returns:
             DeepseekV41: The text backbone.
@@ -866,7 +1493,23 @@ class DeepseekV41Config(MoEConfig):
         if self.float8_cfg is not None and self.float8_cfg.enable_float8:
             raise NotImplementedError("FP8 training is not validated for DeepSeek-V4.1; set float8_cfg=None.")
         if self.mtp_config is not None:
-            raise NotImplementedError("DeepSeek-V4.1 has no MTP block in XTuner; set mtp_config=None.")
+            raise NotImplementedError(
+                "DeepSeek-V4.1 uses native DSpark (`dspark=DeepseekV41MTPConfig(...)`) instead of "
+                "sequential `mtp_config`; set mtp_config=None."
+            )
+        if self.dspark is not None:
+            if self.head_config.type == "value_head":
+                raise ValueError(
+                    "head_config.type='value_head' does not support DeepSeek-V4.1 DSpark; set dspark=None"
+                )
+            self.dspark.validate_for_backbone(
+                num_hidden_layers=self.num_hidden_layers,
+                compress_ratios=attention.compress_ratios,
+                kv_source_layer_ids=attention.kv_source_layer_ids,
+                index_source_layer_ids=attention.index_source_layer_ids,
+                ep_size=self.ep_size if self.ep_size is not None else 1,
+                vocab_size=self.vocab_size,
+            )
         if self.first_k_dense_replace:
             raise NotImplementedError("Every layer of DeepSeek-V4.1 is sparse; first_k_dense_replace must be 0.")
         if self.router.n_group != 1 or self.router.topk_group != 1:
@@ -893,7 +1536,7 @@ class DeepseekV41Config(MoEConfig):
         return DeepseekV41(self)
 
     @classmethod
-    def from_hf(cls, hf_path: str | Path) -> Self:
+    def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
         """Read the released ``config.json``.
 
         The checkpoint's ``model_type`` is unknown to the pinned transformers, so the file is
@@ -901,6 +1544,8 @@ class DeepseekV41Config(MoEConfig):
 
         Args:
             hf_path (str | Path): Model directory.
+            enable_mtp (bool): Populate ``dspark`` from ``config.json`` when ``True``. Defaults to
+                ``False`` so backbone-only crops without ``mtp.*`` shards load unchanged.
 
         Returns:
             Self: The configuration of the checkpoint. A checkpoint that is not a DeepSeek-V4.1
@@ -986,6 +1631,7 @@ class DeepseekV41Config(MoEConfig):
                 hc_sinkhorn_iters=text["hc_sinkhorn_iters"],
             ),
             engram=engram,
+            dspark=DeepseekV41MTPConfig.from_hf(hf_path) if enable_mtp else None,
             initializer_range=text["initializer_range"],
         )
 
@@ -994,3 +1640,13 @@ class DeepseekV41Config(MoEConfig):
         """Start from the source config and align it with the exported
         weights."""
         return None
+
+
+__all__ = [
+    "DeepseekV41",
+    "DeepseekV41Config",
+    "DeepseekV41MTPConfig",
+    "DeepseekV41DSparkConfig",
+    "FLASH_ATTENTION",
+    "FLASH_ENGRAM",
+]

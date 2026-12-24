@@ -9,6 +9,7 @@ from typing_extensions import override
 from xtuner.v1.ops import permute, unpermute
 from xtuner.v1.ops.comm.all_to_all import all_to_all_single_autograd
 from xtuner.v1.ops.moe.cuda.permute_unpermute import (
+    cuda_token_permute_torch,
     permuted_rows_of,
     routing_weights_by_row,
     token_unpermute_sum_fp32,
@@ -307,6 +308,15 @@ def get_backward_hook(backward_finished_event: torch.cuda.Event, name: str | Non
     return _backward_hook
 
 
+def _mean_replicas(value: torch.Tensor, replicas: int) -> torch.Tensor:
+    """Average identical blocks, preserving the gradient of every source."""
+    blocks = value.unflatten(0, (replicas, value.shape[0] // replicas))
+    if not torch.equal(blocks, blocks[:1].expand_as(blocks)):
+        raise ValueError("Expected identical inputs from the replicated EP sources")
+    dtype = torch.float64 if value.dtype == torch.float32 else torch.float32
+    return blocks.mean(0, dtype=dtype).to(value.dtype)
+
+
 class TorchAll2AllDispatcher(
     GenericDispatcher[
         TorchAll2AllPreDispatchResult,
@@ -317,6 +327,8 @@ class TorchAll2AllDispatcher(
         TorchAll2AllPostCombineResult,
     ]
 ):
+    # DSpark can route a complete replicated draft on every SP rank when SP and EP coincide.
+    replicated_inputs: bool = False
     _comm_stream = None
     _tp_row_count_stream: torch.cuda.Stream | None = None
     _process_group: dist.ProcessGroup
@@ -383,7 +395,12 @@ class TorchAll2AllDispatcher(
     ) -> TorchAll2AllPreDispatchResult:
         if async_op and self._router_weight_in_activation:
             raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
-        permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
+        if self.sum_in_expert_order and self._router_weight_in_activation and hidden_states.requires_grad:
+            permuted_hidden_states, row_ids_map = cuda_token_permute_torch(
+                hidden_states, topk_ids.to(torch.int32), expert_ordered_backward=True
+            )
+        else:
+            permuted_hidden_states, row_ids_map = permute(hidden_states, topk_ids.to(torch.int32))
 
         if async_op:
             forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -544,14 +561,30 @@ class TorchAll2AllDispatcher(
             self.wait_comm_stream(dispatched["forward_finished_event"])
 
         tokens_per_expert_group = dispatched["tokens_per_expert_group"]
+        received = dispatched["hidden_states"]
+        received_weights = dispatched["router_weights"]
+        if self.replicated_inputs:
+            if self._expert_tp is not None or async_op or decoding or received_weights is None:
+                raise ValueError(
+                    "Replicated routing requires synchronous training with router weights and no expert TP"
+                )
+            replicas = self._process_group.size()
+            # 先核对每个专家收到的行数，只有各来源的输入和路由权重逐一相同时才能合并。
+            if not torch.equal(
+                tokens_per_expert_group, tokens_per_expert_group[:1].expand_as(tokens_per_expert_group)
+            ):
+                raise ValueError("Mismatched per-expert counts from the replicated EP sources")
+            received = _mean_replicas(received, replicas)
+            received_weights = _mean_replicas(received_weights, replicas)
+            tokens_per_expert_group = tokens_per_expert_group[:1]
         token_counts = tokens_per_expert_group.ravel().to(torch.long)
         if self._expert_tp is not None:
             local_expert_ids = self._expert_ids_per_ep_rank.repeat(self._expert_tp.size)
             output_size = dispatched["hidden_states"].shape[0]
             tokens_per_expert = tokens_per_expert_group.sum(dim=(0, 1))
         else:
-            local_expert_ids = self._expert_ids_per_ep_rank
-            output_size = sum(dispatched["output_splits"])
+            local_expert_ids = self._expert_ids_per_ep_rank[: token_counts.numel()]
+            output_size = received.shape[0]
             tokens_per_expert = tokens_per_expert_group.sum(dim=0)
 
         global_input_tokens_local_experts_indices = torch.repeat_interleave(
@@ -562,7 +595,7 @@ class TorchAll2AllDispatcher(
 
         # The dispatch result is already permuted, so we can return it directly.
         global_input_tokens, row_ids_map = permute(
-            dispatched["hidden_states"],
+            received,
             global_input_tokens_local_experts_indices.to(torch.int32),
         )
 
@@ -582,7 +615,6 @@ class TorchAll2AllDispatcher(
             raise NotImplementedError
         else:
             router_weights = None
-            received_weights = dispatched["router_weights"]
             if received_weights is not None:
                 # Permuted once more for the grouped GEMM, by local expert and in a stable order: the
                 # weights follow that order too (see ``dispatch_preprocess``).
@@ -610,6 +642,10 @@ class TorchAll2AllDispatcher(
             hidden_states,
             post_dispatched["row_ids_map"],
         )
+        if self.replicated_inputs:
+            # 恢复原通信布局，反向传播先在高精度累加来自所有副本的梯度。
+            dtype = torch.float64 if hidden_states.dtype == torch.float32 else torch.float32
+            hidden_states = hidden_states.to(dtype).repeat(self._process_group.size(), 1).to(hidden_states.dtype)
 
         if async_op:
             backward_previous_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -753,7 +789,10 @@ class TorchAll2AllDispatcher(
             row_of_slot = pre_dispatched["row_of_slot"]
             assert row_of_slot is not None  # set by dispatch_preprocess in this mode
             return token_unpermute_sum_fp32(
-                combined["hidden_states"], row_of_slot, dispatched["topk_weights"].shape[1]
+                combined["hidden_states"],
+                row_of_slot,
+                dispatched["topk_weights"].shape[1],
+                expert_order=self.sum_in_expert_order,
             )
         return unpermute(
             combined["hidden_states"],

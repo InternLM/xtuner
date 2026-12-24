@@ -14,9 +14,8 @@ alone; the vision side, images in the backbone, is §9.
 
 ## 1. What the model is
 
-Sections 1 to 8 are about the text backbone. The vision tower and the aligner
-are §9; the DSpark draft layers and the MTP module of the released checkpoint
-are out of scope.
+Sections 1 to 8 describe the text backbone and the optional DSpark drafter
+(§3.14). Section 9 covers the vision tower and the aligner.
 
 - 40 layers: 20 causal-encoder layers followed by 20 decoder layers, hidden 5120.
 - Attention (CSA²): 64 heads of width 512, one shared 512-wide K/V per token,
@@ -124,8 +123,8 @@ and maps the results back after the last one, as the reference does.
 whose span would leave the next one off a boundary. The alignment is the least
 common multiple of the compression ratios. The inserted padding belongs to no
 document: it is never a key nor a query, Engram does not look across it, and
-it carries no supervision. The padding at the tail of the caller's row is left
-out of the aligned row.
+it carries no supervision. The caller's padded width sets a lower bound.
+The last document also ends on a compression boundary.
 
 The stack runs on the aligned row from the first layer to the last. Only the
 final hidden states and the kept router outputs go back to the caller's order,
@@ -187,11 +186,9 @@ anything else, so this equals the tokenization of the whole conversation; the
 tests assert it on the released tokenizer. A tokenizer that lacks one of the
 special tokens is rejected before any token is produced.
 
-Thinking mode and tool calls have their own markup, which this template does
-not render: they are rejected, also as fields of a message (`thinking`,
-`reasoning_content`, `tool_calls`), rather than dropped silently. So is every
-role but system, user and assistant. The text-only entry takes no images; the
-vision-language one renders them (§9.1).
+Use the structured DeepSeek-V4.1 data renderer for thinking and DSML tool
+calls. The original plain-chat renderer rejects these fields. Image blocks
+go through the vision-language entry (§9.1).
 
 Registered as `deepseek-v4.1` in four places: the messages module, its package
 `__init__`, `CHAT_TEMPLATE_MAP`, and the dispatch of
@@ -379,15 +376,12 @@ shards of equal length (padding the row to a multiple when needed), keeps the
 document lengths in global coordinates and leaves the rest to the model. The
 model keeps the split as it is and does not touch the trainer.
 
-Under sequence parallelism the padding of the caller's row stays in the aligned
-row (§3.6) as invalid tokens, so that a rank whose shard holds nothing else still
-has a stretch to run on. Every rank derives the maps
-of the whole aligned row from the document lengths; it keeps the tokens whose
-caller position falls in its own shard, plus the padding inserted inside them.
-The stretches differ in length by that padding, so the ranks agree on the
-longest one with one all-gather (the padding counts are summed on the way) and
-pad to it before a gather; a row index
-compacts the gathered shards into the aligned row. The backward of a gather is
+Every rank sums the padding counts across the group to find the number of
+real tokens. It derives the same alignment map from the global document
+lengths and keeps its own real tokens. Ranks that hold only padding each
+receive a nonempty part of the invalid tail. Each rank pads its stretch to
+the longest stretch before a gather. A row index compacts the gathered
+shards into the aligned row. The backward of a gather is
 the reduce-scatter of the gradients, so a rank gets back what every rank's work
 contributed to the tokens of its own stretch.
 
@@ -422,6 +416,60 @@ settled on measurement, in two revisions that §5.9 records: the loss within
 over the ranks within 1e-2 relative; a gradient tensor of norm 1e-3 or more
 within 2e-2 of its norm with a cosine above 0.9999, a smaller one within 5e-5.
 The results are in §5.9.
+
+### 3.14 DSpark training
+
+A **4+3** crop keeps four backbone layers and all three released DSpark
+stages. The first stage reads the selected backbone features. Its projection
+expects three features, so the crop below maps them to zero-based layers
+1, 2 and 3. This changes depth and feature selection while preserving the
+released tensor widths and quantization scales. Use a new output directory.
+
+```bash
+python xtuner/tools/model_converters/make_deepseek_v41_crop.py \
+    --source "$RELEASE" --save "$CROP" --layers 4 --vision \
+    --mtp-target-layers 1 2 3 --mode symlink
+```
+
+Keep the source mounted when using symlinks. Use `--mode copy` to materialize
+the selected tensors. Omit `--mtp-target-layers` for a backbone-only crop.
+The model config enables the draft only on `from_hf(..., enable_mtp=True)`.
+
+**Alignment.** Set `REFERENCE_NUMERICS=1` for the reference projection and
+reduction order. Use the same weights, packed rows, labels and document
+boundaries on both sides. Keep `MTP_ANCHOR_MODE=fixed` and the same
+`MTP_ANCHOR_SEED` for a replay. Compare the captured target features, logits,
+loss terms and gradients before inspecting an optimizer update. The switch
+selects arithmetic inside XTuner. A comparison also needs an independent
+reference run. The CPU tests in `tests/model/test_deepseek_v41_mtp.py` cover
+single and packed inputs against AutoModel.
+
+**SFT.** The two tiny launchers default to training only the drafter, with
+the backbone, vision tower and projector frozen. Both use eight GPUs per node,
+SP8, EP8 and eight packed rows per update. Set the input paths before launch.
+
+```bash
+export DEEPSEEK_V41_MODEL_PATH="$CROP"
+ALPACA_PATH="$TEXT_JSONL" bash examples/v1/scripts/sft_deepseek_v41_tiny.sh
+VL_DATA_PATH="$VL_JSONL" VL_MEDIA_ROOT="$IMAGES" bash examples/v1/scripts/sft_deepseek_v41_vl_tiny.sh
+```
+
+The Python configs default to `ENABLE_MTP=0`. For joint training, set
+`ENABLE_MTP=1 FREEZE_BACKBONE=0`. With `ENABLE_MTP=0`, use
+`FREEZE_BACKBONE=0`. The tiny launchers set `SWAP_OPTIMIZER=1` to keep
+optimizer states on the host. The working set for an update is staged in
+chunks for large AdamW tensors and complete local experts.
+
+- `MTP_NUM_ANCHORS` caps the anchors in a packed row. Training uses
+  `MTP_ANCHOR_MODE=dynamic`, which derives a seed from the global row index.
+  The same row in a replay uses a fixed seed by default in reference mode.
+- `MTP_TOKENS_PER_ANCHOR=1024` sets a budget based on eligible supervised
+  positions. Documents receive one anchor each when the cap permits.
+  `MTP_PRIORITIZE_SPANS=1` spreads the remaining anchors across separate
+  supervised spans inside the budget. Unused slots are masked.
+- With length-bucket packing, `PACK_LENGTH_BUCKETS=16384,32768` selects
+  one pack width per global batch. Image budgets require the corresponding
+  VL tokenizer support. The scripts reject explicit unsupported settings.
 
 ## 4. Deferred — decisions
 
