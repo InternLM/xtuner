@@ -5,9 +5,25 @@
 
 ## 双源合流
 
-- **Online Rollout Teacher**：rollout 阶段把 `teacher_targets` 写入 `RolloutState`；`DistillationTrainerAdapter` 在构造 `TrainBatch` 时投影为紧凑的 `teacher_logprobs` / `target_token_ids`。
-- **Train Teacher**：`ActorWorker` 的 Stage 3 调用 `TrainTeacherManager.compute_teacher_outputs_for_batch()`，按 Teacher 重组样本、LPT 分块前向并 scatter 回原始 pack 的 loss context。
-- **职责分界**：`TrainTeacherManager` 只负责样本分组、分块、跨 rank 防死锁与输出 scatter；模型构建、驻留、预取与 FP8 scale 缓存全部交给 `ModelResidencyPool`。
+- **Online Rollout Teacher**：rollout 阶段把 `teacher_targets` 写入 `RolloutState`；`DistillationTrainerAdapter` 在构造 `TrainBatch` 时投影为 `teacher_logprobs` / `target_token_ids` 字段 dict，与 `teacher_indices` 路由一起交给 `TrainBatch`。
+- **Train Teacher**：`ActorWorker` 的 Stage 3 调用 `TrainTeacherManager.collect_targets(batch, sp_mesh=..., device=...)`，按 Teacher 分组、LPT 分块前向，并经 `TrainBatch.set_teacher_targets()` 写回**同一个** `TrainSample.teacher_targets` 槽位（紧凑 `CompactTeacherTargets`）。
+- **职责分界**：`TrainTeacherManager` 只负责样本分组、分块、跨 rank 防死锁与紧凑写回；模型构建、驻留、预取与 FP8 scale 缓存全部交给 `ModelResidencyPool`。
+- **ActorSnapshot 不存 Teacher 张量**：Stage 4 对 Teacher 来源完全无感知，统一从 `TrainBatch` 展开 `teacher_logprobs` / `target_token_ids`。
+
+## `collect_targets` 契约
+
+1. 每条样本在 `TrainBatch` 构造期由 `DistillationTrainerAdapter` 产出标量 `teacher_index`（`O(N)` 路由，不再扫描 `torch.unique(teacher_indices)`）。
+2. 每个 Teacher 的样本按 `pack_max_length` 做 LPT 分块，经 `batch.iter_packs(chunks, spec, pad_to=[...])` 逐 chunk 物化；每个 chunk 只驻留一份已解析视觉张量。
+3. Teacher `spec` 由 `PackSpec.from_model_cfg(entry.model_cfg, need_routed_experts=False, position_layout=..., sp_mesh=..., device=...)` 推导；纯文本 Teacher 消费 3D-MRoPE VLM Student batch 时自动得到 `need_visual=False, position_layout="2d"` 与 `(1, T)` 位置。
+4. 分块长度统一由 `_resolve_teacher_pack_length` 解析：真实 chunk 只 pad 到自身 token 数（`min(max(real_len, sp_size*min_local_len), pack_max_length)`）；`dispatcher="agrs"` 与开启 Float8（Tensor-wise / Tile-wise / Compose）的 Teacher 回退固定 `pack_max_length`，避免 AGRS 变长 all_to_all 死锁与 FP8 的 cuBLASLt 16 对齐 / Triton 重编译；SP 下先按 `ceil(pack_max_length/sp_size) >= min_sp_local_length` 预检 KDA FLA 下界。
+5. Teacher 输出只经 `pack.seq_ctx.gather_sequence()` 回到全局布局（自动裁掉 SP padding），再按样本行 `batch.set_teacher_targets()` 写回。
+6. 先跨 `WORLD` 执行 `all_reduce(MAX)` 得到 `global_chunks`；0 命中 rank 仍激活 Teacher 并跑匹配 `spec.position_layout` 的缩小 dummy pack（`_MIN_DUMMY_LENGTH=128`，SP 下按 `_DUMMY_TOKENS_PER_SP_RANK=8` 缩放），直到全局 chunk 数对齐。
+
+## CPU 内存护栏
+
+- `CompactTeacherTargets` 只保留 `shifted_labels != -100` 的监督位，`token_ids` 统一 `torch.int32`；`MAX_CACHED_TEACHER_TOP_K = 256` 是硬上限。
+- full-vocab dense logits（单 256K pack 可达 121 GiB）严禁经 `gather_sequence` 写回 CPU；超宽目标在 `set_teacher_targets()` 处直接 `ValueError`。
+- 单个 pack 的稠密目标只在 `iter_packs` 物化期间存在，pack 结束立即释放。
 
 ## ModelResidencyPool
 
@@ -43,9 +59,12 @@ flowchart TD
 - **进程组复用**：所有 FSDP/EP/SP 通信组由 `xtuner/v1/utils/dist_utils.py::get_device_mesh()` 按拓扑进程级缓存复用，`ModelResidencyPool` 严禁对缓存通信组调用 `dist.destroy_process_group()`——PyTorch `DTensor` 的 `ShardingPropagator` LRU 仍持有它们，销毁后下一次重建 disk Teacher 会直接崩溃。
 - **FP8 scale 缓存**：Teacher 冻结，首次 onload 把 `_precomputed_scale` 快照到 CPU；后续 onload 优先 reattach，仅 shape 或数量不匹配时才重算 amax。
 - **单样本单 Teacher**：当前 `DistillationConfig` 保证每个样本至多路由到 1 位 Teacher。
+- **跨 rank 零命中防死锁**：`global_chunks > 0` 的 Teacher 必须在 0 命中 rank 上激活并跑 dummy pack；禁止以 `local_chunks == []` 为由跳过模型激活或预取。
+- **Teacher spec 由 model_cfg 推导**：禁止在 manager 内手写 `sp_split` / `sp_gather` / `resolve_mm_inputs`，也禁止回退 `output_buffers` 或把 Teacher 目标塞回 `ActorSnapshot`。
 
 ## 测试规范
 
 - `ModelResidencyPool` 通过构造参数 `model_factory` / `prefetch_fn` 注入替身，验证 `with_model` 生命周期、GC 时机、预取命中与异常清理。
 - **禁止新增 `TrainTeacherManager.__new__` 单测**：它会绕过构造器，掩盖池的真实生命周期；生命周期行为在 `ModelResidencyPool` 层用公开 API 验证。
-- 验证入口：`pytest tests/rl/test_on_policy_distillation.py tests/rl/test_train_teacher_context.py`。
+- `collect_targets` 行为测试使用真实 `TrainBatch` + `get_lpt_pack_infos` 路径，只替换 `build_frozen_model` 与外部 Ray 存储。
+- 验证入口：`pytest tests/rl/test_on_policy_distillation.py tests/rl/test_train_teacher_context.py tests/rl/test_mopd_old_forward_skip.py tests/loss/test_distillation_old_logprobs_optional.py`。

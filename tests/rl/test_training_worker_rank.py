@@ -571,7 +571,7 @@ class TestConfiguredTeacherLossKeys(unittest.TestCase):
             (None, []),
             (topk, ["teacher_logprobs", "target_token_ids"]),
             (sampled, ["teacher_logprobs"]),
-            (with_train_teacher, ["teacher_indices"]),
+            (with_train_teacher, ["teacher_logprobs", "teacher_indices"]),
         ):
             with self.subTest(config=config):
                 worker.config = SimpleNamespace(distillation_config=config)

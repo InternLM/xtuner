@@ -13,11 +13,24 @@ Covered behavior:
     - test_empty_pack_carries_zero_trial_grad_tokens_for_sample_reduction: loss_keys=() 只产 shifted_labels，显式/None 且有 trial_supervised_tokens 才产 trial_grad_tokens
     - test_default_empty_loss_keys_skips_extra_loss_fields_for_critic: 默认 loss_keys=() 不合成 rollout_logprobs/trial_grad_tokens/Teacher 字段
     - test_sp_routed_experts_empty_and_real_pack_contract: SP>1 下真实与空调度 pack 的路由表行数等于本地宽度且无半切分标志
+- TestCompactTeacherTargets
+    - test_from_dense_keeps_only_supervised_positions: 只存监督位且 token id 为 int32
+    - test_set_teacher_targets_materializes_dense_pack_fields: 写回后经 iter_packs 展开为稠密 loss 字段
+    - test_compact_targets_satisfy_require_teacher_targets: 紧凑目标满足 Stage 4 目标校验
+    - test_full_vocab_width_is_rejected: K 超过 MAX_CACHED_TEACHER_TOP_K 时立即报错
+    - test_out_of_int32_token_ids_are_rejected: 超出 int32 的 token id 立即报错
+    - test_shape_mismatch_is_rejected: 与样本长度不一致的目标立即报错并带 sample 上下文
+    - test_zero_supervision_roundtrip: 全 -100 样本存成 0 行并展开为全零
+    - test_non_integer_token_ids_are_rejected: 非整型 id 与 2D 目标立即报错
+    - test_guard_runs_before_cpu_copy: 宽度 / dtype 护栏先于任何 D2H 拷贝
+    - test_stage1_requested_keys_skip_teacher_targets: Stage 1 请求键不展开也不合成 Teacher 目标
+    - test_teacher_fields_only_build_requested_slots: 只请求 tool_protocol / teacher_indices 时不展开紧凑目标
 """
 
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
@@ -33,10 +46,16 @@ from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import ProduceBatchResult, _TaskRunner, take_train_batch
 from xtuner.v1.rl.agent_loop_manager.producer import ProduceProgress
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
+from xtuner.v1.rl.loss import DistillationLossConfig
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
+from xtuner.v1.rl.trainer.train_batch import (
+    MAX_CACHED_TEACHER_TOP_K,
+    CompactTeacherTargets,
+    PackSpec,
+    TrainBatch,
+)
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
 
 
@@ -631,7 +650,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
 
     def test_empty_pack_carries_zero_trial_grad_tokens_for_sample_reduction(self):
         # 行为：sample 归约的 trial_grad_tokens 在真实 pack 与空调度 pack () 上对称生成——
-        # 默认 loss_keys=() 时两者都带（空 pack 全零 int32），显式只请求 shifted_labels 时空 pack 不得合成；
+        # loss_keys=() 默认全字段时两者都带（空 pack 全零 int32），显式只请求 shifted_labels 时两者都不带；
         # 且只有空 pack 的 DP rank 也能构建 GRPO loss 上下文（R2 + P1-1 回归）。
         from xtuner.v1.rl.loss import GRPOLossConfig
 
@@ -782,6 +801,309 @@ class TestPackSpecMaterialization(unittest.TestCase):
         self.assertFalse(hasattr(SequenceContext, "_rollout_routed_experts_sharded"))
         raw = batch.materialize((0,)).full_data["seq_ctx"].rollout_routed_experts
         self.assertIs(raw[0], state.routed_experts)
+
+
+class TestCompactTeacherTargets(unittest.TestCase):
+    """紧凑 Teacher 目标的监督位存储、int32 id、稠密展开与 full-vocab 护栏。"""
+
+    @staticmethod
+    def _batch(*, teacher_loss_keys: tuple[str, ...] = ("teacher_logprobs", "target_token_ids")) -> TrainBatch:
+        state = RolloutState(
+            rollout_id=1,
+            group_id=1,
+            message=[],
+            prompt_ids=[10, 11],
+            response_ids=[20, 21, 22],
+            status=Status.COMPLETED,
+        )
+        state.set_training_fields(input_ids=[10, 11, 20, 21, 22], labels=[-100, -100, 20, 21, 22], logprobs=None)
+        return TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(None),
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+            teacher_loss_keys=list(teacher_loss_keys),
+            distillation_config=SimpleNamespace(  # type: ignore[arg-type]
+                loss_config=DistillationLossConfig(
+                    policy_loss_cfg={"loss_type": "vanilla"},
+                    loss_mode="reverse",
+                    use_policy_gradient=False,
+                    top_k=2,
+                )
+            ),
+        )
+
+    def test_from_dense_keeps_only_supervised_positions(self):
+        # 行为：from_dense 只保留 shifted_labels != -100 的行，token id 降为 int32，
+        # 在 90% 掩码下存储量至少缩小 5 倍；展开回稠密时忽略位补零、id 升为 long。
+        labels = torch.full((1, 100), -100)
+        labels[0, 90:] = torch.arange(10)
+        dense_logprobs = torch.arange(200, dtype=torch.float32).reshape(1, 100, 2)
+        dense_ids = torch.arange(200, dtype=torch.long).reshape(1, 100, 2)
+
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+
+        self.assertEqual(tuple(targets.logprobs.shape), (10, 2))
+        self.assertEqual(targets.token_ids.dtype, torch.int32)
+        # 90% 掩码下只存监督位，logprobs 存储量至少缩小 5 倍。
+        self.assertLessEqual(targets.logprobs.numel() * 5, dense_logprobs.numel())
+        torch.testing.assert_close(targets.logprobs, dense_logprobs[0, 90:])
+        torch.testing.assert_close(targets.token_ids.long(), dense_ids[0, 90:])
+
+        fields = targets.expand_fields(labels)
+        self.assertTrue(fields["teacher_logprobs"][0, :90].eq(0).all())
+        self.assertEqual(fields["target_token_ids"].dtype, torch.long)
+        torch.testing.assert_close(fields["teacher_logprobs"][0, 90:], dense_logprobs[0, 90:])
+
+    def test_set_teacher_targets_materializes_dense_pack_fields(self):
+        # 行为：set_teacher_targets 按样本监督位写回；iter_packs 展开的稠密字段
+        # 在监督位携带 Teacher 输出，prompt 与尾部 padding 位为零。
+        batch = self._batch()
+        dense_logprobs = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2)
+        dense_ids = torch.arange(8, dtype=torch.long).reshape(1, 4, 2)
+
+        batch.set_teacher_targets(0, logprobs=dense_logprobs, token_ids=dense_ids)
+
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(
+                    need_visual=False,
+                    need_routed_experts=False,
+                    loss_keys=("teacher_logprobs", "target_token_ids"),
+                    device="cpu",
+                ),
+            )
+        )
+        teacher_logprobs = cast(torch.Tensor, pack.loss_fields["teacher_logprobs"])
+        target_token_ids = cast(torch.Tensor, pack.loss_fields["target_token_ids"])
+        self.assertEqual(tuple(teacher_logprobs.shape), (1, 8, 2))
+        self.assertTrue(teacher_logprobs[0, 0].eq(0).all())
+        self.assertTrue(teacher_logprobs[0, 4:].eq(0).all())
+        torch.testing.assert_close(teacher_logprobs[0, 1:4], dense_logprobs[0, 1:4])
+        torch.testing.assert_close(target_token_ids[0, 1:4], dense_ids[0, 1:4])
+        self.assertTrue(target_token_ids[0, :1].eq(0).all())
+
+    def test_compact_targets_satisfy_require_teacher_targets(self):
+        # 行为：紧凑目标已写入时 Stage 4 的 require_teacher_targets 校验通过。
+        batch = self._batch()
+        batch.set_teacher_targets(
+            0,
+            logprobs=torch.zeros(1, 4, 2),
+            token_ids=torch.zeros(1, 4, 2, dtype=torch.long),
+        )
+
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(
+                    need_visual=False,
+                    need_routed_experts=False,
+                    loss_keys=("teacher_logprobs", "target_token_ids"),
+                    require_teacher_targets=True,
+                    device="cpu",
+                ),
+            )
+        )
+
+        self.assertIsNotNone(pack.loss_fields["teacher_logprobs"])
+
+    def test_full_vocab_width_is_rejected(self):
+        # 行为：K 超过 MAX_CACHED_TEACHER_TOP_K 时 fail-fast，禁止 full-vocab 目标写回 CPU。
+        labels = torch.zeros((1, 3), dtype=torch.long)
+        too_wide = torch.zeros((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), dtype=torch.float32)
+
+        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
+            CompactTeacherTargets.from_dense(labels, too_wide)
+
+    def test_out_of_int32_token_ids_are_rejected(self):
+        # 行为：token id 超出 int32 表示范围时立即报错，避免静默截断。
+        labels = torch.zeros((1, 2), dtype=torch.long)
+        logprobs = torch.zeros((1, 2, 2), dtype=torch.float32)
+        token_ids = torch.zeros((1, 2, 2), dtype=torch.long)
+        token_ids[0, 0, 0] = 2**31
+
+        with self.assertRaisesRegex(ValueError, "fit int32"):
+            CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+
+    def test_shape_mismatch_is_rejected(self):
+        # 行为：Teacher 输出长度与样本 shifted labels 不一致时立即报错，错误带 sample 上下文。
+        batch = self._batch()
+
+        with self.assertRaisesRegex(ValueError, r"Sample 0: .*must be"):
+            batch.set_teacher_targets(0, logprobs=torch.zeros(1, 3, 2))
+
+    def test_zero_supervision_roundtrip(self):
+        # 行为：全部 -100 的样本存成 0 行紧凑目标，展开回稠密仍是全零且不崩溃。
+        labels = torch.full((1, 9), -100, dtype=torch.long)
+        dense_logprobs = torch.randn(1, 9, 4)
+        dense_ids = torch.randint(0, 100, (1, 9, 4), dtype=torch.long)
+
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+
+        self.assertEqual(tuple(targets.logprobs.shape), (0, 4))
+        self.assertEqual(tuple(targets.token_ids.shape), (0, 4))
+        self.assertEqual(targets.token_ids.dtype, torch.int32)
+        fields = targets.expand_fields(labels)
+        self.assertEqual(tuple(fields["teacher_logprobs"].shape), (1, 9, 4))
+        self.assertTrue(fields["teacher_logprobs"].eq(0).all())
+        self.assertTrue(fields["target_token_ids"].eq(0).all())
+
+    def test_non_integer_token_ids_are_rejected(self):
+        # 行为：bool / 浮点 / 复数 token id 以及 2D logprobs 下的 token id 均立即报错。
+        labels = torch.zeros((1, 2), dtype=torch.long)
+        logprobs = torch.zeros((1, 2, 2), dtype=torch.float32)
+        for dtype in (torch.bool, torch.float32, torch.complex64):
+            with self.subTest(dtype=dtype):
+                token_ids = torch.zeros((1, 2, 2), dtype=dtype)
+                with self.assertRaisesRegex(ValueError, "integer tensors"):
+                    CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+
+        with self.assertRaisesRegex(ValueError, "only valid for 3D"):
+            CompactTeacherTargets.from_dense(labels, torch.zeros((1, 2)), torch.zeros((1, 2), dtype=torch.long))
+
+    def test_guard_runs_before_cpu_copy(self):
+        # 行为：宽度与 dtype 护栏先于任何 D2H 拷贝；meta 张量无法被拷贝，
+        # 仍能拿到 ValueError 即证明校验发生在 .to("cpu") 之前。
+        labels = torch.zeros((1, 3), dtype=torch.long)
+        meta_wide = torch.empty((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), device="meta")
+        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
+            CompactTeacherTargets.from_dense(labels, meta_wide)
+
+        meta_logprobs = torch.empty((1, 3, 2), device="meta")
+        meta_bool_ids = torch.empty((1, 3, 2), dtype=torch.bool, device="meta")
+        with self.assertRaisesRegex(ValueError, "integer tensors"):
+            CompactTeacherTargets.from_dense(labels, meta_logprobs, meta_bool_ids)
+
+    def test_teacher_fields_only_build_requested_slots(self):
+        # 行为：只请求 tool_protocol 时不展开 CompactTeacherTargets、也不分配 teacher_indices；
+        # 只请求 teacher_indices 时才分配全长 int64 路由张量（Nit #6）。
+        batch = self._batch(
+            teacher_loss_keys=("teacher_logprobs", "target_token_ids", "tool_protocol", "teacher_indices")
+        )
+        # 故意放入一个无法展开的紧凑目标：若被无条件展开会直接抛错。
+        batch._samples[0].teacher_targets = CompactTeacherTargets(logprobs=torch.zeros(0), token_ids=None)
+        batch._samples[0].tool_protocol = torch.full((1, 4, 2), -1, dtype=torch.int32)
+        batch._samples[0].teacher_index = 1
+
+        tool_spec = PackSpec(need_visual=False, need_routed_experts=False, loss_keys=("tool_protocol",), device="cpu")
+        (pack,) = list(batch.iter_packs([(0,)], tool_spec))
+        self.assertIn("tool_protocol", pack.loss_fields)
+        self.assertNotIn("teacher_logprobs", pack.loss_fields)
+        self.assertNotIn("teacher_indices", pack.loss_fields)
+
+        index_spec = PackSpec(
+            need_visual=False, need_routed_experts=False, loss_keys=("teacher_indices",), device="cpu"
+        )
+        (index_pack,) = list(batch.iter_packs([(0,)], index_spec))
+        teacher_indices = cast(torch.Tensor, index_pack.loss_fields["teacher_indices"])
+        self.assertEqual(teacher_indices.dtype, torch.long)
+        self.assertEqual(tuple(teacher_indices.shape), (1, 8))
+        # 真实 4 行携带路由索引，尾部 padding 行为 -1。
+        self.assertTrue(teacher_indices[0, :4].eq(1).all())
+        self.assertTrue(teacher_indices[0, 4:].eq(-1).all())
+        self.assertNotIn("teacher_logprobs", index_pack.loss_fields)
+
+    def test_stage1_requested_keys_skip_teacher_targets(self):
+        # 行为：spec.loss_keys 只请求 Stage 1 字段时，非空 pack 与空调度 pack 都不展开
+        # 也不合成 Teacher 目标；未请求的标准 loss 键保持 None 以维持 dict 同构。
+        batch = self._batch()
+        # 行数与样本监督位不一致的紧凑目标：一旦被展开就会报错。
+        batch._samples[0].teacher_targets = CompactTeacherTargets(  # noqa: SLF001 - 证明未触发展开
+            logprobs=torch.zeros(99, 2),
+            token_ids=torch.zeros(99, 2, dtype=torch.int32),
+        )
+        stage1_spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            loss_keys=("advantages", "rollout_logprobs"),
+            device="cpu",
+        )
+
+        real, empty = list(batch.iter_packs([(0,), ()], stage1_spec))
+
+        for pack in (real, empty):
+            self.assertNotIn("teacher_logprobs", pack.loss_fields)
+            self.assertNotIn("target_token_ids", pack.loss_fields)
+            self.assertNotIn("teacher_indices", pack.loss_fields)
+            self.assertIsNone(pack.loss_fields["returns"])
+            self.assertIsNone(pack.loss_fields["old_values"])
+
+        # Stage 4 请求 Teacher 键时才展开：非空 pack 带真实值，空 pack 合成零张量。
+        batch.set_teacher_targets(
+            0,
+            logprobs=torch.zeros(1, 4, 2),
+            token_ids=torch.zeros(1, 4, 2, dtype=torch.long),
+        )
+        stage4_spec = PackSpec(
+            need_visual=False,
+            need_routed_experts=False,
+            loss_keys=("advantages", "teacher_indices", "teacher_logprobs", "target_token_ids"),
+            device="cpu",
+        )
+        real4, empty4 = list(batch.iter_packs([(0,), ()], stage4_spec))
+        self.assertIsNotNone(real4.loss_fields["teacher_logprobs"])
+        empty4_logprobs = cast(torch.Tensor, empty4.loss_fields["teacher_logprobs"])
+        self.assertTrue(empty4_logprobs.eq(0).all())
+
+    def test_set_teacher_targets_preserves_tool_protocol(self):
+        # 行为：Stage 3 用 CompactTeacherTargets 覆写 teacher_targets 后，
+        # TrainSample.tool_protocol 独立槽位仍完好，pack 继续携带原 tool_protocol 字段（R1 回归）。
+        loss_config = DistillationLossConfig(
+            policy_loss_cfg={"loss_type": "vanilla"},
+            loss_mode="reverse",
+            use_policy_gradient=False,
+            top_k=2,
+            tool_protocol_mode="audit",
+        )
+        adapter_config = SimpleNamespace(
+            loss_config=loss_config,
+            rollout_teachers=[],
+            train_teachers=[object()],
+            teacher_index_by_data_source={"math": 0},
+        )
+        state = RolloutState(
+            rollout_id=1,
+            group_id=1,
+            message=[],
+            prompt_ids=[10, 11],
+            response_ids=[20, 21, 22],
+            status=Status.COMPLETED,
+            extra_fields={"origin_data_source": "math"},
+        )
+        state.set_training_fields(input_ids=[10, 11, 20, 21, 22], labels=[-100, -100, 20, 21, 22], logprobs=None)
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(adapter_config),  # type: ignore[arg-type]
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+            teacher_loss_keys=["teacher_indices", "teacher_logprobs", "target_token_ids", "tool_protocol"],
+            distillation_config=SimpleNamespace(loss_config=loss_config),  # type: ignore[arg-type]
+        )
+
+        batch.set_teacher_targets(0, logprobs=torch.zeros(1, 4, 2), token_ids=torch.zeros(1, 4, 2, dtype=torch.long))
+
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(
+                    need_visual=False,
+                    need_routed_experts=False,
+                    loss_keys=("teacher_logprobs", "target_token_ids", "tool_protocol"),
+                    device="cpu",
+                ),
+            )
+        )
+        tool_protocol = cast(torch.Tensor, pack.loss_fields["tool_protocol"])
+        self.assertEqual(tool_protocol.dtype, torch.int32)
+        self.assertEqual(tuple(tool_protocol.shape), (1, 8, 2))
+        self.assertTrue(tool_protocol.eq(-1).all())
+        # 紧凑目标已成功写回，证明 tool_protocol 与 teacher_targets 不是同一个槽位。
+        self.assertIsNotNone(pack.loss_fields["teacher_logprobs"])
 
 
 class TestPackPlanDispatch(unittest.TestCase):

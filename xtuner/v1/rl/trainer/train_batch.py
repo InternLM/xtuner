@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Collection, Final, Iterator, Literal, Mapping, Sequence, cast
 
 import numpy as np
 import ray
@@ -36,6 +36,9 @@ _UINT16_CAPACITY = 1 << 16
 # One padded attention sequence per chunk: long all-padding packs must not become one
 # 256K-512K FlashAttention call whose O(L^2) cost is pure waste.
 PADDING_CHUNK_SIZE: Final = 1024
+# Teacher targets wider than this are full-vocabulary logits in disguise (a single
+# 256K-token pack reaches 121 GiB), so they must never reach Host CPU caching.
+MAX_CACHED_TEACHER_TOP_K: Final = 256
 PositionLayout = Literal["2d", "mrope_3d"]
 # Keys that always appear in a pack's loss-field dict (the value may be None). Empty
 # scheduling packs mirror this set so every DP rank takes identical collective branches.
@@ -50,18 +53,134 @@ _BATCH_GATED_LOSS_KEYS: Final = frozenset(
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
 
 
+@dataclass(frozen=True)
+class CompactTeacherTargets:
+    """Teacher targets stored only at supervised positions of one sample.
+
+    Prompt and padding positions carry no distillation signal, so keeping their
+    ``-100`` rows is pure Host RAM: agent-style prompts mask 70%-95% of a long
+    sequence. Only ``shifted_labels != -100`` positions are stored and the dense
+    ``[1, T]`` / ``[1, T, K]`` view is rebuilt on CPU for one pack at a time.
+
+    Args:
+        logprobs (torch.Tensor): float32 CPU tensor of shape ``[N_valid]`` for
+            sampled-token targets or ``[N_valid, K]`` for Top-K targets.
+        token_ids (torch.Tensor | None): int32 CPU ``[N_valid, K]`` Top-K token
+            ids; ``None`` for sampled-token targets. int32 halves the Host RAM
+            and D2H/H2D traffic and safely covers vocabularies below ``2**31``.
+    """
+
+    logprobs: torch.Tensor
+    token_ids: torch.Tensor | None = None
+
+    @classmethod
+    def from_dense(
+        cls,
+        shifted_labels: torch.Tensor,
+        logprobs: torch.Tensor,
+        token_ids: torch.Tensor | None = None,
+        *,
+        ignore_idx: int = -100,
+    ) -> CompactTeacherTargets:
+        """Compact one full-length sample row into its supervised positions.
+
+        Args:
+            shifted_labels (torch.Tensor): Full-length ``[1, T]`` labels of the sample.
+            logprobs (torch.Tensor): Full-length ``[1, T]`` or ``[1, T, K]`` Teacher logprobs.
+            token_ids (torch.Tensor | None): Full-length Top-K token ids, matching ``logprobs``.
+            ignore_idx (int): Label value of unsupervised positions.
+
+        Returns:
+            CompactTeacherTargets: The supervised-position-only targets.
+        """
+        labels = shifted_labels.reshape(-1)
+        seq_len = labels.numel()
+        # All shape / width / dtype guards run before any D2H copy: a mistakenly
+        # passed GPU full-vocab tensor must fail here instead of OOMing Host RAM.
+        if logprobs.ndim not in (2, 3) or tuple(logprobs.shape[:2]) != (1, seq_len):
+            raise ValueError(
+                f"Teacher logprobs shape {tuple(logprobs.shape)} must be (1, {seq_len}) or (1, {seq_len}, K)"
+            )
+        if logprobs.ndim == 3 and logprobs.shape[-1] > MAX_CACHED_TEACHER_TOP_K:
+            raise ValueError(
+                f"Teacher target width K={logprobs.shape[-1]} exceeds the CPU cache guard "
+                f"({MAX_CACHED_TEACHER_TOP_K}); full-vocab distillation must stream on GPU without CPU writeback"
+            )
+        if token_ids is not None:
+            if logprobs.ndim != 3:
+                raise ValueError("Teacher token ids are only valid for 3D Top-K logprobs")
+            if tuple(token_ids.shape) != tuple(logprobs.shape):
+                raise ValueError(
+                    f"Teacher token ids shape {tuple(token_ids.shape)} must match logprobs {tuple(logprobs.shape)}"
+                )
+            if token_ids.is_floating_point() or token_ids.is_complex() or token_ids.dtype == torch.bool:
+                raise ValueError(f"Teacher token ids must be integer tensors, got {token_ids.dtype}")
+
+        # Slice the supervised positions on the source device first, then move only
+        # the compact slice to CPU.
+        mask = labels != ignore_idx
+        mask_logprobs = mask.to(device=logprobs.device)
+        compact_logprobs = logprobs.detach().reshape(seq_len, *logprobs.shape[2:])[mask_logprobs]
+        compact_logprobs = compact_logprobs.to(device="cpu", dtype=torch.float32)
+        compact_ids = None
+        if token_ids is not None:
+            mask_ids = mask.to(device=token_ids.device)
+            selected_ids = token_ids.detach().reshape(seq_len, *token_ids.shape[2:])[mask_ids].to(device="cpu")
+            if selected_ids.numel() and (
+                int(selected_ids.min()) < 0 or int(selected_ids.max()) > torch.iinfo(torch.int32).max
+            ):
+                raise ValueError("Teacher token ids must fit int32")
+            compact_ids = selected_ids.to(dtype=torch.int32).contiguous()
+        return cls(logprobs=compact_logprobs.contiguous(), token_ids=compact_ids)
+
+    def expand_fields(self, shifted_labels: torch.Tensor, *, ignore_idx: int = -100) -> dict[str, torch.Tensor]:
+        """Rebuild one sample's dense CPU target fields for pack
+        materialization.
+
+        ``teacher_logprobs`` stays float32; ``target_token_ids`` widens to int64
+        because downstream loss gathers index with long tensors.
+
+        Args:
+            shifted_labels (torch.Tensor): Full-length ``[1, T]`` labels of the sample.
+            ignore_idx (int): Label value of unsupervised positions.
+
+        Returns:
+            dict[str, torch.Tensor]: Dense ``[1, T]`` / ``[1, T, K]`` target fields, zero on ignored positions.
+        """
+        mask = shifted_labels.reshape(-1) != ignore_idx
+        if int(mask.sum()) != self.logprobs.shape[0]:
+            raise ValueError(
+                f"Compact Teacher targets hold {self.logprobs.shape[0]} supervised rows but the sample has "
+                f"{int(mask.sum())}; the targets belong to a different label layout"
+            )
+        dense_shape = (1, mask.numel(), *self.logprobs.shape[1:])
+        dense_logprobs = torch.zeros(dense_shape, dtype=torch.float32)
+        dense_logprobs[0, mask] = self.logprobs
+        fields = {"teacher_logprobs": dense_logprobs}
+        if self.token_ids is not None:
+            dense_ids = torch.zeros(dense_shape, dtype=torch.long)
+            dense_ids[0, mask] = self.token_ids.long()
+            fields["target_token_ids"] = dense_ids
+        return fields
+
+
 @dataclass
 class TrainSample:
     """CPU training tensors of one rollout sample.
 
     ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by later stages. The source ``seq_ctx``
-    keeps object refs unresolved; each pack resolves them again from the pristine cache.
+    keeps object refs unresolved; each pack resolves them again from the pristine cache. ``teacher_targets`` is the
+    single Teacher slot: the Rollout Teacher adapter fills a field dict at construction, while the Train Teacher stage
+    overwrites it with :class:`CompactTeacherTargets`. ``tool_protocol`` lives outside that slot so Stage 3 never drops
+    the tool-call protocol audit rows.
     """
 
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
     rollout_logprobs: torch.Tensor | None
-    teacher_targets: dict[str, torch.Tensor]
+    teacher_index: int | None
+    teacher_targets: dict[str, torch.Tensor] | CompactTeacherTargets
+    tool_protocol: torch.Tensor | None = None
     reward_score: float | None = None
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None
@@ -247,8 +366,9 @@ class TrainBatch:
             indices (tuple[int, ...]): Local sample indices of the pack.
             requested_keys (set[str] | None): Loss fields the consumer reads. ``None``
                 keeps the batch's full field set; otherwise only ``shifted_labels`` and
-                the requested keys are built, so unrequested Teacher targets are never
-                concatenated.
+                the requested keys are built. Standard keys that were not requested stay
+                present with ``None`` so every rank keeps the same dict shape, while
+                unrequested Teacher target keys are omitted and never expanded.
             pad_to (int | None): Optional packed length target within
                 ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
                 For an empty pack, ``pad_to=0`` is clamped to ``1``.
@@ -310,13 +430,17 @@ class TrainBatch:
                     if all(row is not None for row in rows)
                     else None
                 )
-            for key in self.teacher_loss_keys:
-                if not _wanted(key):
-                    continue
-                values = [sample.teacher_targets.get(key) for sample in samples]
-                if not all(value is not None for value in values):
-                    raise ValueError(f"Required pack field {key} must be present on every sample: {key}")
-                fields[key] = torch.cat([cast(torch.Tensor, value) for value in values], dim=1)
+            teacher_keys = [key for key in self.teacher_loss_keys if _wanted(key)]
+            if teacher_keys:
+                teacher_fields = [self._teacher_fields(sample, teacher_keys) for sample in samples]
+                for key in teacher_keys:
+                    values = [per_sample.get(key) for per_sample in teacher_fields]
+                    if all(value is None for value in values):
+                        # 该槽位由 Stage 3 Train Teacher 稍后写入；在写入之前的 pack 天然不带目标。
+                        continue
+                    if not all(value is not None for value in values):
+                        raise ValueError(f"Required pack field {key} must be present on every sample: {key}")
+                    fields[key] = torch.cat([cast(torch.Tensor, value) for value in values], dim=1)
         else:
             # Scheduling-only padding slot: the whole pack materializes as padding.
             fields = self._empty_loss_fields(padding_len, requested_keys=requested_keys)
@@ -333,6 +457,7 @@ class TrainBatch:
 
         if "trial_supervised_tokens" in self.attrs and _wanted("trial_grad_tokens"):
             # #2444: 每条 Trial 的监督 token 总数,用于 sample 级归约;未监督位置清零。
+            # 只有显式请求或默认全字段模式才生成,与空 pack 的 allowed_keys 判定保持一致。
             totals = self.attrs["trial_supervised_tokens"]
             counts = torch.zeros((1, target_length), dtype=torch.int32)
             offset = 0
@@ -412,6 +537,58 @@ class TrainBatch:
             "shifted_labels": torch.full((1, dummy_len), -100, dtype=torch.long)
         }
         return ReadyPack(indices=(), seq_ctx=ready_seq, loss_fields=loss_fields, lengths=())
+
+    def indices_for_teacher(self, teacher_index: int) -> list[int]:
+        """Return local sample indices routed to one training Teacher.
+
+        Args:
+            teacher_index (int): Configured training Teacher index.
+
+        Returns:
+            list[int]: Local sample indices in plan order.
+        """
+        return [index for index, sample in enumerate(self._samples) if sample.teacher_index == teacher_index]
+
+    def sample_lengths(self, indices: Sequence[int]) -> list[int]:
+        """Return the shifted-label token length of the given samples.
+
+        Args:
+            indices (Sequence[int]): Local sample indices.
+
+        Returns:
+            list[int]: Token count per sample, aligned with ``indices``.
+        """
+        return [self._samples[index].shifted_labels.shape[1] for index in indices]
+
+    def set_teacher_targets(
+        self,
+        sample_idx: int,
+        *,
+        logprobs: torch.Tensor,
+        token_ids: torch.Tensor | None = None,
+    ) -> None:
+        """Write one Train Teacher's gathered output into the shared Teacher
+        slot.
+
+        The Teacher output covers the sample's full token row; only supervised
+        positions (``shifted_labels != -100``) are kept, so prompt and padding
+        rows never reach Host RAM.
+
+        Args:
+            sample_idx (int): Local sample index.
+            logprobs (torch.Tensor): Full-length ``[1, T]`` or ``[1, T, K]`` Teacher logprobs.
+            token_ids (torch.Tensor | None): Full-length Top-K token ids, matching ``logprobs``.
+
+        Returns:
+            None
+        """
+        sample = self._samples[sample_idx]
+        # ``from_dense`` owns the shape / dtype / width validation; add only the
+        # sample context here so the same failure is traceable to one sample.
+        try:
+            sample.teacher_targets = CompactTeacherTargets.from_dense(sample.shifted_labels, logprobs, token_ids)
+        except ValueError as exc:
+            raise ValueError(f"Sample {sample_idx}: {exc}") from exc
 
     def unpack_rows(self, pack: FullPack | ReadyPack, full_rows: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
         """Split full pack rows back into per-sample rows.
@@ -607,9 +784,17 @@ class TrainBatch:
             required: tuple[str, ...] = ("teacher_logprobs",)
             if self.distillation_config is not None and self.distillation_config.loss_config.uses_topk_targets:
                 required = ("teacher_logprobs", "target_token_ids")
+            # ``teacher_indices`` only routes samples, so it never satisfies a
+            # target check on its own. Both target sources count: the Rollout
+            # Teacher field dict and CompactTeacherTargets.
             for index in indices:
                 targets = self._samples[index].teacher_targets
-                missing = [key for key in required if targets.get(key) is None]
+                available: Mapping[str, torch.Tensor | None]
+                if isinstance(targets, CompactTeacherTargets):
+                    available = {"teacher_logprobs": targets.logprobs, "target_token_ids": targets.token_ids}
+                else:
+                    available = targets
+                missing = [key for key in required if available.get(key) is None]
                 if missing:
                     raise ValueError(f"Sample {index} is missing Teacher targets {missing} before this stage")
         # ``loss_keys=()`` means "only shifted_labels"; ``None`` requests the full set.
@@ -782,15 +967,56 @@ class TrainBatch:
             input_ids_t, position_ids, cast(dict | None, state.mm_info), prompt_length=prompt_length
         )
         seq_ctx.rollout_routed_experts = state.routed_experts  # type: ignore[assignment] # n,layer*expert
+        teacher_targets = teacher_adapter.rollout_teacher_targets(state, shifted_labels=shifted_labels)
+        # Teacher routing is a per-sample scalar: ``DistillationConfig`` guarantees one
+        # Teacher per sample, so keeping the full-length routing tensor is pure waste.
+        teacher_indices = teacher_targets.pop("teacher_indices", None)
+        # tool_protocol 独立存放：Stage 3 覆写 teacher_targets 时不能把它一起丢掉。
+        tool_protocol = teacher_targets.pop("tool_protocol", None)
+        teacher_index: int | None = None
+        if teacher_indices is not None:
+            flat_indices = teacher_indices.reshape(-1)
+            if flat_indices.numel() == 0 or not bool(torch.all(flat_indices == flat_indices[0])):
+                raise ValueError("Each sample must have one uniform training Teacher index")
+            teacher_index = int(flat_indices[0])
+            if teacher_index < 0:
+                teacher_index = None
         return TrainSample(
             seq_ctx=seq_ctx,
             shifted_labels=shifted_labels_t,
             rollout_logprobs=rollout_logprobs,
-            teacher_targets=teacher_adapter.rollout_teacher_targets(state, shifted_labels=shifted_labels),
+            teacher_index=teacher_index,
+            teacher_targets=teacher_targets,
+            tool_protocol=tool_protocol,
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
             else None,
         )
+
+    def _teacher_fields(self, sample: TrainSample, keys: Collection[str]) -> dict[str, torch.Tensor]:
+        """Resolve one sample's dense Teacher fields on demand.
+
+        Args:
+            sample (TrainSample): Source sample.
+            keys (Collection[str]): Teacher fields this consumer reads. Dense target
+                expansion, ``teacher_indices`` allocation and ``tool_protocol`` binding
+                only run when the matching key is requested.
+
+        Returns:
+            dict[str, torch.Tensor]: Requested dense Teacher fields.
+        """
+        targets = sample.teacher_targets
+        fields: dict[str, torch.Tensor] = {}
+        if "teacher_logprobs" in keys or "target_token_ids" in keys:
+            if isinstance(targets, CompactTeacherTargets):
+                fields.update(targets.expand_fields(sample.shifted_labels))
+            else:
+                fields.update(targets)
+        if "tool_protocol" in keys and sample.tool_protocol is not None:
+            fields["tool_protocol"] = sample.tool_protocol
+        if "teacher_indices" in keys and sample.teacher_index is not None:
+            fields["teacher_indices"] = torch.full(sample.shifted_labels.shape, sample.teacher_index, dtype=torch.long)
+        return fields
 
     def _padding_loss_input(self, key: str, padding_len: int) -> torch.Tensor:
         if key == "shifted_labels":
@@ -976,48 +1202,6 @@ def _chunked_padding_seq_ctx(length: int, *, position_layout: PositionLayout) ->
             dim=-1,
         )  # type: ignore[assignment]
     return seq_ctx
-
-
-def resolve_pack_refs(
-    seq_ctx: SequenceContext,
-    *,
-    model_cfg: TransformerConfig | BaseComposeConfig,
-    pack_max_length: int,
-) -> None:
-    """Materialize multimodal and routed-expert refs of one unsplit pack on
-    CPU.
-
-    Compatibility shim for consumers that still hold a full-length CPU context;
-    new code goes through ``TrainBatch.iter_packs`` which shards routed experts
-    after the SP split. ``pack_max_length`` is accepted for call-site
-    compatibility and is not used: an unsplit pack's routed-expert rows follow
-    its real ``input_ids`` width.
-
-    Args:
-        seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
-        model_cfg (TransformerConfig | BaseComposeConfig): Model config.
-        pack_max_length (int): Pack capacity, kept for signature compatibility.
-
-    Returns:
-        None
-    """
-    resolve_mm_inputs(seq_ctx)
-    raw_routed_experts = seq_ctx.rollout_routed_experts
-    if raw_routed_experts is None:
-        return
-    seq_ctx.rollout_routed_experts = None
-    assert seq_ctx.input_ids is not None
-    length = seq_ctx.input_ids.size(1)
-    entries: object = (
-        (raw_routed_experts.size(0),) if isinstance(raw_routed_experts, torch.Tensor) else raw_routed_experts
-    )
-    seq_ctx.rollout_routed_experts = _build_routed_experts_shard(
-        entries,
-        total_len=length,
-        shard_start=0,
-        shard_size=length,
-        model_cfg=model_cfg,
-    )
 
 
 def _build_routed_experts_shard(

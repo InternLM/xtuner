@@ -52,7 +52,8 @@ def _check_step(mode="eager", *, mesh=None, dp=None):
             if dp == 0 and mesh.get_local_rank() == 0:
                 labels[0, 0] = -100
             is_weights = torch.full_like(old, 1.5)
-        ctx.bind_actor_snapshot(ActorSnapshot(labels, old, is_weights, old - 0.3, None, None))
+        # Teacher targets 已迁出 ActorSnapshot；这里只冻结 labels/old/IS/ref 四个字段。
+        ctx.bind_actor_snapshot(ActorSnapshot(labels, old, is_weights, old - 0.3))
         contexts.append(ctx)
 
     head = torch.tensor([[-0.05], [0.05]], requires_grad=True)
@@ -112,7 +113,7 @@ def test_snapshot_mask_keeps_pre_is_denominator():
     staged.compute_rollout_is(None, torch.tensor([2, 1]))
     k = staged.loss_kwargs
     ctx = cfg.build(data, device="cpu")
-    ctx.bind_actor_snapshot(ActorSnapshot(k.shifted_labels, k.old_logprobs, k.is_weights, k.old_logprobs, None, None))
+    ctx.bind_actor_snapshot(ActorSnapshot(k.shifted_labels, k.old_logprobs, k.is_weights, k.old_logprobs))
     GRPOLossContext.build_batches([ctx])
     torch.testing.assert_close(ctx.loss_kwargs.policy_loss_weight, torch.tensor([[0.375, 0.0, 0.0]]))
     torch.testing.assert_close(ctx.loss_kwargs.kl_loss_weight, torch.tensor([[0.1, 0.0, 0.0]]))
