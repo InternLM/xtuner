@@ -2674,6 +2674,16 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         return DistillationLossConfig(**params)
 
     @staticmethod
+    def _direct_gkd_distill_config(loss_cfg: DistillationLossConfig, use_train_teacher: bool) -> DistillationConfig:
+        if use_train_teacher:
+            return DistillationConfig(
+                loss_config=loss_cfg,
+                teachers=[TrainTeacherConfig(name="t0", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig())],
+                data_source_teacher_map={"math": "t0"},
+            )
+        return _make_distillation_config(loss_cfg)
+
+    @staticmethod
     def _make_direct_gkd_batch(
         loss_cfg: DistillationLossConfig,
         *,
@@ -2704,16 +2714,8 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
             labels=[-100, -100, 3, 4],
             logprobs=[-0.5, -0.5, -0.6, -0.7],
         )
-        if use_train_teacher:
-            distill_cfg = DistillationConfig(
-                loss_config=loss_cfg,
-                teachers=[TrainTeacherConfig(name="t0", model_path="/tmp/t0", model_cfg=Qwen3Dense4BConfig())],
-                data_source_teacher_map={"math": "t0"},
-            )
-            teacher_loss_keys = ["teacher_indices"]
-        else:
-            distill_cfg = _make_distillation_config(loss_cfg)
-            teacher_loss_keys = ["teacher_logprobs", "target_token_ids"]
+        distill_cfg = TestSkipUnusedOldLogprobs._direct_gkd_distill_config(loss_cfg, use_train_teacher)
+        teacher_loss_keys = ["teacher_indices"] if use_train_teacher else ["teacher_logprobs", "target_token_ids"]
         batch = TrainBatch(
             [state],
             RankPlan(global_indices=(0,), steps=(((0,),),)),
@@ -2737,6 +2739,7 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         loss_cfg: DistillationLossConfig,
         *,
         train_teacher_manager: Any = None,
+        distillation_config: DistillationConfig | None = None,
     ) -> tuple[ActorWorker, list[Any]]:
         from xtuner.v1.loss import LogProbConfig
 
@@ -2751,6 +2754,7 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
             model_cfg=Qwen3Dense4BConfig(),
             pack_max_length=4,
             offload_rollout_routed_experts=False,
+            distillation_config=distillation_config,
         )
         actor.logprob_cfg = LogProbConfig(mode="eager")
         actor._has_ref = False
@@ -2889,7 +2893,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
         ):
             # 1. 默认 skip_unused_old_logprobs=False 照常调用 engine.forward_only()。
             default_cfg = self._make_direct_gkd_cfg()
-            default_actor, default_ctxs = self._make_actor_for_fit(default_cfg)
+            default_actor, default_ctxs = self._make_actor_for_fit(
+                default_cfg, distillation_config=self._direct_gkd_distill_config(default_cfg, False)
+            )
             default_log = default_actor.fit(self._make_direct_gkd_batch(default_cfg, use_train_teacher=False))
             default_actor.engine.forward_only.assert_called_once()
             self.assertIsNotNone(default_ctxs[0].loss_kwargs.old_logprobs)
@@ -2897,7 +2903,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
 
             # 2. skip_unused_old_logprobs=True + RolloutTeacher 跳过 engine.forward_only()。
             pure_cfg = self._make_direct_gkd_cfg(skip_unused_old_logprobs=True)
-            rollout_actor, rollout_ctxs = self._make_actor_for_fit(pure_cfg)
+            rollout_actor, rollout_ctxs = self._make_actor_for_fit(
+                pure_cfg, distillation_config=self._direct_gkd_distill_config(pure_cfg, False)
+            )
             rollout_log = rollout_actor.fit(self._make_direct_gkd_batch(pure_cfg, use_train_teacher=False))
             rollout_actor.engine.forward_only.assert_not_called()
             self.assertIsNone(rollout_ctxs[0].loss_kwargs.old_logprobs)
@@ -2906,7 +2914,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
 
             # 3. skip_unused_old_logprobs=True + TrainTeacher 跳过 forward_only 且 snapshot 正常交接。
             train_teacher_actor, train_teacher_ctxs = self._make_actor_for_fit(
-                pure_cfg, train_teacher_manager=_StubTrainTeacherManager()
+                pure_cfg,
+                train_teacher_manager=_StubTrainTeacherManager(),
+                distillation_config=self._direct_gkd_distill_config(pure_cfg, True),
             )
             train_teacher_log = train_teacher_actor.fit(self._make_direct_gkd_batch(pure_cfg, use_train_teacher=True))
             train_teacher_actor.engine.forward_only.assert_not_called()
@@ -2917,7 +2927,9 @@ class TestSkipUnusedOldLogprobs(unittest.TestCase):
 
             # 4. skip_unused_old_logprobs=True 但 task_adv_weight>0 不能跳过,仍执行 engine.forward_only()。
             hybrid_cfg = self._make_direct_gkd_cfg(task_adv_weight=0.1, skip_unused_old_logprobs=True)
-            hybrid_actor, hybrid_ctxs = self._make_actor_for_fit(hybrid_cfg)
+            hybrid_actor, hybrid_ctxs = self._make_actor_for_fit(
+                hybrid_cfg, distillation_config=self._direct_gkd_distill_config(hybrid_cfg, False)
+            )
             hybrid_actor.fit(self._make_direct_gkd_batch(hybrid_cfg, use_train_teacher=False))
             hybrid_actor.engine.forward_only.assert_called_once()
             self.assertIsNotNone(hybrid_ctxs[0].loss_kwargs.old_logprobs)

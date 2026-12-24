@@ -15,6 +15,8 @@
 - TestCheckpointOrchestration —— checkpoint 的 role-first 目录编排
 - TestSessionGAEDispatch —— session GAE 按 PackPlan 恢复全局序并写入目标
 - TestGAEFitSkipsGroupAdvantages —— GAE 模式不调用 group advantage 估计
+- TestEmptySchedulePackTargets —— 空调度 pack () 的 critic targets 物化与 fit 路径
+- TestActorStageLossKeys —— Actor Stage 1/2/4 的 rollout_logprobs 可选字段门控
 - TestCriticSPAndSessionTargets —— SP 非整除 pack、跨 DP 乱序 session 与空 DP
 """
 
@@ -45,6 +47,8 @@ from xtuner.v1.rl.advantage import (
 )
 from xtuner.v1.rl.advantage.gae import action_gae, terminal_rewards
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.loss import CriticLossConfig
+from xtuner.v1.rl.trainer import role_worker as role_worker_module
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker, CriticWorkerConfig
@@ -970,14 +974,16 @@ class TestRoleTrainUpdate(unittest.TestCase):
             step_optimizer=MagicMock(return_value=True),
         )
 
-        log_item = RoleWorker._train_update(role, [])
+        # torch.cpu 没有 reset_peak_memory_stats；纯 CPU 环境给 DEVICE_MODULE 打上 create=True 补丁。
+        with patch.object(role_worker_module.DEVICE_MODULE, "reset_peak_memory_stats", create=True):
+            log_item = RoleWorker._train_update(role, [])
 
-        self.assertEqual(role._global_train_step, 1)
-        role.lr_scheduler.step.assert_called_once_with()
-        self.assertIn("grad_norm", log_item)
+            self.assertEqual(role._global_train_step, 1)
+            role.lr_scheduler.step.assert_called_once_with()
+            self.assertIn("grad_norm", log_item)
 
-        role.engine.step_optimizer = MagicMock(return_value=False)
-        RoleWorker._train_update(role, [])
+            role.engine.step_optimizer = MagicMock(return_value=False)
+            RoleWorker._train_update(role, [])
         self.assertEqual(role._global_train_step, 2)
         self.assertEqual(role.lr_scheduler.step.call_count, 1)
 
@@ -1054,6 +1060,141 @@ class TestRoleCheckpoint(unittest.TestCase):
                 resumed.resume(path, LoadCheckpointConfig())
 
 
+class TestEmptySchedulePackTargets(unittest.TestCase):
+    """空调度 pack () 的角色级 loss 字段契约（PPO critic targets 与 actor 可选字段）。"""
+
+    @staticmethod
+    def _critic() -> CriticWorker:
+        critic = CriticWorker.__new__(CriticWorker)
+        critic.rank = 0
+        critic.seed = 0
+        critic.sp_mesh = SimpleNamespace(size=lambda: 1)
+        critic.device = torch.device("cpu")
+        critic.config = SimpleNamespace(
+            model_cfg=Qwen3Dense0P6BConfig(),
+            num_passes=1,
+            optimizer_steps_per_pass=1,
+            loss_cfg=CriticLossConfig(),
+        )
+        critic.engine = MagicMock()
+        critic.engine.train_step.return_value = {
+            "logs_info": {},
+            "extra_info": SimpleNamespace(get=lambda: {}),
+        }
+        critic.engine.clip_grad_norm.return_value = torch.tensor(1.0)
+        critic.engine.step_optimizer.return_value = False
+        critic.lr_scheduler = None
+        critic.loss_cfg = None
+        critic.logger = MagicMock()
+        critic._global_train_step = 0
+        critic._profile_step = set()
+        critic._profile_time = False
+        critic._profile_memory = False
+        critic._model_on_device = True
+        critic._optimizer_on_device = True
+        return critic
+
+    @staticmethod
+    def _batch() -> TrainBatch:
+        state = RolloutState(rollout_id=1, group_id=0, message=[], prompt_ids=[1], response_ids=[2, 3])
+        state.set_training_fields(input_ids=[1, 2, 3], labels=[-100, 2, 3], logprobs=None)
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,), ()),)),
+            {
+                "rollout_idx": 0,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": ["returns", "old_values"],
+                "has_routed_experts": False,
+            },
+            DistillationTrainerAdapter(None),
+            pack_max_length=4,
+            model_cfg=SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_old_values([torch.zeros(1, 2)])
+        batch.set_ppo_targets(TokenBatchProto.concat([torch.zeros(2)]), TokenBatchProto.concat([torch.zeros(2)]))
+        return batch
+
+    def test_critic_fit_materializes_empty_pack_targets(self):
+        # 行为：CriticWorker.fit 的真实 pack 与空 pack () 都带 returns/old_values，并可构建 loss 上下文。
+        batch = self._batch()
+        critic = self._critic()
+        spec = critic._pack_spec(batch, loss_keys=("returns", "old_values"))
+
+        for pack in batch.iter_packs([(0,), ()], spec):
+            self.assertIsNotNone(pack.loss_fields["returns"])
+            self.assertIsNotNone(pack.loss_fields["old_values"])
+            self.assertIsNotNone(CriticLossConfig().build(pack.loss_fields, like=pack.seq_ctx))
+
+        # torch.cpu 没有 reset_peak_memory_stats；纯 CPU 环境给 DEVICE_MODULE 打上 create=True 补丁。
+        with patch.object(role_worker_module.DEVICE_MODULE, "reset_peak_memory_stats", create=True):
+            log_item = critic.fit(batch)
+
+        self.assertEqual(len(log_item["train_metrics"]), 1)
+        critic.engine.train_step.assert_called_once()
+
+
+class TestActorStageLossKeys(unittest.TestCase):
+    """Actor Stage 1/2/4 的 pack 字段选择：rollout_logprobs 仅在 batch 启用时请求。"""
+
+    @staticmethod
+    def _actor() -> ActorWorker:
+        actor = ActorWorker.__new__(ActorWorker)
+        actor.sp_mesh = SimpleNamespace(size=lambda: 1)
+        actor.device = torch.device("cpu")
+        actor.config = SimpleNamespace(distillation_config=None, model_cfg=Qwen3Dense0P6BConfig())
+        return actor
+
+    @staticmethod
+    def _batch(*, logprobs: list[float] | None, pack_loss_keys: tuple[str, ...]) -> TrainBatch:
+        state = RolloutState(rollout_id=1, group_id=0, message=[], prompt_ids=[1], response_ids=[2, 3])
+        state.set_training_fields(
+            input_ids=[1, 2, 3],
+            labels=[-100, 2, 3],
+            logprobs=logprobs,
+        )
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,), ()),)),
+            {
+                "rollout_idx": 0,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": list(pack_loss_keys),
+                "has_routed_experts": False,
+            },
+            DistillationTrainerAdapter(None),
+            pack_max_length=4,
+            model_cfg=Qwen3Dense0P6BConfig(),
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([1.0])
+        return batch
+
+    def test_missing_rollout_logprobs_is_none_for_real_and_empty_packs(self):
+        # 行为：has_rollout_logprobs=False 时 Stage 1/4 均不请求 rollout_logprobs，真实与空 pack 都保持 None。
+        actor = self._actor()
+        batch = self._batch(logprobs=None, pack_loss_keys=())
+        for include_teacher_keys in (False, True):
+            keys = actor._stage_loss_keys(batch, include_teacher_keys=include_teacher_keys)
+            self.assertNotIn("rollout_logprobs", keys)
+            spec = actor._pack_spec(batch, loss_keys=keys)
+            for pack in batch.iter_packs([(0,), ()], spec):
+                self.assertIsNone(pack.loss_fields["rollout_logprobs"])
+
+    def test_enabled_rollout_logprobs_is_present_for_real_and_empty_packs(self):
+        # 行为：batch 启用 rollout_logprobs 时真实与空 pack 都携带该字段。
+        actor = self._actor()
+        batch = self._batch(logprobs=[0.0, -0.1, -0.2], pack_loss_keys=("rollout_logprobs",))
+        keys = actor._stage_loss_keys(batch, include_teacher_keys=False)
+        self.assertIn("rollout_logprobs", keys)
+        spec = actor._pack_spec(batch, loss_keys=keys)
+        for pack in batch.iter_packs([(0,), ()], spec):
+            self.assertIsNotNone(pack.loss_fields["rollout_logprobs"])
+
+
 class _InputValueCritic(CriticWorker):
     def forward_only(self, seq_ctx):
         return seq_ctx.input_ids.float().unsqueeze(-1)
@@ -1127,7 +1268,10 @@ class TestCriticSPAndSessionTargets(DistributedTestBase):
             critic = _InputValueCritic.__new__(_InputValueCritic)
             critic.sp_mesh = mesh["sp"]
             critic.device = torch.device("cpu")
-            critic.config = SimpleNamespace(offload_rollout_routed_experts=False)
+            critic.config = SimpleNamespace(
+                offload_rollout_routed_experts=False,
+                model_cfg=Qwen3Dense0P6BConfig(),
+            )
             critic.engine = SimpleNamespace(_maybe_precompute_float8_dynamic_scale_for_fsdp=MagicMock())
 
             value_payload = critic.collect_values(batch, return_values=rank % 2 == 0)
