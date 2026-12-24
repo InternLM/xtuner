@@ -40,6 +40,23 @@ _CONTEXT_LIMIT = re.compile(
 
 _ANTHROPIC_PING_INTERVAL_SECONDS = 15
 _ANTHROPIC_PING = b'event: ping\ndata: {"type":"ping"}\n\n'
+_TCP_KEEPIDLE_SECONDS = 60
+_TCP_KEEPINTVL_SECONDS = 15
+_TCP_KEEPCNT = 4
+
+
+def _tcp_keepalive_options() -> list[tuple[int, int, int]]:
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        options.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, _TCP_KEEPIDLE_SECONDS))
+    elif hasattr(socket, "TCP_KEEPALIVE"):
+        options.append((socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, _TCP_KEEPIDLE_SECONDS))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        options.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, _TCP_KEEPINTVL_SECONDS))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        options.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, _TCP_KEEPCNT))
+    return options
+
 
 # Responses is converted to Chat before applying upstream wire capabilities.
 _SAMPLING_FIELDS = {
@@ -188,7 +205,10 @@ class SessionBridge:
             headers["Authorization"] = "Bearer " + api_key
             headers["x-api-key"] = api_key
         self.http = httpx.AsyncClient(
-            base_url=req.model.url.rstrip("/").removesuffix("/v1"), headers=headers, trust_env=False
+            base_url=req.model.url.rstrip("/").removesuffix("/v1"),
+            headers=headers,
+            trust_env=False,
+            transport=httpx.AsyncHTTPTransport(trust_env=False, socket_options=_tcp_keepalive_options()),
         )
         self.lock = asyncio.Lock()
         self.responses_history: dict[str, list[JsonObject]] = {}
