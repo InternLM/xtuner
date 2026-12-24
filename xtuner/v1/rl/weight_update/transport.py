@@ -142,7 +142,8 @@ class StoreVersionState:
 
     @contextmanager
     def publishing_epoch(self) -> Iterator[None]:
-        """Invalidate before coordination and commit only after every final acknowledgement."""
+        """Invalidate before coordination and commit only after every final
+        acknowledgement."""
         self.invalidate_committed()
         try:
             yield
