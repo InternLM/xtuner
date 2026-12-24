@@ -140,9 +140,7 @@ class _TinyMoEModel(BaseModel):
         balancing_loss = balancing_loss / max(1, len(layer_probs))
         return logits, balancing_loss
 
-    def forward(
-        self, seq_ctx: SequenceContext | list[SequenceContext], loss_ctx: Any = None
-    ) -> dict[str, Any]:
+    def forward(self, seq_ctx: SequenceContext | list[SequenceContext], loss_ctx: Any = None) -> dict[str, Any]:
         input_ids: Any = None
         labels: Any = None
         if isinstance(seq_ctx, list):
@@ -164,9 +162,7 @@ class _TinyMoEModel(BaseModel):
             "logits": logits,
         }
 
-    def _micro_batch_forward(
-        self, seq_ctx_list: list[SequenceContext], loss_ctx_list: list[Any]
-    ) -> dict[str, Any]:
+    def _micro_batch_forward(self, seq_ctx_list: list[SequenceContext], loss_ctx_list: list[Any]) -> dict[str, Any]:
         # Domino 微批：合并所有微批的非填充 token 池后统一计算 LM loss 与 AuxLoss（保证 AuxLoss 与单批严格等价）
         return self.forward(seq_ctx_list, loss_ctx_list)
 

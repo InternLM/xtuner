@@ -189,9 +189,7 @@ class TestVisionSPInputGuards:
 
         # 非整除需补零的尾 rank（total=13, sp=4, merge_unit=4 -> split_size=4）：非补零 rank 仍共享存储，所有 rank 长度均 4 且拼回前缀一致
         p13 = torch.arange(13 * 3, dtype=torch.float32).reshape(13, 3)
-        shards = [
-            PatchSequenceSharder.shard_patches(p13, merge_unit=4, sp_rank=r, sp_size=4)[0] for r in range(4)
-        ]
+        shards = [PatchSequenceSharder.shard_patches(p13, merge_unit=4, sp_rank=r, sp_size=4)[0] for r in range(4)]
         assert all(s.shape == (4, 3) for s in shards)
         assert shards[0].untyped_storage().data_ptr() == p13.untyped_storage().data_ptr()
         torch.testing.assert_close(torch.cat(shards, dim=0)[:13], p13)
@@ -385,7 +383,10 @@ def _image_frame_varlen_worker(rank: int, port: int) -> None:
         ((sp_out * global_w).sum() / sp_mesh.size()).backward()
 
         # 参数梯度跨 SP rank SUM 后与单卡参考完全一致
-        for p_ref, p_sp in zip(list(enc1_ref.parameters()) + list(enc2_ref.parameters()), list(enc1.parameters()) + list(enc2.parameters())):
+        for p_ref, p_sp in zip(
+            list(enc1_ref.parameters()) + list(enc2_ref.parameters()),
+            list(enc1.parameters()) + list(enc2.parameters()),
+        ):
             assert p_sp.grad is not None and p_ref.grad is not None
             g = p_sp.grad.clone()
             dist.all_reduce(g, op=dist.ReduceOp.SUM, group=sp_group)
@@ -454,7 +455,9 @@ def _image_frame_empty_rank_fsdp_worker(rank: int, port: int) -> None:
         # 两 rank 各自对全局返回特征算 loss 再 backward：FSDP 前反向集合通信对称完成不挂起
         (sp_out.float().sum() / mesh.size()).backward()
         grads = [p.grad for p in vit.parameters()]
-        assert all(g is not None for g in grads), "FSDP vision tower params must get grads on BOTH ranks (incl. dummy rank)"
+        assert all(g is not None for g in grads), (
+            "FSDP vision tower params must get grads on BOTH ranks (incl. dummy rank)"
+        )
         dist.barrier()
 
         # 全局 0 图边界：各 rank 均走 dummy，输出 0 行，反传安全完成
@@ -500,9 +503,7 @@ def _patch_sequence_sp_worker(rank: int, port: int) -> None:
         # 模拟本地 ViT 后的 merge block 压缩：每 merge_unit 个连续 patch 拼成一个向量过 projector
         local_feats = proj(local_p.reshape(-1, merge_unit * patch_dim))  # [5, 6]
         real_tokens = orig_total // merge_unit  # 9：块 0..8 恰好覆盖全部 36 个真实 patch，块 9 为纯补零
-        gathered = PatchSequenceSharder.gather_merged_features(
-            local_feats, total_tokens=real_tokens, sp_mesh=sp_mesh
-        )
+        gathered = PatchSequenceSharder.gather_merged_features(local_feats, total_tokens=real_tokens, sp_mesh=sp_mesh)
         assert gathered.shape == (real_tokens, 6)
 
         ref_p = pv_base.clone().requires_grad_(True)

@@ -6,8 +6,10 @@ TestPackVLInstancesValidation
 TestPackVLInstancesTruncation
     test_post_truncation_split_image_falls_back_to_placeholder  截断切半视觉段时截断后复查并回退无损占位且不污染原 item
     test_tail_drop_truncation_keeps_valid_survivors  截断只丢尾部完整样本时保留幸存视觉项而不无谓回退
+TestPackVLInstancesPostShiftReview
     test_image_span_at_max_length_minus_one_dropped_by_shift  视觉占位落在 pack_max_length-1 被 [:, :-1] 丢弃时回退无损占位
     test_truncate_item_slices_aux_markers_for_post_shift_check  truncate_item 将 markers 截到 effective_len 后被复查判脏或保留对齐
+    test_broken_placeholder_raises_instead_of_looping  占位项自身未通过 is_valid_item 时立即抛 RuntimeError 而不无限循环
 TestPackVLInstancesMediaAttach
     test_adapter_attaches_media_dtype_and_multiple_packs  attach_media 输出 bf16 媒体且多 pack 相互独立、kwargs 透传正确
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, cast
 
+import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
@@ -95,9 +98,7 @@ class TestPackVLInstancesValidation:
         good = _make_item("good", text_len=8, num_img_tokens=4, num_placeholders=4, fill_value=7.0)
         dirty = _make_item("dirty", text_len=8, num_img_tokens=4, num_placeholders=2, fill_value=99.0)
 
-        out = pack_vl_instances(
-            [[good, dirty]], adapter=adapter, pack_max_length=32, padding_token_idx=0
-        )
+        out = pack_vl_instances([[good, dirty]], adapter=adapter, pack_max_length=32, padding_token_idx=0)
         assert len(out) == 1
         seq_ctx = out[0]["seq_ctx"]
         assert seq_ctx.pixel_values is not None
@@ -113,9 +114,7 @@ class TestPackVLInstancesValidation:
         dirty_a = _make_item("bad_a", text_len=6, num_img_tokens=4, num_placeholders=1)
         dirty_b = _make_item("bad_b", text_len=6, num_img_tokens=2, num_placeholders=5)
 
-        out = pack_vl_instances(
-            [[dirty_a, dirty_b]], adapter=adapter, pack_max_length=16, padding_token_idx=0
-        )
+        out = pack_vl_instances([[dirty_a, dirty_b]], adapter=adapter, pack_max_length=16, padding_token_idx=0)
         seq_ctx = out[0]["seq_ctx"]
         labels = out[0]["shifted_labels"]
         assert seq_ctx.pixel_values is None
@@ -134,9 +133,7 @@ class TestPackVLInstancesTruncation:
         orig_ids_len = len(big["input_ids"])
         orig_tokens = big["num_tokens"]
 
-        out = pack_vl_instances(
-            [[big]], adapter=adapter, pack_max_length=8, padding_token_idx=0
-        )
+        out = pack_vl_instances([[big]], adapter=adapter, pack_max_length=8, padding_token_idx=0)
         seq_ctx = out[0]["seq_ctx"]
         assert seq_ctx.pixel_values is None
         assert torch.all(out[0]["shifted_labels"] == IGNORE_INDEX)
@@ -163,9 +160,7 @@ class TestPackVLInstancesTruncation:
         small = _make_item("small", text_len=6, num_img_tokens=4, num_placeholders=4, fill_value=5.0)
         tail = _make_item("tail", text_len=12, num_img_tokens=4, num_placeholders=4, fill_value=88.0)
 
-        out = pack_vl_instances(
-            [[small, tail]], adapter=adapter, pack_max_length=12, padding_token_idx=0
-        )
+        out = pack_vl_instances([[small, tail]], adapter=adapter, pack_max_length=12, padding_token_idx=0)
         seq_ctx = out[0]["seq_ctx"]
         assert seq_ctx.pixel_values is not None
         assert seq_ctx.pixel_values.shape == (4, 6)
@@ -281,6 +276,37 @@ class TestPackVLInstancesPostShiftReview:
         # 两个标记确实落在 seq_ctx 前 5 个有效 token 的索引 3 和 4 上
         assert int(ok_markers[0, 3].item()) == MARKER_IMG and int(ok_markers[0, 4].item()) == MARKER_IMG
 
+    def test_broken_placeholder_raises_instead_of_looping(self) -> None:
+        # 坏 adapter 的 no_loss_placeholder 自身不满足 is_valid_item：无论预检全脏还是 post-shift 丢光都立即抛 RuntimeError
+        # 示例:
+        #   placeholder 含 1 个图像 token 但 num_img_tokens=[0] -> is_valid_item=False
+        #   改前: while True 反复回退占位死循环；改后: 第 1 次占位复查失败即抛 RuntimeError，且只生成 1 次占位
+        class _BrokenPlaceholderAdapter(_SimpleMediaAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.placeholder_calls = 0
+
+            def no_loss_placeholder(self) -> dict[str, Any]:
+                self.placeholder_calls += 1
+                bad = super().no_loss_placeholder()
+                bad["input_ids"] = [IMAGE_TOKEN_ID, 0, 0, 0]
+                bad["num_img_tokens"] = [0]
+                return bad
+
+        # 路径 1：预检整包全脏直接回退占位，占位复查失败立即抛错
+        adapter1 = _BrokenPlaceholderAdapter()
+        dirty = _make_item("dirty", text_len=6, num_img_tokens=4, num_placeholders=1)
+        with pytest.raises(RuntimeError, match="no_loss_placeholder"):
+            pack_vl_instances([[dirty]], adapter=adapter1, pack_max_length=16, padding_token_idx=0)
+        assert adapter1.placeholder_calls == 1
+
+        # 路径 2：样本预检合法但 post-shift 丢末 token 后判脏，回退占位再失败也立即抛错
+        adapter2 = _BrokenPlaceholderAdapter()
+        edge = _make_item("edge", text_len=8, num_img_tokens=4, num_placeholders=4, placeholder_start=4)
+        with pytest.raises(RuntimeError, match="no_loss_placeholder"):
+            pack_vl_instances([[edge]], adapter=adapter2, pack_max_length=8, padding_token_idx=0)
+        assert adapter2.placeholder_calls == 1
+
 
 class TestPackVLInstancesMediaAttach:
     """媒体聚合与多 pack 独立性。"""
@@ -291,9 +317,7 @@ class TestPackVLInstancesMediaAttach:
         pack0 = [_make_item("p0a", 6, 2, 2, fill_value=1.0), _make_item("p0b", 6, 3, 3, fill_value=2.0)]
         pack1 = [_make_item("p1a", 6, 4, 4, fill_value=9.0)]
 
-        out = pack_vl_instances(
-            [pack0, pack1], adapter=adapter, pack_max_length=32, padding_token_idx=0
-        )
+        out = pack_vl_instances([pack0, pack1], adapter=adapter, pack_max_length=32, padding_token_idx=0)
         assert len(out) == 2
         pv0 = out[0]["seq_ctx"].pixel_values
         pv1 = out[1]["seq_ctx"].pixel_values

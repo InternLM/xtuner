@@ -188,9 +188,7 @@ class BaseComposeModel(BaseModel):
         self._hf_path: Path | None = None
 
         self.vision_tower = config.vision_config.build() if config.vision_config is not None else None
-        self.multi_modal_projector = (
-            config.projector_config.build() if config.projector_config is not None else None
-        )
+        self.multi_modal_projector = config.projector_config.build() if config.projector_config is not None else None
         self.language_model = config.text_config.build()
 
         self._maybe_enable_compile(self.compile_cfg)

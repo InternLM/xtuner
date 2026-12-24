@@ -181,8 +181,7 @@ class ModelConformanceSuite:
             raise unittest.SkipTest(f"{spec.name}: HF round-trip gate requires a BaseModel")
         _fill_asymmetric_weights(model_a, spec.seed)
         has_asym = any(
-            p.ndim >= 2
-            and (p.shape[-2] != p.shape[-1] or not torch.equal(p.detach(), p.detach().transpose(-2, -1)))
+            p.ndim >= 2 and (p.shape[-2] != p.shape[-1] or not torch.equal(p.detach(), p.detach().transpose(-2, -1)))
             for p in model_a.parameters()
         )
         assert has_asym, f"{spec.name}: expected at least one non-square or non-symmetric weight for round-trip gate"
@@ -228,9 +227,13 @@ class ModelConformanceSuite:
         )
         for key in saved_a:
             ta, tb = saved_a[key].contiguous(), saved_b[key].contiguous()
-            assert ta.shape == tb.shape and ta.dtype == tb.dtype, f"Shape/dtype mismatch on {key}: {ta.shape} vs {tb.shape}"
+            assert ta.shape == tb.shape and ta.dtype == tb.dtype, (
+                f"Shape/dtype mismatch on {key}: {ta.shape} vs {tb.shape}"
+            )
             if ta.numel() > 0:
-                assert torch.equal(ta.view(torch.uint8), tb.view(torch.uint8)), f"Byte mismatch after HF round-trip: {key}"
+                assert torch.equal(ta.view(torch.uint8), tb.view(torch.uint8)), (
+                    f"Byte mismatch after HF round-trip: {key}"
+                )
 
     def test_rl_weight_iterator_hf_parity(self) -> None:
         """RL WeightIterator HF-bucket 导出的 key/shape/dtype（及数值）与 save_hf 完全一致（覆盖 IPC/NCCL/CE）。"""
@@ -450,7 +453,9 @@ class ModelConformanceSuite:
                 f"{spec.name}: model has no non-empty .layers (or language_model.layers) ModuleDict/ModuleList; "
                 "provide ac_carry_check_fn for custom cross-layer Carry stacks"
             )
-        keys: list[Any] = list(layers_ac.keys()) if isinstance(layers_ac, nn.ModuleDict) else list(range(len(layers_ac)))
+        keys: list[Any] = (
+            list(layers_ac.keys()) if isinstance(layers_ac, nn.ModuleDict) else list(range(len(layers_ac)))
+        )
         for k in keys:
             layers_ac[k] = apply_activation_checkpointing(layers_ac[k], preserve_rng_state=True)
 
@@ -470,9 +475,7 @@ class ModelConformanceSuite:
             if p.requires_grad
         }
         params_a = {
-            n.replace("_checkpoint_wrapped_module.", ""): p
-            for n, p in model_ac.named_parameters()
-            if p.requires_grad
+            n.replace("_checkpoint_wrapped_module.", ""): p for n, p in model_ac.named_parameters() if p.requires_grad
         }
         assert set(params_e) == set(params_a)
         compared = 0
@@ -859,7 +862,9 @@ def _sp_default_worker(spec: ModelConformanceSpec) -> None:
     (logits_ref_t * weight).sum().backward()
 
     seq_sp, _ = _sample_inputs_with_seed(spec, model_sp, spec.seed + 11)
-    assert isinstance(seq_sp, SequenceContext), "Default SP gate expects SequenceContext input; use sp_check_fn otherwise"
+    assert isinstance(seq_sp, SequenceContext), (
+        "Default SP gate expects SequenceContext input; use sp_check_fn otherwise"
+    )
     seq_local = copy.deepcopy(seq_sp).split(sp_mesh)
     out_sp = _run_model(spec, model_sp, seq_local, None)
     local_logits = _first_tensor(out_sp)

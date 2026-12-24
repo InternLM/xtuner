@@ -3,7 +3,7 @@ from typing import Any
 
 import torch
 
-from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.model.moe.stack_hooks import StackHooks
 
 from .qwen3 import Qwen3MoE, Qwen3MoE30BA3Config, Qwen3MoE235BA22Config
@@ -39,10 +39,17 @@ class Qwen3VLDeepStackHooks(StackHooks[_DeepStackStaticMeta, None]):
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
     ) -> tuple[torch.Tensor, _DeepStackStaticMeta | None, None]:
-        visual_embeds = seq_ctx.deepstack_visual_embeds
+        # 优先读 1A extras 中的 DeepStackExtra，缺省回退旧顶层 deepstack 字段
+        visual_embeds: list[torch.Tensor] | None
+        visual_pos_masks: torch.Tensor | None
+        extra = seq_ctx.get_extra("deepstack", DeepStackExtra)
+        if extra is not None:
+            visual_embeds, visual_pos_masks = list(extra.visual_embeds), extra.visual_pos_masks
+        else:
+            visual_embeds, visual_pos_masks = seq_ctx.deepstack_visual_embeds, seq_ctx.visual_pos_masks
         if visual_embeds is None:
             return hidden_states, None, None
-        return hidden_states, _DeepStackStaticMeta(visual_embeds, seq_ctx.visual_pos_masks), None
+        return hidden_states, _DeepStackStaticMeta(visual_embeds, visual_pos_masks), None
 
     def after_layer(
         self,

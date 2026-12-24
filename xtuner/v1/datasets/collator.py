@@ -209,14 +209,20 @@ def pack_vl_instances(
                     f"VL pack dropping dirty item (num_tokens={item.get('num_tokens')}); "
                     "placeholder count != expected visual tokens."
                 )
+        used_placeholder = False
         if not kept:
-            logger.warning("VL pack has no valid items after pre-pack validation; falling back to no-loss placeholder.")
+            logger.warning(
+                "VL pack has no valid items after pre-pack validation; falling back to no-loss placeholder."
+            )
             kept = [dict(adapter.no_loss_placeholder())]
+            used_placeholder = True
 
         total_before = sum(int(item["num_tokens"]) for item in kept)
         did_truncate = total_before > pack_max_length
         work_items: list[dict[str, Any]] = [dict(item) for item in kept]
-        truncate_fn: Callable[[Mapping[str, Any], int], dict[str, Any]] | None = getattr(adapter, "truncate_item", None)
+        truncate_fn: Callable[[Mapping[str, Any], int], dict[str, Any]] | None = getattr(
+            adapter, "truncate_item", None
+        )
 
         while True:
             seq_ctx, shifted_labels, packed = build_text_ctx_labels(
@@ -252,7 +258,9 @@ def pack_vl_instances(
             # 不动点收敛：未丢任何样本（candidates 与 packed_items 一一对应），此时 candidates 的逐样本 token
             # 长度之和恰好等于 seq_ctx.input_ids 未补齐长度，seq_ctx 与 attach_media 输入严格对齐，直接退出。
             if candidates and len(survivor_sources) == len(packed_items):
-                unpadded_len = seq_ctx.input_ids.shape[-1] - seq_ctx.num_padding if seq_ctx.input_ids is not None else 0
+                unpadded_len = (
+                    seq_ctx.input_ids.shape[-1] - seq_ctx.num_padding if seq_ctx.input_ids is not None else 0
+                )
                 actual_cand_tokens = sum(len(c["input_ids"]) for c in candidates)
                 assert actual_cand_tokens == unpadded_len, (
                     f"Post-shift candidate token sum {actual_cand_tokens} != seq_ctx valid length {unpadded_len}; "
@@ -260,12 +268,17 @@ def pack_vl_instances(
                 )
                 break
 
+            # 占位项自身未通过复查时不允许再次回退占位，否则错误 adapter 会无限循环
+            if used_placeholder and not survivor_sources:
+                raise RuntimeError("MediaPackAdapter.no_loss_placeholder() failed post-shift is_valid_item check")
+
             # 有末样本因 [:, :-1] 丢 token 被判脏或样本被剔除：用未截断长度的幸存源重建（样本数严格递减，有限步收敛）
             logger.warning(
                 f"VL pack validation dropped {len(packed_items) - len(survivor_sources)} broken item(s) "
                 f"(did_truncate={did_truncate}, post-shift check); rebuilding pack without them."
             )
             work_items = survivor_sources or [dict(adapter.no_loss_placeholder())]
+            used_placeholder = not survivor_sources
 
         seq_ctx = adapter.attach_media(seq_ctx, candidates)
         ret.append({"seq_ctx": seq_ctx, "shifted_labels": shifted_labels})
