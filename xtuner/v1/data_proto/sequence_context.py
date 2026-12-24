@@ -1,5 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import cast
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from enum import IntEnum
+from typing import Any, Literal, NamedTuple, Protocol, TypeVar, cast, runtime_checkable
 
 import torch
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
@@ -7,6 +11,141 @@ from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
 
 from .utils import gather_for_sequence_parallel, pad_to_multiple_of, split_for_sequence_parallel
+
+
+ExtraT = TypeVar("ExtraT")
+
+
+class ModalityId(IntEnum):
+    """Frozen repository-wide semantics for ``SequenceContext.mm_token_type_ids``."""
+
+    TEXT = 0
+    IMAGE = 1
+    VIDEO = 2
+    # AUDIO = 3 为未来 Omni 音频模态预留，冻结整数值以避免后续私有模态 ID 与之冲突。
+    AUDIO = 3
+
+
+@runtime_checkable
+class ContextExtra(Protocol):
+    """Lifecycle contract for model-private payloads stored in ``SequenceContext.extras``.
+
+    Implementations MUST be plain ``__slots__`` classes (never ``@dataclass``) so PyTorch 2.8+ FSDP2
+    ``_apply_to_tensors`` does not call ``dataclasses.replace``, and implement broadcast payload hooks so
+    ``sp_batch_broadcast.py`` sends embedded tensors over NCCL instead of pickling them as metadata.
+    """
+
+    def to(self, device: torch.device | str) -> Self: ...
+
+    def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self: ...
+
+    def to_broadcast_payload(self) -> dict[str, Any]: ...
+
+    @classmethod
+    def from_broadcast_payload(cls, payload: Mapping[str, Any]) -> Self: ...
+
+    @classmethod
+    def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self: ...
+
+
+class DeepStackExtra:
+    """Qwen3-VL DeepStack private payload carried in ``SequenceContext.extras`` as a plain ``__slots__`` class.
+
+    Args:
+        visual_embeds (Sequence[torch.Tensor]): Per-DeepStack-layer visual embeddings.
+        visual_pos_masks (torch.Tensor): Mask of visual token positions in the local sequence.
+    """
+
+    __slots__ = ("visual_embeds", "visual_pos_masks")
+
+    def __init__(self, visual_embeds: Sequence[torch.Tensor], visual_pos_masks: torch.Tensor) -> None:
+        self.visual_embeds = tuple(visual_embeds)
+        self.visual_pos_masks = visual_pos_masks
+
+    def to(self, device: torch.device | str) -> Self:
+        """Move all tensors to ``device`` without mutating the source object.
+
+        Args:
+            device (torch.device | str): Target device.
+
+        Returns:
+            DeepStackExtra: New instance with tensors on ``device``.
+        """
+        return type(self)(
+            visual_embeds=tuple(t.to(device) for t in self.visual_embeds),
+            visual_pos_masks=self.visual_pos_masks.to(device),
+        )
+
+    def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self:
+        """Refuse pass-through on SP > 1 because DeepStack embeds are built per-rank after SP splitting.
+
+        Args:
+            sp_mesh (DeviceMesh): Sequence-parallel mesh.
+            pad_len (int): Global sequence tail padding added for SP divisibility (unused).
+
+        Returns:
+            DeepStackExtra: ``self`` when ``sp_mesh`` does not shard sequences.
+        """
+        if sp_mesh.size() > 1:
+            raise RuntimeError("DeepStackExtra is constructed post-SP and cannot be passed through split_sp().")
+        return self
+
+    def to_broadcast_payload(self) -> dict[str, Any]:
+        """Pack payload for recursive tensor extraction during SP broadcast.
+
+        Returns:
+            dict[str, Any]: Serializable container holding raw tensors and ordinary values.
+        """
+        return {"visual_embeds": self.visual_embeds, "visual_pos_masks": self.visual_pos_masks}
+
+    @classmethod
+    def from_broadcast_payload(cls, payload: Mapping[str, Any]) -> Self:
+        """Rebuild ``DeepStackExtra`` from a restored broadcast payload.
+
+        Args:
+            payload (Mapping[str, Any]): Payload restored by ``sp_batch_broadcast``.
+
+        Returns:
+            DeepStackExtra: Reconstructed instance.
+        """
+        return cls(visual_embeds=tuple(payload["visual_embeds"]), visual_pos_masks=payload["visual_pos_masks"])
+
+    @classmethod
+    def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self:
+        """Concatenate visual embeddings and position masks across packed segments.
+
+        Args:
+            extras (Sequence[Self]): Per-segment ``DeepStackExtra`` payloads.
+            seq_ctxs (Sequence[SequenceContext]): Packed source contexts (unused by DeepStack).
+
+        Returns:
+            DeepStackExtra: Merged payload.
+        """
+        if not extras:
+            raise ValueError("Cannot concatenate empty DeepStackExtra sequence")
+        depth = len(extras[0].visual_embeds)
+        if any(len(e.visual_embeds) != depth for e in extras[1:]):
+            raise ValueError("DeepStackExtra.cat requires matching visual_embeds depth across extras")
+        merged_embeds = tuple(torch.cat([e.visual_embeds[d] for e in extras], dim=0) for d in range(depth))
+        merged_masks = torch.cat([e.visual_pos_masks for e in extras], dim=-1)
+        return cls(visual_embeds=merged_embeds, visual_pos_masks=merged_masks)
+
+
+TransferPolicy = Literal["eager", "keep_cpu_for_sp", "npu_cpu", "unless_offloaded", "meta"]
+CatPolicy = Literal["cat1", "cat_last", "cat0", "cu", "max", "sum", "or", "mm", "list", "extend", "skip"]
+
+
+class _FieldSpec(NamedTuple):
+    """Single-source field declaration driving ``data`` / ``copy`` / ``to`` / ``cat``."""
+
+    arg: str  # Constructor and copy(**overrides) keyword name
+    transfer: TransferPolicy
+    cat: CatPolicy = "skip"
+    attr: str = ""  # Attribute name when different from constructor keyword
+
+    @property
+    def attr_name(self) -> str:
+        return self.attr or self.arg
 
 
 # Avoid using dataclass decorator here to get rid of extra ops called in pytorch 2.8 and above
@@ -29,7 +168,42 @@ class SequenceContext:
             Maximum sequence length for key state.
     """
 
-    TEXT_MODALITY_ID = 0
+    TEXT_MODALITY_ID = int(ModalityId.TEXT)
+
+    # 单一字段表统一驱动 .data / .copy() / .to() / .cat()，显式声明 H2D 策略避免新增字段时漏改或误搬媒体大张量。
+    _FIELD_REGISTRY: tuple[_FieldSpec, ...] = (
+        _FieldSpec("input_ids", "eager", "cat1"),
+        _FieldSpec("inputs_embeds", "eager", "cat1"),
+        _FieldSpec("position_ids", "eager", "cat_last"),
+        _FieldSpec("cu_seq_lens_q", "npu_cpu", "cu"),
+        _FieldSpec("cu_seq_lens_k", "npu_cpu", "cu"),
+        _FieldSpec("cu_seq_lens_q_cpu", "meta"),
+        _FieldSpec("max_length_q", "meta", "max"),
+        _FieldSpec("max_length_k", "meta", "max"),
+        _FieldSpec("num_padding", "meta", "sum"),
+        _FieldSpec("raw_num_padding", "meta"),
+        _FieldSpec("sequence_parallel_mesh", "meta"),
+        _FieldSpec("block_table", "eager"),
+        _FieldSpec("device", "meta"),
+        _FieldSpec("image_grid_thw", "eager", "cat0"),
+        # pixel_values / pixel_values_videos 在 Vision SP 切分前是整批大图，.to(device) 必须留 CPU 防 4-5GB H2D。
+        _FieldSpec("pixel_values", "keep_cpu_for_sp", "cat0"),
+        _FieldSpec("pixel_values_videos", "keep_cpu_for_sp", "cat0"),
+        _FieldSpec("video_grid_thw", "eager", "cat0"),
+        _FieldSpec("num_img_tokens", "meta", "extend"),
+        _FieldSpec("mm_token_type_ids", "eager", "mm"),
+        _FieldSpec("rollout_routed_experts", "unless_offloaded", "list"),
+        _FieldSpec("offload_rollout_routed_experts", "meta", "or"),
+        _FieldSpec("rollout_routed_experts_sp_meta", "meta", attr="_rollout_routed_experts_sp_meta"),
+        # Stage 1 过渡期保留顶层 deepstack 兼容字段；模型私有负载新契约走 extras。
+        _FieldSpec("deepstack_visual_embeds", "meta"),
+        _FieldSpec("visual_pos_masks", "meta"),
+        _FieldSpec("raw_input_ids", "eager", attr="_raw_input_ids"),
+        _FieldSpec("raw_inputs_embeds", "eager", attr="_raw_inputs_embeds"),
+        _FieldSpec("shard_start", "meta", attr="_shard_start"),
+        _FieldSpec("shard_size", "meta", attr="_shard_size"),
+        _FieldSpec("extras", "meta"),
+    )
 
     input_ids: torch.LongTensor | None  # shape (1, seq_len)
     cu_seq_lens_q: torch.IntTensor
@@ -38,11 +212,15 @@ class SequenceContext:
     max_length_q: torch.Tensor
     max_length_k: torch.Tensor
     num_padding: int
+    raw_num_padding: (
+        int  # Global tail padding (collator + SP alignment); local num_padding only masks this rank's tail.
+    )
     sequence_parallel_mesh: DeviceMesh | None
     block_table: torch.Tensor | None
     device: str | torch.device  # TODO: 这个地方有点乱，到处是 device
     position_ids: torch.LongTensor | None
     seq_idx: torch.IntTensor | None
+    extras: dict[str, ContextExtra]
 
     # Qwen3VL
     image_grid_thw: torch.Tensor | None
@@ -56,7 +234,7 @@ class SequenceContext:
     # Glm53VL
     pixel_values_videos: torch.FloatTensor | None
     video_grid_thw: torch.Tensor | None
-    mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids
+    mm_token_type_ids: torch.Tensor | None  # ModalityId: 0=text, 1=image, 2=video, 3=audio; same layout as input_ids
 
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
@@ -102,6 +280,8 @@ class SequenceContext:
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
+        extras: Mapping[str, ContextExtra] | None = None,
+        raw_num_padding: int | None = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -122,6 +302,7 @@ class SequenceContext:
         else:
             self.max_length_k = max_length_k
         self.num_padding = num_padding
+        self.raw_num_padding = num_padding if raw_num_padding is None else raw_num_padding
         self.sequence_parallel_mesh = sequence_parallel_mesh
         self.block_table = block_table
         self.device = device
@@ -144,6 +325,7 @@ class SequenceContext:
         self._shard_start = shard_start
         self._shard_size = shard_size
         self.seq_idx = None
+        self.extras = dict(extras) if extras is not None else {}
 
         # `DeviceMesh.get_local_rank` is not compatible with `torch.compile`, we calculate `_sp_rank` in
         # `SequenceContext`
@@ -223,234 +405,279 @@ class SequenceContext:
         )
 
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
+        """Split sequence-aligned fields across ``sequence_parallel_mesh`` without mutating ``self``.
+
+        Args:
+            sequence_parallel_mesh (DeviceMesh | None): Target SP mesh; falls back to ``self.sequence_parallel_mesh``.
+
+        Returns:
+            Self: Local SP shard context with tail-only ``num_padding`` and bound ``sp_rank`` metadata.
+        """
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
-        self.sequence_parallel_mesh = sequence_parallel_mesh
-
         if sequence_parallel_mesh is None:
             assert self._rollout_routed_experts_sp_meta is None, (
                 "Pre-sharded rollout_routed_experts requires a matching sequence_parallel_mesh in split()"
             )
             return self
 
-        multiple_of = sequence_parallel_mesh.size()
-        if self.input_ids is not None:
-            pad_input_ids = pad_to_multiple_of(self.input_ids, 0, multiple_of, 1)
-            sp_input_ids = cast(
-                torch.LongTensor, split_for_sequence_parallel(pad_input_ids, dim=1, sp_mesh=sequence_parallel_mesh)
-            )
-            new_padding = pad_input_ids.numel() - self.input_ids.numel()
-            if new_padding > 0:
-                if self.num_padding > 0:
-                    new_cu_seq_lens = self.cu_seq_lens_q.clone()
-                    new_cu_seq_lens[-1] += new_padding
-                else:
-                    new_cu_seq_lens = torch.ones(self.cu_seq_lens_q.numel() + 1, dtype=torch.int32, device=self.device)
-                    new_cu_seq_lens[: self.cu_seq_lens_q.numel()] = self.cu_seq_lens_q.clone()
-                    new_cu_seq_lens[-1] = self.cu_seq_lens_q[-1] + new_padding
-            else:
+        sp_size = sequence_parallel_mesh.size()
+        local_rank = sequence_parallel_mesh.get_local_rank()
+        seq_tensor = self.input_ids if self.input_ids is not None else self.inputs_embeds
+        assert seq_tensor is not None, "SequenceContext.split requires input_ids or inputs_embeds"
+        seq_len = seq_tensor.shape[1]
+        pad_len = (-seq_len) % sp_size
+        shard_size = (seq_len + pad_len) // sp_size
+        start = shard_size * local_rank
+        end = start + shard_size
+        # 尾部 padding 只落在覆盖全局序列末尾的分片上，前部 SP rank 的 num_padding 必须为 0。
+        num_non_padding = seq_len - self.num_padding
+        sp_num_padding = max(0, min(shard_size, end - num_non_padding))
+
+        pad_input_ids = pad_to_multiple_of(self.input_ids, 0, sp_size, 1) if self.input_ids is not None else None
+        sp_input_ids = (
+            cast(torch.LongTensor, split_for_sequence_parallel(pad_input_ids, dim=1, sp_mesh=sequence_parallel_mesh))
+            if pad_input_ids is not None
+            else None
+        )
+        # 偏移与最大长度对任意序列载体（input_ids 或 inputs_embeds）统一按 pad_len 更新，不依赖 input_ids。
+        if pad_len > 0:
+            if self.num_padding > 0:
                 new_cu_seq_lens = self.cu_seq_lens_q.clone()
-            new_cu_seq_lens = cast(torch.IntTensor, new_cu_seq_lens)
-            new_cu_seq_lens_cpu = self.cu_seq_lens_q_cpu
-            if new_cu_seq_lens_cpu is not None and new_padding > 0:
-                if self.num_padding > 0:
-                    new_cu_seq_lens_cpu = cast(torch.IntTensor, new_cu_seq_lens_cpu.clone())
-                    new_cu_seq_lens_cpu[-1] += new_padding
-                else:
-                    new_cu_seq_lens_cpu = cast(
-                        torch.IntTensor, torch.cat((new_cu_seq_lens_cpu, new_cu_seq_lens_cpu[-1:] + new_padding))
-                    )
-            lengths = (
-                new_cu_seq_lens_cpu[1:] - new_cu_seq_lens_cpu[:-1]
-                if new_cu_seq_lens_cpu is not None
-                else self.seq_lens_q
-            )
-            new_max_length = cast(int, max(lengths.max().item(), new_padding))
-            num_non_padding = self.input_ids.shape[1] - self.num_padding
-            start = sp_input_ids.shape[1] * sequence_parallel_mesh.get_local_rank()
-            end = start + sp_input_ids.shape[1]
-            sp_num_padding = max(0, min(sp_input_ids.shape[1], end - num_non_padding))
-            shard_size = sp_input_ids.shape[1]
-
-            if self.position_ids is not None:
-                pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
-                position_ids = cast(
-                    torch.LongTensor,
-                    split_for_sequence_parallel(pad_position_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
-                )
-                self.position_ids = position_ids
-
-            if self.mm_token_type_ids is not None:
-                # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
-                # from a local shard's begin/end tokens alone.
-                pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
-                self.mm_token_type_ids = cast(
-                    torch.Tensor,
-                    split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
-                )
-
-            sp_rollout_routed_experts = self.rollout_routed_experts
-            sp_routed_meta: tuple[int, int] | None = None
-            if sp_rollout_routed_experts is not None:
-                assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
-                    f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
-                )
-                expected_meta = (multiple_of, sequence_parallel_mesh.get_local_rank())
-                if self._rollout_routed_experts_sp_meta is not None:
-                    assert self._rollout_routed_experts_sp_meta == expected_meta, (
-                        f"Pre-sharded rollout_routed_experts SP meta {self._rollout_routed_experts_sp_meta} "
-                        f"!= expected {expected_meta}"
-                    )
-                    assert sp_rollout_routed_experts.size(0) == shard_size, (
-                        f"Pre-sharded rollout_routed_experts.size(0) {sp_rollout_routed_experts.size(0)} "
-                        f"!= SP shard_size {shard_size}"
-                    )
-                    sp_routed_meta = expected_meta
-                else:
-                    pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, multiple_of, 0)
-                    sp_rollout_routed_experts = split_for_sequence_parallel(
-                        pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
-                    )
-                    sp_routed_meta = expected_meta if multiple_of > 1 else None
+                new_cu_seq_lens[-1] += pad_len
             else:
-                assert self._rollout_routed_experts_sp_meta is None, (
-                    "Pre-sharded rollout_routed_experts metadata set without rollout_routed_experts"
+                new_cu_seq_lens = torch.ones(
+                    self.cu_seq_lens_q.numel() + 1, dtype=torch.int32, device=self.cu_seq_lens_q.device
                 )
+                new_cu_seq_lens[: self.cu_seq_lens_q.numel()] = self.cu_seq_lens_q.clone()
+                new_cu_seq_lens[-1] = self.cu_seq_lens_q[-1] + pad_len
+        else:
+            new_cu_seq_lens = self.cu_seq_lens_q.clone()
+        new_cu_seq_lens = cast(torch.IntTensor, new_cu_seq_lens)
+        new_cu_seq_lens_cpu = self.cu_seq_lens_q_cpu
+        if new_cu_seq_lens_cpu is not None and pad_len > 0:
+            if self.num_padding > 0:
+                new_cu_seq_lens_cpu = cast(torch.IntTensor, new_cu_seq_lens_cpu.clone())
+                new_cu_seq_lens_cpu[-1] += pad_len
+            else:
+                new_cu_seq_lens_cpu = cast(
+                    torch.IntTensor, torch.cat((new_cu_seq_lens_cpu, new_cu_seq_lens_cpu[-1:] + pad_len))
+                )
+        lengths = (
+            new_cu_seq_lens_cpu[1:] - new_cu_seq_lens_cpu[:-1]
+            if new_cu_seq_lens_cpu is not None
+            else new_cu_seq_lens[1:] - new_cu_seq_lens[:-1]
+        )
+        new_max_length: torch.Tensor | int = int(max(lengths.max().item(), pad_len))
 
-            sp_seq_ctx = self.__class__(
-                input_ids=sp_input_ids,
-                cu_seq_lens_q=new_cu_seq_lens,
-                cu_seq_lens_k=new_cu_seq_lens,
-                cu_seq_lens_q_cpu=new_cu_seq_lens_cpu,
-                max_length_q=new_max_length,
-                max_length_k=new_max_length,
-                num_padding=sp_num_padding,
-                position_ids=self.position_ids,
-                block_table=self.block_table,
-                device=sp_input_ids.device,
-                sequence_parallel_mesh=sequence_parallel_mesh,
-                # TODO: 没有 copy 方法比较难受,容易漏掉变量
-                pixel_values=self.pixel_values,
-                image_grid_thw=self.image_grid_thw,
-                inputs_embeds=self.inputs_embeds,
-                num_img_tokens=self.num_img_tokens,
-                pixel_values_videos=self.pixel_values_videos,
-                video_grid_thw=self.video_grid_thw,
-                mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=sp_rollout_routed_experts,
-                offload_rollout_routed_experts=self.offload_rollout_routed_experts,
-                rollout_routed_experts_sp_meta=sp_routed_meta,
-                raw_input_ids=cast(torch.LongTensor, pad_input_ids),
-                shard_start=start,
-                shard_size=shard_size,
+        pad_inputs_embeds = (
+            pad_to_multiple_of(self.inputs_embeds, 0, sp_size, 1) if self.inputs_embeds is not None else None
+        )
+        sp_inputs_embeds = (
+            cast(
+                torch.FloatTensor,
+                split_for_sequence_parallel(pad_inputs_embeds, dim=1, sp_mesh=sequence_parallel_mesh),
             )
-            return sp_seq_ctx
+            if pad_inputs_embeds is not None
+            else None
+        )
+        local_position_ids = self.position_ids
+        if local_position_ids is not None:
+            # 与 input_ids 走同一套 pad/split，且不原地改写 self.position_ids。
+            local_position_ids = cast(
+                torch.LongTensor,
+                split_for_sequence_parallel(
+                    pad_to_multiple_of(local_position_ids, 0, sp_size, -1), dim=-1, sp_mesh=sequence_parallel_mesh
+                ),
+            )
+        local_mm_token_type_ids = self.mm_token_type_ids
+        if local_mm_token_type_ids is not None:
+            # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
+            # from a local shard's begin/end tokens alone.
+            local_mm_token_type_ids = cast(
+                torch.Tensor,
+                split_for_sequence_parallel(
+                    pad_to_multiple_of(local_mm_token_type_ids, 0, sp_size, -1), dim=-1, sp_mesh=sequence_parallel_mesh
+                ),
+            )
+
+        sp_rollout_routed_experts = self.rollout_routed_experts
+        sp_routed_meta: tuple[int, int] | None = None
+        if sp_rollout_routed_experts is not None:
+            assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
+                f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
+            )
+            expected_meta = (sp_size, local_rank)
+            if self._rollout_routed_experts_sp_meta is not None:
+                assert self._rollout_routed_experts_sp_meta == expected_meta, (
+                    f"Pre-sharded rollout_routed_experts SP meta {self._rollout_routed_experts_sp_meta} "
+                    f"!= expected {expected_meta}"
+                )
+                assert sp_rollout_routed_experts.size(0) == shard_size, (
+                    f"Pre-sharded rollout_routed_experts.size(0) {sp_rollout_routed_experts.size(0)} "
+                    f"!= SP shard_size {shard_size}"
+                )
+                sp_routed_meta = expected_meta
+            else:
+                pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, sp_size, 0)
+                sp_rollout_routed_experts = split_for_sequence_parallel(
+                    pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
+                )
+                sp_routed_meta = expected_meta if sp_size > 1 else None
         else:
             assert self._rollout_routed_experts_sp_meta is None, (
-                "Pre-sharded rollout_routed_experts requires input_ids in split()"
+                "Pre-sharded rollout_routed_experts metadata set without rollout_routed_experts"
             )
-            return self
+
+        split_extras = {k: v.split_sp(sequence_parallel_mesh, pad_len=pad_len) for k, v in self.extras.items()}
+        sp_seq_ctx = self.copy(
+            input_ids=sp_input_ids,
+            inputs_embeds=sp_inputs_embeds,
+            position_ids=local_position_ids,
+            cu_seq_lens_q=new_cu_seq_lens,
+            cu_seq_lens_k=new_cu_seq_lens,
+            cu_seq_lens_q_cpu=new_cu_seq_lens_cpu,
+            max_length_q=new_max_length,
+            max_length_k=new_max_length,
+            num_padding=sp_num_padding,
+            raw_num_padding=self.num_padding + pad_len,
+            device=seq_tensor.device,
+            mm_token_type_ids=local_mm_token_type_ids,
+            rollout_routed_experts=sp_rollout_routed_experts,
+            rollout_routed_experts_sp_meta=sp_routed_meta,
+            deepstack_visual_embeds=None,
+            visual_pos_masks=None,
+            raw_input_ids=pad_input_ids,
+            raw_inputs_embeds=pad_inputs_embeds,
+            shard_start=start,
+            shard_size=shard_size,
+            extras=split_extras,
+        ).set_sp_mesh(sequence_parallel_mesh)
+        return sp_seq_ctx
 
     @classmethod
-    def cat(cls, sequence_context_list: list["SequenceContext"]) -> "SequenceContext":
-        packed_input_ids: list[torch.Tensor] = []
-        cu_seq_lens_q: list[torch.IntTensor] = []
-        cu_seq_lens_k: list[torch.IntTensor] = []
-        max_length_q = 0
-        max_length_k = 0
-        num_padding = 0
-        device = []
-        inputs_embeds = []
+    def cat(cls, sequence_context_list: Sequence["SequenceContext"]) -> Self:
+        """Pack multiple sequence contexts along the sequence dimension.
 
-        pixel_values: list | torch.Tensor | None
-        pixel_values = []
+        Args:
+            sequence_context_list (Sequence[SequenceContext]): Contexts to concatenate.
 
-        image_grid_thw = []
-        num_img_tokens = []
-        position_ids = []
-        rollout_routed_experts = []
-        offload_rollout_routed_experts = False
+        Returns:
+            Self: Packed context with merged modality ids, offsets, and ``extras``.
+        """
+        assert sequence_context_list, "SequenceContext.cat requires at least one sequence context"
+        for seq_ctx in sequence_context_list:
+            assert seq_ctx.sequence_parallel_mesh is None
+            assert seq_ctx._rollout_routed_experts_sp_meta is None
 
-        pixel_values_videos: list | torch.Tensor | None
-        pixel_values_videos = []
-        video_grid_thw = []
-        mm_token_type_ids = []
+        devices = {torch.device(seq_ctx.device) for seq_ctx in sequence_context_list}
+        assert len(devices) == 1, f"All sequence contexts must be on the same device. Got {devices}"
+
         # 提前找到首个非空模态标记张量：pack 开头也可能是纯文本或 padding。
         # 后续补零沿用它的 dtype/device；若整个 pack 都没有模态标记，则保持原行为。
         mm_reference = next(
             (ctx.mm_token_type_ids for ctx in sequence_context_list if ctx.mm_token_type_ids is not None), None
         )
+        packed: dict[str, Any] = {"device": next(iter(devices))}
+        for spec in cls._FIELD_REGISTRY:
+            values = [getattr(ctx, spec.attr_name) for ctx in sequence_context_list]
+            non_none = [v for v in values if v is not None]
+            if spec.cat == "cat1":
+                packed[spec.arg] = torch.cat(non_none, dim=1) if non_none else None
+            elif spec.cat == "cat_last":
+                packed[spec.arg] = torch.cat(non_none, dim=-1) if non_none else None
+            elif spec.cat == "cat0":
+                if not non_none:
+                    packed[spec.arg] = None
+                elif isinstance(non_none[0], torch.Tensor):
+                    packed[spec.arg] = torch.cat(non_none, dim=0)
+                else:
+                    packed[spec.arg] = non_none
+            elif spec.cat == "cu":
+                cu_offsets: list[torch.Tensor] = []
+                for ctx in sequence_context_list:
+                    cu = getattr(ctx, spec.attr_name)
+                    cu_offsets.append(cu if not cu_offsets else (cu + cu_offsets[-1][-1])[1:])
+                packed[spec.arg] = torch.cat(cu_offsets, dim=0)
+            elif spec.cat == "max":
+                packed[spec.arg] = max(values)
+            elif spec.cat == "sum":
+                packed[spec.arg] = sum(values)
+            elif spec.cat == "or":
+                packed[spec.arg] = any(values)
+            elif spec.cat == "extend":
+                extended: list[Any] = []
+                for item in non_none:
+                    extended.extend(item)
+                packed[spec.arg] = extended if extended else None
+            elif spec.cat == "mm":
+                packed[spec.arg] = (
+                    torch.cat(
+                        [cls._pack_mm_token_type_ids(ctx, mm_reference) for ctx in sequence_context_list],  # type: ignore[arg-type]
+                        dim=-1,
+                    )
+                    if mm_reference is not None
+                    else None
+                )
+            elif spec.cat == "list":
+                packed[spec.arg] = non_none if non_none else None
 
-        for seq_ctx in sequence_context_list:
-            assert seq_ctx.sequence_parallel_mesh is None
-            assert seq_ctx._rollout_routed_experts_sp_meta is None
-            if seq_ctx.input_ids is not None:
-                packed_input_ids.append(seq_ctx.input_ids)
-            cu_seq_lens_q.append(
-                seq_ctx.cu_seq_lens_q  # type: ignore
-                if len(cu_seq_lens_q) == 0
-                else (seq_ctx.cu_seq_lens_q + cu_seq_lens_q[-1][-1])[1:]
+        # extras 键集合必须一致（全空或同名齐全），不一致时显式报错而非静默丢弃模型私有负载。
+        extra_keys = set(sequence_context_list[0].extras)
+        for ctx in sequence_context_list[1:]:
+            if set(ctx.extras) != extra_keys:
+                raise ValueError("SequenceContext.cat requires matching extras keys across packed contexts")
+        extras: dict[str, ContextExtra] = {}
+        for key in sorted(extra_keys):
+            extra_cls: Any = type(sequence_context_list[0].extras[key])
+            if any(type(ctx.extras[key]) is not extra_cls for ctx in sequence_context_list[1:]):
+                raise TypeError(f"SequenceContext.cat requires matching ContextExtra types for key {key!r}")
+            extras[key] = extra_cls.cat(
+                [ctx.extras[key] for ctx in sequence_context_list], list(sequence_context_list)
             )
-            cu_seq_lens_k.append(
-                seq_ctx.cu_seq_lens_k  # type: ignore
-                if len(cu_seq_lens_k) == 0
-                else (seq_ctx.cu_seq_lens_k + cu_seq_lens_k[-1][-1])[1:]
+        packed["extras"] = extras
+        return cls(**packed)
+
+    @classmethod
+    def from_list(cls, sequence_context_list: Sequence["SequenceContext"]) -> Self:
+        """Concatenate a sequence of contexts (alias entry for ``cat``).
+
+        Args:
+            sequence_context_list (Sequence[SequenceContext]): Contexts to concatenate.
+
+        Returns:
+            Self: Packed context.
+        """
+        return cls.cat(sequence_context_list)
+
+    def get_extra(self, key: str, expected_type: type[ExtraT]) -> ExtraT | None:
+        """Read a typed private payload from ``extras``, failing fast on type mismatch.
+
+        Args:
+            key (str): Extra key.
+            expected_type (type[ExtraT]): Expected payload class.
+
+        Returns:
+            ExtraT | None: Stored payload, or ``None`` if absent.
+        """
+        val = self.extras.get(key)
+        if val is not None and not isinstance(val, expected_type):
+            raise TypeError(
+                f"SequenceContext.extras[{key!r}] expected {expected_type.__name__}, got {type(val).__name__}"
             )
-            max_length_q = max(max_length_q, seq_ctx.max_length_q)  # type: ignore[call-overload]
-            max_length_k = max(max_length_k, seq_ctx.max_length_k)  # type: ignore[call-overload]
-            num_padding += seq_ctx.num_padding
-            device.append(torch.device(seq_ctx.device))
-            if seq_ctx.inputs_embeds is not None:
-                inputs_embeds.append(seq_ctx.inputs_embeds)
-            if seq_ctx.pixel_values is not None:
-                pixel_values.append(seq_ctx.pixel_values)
-            if seq_ctx.image_grid_thw is not None:
-                image_grid_thw.append(seq_ctx.image_grid_thw)
-            if seq_ctx.num_img_tokens is not None:
-                num_img_tokens.extend(seq_ctx.num_img_tokens)
-            if seq_ctx.pixel_values_videos is not None:
-                pixel_values_videos.append(seq_ctx.pixel_values_videos)
-            if seq_ctx.video_grid_thw is not None:
-                video_grid_thw.append(seq_ctx.video_grid_thw)
-            if mm_reference is not None:
-                mm_token_type_ids.append(cls._pack_mm_token_type_ids(seq_ctx, mm_reference))
-            if seq_ctx.rollout_routed_experts is not None:
-                rollout_routed_experts.append(seq_ctx.rollout_routed_experts)
-            offload_rollout_routed_experts = offload_rollout_routed_experts or seq_ctx.offload_rollout_routed_experts
-            position_ids.append(seq_ctx.position_ids)
-        assert len(set(device)) == 1, f"All sequence contexts must be on the same device. Got {set(device)}"
+        return cast(ExtraT | None, val)
 
-        if pixel_values:
-            if isinstance(pixel_values[0], torch.Tensor):
-                pixel_values = torch.cat(pixel_values, dim=0)
-        else:
-            pixel_values = None
+    def with_extra(self, key: str, value: ContextExtra) -> Self:
+        """Return a shallow copy with ``extras[key] = value`` (source context is unchanged).
 
-        if pixel_values_videos:
-            if isinstance(pixel_values_videos[0], torch.Tensor):
-                pixel_values_videos = torch.cat(pixel_values_videos, dim=0)
-        else:
-            pixel_values_videos = None
+        Args:
+            key (str): Extra key.
+            value (ContextExtra): Payload implementing the ``ContextExtra`` protocol.
 
-        return cls(
-            input_ids=torch.cat(packed_input_ids, dim=1) if len(packed_input_ids) > 0 else None,  # type: ignore
-            cu_seq_lens_q=torch.cat(cu_seq_lens_q, dim=0),  # type: ignore
-            cu_seq_lens_k=torch.cat(cu_seq_lens_k, dim=0),  # type: ignore
-            max_length_q=max_length_q,
-            max_length_k=max_length_k,
-            num_padding=num_padding,
-            device=device[0],
-            inputs_embeds=torch.cat(inputs_embeds, dim=1) if inputs_embeds else None,  # type: ignore
-            pixel_values=pixel_values,  # type: ignore
-            image_grid_thw=torch.cat(image_grid_thw, dim=0) if image_grid_thw else None,  # type: ignore
-            num_img_tokens=num_img_tokens if num_img_tokens else None,
-            pixel_values_videos=pixel_values_videos,  # type: ignore
-            video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
-            mm_token_type_ids=torch.cat(mm_token_type_ids, dim=-1) if mm_token_type_ids else None,  # type: ignore
-            position_ids=torch.cat(position_ids, dim=-1) if position_ids else None,  # type: ignore
-            rollout_routed_experts=rollout_routed_experts if len(rollout_routed_experts) > 0 else None,  # type: ignore
-            offload_rollout_routed_experts=offload_rollout_routed_experts,
-        )
+        Returns:
+            Self: New context carrying the updated ``extras`` dict.
+        """
+        return self.copy(extras={**self.extras, key: value})
 
     @property
     def mask(self) -> torch.BoolTensor:
@@ -600,157 +827,86 @@ class SequenceContext:
         self.rollout_routed_experts = routed_experts
         self._rollout_routed_experts_sp_meta = sp_meta
 
-    def copy(self, **overrides) -> Self:
-        """Create a shallow copy of the SequenceContext with optional attribute
-        overrides.
+    def copy(self, **overrides: Any) -> Self:
+        """Create a shallow copy of the SequenceContext with optional attribute overrides.
 
         Args:
-            **overrides: Keyword arguments to override specific attributes in the copy.
+            overrides (Any): Keyword arguments overriding constructor fields. Overriding ``input_ids`` or
+                ``inputs_embeds`` invalidates the matching raw cache unless explicitly supplied.
 
         Returns:
-            Self: A new SequenceContext instance with copied attributes.
+            Self: A new SequenceContext instance with copied fields and a shallow-copied ``extras`` dict.
         """
-        return self.__class__(
-            input_ids=overrides.get("input_ids", self.input_ids),
-            cu_seq_lens_q=overrides.get("cu_seq_lens_q", self.cu_seq_lens_q),
-            cu_seq_lens_k=overrides.get("cu_seq_lens_k", self.cu_seq_lens_k),
-            cu_seq_lens_q_cpu=overrides.get(
-                "cu_seq_lens_q_cpu", self.cu_seq_lens_q_cpu if "cu_seq_lens_q" not in overrides else None
-            ),
-            max_length_q=overrides.get("max_length_q", self.max_length_q),
-            max_length_k=overrides.get("max_length_k", self.max_length_k),
-            num_padding=overrides.get("num_padding", self.num_padding),
-            sequence_parallel_mesh=overrides.get("sequence_parallel_mesh", self.sequence_parallel_mesh),
-            block_table=overrides.get("block_table", self.block_table),
-            device=overrides.get("device", self.device),
-            position_ids=overrides.get("position_ids", self.position_ids),
-            image_grid_thw=overrides.get("image_grid_thw", self.image_grid_thw),
-            deepstack_visual_embeds=overrides.get("deepstack_visual_embeds", self.deepstack_visual_embeds),
-            visual_pos_masks=overrides.get("visual_pos_masks", self.visual_pos_masks),
-            pixel_values=overrides.get("pixel_values", self.pixel_values),
-            inputs_embeds=overrides.get("inputs_embeds", self.inputs_embeds),
-            num_img_tokens=overrides.get("num_img_tokens", self.num_img_tokens),
-            pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
-            video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
-            mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
-            rollout_routed_experts=overrides.get("rollout_routed_experts", self.rollout_routed_experts),
-            offload_rollout_routed_experts=overrides.get(
-                "offload_rollout_routed_experts", self.offload_rollout_routed_experts
-            ),
-            rollout_routed_experts_sp_meta=overrides.get(
-                "rollout_routed_experts_sp_meta",
-                self._rollout_routed_experts_sp_meta if "rollout_routed_experts" not in overrides else None,
-            ),
-            raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
-            raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
-            shard_start=overrides.get("shard_start", self._shard_start),
-            shard_size=overrides.get("shard_size", self._shard_size),
-        )
-
-    def to(self, device: torch.device | str):
-        """Move all tensors in the context to the specified device.
-
-        Args:
-            device: The target device to move tensors to.
-
-        Returns:
-            Self: The context with tensors moved to the target device.
-        """
-        self.input_ids = self.input_ids.to(device)  # type: ignore
-        # Keep shared training boundaries shared after transfer; the retained CPU
-        # offsets then describe both query and key without a second GPU copy.
-        shared_cu_seq_lens = self.cu_seq_lens_q is self.cu_seq_lens_k
-        if device == "npu" or isinstance(device, torch.device) and device.type == "npu":
-            self.cu_seq_lens_q = self.cu_seq_lens_q.cpu()  # type: ignore
-            self.cu_seq_lens_k = self.cu_seq_lens_q if shared_cu_seq_lens else self.cu_seq_lens_k.cpu()  # type: ignore
-        else:
-            self.cu_seq_lens_q = self.cu_seq_lens_q.to(device)  # type: ignore
-            self.cu_seq_lens_k = self.cu_seq_lens_q if shared_cu_seq_lens else self.cu_seq_lens_k.to(device)  # type: ignore
-        if self.cu_seq_lens_q.device.type == "cpu":
-            self.cu_seq_lens_q_cpu = self.cu_seq_lens_q
-
-        if self.position_ids is not None and hasattr(self.position_ids, "to"):
-            self.position_ids = self.position_ids.to(device)  # type: ignore
-
-        if self.block_table is not None and hasattr(self.block_table, "to"):
-            self.block_table = self.block_table.to(device)  # type: ignore
-
-        #################################################################################################
-        # Background:
-        # `Trainer.fit` performs sequence-parallel slicing of the inputs. For text-only training this is
-        # straightforward — just slice `input_ids`. For VL training, however, splitting `pixel_values` is
-        # model-aware, so we deliberately do not slice it inside `SequenceContext`; the model handles it
-        # downstream in its forward pass.
-
-        # Given that, although `trainer` never slices `pixel_values`, it still calls `.to(device)` on it.
-        # Because `pixel_values` here is the full, un-sliced tensor, image/video-heavy batches trigger a
-        # single huge H2D — empirically up to 4–5 GB per step — which hurts both peak memory and step
-        # time significantly. So we intentionally skip the device move here and keep `pixel_values` on
-        # CPU; the model is responsible for moving its own slice to device after the SP split.
-
-        # TODO: hardcoding this is obviously not a great fix. Leaving it to the next person to do better.
-
-        # if self.pixel_values is not None and hasattr(self.pixel_values, "to"):
-        #     self.pixel_values = self.pixel_values.to(device)  # type: ignore
-        #################################################################################################
-
-        if self.inputs_embeds is not None and hasattr(self.inputs_embeds, "to"):
-            self.inputs_embeds = self.inputs_embeds.to(device)  # type: ignore
-
-        if self.image_grid_thw is not None and hasattr(self.image_grid_thw, "to"):
-            self.image_grid_thw = self.image_grid_thw.to(device)  # type: ignore
-
-        if self.video_grid_thw is not None and hasattr(self.video_grid_thw, "to"):
-            self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
-
-        if self.mm_token_type_ids is not None and hasattr(self.mm_token_type_ids, "to"):
-            self.mm_token_type_ids = self.mm_token_type_ids.to(device)  # type: ignore
-
-        # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
-
+        payload = self.data
+        if "input_ids" in overrides and "raw_input_ids" not in overrides:
+            payload["raw_input_ids"] = None
+        if "inputs_embeds" in overrides and "raw_inputs_embeds" not in overrides:
+            payload["raw_inputs_embeds"] = None
+        if "cu_seq_lens_q" in overrides and "cu_seq_lens_q_cpu" not in overrides:
+            payload["cu_seq_lens_q_cpu"] = None
+        if "rollout_routed_experts" in overrides and "rollout_routed_experts_sp_meta" not in overrides:
+            payload["rollout_routed_experts_sp_meta"] = None
+        # 非 SP 上下文 num_padding 被覆盖且未显式传 raw_num_padding 时，重置 None 让 __init__ 与 num_padding 对齐；
+        # SP 分片上 num_padding 只是本 rank 尾部掩码，不能覆盖全局 raw_num_padding。
         if (
-            self.rollout_routed_experts is not None
-            and not self.offload_rollout_routed_experts
-            and hasattr(self.rollout_routed_experts, "to")
+            "num_padding" in overrides
+            and "raw_num_padding" not in overrides
+            and overrides.get("sequence_parallel_mesh", self.sequence_parallel_mesh) is None
         ):
-            self.rollout_routed_experts = self.rollout_routed_experts.to(device)  # type: ignore
+            payload["raw_num_padding"] = None
+        payload.update(overrides)
+        return self.__class__(**payload)
 
+    def to(self, device: torch.device | str) -> Self:
+        """Move tensors to ``device`` in place according to each field's transfer policy.
+
+        ``pixel_values`` and ``pixel_values_videos`` intentionally stay on CPU so Vision SP sharding can slice
+        full-batch media before paying H2D cost; NPU keeps ``cu_seq_lens_q/k`` on CPU with shared identity.
+
+        Args:
+            device (torch.device | str): The target device to move tensors to.
+
+        Returns:
+            Self: The same context instance with tensors moved according to policy.
+        """
+        is_npu = device == "npu" or (isinstance(device, torch.device) and device.type == "npu")
+        shared_cu_seq_lens = self.cu_seq_lens_q is not None and self.cu_seq_lens_q is self.cu_seq_lens_k
+        for spec in self._FIELD_REGISTRY:
+            val = getattr(self, spec.attr_name)
+            if val is None or spec.transfer in ("meta", "keep_cpu_for_sp"):
+                continue
+            if spec.transfer == "unless_offloaded":
+                if not self.offload_rollout_routed_experts and hasattr(val, "to"):
+                    setattr(self, spec.attr_name, val.to(device))
+                continue
+            if spec.transfer == "npu_cpu":
+                if spec.attr_name == "cu_seq_lens_k" and shared_cu_seq_lens:
+                    continue
+                moved = val.cpu() if is_npu else val.to(device)
+                setattr(self, spec.attr_name, moved)
+                if spec.attr_name == "cu_seq_lens_q":
+                    if shared_cu_seq_lens:
+                        self.cu_seq_lens_k = moved
+                    if moved.device.type == "cpu":
+                        self.cu_seq_lens_q_cpu = moved
+                continue
+            if hasattr(val, "to"):
+                setattr(self, spec.attr_name, val.to(device))
+
+        self.extras = {key: extra.to(device) for key, extra in self.extras.items()}
         self.device = device
-
         return self
 
     @property
-    def data(self) -> dict:
-        """Export all attributes as a dictionary.
+    def data(self) -> dict[str, Any]:
+        """Export fields as a constructor-compatible dictionary (round-trips via ``SequenceContext(**ctx.data)``).
 
         Returns:
-            dict: A dictionary containing all attributes of the SequenceContext.
+            dict[str, Any]: Mapping from constructor keyword names to current field values.
         """
-        return {
-            "input_ids": self.input_ids,
-            "cu_seq_lens_q": self.cu_seq_lens_q,
-            "cu_seq_lens_k": self.cu_seq_lens_k,
-            "cu_seq_lens_q_cpu": self.cu_seq_lens_q_cpu,
-            "max_length_q": self.max_length_q,
-            "max_length_k": self.max_length_k,
-            "num_padding": self.num_padding,
-            "sequence_parallel_mesh": self.sequence_parallel_mesh,
-            "block_table": self.block_table,
-            "device": self.device,
-            "position_ids": self.position_ids,
-            "image_grid_thw": self.image_grid_thw,
-            "deepstack_visual_embeds": self.deepstack_visual_embeds,
-            "visual_pos_masks": self.visual_pos_masks,
-            "pixel_values": self.pixel_values,
-            "inputs_embeds": self.inputs_embeds,
-            "num_img_tokens": self.num_img_tokens,
-            "pixel_values_videos": self.pixel_values_videos,
-            "video_grid_thw": self.video_grid_thw,
-            "mm_token_type_ids": self.mm_token_type_ids,
-            "rollout_routed_experts": self.rollout_routed_experts,
-            "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
-            "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
-        }
+        out = {spec.arg: getattr(self, spec.attr_name) for spec in self._FIELD_REGISTRY}
+        out["extras"] = dict(self.extras)
+        return out
 
     @classmethod
     def _pack_mm_token_type_ids(cls, seq_ctx: "SequenceContext", mm_reference: torch.Tensor) -> torch.Tensor:

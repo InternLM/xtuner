@@ -7,7 +7,7 @@ or coordinated error protocol: exceptions propagate and the launcher tears down 
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.sequence_context import SequenceContext
+from xtuner.v1.data_proto.sequence_context import ContextExtra, SequenceContext
 
 
 def mirror_base_seed_draw() -> None:
@@ -40,8 +40,8 @@ def broadcast_control(value, group):
 def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
     """Return (complete CPU batch, leader epoch, seed_draw).
 
-    Traverse dict/list/tuple and SequenceContext attributes dynamically. Preserve
-    repeated tensor references, including q/k offsets and their CPU cache. Runtime
+    Traverse dict/list/tuple, SequenceContext attributes and ContextExtra payloads
+    dynamically. Preserve repeated tensor references, including q/k offsets and their CPU cache. Runtime
     mesh/device attributes are local; no source tensor is serialized as metadata.
 
     seed_draw is not batch data: the leader reports whether this fetch consumed a fresh
@@ -69,6 +69,9 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
             # Runtime mesh/device are rank-local; do not copy the leader's process-group objects.
             fields = {k: v for k, v in vars(value).items() if k not in ("sequence_parallel_mesh", "device")}
             return ("context", extract(fields))
+        if isinstance(value, ContextExtra):
+            # 解包成普通 payload 递归提取：内含 Tensor 进 NCCL 直传列表并去重，绝不进入 pickle 元数据。
+            return ("context_extra", type(value), extract(value.to_broadcast_payload()))
         if isinstance(value, dict):
             return ("dict", [(extract(k), extract(v)) for k, v in value.items()])
         if isinstance(value, (list, tuple)):
@@ -78,20 +81,24 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
         raise TypeError(f"Unsupported batch value type: {type(value).__name__}")
 
     def restore(node):
-        kind, value = node
+        kind = node[0]
         if kind == "tensor":
-            return tensors[value]
+            return tensors[node[1]]
         if kind == "context":
             ctx = SequenceContext.__new__(SequenceContext)
             # 按原属性恢复，不重新计算 position/offset，保留收到的 tensor 引用关系。
             # Restore the saved attributes as-is; never recompute positions/offsets.
-            ctx.__dict__.update(restore(value))
+            ctx.__dict__.update(restore(node[1]))
             # 完整 CPU batch 接回原 prepare 路径；本地 SP mesh 稍后由 split 绑定。
-            # Runtime mesh/device are local properties of the original rank: the mesh is
+            # Runtime mesh/device are rank-local properties of the original rank: the mesh is
             # re-bound later by the SP split, and "cpu" matches what the collator handed
             # to _prepare_model_input in BASE (whose .to(DEVICE) then does the H2D).
             ctx.sequence_parallel_mesh, ctx.device = None, "cpu"
             return ctx
+        if kind == "context_extra":
+            extra_cls, payload_node = node[1], node[2]
+            return extra_cls.from_broadcast_payload(restore(payload_node))
+        value = node[1]
         if kind == "dict":
             return {restore(k): restore(v) for k, v in value}
         if kind in ("list", "tuple"):

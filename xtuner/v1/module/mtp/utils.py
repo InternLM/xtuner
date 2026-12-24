@@ -143,15 +143,18 @@ def roll_sequence_context(
 
     overrides: dict = {}
 
-    raw_input_ids = seq_ctx.raw_input_ids
-    if raw_input_ids is not None:
-        rolled = roll_packed_tensor(tensor=raw_input_ids, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-1)
-        overrides["raw_input_ids"] = rolled
-        if is_sp:
-            s = seq_ctx._shard_start
-            overrides["input_ids"] = rolled[:, s : s + seq_ctx._shard_size]
-        else:
-            overrides["input_ids"] = rolled
+    # 当 inputs_embeds 已存在时，MTP 的未来 token 输入直接取滚动后的 inputs_embeds（见 MTPBlock._embed_future），
+    # 无需再对 raw_input_ids 做 SP all_gather + roll；保留本地 input_ids 原样供下游读取且不触发额外通信。
+    if seq_ctx.inputs_embeds is None:
+        raw_input_ids = seq_ctx.raw_input_ids
+        if raw_input_ids is not None:
+            rolled = roll_packed_tensor(tensor=raw_input_ids, cu_seq_lens=seq_ctx.cu_seq_lens_q, shifts=shifts, dim=-1)
+            overrides["raw_input_ids"] = rolled
+            if is_sp:
+                s = seq_ctx._shard_start
+                overrides["input_ids"] = rolled[:, s : s + seq_ctx._shard_size]
+            else:
+                overrides["input_ids"] = rolled
 
     raw_inputs_embeds = seq_ctx.raw_inputs_embeds
     if raw_inputs_embeds is not None:
