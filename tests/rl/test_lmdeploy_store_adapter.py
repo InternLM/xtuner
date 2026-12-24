@@ -129,8 +129,11 @@ class TestLMDeployStoreAdapter:
     @pytest.mark.parametrize("top_level", [False, True])
     def test_rejects_legacy_ssm_options(self, name: str, top_level: bool) -> None:
         with pytest.raises(ValueError, match=f"top-level RolloutConfig.{name}"):
-            resolve(
-                {f"lmdeploy_{name}": 9},
+            RolloutConfig(
+                env="test",
+                model_path="/model",
+                context_length=1024,
+                extra_rollout_config={f"lmdeploy_{name}": 9},
                 **(
                     {name: True if name in {"prefill_save_last_only", "prefix_cache_decode_save_first"} else 2}
                     if top_level
@@ -148,3 +151,25 @@ class TestLMDeployStoreAdapter:
         )
         RolloutController.offload(controller, preserve_weights=True)
         assert controller._broadcast_to_workers.call_args.kwargs == {"preserve_weights": True}
+
+    def test_sleep_reports_bounded_error(self) -> None:
+        worker = SimpleNamespace(server_url="http://localhost", endpoints={"sleep": "sleep"}, api_keys=None)
+        with patch(
+            "xtuner.v1.rl.rollout.lmdeploy.requests.post",
+            return_value=SimpleNamespace(status_code=409, text="pending commit\n" + "x" * 1000),
+        ):
+            with pytest.raises(RuntimeError, match="HTTP 409: pending commit") as error:
+                LMDeployWorker._sleep(worker, 1, "v1")
+        assert len(str(error.value)) < 600 and "\n" not in str(error.value)
+
+    @pytest.mark.parametrize("as_dict", [True, False])
+    def test_shared_flag(self, as_dict: bool) -> None:
+        data = transfer()
+        data["kv_connector_extra_config"]["rl_share_across_engines"] = True
+        config = RolloutConfig(
+            env="test",
+            context_length=1024,
+            model_path="/model",
+            extra_rollout_config={"lmdeploy_kv_transfer_config": data if as_dict else KVTransferConfig(**data)},
+        )
+        assert config.is_shared_rl_store_enabled

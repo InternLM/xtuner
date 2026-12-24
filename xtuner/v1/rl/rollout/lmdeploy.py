@@ -14,12 +14,11 @@ from ray.util.placement_group import placement_group_table
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
-from xtuner.v1.rl.weight_update.data import normalize_store_options
 from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .utils import fetch_lmdeploy_routes
-from .worker import RolloutConfig, RolloutWorker
+from .worker import SSM_PREFIX_CACHE_FIELDS, RolloutConfig, RolloutWorker, normalize_store_options
 
 
 def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
@@ -42,13 +41,7 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
     """Forward supported SSM options and warn about ignored settings."""
     supported = {field.name for field in fields(engine_config_type) if field.init}
-    options = {
-        "prefill_save_alignment": config.prefill_save_alignment,
-        "prefill_save_last_only": config.prefill_save_last_only,
-        "prefix_cache_decode_save_first": config.prefix_cache_decode_save_first,
-        "prefix_cache_decode_state_interval": config.prefix_cache_decode_state_interval,
-        "prefix_cache_state_budget": config.prefix_cache_state_budget,
-    }
+    options = {name: getattr(config, name) for name in SSM_PREFIX_CACHE_FIELDS}
     ssm_config = {}
     ignored = []
     for name, value in options.items():
@@ -363,7 +356,8 @@ class LMDeployWorker(RolloutWorker):
             data["weight_version"] = weight_version
         response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
         if response.status_code != 200:
-            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
+            detail = " ".join(response.text[:512].splitlines())
+            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}: {detail}")
         return response.text
 
     def _wake_up(self, tags: List[str] | None = None):
@@ -462,16 +456,6 @@ class LMDeployWorker(RolloutWorker):
                 method=speculative_algorithm,
                 num_speculative_tokens=speculative_num_draft_tokens,
             )
-
-        for name in (
-            "prefill_save_alignment",
-            "prefill_save_last_only",
-            "prefix_cache_decode_save_first",
-            "prefix_cache_decode_state_interval",
-            "prefix_cache_state_budget",
-        ):
-            if name in lmdeploy_config_kwargs:
-                raise ValueError(f"Use top-level RolloutConfig.{name}, not extra_rollout_config['lmdeploy_{name}']")
 
         extra_engine_config: Dict[str, Any] = {}
         if "num_gpu_blocks" in lmdeploy_config_kwargs:

@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from xtuner.v1.rl.rollout.worker import normalize_store_options
 from xtuner.v1.rl.weight_update import transport as module
 from xtuner.v1.rl.weight_update.data import WeightUpdateBatch
 
@@ -13,7 +14,6 @@ class TestSharedStoreEpoch:
     def make_transport(monkeypatch: pytest.MonkeyPatch, shared: bool = True) -> module.IPCWeightTransport:
         t = module.IPCWeightTransport.__new__(module.IPCWeightTransport)
         t._shared_store_group = object() if shared else None
-        t._shared_store_epoch = None
         t.cpu_group = object()
         t.head_rank = 0
         t.rollout_info = SimpleNamespace(_ipc_update_target=SimpleNamespace(server_url="http://owned"), api_key=None)
@@ -61,7 +61,7 @@ class TestSharedStoreEpoch:
         assert "weight_version" not in bodies[0] and "weight_version" not in bodies[2]
         assert bodies[1]["weight_version"] == "a" * 32
         assert bodies[3]["weight_version"] == "b" * 32
-        assert t._shared_store_epoch is None
+        assert t._adapter._weight_version is None
 
     def test_default_does_not_add_epoch_or_collective(self, monkeypatch: pytest.MonkeyPatch) -> None:
         t = self.make_transport(monkeypatch, shared=False)
@@ -79,7 +79,7 @@ class TestSharedStoreEpoch:
         t.post_json.side_effect = RuntimeError("injected update failure")
         with pytest.raises(RuntimeError, match="update failure"):
             t.update(SimpleNamespace(iter_batch_groups=lambda: [[WeightUpdateBatch({}, finished=True)]]))
-        assert t._shared_store_epoch is None
+        assert t._adapter._weight_version is None
 
     @pytest.mark.parametrize("complete", [False, True])
     def test_group_is_owned_and_partial_recovery_is_rejected(
@@ -101,11 +101,7 @@ class TestSharedStoreEpoch:
             ep=2,
             tp=1,
             ipc_rank_mesh=[[0, 1], [2, 3]],
-            rollout_config=SimpleNamespace(
-                extra_rollout_config={
-                    "lmdeploy_kv_transfer_config": {"kv_connector_extra_config": {"rl_share_across_engines": True}}
-                }
-            ),
+            rollout_config=SimpleNamespace(is_shared_rl_store_enabled=True),
             weight_update_targets=[SimpleNamespace(update_ranks=(i,)) for i in range(4 if complete else 3)],
         )
         if not complete:
@@ -268,7 +264,7 @@ class TestSharedStoreEpoch:
         assert committed[failed_replica] is None
         assert committed[1 - failed_replica] == epochs[0]
         assert paused == [True, True] and not resumed
-        assert all(transport._shared_store_epoch is None for transport in transports)
+        assert all(transport._adapter._weight_version is None for transport in transports)
 
         attempt[0] = 1
         trainer._sync_weights_from_train_workers()
@@ -277,35 +273,39 @@ class TestSharedStoreEpoch:
         assert committed == [epochs[1], epochs[1]]
         assert resumed == [(epochs[1], epochs[1])]
         assert paused == [False, False]
-        assert all(transport._shared_store_epoch is None for transport in transports)
+        assert all(transport._adapter._weight_version is None for transport in transports)
 
     @pytest.mark.parametrize("version", [None, "", 7])
     def test_shared_update_rejects_invalid_broadcast_before_sending(
         self, monkeypatch: pytest.MonkeyPatch, version: object
     ) -> None:
         transport = self.make_transport(monkeypatch)
+        transport._adapter.set_weight_version("old")
+        transport._adapter.acknowledge_final()
+        transport._adapter.mark_committed()
         monkeypatch.setattr(
             module.dist, "broadcast_object_list", lambda value, **kwargs: value.__setitem__(0, version)
         )
         with pytest.raises(ValueError, match="non-empty coordinated weight_version"):
             transport.update(SimpleNamespace(iter_batch_groups=lambda: [[WeightUpdateBatch({}, finished=True)]]))
         transport.post_json.assert_not_called()
-        assert transport._shared_store_epoch is None
+        assert transport._adapter.get_committed_weight_version() is None
+        assert transport._adapter._weight_version is None
 
 
 class TestStoreOptionNormalization:
     @pytest.mark.parametrize("value", [None, {}])
     def test_defaults(self, value: object) -> None:
-        assert module.normalize_store_options(value) == {"rl_weight_versioning": True}
+        assert normalize_store_options(value) == {"rl_weight_versioning": True}
 
     @pytest.mark.parametrize("value", [[], "store", 1])
     def test_wrong_type(self, value: object) -> None:
         with pytest.raises(TypeError, match="dict or None"):
-            module.normalize_store_options(value)
+            normalize_store_options(value)
 
     def test_disabled_versioning(self) -> None:
         with pytest.raises(ValueError, match="rl_weight_versioning=True"):
-            module.normalize_store_options({"rl_weight_versioning": False})
+            normalize_store_options({"rl_weight_versioning": False})
 
 
 class TestCommittedVersionState:
@@ -334,3 +334,85 @@ class TestCommittedVersionState:
         monkeypatch.setattr(controller_module.ray, "get", lambda *args, **kwargs: versions)
         with pytest.raises(RuntimeError, match="same committed weight_version"):
             controller.get_committed_weight_version()
+
+
+def _check_ipc_targets(rank: int, rendezvous: str) -> None:
+    from datetime import timedelta
+
+    module.dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        info = SimpleNamespace(
+            backend="pytorch",
+            ep=1,
+            tp=1,
+            ipc_rank_mesh=[[0]],
+            rollout_config=SimpleNamespace(is_shared_rl_store_enabled=True),
+            weight_update_targets=[SimpleNamespace(update_ranks=(0,))],
+        )
+        config = SimpleNamespace(update_weight_bucket_size_in_gb=1)
+        with pytest.raises(ValueError, match="partial recovery"):
+            module.IPCWeightTransport(rank=rank, logger=Mock(), config=config, rollout_info=info)
+        info.ipc_rank_mesh = [[0], [1]]
+        info.weight_update_targets.append(SimpleNamespace(update_ranks=(1,)))
+        transport = module.IPCWeightTransport(rank=rank, logger=Mock(), config=config, rollout_info=info)
+        assert transport.head_rank == rank
+        transport.teardown()
+    finally:
+        module.dist.destroy_process_group()
+
+
+class TestStoreTransports:
+    def test_partial_targets_rejected_on_both_ranks_before_mesh(self, tmp_path) -> None:
+        torch.multiprocessing.spawn(_check_ipc_targets, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_nccl_two_replicas_and_failed_refresh(self, monkeypatch, shared: bool) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        pytest.importorskip("lmdeploy")
+        info = SimpleNamespace(
+            backend="pytorch",
+            ep=1,
+            tp=1,
+            api_key=None,
+            rollout_config=SimpleNamespace(is_shared_rl_store_enabled=shared),
+        )
+        t = module.NCCLWeightTransport(rank=0, logger=Mock(), rollout_info=info)
+        t.group = t.train_update_sync_group = object()
+        t.group_name = "test"
+        t.engine_urls = ["a", "b"]
+        monkeypatch.setattr(t, "ensure_nccl_weight_update_group", lambda: None)
+        monkeypatch.setattr(module.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(module.dist, "broadcast_object_list", lambda *a, **kw: None)
+        monkeypatch.setattr(module.dist, "broadcast", lambda *a, **kw: None)
+        monkeypatch.setattr(module.dist, "barrier", lambda **kw: None)
+        monkeypatch.setattr(module, "DEVICE", "cpu")
+        monkeypatch.setattr(module, "DEVICE_MODULE", Mock())
+        batches = [WeightUpdateBatch({"w": torch.ones(2)}), WeightUpdateBatch({}, finished=True)]
+        stream = SimpleNamespace(iter_batch_groups=lambda: [batches])
+        receipts = {"a": [], "b": []}
+        fail = False
+
+        def post(url, endpoint, body, **kwargs):
+            assert endpoint == "update_weights_from_distributed"
+            receipts[url].append(body.copy())
+            return {"success": not (fail and url == "b" and body.get("finished"))}
+
+        monkeypatch.setattr(t, "post_json", post)
+        with ThreadPoolExecutor(max_workers=2) as t.executor:
+            t.update(stream)
+            t.update(stream)
+            assert receipts["a"] == receipts["b"]
+            first, final, second, next_final = receipts["a"]
+            assert "weight_version" not in first and "weight_version" not in second
+            if shared:
+                assert final["weight_version"] and next_final["weight_version"] != final["weight_version"]
+                assert t._adapter.get_committed_weight_version() == next_final["weight_version"]
+            else:
+                assert "weight_version" not in final and "weight_version" not in next_final
+            fail = True
+            with pytest.raises(RuntimeError, match="NCCL refresh failed"):
+                t.update(stream)
+            assert t._adapter.get_committed_weight_version() is None

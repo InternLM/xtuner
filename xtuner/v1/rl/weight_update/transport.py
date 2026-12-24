@@ -5,7 +5,9 @@ import json
 import os
 import socket
 from abc import ABC
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -33,7 +35,7 @@ from xtuner.v1.utils import (
     monkey_unpatch_torch_reductions,
 )
 
-from .data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget, WeightUpdateBatch, normalize_store_options
+from .data import RolloutWeightUpdateInfo, RolloutWeightUpdateTarget, WeightUpdateBatch
 
 
 try:
@@ -137,6 +139,24 @@ class StoreVersionState:
     _weight_version: str | None = None
     _committed_weight_version: str | None = None
     _final_version_sent: bool = False
+
+    @contextmanager
+    def publishing_epoch(self) -> Iterator[None]:
+        """Invalidate before coordination and commit only after every final acknowledgement."""
+        self.invalidate_committed()
+        try:
+            yield
+            self.mark_committed()
+        finally:
+            self.set_weight_version(None)
+
+    def coordinate_version(self, group: dist.ProcessGroup) -> None:
+        """Agree on a nonempty version before sending any bucket."""
+        epoch = [uuid4().hex if dist.get_rank() == 0 else None]
+        dist.broadcast_object_list(epoch, src=0, group=group)
+        if not isinstance(epoch[0], str) or not epoch[0]:
+            raise ValueError("Shared RL Store requires a non-empty coordinated weight_version")
+        self.set_weight_version(epoch[0])
 
     def set_weight_version(self, version: str | None) -> None:
         """Set the version for the current full refresh.
@@ -508,16 +528,9 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
         self.config = config
         self._adapter = self._build_adapter()
 
-        transfer = (self.rollout_info.rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
-        extra = (
-            transfer.get("kv_connector_extra_config", {})
-            if isinstance(transfer, dict)
-            else getattr(transfer, "kv_connector_extra_config", {})
-        )
-        extra = normalize_store_options(extra)
+        shared = self.rollout_info.rollout_config.is_shared_rl_store_enabled
         self._shared_store_group: dist.ProcessGroup | None = None
-        self._shared_store_epoch: str | None = None
-        if extra.get("rl_share_across_engines", False):
+        if shared:
             if self.backend != "pytorch":
                 raise ValueError("Shared RL Store requires the LMDeploy PyTorch IPC weight path")
             updated = sorted(
@@ -535,7 +548,7 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
         self.cpu_group = self.cpu_mesh.get_group()
         self.head_rank = int(self.cpu_mesh.mesh[0].item())
 
-        if extra.get("rl_share_across_engines", False):
+        if shared:
             self._shared_store_group = dist.new_group(backend="gloo")
 
     def update(self, weight_iterator: Any, **kwargs: Any) -> None:
@@ -545,24 +558,13 @@ class IPCWeightTransport(WeightTransport[IPCBackendAdapter]):
             weight_iterator (Any): Full-model update stream for every rollout replica.
             **kwargs (Any): Arguments forwarded to the weight transport.
         """
-        if isinstance(self._adapter, StoreVersionState):
-            self._adapter.invalidate_committed()
-        if self._shared_store_group is not None:
-            epoch = [uuid4().hex if dist.get_rank() == 0 else None]
-            dist.broadcast_object_list(epoch, src=0, group=self._shared_store_group)
-            if not isinstance(epoch[0], str) or not epoch[0]:
-                raise ValueError("Shared RL Store requires a non-empty coordinated weight_version")
-            self._shared_store_epoch = epoch[0]
-        if isinstance(self._adapter, StoreVersionState):
-            self._adapter.set_weight_version(self._shared_store_epoch)
-        try:
+        state = self._adapter if isinstance(self._adapter, StoreVersionState) else None
+        with state.publishing_epoch() if state is not None else nullcontext():
+            if self._shared_store_group is not None:
+                if state is None:
+                    raise ValueError("Shared Store requires a versioned IPC adapter")
+                state.coordinate_version(self._shared_store_group)
             super().update(weight_iterator, **kwargs)
-            if isinstance(self._adapter, StoreVersionState):
-                self._adapter.mark_committed()
-        finally:
-            self._shared_store_epoch = None
-            if isinstance(self._adapter, StoreVersionState):
-                self._adapter.set_weight_version(None)
 
     def teardown(self) -> None:
         """Release only this transport's optional shared-epoch process
@@ -769,30 +771,13 @@ class NCCLWeightTransport(WeightTransport[NCCLBackendAdapter]):
             weight_iterator (Any): Full model update iterator.
             **kwargs (Any): Forwarded update arguments.
         """
-        if isinstance(self._adapter, StoreVersionState):
-            self._adapter.invalidate_committed()
-        transfer = (self.rollout_info.rollout_config.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
-        raw = (
-            transfer.get("kv_connector_extra_config")
-            if isinstance(transfer, dict)
-            else getattr(transfer, "kv_connector_extra_config", None)
-        )
-        extra = normalize_store_options(raw)
-        if extra.get("rl_share_across_engines", False):
-            if not isinstance(self._adapter, LMDeployNCCLBackendAdapter):
-                raise ValueError("Shared Store requires the LMDeploy PyTorch backend")
-            epoch = [uuid4().hex if dist.get_rank() == 0 else None]
-            dist.broadcast_object_list(epoch, src=0, group=self.get_train_update_sync_group())
-            if not isinstance(epoch[0], str) or not epoch[0]:
-                raise ValueError("Shared RL Store requires a non-empty coordinated weight_version")
-            self._adapter.set_weight_version(epoch[0])
-        try:
+        state = self._adapter if isinstance(self._adapter, StoreVersionState) else None
+        with state.publishing_epoch() if state is not None else nullcontext():
+            if self.rollout_info.rollout_config.is_shared_rl_store_enabled:
+                if state is None:
+                    raise ValueError("Shared Store requires the LMDeploy PyTorch backend")
+                state.coordinate_version(self.get_train_update_sync_group())
             super().update(weight_iterator, **kwargs)
-            if isinstance(self._adapter, StoreVersionState):
-                self._adapter.mark_committed()
-        finally:
-            if isinstance(self._adapter, StoreVersionState):
-                self._adapter.set_weight_version(None)
 
     def _build_adapter(self) -> NCCLBackendAdapter:
         if self.backend == "sglang":

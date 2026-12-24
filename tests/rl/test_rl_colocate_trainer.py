@@ -111,7 +111,7 @@ class TestRLColocateTrainer(unittest.TestCase):
     def _make_trainer(self, agent_loop_manager, *, total_train_steps: int = 1, sync_weights_interval: int = 1):
         trainer = RLColocateTrainer.__new__(RLColocateTrainer)
         trainer._rollout_config = SimpleNamespace(
-            extra_rollout_config={},
+            is_shared_rl_store_enabled=False,
             rollout_backend="lmdeploy",
             weight_transport_type="ipc",
             cross_weight_update_rollout=None,
@@ -283,10 +283,13 @@ class TestRLColocateTrainer(unittest.TestCase):
                     sync_weights_interval=2,
                 )
                 if shared:
-                    trainer._rollout_config.extra_rollout_config = {
-                        "lmdeploy_kv_transfer_config": {"kv_connector_extra_config": {"rl_share_across_engines": True}}
-                    }
-                    trainer.train_controller.get_committed_weight_version = MagicMock(return_value="committed-v1")
+                    trainer._rollout_config.is_shared_rl_store_enabled = True
+
+                    def committed_version():
+                        trainer.train_controller.weight_update.assert_called_once_with()
+                        return "committed-v1"
+
+                    trainer.train_controller.get_committed_weight_version = committed_version
                 with patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj):
                     trainer.fit()
 
@@ -295,6 +298,7 @@ class TestRLColocateTrainer(unittest.TestCase):
                 self.assertEqual(
                     trainer.rollout_controller.offload.remote.call_args_list,
                     [
+                        *([call()] if shared else []),
                         call(preserve_weights=True, **({"weight_version": "committed-v1"} if shared else {})),
                         call(),
                         call(),
@@ -481,6 +485,30 @@ class TestRLColocateTrainer(unittest.TestCase):
             self.assertEqual(ray.get(loaded_batch[0][0].routed_experts), routed_experts)
         finally:
             ray.shutdown()
+
+
+class TestSkippedRefreshConfig(unittest.TestCase):
+    def test_only_colocated_training_requires_preservation(self) -> None:
+        from xtuner.v1.train.rl_trainer import RLColocateTrainerConfig
+
+        for backend in ("sglang", "vllm", "lmdeploy"):
+            with self.subTest(backend=backend):
+                cfg = RLColocateTrainerConfig.model_construct(
+                    rollout_config=SimpleNamespace(rollout_backend=backend, cross_weight_update_rollout=None),
+                    agent_loop_manager_cfg=SimpleNamespace(tasks=[]),
+                    total_train_steps=3,
+                    enable_evaluate=False,
+                )
+                RLColocateTrainerConfig.model_validate(cfg)
+                cfg.sync_weights_interval = 2
+                if backend == "lmdeploy":
+                    RLColocateTrainerConfig.model_validate(cfg)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requires LMDeploy"):
+                        RLColocateTrainerConfig.model_validate(cfg)
+                cfg.debug_rollout = True
+                cfg.debug_rollout_dir = "/unused"
+                RLColocateTrainerConfig.model_validate(cfg)
 
 
 if __name__ == "__main__":
