@@ -1031,6 +1031,7 @@ class TestAnthropicContextLimitRecovery:
 
 @pytest.mark.skipif(not hasattr(socket, "TCP_KEEPIDLE"), reason="Linux TCP_KEEPIDLE required")
 def test_bridge_outbound_socket_enables_tcp_keepalive_and_ignores_env_ssl(monkeypatch):
+    # 行为: SessionBridge 出站 socket 应开启 60/15/4 TCP keepalive 且忽略无效 SSL_CERT_FILE; 改前 SO_KEEPALIVE==0, 改后为 (1, 60, 15, 4)。
     monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent-xtuner-keepalive-ca.pem")
     seen_opts = []
 

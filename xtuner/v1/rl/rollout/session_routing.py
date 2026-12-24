@@ -18,7 +18,7 @@ def enable_request_tcp_keepalive(request: Any) -> None:
     so L4 NAT/LB middleboxes do not silently evict idle non-stream waits."""
     transport = getattr(request, "transport", None)
     sock = transport.get_extra_info("socket") if transport is not None else None
-    if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+    if sock is None or sock.fileno() < 0 or sock.family not in (socket.AF_INET, socket.AF_INET6):
         return
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     if hasattr(socket, "TCP_KEEPIDLE"):

@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import socket
 import tempfile
@@ -9,6 +11,8 @@ from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from xtuner.v1.rl.rollout.request_gate import RequestGate
+from xtuner.v1.rl.rollout.session_routing import enable_request_tcp_keepalive
 from xtuner.v1.rl.rollout.session_server import (
     FMT_ANTHROPIC,
     FMT_OPENAI,
@@ -50,6 +54,15 @@ class TestEndpointClassification(unittest.TestCase):
         self.assertEqual(_detect_format("v1/messages/count_tokens"), FMT_ANTHROPIC)
         self.assertEqual(_detect_format("v1/messages/batches"), FMT_ANTHROPIC)
         self.assertEqual(_detect_format("v1/chat/completions"), FMT_OPENAI)
+
+    def test_enable_request_tcp_keepalive_ignores_closed_socket(self):
+        # 行为: 底层 fd 已关闭(fileno()==-1)时应提前返回而不触发 EBADF; 改前会抛出 OSError(9), 改后静默跳过。
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.close()
+        self.assertEqual(closed_sock.fileno(), -1)
+        transport = SimpleNamespace(get_extra_info=lambda key: closed_sock if key == "socket" else None)
+        request = SimpleNamespace(transport=transport)
+        enable_request_tcp_keepalive(request)
 
 
 class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
@@ -127,29 +140,65 @@ class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
         self.session_server.on_response.assert_not_awaited()
 
     async def test_accepted_request_socket_enables_tcp_keepalive(self):
+        # 行为: 生成请求在 RequestGate 门前阻塞等待期间入站 socket 即已开启 60/15/4 TCP keepalive; 改前或误放于 _forward_request 时门前 SO_KEEPALIVE==0, 改后为 (1, 60, 15, 4)。
         if not hasattr(socket, "TCP_KEEPIDLE"):
             self.skipTest("Linux TCP_KEEPIDLE required")
-        seen_opts = []
+        admitting = asyncio.Event()
+        active_requests: list[web.Request] = []
 
-        async def inspect_handler(request):
-            response = await self.session_server._handle_request(request)
-            sock = request.transport.get_extra_info("socket")
-            seen_opts.append(
-                (
+        class _ObservingGate(RequestGate):
+            @asynccontextmanager
+            async def request(self, session_id: str):
+                admitting.set()
+                async with super().request(session_id) as lease:
+                    yield lease
+
+        gate = _ObservingGate(wait_timeout=5.0, initially_open=False)
+        self.session_server.request_gate = gate
+        self.upstream_body = json.dumps(
+            {
+                "id": "up-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }
+        ).encode()
+
+        async def inspect_handler(request: web.Request):
+            active_requests.append(request)
+            return await self.session_server._handle_request(request)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", inspect_handler)
+        payload = {
+            "model": "test-model",
+            "session_id": "ka-gated",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": True,
+        }
+        async with TestClient(TestServer(app)) as client:
+            post_task = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+            try:
+                await asyncio.wait_for(admitting.wait(), timeout=2.0)
+                self.assertEqual(self.upstream_calls, [])
+                sock = active_requests[0].transport.get_extra_info("socket")
+                opts_while_gated = (
                     sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
                     sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
                     sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
                     sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
                 )
-            )
-            return response
-
-        app = web.Application()
-        app.router.add_route("*", "/{path:.*}", inspect_handler)
-        async with TestClient(TestServer(app)) as client:
-            response = await client.get("/v1/models")
-            self.assertEqual(response.status, 200)
-        self.assertEqual(seen_opts, [(1, 60, 15, 4)])
+                self.assertEqual(opts_while_gated, (1, 60, 15, 4))
+                await gate.seal(1)
+                await gate.drain(timeout=1.0)
+                await gate.install_version(1, 1)
+                await gate.reopen(1)
+                response = await post_task
+                self.assertEqual(response.status, 200)
+                self.assertEqual(len(self.upstream_calls), 1)
+            finally:
+                if not post_task.done():
+                    await gate.close()
+                    post_task.cancel()
+                    await asyncio.gather(post_task, return_exceptions=True)
 
     async def test_generation_still_runs_both_hooks(self):
         self.upstream_body = json.dumps(

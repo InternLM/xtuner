@@ -249,32 +249,49 @@ class TestSessionAffinityRouter(unittest.IsolatedAsyncioTestCase):
                 await server.close()
 
     async def test_accepted_request_socket_enables_tcp_keepalive(self):
+        # 行为: 转发生成请求阻塞等待慢后端期间入站 socket 即已开启 60/15/4 TCP keepalive; 改前或误放于上游返回后等待期间 SO_KEEPALIVE==0, 改后为 (1, 60, 15, 4)。
         if not hasattr(socket, "TCP_KEEPIDLE"):
             self.skipTest("Linux TCP_KEEPIDLE required")
-        seen_opts = []
+        started, release = asyncio.Event(), asyncio.Event()
+        for backend in self.backends:
+            backend.started, backend.release = started, release
+        active_requests: list[web.Request] = []
 
         class _InspectingRouter(SessionAffinityRouter):
             async def _handle(self, request: web.Request) -> web.StreamResponse:
-                response = await super()._handle(request)
-                sock = request.transport.get_extra_info("socket")
-                seen_opts.append(
-                    (
-                        sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
-                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
-                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
-                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
-                    )
-                )
-                return response
+                active_requests.append(request)
+                return await super()._handle(request)
 
         router = _InspectingRouter("127.0.0.1")
         router.replace_backends(self.urls)
         try:
             async with aiohttp.ClientSession() as client:
-                async with client.get(f"{router.url}/health") as response:
-                    self.assertEqual(response.status, 200)
-            self.assertEqual(seen_opts, [(1, 60, 15, 4)])
+                post_task = asyncio.create_task(
+                    client.post(
+                        f"{router.url}/v1/chat/completions",
+                        json={"model": "m", "session_id": "ka-router", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5.0)
+                    sock = active_requests[0].transport.get_extra_info("socket")
+                    opts_while_waiting = (
+                        sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                        sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                    )
+                    self.assertEqual(opts_while_waiting, (1, 60, 15, 4))
+                    release.set()
+                    async with await post_task as response:
+                        self.assertEqual(response.status, 200)
+                finally:
+                    release.set()
+                    if not post_task.done():
+                        post_task.cancel()
+                        await asyncio.gather(post_task, return_exceptions=True)
         finally:
+            release.set()
             router.close()
 
 
