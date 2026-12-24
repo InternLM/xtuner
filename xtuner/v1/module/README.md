@@ -4,7 +4,7 @@
 
 ## 1. 模块边界（零反向依赖与 L1/L2 算子归属）
 
-- `xtuner/v1/module/` 与 `xtuner/v1/ops/` **严禁在模块顶层反向 import `xtuner/v1/model/`**（AST 解析绝对与相对 import，忽略 `TYPE_CHECKING` 块；`rope.py` 等存量函数内懒导入仅限历史兼容，新代码不得新增任何反向依赖），也不得为单个模型往共享 `router/`、`ops/` 塞布尔开关或模型专用反量化逻辑（单模型特化通过子类或注入槽位留在 `xtuner/v1/model/<family>/`）。
+- `xtuner/v1/module/` 与 `xtuner/v1/ops/` **严禁在模块顶层反向 import `xtuner/v1/model/`**（AST 解析绝对与相对 import，忽略 `TYPE_CHECKING` 块；`rope.py` 等存量函数内懒导入仅限历史兼容，新代码不得新增任何反向依赖），也不得为单个模型往共享 `router/`、`ops/` 塞布尔开关或模型专用反量化逻辑（单模型特化通过子类或注入槽位留在 `xtuner/v1/model/<family>/`，或模型私有目录 `xtuner/v1/module/decoder_layer/<family>/`，如 `decoder_layer/deepseek_v41/weight_dequant.py`）。
 - **L1 `xtuner/v1/ops/` vs L2 / 模型私有算子归属**：
   - L1 `xtuner/v1/ops/` 只放跨模型复用的共享算子族（如 `act_fn`、`moe` permute 等），**禁止新增单模型命名文件**（`deepseek_v41*`、`qwen*`、`glm*`、`gpt_oss*` 等）；仅 Stage 2 待下沉的存量 `flash_attn/flash_sink_varlen_attn_gpt_oss.py` 与 `sparse_mla/` 留显式遗留白名单（白名单内也禁新增 `deepseek`/`qwen`/`glm` 前缀文件）。
   - 模型私有算子（如 V4.1 `weight_dequant`、Engram、CSA2 私有核）放在 `module/decoder_layer/<family>/`、`module/attention/<family>/` 专属子包（`module/` 内同样严禁反向 import `model/`），或新模型的 `model/<family>/ops/`；含 Triton 等可选加速依赖的参考实现（如 `reference.py`）**只允许在函数体内懒导入 `triton` / `reference_triton`**，保证 CPU/NPU 导入安全。
@@ -16,6 +16,7 @@
 - **`router_weight_in_activation` 逐 Dispatcher 梯度与 FP32 combine 契约**：
   - `Naive`、`TorchAll2All`、`AGRS`、`DeepEP` 在 `router_weight_in_activation=True` 时，均在专家激活内乘入路由权重（`permuted_weights`），并在本地 combine 用 `token_unpermute_sum_fp32` / `token_unpermute_sum_fp32_from_map` 以 **FP32 求和后只舍入一次**，禁止回退到 `unpermute(probs=ones)`（其 k-major 内核逐专家 BF16 舍入，产生正漂移）；
   - `Naive`（含 ETP）与 `DeepEP` 在 `dispatch` 搬运可微 `topk_weights`；`DeepEP`/`AGRS` 的 `token_unpermute_sum_fp32_from_map` 兼容 k-major `-1` 丢弃槽位、0-token 与 0-local-row 的 autograd 连通；
+  - **激活选择**：`MoEActFnConfig(act_type="clamped_swiglu_fp32", clip_limit=...)` 的 `takes_router_weights=True`，`MoEBlock` 据此把 `permuted_weights` 以 `router_weights` 传入 `moe_act` 在 FP32 激活内乘入只舍入一次；其他激活（如普通 `swiglu`）在 `MoEBlock` 内走通用 `out * permuted_weights` 分支，二者都不要求 `MoEDecoderLayer`/`MoEFFN` 额外限制 `act_type`；
   - **`AGRS` 隐蔽梯度断链坑**：`AGRS` 的 `topk_weights` `all_to_all_single` 必须包进可微 autograd（`_WeightsAllToAll`），否则激活内加权 router 梯度静默全 0；
   - `TorchAll2All` 支持 `router_weight_in_activation=True`（默认 `sum_in_expert_order=False`，置 True 时按全局专家 ID 顺序 FP32 累加）：在 `dispatch` 用 `all_to_all_single_autograd` 同步搬运 `router_weights`，经 `permuted_rows_of` 对齐二次置换后填入 `permuted_weights`，在 `combine_postprocess` 用 `row_of_slot` 做 FP32 归约；仅支持同步且 `tp_group` 大小为 1（`async_op=True` 或 `tp_size>1` 显式 `NotImplementedError`）。
 - **单次排序与 ETP 互斥项**：激活内加权中 `Naive`/`DeepEP`/`AGRS` 复用 `permute` 返回的 `row_ids_map` 反演行号（禁止重复对 `topk_ids` 做多遍 `argsort`）；`TorchAll2All` 因跨卡 all-to-all 改变行归属，由 `routing_weights_by_row` 与 `permuted_rows_of` 生成 `row_of_slot` 和 `permuted_weights` 对齐二次置换；`per_expert_output_norm` 在 ETP 下 `fused_w2` 输出为部分和，必须断言 `expert_tp_size == 1`。

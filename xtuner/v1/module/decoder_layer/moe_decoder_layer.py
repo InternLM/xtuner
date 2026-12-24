@@ -85,21 +85,37 @@ class MoEDecoderLayerMicroBatchOutput(TypedDict):
 
 
 class MoEActFnProtocol(Protocol):
-    def __call__(self, fused_x: torch.Tensor, split_dim: int = -1) -> torch.Tensor: ...
+    def __call__(
+        self, fused_x: torch.Tensor, split_dim: int = -1, router_weights: torch.Tensor | None = None
+    ) -> torch.Tensor: ...
 
 
 class MoEActFnConfig(BaseModel):
+    """Activation of the routed experts, applied to the fused gate-up output.
+
+    Args:
+        act_type: Formula; ``clamped_swiglu_fp32`` computes the clamped SwiGLU in float32 and rounds
+            once. It alone takes the routing weight of every row into the activation.
+        clip_alpha: Slope of GPT-OSS's clipped SwiGLU.
+        clip_limit: The clamp bound of every clipped or clamped variant.
+    """
+
     model_config = ConfigDict(extra="forbid")
-    act_type: Literal["clipped_swiglu", "clamped_swiglu", "swiglu"] = "swiglu"
+    act_type: Literal["clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32", "swiglu"] = "swiglu"
 
     clip_alpha: float | None = None
     clip_limit: float | None = None
+
+    @property
+    def takes_router_weights(self) -> bool:
+        """Whether the activation multiplies the per-row routing weight in float32."""
+        return self.act_type == "clamped_swiglu_fp32"
 
     @model_validator(mode="after")
     def _check_clip_limit(self) -> "MoEActFnConfig":
         # Without it the activation reaches `clamp(max=None)`, whose RuntimeError says nothing
         # about the misconfiguration; fail where the mistake was made.
-        if self.act_type in ("clipped_swiglu", "clamped_swiglu") and self.clip_limit is None:
+        if self.act_type in ("clipped_swiglu", "clamped_swiglu", "clamped_swiglu_fp32") and self.clip_limit is None:
             raise ValueError(f"act_type={self.act_type!r} requires clip_limit")
         return self
 
@@ -108,7 +124,7 @@ class MoEActFnConfig(BaseModel):
 
         if self.act_type == "clipped_swiglu":
             act_fn = partial(act_fn, alpha=self.clip_alpha, limit=self.clip_limit)
-        elif self.act_type == "clamped_swiglu":
+        elif self.act_type in ("clamped_swiglu", "clamped_swiglu_fp32"):
             act_fn = partial(act_fn, limit=self.clip_limit)
         return act_fn
 
@@ -123,6 +139,7 @@ class MoEMLP(nn.Module):
         hidden_act: str,
         mlp_bias: bool = False,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
         float8_cfg: Float8Config | None = None,
     ):
         super().__init__()
@@ -131,7 +148,7 @@ class MoEMLP(nn.Module):
         self.gate_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.up_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.down_proj = build_linear(self.intermediate_size, self.hidden_size, bias=mlp_bias, float8_cfg=float8_cfg)
-        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit)
+        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit, act_in_fp32)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_proj(x), self.up_proj(x)))
@@ -169,7 +186,11 @@ class MoEGate(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.n_routed_experts))
 
     def forward(
-        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        rollout_routed_experts: torch.Tensor | None = None,
+        *,
+        projection_block_size: int | None = None,
     ) -> RouterResults:
         _, _, h = hidden_states.shape
         ### compute gating score
@@ -188,7 +209,8 @@ class MoEGate(nn.Module):
             logits = F.linear(hidden_states, weight, bias)
         else:
             bias = bias.float() if bias is not None else None
-            logits = fp32_linear(hidden_states, weight, bias, block_size=self.router_projection_block_size)
+            block_size = self.router_projection_block_size if projection_block_size is None else projection_block_size
+            logits = fp32_linear(hidden_states, weight, bias, block_size=block_size)
         return self.router(logits, rollout_routed_experts)
 
         # Debug for aligning with hf implementation.
@@ -213,6 +235,7 @@ class MoEBlock(nn.Module):
         ep_tp_mesh: DeviceMesh | None = None,
         is_gated: bool = True,
         act_fn: Callable[..., torch.Tensor] | None = None,
+        act_takes_router_weights: bool | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -222,6 +245,7 @@ class MoEBlock(nn.Module):
         # 预留非门控 2-proj MoE（False 时切单投影 fused_w1）与开放激活协议；默认 True + moe_act_fn_cfg SwiGLU
         self.is_gated = is_gated
         self.act_fn = act_fn
+        act_cfg = moe_act_fn_cfg or MoEActFnConfig()
         self.fused_w1w3 = (
             build_grouped_linear(
                 self.hidden_size,
@@ -265,7 +289,10 @@ class MoEBlock(nn.Module):
             float8_cfg=float8_cfg,
             ep_tp_mesh=ep_tp_mesh,
         )
-        self.moe_act = (moe_act_fn_cfg or MoEActFnConfig()).build()
+        self.moe_act = act_cfg.build()
+        self.act_takes_router_weights = (
+            act_cfg.takes_router_weights if act_takes_router_weights is None else act_takes_router_weights
+        )
 
     def forward(
         self,
@@ -281,13 +308,23 @@ class MoEBlock(nn.Module):
         else:
             assert self.fused_w1 is not None
             gate_up_out = self.fused_w1(x, tokens_per_expert, decoding)
+        weights_in_act = permuted_weights is not None and self.act_takes_router_weights
         if self.act_fn is not None:
-            out = self.act_fn(gate_up_out)
+            out = (
+                self.act_fn(gate_up_out, router_weights=permuted_weights)
+                if weights_in_act
+                else self.act_fn(gate_up_out)
+            )
         elif self.is_gated:
-            out = self.moe_act(gate_up_out, split_dim=-1)
+            # 激活内 FP32 乘入路由权重并只舍入一次（clamped_swiglu_fp32），combine 仅做 FP32 归约
+            out = (
+                self.moe_act(gate_up_out, split_dim=-1, router_weights=permuted_weights)
+                if weights_in_act
+                else self.moe_act(gate_up_out, split_dim=-1)
+            )
         else:
             out = F.relu(gate_up_out).square()
-        if permuted_weights is not None:
+        if permuted_weights is not None and not weights_in_act:
             # 路由权重在激活上乘入（仅逐元素乘，fullgraph=True 安全）；combine 处不再重复乘 probs
             out = out * permuted_weights.unsqueeze(-1).to(out.dtype)
         res = self.fused_w2(out, tokens_per_expert, decoding)
@@ -308,6 +345,8 @@ class MoEDecoderLayer(nn.Module):
         moe_bias: bool = False,
         hidden_act: str,
         swiglu_limit: float | None = None,
+        act_in_fp32: bool = False,
+        router_weight_in_activation: bool = False,
         rms_norm_eps: float = 1e-6,
         rms_norm_type: Literal["default", "zero_centered"] = "default",
         num_experts_per_tok: int,
@@ -337,6 +376,7 @@ class MoEDecoderLayer(nn.Module):
         self.n_routed_experts = n_routed_experts
         self.n_shared_experts = n_shared_experts
         self.hidden_factor = hidden_factor
+        self.router_weight_in_activation = router_weight_in_activation
 
         self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
             attention_config.build(
@@ -363,6 +403,7 @@ class MoEDecoderLayer(nn.Module):
                 hidden_act=hidden_act,
                 mlp_bias=mlp_bias,
                 swiglu_limit=swiglu_limit,
+                act_in_fp32=act_in_fp32,
                 float8_cfg=float8_cfg,
             )
             if with_shared_expert_gate:
@@ -392,6 +433,7 @@ class MoEDecoderLayer(nn.Module):
             float8_cfg=float8_cfg,
             moe_act_fn_cfg=moe_act_fn_cfg,
             ep_tp_mesh=ep_tp_mesh,
+            act_takes_router_weights=moe_act_fn_cfg.takes_router_weights,
         )
         # TODO: (yehaochen) Maybe should be replaced by build_dispatcher
         process_group = ep_mesh.get_group() if ep_mesh is not None else None
@@ -405,6 +447,7 @@ class MoEDecoderLayer(nn.Module):
             ep_tp_group=ep_tp_group,
             training_dtype="fp8" if float8_cfg is not None else "bf16",
             generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
+            router_weight_in_activation=router_weight_in_activation,
         )
         # Set by the owning model for the duration of a train step; receives this rank's grouped-GEMM row count
         # (routed token copies landing on its local experts) after every dispatch.
@@ -516,12 +559,34 @@ class MoEDecoderLayer(nn.Module):
             attention_kwargs=attention_kwargs,
         )
 
+        combined_hidden_states = self._routed_experts(hidden_states, router_results)
+
+        # debug for aligning with hf implementation.
+        # combined_hidden_states = self._hf_expert_forward_for_debug(hidden_states, router_results, hidden_states.shape)
+
+        # ProberList.after_combine(self.layer_idx, combined_hidden_states)
+
+        if self.n_shared_experts > 0:
+            shared_experts_out = self._shared_experts_forward(hidden_states=hidden_states)
+        else:
+            shared_experts_out = None
+
+        hidden_states = self._post_moe_forward(
+            combined_hidden_states=combined_hidden_states,
+            residual=residual,
+            shared_experts_out=shared_experts_out,
+        )
+        return self._build_output(
+            hidden_states=hidden_states,
+            router_results=router_results,
+            attn_outputs=attn_outputs,
+        )
+
+    def _routed_experts(self, hidden_states: torch.Tensor, router_results: RouterResults) -> torch.Tensor:
+        """Run routed expert dispatch, experts and combine on ``hidden_states``."""
         origin_shape = hidden_states.shape
 
         # reshape hidden_states to (batch_size * seq_len, hidden_size)
-        # ProberList.before_dispatch(
-        #     self.layer_idx, hidden_states, router_results["topk_ids"], router_results["topk_weights"]
-        # )
         pre_dispatched = self.dispatcher.dispatch_preprocess(
             hidden_states=hidden_states.view(-1, hidden_states.shape[-1]),
             topk_ids=router_results["topk_ids"],
@@ -538,29 +603,19 @@ class MoEDecoderLayer(nn.Module):
         )
         if self.recv_tokens_hook is not None:
             self.recv_tokens_hook(post_dispatched["hidden_states"].shape[0])
-        # ProberList.after_dispatch(
-        #     self.layer_idx,
-        #     post_dispatched["hidden_states"],
-        #     post_dispatched["tokens_per_expert"],
-        #     post_dispatched.get("row_ids_map"),  # type: ignore[arg-type]
-        #     dispatched["topk_weights"],
-        # )
         if self.ep_mesh is not None:
             # MoEBlock is fullgraph-compiled and shared by all decoder layers. Only the routed-token
             # dimension varies, so make it dynamic before entering the compile boundary to keep one
             # AOT Autograd save plan across the original forward and checkpoint replay.
             torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
+            if post_dispatched["permuted_weights"] is not None:
+                torch._dynamo.mark_dynamic(post_dispatched["permuted_weights"], 0)
         experts_out = self.experts(
             post_dispatched["hidden_states"],
             post_dispatched["tokens_per_expert"],
             decoding=False,
+            permuted_weights=post_dispatched["permuted_weights"],
         )
-        # ProberList.before_combine(
-        #     self.layer_idx,
-        #     experts_out,
-        #     post_dispatched.get("row_ids_map"),  # type: ignore[arg-type]
-        #     dispatched["topk_weights"],
-        # )
         pre_combined = self.dispatcher.combine_preprocess(
             hidden_states=experts_out,
             pre_dispatched=pre_dispatched,
@@ -583,29 +638,7 @@ class MoEDecoderLayer(nn.Module):
             pre_combined=pre_combined,
             combined=combined,
         )
-        combined_hidden_states = post_combined["hidden_states"]
-        combined_hidden_states = combined_hidden_states.view(*origin_shape)
-
-        # debug for aligning with hf implementation.
-        # combined_hidden_states = self._hf_expert_forward_for_debug(hidden_states, router_results, origin_shape)
-
-        # ProberList.after_combine(self.layer_idx, combined_hidden_states)
-
-        if self.n_shared_experts > 0:
-            shared_experts_out = self._shared_experts_forward(hidden_states=hidden_states)
-        else:
-            shared_experts_out = None
-
-        hidden_states = self._post_moe_forward(
-            combined_hidden_states=combined_hidden_states,
-            residual=residual,
-            shared_experts_out=shared_experts_out,
-        )
-        return self._build_output(
-            hidden_states=hidden_states,
-            router_results=router_results,
-            attn_outputs=attn_outputs,
-        )
+        return post_combined["hidden_states"].view(*origin_shape)
 
     def _build_output(
         self,
@@ -703,10 +736,13 @@ class MoEDecoderLayer(nn.Module):
             if self.ep_mesh is not None:
                 # Preserve the same dynamic-token compile contract for every in-layer micro-batch.
                 torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
+                if post_dispatched["permuted_weights"] is not None:
+                    torch._dynamo.mark_dynamic(post_dispatched["permuted_weights"], 0)
             experts_out = self.experts(
                 post_dispatched["hidden_states"],
                 post_dispatched["tokens_per_expert"],
                 decoding=False,
+                permuted_weights=post_dispatched["permuted_weights"],
             )
 
             pre_combined = self.dispatcher.combine_preprocess(
