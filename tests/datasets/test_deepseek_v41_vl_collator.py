@@ -1,6 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 VL collator: image patches and token types through packing,
-padding and the split for sequence parallelism."""
+padding and the split for sequence parallelism.
+
+TestDeepseekV41VlSftCollator:
+    test_image_end_exposed_by_budget  裁剪或丢弃尾项后避免切掉图像结束符
+    test_visual_types_match_ids  移位后的图像位置须与类型一致
+"""
 
 from functools import partial
 from unittest.mock import Mock
@@ -58,6 +63,8 @@ def _collate(instances, pack_max_length=32, **kwargs):
 
 
 class TestDeepseekV41VlSftCollator:
+    """图文混排、预算裁剪与移位后的视觉位置对齐。"""
+
     def test_a_pack_with_an_image_carries_its_patches_and_types(self):
         # A 6 x 9 patch grid is a 2 x 3 token grid: a span of 2 * (3 + 1) + 2 = 10 tokens.
         item = _item([(6, 9)])
@@ -136,10 +143,14 @@ class TestDeepseekV41VlSftCollator:
         assert seq_ctx.num_img_tokens == [[54]]
         assert seq_ctx.input_ids.shape[-1] == 32
 
-    def test_a_wrong_image_token_id_is_loud(self):
-        # 配置错误不是脏数据：条目带着图像 span 却一个占位符都数不到，在第一个 batch 就报错。
-        with pytest.raises(ValueError, match="collator_kwargs"):
-            deepseek_v41_vl_sft_collator([[_item([(6, 9)])]], 32, 0, IMAGE_TOKEN_ID + 1, DOWNSAMPLE_RATIO)
+    def test_an_item_with_absent_placeholder_is_discarded(self, monkeypatch):
+        # 与 GLM-5.3 保持一致：带图但缺占位符的单条脏样本打告警并丢弃，不中断 SFT 训练。
+        logger = Mock()
+        monkeypatch.setattr("xtuner.v1.datasets.collator.logger", logger)
+        (result,) = deepseek_v41_vl_sft_collator([[_item([(6, 9)])]], 32, 0, IMAGE_TOKEN_ID + 1, DOWNSAMPLE_RATIO)
+        assert logger.warning.called
+        assert (result["shifted_labels"] == IGNORE_INDEX).all()
+        assert result["seq_ctx"].pixel_values is None and result["seq_ctx"].image_grid_thw is None
 
     def test_a_pack_without_any_kept_item_carries_no_loss(self, monkeypatch):
         logger = Mock()
@@ -168,6 +179,25 @@ class TestDeepseekV41VlSftCollator:
         item = _item([(6, 9)])
         with pytest.raises(AssertionError, match="after pack truncation"):
             _collate([[item]], pack_max_length=8)
+
+    @pytest.mark.parametrize("drop_last", [False, True])
+    def test_image_end_exposed_by_budget(self, drop_last):
+        # 单条截到第 12 位或丢弃末尾文本后，移位不能留下缺少结束符的图像。
+        pack = [_item([(6, 9)], tail=0), _item()] if drop_last else [_item([(6, 9)])]
+        result = _collate([pack], pack_max_length=12)
+        ctx = result["seq_ctx"]
+        assert ctx.image_grid_thw is None and ctx.pixel_values is None
+        assert not (ctx.input_ids == IMAGE_TOKEN_ID).any() and (ctx.token_types == TEXT).all()
+        assert (result["shifted_labels"] == IGNORE_INDEX).all()
+        intact = _collate([pack], pack_max_length=13 if not drop_last else 14)["seq_ctx"]
+        assert (intact.input_ids == IMAGE_TOKEN_ID).sum() == (intact.token_types != TEXT).sum() == 10
+
+    def test_visual_types_match_ids(self):
+        # 图像 ID 数量正确但类型缺位时必须暴露不一致。
+        item = _item([(6, 9)])
+        item["token_types"][0, 3] = TEXT
+        with pytest.raises(AssertionError, match="after pack truncation"):
+            _collate([[item]])
 
     def test_the_collator_is_reachable_by_name(self):
         config = DataloaderConfig(

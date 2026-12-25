@@ -1,11 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block in a user message or tool reply is rendered as a placeholder and expanded into its
-image span. The span length follows from the pixel size of the image alone, so the cache path counts
-the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
-runtime path reads the images and produces their patches. Both paths tokenize the conversation the
-same way.
+Each image block is rendered as a placeholder and expanded into its unsupervised image span.
+The cache path requires ``image_wh`` on each image block; the runtime produces the patches and
+checks any supplied sizes. Both paths tokenize the conversation the same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """
@@ -27,7 +25,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     check_special_tokens,
     image_span,
 )
-from xtuner.v1.data_proto.messages.deepseek_v41_tools import iter_content_parts, merge_tool_results
+from xtuner.v1.data_proto.messages.deepseek_v41_tools import iter_content_parts
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.utils import get_logger
 
@@ -36,7 +34,6 @@ from .base_mllm_tokenize_fn import (
     BaseMLLMTokenizeFnConfig,
     BaseMLLMTokenizeFunction,
     OSSLoaderConfig,
-    collect_image_video_paths_and_extra,
     get_image_path,
     load_image,
 )
@@ -49,6 +46,38 @@ logger = get_logger()
 
 _IMAGE_TYPES = ("image", "image_url")
 _VIDEO_TYPES = ("video", "video_url")
+
+
+def _image_size(value) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, (list, tuple)) or len(value) != 2 or not all(type(n) is int and n > 0 for n in value):
+        raise ValueError("image_wh must be [width, height] in positive whole pixels")
+    return list(value)
+
+
+def _image_source(block: Mapping) -> tuple[str, list[int] | None]:
+    """Extract the source and optional size without losing outer metadata."""
+    if block["type"] == "image_url":
+        source = block.get("image_url")
+    else:
+        source = block.get("image") or (block if "url" in block or "data" in block else block.get("source"))
+    outer = _image_size(block.get("image_wh"))
+    if isinstance(source, Mapping):
+        inner = _image_size(source.get("image_wh")) if source is not block else None
+        if inner and outer and inner != outer:
+            raise ValueError("Conflicting image_wh values")
+        outer = inner or outer
+        url = source.get("url")
+        if "url" not in source and isinstance(data := source.get("data"), str) and data.strip():
+            url = f"data:{source.get('media_type') or 'image/png'};base64,{data}"
+    else:
+        url = source
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Image block does not contain a valid URL or data")
+    return url, outer
 
 
 class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
@@ -72,7 +101,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Defaults to True.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -95,7 +124,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         min_pixels: int | None = None,
         max_pixels: int | None = None,
         max_image_tokens: int | None = None,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
+        drop_thinking: bool = False,
     ) -> None:
         if max_length is not None and max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -116,6 +146,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         if literal_special_tokens and not hasattr(tokenizer, "backend_tokenizer"):
             raise ValueError("literal_special_tokens requires a fast tokenizer")
         self.literal_special_tokens = literal_special_tokens
+        self.drop_thinking = drop_thinking
         self.system_message = system_message
         self.debug = debug
         self.oss_time_log_thr = oss_time_log_thr
@@ -132,16 +163,19 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
         # only thing that invalidates the on-disk length cache. The directory of the checkpoint is
         # not one: the settings read from it are, and a path changes with a symlink.
+        template = CHAT_TEMPLATE_MAP["deepseek-v4.1"]
         _hash_str = (
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_pixels}_"
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
+            f"drop_thinking:{drop_thinking}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v6"
+            f"system_message:{system_message}_only_last:{getattr(template, 'only_last_assistant_loss', False)}_"
+            f"deepseek_v41_chat_v10"
         )
         super().__init__(
             tokenizer,
             # Read for `only_last_assistant_loss`; the layout itself is `DeepseekV41ChatMessages`'.
-            CHAT_TEMPLATE_MAP["deepseek-v4.1"],
+            template,
             max_length,
             tokenizer_hash,
             hash,
@@ -152,15 +186,19 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             trim_memory_interval=trim_memory_interval,
         )
 
+    def __call__(self, item: dict, media_root: str = "", **kwargs) -> DeepseekV41VLDataItem | CacheItem:
+        # 浅拷贝隔离临时 _chat 字段，避免污染调用方原始样本字典。
+        return super().__call__(dict(item), media_root=media_root, **kwargs)
+
     # ---- images ----
 
     def calc_num_tokens_multi_modal_get_item(self, data_item: dict) -> CacheItem:
-        if len(self._image_wh_list) != len(self._image_path):
-            raise RuntimeError(
-                f"Every image block needs its image_wh ([width, height]): the tokens of a sample are counted "
-                f"before the images are read; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
-            )
-        grids = [plan_image_grid(width, height, self.sizing) for width, height in self._image_wh_list]
+        grids = []
+        for size in self._image_wh_list:
+            if size is None:
+                raise RuntimeError("Missing image_wh; cache path requires [width, height] on every image block")
+            width, height = size
+            grids.append(plan_image_grid(width, height, self.sizing))
         input_ids, _, _, kept = self._tokenize(data_item, grids)
         # A cut that drops every image leaves an item that counts zero image tokens, as a text item does.
         return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]] or [0]}
@@ -168,13 +206,26 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> DeepseekV41VLDataItem:
         patches_list: list[torch.Tensor] = []
         grids: list[ImageGrid] = []
-        for index, image_file in enumerate(self._image_path):
+        for index, (image_file, size) in enumerate(zip(self._image_path, self._image_wh_list, strict=True)):
             # One image at a time: the decoded image is dropped before the next one is read.
-            image = self._load_image(image_file, media_root)
-            if self._image_wh_list and [image.width, image.height] != list(self._image_wh_list[index]):
+            try:
+                image = self._load_image(image_file, media_root)
+            except Exception as exc:
+                if (
+                    not is_data_uri(image_file)
+                    and "://" not in image_file
+                    and "://" not in media_root
+                    and "?" not in image_file
+                ):
+                    raise
+                # 加载器异常可能带签名 URL 或内嵌载荷，只记录样本和图片序号。
                 raise RuntimeError(
-                    f"image_wh {self._image_wh_list[index]} does not match the {image.width} x {image.height} "
-                    f"image {image_file}; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
+                    f"Cannot load image {index} of {self.data_name}, data_id: {data_item.get('id', '')} ({type(exc).__name__})"
+                ) from None
+            if size and [image.width, image.height] != list(size):
+                raise RuntimeError(
+                    f"image_wh {size} does not match the {image.width} x {image.height} "
+                    f"image {index}; data_name: {self.data_name}, data_id: {data_item.get('id', '')}"
                 )
             patches, grid = preprocess_image(image, self.sizing)
             del image
@@ -216,10 +267,15 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     # ---- shared by the cache and the runtime paths ----
 
     def _collect_media(self, item: dict) -> tuple[list[str], list[str], dict]:
-        # Collect images after ordering the results of parallel calls. An image returned by a tool
-        # must occupy the same slot in the patch sequence and the rendered conversation.
-        images = []
-        for message in merge_tool_results(item["messages"]):
+        messages = item["messages"]
+        if not all(isinstance(message, Mapping) for message in messages):
+            raise TypeError("Expected a list of messages")
+        if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
+            messages = [{"role": "system", "content": self.system_message}, *messages]
+        chat = DeepseekV41ChatMessages.from_sample(messages, item, default_drop_thinking=self.drop_thinking)
+        item["_chat"] = chat
+        paths, sizes = [], []
+        for message in chat.ordered_messages:
             for block in iter_content_parts(message):
                 if not isinstance(block, Mapping):
                     continue
@@ -229,15 +285,11 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                         f"DeepSeek-V4.1 takes images, not videos; data_name: {self.data_name}, "
                         f"data_id: {item.get('id', '')}"
                     )
-                if kind in _IMAGE_TYPES and message.get("role") != "user":
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 renders image blocks in user messages only, got a "
-                        f"{message.get('role')!r} message; data_name: {self.data_name}, "
-                        f"data_id: {item.get('id', '')}"
-                    )
                 if kind in _IMAGE_TYPES:
-                    images.append(block)
-        return collect_image_video_paths_and_extra([{"role": "user", "content": images}])
+                    url, size = _image_source(block)
+                    paths.append(url)
+                    sizes.append(size)
+        return paths, [], {"image_wh": sizes, "video_wh": [], "video_extra_info": []}
 
     def _load_image(self, image_file: str, media_root: str) -> Image.Image:
         if is_data_uri(image_file):
@@ -251,10 +303,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
 
     def _tokenize(self, data_item: dict, grids: Sequence[ImageGrid]) -> Tuple[list[int], list[int], list[int], int]:
         spans = [image_span(grid.n_llm_h, grid.n_llm_w, self.image_token_id) for grid in grids]
-        messages = list(data_item["messages"])
-        if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
-            messages = [{"role": "system", "content": self.system_message}, *messages]
-        chat = DeepseekV41ChatMessages.from_sample(messages, data_item)
+        chat: DeepseekV41ChatMessages = data_item["_chat"]
         tokenized = chat.tokenize_with_images(
             self.tokenizer, self.chat_template, image_spans=spans, literal_special_tokens=self.literal_special_tokens
         )
@@ -298,7 +347,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Defaults to True.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -308,7 +357,8 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     min_pixels: int | None = Field(default=None, gt=0)
     max_pixels: int | None = Field(default=None, gt=0)
     max_image_tokens: int | None = Field(default=None, ge=4)
-    literal_special_tokens: bool = False
+    literal_special_tokens: bool = True
+    drop_thinking: bool = False
     oss_loader_cfg: OSSLoaderConfig | None = None
 
     @model_validator(mode="after")
@@ -339,6 +389,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
             max_pixels=self.max_pixels,
             max_image_tokens=self.max_image_tokens,
             literal_special_tokens=self.literal_special_tokens,
+            drop_thinking=self.drop_thinking,
             system_message=self.system_message,
             max_length=self.max_length,
             llm_pack_weight=self.llm_pack_weight,

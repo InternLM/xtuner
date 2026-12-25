@@ -4,8 +4,8 @@ import torch
 from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE_END, llm_grid, num_image_tokens
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT as DS_TEXT
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import llm_grid, num_image_tokens
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
 from xtuner.v1.utils.pad import pad_to_max_length
 
@@ -48,6 +48,11 @@ def build_text_ctx_labels(
     if isinstance(instance, dict):
         instance = [instance]
 
+    instance = _fit_to_budget(instance, pack_max_length)
+    return _shift_and_pad(instance, pack_max_length, padding_token_idx, pack_to_max_length, pad_chunk_size)
+
+
+def _fit_to_budget(instance: Sequence[DataItem], pack_max_length: int) -> Sequence[DataItem]:
     if (total_num_tokens := sum(i["num_tokens"] for i in instance)) > pack_max_length:
         logger.warning(
             f"Found packed sample with {total_num_tokens} tokens, which is larger than the `pack_max_length`"
@@ -59,7 +64,7 @@ def build_text_ctx_labels(
                 if drop_from != 0:
                     instance = instance[:drop_from]
                 else:
-                    data_item = instance[0]
+                    data_item = instance[0].copy()
                     data_item["input_ids"] = data_item["input_ids"][:pack_max_length]
                     data_item["labels"] = data_item["labels"][:pack_max_length]
                     data_item["num_tokens"] = len(data_item["input_ids"])
@@ -68,6 +73,16 @@ def build_text_ctx_labels(
             else:
                 total_num_tokens -= instance[drop_from]["num_tokens"]
 
+    return instance
+
+
+def _shift_and_pad(
+    instance: Sequence[DataItem],
+    pack_max_length: int,
+    padding_token_idx: int,
+    pack_to_max_length: bool,
+    pad_chunk_size: int,
+) -> tuple[SequenceContext, torch.Tensor, Sequence[DataItem]]:
     input_ids = torch.cat([torch.tensor(i["input_ids"]).view(1, -1) for i in instance], dim=-1)
     labels = torch.cat([torch.tensor(i["labels"]).view(1, -1) for i in instance], dim=-1)
     input_ids = input_ids[:, :-1]
@@ -341,7 +356,7 @@ def _mm_type_vl_sft_collator(
     get_types: Callable[[D], torch.Tensor | None],
     text_type_value: int,
     model: str,
-    refuse_absent_placeholder: bool,
+    drop_trailing_token_type: int | None = None,
 ) -> tuple[SequenceContext, torch.Tensor, list[D], torch.Tensor]:
     """Collate one pack of vision-language items and align its per-token type
     tensor.
@@ -350,6 +365,8 @@ def _mm_type_vl_sft_collator(
     ``deepseek_v41_vl_sft_collator`` (``token_types``, padded with ``-1``): wrap a lone item as a pack of one
     (``pack_level="none"``), drop items whose placeholder count does not match their media, pack the rest, and return
     the aligned per-token type tensor for the caller to attach to its own ``SequenceContext`` field.
+    If ``drop_trailing_token_type`` is set, discard trailing items whose final token carries that type after budget
+    fitting so causal shift never drops a closing visual delimiter, and verify visual tokens on the shifted sequence.
     """
     items = cast(list[D], [instance] if isinstance(instance, dict) else instance)
     # 占位符计数与媒体特征不符的样本（纯文本含字面 <|image|>、cache/runtime 计数漂移等）
@@ -363,11 +380,6 @@ def _mm_type_vl_sft_collator(
         item_types = get_types(data)
         if item_types is None and expected > 0:
             raise ValueError(f"{model} visual item requires its per-token type field (expected {expected} tokens)")
-        if placeholders == 0 and expected > 0 and refuse_absent_placeholder:
-            raise ValueError(
-                f"The collator's image_token_id={image_token_id} matches no token of an item "
-                f"with {expected} image tokens; check collator_kwargs"
-            )
         if placeholders != expected:
             logger.warning(
                 f"{model} image placeholder count {placeholders} != expected {expected}; "
@@ -380,15 +392,25 @@ def _mm_type_vl_sft_collator(
                 f"{model} per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
             )
         kept_instance.append(data)
-    used_placeholder = not kept_instance
+    # 裁剪或丢尾项后才能确定移位会删掉哪一个位置。
+    packed = cast(list[D], list(_fit_to_budget(kept_instance, pack_max_length)))  # type: ignore[arg-type]
+    if drop_trailing_token_type is not None:
+        while packed and packed[-1]["num_tokens"]:
+            tail = packed[-1]
+            tail_types = get_types(tail)
+            if tail_types is None or tail_types[0, tail["num_tokens"] - 1] != drop_trailing_token_type:
+                break
+            logger.warning(f"{model} trailing sample ends on IMAGE_END; discard before causal shift.")
+            packed = packed[:-1]
+    used_placeholder = not packed
     if used_placeholder:
         # 单样本 pack 是正常情况（长样本独占一个 pack、长度分组尾部等），整包被滤只说明
         # 这个 pack 恰好没有好样本，推不出系统性故障；此时 raise 会让单条脏样本中断训练
-        # （E02 回归）。退回无 loss 占位项，照常走 build_text_ctx_labels：pack_to_max_length
+        # （E02 回归）。退回无 loss 占位项，照常走 _shift_and_pad：pack_to_max_length
         # 补 padding 保持序列长度，labels 全 IGNORE 对 loss 贡献为 0，与 runtime 通道
         # _discard_damaged_sample 的占位语义一致。系统性数据/代码问题由数据集级统计与
         # 配置校验暴露，不在此处报错。
-        kept_instance = [
+        packed = [
             cast(
                 D,
                 {
@@ -400,8 +422,8 @@ def _mm_type_vl_sft_collator(
                 },
             )
         ]
-    seq_ctx, shifted_labels, packed_raw = build_text_ctx_labels(
-        kept_instance,  # type: ignore[arg-type]
+    seq_ctx, shifted_labels, packed_raw = _shift_and_pad(
+        packed,  # type: ignore[arg-type]
         pack_max_length,
         padding_token_idx,
         pack_to_max_length,
@@ -430,16 +452,24 @@ def _mm_type_vl_sft_collator(
         f"{model} type tensor length {type_tensor.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
     )
 
-    # The items that were corrupt on arrival are gone, so a mismatch here means the pack-level
-    # truncation of `build_text_ctx_labels` cut through an image span: a packing bug, which must
-    # stay loud instead of silently training on half a span (design doc §8.4).
-    for data in packed:
-        placeholders = data["input_ids"].count(image_token_id)
-        expected = expected_span_tokens(data)
-        assert placeholders == expected, (
-            f"{model} image placeholder count {placeholders} != expected {expected} after pack "
-            "truncation; pack_max_length is too small to hold this sample's image span."
+    if drop_trailing_token_type is not None:
+        # 必须核对模型实际收到的移位后序列，原样本仍可能包含已被裁掉的图像位置。
+        expected = sum(expected_span_tokens(data) for data in packed)
+        visual = seq_ctx.input_ids == image_token_id
+        assert visual.sum().item() == expected and torch.equal(visual, type_tensor != text_type_value), (
+            f"{model} image IDs or token types disagree with {expected} visual tokens after pack truncation"
         )
+    else:
+        # The items that were corrupt on arrival are gone, so a mismatch here means the pack-level
+        # truncation of `_fit_to_budget` cut through an image span: a packing bug, which must
+        # stay loud instead of silently training on half a span (design doc §8.4).
+        for data in packed:
+            placeholders = data["input_ids"].count(image_token_id)
+            expected = expected_span_tokens(data)
+            assert placeholders == expected, (
+                f"{model} image placeholder count {placeholders} != expected {expected} after pack "
+                "truncation; pack_max_length is too small to hold this sample's image span."
+            )
 
     seq_ctx.num_img_tokens = [data.get("num_img_tokens", [0]) for data in packed]  # type: ignore
     return seq_ctx, shifted_labels, packed, type_tensor
@@ -489,7 +519,6 @@ def glm53_vl_sft_collator(
             get_types=lambda data: data["mm_token_type_ids"],
             text_type_value=SequenceContext.TEXT_MODALITY_ID,
             model="GLM-5.3-Flash",
-            refuse_absent_placeholder=False,
         )
         seq_ctx.mm_token_type_ids = mm_token_type_ids
 
@@ -575,7 +604,7 @@ def deepseek_v41_vl_sft_collator(
             get_types=lambda data: data.get("token_types"),
             text_type_value=DS_TEXT,
             model="DeepSeek-V4.1",
-            refuse_absent_placeholder=True,
+            drop_trailing_token_type=IMAGE_END,
         )
         seq_ctx.token_types = token_types
 

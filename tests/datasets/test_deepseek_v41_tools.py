@@ -112,7 +112,7 @@ class TestThinkingAndTools:
         # 区分历史推理、当前推理和普通对话。
         messages = [
             {"role": "user", "content": "Hello"},
-            {"role": "assistant", "thinking": "old", "content": "world"},
+            {"role": "assistant", "reasoning_content": "old", "content": "world"},
             {"role": "system", "content": "system"},
             {"role": "assistant", "reasoning_content": "new", "content": "Sure"},
         ]
@@ -124,8 +124,8 @@ class TestThinkingAndTools:
         assert "<think>old</think>" in chat.model_copy(update={"drop_thinking": False}).get_prompt()
         plain = chat.model_copy(update={"thinking_mode": "chat"}).get_prompt()
         assert "Reasoning Effort" not in plain and "<think>" not in plain and "new" not in plain
-        with pytest.raises(ValueError, match="Conflicting"):
-            DeepseekV41ChatMessages(messages=[{**messages[1], "reasoning_content": "other"}]).get_prompt()
+        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+            DeepseekV41ChatMessages(messages=[{**messages[1], "thinking": "old"}]).get_prompt()
 
     def test_sft_supervises_reasoning_calls_answer_and_eos(self) -> None:
         # 只监督助手的推理、工具调用、回答和结束符。
@@ -323,18 +323,20 @@ class TestStructuredSFT:
             fn.set_state("cache")
             assert fn(row)["num_tokens"] == expected
 
-    def test_cut_inside_reasoning_drops_row_even_after_literal_eos(self) -> None:
+    def test_cut_inside_reasoning_drops_row_even_after_literal_eos(self, tmp_path: Path) -> None:
         # 推理文本中的结束标记不能伪造完整回复。
         tokenizer = tiny_tokenizer()
         row = {
             "messages": [
                 {"role": "user", "content": "Hello"},
-                {"role": "assistant", "thinking": f"world{EOS}thanks", "content": "Sure"},
+                {"role": "assistant", "reasoning_content": f"world{EOS}thanks", "content": "Sure"},
             ]
         }
-        full = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)(row)
+        path = write_checkpoint_config(tmp_path, tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER))
+        config = DeepseekV41VLTokenizeFnConfig(model_path=str(path), literal_special_tokens=False)
+        full = config.build(tokenizer)(row)
         limit = full["labels"].index(tokenizer.convert_tokens_to_ids(EOS)) + 1
-        limited = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=limit).build(tokenizer)
+        limited = config.model_copy(update={"max_length": limit}).build(tokenizer)
         assert limited(row)["num_tokens"] == 0
 
     @pytest.mark.parametrize("only_last", [True, False])

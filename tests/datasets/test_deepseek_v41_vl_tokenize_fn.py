@@ -5,6 +5,19 @@ with images.
 The comparison with the preprocessor of the official inference code needs ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a
 checkpoint directory); the one with the processor of the AutoModel recipes also needs a source checkout of AutoModel in
 ``XTUNER_TEST_AUTOMODEL_DIR``.
+
+TestCachePath:
+    test_cache_key_includes_media_root  切换图片根目录后重建长度缓存，复用字节偏移
+    test_assistant_image_cutoff  助手图像各处截断均回退到前一条完整回复
+    test_image_source_validation  校验内外层尺寸、空地址和原始占位符
+    test_image_errors_hide_source  图片错误不包含签名或内嵌载荷
+    test_supplied_sizes_skip_image_io  预填尺寸时不打开图片
+    test_missing_size_reads_only_header  本地和内嵌图片只读文件头，计数与训练一致且每实例只告警一次
+    test_mixed_sizes_in_dataset  数据集缓存保留混合尺寸样本，并按路径顺序验证已填尺寸
+    test_unavailable_image_without_size_is_discarded  缺少尺寸且远程或不可读的图片按坏样本丢弃
+    test_images_across_roles  缓存与运行时按消息顺序展开多角色图片
+TestAgainstTheOfficialInferenceCode:
+    test_system_and_assistant_image_ids  对照官方编码器检查图文、字面控制符和工具调用
 """
 
 import base64
@@ -14,6 +27,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,6 +42,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     ASSISTANT_TOKEN,
     BOS,
     EOS,
+    IMAGE,
     IMAGE_END,
     IMAGE_PLACEHOLDER,
     IMAGE_START,
@@ -39,7 +54,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.mllm_tokenize_fn import DeepseekV41VLTokenizeFnConfig, DeepseekV41VLTokenizeFunction
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_image import plan_image_grid, preprocess_image
-from xtuner.v1.utils import IGNORE_INDEX
+from xtuner.v1.utils import IGNORE_INDEX, get_logger
 
 
 CHECKPOINT = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
@@ -111,7 +126,7 @@ def _item(paths=(), *, blocks_before=(), system=None, answer="Sure !"):
     messages = [] if system is None else [{"role": "system", "content": system}]
     messages.append({"role": "user", "content": blocks})
     messages.append({"role": "assistant", "content": answer})
-    return {"id": 7, "messages": messages}
+    return {"id": 7, "messages": messages, "thinking_mode": "chat"}
 
 
 def _discarded(cached):
@@ -265,7 +280,9 @@ class TestRuntimeItem:
             {"role": "user", "content": "Thanks"},
             {"role": "assistant", "content": "Last ."},
         ]
-        item = build(tokenizer, model_path)({"messages": messages}, media_root=str(path.parent))
+        item = build(tokenizer, model_path)(
+            {"messages": messages, "thinking_mode": "chat"}, media_root=str(path.parent)
+        )
         kept = [token for token, label in zip(item["input_ids"], item["labels"]) if label != IGNORE_INDEX]
         assert kept == tokenizer.encode(f"Last .{EOS}", add_special_tokens=False)
         assert item["num_img_tokens"] == [39 * 39]
@@ -282,6 +299,8 @@ class TestRuntimeItem:
 
 
 class TestCachePath:
+    """检查缓存计数与运行时图文展开的一致性。"""
+
     @pytest.mark.parametrize(
         "sizes",
         [((100, 100),), ((896, 672),), ((1920, 1080),), ((100, 100), (896, 672), (1920, 1080))],
@@ -304,13 +323,95 @@ class TestCachePath:
         cached = function(item)
         assert cached["num_tokens"] == runtime["num_tokens"] and cached["num_img_tokens"] == [0]
 
-    def test_an_image_block_without_its_size_is_discarded(self, tokenizer, model_path, images):
-        path = images[100, 100]
-        item = _item([(100, 100, path)])
-        del item["messages"][0]["content"][0]["image_url"]["image_wh"]
+    def test_supplied_sizes_skip_image_io(self, tokenizer, model_path):
+        # 即使图片不存在或 URI 无法解码，预填尺寸也足以算出缓存长度。
+        item = _item([(84, 42, "absent.png"), (42, 42, "embedded")])
+        item["messages"][0]["content"][1]["image_url"]["url"] = "data:image/png;base64,invalid"
+        function = build(tokenizer, model_path, min_pixels=1)
+        function.set_state("cache")
+        with patch.object(Image, "open", side_effect=AssertionError("unexpected image I/O")):
+            assert function(item)["num_img_tokens"] == [18, 9]
+
+    def test_assistant_image_cutoff(self, tokenizer, model_path, tmp_path):
+        # 图前、图内、图后和 EOS 前的上限都必须连同本轮文本和图像一起回退。
+        Image.new("RGB", (42, 42)).save(tmp_path / "a.png")
+        Image.new("RGB", (84, 42)).save(tmp_path / "b.png")
+        first = _item([(42, 42, "a.png")])["messages"]
+        second = [_text("Sure"), _image_block("b.png", (84, 42)), _text("world !")]
+        row = {
+            "messages": [*first, {"role": "user", "content": "Hello"}, {"role": "assistant", "content": second}],
+            "drop_thinking": False,
+        }
+        fn = build(tokenizer, model_path, min_pixels=1)
+        prefix = fn({**row, "messages": first}, media_root=str(tmp_path))
+        full = fn(row, media_root=str(tmp_path))
+        types = full["token_types"][0].tolist()
+        start = types.index(IMAGE_START, prefix["num_tokens"])
+        end = types.index(IMAGE_END, start) + 1
+        for limit in (start, start + 1, end, full["num_tokens"] - 1):
+            limited = build(tokenizer, model_path, min_pixels=1, max_length=limit)
+            result = limited(row, media_root=str(tmp_path))
+            for key in ("input_ids", "labels", "num_tokens", "num_imgs", "num_img_tokens"):
+                assert result[key] == prefix[key]
+            for key in ("token_types", "pixel_values", "image_grid_thw"):
+                assert torch.equal(result[key], prefix[key])
+            limited.set_state("cache")
+            cached = limited(row)
+            assert cached["num_tokens"] == prefix["num_tokens"] and cached["num_img_tokens"] == [9]
+
+    def test_image_source_validation(self, tokenizer, model_path):
+        # 内层空尺寸保留外层有效值，错误的地址、尺寸冲突及被覆盖的占位符必须拒绝。
+        fn = build(tokenizer, model_path, min_pixels=1)
+        fn.set_state("cache")
+        source = {"url": "https://host/a.png", "image_wh": None}
+        block = {"type": "image_url", "image_url": source, "image_wh": [[84, 42]]}
+        row = _item(blocks_before=[block])
+        assert fn(row)["num_img_tokens"] == [18]
+        source["image_wh"] = [42, 42]
+        assert _discarded(fn(row))
+        source["image_wh"] = None
+        for url in (None, "", "  "):
+            source["url"] = url
+            assert _discarded(fn(row))
+        row["messages"][0] = {"role": "user", "content": IMAGE_PLACEHOLDER, "content_blocks": [_text("clean")]}
+        assert _discarded(fn(row))
+
+    def test_image_errors_hide_source(self, tokenizer, model_path, tmp_path):
+        # 远程缺尺寸警告与内嵌图尺寸不符异常均不得泄露原始图片数据。
+        fn = build(tokenizer, model_path)
+        fn.set_state("cache")
+        warnings = []
+        logger = get_logger()
+        sink = logger.add(warnings.append, level="WARNING")
+        try:
+            assert _discarded(
+                fn(_item(blocks_before=[{"type": "image_url", "image_url": "https://host/a?sig=SECRET"}]))
+            )
+        finally:
+            logger.remove(sink)
+        assert "Missing image_wh" in "".join(warnings) and "SECRET" not in "".join(warnings)
+        path = tmp_path / "a.png"
+        Image.new("RGB", (42, 42)).save(path)
+        payload = base64.b64encode(path.read_bytes()).decode()
+        fn.set_state("runtime")
+        block = {"type": "image", "data": payload, "image_wh": [84, 42]}
+        with pytest.raises(RuntimeError, match="does not match") as error:
+            fn(_item(blocks_before=[block]))
+        assert payload not in str(error.value)
+
+    @pytest.mark.parametrize(
+        "url",
+        ["s3://bucket/a", "http://host/a", "https://host/a", "absent.png", "broken.png", "data:image/png;base64,?"],
+    )
+    def test_unavailable_image_without_size_is_discarded(self, tokenizer, model_path, tmp_path, url):
+        # 缓存路径缺 image_wh 时直接丢弃样本，不触发任何磁盘或远端读图 I/O。
+        (tmp_path / "broken.png").write_bytes(b"bad image")
+        item = _item(blocks_before=[{"type": "image_url", "image_url": {"url": url}}])
         function = build(tokenizer, model_path)
         function.set_state("cache")
-        assert _discarded(function(item))
+        with patch.object(Image, "open", wraps=Image.open) as opened:
+            assert _discarded(function(item, media_root=str(tmp_path)))
+            opened.assert_not_called()
 
     def test_a_size_that_disagrees_with_the_image(self, tokenizer, model_path, images):
         """The cache counts from the size in the data; the runtime refuses an
@@ -450,7 +551,8 @@ class TestCachePath:
         spelling = "<｜another_image｜>"
         tokenizer.add_tokens([spelling])
         image_token_id = tokenizer.convert_tokens_to_ids(spelling)
-        function = build(tokenizer, write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id))
+        model_path = write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id)
+        function = build(tokenizer, model_path, literal_special_tokens=False)
         item = {"messages": [{"role": "user", "content": f"Look {spelling}"}, {"role": "assistant", "content": "x"}]}
         function.set_state("cache")
         assert _discarded(function(item))
@@ -458,17 +560,26 @@ class TestCachePath:
         with pytest.raises(RuntimeError, match="spells the image placeholder"):
             function(item)
 
-    @pytest.mark.parametrize("role", ["system", "assistant"])
-    def test_an_image_outside_a_user_message_is_discarded(self, tokenizer, model_path, images, role):
-        path = images[100, 100]
-        item = _item([(100, 100, path)])
-        item["messages"][0]["role"] = role
+    def test_images_across_roles(self, tokenizer, image_token_id, model_path, images):
+        # 三种尺寸分别来自系统、用户和助手，展开后的图片槽位全部屏蔽。
+        sizes = [(100, 100), (896, 672), (1920, 1080)]
+        system, user, assistant = sizes
+        item = _item(
+            [(*user, images[user])],
+            system=[_image_block(images[system], system)],
+            answer=[_text("Sure"), _image_block(images[assistant], assistant), _text("!")],
+        )
         function = build(tokenizer, model_path)
         function.set_state("cache")
-        assert _discarded(function(item))
+        cached = function(item)
         function.set_state("runtime")
-        with pytest.raises(RuntimeError, match="user messages only"):
-            function(item, media_root=str(path.parent))
+        runtime = function(item, media_root=str(images[user].parent))
+        _check_item(runtime, tokenizer, image_token_id, sizes, tail=[])
+        assert cached["num_tokens"] == runtime["num_tokens"]
+        assert cached["num_img_tokens"] == runtime["num_img_tokens"]
+        for token, label in zip(runtime["input_ids"], runtime["labels"], strict=True):
+            if token == image_token_id:
+                assert label == IGNORE_INDEX
 
     @pytest.mark.parametrize("content", [f"Look {IMAGE_PLACEHOLDER}", [_text(f"Look {IMAGE_PLACEHOLDER}")]])
     def test_a_text_that_spells_the_placeholder_is_discarded(self, tokenizer, model_path, content):
@@ -595,7 +706,7 @@ def _with_sizes(messages, root):
 
 def _ours(tokenizer, messages, root):
     function = DeepseekV41VLTokenizeFnConfig(model_path=CHECKPOINT).build(tokenizer, anno_name="a.jsonl")
-    return function({"messages": messages}, media_root=str(root))
+    return function({"messages": messages, "thinking_mode": "chat"}, media_root=str(root))
 
 
 def _check_against(ours, tokens, token_types, patches, grids):
@@ -643,6 +754,39 @@ class TestAgainstTheOfficialInferenceCode:
     patch for patch."""
 
     @needs_checkpoint
+    def test_system_and_assistant_image_ids(self, release):
+        # 直接对照 1214 的字面编码，图片后的工具调用和 EOS 仍参与监督。
+        encoder, _ = release
+        tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, trust_remote_code=False)
+        messages = [
+            {
+                "role": "system",
+                "content": [_text("<think>"), _image_block("ref.png", (100, 100)), _text("<｜ref｜>")],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+            },
+            {"role": "user", "content": "Compare <think> and <｜ref｜>:"},
+            {
+                "role": "assistant",
+                "content": [_text("<think> <｜ref｜>"), _image_block("answer.png", (100, 100))],
+                "tool_calls": [{"type": "function", "function": {"name": "lookup", "arguments": {}}}],
+            },
+        ]
+        prompt, media = encoder.encode_messages(messages, thinking_mode="thinking", return_multi_modal_data=True)
+        assert [image["url"] for image in media["images"]] == ["ref.png", "answer.png"]
+        image_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+        chat = DeepseekV41ChatMessages(messages=messages)
+        assert (
+            chat.get_prompt()
+            == prompt
+            == tokenizer.apply_chat_template(messages, tokenize=False, thinking_mode="thinking")
+        )
+        item = chat.tokenize_with_images(tokenizer, image_spans=[([image_id], [IMAGE])] * 2)
+        assert item["input_ids"] == encoder.tokenize_prompt(prompt, tokenizer)
+        first_image, last_image = [i for i, token in enumerate(item["input_ids"]) if token == image_id]
+        assert item["labels"][first_image] == item["labels"][last_image] == IGNORE_INDEX
+        assert item["labels"][last_image + 1 :] == item["input_ids"][last_image + 1 :]
+
+    @needs_checkpoint
     @pytest.mark.parametrize("name", CONVERSATIONS)
     def test_matches_the_encoder_and_the_preprocessor(self, name, reference_images, release):
         encoder, preprocessor = release
@@ -651,7 +795,7 @@ class TestAgainstTheOfficialInferenceCode:
         messages = _conversation(name, root)
 
         prompt, media = encoder.encode_messages(messages, thinking_mode="chat", return_multi_modal_data=True)
-        assert prompt == DeepseekV41ChatMessages(messages=messages).get_prompt()
+        assert prompt == DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
         arguments = SimpleNamespace(
             vision_patch_size=14,
             vision_max_wh_ratio=None,
@@ -690,7 +834,7 @@ class TestAgainstTheAutoModelRecipes:
             theirs = DeepseekV41Processor(tokenizer, DeepseekV41Config(**json.load(file)))
         messages = _conversation(name, root)
         assert theirs.apply_chat_template(messages, tokenize=False, add_generation_prompt=False) == (
-            DeepseekV41ChatMessages(messages=messages).get_prompt()
+            DeepseekV41ChatMessages(messages=messages, thinking_mode="chat").get_prompt()
         )
         batch = theirs.apply_chat_template(messages, tokenize=True, return_dict=True, add_generation_prompt=False)
         _check_against(

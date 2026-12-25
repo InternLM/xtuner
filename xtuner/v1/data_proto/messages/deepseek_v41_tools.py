@@ -24,11 +24,40 @@
 """DeepSeek-V4.1 tool schemas, DSML calls and ordered tool results for SFT."""
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from itertools import groupby
 from typing import Any
 
 from .literal_tokens import append_literal
+
+
+# Official encoding.py preserves these eight visual grounding markers in assistant outputs and arguments.
+GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in GROUNDING_TOKENS))
+
+
+def append_assistant_literal(text: str, value: str, spans: list[tuple[int, int]] | None, offset: int = 0) -> str:
+    """Append an assistant data field like official ``_assistant_content``: literal except for grounding tokens."""
+    if spans is not None and value:
+        base = offset + len(text)
+        cursor = 0
+        for match in _GROUNDING_PATTERN.finditer(value):
+            if match.start() > cursor:
+                spans.append((base + cursor, base + match.start()))
+            cursor = match.end()
+        if cursor < len(value):
+            spans.append((base + cursor, base + len(value)))
+    return text + value
 
 
 # Keep whitespace, Unicode and JSON key order identical to the published prompt.
@@ -111,23 +140,24 @@ def render_tool_calls(
         if "arguments" not in function:
             raise ValueError("A DeepSeek-V4.1 tool call needs function.arguments")
         text += '\n<｜DSML｜ invoke name="'
+        # Match official encoding.py: tool name stays literal; parameter keys/values keep grounding IDs.
         text = append_literal(text, function["name"], literal_spans, offset) + '">\n'
         for i, (name, value) in enumerate(_arguments(function["arguments"]).items()):
             if i:
                 text += "\n"
             text += '<｜DSML｜ parameter name="'
-            text = append_literal(text, name, literal_spans, offset)
+            text = append_assistant_literal(text, str(name), literal_spans, offset)
             is_string = isinstance(value, str)
             text += f'" string="{str(is_string).lower()}">'
             value = value if is_string else json.dumps(value, ensure_ascii=False)
-            text = append_literal(text, value, literal_spans, offset) + "</｜DSML｜ parameter>"
+            text = append_assistant_literal(text, value, literal_spans, offset) + "</｜DSML｜ parameter>"
         # Even an empty argument list has a line of its own.
         text += "\n</｜DSML｜ invoke>"
     return text + "\n</｜DSML｜ calls>"
 
 
 def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group tool replies and user blocks without reordering media.
+    """Group tool replies and consecutive user blocks without reordering media.
 
     Args:
         messages (list[dict[str, Any]]): Messages including any parallel calls and their replies.
@@ -147,15 +177,27 @@ def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     pending = _call_ids(message.get("tool_calls") or [])
                 merged.append(message)
             continue
-        content = [block for message in group for block in _user_blocks(message)]
-        # Reorder only the result slots, leaving interleaved user content in place.
-        indices = [i for i, b in enumerate(content) if isinstance(b, Mapping) and b.get("type") == "tool_result"]
-        if indices or pending:
-            results = _ordered_results(pending, [content[i] for i in indices])
-            for i, result in zip(indices, results, strict=True):
-                content[i] = result
-        pending = []
-        merged.append({"role": "user", "content": content})
+        slots = []
+        for message in group:
+            if (
+                not merged
+                or merged[-1]["role"] != "user"
+                or (message["role"] != "tool" and merged[-1].get("task") is not None)
+            ):
+                entry: dict[str, Any] = {"role": "user", "content": []}
+                if message.get("task") is not None:
+                    entry["task"] = message["task"]
+                merged.append(entry)
+            content = merged[-1]["content"]
+            for block in _user_blocks(message):
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    slots.append((content, len(content)))
+                content.append(block)
+        if slots or pending:
+            results = _ordered_results(pending, [content[index] for content, index in slots])
+            for (content, index), result in zip(slots, results, strict=True):
+                content[index] = result
+            pending = []
     return merged
 
 
@@ -215,9 +257,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
             raise ValueError("Expected an OpenAI function call")
         ids.append(_tool_id(call.get("id"), call["function"].get("id")))
-    if len(ids) > 1 and None in ids:
-        raise ValueError("Parallel tool calls require an ID for each call")
-    if len(set(ids)) != len(ids):
+    named = [key for key in ids if key is not None]
+    if len(set(named)) != len(named):
         raise ValueError("Duplicate tool call ID")
     return ids
 
@@ -225,6 +266,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
 def _ordered_results(calls: list[str | None], results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not calls:
         raise ValueError("Tool result without a preceding assistant tool call")
+    if len(calls) > 1 and None in calls:
+        raise ValueError("Parallel tool calls require an ID for each call")
     unmatched = set(calls)
     by_id: dict[str | None, dict[str, Any]] = {}
     anonymous = None
