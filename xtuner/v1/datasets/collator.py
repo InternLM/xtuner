@@ -1,4 +1,4 @@
-from typing import Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence, cast
 
 import torch
 from typing_extensions import TypedDict
@@ -16,6 +16,41 @@ logger = get_logger()
 class ColateItem(TypedDict):
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
+
+
+class MediaPackAdapter(Protocol):
+    """Model-specific adapter plugged into ``pack_vl_instances`` (ADR-0004).
+
+    Implementations own placeholder counting, the no-loss placeholder (which must carry
+    ``pixel_values=None`` so models run their FSDP-symmetric dummy visual forward) and media attach.
+
+    Sequence-length invariants:
+      - ``build_text_ctx_labels`` packs ``input_ids`` and slices ``[:, :-1]`` globally, so the last packed
+        item contributes ``len(seq) - 1`` tokens (``effective_len``) to ``seq_ctx.input_ids`` while other
+        items contribute ``len(seq)``. ``is_valid_item`` is called before packing on full items and again
+        on post-shift candidates covering exactly these ``effective_len`` tokens.
+      - Optional hook ``truncate_item(item: Mapping[str, Any], effective_len: int) -> dict[str, Any]``
+        (not required by this Protocol; detected via ``getattr``): implement it when the item carries
+        auxiliary per-token tensors beyond ``input_ids``/``labels`` (e.g. ``markers``, ``mm_token_type_ids``)
+        or when ``attach_media`` concatenates per-item sequence fields. It must return a dict with all
+        per-token fields and ``num_tokens`` truncated to ``effective_len``. Without it, ``pack_vl_instances``
+        slices only ``input_ids`` and ``labels`` to ``effective_len``.
+      - ``attach_media`` receives the surviving post-shift candidates whose ``input_ids`` lengths sum to
+        the unpadded length of ``seq_ctx.input_ids`` (``seq_ctx.input_ids.shape[-1] - seq_ctx.num_padding``).
+        Pad auxiliary sequence fields (e.g. with 0 up to ``seq_ctx.input_ids.shape[-1]``) on attach.
+    """
+
+    def is_valid_item(self, item: dict[str, Any]) -> bool:
+        """Return True iff the item's placeholder count matches its expected visual token count."""
+        ...
+
+    def no_loss_placeholder(self) -> dict[str, Any]:
+        """Return a short no-loss item (all ``IGNORE_INDEX`` labels, ``pixel_values=None``)."""
+        ...
+
+    def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
+        """Concat kept items' media (cast to transport dtype on worker side) onto ``seq_ctx``."""
+        ...
 
 
 def split_to_chunks(n: int, chunk_size: int) -> list[int]:
@@ -51,7 +86,9 @@ def build_text_ctx_labels(
                 if drop_from != 0:
                     instance = instance[:drop_from]
                 else:
-                    data_item = instance[0]
+                    # 截断只改当前 pack 的浅拷贝，避免篡改调用方缓存 item 的 input_ids/labels/num_tokens；
+                    # pixel_values 等媒体张量仍共享引用保持零拷贝。
+                    data_item = instance[0].copy()
                     data_item["input_ids"] = data_item["input_ids"][:pack_max_length]
                     data_item["labels"] = data_item["labels"][:pack_max_length]
                     data_item["num_tokens"] = len(data_item["input_ids"])
@@ -129,6 +166,124 @@ def sft_llm_collator(
             }
         )
 
+    return ret
+
+
+def pack_vl_instances(
+    instances: list[list[dict[str, Any]]],
+    *,
+    adapter: MediaPackAdapter,
+    pack_max_length: int,
+    padding_token_idx: int = 0,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+) -> list[ColateItem]:
+    """Unified VL SFT collator skeleton with non-crashing dirty/truncation fallback (ADR-0004, F5).
+
+    Invariants:
+      1. Pre-pack single-pass validation drops and warns on dirty items; an all-dirty pack falls back
+         to ``adapter.no_loss_placeholder()`` instead of raising to kill distributed training.
+      2. Validates each item's exact post-shift token slice (including the final token dropped by global
+         ``[:, :-1]`` and ``pack_max_length`` overflow truncation), slicing via optional ``truncate_item``
+         when present, dropping dirty/split items and rebuilding or falling back to placeholder as needed.
+      3. Never mutates caller item dicts (works on shallow copies).
+
+    Args:
+        instances (list[list[dict[str, Any]]]): Tokenized items grouped per pack.
+        adapter (MediaPackAdapter): Model-specific validation, placeholder and media hook.
+        pack_max_length (int): Maximum packed sequence length (before the ``[:, :-1]`` shift).
+        padding_token_idx (int): Padding token id for ``input_ids``.
+        pack_to_max_length (bool): Whether to pad every pack to ``pack_max_length``.
+        pad_chunk_size (int): Padding chunk granularity for ``cu_seq_lens``.
+
+    Returns:
+        list[ColateItem]: One ``{"seq_ctx", "shifted_labels"}`` dict per pack.
+    """
+    ret: list[ColateItem] = []
+    for instance in instances:
+        kept: list[dict[str, Any]] = []
+        for item in instance:
+            # 打包前单趟校验：占位符数与视觉 token 数不符的脏样本告警丢弃，不让单条异常样本中断多卡训练
+            if adapter.is_valid_item(item):
+                kept.append(dict(item))
+            else:
+                logger.warning(
+                    f"VL pack dropping dirty item (num_tokens={item.get('num_tokens')}); "
+                    "placeholder count != expected visual tokens."
+                )
+        used_placeholder = False
+        if not kept:
+            logger.warning(
+                "VL pack has no valid items after pre-pack validation; falling back to no-loss placeholder."
+            )
+            kept = [dict(adapter.no_loss_placeholder())]
+            used_placeholder = True
+
+        total_before = sum(int(item["num_tokens"]) for item in kept)
+        did_truncate = total_before > pack_max_length
+        work_items: list[dict[str, Any]] = [dict(item) for item in kept]
+        truncate_fn: Callable[[Mapping[str, Any], int], dict[str, Any]] | None = getattr(
+            adapter, "truncate_item", None
+        )
+
+        while True:
+            seq_ctx, shifted_labels, packed = build_text_ctx_labels(
+                work_items,  # type: ignore[arg-type]
+                pack_max_length,
+                padding_token_idx,
+                pack_to_max_length,
+                pad_chunk_size,
+            )
+            packed_items = cast(list[dict[str, Any]], list(packed))
+
+            # build_text_ctx_labels 对拼接后的 input_ids 全局 [:, :-1]：非末样本全保留，末样本末尾 1 token 被丢弃。
+            # 必须按 seq_ctx.input_ids 实际包含的 effective_len 切片复查（含视觉占位符恰落在被丢弃末尾的情形）。
+            candidates: list[dict[str, Any]] = []
+            survivor_sources: list[dict[str, Any]] = []
+            for idx, item in enumerate(packed_items):
+                seq = item["input_ids"]
+                eff_len = len(seq) if idx < len(packed_items) - 1 else max(0, len(seq) - 1)
+                if eff_len <= 0:
+                    continue
+                if truncate_fn is not None:
+                    cand = truncate_fn(item, eff_len)
+                else:
+                    cand = dict(item)
+                    cand["input_ids"] = seq[:eff_len]
+                    if "labels" in item:
+                        cand["labels"] = item["labels"][:eff_len]
+                    cand["num_tokens"] = eff_len
+                if adapter.is_valid_item(cand):
+                    candidates.append(cand)
+                    survivor_sources.append(item)
+
+            # 不动点收敛：未丢任何样本（candidates 与 packed_items 一一对应），此时 candidates 的逐样本 token
+            # 长度之和恰好等于 seq_ctx.input_ids 未补齐长度，seq_ctx 与 attach_media 输入严格对齐，直接退出。
+            if candidates and len(survivor_sources) == len(packed_items):
+                unpadded_len = (
+                    seq_ctx.input_ids.shape[-1] - seq_ctx.num_padding if seq_ctx.input_ids is not None else 0
+                )
+                actual_cand_tokens = sum(len(c["input_ids"]) for c in candidates)
+                assert actual_cand_tokens == unpadded_len, (
+                    f"Post-shift candidate token sum {actual_cand_tokens} != seq_ctx valid length {unpadded_len}; "
+                    "check adapter.truncate_item alignment with effective_len"
+                )
+                break
+
+            # 占位项自身未通过复查时不允许再次回退占位，否则错误 adapter 会无限循环
+            if used_placeholder and not survivor_sources:
+                raise RuntimeError("MediaPackAdapter.no_loss_placeholder() failed post-shift is_valid_item check")
+
+            # 有末样本因 [:, :-1] 丢 token 被判脏或样本被剔除：用未截断长度的幸存源重建（样本数严格递减，有限步收敛）
+            logger.warning(
+                f"VL pack validation dropped {len(packed_items) - len(survivor_sources)} broken item(s) "
+                f"(did_truncate={did_truncate}, post-shift check); rebuilding pack without them."
+            )
+            work_items = survivor_sources or [dict(adapter.no_loss_placeholder())]
+            used_placeholder = not survivor_sources
+
+        seq_ctx = adapter.attach_media(seq_ctx, candidates)
+        ret.append({"seq_ctx": seq_ctx, "shifted_labels": shifted_labels})
     return ret
 
 
@@ -364,6 +519,16 @@ def glm53_vl_sft_collator(
                     "halting training."
                 )
                 continue
+            # 先过滤占位符不匹配的脏行，再对幸存样本做截断前类型字段存在性与 (1, L) 形状校验。
+            item_types = data.get("mm_token_type_ids")
+            if item_types is None and expected_count > 0:
+                raise ValueError(
+                    f"GLM-5.3 visual item requires its per-token type field (expected {expected_count} tokens)"
+                )
+            if item_types is not None and tuple(item_types.shape) != (1, len(data["input_ids"])):
+                raise ValueError(
+                    f"GLM-5.3 per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
+                )
             kept_instance.append(data)
         if not kept_instance:
             # 单样本 pack 是正常情况（长样本独占一个 pack、长度分组尾部等），整包被滤只说明
@@ -409,7 +574,16 @@ def glm53_vl_sft_collator(
         # length first, so the rare single-oversized-item edge case in `build_text_ctx_labels`
         # (which truncates that item's input_ids/labels but knows nothing about this
         # GLM53-specific field) can't leave a stale, longer mm_token_type_ids behind.
-        mm_token_type_ids = torch.cat([i["mm_token_type_ids"][:, : len(i["input_ids"])] for i in instance], dim=-1)
+        # Pure-text survivors without mm_token_type_ids default to 0.
+        mm_token_type_ids = torch.cat(
+            [
+                i["mm_token_type_ids"][:, : len(i["input_ids"])]
+                if i.get("mm_token_type_ids") is not None
+                else torch.zeros((1, len(i["input_ids"])), dtype=torch.long)
+                for i in instance
+            ],
+            dim=-1,
+        )
         mm_token_type_ids = mm_token_type_ids[:, :-1]
         if seq_ctx.num_padding > 0:
             mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)

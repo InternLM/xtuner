@@ -1,0 +1,324 @@
+"""Reusable vision SP sharders and zero-sync splice primitives (ADR-0004).
+
+- ``ImageFrameSharder`` (InternS1 / DeepSeek-V4.1): whole-image CPU-balanced sharding with zero
+  intra-ViT communication, empty-rank dummy visual forward and differentiable variable-length gather.
+- ``PatchSequenceSharder`` (Qwen3-VL / GLM-5.3): merge-aligned 1D patch sharding + merged-feature gather.
+- ``splice_visual_features``: vectorized placeholder splice without hot-path ``.item()`` syncs.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+import torch
+import torch.distributed as dist
+import torch.distributed.nn.functional as distF
+from torch.distributed.device_mesh import DeviceMesh
+
+
+__all__ = [
+    "ImageFrameSharder",
+    "PatchSequenceSharder",
+    "splice_visual_features",
+]
+
+
+def _normalize_grids(image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Tensor) -> list[tuple[int, int, int]]:
+    if isinstance(image_grids_cpu, torch.Tensor):
+        if image_grids_cpu.device.type != "cpu":
+            raise ValueError(f"image_grids_cpu must be a CPU tensor (0 GPU->CPU syncs), got {image_grids_cpu.device}")
+        return [(int(t), int(h), int(w)) for t, h, w in image_grids_cpu.tolist()]
+    return [(int(t), int(h), int(w)) for t, h, w in image_grids_cpu]
+
+
+def _dummy_empty_rows(dummy_out: torch.Tensor) -> torch.Tensor:
+    """Build a ``[0, C]`` tensor attached to the dummy graph (safe for 0-D/1-D/ND dummy outputs)."""
+    zero_out = dummy_out * 0.0
+    if zero_out.ndim == 0:
+        return zero_out.reshape(1, 1)[:0]
+    return zero_out.reshape(-1, zero_out.shape[-1])[:0]
+
+
+class ImageFrameSharder:
+    """Whole-image / frame SP sharding across SP ranks (InternS1, DeepSeek-V4.1); 0 intra-ViT collectives."""
+
+    @staticmethod
+    def partition_images(
+        image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Tensor,
+        *,
+        sp_size: int,
+    ) -> list[list[int]]:
+        """Pack whole images onto ``sp_size`` ranks by descending patch count (LPT greedy, pure CPU).
+
+        Args:
+            image_grids_cpu (Sequence[tuple[int, int, int]] | torch.Tensor): CPU ``(t, h, w)`` rows.
+            sp_size (int): Number of SP ranks.
+
+        Returns:
+            list[list[int]]: Global image indices assigned to each SP rank, ascending within each rank.
+        """
+        if sp_size < 1:
+            raise ValueError(f"sp_size must be >= 1, got {sp_size}")
+        grids = _normalize_grids(image_grids_cpu)
+        patch_counts = [t * h * w for t, h, w in grids]
+        loads = [0] * sp_size
+        assigned: list[list[int]] = [[] for _ in range(sp_size)]
+        for idx in sorted(range(len(grids)), key=lambda i: (-patch_counts[i], i)):
+            r = min(range(sp_size), key=lambda r: (loads[r], r))
+            assigned[r].append(idx)
+            loads[r] += patch_counts[idx]
+        for indices in assigned:
+            indices.sort()
+        return assigned
+
+    @staticmethod
+    def run_sharded(
+        pixel_values: torch.Tensor,
+        image_grids_cpu: Sequence[tuple[int, int, int]] | torch.Tensor,
+        *,
+        encode_fn: Callable[[torch.Tensor, list[tuple[int, int, int]]], torch.Tensor | Sequence[torch.Tensor]],
+        dummy_fn: Callable[[], torch.Tensor],
+        sp_mesh: DeviceMesh | None = None,
+    ) -> torch.Tensor:
+        """Encode images sharded by whole-image cost and return global-order features on every SP rank.
+
+        Args:
+            pixel_values (torch.Tensor): ``[num_images, ...]`` image batches or ``[total_patches, ...]``
+                flattened patch sequences; may live on CPU (only local shard is passed to ``encode_fn``).
+            image_grids_cpu (Sequence[tuple[int, int, int]] | torch.Tensor): CPU ``(t, h, w)`` rows in
+                original image order (0 GPU->CPU syncs).
+            encode_fn (Callable): ``(local_pixel_values, local_grids) -> features`` returning either:
+                - a sequence of per-image ``[tokens_i, C]`` tensors (variable ``tokens_i`` allowed), or
+                - a 3D tensor ``[num_local, tokens, C]`` (uniform ``tokens`` per local image), or
+                - a 2D tensor ``[local_tokens, C]`` accepted when there is 1 local image (any row count) or
+                  ``local_tokens == sum(t*h*w for local_grids)`` (rows 1:1 with input patches, split by grid).
+                Output rows follow ``local_grids`` order.
+            dummy_fn (Callable[[], torch.Tensor]): Minimal visual forward used as ``dummy_fn() * 0.0`` on
+                empty ranks so FSDP all-gathers stay rank-symmetric.
+            sp_mesh (DeviceMesh | None): Sequence-parallel mesh; ``None`` or size 1 runs unsharded.
+
+        Returns:
+            torch.Tensor: Concatenated visual features ``[total_feature_tokens, C]`` in original global
+            image order on every SP rank (differentiable).
+        """
+        grids = _normalize_grids(image_grids_cpu)
+        num_images = len(grids)
+        patch_counts = [t * h * w for t, h, w in grids]
+        total_patches = sum(patch_counts)
+        sp_size = sp_mesh.size() if sp_mesh is not None else 1
+
+        # 输入形状不一致在所有 rank 集合通信之前统一报错，避免部分 rank 抛错而其余 rank 卡在 all_gather
+        if num_images > 0 and pixel_values.shape[0] == 0:
+            raise ValueError(f"pixel_values has 0 rows on dim0 but {num_images} image grids were provided")
+        if pixel_values.shape[0] not in (total_patches, num_images) and num_images > 0:
+            raise ValueError(
+                f"pixel_values dim0 ({pixel_values.shape[0]}) matches neither total patches "
+                f"({total_patches}) nor image count ({num_images})."
+            )
+
+        if sp_size <= 1:
+            if num_images == 0:
+                return _dummy_empty_rows(dummy_fn())
+            chunks = _flatten_to_2d_chunks(encode_fn(pixel_values, grids), grids, patch_counts)
+            return torch.cat(chunks, dim=0)
+
+        assert sp_mesh is not None
+        sp_group = sp_mesh.get_group()
+        assigned = ImageFrameSharder.partition_images(grids, sp_size=sp_size)
+        indices = assigned[sp_mesh.get_local_rank()]
+
+        if not indices:
+            # 本 rank 未分到图像：用 dummy * 0 空切片参与集合通信，保证 FSDP 前反向 all-gather/reduce 对称且不污染输出
+            send = _dummy_empty_rows(dummy_fn())
+            local_out_lens: list[int] = []
+        else:
+            local_grids = [grids[i] for i in indices]
+            if pixel_values.shape[0] == total_patches and (
+                pixel_values.ndim == 2 or pixel_values.shape[0] != num_images
+            ):
+                global_offsets: list[int] = []
+                offset = 0
+                for c in patch_counts:
+                    global_offsets.append(offset)
+                    offset += c
+                local_pv = torch.cat(
+                    [pixel_values[global_offsets[i] : global_offsets[i] + patch_counts[i]] for i in indices],
+                    dim=0,
+                )
+            else:
+                local_pv = torch.cat([pixel_values[i : i + 1] for i in indices], dim=0)
+            chunks = _flatten_to_2d_chunks(
+                encode_fn(local_pv, local_grids),
+                local_grids,
+                [patch_counts[i] for i in indices],
+            )
+            local_out_lens = [int(c.shape[0]) for c in chunks]
+            send = torch.cat(chunks, dim=0)
+
+        gathered_out_lens: list[list[int]] = [[] for _ in range(sp_size)]
+        dist.all_gather_object(gathered_out_lens, local_out_lens, group=sp_group)
+        rank_lengths = [sum(lens) for lens in gathered_out_lens]
+        max_len = max(rank_lengths)
+        if max_len == 0:
+            # 全部 rank 均无真实输出 token：各 rank 一致跳过 all_gather，保持集合通信对称
+            return send
+
+        if send.shape[0] < max_len:
+            pad = send.new_zeros((max_len - send.shape[0], send.shape[1]))
+            send = torch.cat([send, pad], dim=0)
+
+        gathered = torch.cat(list(distF.all_gather(send.contiguous(), group=sp_group)), dim=0)
+        pieces: dict[int, torch.Tensor] = {}
+        for r in range(sp_size):
+            lens = gathered_out_lens[r]
+            if not lens:
+                continue
+            rank_block = gathered[r * max_len : r * max_len + rank_lengths[r]]
+            for global_idx, img_feat in zip(assigned[r], torch.split(rank_block, lens, dim=0)):
+                pieces[global_idx] = img_feat
+
+        if len(pieces) != num_images:
+            raise RuntimeError(f"Internal error: gathered {len(pieces)} image feature chunks, expected {num_images}")
+        return torch.cat([pieces[i] for i in range(num_images)], dim=0)
+
+
+class PatchSequenceSharder:
+    """Merge-aligned patch sequence SP sharding for Qwen3-VL / GLM-5.3 (runs ViT+projector locally per shard)."""
+
+    @staticmethod
+    def shard_patches(
+        patches: torch.Tensor,
+        *,
+        merge_unit: int,
+        sp_mesh: DeviceMesh | None = None,
+        sp_rank: int | None = None,
+        sp_size: int | None = None,
+    ) -> tuple[torch.Tensor, int]:
+        """Shard 1D patches on ``merge_unit``-aligned boundaries, padding the tail to equal shard length.
+
+        Args:
+            patches (torch.Tensor): Patch tensor ``[num_patches, ...]``.
+            merge_unit (int): Projector merge unit (``spatial_merge_size ** 2``), or 1 for unmerged patches.
+            sp_mesh (DeviceMesh | None): Optional SP mesh supplying ``sp_size`` / ``sp_rank``.
+            sp_rank (int | None): Explicit SP rank override (for pure-CPU tests).
+            sp_size (int | None): Explicit SP world size override.
+
+        Returns:
+            tuple[torch.Tensor, int]: This rank's padded patch shard ``[split_size, ...]`` and original
+            un-padded patch count ``total``.
+        """
+        if merge_unit < 1:
+            raise ValueError(f"merge_unit must be >= 1, got {merge_unit}")
+        if sp_size is None:
+            sp_size = sp_mesh.size() if sp_mesh is not None else 1
+        if sp_size < 1:
+            raise ValueError(f"sp_size must be >= 1, got {sp_size}")
+        if sp_rank is None:
+            sp_rank = sp_mesh.get_local_rank() if sp_mesh is not None else 0
+        total = int(patches.shape[0])
+        if sp_size == 1:
+            return patches, total
+        if not 0 <= sp_rank < sp_size:
+            raise ValueError(f"sp_rank {sp_rank} out of range for sp_size {sp_size}")
+
+        divisor = sp_size * merge_unit
+        padded_total = total + ((-total) % divisor)
+        split_size = padded_total // sp_size
+        # 先按 rank 区间切片，只为本 rank 尾部补零；绝不 torch.cat 整块 CPU patches（可达 4-5GB）造成全量拷贝
+        slice_start = min(sp_rank * split_size, total)
+        slice_end = min((sp_rank + 1) * split_size, total)
+        local = patches[slice_start:slice_end].contiguous()
+        local_pad = split_size - (slice_end - slice_start)
+        if local_pad > 0:
+            local = torch.cat([local, patches.new_zeros((local_pad, *patches.shape[1:]))], dim=0)
+        return local, total
+
+    @staticmethod
+    def gather_merged_features(
+        local_features: torch.Tensor,
+        *,
+        total_tokens: int,
+        sp_mesh: DeviceMesh | None = None,
+    ) -> torch.Tensor:
+        """All-gather per-rank merged features differentiably and trim trailing SP padding rows.
+
+        Args:
+            local_features (torch.Tensor): Local merged feature shard ``[local_merged_tokens, ...]``.
+            total_tokens (int): Total real merged token count across all images (CPU int from grids).
+            sp_mesh (DeviceMesh | None): Sequence-parallel mesh; ``None`` or size 1 returns local slice.
+
+        Returns:
+            torch.Tensor: Gathered features ``[total_tokens, ...]`` in global order.
+        """
+        if sp_mesh is None or sp_mesh.size() <= 1:
+            return local_features[:total_tokens]
+        gathered = distF.all_gather(local_features.contiguous(), group=sp_mesh.get_group())
+        return torch.cat(list(gathered), dim=0)[:total_tokens]
+
+
+def splice_visual_features(
+    inputs_embeds: torch.Tensor,
+    mask: torch.Tensor,
+    features: torch.Tensor,
+    *,
+    expected_count: int | None = None,
+) -> torch.Tensor:
+    """Vectorized differentiable splice of visual features into placeholder positions (no ``.item()`` sync).
+
+    Args:
+        inputs_embeds (torch.Tensor): Text embeddings ``[..., seq, hidden]`` (not modified in place).
+        mask (torch.Tensor): Boolean placeholder mask matching ``inputs_embeds.shape[:-1]``.
+        features (torch.Tensor): Visual features ``[num_placeholders, hidden]``.
+        expected_count (int | None): Optional CPU-known expected feature count; checked via tensor shape
+            metadata (0 GPU->CPU syncs) instead of ``mask.sum().item()``.
+
+    Returns:
+        torch.Tensor: Spliced embeddings clone.
+    """
+    if mask.dtype != torch.bool:
+        raise TypeError(f"mask must be torch.bool, got {mask.dtype}")
+    out = inputs_embeds.clone()
+    if expected_count is not None and features.shape[0] != expected_count:
+        raise ValueError(f"Visual feature count {features.shape[0]} != expected_count {expected_count}")
+    if mask.shape != out.shape[:-1]:
+        raise ValueError(f"Boolean mask shape {tuple(mask.shape)} != token shape {tuple(out.shape[:-1])}")
+    out[mask] = features.to(device=out.device, dtype=out.dtype)
+    return out
+
+
+def _flatten_to_2d_chunks(
+    encoded: torch.Tensor | Sequence[torch.Tensor],
+    local_grids: list[tuple[int, int, int]],
+    local_patch_counts: list[int],
+) -> list[torch.Tensor]:
+    """Normalize ``encode_fn`` output into one 2D ``[tokens_i, C]`` tensor per local image."""
+    if isinstance(encoded, torch.Tensor):
+        if encoded.ndim == 2:
+            if len(local_grids) == 1:
+                chunks = [encoded]
+            elif encoded.shape[0] == sum(local_patch_counts):
+                chunks = list(torch.split(encoded, local_patch_counts, dim=0))
+            else:
+                raise ValueError(
+                    f"2D encode_fn output rows ({encoded.shape[0]}) != local input patch count sum "
+                    f"({sum(local_patch_counts)}) for {len(local_grids)} images; return a sequence of per-image "
+                    "tensors ([tokens_i, C]) or [num_local, tokens, C] when per-image token counts differ"
+                )
+        elif encoded.ndim == 3:
+            if encoded.shape[0] != len(local_grids):
+                raise ValueError(
+                    f"3D encode_fn output dim0 ({encoded.shape[0]}) != local image count ({len(local_grids)})"
+                )
+            chunks = [c.reshape(-1, c.shape[-1]) for c in encoded.unbind(dim=0)]
+        else:
+            if encoded.ndim < 2 or len(local_grids) != 1:
+                raise ValueError(f"Unsupported encode_fn output shape {tuple(encoded.shape)}")
+            chunks = [encoded.reshape(-1, encoded.shape[-1])]
+    else:
+        if len(encoded) != len(local_grids):
+            raise ValueError(f"encode_fn returned {len(encoded)} feature chunks for {len(local_grids)} local images")
+        chunks = [c if c.ndim == 2 else c.reshape(-1, c.shape[-1]) for c in encoded]
+
+    if {int(c.shape[-1]) for c in chunks} != {chunks[0].shape[-1]}:
+        raise ValueError("encode_fn per-image chunks must share the same feature dimension C")
+    return chunks

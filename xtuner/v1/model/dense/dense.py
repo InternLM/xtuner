@@ -89,10 +89,15 @@ class Dense(BaseModel):
         input_ids = seq_ctx.input_ids
         position_ids = seq_ctx.position_ids
 
-        if input_ids is not None:
+        # Prioritize pre-merged inputs_embeds even when input_ids is present (e.g. visual splicing with
+        # downstream consumers like Engram/MTP still reading input_ids). Clone for activation offload
+        # safety because offload resizes storage in place; keep seq_ctx.input_ids and inputs_embeds intact.
+        if seq_ctx.inputs_embeds is not None:
+            hidden_states = seq_ctx.inputs_embeds.clone()
+        elif input_ids is not None:
             hidden_states = self.embed_tokens(input_ids)
         else:
-            hidden_states = seq_ctx.inputs_embeds
+            raise ValueError("Either input_ids or inputs_embeds must be provided in SequenceContext")
 
         # create position embeddings to be shared across the decoder layers
         assert position_ids is not None
@@ -137,7 +142,9 @@ class Dense(BaseModel):
         # 让 layers 是一个 nn.ModuleDict 方便做 pipeline parallel 的参数切分，
         # 这样可以保证部分 layer 被切掉后，idx 保持不变
         layers = nn.ModuleDict()
-        layers_type = config.layers_type
+        layers_type = cast(
+            list[Literal["full_attention", "sliding_attention", "linear_attention"]], config.layers_type
+        )
         for layer_idx in range(config.num_hidden_layers):
             layers[str(layer_idx)] = self._build_decoder_layer(config, layer_idx, layers_type[layer_idx])
         return layers
@@ -182,7 +189,10 @@ class Dense(BaseModel):
         if mtp_config.num_layers < 1:
             raise ValueError("Dense MTP requires a positive num_layers")
 
-        layer_type = self.mtp_decoder_layer_type or config.layers_type[-1]
+        layer_types = cast(
+            list[Literal["full_attention", "sliding_attention", "linear_attention"]], config.layers_type
+        )
+        layer_type = self.mtp_decoder_layer_type or layer_types[-1]
         num_physical_layers = 1 if mtp_config.share_weights else mtp_config.num_layers
         mtp_layers = [
             MTPLayer(

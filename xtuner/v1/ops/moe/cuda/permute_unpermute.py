@@ -203,7 +203,13 @@ def cuda_token_unpermute(input_act, row_id_map, probs=None) -> Tensor:
 
 
 def cuda_token_permute_torch(
-    input_act, indices, num_topK: int | None = None, num_out_tokens=0, num_negative_one_in_indices=0
+    input_act,
+    indices,
+    num_topK: int | None = None,
+    num_out_tokens=0,
+    num_negative_one_in_indices=0,
+    *,
+    expert_ordered_backward: bool = False,
 ) -> tuple[Tensor, Tensor]:
     assert num_topK is None and num_out_tokens == 0 and num_negative_one_in_indices == 0, (
         f"Unexpected arguments: num_topK={num_topK}, num_out_tokens={num_out_tokens}, num_negative_one_in_indices={num_negative_one_in_indices}"
@@ -215,8 +221,102 @@ def cuda_token_permute_torch(
     flatten_indices = indices.view(-1)
     sorted_indices = torch.argsort(flatten_indices, stable=True)
 
-    permuted_tokens = input_act.index_select(0, sorted_indices // topk)
+    # With repeated token indices CUDA advanced indexing accumulates gradients in the
+    # sorted row order. index_select and the fused permutation round differently in BF16.
+    source = sorted_indices // topk
+    permuted_tokens = input_act[source] if expert_ordered_backward else input_act.index_select(0, source)
     return permuted_tokens, sorted_indices
+
+
+def permuted_rows_of(expert_ids: Tensor) -> Tensor:
+    """The order ``permute`` gives the rows: expert ascending, then the flat
+    (token, slot) index.
+
+    Args:
+        expert_ids: Expert ids of shape ``[tokens, topk]``, or already flat.
+
+    Returns:
+        Tensor: For every row of ``permute``, the flat (token, slot) it comes from.
+    """
+    return torch.argsort(expert_ids.reshape(-1).long(), stable=True)
+
+
+def routing_weights_by_row(topk_ids: Tensor, topk_weights: Tensor) -> tuple[Tensor, Tensor]:
+    """The routing weight of every row ``permute`` produces, and the row of
+    every (token, slot).
+
+    ``permute`` orders the rows by expert and, within an expert, keeps the (token, slot) pairs in
+    their order, which ``cuda_token_permute_torch`` spells out as a stable sort of the expert ids.
+    The same order gives every row its routing weight; its inverse gives every (token, slot) the row
+    that carries it, which is what ``token_unpermute_sum_fp32`` adds. The dispatchers that apply the
+    routing weights inside the experts' activation both take both from here, so the order is known
+    in one place.
+
+    Args:
+        topk_ids: Expert ids of shape ``[tokens, topk]``.
+        topk_weights: Routing weights of the same shape.
+
+    Returns:
+        tuple[Tensor, Tensor]: ``router_weights`` of shape ``[tokens * topk]``, the weight of each
+        row in ``permute``'s order; ``row_of_slot`` of shape ``[tokens * topk]``, its inverse.
+    """
+    rows_in_order = permuted_rows_of(topk_ids)
+    return topk_weights.reshape(-1)[rows_in_order], rows_in_order.argsort()
+
+
+def token_unpermute_sum_fp32(
+    input_act: Tensor, row_of_slot: Tensor, topk: int, *, expert_order: bool = False
+) -> Tensor:
+    """The experts' outputs of every token added in float32 and rounded once.
+
+    ``row_of_slot`` is flat, ``[tokens * topk]``: ``input_act[row_of_slot[token * topk + k]]`` is
+    expert ``k``'s output for the token. The sum is taken in float32 whatever the dtype of
+    ``input_act``, as a reference implementation does; ``cuda_token_unpermute`` adds in the input's
+    dtype, which in bfloat16 rounds after every expert. With ``expert_order`` accumulate in
+    increasing global expert ID, matching a reference scatter from expert-major rows.
+    """
+    assert row_of_slot.dim() == 1 and row_of_slot.numel() == input_act.size(0) and row_of_slot.numel() % topk == 0
+    rows = row_of_slot.long().view(-1, topk)
+    if expert_order:
+        # Permute orders the rows by global expert ID. After the return all-to-all they are in
+        # that order again. A parallel reduction over router slots can round differently even
+        # when all the terms are BF16 and the sum is FP32.
+        first, *others = input_act[rows.sort(dim=-1).values].float().unbind(1)
+        total = first
+        for term in others:
+            total = total + term
+        return total.to(input_act.dtype)
+    # gather in the input's dtype (exact), then the fixed-order sum in float32, so the result does
+    # not depend on the schedule; gathering first halves the float32 temporary of upcasting first
+    return input_act[rows].float().sum(dim=1).to(input_act.dtype)
+
+
+def token_unpermute_sum_fp32_from_map(
+    input_act: Tensor,
+    row_ids_map: Tensor | None,
+    num_tokens: int,
+    topk: int,
+    *,
+    is_cuda_permute: bool,
+) -> Tensor:
+    """FP32 top-k sum for weights already applied in activation, from ``permute``'s ``row_ids_map``.
+
+    Handles ``-1`` dropped/remote slots and empty local outputs without data-dependent control flow.
+    """
+    if num_tokens == 0:
+        return input_act[:0]
+    if input_act.size(0) == 0 or row_ids_map is None:
+        # 全丢弃或 0 行输入时用 0 乘和保持 autograd 图连通，保证下游 register_prehook 可挂接
+        return input_act.new_zeros((num_tokens, *input_act.shape[1:])) + (input_act.sum() * 0).to(input_act.dtype)
+    if is_cuda_permute:
+        # grouped_gemm 的 row_ids_map 按 k-major (k * num_tokens + n) 存置换行号，-1 表示丢弃槽位
+        rows = row_ids_map.reshape(topk, num_tokens).t().long()
+        valid = rows >= 0
+        safe_rows = rows.clamp(min=0)
+        # torch.where 掩码避免 -1 槽位 clamp 到第 0 行后产生 0*inf=nan 或向第 0 行回传 nan 梯度
+        return torch.where(valid.unsqueeze(-1), input_act[safe_rows].float(), 0.0).sum(dim=1).to(input_act.dtype)
+    row_of_slot = row_ids_map.argsort()
+    return token_unpermute_sum_fp32(input_act, row_of_slot, topk)
 
 
 def cuda_token_unpermute_torch(

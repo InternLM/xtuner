@@ -35,6 +35,7 @@ def build_dispatcher(
     ep_tp_group: dist.ProcessGroup | None = None,
     training_dtype: Literal["bf16", "fp8"] = "bf16",
     generate_dtype: Literal["bf16", "fp8"] = "bf16",
+    router_weight_in_activation: bool = False,
 ) -> DispacherInterface:
     if ep_group is None or ep_group.size() == 1:
         if dispatcher is not None:
@@ -45,6 +46,7 @@ def build_dispatcher(
             tp_group=tp_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore[return-value]
 
     if dispatcher is None:
@@ -74,6 +76,7 @@ def build_dispatcher(
             tp_size=tp_size,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore
     elif dispatcher == "all2all":
         assert ep_group is not None, "TorchAll2AllDispatcher requires a non-null ep_group."
@@ -83,6 +86,7 @@ def build_dispatcher(
             tp_group=tp_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore[return-value]
     elif dispatcher == "agrs":
         assert ep_group is not None, "MoEAGRSDispatcher requires a non-null process group."
@@ -91,6 +95,7 @@ def build_dispatcher(
             process_group=ep_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )  # type: ignore[return-value]
     else:
         raise ValueError(f"Unknown dispatcher name: {dispatcher}, name must be one of 'deepep' or 'all2all'.")

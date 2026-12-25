@@ -14,6 +14,7 @@ from xtuner.v1.ops.comm.deepep_op import (
     dispatch_backward,
     dispatch_forward,
 )
+from xtuner.v1.ops.moe.cuda.permute_unpermute import token_unpermute_sum_fp32_from_map
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -25,6 +26,7 @@ from .base import (
     PostDispatchResult,
     PreCombineResult,
     PreDispatchResult,
+    _permute_topk_weights,
 )
 
 
@@ -140,9 +142,10 @@ class DeepEPDispatch(torch.autograd.Function):
     ) -> tuple[torch.Tensor, None, torch.Tensor | None, None, None, None, None, None, None]:
         # load saved comm handle
         handle = ctx.saved_tensors
+        # 激活内加权时权重梯度经 index_copy/转置回传可能非连续，DeepEP C++ 要求连续 topk_weights
         combined_grad_x, combined_grad_recv_topk_weights, event = dispatch_backward(
-            grad_recv_x,
-            grad_recv_topk_weights,
+            grad_recv_x.contiguous(),
+            grad_recv_topk_weights.contiguous(),
             ctx.num_experts,
             handle,
             ctx.group,
@@ -271,6 +274,7 @@ class DeepEPDispatcher(
         tp_size: int = 1,
         training_dtype: Literal["fp8", "bf16"] = "bf16",
         generate_dtype: Literal["fp8", "bf16"] = "bf16",
+        router_weight_in_activation: bool = False,
     ):
         """DeepEP-backed MoE dispatcher.
 
@@ -301,6 +305,7 @@ class DeepEPDispatcher(
             process_group=process_group,
             training_dtype=training_dtype,
             generate_dtype=generate_dtype,
+            router_weight_in_activation=router_weight_in_activation,
         )
         assert self._process_group is not None, (
             "Process group must be provided for `DeepEPDispatcher`. "
@@ -352,20 +357,17 @@ class DeepEPDispatcher(
             # to the full expert output, so weighting both by ``w_k`` already gives
             # ``w_k * full`` after combine.
             topk_weights = topk_weights.repeat_interleave(self._tp_size, dim=-1).contiguous()
-            if async_op and topk_weights.grad_fn is not None:
-                # Symmetric to the ``hidden_states`` prehook: the grad for ``topk_weights``
-                # flows back through ``repeat_interleave_backward`` on the compute stream,
-                # while DeepEP's dispatch backward writes that grad on the comm stream and
-                # stamps the event into ``backward_previous_event``. Without this prehook
-                # the compute-stream backward starts before that event fires and reads
-                # stale grad memory — observed as ``grad_norm=NaN``.
-                topk_weights.grad_fn.register_prehook(
-                    get_backward_pre_hook(
-                        backward_previous_event=backward_previous_event,
-                        name="DeepEPDispatcher.dispatch_preprocess.topk_weights",
-                        debug=XTUNER_DISPATCHER_DEBUG,
-                    )
+
+        if backward_previous_event is not None and topk_weights.grad_fn is not None:
+            # 对全部 tp_size >= 1 注册 prehook：autograd 可能先调度 topk_weights.grad_fn，或 hidden_states.requires_grad=False，
+            # 计算流必须先等 DeepEP dispatch backward 通信事件再读取梯度；同步等待只放在消费方 prehook 里以保持计算/通信重叠
+            topk_weights.grad_fn.register_prehook(
+                get_backward_pre_hook(
+                    backward_previous_event=backward_previous_event,
+                    name="DeepEPDispatcher.dispatch_preprocess.topk_weights",
+                    debug=XTUNER_DISPATCHER_DEBUG,
                 )
+            )
 
         # Capture AFTER all compute-stream work above (topk_ids expand, topk_weights
         # repeat_interleave) so DeepEP's ``stream_wait(previous_event)`` covers those
@@ -499,10 +501,16 @@ class DeepEPDispatcher(
         if decoding:
             raise NotImplementedError
         else:
+            permuted_weights = (
+                _permute_topk_weights(dispatched["topk_weights"], row_ids_map, num_out_tokens)
+                if self._router_weight_in_activation
+                else None
+            )
             return DeepEPPostDispatchResult(
                 hidden_states=permuted_hidden_states,
                 row_ids_map=row_ids_map,
                 tokens_per_expert=tokens_per_expert,
+                permuted_weights=permuted_weights,
             )
 
     @override
@@ -516,11 +524,21 @@ class DeepEPDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> DeepEPPreCombineResult:
-        hidden_states = unpermute(
-            hidden_states,
-            post_dispatched["row_ids_map"],
-            probs=dispatched["topk_weights"],
-        )
+        if self._router_weight_in_activation:
+            # 权重已在激活内乘入，在 FP32 中对本地 topk 求和，避免 grouped_gemm unpermute 逐专家 BF16 舍入
+            hidden_states = token_unpermute_sum_fp32_from_map(
+                hidden_states,
+                post_dispatched["row_ids_map"],
+                num_tokens=dispatched["topk_weights"].shape[0],
+                topk=dispatched["topk_weights"].shape[1],
+                is_cuda_permute=(getattr(permute, "__name__", "") == "cuda_token_permute"),
+            )
+        else:
+            hidden_states = unpermute(
+                hidden_states,
+                post_dispatched["row_ids_map"],
+                probs=dispatched["topk_weights"],
+            )
 
         if async_op:
             backward_previous_event = EventOverlap(None)
@@ -556,7 +574,7 @@ class DeepEPDispatcher(
         pre_combined: DeepEPPreCombineResult,
         async_op: bool = False,
         decoding: bool = False,
-    ) -> CombineResult:
+    ) -> DeepEPCombineResult:
         if async_op:
             backward_previous_event = EventOverlap(None)
             assert pre_combined["forward_finished_event"] is not None, "Please use `async_op=True` for combine!"
