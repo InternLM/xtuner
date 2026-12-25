@@ -191,6 +191,114 @@ width. A row that is aligned already takes the old path.
 
 ### 3.8 Chat template
 
+Use `OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1")` for text
+and `DeepseekV41VLTokenizeFnConfig` for rows with images. Both read OpenAI
+`messages` and share the same renderer. A minimal reasoning row is
+
+```json
+{"messages":[{"role":"user","content":"What is 12 + 8?"},{"role":"assistant","reasoning_content":"Adding 8 completes the second ten.","content":"20"}]}
+```
+
+The renderer infers thinking from an assistant's `reasoning_content`
+(also accepted as `thinking`), a reasoning budget, or `thinking_mode="thinking"`.
+**Thinking defaults to `reasoning_effort="max"` (100) in XTuner.** For the
+release encoder's original default, pass `"high"` (75). `"low"` selects 50.
+An integer from 1 to 100 selects the exact budget. A plain conversation
+stays in chat mode. In JSONL, `"none"` explicitly selects chat and rejects
+conflicting reasoning. Rebuild any manually named token caches when changing
+the budget. Automatic cache keys include the renderer revision.
+
+The effort prefix and opening `<think>` belong to the prompt. Supervision
+covers the assistant's reasoning, closing `</think>`, answer, DSML calls and
+EOS, subject to the message loss mask. `drop_thinking` defaults to true and
+removes earlier reasoning in conversations without tool schemas. Set it to
+false to retain that history.
+
+Pass `tools` with the sample or its system prompt. Put `tool_calls` on the
+assistant and reply with one `role="tool"` message per `tool_call_id`, or
+supply a list of `{"id": "...", "output": [...]}` results in one tool message.
+Results follow call order, including any images. Schemas and results carry
+no loss. If a length limit cuts a supervised structured response, the
+tokenizer rolls back to a complete response. A row with no usable response
+left gets length zero.
+
+For image blocks, supply `image_url.url` and `image_url.image_wh` (width,
+height). `min_pixels` is an upscaling target. `max_pixels` caps the padded
+area and `max_image_tokens` caps a whole image span, including delimiters
+and row separators. The cache and runtime use the same grid. With a fast
+tokenizer, `literal_special_tokens=True` preserves control-token spellings
+in data as ordinary text while the template still emits control IDs.
+
+Per-item and per-token types use HF-native DeepSeek-V4.1 `token_types`
+without any `+1`/`-1` shift: `TEXT = -1`, and `IMAGE_START`, `IMAGE`,
+`IMAGE_NEW_LINE`, `IMAGE_END` are `0, 1, 2, 3`. `tokenize_with_images`,
+`DeepseekV41VLTokenizeFunction` and `DeepseekV41VLDataItem` emit the key
+`"token_types"` (never `"mm_token_type_ids"`).
+
+The VL collator packs through Layer 1's `pack_vl_instances` with
+`DeepseekV41VLPackAdapter`: the native `-1..3` types live in
+`seq_ctx.extras["v41_image_markers"]` (`V41ImageMarkersExtra`, a plain
+`__slots__` `ContextExtra` with `is_visual=True`), padded with `TEXT` (`-1`),
+while `seq_ctx.mm_token_type_ids` derives shared `ModalityId` values (`0` for
+`TEXT`, `1` for `markers != TEXT`) and stays on `ModalityId` semantics.
+`_v41_item_markers` reads only `item["token_types"]` (never falling back to
+`mm_token_type_ids`, so GLM's `0/1/2` ids are never misread as V4.1 types) and
+requires exact shape `(1, len(input_ids))` — 1D `(L,)` or `(2, L)` are rejected.
+
+`DeepseekV41VLPackAdapter.is_valid_item` filters before type lookup:
+1. Pre-shift `placeholders == 0 and expected > 0` (without
+   `_post_shift_truncated`) raises `ValueError` (wrong `image_token_id`).
+2. `placeholders != expected` warns and returns `False`, dropping corrupt rows
+   before inspecting `token_types` (missing types on a dirty row never crash).
+3. Surviving visual items (`expected > 0`) missing `token_types` raise
+   `ValueError`; any present `token_types` must have shape `(1, len(input_ids))`.
+Pure-text items without `token_types` default to all `TEXT (-1)`, packed
+markers must sum to `input_ids` length minus `num_padding` before padding by
+`num_padding` with `TEXT` (never silently sliced), and truncation slices
+`token_types` on shallow copies so reused oversized cache items are never
+mutated. Spans cut by post-shift truncation and oversized items whose first
+image falls past `pack_max_length - 1` are dropped; a pack with no valid item
+falls back to a no-loss placeholder (`pixel_values=None`, all labels
+`IGNORE_INDEX`, `token_types` filled with `TEXT`).
+
+Across `SequenceContext.cat`, segments lacking `v41_image_markers` are filled
+by `V41ImageMarkersExtra.fill_missing` with `TEXT (-1)` over their token length
+(`input_ids.shape` or `inputs_embeds.shape[:-1]`); a segment carrying
+`pixel_values` or `image_grid_thw` without the extra raises `ValueError`
+instead. `TrainTeacherManager.construct_teacher_seq_ctx(..., is_composed=False)`
+strips all `is_visual=True` extras (including `v41_image_markers`) for text-only
+teachers without mutating the student, while VLM teachers keep them intact.
+In RL, `MultimodalInfo["token_types"]` (numpy `(1, prompt_len)` prompt-only or
+`(1, length)` full training row covering tool-result images) is converted to a
+CPU `torch.long` tensor in `get_train_seq_ctx`: prompt-only rows are right-padded
+with `TEXT (-1)`, other shapes raise `ValueError`, and the result is stored in
+`extras["v41_image_markers"]` plus `mm_token_type_ids = (types != TEXT)` when
+`mm_token_type_ids` was not explicitly supplied.
+
+Under sequence parallelism, `V41ImageMarkersExtra.split_sp` pads with `TEXT`
+(`-1`) up to `pad_len` and stores **`raw_markers=padded`** — the full padded row
+matching `SequenceContext.raw_input_ids` and upstream `#2553`'s
+`raw_token_types`. `unsharded_markers` reads `raw_markers` directly (moved by
+`to()` and sent through `sp_batch_broadcast` with identity dedup) so vision SP
+needs no `all_gather`.
+
+To pack several widths, set `DataloaderConfig(pack_level="soft",
+pack_to_max_length=True, pack_max_length=32768, pack_length_buckets=[16384,
+32768], ...)`. Each sample enters the smallest fitting bucket. The sampler
+forms a global batch of one width before sharding across DP. Rounding up
+repeats rows within the same bucket. Resume with matching boundaries,
+batch size and packing options. Finite samplers (`ParallelSampler`,
+`LengthGroupedSampler`, `LengthBucketSampler`) save an exhausted epoch boundary
+as `step == total_size` (legacy epoch-end `step=0` checkpoints restore as
+exhausted without mutating the saved dict), while an explicit `set_epoch` start
+at offset zero carries `at_epoch_start=True` so it is never confused with an
+epoch end. Omit the buckets to keep a single width.
+
+#### Plain chat in the original stage 2 comparison
+
+The following records the initial text-only interface used in §5.3. The
+structured SFT interface above extends that coverage.
+
 `data_proto/messages/deepseek_v41_chat.py` renders the standard chat mode, the
 layout the AutoModel recipes fine-tune with (`tulu3_chat_template.jinja`):
 
