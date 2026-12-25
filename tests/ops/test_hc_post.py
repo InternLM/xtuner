@@ -5,6 +5,7 @@ TestHCPostFused
     test_forward_no_worse_than_old_bf16_rounding_vs_fp32  相对 fp32 真值不劣于旧 BF16 舍入策略
     test_backward_matches_reference               反向四个梯度与 eager 参考一致
     test_compile_fullgraph                        可在 fullgraph 编译区内使用
+    test_large_token_count_no_int32_overflow      大 token 数下前反向偏移不发生 int32 溢出
 """
 
 from unittest.mock import Mock
@@ -111,6 +112,52 @@ class TestHCPostFused:
         actual_grads = torch.autograd.grad(compiled, (x2, residual2, post2, comb2), grad_out)
         for actual, expected in zip(actual_grads, expected_grads):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.gpu
+    def test_large_token_count_no_int32_overflow(self):
+        # 令牌数使 (N-1)*H*D >= 2^31 时，前向与反向两个核均不因 int32 偏移溢出而越界。
+        import triton
+
+        from xtuner.v1.ops.hc_post import (
+            _BLOCK_D,
+            _hc_post_bwd_dpar_kernel,
+            _hc_post_bwd_dred_kernel,
+            _hc_post_fwd_kernel,
+        )
+
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < 12 * 1024**3:
+            pytest.skip("Requires at least 12 GiB free GPU memory to cross 2^31 element offset")
+
+        N, H, D = 131073, 4, 4096  # (N - 1) * H * D == 2^31
+        grid_par = (N, triton.cdiv(D, _BLOCK_D))
+
+        x = torch.ones((N, D), device="cuda", dtype=torch.bfloat16)
+        res = torch.ones((N, H, D), device="cuda", dtype=torch.bfloat16)
+        post = torch.ones((N, H), device="cuda", dtype=torch.float32)
+        comb = torch.full((N, H, H), 0.25, device="cuda", dtype=torch.float32)
+        out = torch.zeros((N, H, D), device="cuda", dtype=torch.bfloat16)
+
+        _hc_post_fwd_kernel[grid_par](x, res, post, comb, out, D, H=H, BLOCK_D=_BLOCK_D)
+        torch.cuda.synchronize()
+        assert torch.all(out[0] == 2.0) and torch.all(out[-1] == 2.0)
+
+        # Reuse out as upstream gradient g to test both backward kernels past 2^31 elements.
+        g = out.fill_(1.0)
+        gpost = torch.zeros((N, H), device="cuda", dtype=torch.float32)
+        gcomb = torch.zeros((N, H, H), device="cuda", dtype=torch.float32)
+        _hc_post_bwd_dred_kernel[(N,)](g, x, res, gpost, gcomb, D, H=H, BLOCK_D=_BLOCK_D)
+        torch.cuda.synchronize()
+        assert torch.all(gpost[0] == float(D)) and torch.all(gpost[-1] == float(D))
+        assert torch.all(gcomb[0] == float(D)) and torch.all(gcomb[-1] == float(D))
+
+        del gpost, gcomb
+        gx = x.zero_()
+        gres = res.zero_()
+        _hc_post_bwd_dpar_kernel[grid_par](g, post, comb, gx, gres, D, H=H, BLOCK_D=_BLOCK_D)
+        torch.cuda.synchronize()
+        assert torch.all(gx[0] == float(H)) and torch.all(gx[-1] == float(H))
+        assert torch.all(gres[0] == 1.0) and torch.all(gres[-1] == 1.0)
 
 
 class TestHCPostFP32Precision:
