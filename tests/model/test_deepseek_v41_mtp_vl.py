@@ -3,6 +3,8 @@
 
 TestDSparkVisionLanguage:
     test_image_conditioned_training: Joint, frozen-target and draft-only gradients on an image row.
+    test_collated_image_row: Native token types reach the image merge, routing and draft loss.
+    test_missing_image_types_are_rejected_before_anchor_sampling: Detect missing image metadata in the loss builder.
     test_image_spans_are_not_draft_tokens: Text-only anchor and target selection under dense supervision.
     test_checkpoint_round_trip: Opt-in loading, stage metadata and FP32 vision router biases.
     test_sft_config: SFT options and the fully frozen target in draft-only mode.
@@ -21,13 +23,15 @@ import torch.distributed as dist
 
 from xtuner._testing.deepseek_v41_checkpoint import released_raw
 from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT
 from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
+from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.model.compose.deepseek_v41 import DeepseekV41BaseConfig
 from xtuner.v1.utils import IGNORE_INDEX, Config
 
 from .test_deepseek_v41_mtp import cpu_runtime_devices, tiny_mtp_config
-from .test_deepseek_v41_vision import load_on_cpu, save_on_cpu
+from .test_deepseek_v41_vision import VISION, load_on_cpu, patches, save_on_cpu
 from .test_deepseek_v41_vision_language import (
     WITH_TWO_IMAGES,
     build,
@@ -54,6 +58,50 @@ def checkpoint(tmp_path: Path) -> Path:
 
 class TestDSparkVisionLanguage:
     """The composed model keeps image features and draft weights on their respective training paths."""
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_collated_image_row(self, explicit: bool) -> None:
+        # The same image token ID denotes all four roles. Only the collator's types distinguish them.
+        ids = [5, 6, 63, 63, 63, 63, 7, 8, 9, 10, 11]
+        item = {
+            "input_ids": ids,
+            "labels": ids.copy(),
+            "num_tokens": len(ids),
+            "num_imgs": [1],
+            "num_img_tokens": [4],
+            "pixel_values": patches(2, 2, seed=1),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            "token_types": torch.tensor([[-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1]]),
+        }
+        batch = deepseek_v41_vl_sft_collator(
+            [[item]], 12, 2, 63, VISION["downsample_ratio"], media_dtype=torch.float32
+        )
+        row = batch[0]["seq_ctx"]
+        assert row.mm_token_type_ids is None
+        assert row.num_padding == 2
+        if explicit:
+            batch[0]["anchor_positions"] = torch.arange(12).unsqueeze(0)
+            batch[0]["loss_mask"] = torch.ones_like(row.input_ids)
+        cfg = vision_language_config(tiny_mtp_config(vocab_size=64), compile_cfg=False)
+        cfg.text_config.dspark.num_anchors = 12
+        with cpu_runtime_devices(), torch_moe_path():
+            model = build(cfg)
+            state = model.language_model._row_state(row, None)
+            assert state.image_mask.nonzero()[:, 1].tolist() == [2, 3, 4, 5]
+            (ctx,) = model.build_loss_ctx_batch(batch)
+            kwargs = ctx["dspark"].loss_kwargs
+            for selected in (kwargs.anchor_positions[kwargs.block_keep_mask], kwargs.safe_label_indices[kwargs.eval_mask]):
+                assert selected.numel() > 0
+                assert ((selected < 2) | ((selected >= 6) & (selected < 10))).all()
+            out = model(row, ctx)
+            assert torch.isfinite(out.loss) and torch.isfinite(out.mtp_loss)
+
+    def test_missing_image_types_are_rejected_before_anchor_sampling(self) -> None:
+        row = image_row([WITH_TWO_IMAGES]).copy(token_types=None)
+        batch = [{"seq_ctx": row, "shifted_labels": row.input_ids.roll(-1, dims=1)}]
+        cfg = vision_language_config(tiny_mtp_config(vocab_size=64), compile_cfg=False)
+        with cpu_runtime_devices(), pytest.raises(ValueError, match="token_types"):
+            build(cfg).build_loss_ctx_batch(batch)
 
     @pytest.mark.parametrize(("freeze_text", "freeze_vision"), [(False, False), (True, False), (True, True)])
     def test_image_conditioned_training(self, freeze_text: bool, freeze_vision: bool) -> None:
@@ -102,8 +150,8 @@ class TestDSparkVisionLanguage:
         kept = kwargs.anchor_positions[kwargs.block_keep_mask]
         targets = kwargs.safe_label_indices[kwargs.eval_mask]
         assert kept.numel() > 0 and targets.numel() > 0
-        assert not row.mm_token_type_ids[0, kept].any()
-        assert not row.mm_token_type_ids[0, targets].any()
+        assert row.token_types[0, kept].eq(TEXT).all()
+        assert row.token_types[0, targets].eq(TEXT).all()
 
     def test_checkpoint_round_trip(self, checkpoint: Path, tmp_path: Path) -> None:
         # 关闭草稿时仍可加载完整发布权重，开启时每层图像路由偏置随合并索引保存。

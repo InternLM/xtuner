@@ -207,6 +207,15 @@ class TestDeepseekV41TokenTypesThroughCatAndSplit:
         expected = torch.nn.functional.pad(expected, (0, 1), value=TEXT)
         assert shard.token_types.shape == shard.input_ids.shape == (1, 7)
         assert torch.equal(shard.token_types, expected[:, rank * 7 : (rank + 1) * 7])
+        assert torch.equal(shard.raw_token_types, expected)
+        assert shard.raw_mm_token_type_ids is None
+        restored = SequenceContext(**shard.data)
+        assert restored.raw_token_types is shard.raw_token_types
+        assert restored.copy().raw_token_types is shard.raw_token_types
+        assert restored.copy(token_types=None).raw_token_types is None
+        assert restored.copy(token_types=shard.token_types, raw_token_types=expected).raw_token_types is expected
+        restored.to("meta")
+        assert restored.token_types.device.type == restored.raw_token_types.device.type == "meta"
 
 
 class TestUnpackedAndTextOnlyItems:

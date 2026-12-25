@@ -1191,11 +1191,12 @@ another size is refused at the runtime, and `VLMJsonlDataset` replaces it with
 a fake sample and logs a warning. A cut by `max_length` may not fall inside an
 image span.
 
-`mm_token_type_ids` numbers the positions of a span 1 to 4 and text 0. These
-are the reference's numbers (text -1, span 0 to 3) shifted by one: 0 has to
-stay "text", because the field is padded with 0 when packs are concatenated.
-Under sequence parallelism the split pads the last stretch with 0 as well:
-the backbone only looks for the markers of an image (`> 0`).
+`token_types` uses the reference numbering directly. Text and padding are
+`-1`. Image start, patch, newline and end are `0`, `1`, `2` and `3`.
+The collator, packing and sequence-parallel split all pad with `-1`, so
+`token_types > TEXT` includes the start marker. DSpark selects anchors and
+targets from text positions only, after excluding padding. GLM uses its own
+`mm_token_type_ids` field with text and padding set to `0`.
 
 The collator `deepseek_v41_vl_sft_collator` concatenates the patches of a pack
 (`pixel_values`, `[patches, 3, 14, 14]`) and their grids (`image_grid_thw`, rows
@@ -1290,7 +1291,7 @@ wherever its parameters are, on every rank alike.
 Under `SP_SIZE` every rank holds the images of the whole row and reads what the
 tokens of its own stretch take: the image tokens of a stretch are the same
 tokens as in the whole row, at the same positions, so a token takes its feature
-by its index in the whole row, whoever made it. `SequenceContext.raw_mm_token_type_ids`
+by its index in the whole row, whoever made it. `SequenceContext.raw_token_types`
 carries the types of the whole padded row to every rank.
 
 **The ranks share the images.** They are cut into one run of neighbouring

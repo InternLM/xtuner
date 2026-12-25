@@ -81,6 +81,7 @@ class SequenceContext:
     _raw_input_ids: torch.LongTensor | None
     _raw_inputs_embeds: torch.FloatTensor | None
     _raw_mm_token_type_ids: torch.Tensor | None
+    _raw_token_types: torch.Tensor | None
     _shard_start: int
     _shard_size: int
 
@@ -108,8 +109,6 @@ class SequenceContext:
         pixel_values_videos: torch.FloatTensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
-        # DeepSeek-V4.1
-        token_types: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         offload_rollout_routed_experts: bool = False,
         rollout_routed_experts_sp_meta: tuple[int, int] | None = None,
@@ -120,6 +119,9 @@ class SequenceContext:
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
+        # DeepSeek-V4.1
+        token_types: torch.Tensor | None = None,
+        raw_token_types: torch.Tensor | None = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -161,6 +163,7 @@ class SequenceContext:
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._raw_mm_token_type_ids = raw_mm_token_type_ids
+        self._raw_token_types = raw_token_types
         self._shard_start = shard_start
         self._shard_size = shard_size
         self.seq_idx = None
@@ -360,6 +363,7 @@ class SequenceContext:
                 rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 raw_mm_token_type_ids=split_type_fields.get("raw_mm_token_type_ids"),
+                raw_token_types=split_type_fields.get("raw_token_types"),
                 shard_start=start,
                 shard_size=shard_size,
             )
@@ -521,28 +525,27 @@ class SequenceContext:
 
     @property
     def raw_mm_token_type_ids(self) -> torch.Tensor | None:
-        """The token types of the whole row, split and padding included.
+        """GLM modality IDs of the whole row, including text padding (0)."""
+        return self._whole_row_types("mm_token_type_ids")
 
-        In non-SP mode, returns ``mm_token_type_ids`` directly. In SP mode, returns the types
-        the split kept before cutting the row, or gathers them from the ranks when the context
-        arrived shard by shard; ``None`` when the row has none.
+    @property
+    def raw_token_types(self) -> torch.Tensor | None:
+        """DeepSeek types of the whole row, padded with text (-1)."""
+        return self._whole_row_types("token_types")
 
-        Returns:
-            torch.Tensor | None: The token types of the whole row, or ``None`` when there are none.
-        """
-        if self._raw_mm_token_type_ids is not None:
-            return self._raw_mm_token_type_ids
-        if self.mm_token_type_ids is None:
-            return None
-        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() == 1:
-            return self.mm_token_type_ids
-        # A context rebuilt from a shard (`SequenceContext(**ctx.data)` and friends) arrives with
-        # the types of its shard only: gather the row back, as raw_input_ids does.
-        gathered = gather_for_sequence_parallel(
-            self.mm_token_type_ids, dim=1, sp_group=self.sequence_parallel_mesh.get_group()
-        )
-        self._raw_mm_token_type_ids = gathered
-        return self._raw_mm_token_type_ids
+    def _whole_row_types(self, field: Literal["mm_token_type_ids", "token_types"]) -> torch.Tensor | None:
+        # split() already saved the padded row. Only a context built from a lone shard needs a gather.
+        cache = f"_raw_{field}"
+        whole: torch.Tensor | None = getattr(self, cache)
+        if whole is not None:
+            return whole
+        local: torch.Tensor | None = getattr(self, field)
+        mesh = self.sequence_parallel_mesh
+        if local is None or mesh is None or mesh.size() == 1:
+            return local
+        whole = gather_for_sequence_parallel(local, dim=1, sp_group=mesh.get_group())
+        setattr(self, cache, whole)
+        return whole
 
     @property
     def raw_inputs_embeds(self) -> torch.FloatTensor | None:
@@ -683,10 +686,12 @@ class SequenceContext:
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
-            # The types of the whole row describe the types being replaced: an override drops
-            # them, unless the caller says what the row's types now are.
+            # Replacing a shard invalidates only its own whole-row cache.
             raw_mm_token_type_ids=overrides.get(
                 "raw_mm_token_type_ids", None if "mm_token_type_ids" in overrides else self._raw_mm_token_type_ids
+            ),
+            raw_token_types=overrides.get(
+                "raw_token_types", None if "token_types" in overrides else self._raw_token_types
             ),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
@@ -749,9 +754,10 @@ class SequenceContext:
             self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
 
         for spec in _TOKEN_TYPE_FIELDS:
-            value = getattr(self, spec.attr)
-            if value is not None and hasattr(value, "to"):
-                setattr(self, spec.attr, value.to(device))
+            for attr in (spec.attr, f"_raw_{spec.attr}"):
+                value = getattr(self, attr)
+                if value is not None and hasattr(value, "to"):
+                    setattr(self, attr, value.to(device))
 
         # The raw caches describe the same row as the tensors above: leaving them behind would hand
         # out a tensor of another device than the one the context says it is on.
@@ -759,8 +765,6 @@ class SequenceContext:
             self._raw_input_ids = self._raw_input_ids.to(device)  # type: ignore
         if self._raw_inputs_embeds is not None:
             self._raw_inputs_embeds = self._raw_inputs_embeds.to(device)  # type: ignore[assignment]
-        if self._raw_mm_token_type_ids is not None:
-            self._raw_mm_token_type_ids = self._raw_mm_token_type_ids.to(device)  # type: ignore
 
         # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
 
@@ -810,7 +814,7 @@ class SequenceContext:
             # row that starts at token zero.
             "raw_input_ids": self._raw_input_ids,
             "raw_inputs_embeds": self._raw_inputs_embeds,
-            "raw_mm_token_type_ids": self._raw_mm_token_type_ids,
+            **{f"raw_{spec.attr}": getattr(self, f"_raw_{spec.attr}") for spec in _TOKEN_TYPE_FIELDS},
             "shard_start": self._shard_start,
             "shard_size": self._shard_size,
         }
@@ -827,8 +831,7 @@ class SequenceContext:
                 # Must use the same pad/split as input_ids (§8.3): per-token types cannot be
                 # re-derived from a local shard's boundary tokens alone.
                 padded = pad_to_multiple_of(value, spec.text_value, multiple_of, -1)
-                if spec.attr == "mm_token_type_ids":
-                    result["raw_mm_token_type_ids"] = padded
+                result[f"raw_{spec.attr}"] = padded
                 value = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(padded, dim=-1, sp_mesh=sequence_parallel_mesh),

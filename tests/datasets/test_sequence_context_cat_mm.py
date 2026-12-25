@@ -129,6 +129,21 @@ def test_raw_mm_token_type_ids_gathers_the_row_of_a_lone_shard(monkeypatch):
     assert shard.raw_mm_token_type_ids is shard._raw_mm_token_type_ids
 
 
+def test_token_type_fields_gather_and_invalidate_independently(monkeypatch):
+    shard = make_context(4, [0, 1, 1, 0])
+    shard.token_types = torch.tensor([[-1, 0, 1, 2]])
+    mesh = Mock()
+    mesh.size.return_value = 2
+    shard.sequence_parallel_mesh = mesh
+    gather = Mock(side_effect=lambda tensor, dim, sp_group: torch.cat([tensor, tensor], dim=dim))
+    monkeypatch.setattr("xtuner.v1.data_proto.sequence_context.gather_for_sequence_parallel", gather)
+    assert shard.raw_token_types.tolist() == [[-1, 0, 1, 2, -1, 0, 1, 2]]
+    assert shard.raw_mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0]]
+    assert shard.copy(token_types=None).raw_mm_token_type_ids is shard.raw_mm_token_type_ids
+    assert shard.copy(mm_token_type_ids=None).raw_token_types is shard.raw_token_types
+    assert gather.call_count == 2
+
+
 def test_to_moves_the_raw_caches_with_the_row():
     whole = make_context(4, [0, 1, 1, 0])
     whole._raw_input_ids = whole.input_ids.clone()
