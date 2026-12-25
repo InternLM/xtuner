@@ -28,7 +28,7 @@ from xtuner.v1.utils import get_logger, log_rank0
 from .ftdp import FtdpTokenizeFunction
 from .mllm_tokenize_fn import InternS1VLTokenizeFunction, Qwen3VLTokenizeFunction
 from .pt_tokenize_fn import PretrainTokenizeFunction
-from .sft_tokenize_fn import OpenaiTokenizeFunction
+from .sft_tokenize_fn import DeepseekV41TokenizeFunction, OpenaiTokenizeFunction
 
 
 logger = get_logger()
@@ -154,6 +154,7 @@ if os.environ.get("XTUNER_SKIP_EMPTY_THINK", "0") == "1":
         Qwen3VLTokenizeFunction,
         InternS1VLTokenizeFunction,
         OpenaiTokenizeFunction,
+        DeepseekV41TokenizeFunction,
         FtdpTokenizeFunction,
         PretrainTokenizeFunction,
     ]:
