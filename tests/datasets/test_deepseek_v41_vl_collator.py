@@ -58,6 +58,8 @@ def _collate(instances, pack_max_length=32, **kwargs):
 
 
 class TestDeepseekV41VlSftCollator:
+    """图文混排、预算裁剪与移位后的视觉位置对齐。"""
+
     def test_a_pack_with_an_image_carries_its_patches_and_types(self):
         # A 6 x 9 patch grid is a 2 x 3 token grid: a span of 2 * (3 + 1) + 2 = 10 tokens.
         item = _item([(6, 9)])
@@ -136,10 +138,14 @@ class TestDeepseekV41VlSftCollator:
         assert seq_ctx.num_img_tokens == [[54]]
         assert seq_ctx.input_ids.shape[-1] == 32
 
-    def test_a_wrong_image_token_id_is_loud(self):
-        # 配置错误不是脏数据：条目带着图像 span 却一个占位符都数不到，在第一个 batch 就报错。
-        with pytest.raises(ValueError, match="collator_kwargs"):
-            deepseek_v41_vl_sft_collator([[_item([(6, 9)])]], 32, 0, IMAGE_TOKEN_ID + 1, DOWNSAMPLE_RATIO)
+    def test_an_item_with_absent_placeholder_is_discarded(self, monkeypatch):
+        # 与 GLM-5.3 保持一致：带图但缺占位符的单条脏样本打告警并丢弃，不中断 SFT 训练。
+        logger = Mock()
+        monkeypatch.setattr("xtuner.v1.datasets.collator.logger", logger)
+        (result,) = deepseek_v41_vl_sft_collator([[_item([(6, 9)])]], 32, 0, IMAGE_TOKEN_ID + 1, DOWNSAMPLE_RATIO)
+        assert logger.warning.called
+        assert (result["shifted_labels"] == IGNORE_INDEX).all()
+        assert result["seq_ctx"].pixel_values is None and result["seq_ctx"].image_grid_thw is None
 
     def test_a_pack_without_any_kept_item_carries_no_loss(self, monkeypatch):
         logger = Mock()

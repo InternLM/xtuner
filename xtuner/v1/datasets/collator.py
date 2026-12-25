@@ -341,7 +341,6 @@ def _mm_type_vl_sft_collator(
     get_types: Callable[[D], torch.Tensor | None],
     text_type_value: int,
     model: str,
-    refuse_absent_placeholder: bool,
 ) -> tuple[SequenceContext, torch.Tensor, list[D], torch.Tensor]:
     """Collate one pack of vision-language items and align its per-token type
     tensor.
@@ -363,11 +362,6 @@ def _mm_type_vl_sft_collator(
         item_types = get_types(data)
         if item_types is None and expected > 0:
             raise ValueError(f"{model} visual item requires its per-token type field (expected {expected} tokens)")
-        if placeholders == 0 and expected > 0 and refuse_absent_placeholder:
-            raise ValueError(
-                f"The collator's image_token_id={image_token_id} matches no token of an item "
-                f"with {expected} image tokens; check collator_kwargs"
-            )
         if placeholders != expected:
             logger.warning(
                 f"{model} image placeholder count {placeholders} != expected {expected}; "
@@ -489,7 +483,6 @@ def glm53_vl_sft_collator(
             get_types=lambda data: data["mm_token_type_ids"],
             text_type_value=SequenceContext.TEXT_MODALITY_ID,
             model="GLM-5.3-Flash",
-            refuse_absent_placeholder=False,
         )
         seq_ctx.mm_token_type_ids = mm_token_type_ids
 
@@ -575,7 +568,6 @@ def deepseek_v41_vl_sft_collator(
             get_types=lambda data: data.get("token_types"),
             text_type_value=DS_TEXT,
             model="DeepSeek-V4.1",
-            refuse_absent_placeholder=True,
         )
         seq_ctx.token_types = token_types
 
