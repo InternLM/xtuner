@@ -85,16 +85,8 @@ def broadcast_batch(batch, group, *, epoch=0, seed_draw=False):
         if kind == "tensor":
             return tensors[node[1]]
         if kind == "context":
-            ctx = SequenceContext.__new__(SequenceContext)
-            # 按原属性恢复，不重新计算 position/offset，保留收到的 tensor 引用关系。
-            # Restore the saved attributes as-is; never recompute positions/offsets.
-            ctx.__dict__.update(restore(node[1]))
-            # 完整 CPU batch 接回原 prepare 路径；本地 SP mesh 稍后由 split 绑定。
-            # Runtime mesh/device are rank-local properties of the original rank: the mesh is
-            # re-bound later by the SP split, and "cpu" matches what the collator handed
-            # to _prepare_model_input in BASE (whose .to(DEVICE) then does the H2D).
-            ctx.sequence_parallel_mesh, ctx.device = None, "cpu"
-            return ctx
+            # 按原属性恢复且不重新计算 position/offset；本地 SP mesh 稍后由 split 绑定，device 先回 CPU 接回原 prepare 路径。
+            return SequenceContext.from_broadcast_dict(restore(node[1]), device="cpu")
         if kind == "context_extra":
             extra_cls, payload_node = node[1], node[2]
             return extra_cls.from_broadcast_payload(restore(payload_node))
