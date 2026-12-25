@@ -8,6 +8,7 @@ TestMoEFFNSeams:
   - test_pre_moe_output_plain_slots_not_dataclass: PreMoEOutput 为纯 __slots__ 非 dataclass 且含 shared_input
   - test_moeffn_owns_expected_children_and_hf_state_keys: MoEFFN 拥有 gate/experts/shared_experts/dispatcher 且键含 mlp.
   - test_route_step_idx_selects_rollout_step: route 的 route_step_idx 覆盖默认 layer_idx 做路由回放
+  - test_single_batch_combine_postprocess_before_shared_experts: 单批 forward 先完成 combine_postprocess 再执行 shared_experts 且输出梯度不变
   - test_execute_single_calls_prepare_and_shared_input: execute 单批调用 prepare_layer_inputs 并按 shared_input 路由共享分支
   - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外安全复用
 TestMoEFFNDominoDistributed:
@@ -33,6 +34,7 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
 from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig, PreMoEOutput
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.router import RouterResults
+from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 
 
 class TestMoEBlockSeams:
@@ -177,6 +179,155 @@ class TestMoEFFNSeams:
         # 超出回放层数时回退到实时路由而不崩溃
         fallback = m.route(x, seq_ctx, route_step_idx=99)
         assert fallback["topk_ids"].shape == (6, 2)
+
+    def test_single_batch_combine_postprocess_before_shared_experts(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证单批 forward 先完成同步 combine_postprocess 释放预反置换缓冲再跑 shared_experts，且输出与梯度同旧顺序 0 误差
+        # 示例:
+        #   旧顺序: combine(async_op=False) -> shared_experts -> combine_postprocess（combined 缓冲横跨 shared_experts）
+        #   新顺序: combine(async_op=False) -> combine_postprocess -> del combined -> shared_experts（输出/梯度 diff == 0.0）
+        # 仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径
+        def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
+            outs = []
+            offset = 0
+            for i, count in enumerate(split_sizes.to(torch.long).tolist()):
+                if count > 0:
+                    outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
+                offset += count
+            return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
+
+        orig_histc = torch.histc
+
+        def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
+            if input.device.type == "cpu" and not input.is_floating_point():
+                return torch.bincount(input.reshape(-1), minlength=bins).to(torch.float32)[:bins]
+            return orig_histc(input, bins=bins, min=min, max=max)
+
+        monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
+        monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
+        monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
+        monkeypatch.setattr(torch, "histc", _histc_cpu)
+
+        events: list[str] = []
+
+        class _RecordingDispatcher(NaiveDispatcher):
+            def combine_postprocess(self, *args: Any, **kwargs: Any) -> Any:
+                out = super().combine_postprocess(*args, **kwargs)
+                events.append("combine_postprocess_done")
+                return out
+
+        torch.manual_seed(0)
+        hidden, inter, n_exp = 32, 64, 4
+        cfg = MoEFFNConfig(
+            hidden_size=hidden,
+            moe_intermediate_size=inter,
+            n_routed_experts=n_exp,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            with_shared_expert_gate=True,
+        )
+        mlp = MoEFFN(config=cfg, layer_idx=0)
+        for p in mlp.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+
+        mlp.dispatcher = _RecordingDispatcher(n_routed_experts=n_exp)
+        assert mlp.shared_experts is not None
+
+        def _on_shared_pre(mod: nn.Module, args: tuple[Any, ...]) -> None:
+            events.append("shared_experts_start")
+
+        mlp.shared_experts.register_forward_pre_hook(_on_shared_pre)
+
+        topk_ids = torch.tensor(
+            [[0, 2], [3, 1], [2, 0], [1, 3], [0, 3], [2, 1], [3, 0], [1, 2], [0, 1], [2, 3], [1, 0], [3, 2]],
+            dtype=torch.long,
+        )
+        x0 = torch.randn(2, 6, hidden)
+        tw0 = torch.softmax(torch.randn(12, 2), dim=-1)
+        logits0 = torch.randn(12, n_exp)
+
+        def _run_previous_order(x_in: torch.Tensor, tw_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            # 基线：复刻修改前顺序（shared_experts_forward 在 combine_postprocess 之前）
+            origin_shape = x_in.shape
+            pre_d = mlp.dispatcher.dispatch_preprocess(
+                hidden_states=x_in.reshape(-1, origin_shape[-1]),
+                topk_ids=topk_ids,
+                topk_weights=tw_in,
+                async_op=False,
+            )
+            disp = mlp.dispatcher.dispatch(pre_dispatched=pre_d, topk_weights=tw_in, async_op=False, decoding=False)
+            post_d = mlp.dispatcher.dispatch_postprocess(pre_dispatched=pre_d, dispatched=disp, async_op=False)
+            experts_out = mlp.experts(
+                post_d["hidden_states"],
+                post_d["tokens_per_expert"],
+                decoding=False,
+                permuted_weights=post_d["permuted_weights"],
+            )
+            pre_c = mlp.dispatcher.combine_preprocess(
+                hidden_states=experts_out,
+                pre_dispatched=pre_d,
+                dispatched=disp,
+                post_dispatched=post_d,
+                async_op=False,
+                decoding=False,
+            )
+            comb = mlp.dispatcher.combine(
+                pre_dispatched=pre_d,
+                dispatched=disp,
+                post_dispatched=post_d,
+                pre_combined=pre_c,
+                async_op=False,
+                decoding=False,
+            )
+            shared = mlp.shared_experts_forward(x_in)
+            post_c = mlp.dispatcher.combine_postprocess(
+                pre_dispatched=pre_d,
+                dispatched=disp,
+                post_dispatched=post_d,
+                pre_combined=pre_c,
+                combined=comb,
+                async_op=False,
+            )
+            return post_c["hidden_states"].view(*origin_shape), shared
+
+        def _backward_and_grads(
+            routed: torch.Tensor, shared: torch.Tensor | None, x_in: torch.Tensor, tw_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, torch.Tensor]]:
+            assert shared is not None
+            (routed.float().square().sum() + shared.float().square().sum()).backward()
+            grads = {name: p.grad.detach().clone() for name, p in mlp.named_parameters() if p.grad is not None}
+            return routed.detach(), shared.detach(), x_in.grad, tw_in.grad, grads
+
+        mlp.zero_grad(set_to_none=True)
+        x_ref = x0.clone().requires_grad_()
+        tw_ref = tw0.clone().requires_grad_()
+        r_ref, s_ref = _run_previous_order(x_ref, tw_ref)
+        ref_out = _backward_and_grads(r_ref, s_ref, x_ref, tw_ref)
+        events.clear()
+
+        mlp.zero_grad(set_to_none=True)
+        x_new = x0.clone().requires_grad_()
+        tw_new = tw0.clone().requires_grad_()
+        rr: RouterResults = {
+            "logits": logits0,
+            "router_weights": torch.softmax(logits0, dim=-1),
+            "topk_weights": tw_new,
+            "topk_ids": topk_ids,
+            "topkens_per_expert": torch.zeros(n_exp, dtype=torch.long),
+        }
+        r_new, s_new = mlp(x_new, rr)
+        new_out = _backward_and_grads(r_new, s_new, x_new, tw_new)
+
+        # combine_postprocess 完成后 shared_experts 才开始执行
+        assert events == ["combine_postprocess_done", "shared_experts_start"], events
+
+        # 输出、输入/topk_weights 梯度及所有参数梯度与旧顺序严格 0 误差
+        assert torch.equal(new_out[0], ref_out[0])
+        assert torch.equal(new_out[1], ref_out[1])
+        assert new_out[2] is not None and ref_out[2] is not None and torch.equal(new_out[2], ref_out[2])
+        assert new_out[3] is not None and ref_out[3] is not None and torch.equal(new_out[3], ref_out[3])
+        assert new_out[4].keys() == ref_out[4].keys()
+        for name in new_out[4]:
+            assert torch.equal(new_out[4][name], ref_out[4][name]), name
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_execute_single_calls_prepare_and_shared_input(self):

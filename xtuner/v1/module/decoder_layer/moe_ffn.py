@@ -363,7 +363,6 @@ class MoEFFN(nn.Module):
             async_op=False,
             decoding=False,
         )
-        shared_out = self.shared_experts_forward(shared_input if shared_input is not None else ffn_input)
         post_combined = self.dispatcher.combine_postprocess(
             pre_dispatched=pre_dispatched,
             dispatched=dispatched,
@@ -372,7 +371,10 @@ class MoEFFN(nn.Module):
             combined=combined,
             async_op=False,
         )
+        # 同步 combine 无通信重叠收益，先 postprocess 释放 [N*topk, H] 预反置换缓冲再跑 shared_experts，避免反向峰值显存膨胀（对齐 MoEDecoderLayer）
+        del combined
         routed_out = post_combined["hidden_states"].view(*origin_shape)
+        shared_out = self.shared_experts_forward(shared_input if shared_input is not None else ffn_input)
         return routed_out, shared_out
 
     def run_domino(
