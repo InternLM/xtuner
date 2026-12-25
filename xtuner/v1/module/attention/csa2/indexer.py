@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from xtuner.v1.module.attention.csa2.compressor import linear_as_input
 from xtuner.v1.module.attention.csa2.config import CSA2Config
@@ -18,7 +19,12 @@ from xtuner.v1.ops.kv_cache_quant import quantize_cache
 
 
 def indexer_scores(
-    queries: torch.Tensor, keys: torch.Tensor, weights: torch.Tensor, allowed: torch.Tensor
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    weights: torch.Tensor,
+    allowed: torch.Tensor,
+    *,
+    match_fused_indexer: bool = False,
 ) -> torch.Tensor:
     """Score query rows against key positions with the released formula.
 
@@ -27,13 +33,42 @@ def indexer_scores(
         keys (torch.Tensor): Indexer keys of shape ``[1, n_keys, head_dim]``.
         weights (torch.Tensor): Per-head weights of shape ``[1, n_queries, heads]``.
         allowed (torch.Tensor): Bool visibility of shape ``[n_queries, n_keys]``.
+        match_fused_indexer (bool): Match the fused indexer's key tile and FP32 head reduction
+            for 8, 16, 32 or 64 BF16 heads. Other shapes and dtypes retain the PyTorch reduction.
 
     Returns:
         torch.Tensor: Scores of shape ``[1, n_queries, n_keys]``, ``-inf`` where not allowed.
     """
+    fused = (
+        match_fused_indexer
+        and queries.dtype == keys.dtype == weights.dtype == torch.bfloat16
+        and queries.size(2) in (8, 16, 32, 64)
+    )
+    # A partial key tile can change the BF16 GEMM. Restore the document width *before*
+    # selection, since top-k breaks ties differently on an extended row.
+    width = keys.size(1)
+    if fused and width % 128:
+        keys = F.pad(keys, (0, 0, 0, -width % 128))
     scores = torch.einsum("bshd,btd->bsht", queries, keys)
-    scores = (scores.relu() * weights.unsqueeze(-1)).sum(dim=2)
+    if keys.size(1) != width:
+        scores = scores[..., :width]
+    scores = scores.relu() * weights.unsqueeze(-1)
+    scores = _fused_head_sum(scores) if fused else scores.sum(dim=2)
     return scores.masked_fill(~allowed, float("-inf"))
+
+
+def _fused_head_sum(per_head: torch.Tensor) -> torch.Tensor:
+    """Match the four-lane reduction of the AutoModel TileLang indexer."""
+    # A one-ULP change at the BF16 cutoff can replace a key in the top-k. Each lane owns a
+    # pair per eight heads, accumulating all first elements before all second elements.
+    groups = per_head.split(8, dim=2)
+    lanes = torch.zeros_like(groups[0][:, :, ::2], dtype=torch.float32)
+    for offset in (0, 1):
+        for group in groups:
+            lanes.add_(group[:, :, offset::2])
+    # The warp reduction uses XOR offsets 2 then 1. Round only its final result to BF16.
+    a, b, c, d = lanes.unbind(dim=2)
+    return ((a + c) + (b + d)).to(per_head.dtype)
 
 
 def select_candidate_blocks(
@@ -121,6 +156,7 @@ class CSA2Indexer(nn.Module):
         state: CSA2State,
         positions: torch.Tensor,
         offsets: tuple[int, ...],
+        match_fused_indexer: bool = False,
     ) -> CSA2State:
         """Publish the index keys of a Full layer, then replace the selection.
 
@@ -135,6 +171,7 @@ class CSA2Indexer(nn.Module):
             state (CSA2State): State published by the preceding layers.
             positions (torch.Tensor): Global physical positions of shape ``[sequence]``.
             offsets (tuple[int, ...]): Cumulative starts of the documents, padding excluded.
+            match_fused_indexer (bool): Match the fused BF16 indexer when comparing to AutoModel.
 
         Returns:
             CSA2State: The state with the index keys this layer produced (or reused) and the new
@@ -207,6 +244,7 @@ class CSA2Indexer(nn.Module):
                     document_keys,
                     weights[:, query_begin:query_end],
                     allowed,
+                    match_fused_indexer=match_fused_indexer,
                 )
                 if self.is_candidate_source:
                     assert candidates is not None, "allocated above for the candidate source"

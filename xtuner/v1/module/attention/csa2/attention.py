@@ -143,8 +143,8 @@ class CSA2Attention(nn.Module):
             seq_ctx (SequenceContext): Sequence context of the packed row.
             csa2_state (CSA2State | None): State published by the preceding layers; ``None``
                 starts a new forward.
-            reference_numerics (bool): Compact the valid sparse slots into ascending order for
-                numerical comparisons.
+            reference_numerics (bool): Reproduce fused indexer scores with the cuDNN backend and
+                compact valid sparse slots in ascending order for numerical comparisons.
             **kwargs (Any): Further arguments of the shared calling convention, unused.
 
         Returns:
@@ -213,6 +213,7 @@ class CSA2Attention(nn.Module):
                     state=csa2_state,
                     positions=positions,
                     offsets=offsets,
+                    match_fused_indexer=reference_numerics and self.config.sparse_attn_backend == "flash_mla_cudnn",
                 )
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
