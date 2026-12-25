@@ -107,31 +107,15 @@ class TrainTeacherConfig(BaseModel):
         # to force requires_grad=False and disable text/vision activation recompute
         # (FSDPConfig defaults both ratios to 1.0). Disk-resident Teachers also drop
         # cpu_offload so weights load straight to GPU.
-        explicit_fsdp_compile = (
-            self.fsdp_cfg is not None
-            and "torch_compile" in self.fsdp_cfg.model_fields_set
-            and bool(self.fsdp_cfg.torch_compile)
-        )
-        fsdp_compile_disabled = self.fsdp_cfg is not None and not self.fsdp_cfg.torch_compile
         fsdp_cfg = normalize_frozen_fsdp_cfg(self.fsdp_cfg)
         if self.residency == "disk" and fsdp_cfg.cpu_offload:
             fsdp_cfg = fsdp_cfg.model_copy(update={"cpu_offload": False})
         if self.dynamic_pack_padding:
-            fsdp_cfg = self._validate_dynamic_pack_padding(
-                fsdp_cfg,
-                explicit_fsdp_compile=explicit_fsdp_compile,
-                fsdp_compile_disabled=fsdp_compile_disabled,
-            )
+            fsdp_cfg = self._validate_dynamic_pack_padding(fsdp_cfg)
         self.fsdp_cfg = fsdp_cfg
         return self
 
-    def _validate_dynamic_pack_padding(
-        self,
-        fsdp_cfg: FSDPConfig,
-        *,
-        explicit_fsdp_compile: bool,
-        fsdp_compile_disabled: bool,
-    ) -> FSDPConfig:
+    def _validate_dynamic_pack_padding(self, fsdp_cfg: FSDPConfig) -> FSDPConfig:
         sub_cfgs = (
             (self.model_cfg.text_config, self.model_cfg.vision_config, self.model_cfg.projector_config)
             if isinstance(self.model_cfg, BaseComposeConfig)
@@ -152,9 +136,11 @@ class TrainTeacherConfig(BaseModel):
                     "dynamic_pack_padding=False."
                 )
 
+        # FSDP 默认开启编译，仅显式开启时与动态 padding 冲突。
+        explicit_fsdp_compile = fsdp_cfg.torch_compile and "torch_compile" in fsdp_cfg.model_fields_set
         top_compile = getattr(self.model_cfg, "compile_cfg", False)
         top_compile_enabled = _is_explicit_compile_enabled(top_compile) or (
-            top_compile is None and not fsdp_compile_disabled
+            top_compile is None and fsdp_cfg.torch_compile
         )
         if top_compile is False:
             sub_compile_enabled = False
@@ -174,7 +160,7 @@ class TrainTeacherConfig(BaseModel):
                 "or set dynamic_pack_padding=False."
             )
 
-        if fsdp_compile_disabled and top_compile is None:
+        if not fsdp_cfg.torch_compile and top_compile is None:
             self.model_cfg = self.model_cfg.model_copy(update={"compile_cfg": False}, deep=True)
         elif isinstance(self.model_cfg, BaseComposeConfig):
             self.model_cfg = self.model_cfg.model_copy(deep=True)

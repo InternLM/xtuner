@@ -434,6 +434,7 @@ class TestTrainTeacherConfig(unittest.TestCase):
         fsdp_off = FSDPConfig(torch_compile=False)
         for name, model, fsdp in (
             ("dense", _eager_dense_cfg(compile_cfg=False), None),
+            ("fsdp_default", _eager_dense_cfg(compile_cfg=False), FSDPConfig()),
             ("disabled_float8", _eager_dense_cfg(compile_cfg=False, float8_cfg=Float8Config()), fsdp_off),
             ("dense_inherit", shared_dense_cfg, fsdp_off),
             ("vl_inherit", shared_vl_compile_none, fsdp_off),
@@ -2137,6 +2138,8 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             compile_count += 1
             return gm.forward
 
+        seen_lengths: list[int] = []
+
         class _SharedCompiledTeacher(torch.nn.Module):
             def to_device(self, _device: Any) -> None:
                 return None
@@ -2145,6 +2148,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 return ids.to(torch.float32) + 5.0
 
             def forward(self, *, seq_ctx: Any, loss_ctx: Any) -> Any:
+                seen_lengths.append(int(seq_ctx.input_ids.shape[1]))
                 return SimpleNamespace(loss=self._score_tokens(seq_ctx.input_ids), logits=None)
 
         # Simulate BaseModel._compile_overwrite patching a shared class method in-process.
@@ -2159,14 +2163,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         _ = student_actor._score_tokens(torch.ones((1, 32), dtype=torch.long))
         self.assertEqual(compile_count, 1)
 
-        seen_lengths: list[int] = []
-        orig_forward = dynamic_teacher.forward
-
-        def _tracking_forward(*, seq_ctx: Any, loss_ctx: Any) -> Any:
-            seen_lengths.append(int(seq_ctx.input_ids.shape[1]))
-            return orig_forward(seq_ctx=seq_ctx, loss_ctx=loss_ctx)
-
-        dynamic_teacher.forward = _tracking_forward  # type: ignore[method-assign]
         manager = self._make_grouped_manager(
             teachers=[dynamic_teacher],
             mode="sampled_token",
