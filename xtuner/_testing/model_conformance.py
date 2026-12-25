@@ -5,13 +5,17 @@ pytest ``Test*`` class (or a ``DeterministicDDPTestCase``). Capability flags tog
 ``*_fn`` hooks customize model-specific call conventions without rewriting assertions.
 
 Gates implemented here:
-  1. HF ``save_hf`` -> ``from_hf`` -> ``save_hf`` byte-equal round-trip on non-symmetric weights.
+  1. HF ``save_hf`` -> ``from_hf`` -> ``save_hf`` byte-equal round-trip on non-symmetric weights, plus
+     ``fp32_param_names`` checkpoint persistence in ``torch.float32`` even when ``save_dtype`` is BF16.
   2. RL ``WeightIterator`` HF-bucket export key/shape/dtype parity (IPC / NCCL / checkpoint_engine,
      compose tower groups and ``language_only`` included; Turbomind ``iter_layer_batches`` out of scope).
   3. Single-batch vs Domino micro-batch loss / AuxLoss / gradient equivalence.
   4. Reentrant AC cross-layer ``NamedTuple`` Carry gradient equivalence and non-dataclass FSDP2 hygiene.
   5. SP, EP, dp2ep and ``torch.compile`` contract hooks configurable per spec (with built-in defaults
      for SP, FSDP/EP loss parity and ``torch.compile``).
+  6. External HF Gold gates ``M2`` (reduced HF Twin E2E oracle parity under ``XTUNER_HF_IMPL=true``) and
+     ``M3`` (production-path multi-sample loss / logits / key probe grads vs HF Twin under ``XTUNER_HF_IMPL=false``).
+  7. ``I6`` post-3B DCP save/load round-trip hook (disabled by default).
 """
 
 from __future__ import annotations
@@ -23,13 +27,14 @@ import os
 import socket
 import tempfile
 import unittest
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import cloudpickle
 import torch
@@ -52,6 +57,7 @@ from xtuner.v1.rl.weight_update.data import (
     RolloutWeightUpdateTarget,
 )
 from xtuner.v1.rl.weight_update.weight_iterator import WeightIterator
+from xtuner.v1.utils import IGNORE_INDEX
 
 
 __all__ = ["ModelConformanceSpec", "ModelConformanceSuite"]
@@ -114,6 +120,30 @@ class ModelConformanceSpec:
         compile_rtol (float | None): Compile loss tolerance override (defaults to ``rtol``).
         compile_atol (float | None): Compile loss tolerance override (defaults to ``atol``).
         compile_fullgraph (bool): ``fullgraph`` passed to ``torch.compile`` in default compile gate.
+        build_reduced_hf_twin (Callable | None): Optional ``() -> (hf_twin_runner, xt_cropped_model, make_samples)``
+            factory for default ``M2`` / ``M3`` gates:
+            - ``make_samples()`` returns ``>= 2`` independent ``(sample_in, sample_target)`` pairs with identical
+              values and fresh storage on each call (so XT and HF never share autograd graphs or ``.grad``).
+            - XT side runs ``xt_cropped_model(sample_in, sample_target) -> dict/obj`` exposing ``"logits"`` and
+              ``"loss"``; ``sample_in`` exposes differentiable ``inputs_embeds`` and/or ``pixel_values``
+              (attribute, dict entry, or a bare Tensor for ``inputs_embeds``) for ``M2`` input-grad parity.
+            - ``hf_twin_runner(sample_in, sample_target)`` runs fresh HF forward + backward (zeroing grads per
+              call) and returns a dict
+              with ``"logits"``, ``"loss"``, optionally the backwarded ``"inputs_embeds"`` / ``"pixel_values"``
+              (with ``.grad`` populated, or explicit ``"inputs_embeds_grad"`` / ``"pixel_values_grad"``), and
+              ``"params"`` (HF parameter table mapping HF names to Parameters or grads; also read from
+              ``hf_twin_runner`` itself when omitted).
+        key_grad_probe_names (tuple[str | tuple[str, str], ...]): ``M3`` parameter grad probes; each entry is
+            ``(xt_param_name, hf_param_name)`` or a single name shared by both models.
+        m2_check_fn (Callable | None): Custom ``M2`` gate ``(spec) -> None`` overriding default Twin check.
+        m3_check_fn (Callable | None): Custom ``M3`` gate ``(spec) -> None`` (e.g. multi-GPU FSDP2 + EP + ``scale_and_reduce_grad``).
+        m2_rtol (float): ``M2`` ``logits`` / ``loss`` / input-grad relative tolerance (0.0 = bitwise).
+        m2_atol (float): ``M2`` ``logits`` / ``loss`` / input-grad absolute tolerance (0.0 = bitwise).
+        m3_loss_rtol (float): ``M3`` token-weighted multi-sample ``loss`` relative tolerance.
+        m3_logits_rel_l2_tol (float): ``M3`` ``logits`` relative L2 tolerance vs HF Twin.
+        m3_grad_rel_l2_tol (float): ``M3`` key parameter gradient relative L2 tolerance vs HF Twin.
+        supports_dcp_roundtrip (bool): Enable ``I6`` DCP save/load round-trip gate (requires ``dcp_check_fn``).
+        dcp_check_fn (Callable | None): ``I6`` hook ``(spec) -> None`` implementing post-3B DCP round-trip check.
     """
 
     name: str
@@ -157,6 +187,19 @@ class ModelConformanceSpec:
     compile_rtol: float | None = None
     compile_atol: float | None = None
     compile_fullgraph: bool = False
+    # --- Stage A: 外部 HF Gold 锚点（M2 / M3，默认 None 保持存量 SPEC 零破坏兼容）---
+    build_reduced_hf_twin: Callable[[], tuple[Any, Any, Callable[[], list[tuple[Any, Any]]]]] | None = None
+    key_grad_probe_names: tuple[str | tuple[str, str], ...] = ()
+    m2_check_fn: Callable[[ModelConformanceSpec], None] | None = None
+    m3_check_fn: Callable[[ModelConformanceSpec], None] | None = None
+    m2_rtol: float = 0.0
+    m2_atol: float = 0.0
+    m3_loss_rtol: float = 3e-2
+    m3_logits_rel_l2_tol: float = 5e-2
+    m3_grad_rel_l2_tol: float = 6e-2
+    # --- Stage B: I6 DCP round-trip 门禁钩子 ---
+    supports_dcp_roundtrip: bool = False
+    dcp_check_fn: Callable[[ModelConformanceSpec], None] | None = None
 
 
 class ModelConformanceSuite:
@@ -187,7 +230,7 @@ class ModelConformanceSuite:
         )
         assert has_asym, f"{spec.name}: expected at least one non-square or non-symmetric weight for round-trip gate"
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with _hf_save_device_compat(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_dir = root / "src_meta"
             src_dir.mkdir()
@@ -196,6 +239,16 @@ class ModelConformanceSuite:
             model_a.save_hf(hf_dir_1, save_dtype=spec.save_dtype)
             saved_a = _load_safetensors_dir(hf_dir_1)
             assert saved_a, f"{spec.name}: save_hf produced no tensors"
+
+            # 收集模型与各塔的 fp32_param_names（precision.param_names）映射到 HF key，校验 FP32 落盘不被 save_dtype 覆盖。
+            pinned_runtime_names, pinned_hf_keys = _collect_fp32_pinned_params(model_a)
+            if spec.save_dtype != torch.float32:
+                for hf_key in sorted(pinned_hf_keys):
+                    assert hf_key in saved_a, f"{spec.name}: pinned FP32 HF key {hf_key!r} missing from save_hf"
+                    assert saved_a[hf_key].dtype == torch.float32, (
+                        f"{spec.name}: pinned FP32 param {hf_key!r} saved with dtype {saved_a[hf_key].dtype}, "
+                        "expected torch.float32"
+                    )
 
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(spec.seed + 1)
@@ -213,8 +266,15 @@ class ModelConformanceSuite:
                 assert set(params_a) == set(params_b), "Parameter names changed across from_hf"
                 for name in params_a:
                     pa, pb = params_a[name].detach(), params_b[name].detach()
-                    pa_cpu = _full_tensor(pa).cpu().to(spec.save_dtype)
-                    pb_cpu = _full_tensor(pb).cpu().to(spec.save_dtype)
+                    if name in pinned_runtime_names and spec.save_dtype != torch.float32:
+                        assert pb.dtype == pa.dtype, (
+                            f"Pinned FP32 runtime dtype changed after from_hf on {name}: {pa.dtype} -> {pb.dtype}"
+                        )
+                        expected_dtype = pa.dtype
+                    else:
+                        expected_dtype = spec.save_dtype
+                    pa_cpu = _full_tensor(pa).cpu().to(expected_dtype)
+                    pb_cpu = _full_tensor(pb).cpu().to(expected_dtype)
                     assert torch.equal(pa_cpu, pb_cpu), f"Runtime param mismatch after from_hf: {name}"
 
             # model_b.from_hf 已把 _hf_path 指到 hf_dir_1；另存到 hf_dir_2 对比二次导出是否字节一致
@@ -601,10 +661,323 @@ class ModelConformanceSuite:
             assert pc.grad is not None, f"Compiled model missing grad for {name}"
             torch.testing.assert_close(_full_tensor(pc.grad), _full_tensor(pe.grad), rtol=rtol, atol=atol)
 
+    def test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd(self) -> None:
+        """M2：XTUNER_HF_IMPL=true 下裁层 HF Twin 端到端 logits、loss 与输入梯度和官方 HF 逐位/容差对齐。"""
+        # 优先走 m2_check_fn；未配置 build_reduced_hf_twin 时干净 SkipTest，环境变量在 finally 中恢复
+        spec = self.SPEC
+        if spec.m2_check_fn is None and spec.build_reduced_hf_twin is None:
+            raise unittest.SkipTest(f"{spec.name}: neither m2_check_fn nor build_reduced_hf_twin configured")
+        prev = os.environ.get("XTUNER_HF_IMPL")
+        os.environ["XTUNER_HF_IMPL"] = "true"
+        try:
+            if spec.m2_check_fn is not None:
+                spec.m2_check_fn(spec)
+            else:
+                _m2_twin_default_check(spec)
+        finally:
+            if prev is None:
+                os.environ.pop("XTUNER_HF_IMPL", None)
+            else:
+                os.environ["XTUNER_HF_IMPL"] = prev
+
+    def test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf(self) -> None:
+        """M3：XTUNER_HF_IMPL=false 生产路径多样本 token 加权 loss、logits 与关键参数梯度相对 L2 对齐 HF Twin。"""
+        # 优先走 m3_check_fn（承载多卡 FSDP2/EP 等拓扑）；未配置 build_reduced_hf_twin 时干净 SkipTest
+        spec = self.SPEC
+        if spec.m3_check_fn is None and spec.build_reduced_hf_twin is None:
+            raise unittest.SkipTest(f"{spec.name}: neither m3_check_fn nor build_reduced_hf_twin configured")
+        prev = os.environ.get("XTUNER_HF_IMPL")
+        os.environ["XTUNER_HF_IMPL"] = "false"
+        try:
+            if spec.m3_check_fn is not None:
+                spec.m3_check_fn(spec)
+            else:
+                _m3_twin_default_check(spec)
+        finally:
+            if prev is None:
+                os.environ.pop("XTUNER_HF_IMPL", None)
+            else:
+                os.environ["XTUNER_HF_IMPL"] = prev
+
+    def test_dcp_save_load_roundtrip(self) -> None:
+        """I6：post-3B DCP 保存/加载 round-trip（默认 supports_dcp_roundtrip=False 跳过，启用须配 dcp_check_fn）。"""
+        # 能力开关关闭时 SkipTest；开启但未配 hook 属假接缝，显式 AssertionError
+        spec = self.SPEC
+        if not spec.supports_dcp_roundtrip:
+            raise unittest.SkipTest(f"{spec.name}: DCP round-trip disabled by spec")
+        if spec.dcp_check_fn is None:
+            raise AssertionError(f"{spec.name}: supports_dcp_roundtrip=True requires dcp_check_fn hook")
+        spec.dcp_check_fn(spec)
+
 
 # =============================================================================
 # Module-level helpers & distributed workers (kept private, below public API)
 # =============================================================================
+
+
+@contextmanager
+def _hf_save_device_compat() -> Iterator[None]:
+    """CPU 上 save_hf 仍会调用加速器显存统计/清缓存接口；仅在无 CUDA 环境为外部 torch.cpu 补齐空操作钩子。"""
+    if torch.cuda.is_available():
+        with nullcontext():
+            yield
+        return
+    with patch.multiple(
+        torch.cpu,
+        create=True,
+        empty_cache=lambda: None,
+        reset_peak_memory_stats=lambda: None,
+        max_memory_allocated=lambda: 0,
+    ):
+        yield
+
+
+def _collect_fp32_pinned_params(model: BaseModel) -> tuple[set[str], set[str]]:
+    """Collect root-qualified pinned runtime parameter names and their exported HF keys."""
+    owners: list[tuple[str, BaseModel]] = [("", model)]
+    if isinstance(model, BaseComposeModel):
+        owners.extend(
+            (ts.name, ts.module) for ts in model.named_towers() if ts.module is not None and ts.module is not model
+        )
+
+    pinned_runtime_names: set[str] = set()
+    pinned_hf_keys: set[str] = set()
+    for prefix, owner in owners:
+        owner._init_load_spec()
+        pinned_names = owner.precision.param_names
+        if not pinned_names:
+            continue
+        for pname in pinned_names:
+            load_spec = owner.load_spec_mapping.get(pname)
+            hf_keys = load_spec.global_hf_keys if load_spec is not None else owner.to_hf_key_list(pname)
+            pinned_hf_keys.update(hf_keys)
+        for pname, _param in owner.named_parameters():
+            if owner._clean_param_name(pname) in pinned_names:
+                pinned_runtime_names.add(f"{prefix}.{pname}" if prefix else pname)
+    return pinned_runtime_names, pinned_hf_keys
+
+
+def _twin_logits(out: Any) -> torch.Tensor:
+    if isinstance(out, Mapping) and isinstance(out.get("logits"), torch.Tensor):
+        return cast(torch.Tensor, out["logits"])
+    logits = getattr(out, "logits", None)
+    if isinstance(logits, torch.Tensor):
+        return logits
+    return _first_tensor(out)
+
+
+def _xt_input_grad_tensors(sample_in: Any) -> dict[str, torch.Tensor]:
+    candidates: dict[str, torch.Tensor] = {}
+    if isinstance(sample_in, torch.Tensor):
+        candidates["inputs_embeds"] = sample_in
+    elif isinstance(sample_in, Mapping):
+        for key in ("inputs_embeds", "pixel_values"):
+            val = sample_in.get(key)
+            if isinstance(val, torch.Tensor):
+                candidates[key] = val
+    else:
+        for key in ("inputs_embeds", "pixel_values"):
+            val = getattr(sample_in, key, None)
+            if isinstance(val, torch.Tensor):
+                candidates[key] = val
+    for t in candidates.values():
+        if not t.requires_grad:
+            t.requires_grad_(True)
+        if not t.is_leaf:
+            t.retain_grad()
+        t.grad = None
+    return candidates
+
+
+def _hf_input_grad(hf_out: Mapping[str, Any], key: str) -> torch.Tensor | None:
+    explicit = hf_out.get(f"{key}_grad")
+    if isinstance(explicit, torch.Tensor):
+        return explicit.detach()
+    t = hf_out.get(key)
+    if isinstance(t, torch.Tensor) and t.grad is not None:
+        return t.grad.detach()
+    return None
+
+
+def _param_grad_map(source: Any) -> dict[str, torch.Tensor]:
+    if source is None:
+        return {}
+    raw: Any = source
+    if isinstance(source, nn.Module):
+        raw = dict(source.named_parameters())
+    elif isinstance(source, Mapping):
+        raw = source
+    elif hasattr(source, "named_parameters") and not isinstance(source, Mapping):
+        raw = dict(source.named_parameters())
+    elif callable(source):
+        raw = dict(source())
+    else:
+        raw = dict(source)
+    out: dict[str, torch.Tensor] = {}
+    for name, val in raw.items():
+        if isinstance(val, nn.Parameter):
+            # nn.Parameter 只收真实反向梯度；grad 缺失时跳过交由上层报缺失，严禁拿权重本身冒充梯度
+            if val.grad is not None:
+                out[str(name)] = _full_tensor(val.grad).detach().float().cpu()
+        elif isinstance(val, torch.Tensor):
+            # 普通 Tensor 允许调用方直接传梯度张量（此时 val.grad 为 None，取 val 本身）
+            grad = val.grad if val.grad is not None else val
+            out[str(name)] = _full_tensor(grad).detach().float().cpu()
+    return out
+
+
+def _hf_param_grads(hf_out: Mapping[str, Any], hf_twin_runner: Any) -> dict[str, torch.Tensor]:
+    grads = _param_grad_map(hf_out.get("params"))
+    if grads:
+        return grads
+    for attr in ("params", "named_parameters"):
+        candidate = getattr(hf_twin_runner, attr, None)
+        if candidate is not None:
+            return _param_grad_map(candidate)
+    return {}
+
+
+def _target_token_count(target: Any) -> int:
+    labels = target
+    if isinstance(target, Mapping):
+        labels = target.get("shifted_labels", target.get("labels"))
+    if isinstance(labels, torch.Tensor):
+        return int((labels != IGNORE_INDEX).sum().item())
+    return 1
+
+
+def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    a = actual.detach().float().cpu()
+    b = expected.detach().float().cpu()
+    return float(((a - b).norm() / b.norm().clamp_min(1e-12)).item())
+
+
+def _m2_twin_default_check(spec: ModelConformanceSpec) -> None:
+    assert spec.build_reduced_hf_twin is not None
+    hf_twin_runner, xt_model, make_samples = spec.build_reduced_hf_twin()
+    xt_samples = make_samples()
+    hf_samples = make_samples()
+    if not xt_samples or len(xt_samples) != len(hf_samples):
+        raise AssertionError(f"{spec.name}: M2 make_samples() must return matching non-empty sample lists")
+
+    xt_sample_in, xt_target = xt_samples[0]
+    hf_sample_in, hf_target = hf_samples[0]
+    if hasattr(xt_model, "zero_grad"):
+        xt_model.zero_grad(set_to_none=True)
+    xt_input_tensors = _xt_input_grad_tensors(xt_sample_in)
+    xt_out = xt_model(xt_sample_in, xt_target)
+    xt_loss = _scalar_loss(xt_out)
+    xt_logits = _twin_logits(xt_out)
+    xt_loss.backward()
+
+    hf_out = hf_twin_runner(hf_sample_in, hf_target)
+    hf_logits = hf_out.get("logits")
+    hf_loss = hf_out.get("loss")
+    if not isinstance(hf_logits, torch.Tensor) or not isinstance(hf_loss, torch.Tensor):
+        raise AssertionError(f"{spec.name}: hf_twin_runner must return tensors under 'logits' and 'loss'")
+
+    torch.testing.assert_close(
+        _full_tensor(xt_logits).detach(), hf_logits.detach(), rtol=spec.m2_rtol, atol=spec.m2_atol
+    )
+    torch.testing.assert_close(_full_tensor(xt_loss).detach(), hf_loss.detach(), rtol=spec.m2_rtol, atol=spec.m2_atol)
+
+    compared_inputs = 0
+    for key, xt_tensor in xt_input_tensors.items():
+        hf_grad = _hf_input_grad(hf_out, key)
+        if hf_grad is None:
+            continue
+        assert xt_tensor.grad is not None, f"{spec.name}: XT {key} received no gradient in M2"
+        torch.testing.assert_close(_full_tensor(xt_tensor.grad), hf_grad, rtol=spec.m2_rtol, atol=spec.m2_atol)
+        compared_inputs += 1
+    if compared_inputs == 0:
+        raise AssertionError(
+            f"{spec.name}: M2 default gate compared 0 input gradients; expose inputs_embeds/pixel_values "
+            "on sample_in and hf_twin_runner result, or provide m2_check_fn"
+        )
+
+
+def _m3_twin_default_check(spec: ModelConformanceSpec) -> None:
+    assert spec.build_reduced_hf_twin is not None
+    if not spec.key_grad_probe_names:
+        raise AssertionError(f"{spec.name}: M3 default gate requires non-empty key_grad_probe_names")
+
+    probes: list[tuple[str, str]] = [(p, p) if isinstance(p, str) else (p[0], p[1]) for p in spec.key_grad_probe_names]
+    hf_twin_runner, xt_model, make_samples = spec.build_reduced_hf_twin()
+    xt_samples = make_samples()
+    hf_samples = make_samples()
+    if len(xt_samples) < 2 or len(hf_samples) != len(xt_samples):
+        raise AssertionError(
+            f"{spec.name}: M3 make_samples() must return >= 2 samples per call, got {len(xt_samples)} and {len(hf_samples)}"
+        )
+
+    xt_named = {n.replace("_checkpoint_wrapped_module.", ""): p for n, p in xt_model.named_parameters()}
+    for xt_name, _hf_name in probes:
+        if xt_name not in xt_named:
+            raise AssertionError(f"{spec.name}: M3 probe {xt_name!r} missing on xt_cropped_model parameters")
+
+    token_counts = [_target_token_count(target) for _s_in, target in xt_samples]
+    assert sum(token_counts) > 0, "M3 samples must have at least one supervised token"
+    total_tokens = sum(token_counts)
+
+    xt_grad_acc: dict[str, torch.Tensor] = {}
+    hf_grad_acc: dict[str, torch.Tensor] = {}
+    xt_logits_all: list[torch.Tensor] = []
+    hf_logits_all: list[torch.Tensor] = []
+    xt_loss_weighted = torch.zeros((), dtype=torch.float64)
+    hf_loss_weighted = torch.zeros((), dtype=torch.float64)
+
+    # 逐样本独立前反向并按监督 token 占比加权梯度与 loss，等价于 token 加权合并目标的前反向。
+    for idx in range(len(xt_samples)):
+        weight = token_counts[idx] / total_tokens
+        xt_sample_in, xt_target = xt_samples[idx]
+        if hasattr(xt_model, "zero_grad"):
+            xt_model.zero_grad(set_to_none=True)
+        xt_out = xt_model(xt_sample_in, xt_target)
+        xt_loss = _scalar_loss(xt_out)
+        xt_loss.backward()
+        xt_loss_weighted += xt_loss.detach().float().cpu().to(torch.float64) * weight
+        xt_logits_all.append(_full_tensor(_twin_logits(xt_out)).detach().float().cpu().reshape(-1))
+
+        for xt_name, hf_name in probes:
+            p_grad = xt_named[xt_name].grad
+            assert p_grad is not None, f"{spec.name}: XT probe {xt_name!r} got None grad in sample {idx}"
+            contrib = _full_tensor(p_grad).detach().float().cpu() * weight
+            xt_grad_acc[xt_name] = contrib if xt_name not in xt_grad_acc else xt_grad_acc[xt_name] + contrib
+
+        hf_out = hf_twin_runner(hf_samples[idx][0], hf_samples[idx][1])
+        hf_loss = hf_out.get("loss")
+        hf_logits = hf_out.get("logits")
+        if not isinstance(hf_loss, torch.Tensor) or not isinstance(hf_logits, torch.Tensor):
+            raise AssertionError(f"{spec.name}: hf_twin_runner must return tensors under 'logits' and 'loss'")
+        hf_loss_weighted += hf_loss.detach().float().cpu().to(torch.float64) * weight
+        hf_logits_all.append(hf_logits.detach().float().cpu().reshape(-1))
+
+        hf_grads = _hf_param_grads(hf_out, hf_twin_runner)
+        for _xt_name, hf_name in probes:
+            if hf_name not in hf_grads:
+                raise AssertionError(f"{spec.name}: HF probe {hf_name!r} grad missing in hf_twin_runner")
+            contrib = hf_grads[hf_name] * weight
+            hf_grad_acc[hf_name] = contrib if hf_name not in hf_grad_acc else hf_grad_acc[hf_name] + contrib
+
+    loss_rel_err = float(
+        ((xt_loss_weighted - hf_loss_weighted).abs() / hf_loss_weighted.abs().clamp_min(1e-12)).item()
+    )
+    assert loss_rel_err <= spec.m3_loss_rtol, (
+        f"{spec.name}: M3 token-weighted loss mismatch: xt={xt_loss_weighted.item():.6g} "
+        f"hf={hf_loss_weighted.item():.6g} rel_err={loss_rel_err:.4g} > {spec.m3_loss_rtol}"
+    )
+
+    logits_rel_l2 = _rel_l2(torch.cat(xt_logits_all), torch.cat(hf_logits_all))
+    assert logits_rel_l2 <= spec.m3_logits_rel_l2_tol, (
+        f"{spec.name}: M3 logits relative L2 {logits_rel_l2:.4g} > tol {spec.m3_logits_rel_l2_tol}"
+    )
+
+    for xt_name, hf_name in probes:
+        rel_l2 = _rel_l2(xt_grad_acc[xt_name], hf_grad_acc[hf_name])
+        assert rel_l2 <= spec.m3_grad_rel_l2_tol, (
+            f"{spec.name}: M3 probe grad {xt_name!r} vs {hf_name!r} relative L2 {rel_l2:.4g} "
+            f"> tol {spec.m3_grad_rel_l2_tol}"
+        )
 
 
 def _build_model(spec: ModelConformanceSpec) -> Any:
