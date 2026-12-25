@@ -7,7 +7,7 @@
   - test_deepseek_v41_reference_has_no_top_level_triton_import  reference.py（若存在）顶层不 import triton/reference_triton
   - test_single_model_ops_and_triton_import_checker_edge_cases  对抗性单模型路径/目录与 from-package reference_triton 导入均拦截
   - test_sp_broadcast_has_no_bare_sequence_context_new  sp_batch_broadcast.py 收口 SequenceContext.from_broadcast_dict 且零裸 __new__
-  - test_moe_ffn_linear_contract_and_legacy_models_no_transition_glue  moe_ffn.py 无 PreMoEOutput/execute 残留、PreMLPStep 无 getattr 且存量三模型无过渡胶水
+  - test_moe_ffn_linear_contract_and_legacy_models_no_transition_glue  moe_ffn.py 无 PreMoEOutput/execute 残留、_run_tickets 走 _combine_epilogue 与 mark_dynamic 且存量三模型无过渡胶水
 """
 
 from __future__ import annotations
@@ -340,7 +340,7 @@ class TestStage1ArchitectureBoundaries:
         assert len(bare_new_calls(bad_tree)) == 1
 
     def test_moe_ffn_linear_contract_and_legacy_models_no_transition_glue(self) -> None:
-        # 验证 moe_ffn.py 已移除 PreMoEOutput/execute/run_domino、forward_domino_moe_layer 零 getattr 反射，且存量三模型与 6 参契约无过渡胶水
+        # 验证 moe_ffn.py 无 PreMoEOutput/execute/run_domino、_run_tickets 统一调 self._combine_epilogue 与 mark_dynamic，且存量三模型无过渡胶水
         path = _REPO_ROOT / "xtuner" / "v1" / "module" / "decoder_layer" / "moe_ffn.py"
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
@@ -356,10 +356,28 @@ class TestStage1ArchitectureBoundaries:
             "prepare_single_input",
             "route",
             "pre_dispatch",
+            "shared_experts_forward",
+            "_combine_epilogue",
             "_run_tickets",
             "forward",
             "forward_domino",
         } <= mlp_methods
+
+        run_tickets_def = next(
+            n for n in classes["MoEFFN"].body if isinstance(n, ast.FunctionDef) and n.name == "_run_tickets"
+        )
+        assert any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "_combine_epilogue"
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "self"
+            for n in ast.walk(run_tickets_def)
+        ), "_run_tickets must call self._combine_epilogue instead of inlining merge arithmetic"
+        assert any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "mark_dynamic"
+            for n in ast.walk(run_tickets_def)
+        ), "_run_tickets must mark dynamic dim-0 for EP/ETP dispatched tensors"
 
         fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         assert "forward_domino_moe_layer" in fns

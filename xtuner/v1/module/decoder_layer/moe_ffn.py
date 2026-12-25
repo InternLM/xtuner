@@ -206,6 +206,10 @@ class MoEFFN(nn.Module):
         self.ep_mesh = ep_mesh
         self.expert_tp_mesh = expert_tp_mesh
         self.ep_tp_mesh = ep_tp_mesh
+        # EP/ETP 下每步路由到本卡的 token 行数动态波动；进 fullgraph MoEBlock 前需对 dim 0 标 mark_dynamic
+        self._is_ep_or_etp = (ep_mesh is not None and ep_mesh.size() > 1) or (
+            expert_tp_mesh is not None and expert_tp_mesh.size() > 1
+        )
         self.hidden_factor = resolved_cfg.hidden_factor
         self.n_shared_experts = resolved_cfg.n_shared_experts
         self.with_shared_expert_gate = resolved_cfg.with_shared_expert_gate
@@ -329,6 +333,13 @@ class MoEFFN(nn.Module):
             shared_experts_out = torch.sigmoid(self.shared_expert_gate(hidden_states)) * shared_experts_out
         return shared_experts_out
 
+    def _combine_epilogue(self, routed: torch.Tensor, shared: torch.Tensor | None) -> torch.Tensor:
+        """Fusable post-combine epilogue (compiled with ``fullgraph=True`` under EP; zero-op when factor==1 & no shared)."""
+        if shared is None and self.hidden_factor == 1.0:
+            return routed
+        combined = routed + shared if shared is not None else routed
+        return combined * self.hidden_factor if self.hidden_factor != 1.0 else combined
+
     def pre_dispatch(
         self,
         ffn_input: torch.Tensor,
@@ -381,7 +392,8 @@ class MoEFFN(nn.Module):
             )
             if self.recv_tokens_hook is not None:
                 self.recv_tokens_hook(int(post["hidden_states"].shape[0]))
-            if self.ep_mesh is not None:
+            if self._is_ep_or_etp:
+                # EP/ETP 下进 fullgraph MoEBlock 前标动态 dim 0，防重编译风暴并确保前向与重入 AC 重算共用同一 AOTAutograd save plan
                 torch._dynamo.mark_dynamic(post["hidden_states"], 0)
                 if post["permuted_weights"] is not None:
                     torch._dynamo.mark_dynamic(post["permuted_weights"], 0)
@@ -429,10 +441,7 @@ class MoEFFN(nn.Module):
                 if return_split:
                     results.append((routed, shared))
                 else:
-                    out = routed if shared is None else routed + shared
-                    if self.hidden_factor != 1.0:
-                        out = out * self.hidden_factor
-                    results.append(out)
+                    results.append(self._combine_epilogue(routed, shared))
             return results
 
         # Loop C：异步发射全部 combine，在通信流上重叠全部 shared_experts（输入取 shared_input 或 ffn_input）
@@ -465,10 +474,7 @@ class MoEFFN(nn.Module):
             if return_split:
                 results.append((routed, shared))
             else:
-                out = routed if shared is None else routed + shared
-                if self.hidden_factor != 1.0:
-                    out = out * self.hidden_factor
-                results.append(out)
+                results.append(self._combine_epilogue(routed, shared))
         return results
 
     @overload
@@ -524,6 +530,9 @@ class MoEFFN(nn.Module):
         """Standard PyTorch single-batch ``forward`` (called directly as ``self.mlp(ffn_in, seq_ctx)``).
 
         ``reuse_during_recompute`` stays outside ``fullgraph=True`` regions with a stable callable.
+        Under EP/ETP (``ep_size > 1 or expert_tp_size > 1``), dim-0 ``mark_dynamic`` is applied to dispatched
+        ``hidden_states``/``permuted_weights`` before ``self.experts``; ``route`` and ``_combine_epilogue`` stay
+        ``fullgraph=True`` compilable targets.
         """
         ticket = self.pre_dispatch(
             ffn_input,

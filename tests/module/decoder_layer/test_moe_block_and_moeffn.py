@@ -14,11 +14,14 @@ TestMoEFFNSeams:
   - test_prepare_single_input_and_shared_input_routing: prepare_single_input、shared_input、return_split 与 hidden_factor 守卫行为正确
   - test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast: 无 ETP Naive 走同步回退且不吞其他 dispatcher 的 async NotImplementedError
   - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外配合标准 mlp(normed, seq_ctx) 正常复用
+  - test_combine_epilogue_zero_op_and_factor_scaling: _combine_epilogue 零分配直通/因子缩放正确且在单批、同步 Domino 与异步 Loop D 中于 shared_experts 后调用
+  - test_moeffn_compile_targets_fullgraph_and_ep_etp_mark_dynamic: 实例级 fullgraph=True 编译前反向与重入 AC 对齐 eager 且不污染类方法，EP/ETP mark_dynamic 矩阵正确
 TestMoEFFNDominoDistributed:
   - test_domino_shared_input_and_carry_pack: 2-GPU Domino 经 forward_domino_moe_layer 使用 shared_input 重叠并保持 state/router_results 对齐
 """
 
 import dataclasses
+import types
 import unittest
 from typing import Any, cast
 
@@ -26,7 +29,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.utils._pytree import tree_flatten
 
@@ -43,8 +46,9 @@ from xtuner.v1.module.decoder_layer.moe_ffn import (
     forward_domino_moe_layer,
 )
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
-from xtuner.v1.module.router import RouterResults
+from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
 from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+from xtuner.v1.utils.compile import is_compiled_function
 
 
 def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
@@ -610,6 +614,319 @@ class TestMoEFFNSeams:
         out_compiled = torch.compile(outer, fullgraph=False)(h.detach())
         torch.testing.assert_close(out_compiled, out_eager)
 
+    def test_combine_epilogue_zero_op_and_factor_scaling(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 _combine_epilogue 零分配直通与因子缩放语义，且单批 mlp 与 forward_domino_moe_layer 均在 shared_experts 后调用它合并
+        _apply_cpu_moe_shims(monkeypatch)
+        hidden = 32
+        routed = torch.randn(2, 5, hidden)
+        shared = torch.randn(2, 5, hidden)
+
+        def _cfg(n_shared: int, factor: float) -> MoEFFNConfig:
+            return MoEFFNConfig(
+                hidden_size=hidden,
+                moe_intermediate_size=32,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_shared_experts=n_shared,
+                hidden_factor=factor,
+                router_config=NoAuxRouterConfig(
+                    scoring_func="sigmoid",
+                    router_scaling_factor=1.0,
+                    norm_topk_prob=True,
+                    n_group=1,
+                    topk_group=1,
+                ),
+            )
+
+        # shared=None 且 factor==1.0 严格返回原张量对象；shared 非 None 且 factor==1.0 与 routed+shared 逐位一致
+        m_plain = MoEFFN(config=_cfg(0, 1.0), layer_idx=0).to("cpu")
+        assert m_plain._combine_epilogue(routed, None) is routed
+        assert torch.equal(m_plain._combine_epilogue(routed, shared), routed + shared)
+
+        # factor!=1.0 时有/无 shared 均正确缩放
+        m_scaled = MoEFFN(config=_cfg(1, 2.5), layer_idx=0).to("cpu")
+        assert torch.equal(m_scaled._combine_epilogue(routed, None), routed * 2.5)
+        assert torch.equal(m_scaled._combine_epilogue(routed, shared), (routed + shared) * 2.5)
+
+        events: list[str] = []
+        epilogue_rets: list[torch.Tensor] = []
+
+        class _RecordingMoEFFN(MoEFFN):
+            def _combine_epilogue(self, r: torch.Tensor, s: torch.Tensor | None) -> torch.Tensor:
+                out = super()._combine_epilogue(r, s)
+                events.append("epilogue")
+                epilogue_rets.append(out)
+                return out
+
+        class _RecordingDispatcher(NaiveDispatcher):
+            def combine_postprocess(self, *args: Any, **kwargs: Any) -> Any:
+                out = super().combine_postprocess(*args, **kwargs)
+                events.append("combine_postprocess_done")
+                return out
+
+        # e_score_correction_bias 在 __init__ 中按 get_device() 分配且未初始化：先显式落到 CPU 并清零 buffer、初始化参数
+        m = _RecordingMoEFFN(config=_cfg(1, 1.0), layer_idx=0).to("cpu")
+        for b in m.buffers():
+            b.zero_()
+        for p in m.parameters():
+            nn.init.normal_(p, std=0.05)
+        m.dispatcher = _RecordingDispatcher(n_routed_experts=4)
+        assert m.shared_experts is not None
+        m.shared_experts.register_forward_pre_hook(lambda mod, args: events.append("shared_experts_start"))
+
+        seq_ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6)),), device="cpu")
+        x = torch.randn(1, 6, hidden)
+
+        # 单批 forward：combine_postprocess 与 shared_experts 之后调用 _combine_epilogue，且返回值直接作为 forward 输出
+        out, _ = m(x, seq_ctx, return_split=False)
+        assert events == ["combine_postprocess_done", "shared_experts_start", "epilogue"]
+        assert len(epilogue_rets) == 1 and epilogue_rets[0] is out
+
+        # forward_domino_moe_layer(return_split=False)：每个微批同样经 _combine_epilogue 合并输出
+        events.clear()
+        epilogue_rets.clear()
+        xs = [torch.randn(1, 6, hidden) for _ in range(2)]
+        seq_ctxs = [
+            SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6)),), device="cpu")
+            for _ in range(2)
+        ]
+
+        def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any) -> PreMLPStep[None]:
+            return PreMLPStep(torch.nn.functional.rms_norm(h, (hidden,)), None)
+
+        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[None]) -> LayerForwardOutput:
+            assert isinstance(out, torch.Tensor)
+            return LayerForwardOutput(hidden_states=out, router_results=rr)
+
+        domino_outs = forward_domino_moe_layer(
+            m,
+            xs,
+            seq_ctx_list=seq_ctxs,
+            position_embeddings_list=[None, None],
+            before_mlp=before_mlp,
+            after_mlp=after_mlp,
+            return_split=False,
+        )
+        assert events == ["combine_postprocess_done", "shared_experts_start", "epilogue"] * 2
+        assert len(epilogue_rets) == 2
+        for o, ret in zip(domino_outs, epilogue_rets, strict=True):
+            assert o.hidden_states is ret
+
+        # 异步 Domino Loop C/D（_run_tickets async_op=True, return_split=False）：Loop C 先算 shared_experts，Loop D 于 combine_postprocess 后调 _combine_epilogue
+        class _CpuAsyncDispatcher:
+            """仅把外部 dispatcher 的 async_op=True 落到同步 NaiveDispatcher（隔离 CUDA Event/流边界），Loop B/C/D 仍走真实 MoEFFN。"""
+
+            def __init__(self, inner: NaiveDispatcher) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                fn = getattr(self._inner, name)
+
+                def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                    kwargs["async_op"] = False
+                    return fn(*args, **kwargs)
+
+                return _wrapped
+
+        events.clear()
+        epilogue_rets.clear()
+        m.dispatcher = _CpuAsyncDispatcher(_RecordingDispatcher(n_routed_experts=4))
+        async_tickets = [
+            m.pre_dispatch(torch.nn.functional.rms_norm(h, (hidden,)), s_ctx, async_op=True)
+            for h, s_ctx in zip(xs, seq_ctxs, strict=True)
+        ]
+        async_outs = m._run_tickets(async_tickets, async_op=True, return_split=False)
+        assert events == ["shared_experts_start"] * 2 + ["combine_postprocess_done", "epilogue"] * 2
+        assert len(epilogue_rets) == 2 and len(async_outs) == 2
+        for out_i, ret in zip(async_outs, epilogue_rets, strict=True):
+            assert out_i is ret
+
+    def test_moeffn_compile_targets_fullgraph_and_ep_etp_mark_dynamic(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证实例级 fullgraph=True 编译（CPU eager 后端 / CUDA inductor 后端）前反向与重入 AC 跨变长序列对齐 eager、
+        # 不污染 MoEFFN/MoEBlock 类方法，并验证 4 路 (ep_mesh, expert_tp_mesh) 的 mark_dynamic 触发矩阵
+        hidden, inter = 64, 64
+        is_cuda = torch.cuda.is_available()
+        device = "cuda" if is_cuda else "cpu"
+        # CUDA TMA group_gemm (m_grouped_gemm/k_grouped_gemm) 仅支持 BF16/FP16；CPU eager 保持 FP32
+        dtype = torch.bfloat16 if is_cuda else torch.float32
+        backend = "inductor" if is_cuda else "eager"
+        noaux_cfg = NoAuxRouterConfig(
+            scoring_func="sigmoid",
+            router_scaling_factor=1.0,
+            norm_topk_prob=True,
+            n_group=1,
+            topk_group=1,
+        )
+        router_cfgs: list[GreedyRouterConfig | NoAuxRouterConfig] = [noaux_cfg]
+        if is_cuda:
+            # CPU 上 GreedyRouter 的 int64 torch.histc 不支持 meta_histc；CUDA Inductor 下真实覆盖 Greedy 与 NoAux
+            router_cfgs.append(
+                GreedyRouterConfig(scoring_func="softmax", router_scaling_factor=1.0, norm_topk_prob=True)
+            )
+            monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        else:
+            _apply_cpu_moe_shims(monkeypatch)
+
+        class _TinyMoELayer(nn.Module):
+            def __init__(self, mlp: MoEFFN) -> None:
+                super().__init__()
+                self.mlp = mlp
+
+            def forward(self, x: torch.Tensor, seq_ctx: SequenceContext) -> torch.Tensor:
+                out, _ = self.mlp(torch.nn.functional.rms_norm(x, (hidden,)), seq_ctx)
+                return x + out
+
+        for router_cfg in router_cfgs:
+            torch.manual_seed(7)
+            cfg = MoEFFNConfig(
+                hidden_size=hidden,
+                moe_intermediate_size=inter,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+                with_shared_expert_gate=True,
+                router_config=router_cfg,
+            )
+            # 先清零 buffer（含 torch.empty 分配的 e_score_correction_bias）并初始化参数，再 load_state_dict 同步给 comp_mlp
+            eager_mlp = MoEFFN(config=cfg).to(device=device, dtype=dtype)
+            for b in eager_mlp.buffers():
+                b.zero_()
+            for p in eager_mlp.parameters():
+                nn.init.normal_(p, std=0.05)
+            comp_mlp = MoEFFN(config=cfg).to(device=device, dtype=dtype)
+            comp_mlp.load_state_dict(eager_mlp.state_dict())
+
+            # 仅以 types.MethodType 绑定到实例 __dict__，类方法保持未编译
+            for name in ("route", "shared_experts_forward", "_combine_epilogue"):
+                compiled_fn = torch.compile(getattr(MoEFFN, name), fullgraph=True, backend=backend)
+                setattr(comp_mlp, name, types.MethodType(compiled_fn, comp_mlp))
+            if is_cuda:
+                compiled_block = torch.compile(MoEBlock.forward, fullgraph=True, backend=backend)
+                setattr(comp_mlp.experts, "forward", types.MethodType(compiled_block, comp_mlp.experts))
+
+            assert not is_compiled_function(MoEFFN.route)
+            assert not is_compiled_function(MoEFFN._combine_epilogue)
+            assert not is_compiled_function(MoEFFN.shared_experts_forward)
+            assert not is_compiled_function(MoEBlock.forward)
+
+            tol = 2e-2 if is_cuda else 1e-4
+            eager_layer = apply_activation_checkpointing(_TinyMoELayer(eager_mlp))
+            comp_layer = apply_activation_checkpointing(_TinyMoELayer(comp_mlp))
+
+            # 非 AC 真实 seq_ctx 前反向对齐（含 gate.weight 与 shared_experts 梯度），损失统一在 FP32 计算
+            seq_ctx10 = SequenceContext.from_input_ids(
+                (cast(torch.LongTensor, torch.arange(10).view(1, 10).to(device)),), device=device
+            )
+            x0 = torch.randn(1, 10, hidden, device=device, dtype=dtype)
+            xe = x0.clone().requires_grad_(True)
+            xc = x0.clone().requires_grad_(True)
+            oe = _TinyMoELayer(eager_mlp)(xe, seq_ctx10)
+            oc = _TinyMoELayer(comp_mlp)(xc, seq_ctx10)
+            oe.float().square().mean().backward()
+            oc.float().square().mean().backward()
+            torch.testing.assert_close(oc, oe, atol=tol, rtol=tol)
+            assert xc.grad is not None and xe.grad is not None
+            torch.testing.assert_close(xc.grad, xe.grad, atol=tol, rtol=tol)
+            assert eager_mlp.gate.weight.grad is not None and comp_mlp.gate.weight.grad is not None
+            torch.testing.assert_close(comp_mlp.gate.weight.grad, eager_mlp.gate.weight.grad, atol=tol, rtol=tol)
+
+            # 重入 AC 跨变长序列 (6, 8)：首次前向 no_grad 与重算 enable_grad 下编译图均正常反传
+            for seq_len in (6, 8):
+                eager_mlp.zero_grad(set_to_none=True)
+                comp_mlp.zero_grad(set_to_none=True)
+                seq_ctx = SequenceContext.from_input_ids(
+                    (cast(torch.LongTensor, torch.arange(seq_len).view(1, seq_len).to(device)),), device=device
+                )
+                x_in = torch.randn(1, seq_len, hidden, device=device, dtype=dtype)
+                xe = x_in.clone().requires_grad_(True)
+                xc = x_in.clone().requires_grad_(True)
+                oe = eager_layer(xe, seq_ctx)
+                oc = comp_layer(xc, seq_ctx)
+                oe.float().square().mean().backward()
+                oc.float().square().mean().backward()
+                torch.testing.assert_close(oc, oe, atol=tol, rtol=tol)
+                assert xc.grad is not None and xe.grad is not None
+                torch.testing.assert_close(xc.grad, xe.grad, atol=tol, rtol=tol)
+                eager_params = dict(eager_mlp.named_parameters())
+                comp_params = dict(comp_mlp.named_parameters())
+                assert eager_params.keys() == comp_params.keys()
+                for name, pe in eager_params.items():
+                    pc = comp_params[name]
+                    assert pe.grad is not None and pc.grad is not None, name
+                    torch.testing.assert_close(pc.grad, pe.grad, atol=tol, rtol=tol)
+
+            assert not is_compiled_function(MoEFFN.route)
+            assert not is_compiled_function(MoEFFN._combine_epilogue)
+            assert not is_compiled_function(MoEFFN.shared_experts_forward)
+
+        # 4 路 (ep_mesh, expert_tp_mesh) mark_dynamic 矩阵（CPU eager 走真实 _run_tickets，仅在系统分布式边界补 mesh/distribute_tensor）
+        _apply_cpu_moe_shims(monkeypatch)
+
+        class _MeshStub:
+            def __init__(self, n: int) -> None:
+                self._n = n
+
+            def size(self) -> int:
+                return self._n
+
+            def get_local_rank(self) -> int:
+                return 0
+
+            def get_group(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            "xtuner.v1.module.grouped_linear.moe_group_linear.distribute_tensor",
+            lambda weight, *args, **kwargs: weight,
+        )
+        md_calls: list[tuple[tuple[int, ...], int]] = []
+
+        def _record_md(t: torch.Tensor, dim: int, **kwargs: Any) -> None:
+            md_calls.append((tuple(t.shape), dim))
+
+        monkeypatch.setattr(torch._dynamo, "mark_dynamic", _record_md)
+        seq_ctx6 = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6)),), device="cpu")
+        matrix_cases = [
+            (None, None, False),
+            (1, None, False),
+            (2, None, True),
+            (None, 2, True),
+        ]
+        for ep_size, etp_size, expected_ep_or_etp in matrix_cases:
+            for rwa in (True, False):
+                md_calls.clear()
+                ep_mesh = cast(DeviceMesh, _MeshStub(ep_size)) if ep_size is not None else None
+                etp_mesh = cast(DeviceMesh, _MeshStub(etp_size)) if etp_size is not None else None
+                m = MoEFFN(
+                    config=MoEFFNConfig(
+                        hidden_size=hidden,
+                        moe_intermediate_size=inter,
+                        n_routed_experts=4,
+                        num_experts_per_tok=2,
+                        router_weight_in_activation=rwa,
+                        router_config=noaux_cfg,
+                    ),
+                    layer_idx=0,
+                    ep_mesh=ep_mesh,
+                    expert_tp_mesh=etp_mesh,
+                ).to("cpu", dtype=torch.float32)
+                for b in m.buffers():
+                    b.zero_()
+                for p in m.parameters():
+                    nn.init.normal_(p, std=0.05)
+                assert m._is_ep_or_etp is expected_ep_or_etp
+
+                x = torch.randn(1, 6, hidden)
+                m(x, seq_ctx6)
+                if not expected_ep_or_etp:
+                    assert md_calls == []
+                elif rwa:
+                    # hidden_states 为 [6*topk, hidden]，permuted_weights 为 [6*topk]，两者 dim 0 均标动态
+                    assert sorted(md_calls) == [((12,), 0), ((12, hidden), 0)], md_calls
+                else:
+                    # permuted_weights 为 None 时只对 hidden_states 标动态 dim 0
+                    assert md_calls == [((12, hidden), 0)], md_calls
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/NCCL")
 class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
@@ -642,6 +959,7 @@ class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
         m = MoEFFN(config=cfg, ep_mesh=ep_mesh, expert_tp_mesh=etp_mesh, ep_tp_mesh=ep_tp_mesh).to(
             device="cuda", dtype=torch.bfloat16
         )
+        assert m._is_ep_or_etp is True
         torch.manual_seed(42)
         with torch.no_grad():
             for p in m.parameters():
