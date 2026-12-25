@@ -112,6 +112,7 @@ class TestGatedDeltaRuleLayout:
         beta = torch.rand(shape[:-1], device="cuda", dtype=torch.bfloat16)
         cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
         outputs = {}
+        upstream = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
         for value_first in (False, True):
             leaves = [t.detach().clone().requires_grad_() for t in (q, k, v, g, beta)]
             out = chunk_gated_delta_rule(
@@ -122,7 +123,7 @@ class TestGatedDeltaRuleLayout:
                 cu_seqlens=cu_seqlens,
                 transpose_state_layout=value_first,
             )[0]
-            grads = torch.autograd.grad(out, leaves, torch.randn_like(out))
+            grads = torch.autograd.grad(out, leaves, upstream)
             outputs[value_first] = (out.detach(), *grads)
 
         for key_first, value_first in zip(outputs[False], outputs[True]):
