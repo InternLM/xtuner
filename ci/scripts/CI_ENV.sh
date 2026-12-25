@@ -60,4 +60,5 @@ fi
 if [[ -n "${LAGENT:-}" ]]; then
     export PYTHONPATH=${LAGENT}:$PYTHONPATH
 fi
-export PYTHONPATH=${LM_DEPLOY}:$PYTHONPATH
+_CI_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+export PYTHONPATH="${LM_DEPLOY:+${LM_DEPLOY}:}${_CI_REPO_ROOT}/plugins${PYTHONPATH:+:$PYTHONPATH}"
