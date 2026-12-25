@@ -1,6 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 indexer scoring and hierarchical selection, against hand-
-written references."""
+written references.
+
+TestFusedIndexerScores
+    test_bf16_cutoff: Compare cancellation at the top-k boundary.
+    test_head_pair_order: Retain a small addend after cancellation across groups.
+    test_native_scores: Preserve the unmodified eager reduction.
+    test_fused_scores_match_automodel: Check a partial key tile on CUDA.
+"""
 
 import pytest
 import torch
@@ -252,3 +259,71 @@ def test_more_than_one_row_is_refused():
     )
     with pytest.raises(NotImplementedError, match="one row"):
         indexer(state=state, **inputs)
+
+
+class TestFusedIndexerScores:
+    """验证 BF16 索引器的求和顺序和可见性。"""
+
+    @pytest.mark.parametrize("heads", [8, 16, 32, 64])
+    def test_bf16_cutoff(self, heads: int) -> None:
+        # 第 0、4 头先做 FP32 加法，半个 ULP 舍入后再与第 2 头抵消，第二个键胜出。
+        queries = torch.eye(heads, 128, dtype=torch.bfloat16)[None, None]
+        keys = torch.zeros(1, 3, 128, dtype=torch.bfloat16)
+        keys[0, 0, [0, 2]] = 1
+        keys[0, 0, 4] = 2**-24
+        keys[0, 1, 0] = 2**-25
+        keys[0, 2, 0] = 2
+        weights = torch.ones(1, 1, heads, dtype=torch.bfloat16)
+        weights[..., 2] = -1
+        allowed = torch.tensor([[True, True, False]])
+
+        scores = indexer_scores(queries, keys, weights, allowed, match_fused_indexer=True)
+
+        assert scores.tolist() == [[[0.0, 2**-25, -torch.inf]]]
+        assert select_topk(scores, torch.arange(3), 1).item() == 1
+
+    def test_head_pair_order(self) -> None:
+        # 同一线程先累加第 0、8 头，抵消后再加第 1 头的小数，保留它对分数的贡献。
+        queries = torch.ones(1, 1, 32, 1, dtype=torch.bfloat16)
+        keys = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+        weights = torch.zeros(1, 1, 32, dtype=torch.bfloat16)
+        weights[..., 0], weights[..., 8], weights[..., 1] = 1, -1, 2**-24
+        scores = indexer_scores(queries, keys, weights, torch.tensor([[True]]), match_fused_indexer=True)
+        assert scores.item() == 2**-24
+
+    @pytest.mark.parametrize(
+        "heads, dtype, match", [(32, torch.bfloat16, False), (2, torch.bfloat16, True), (32, torch.float32, True)]
+    )
+    def test_native_scores(self, heads: int, dtype: torch.dtype, match: bool) -> None:
+        # 默认路径、微型模型和 FP32 仍按原始公式归约。
+        gen = torch.Generator().manual_seed(7)
+        queries = torch.randn(1, 3, heads, 16, generator=gen, dtype=dtype)
+        keys = torch.randn(1, 7, 16, generator=gen, dtype=dtype)
+        weights = torch.randn(1, 3, heads, generator=gen, dtype=dtype)
+        allowed = torch.ones(3, 7, dtype=torch.bool).tril()
+        expected = (torch.einsum("bshd,btd->bsht", queries, keys).relu() * weights.unsqueeze(-1)).sum(2)
+        scores = indexer_scores(queries, keys, weights, allowed, match_fused_indexer=match)
+        torch.testing.assert_close(scores, expected.masked_fill(~allowed, -torch.inf), atol=0, rtol=0)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_fused_scores_match_automodel(self) -> None:
+        # 非整块长度同时覆盖 GEMM 尾块、正负权重抵消和遮挡区域。
+        from xtuner._testing.deepseek_v41_automodel import (
+            automodel_deepseek_v41_available,
+            load_automodel_deepseek_v41,
+        )
+
+        if not torch.cuda.is_bf16_supported() or not automodel_deepseek_v41_available():
+            pytest.skip("requires CUDA BF16 and the NeMo AutoModel reference")
+        gen = torch.Generator(device="cuda").manual_seed(63)
+        queries = torch.randn(1, 327, 32, 128, device="cuda", generator=gen).bfloat16()
+        keys = torch.randn(1, 3021, 128, device="cuda", generator=gen).bfloat16()
+        weights = torch.randn(1, 327, 32, device="cuda", generator=gen).bfloat16()
+        allowed = torch.rand(327, 3021, device="cuda", generator=gen) > 0.1
+        reference = load_automodel_deepseek_v41().attention
+        expected = reference.indexer_scores(queries, keys, weights, allowed[None])
+
+        scores = indexer_scores(queries, keys, weights, allowed, match_fused_indexer=True)
+
+        torch.testing.assert_close(scores, expected, atol=0, rtol=0)
