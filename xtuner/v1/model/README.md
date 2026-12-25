@@ -17,6 +17,7 @@
 - **多模态大张量刻意留 CPU**（`data_proto/sequence_context.py:678-710`）：`SequenceContext.to(device)` 故意跳过 `pixel_values` 与 `pixel_values_videos`，由视觉 SP 切分后再按需 H2D；切勿放回 `.to()`，否则 VLM+SP 单步暴涨 4–5 GB 显存。
 - **单源元数据与尾部 padding**：`.to()` / `.copy()` / `.split()` / `.data` 须同步保留 `_shard_start`、`_shard_size`、`cu_seq_lens_q_cpu`（NPU 留 CPU）；SP 下 `num_padding` 只落在全局序列尾部的 rank，前部 rank 为 0，不可直接沿用全局值误掩有效 token。
 - **冻结 `mm_token_type_ids` 语义**：顶层 `mm_token_type_ids` 保留通用模态枚举（`0=TEXT, 1=IMAGE, 2=VIDEO, 3=AUDIO`），严禁单模型覆写整数语义导致冲突。
+- **顶层零单模型字段与 `extras` 生命周期**：严禁向 `SequenceContext` 新增 `token_types` / `raw_token_types` 等单模型顶层字段（如 DeepSeek 原生 `-1..3` 类型放 `extras` 私有 `ContextExtra`）。`SequenceContext.cat` 按各分段 `extras` 键并集合并：缺 key 时调用可选类方法 `extra_cls.fill_missing(ctx, ref_extra)` 补齐（无此钩子仍严格抛 `ValueError`，同 key 类型不同抛 `TypeError`）。可选类属性 `is_visual`（如 `DeepStackExtra.is_visual = True`，不进 `__slots__`）为 `True` 时，`TrainTeacherManager.construct_teacher_seq_ctx(..., is_composed=False)` 会剥离该视觉 extra 且不改动源 `seq_ctx.extras`（纯文本教师不再只清 `DeepStackExtra`，而是通用按 `is_visual` 过滤）。
 
 ## 3. 多模态 Compose 与视觉 SP
 
@@ -35,3 +36,11 @@
 - **`ChunkLoss` 梯度范围与 8 个 Loss 类一致性**：`loss/chunk_loss.py:48-52` 只对 `(hidden_states_chunk, head_weight)` 调 `autograd.grad`，额外可训练 logits 后处理参数会静默丢梯度；SFT/MTP/GRPO/OPD/LogProb 等 8 个 Loss 类各自调用 `F.linear`，新增 logits 变换须统一透传，且 `mode="liger"`（`loss/ce_loss.py:272-287`）不支持自定义变换须显式拦截。
 - **MoE `AuxLoss` 与 Domino 等价性**：`loss/aux_loss.py:203` 与 `loss/moe_loss.py:149` 的 `torch.stack` 假定每层专家数一致（异构专家需按 shape 分组）；Domino 多微批下须先合并非 pad token 池再算 `AuxLoss`，避免 `intra_layer_micro_batch` 改变数值。
 - **权重键与 RL 权重同步**：修改 `state_dict` 键名、`_model_hf_keys` 或 `LoadSpec` 后，须同时验证 HF round-trip 与 RL `WeightIterator`（HF bucket），并在 `__init__` 末尾调用 `_init_load_spec()`。
+
+## 6. `ModelConformanceSuite` 外部 Gold 门禁（`M1~M3` 与 `I6`）
+
+- **`M1` FP32 落盘保真**：`test_hf_save_load_byte_equal_roundtrip`（及 `test_rl_weight_iterator_hf_parity`）除字节级往返外，额外收集模型与各塔 `precision.param_names` 映射到 HF key，当 `save_dtype != fp32` 时断言这些 key 落盘仍为 `torch.float32` 且重载后按 `pa.dtype` 精确相等。注意 `pin_unit` 不保 FP32 落盘，须用 `fp32_param_names`。
+- **`M2` / `M3` 裁层 HF Twin 外部锚点**：`ModelConformanceSpec` 可声明 `build_reduced_hf_twin()`（返回 `(hf_twin_runner, xt_cropped_model, make_samples)`，`make_samples()` 每次返回 `>=2` 份数值一致、存储独立的新样本）与 `key_grad_probe_names`（同名 `str` 或 `(xt名, hf名)`），或直接给 `m2_check_fn` / `m3_check_fn`（如多卡 FSDP2/EP 用 hook）；两者均未配置时干净 `SkipTest`。
+  - `M2`（`test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd`）在 `XTUNER_HF_IMPL=true` 下用首条样本校验 `logits`、`loss` 与 `inputs_embeds`/`pixel_values` 输入梯度（默认 `m2_rtol=m2_atol=0` 逐位）。
+  - `M3`（`test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf`）在 `XTUNER_HF_IMPL=false` 下校验多监督 token 加权 `loss`（`m3_loss_rtol=3e-2`）、`logits` 相对 L2（`m3_logits_rel_l2_tol=5e-2`）与各探针参数还原梯度相对 L2（`m3_grad_rel_l2_tol=6e-2`）。两者均在 `try/finally` 中恢复原 `XTUNER_HF_IMPL`。
+- **`I6` DCP 钩子与零破坏约束**：`test_dcp_save_load_roundtrip` 默认 `supports_dcp_roundtrip=False` 跳过；开启须配 `dcp_check_fn`（否则 `AssertionError`）。既有 10 个 `test_*` 方法名与签名永久冻结不变。

@@ -52,7 +52,8 @@ Claude 输出触顶仅凭结构化事件判定，执行保留 `HARNESS_MAX_OUTPU
 
 - **FSDP / SP / 广播**：`SequenceContext` 严禁 `@dataclass`（防 FSDP2 `dataclasses.replace`）且须保留普通 `__dict__`（兼容 `sp_batch_broadcast.py` `vars()`）；`pixel_values*` 在 `.to()` 刻意留 CPU，新增自定义类型字段必须同步支持 `sp_batch_broadcast.py`；VLM 空图回退必须跑 `dummy_visual * 0.0` 防 FSDP 死锁。
 - **Offload / AC / Compile**：`_saved_tensors_offload_ctx` 只传稠密 0-based 单调 `block_idx`（严禁物理 `layer_idx`），且因原地 `storage().resize_(0)`，跨层张量仅允许在末消费者层 offload；`reuse_during_recompute` 必须留在 `fullgraph=True` 之外并传稳定 callable；`PostDispatchResult` 禁 optional-key `TypedDict`。
-- **精度 / FP8 / Dispatcher**：`PrecisionPolicy.pin_unit` 只保计算 FP32、落盘仍为 BF16（需 FP32 落盘走 `fp32_param_names`）；`TileWiseFloat8Linear` 要求 `in_features % 128 == 0` 且 3D `[1, seq, din]` BF16 输入；`AGRS` 现网对 `topk_weights` 用不可微 `all_to_all_single`（若做激活内加权必补可微反向）；`xtuner/v1/module/` 禁止反向 import `xtuner/v1/model/`。
+- **精度 / FP8 / Dispatcher**：`PrecisionPolicy.pin_unit` 只保计算 FP32、落盘仍为 BF16（需 FP32 落盘走 `fp32_param_names`）；`TileWiseFloat8Linear` 要求 `in_features % 128 == 0` 且 3D `[1, seq, din]` BF16 输入；`AGRS` 现网对 `topk_weights` 用不可微 `all_to_all_single`（若做激活内加权必补可微反向）；`xtuner/v1/module/` 与 `xtuner/v1/ops/` 模块顶层禁止反向 import `xtuner/v1/model/`。
+- **Stage 1 边界与外部 Gold 门禁**：`SequenceContext` 顶层禁加 `token_types`/`raw_token_types` 等单模型字段，私有负载走 `extras`（`ContextExtra` 可选 `fill_missing` / `is_visual` 钩子）；`xtuner/v1/ops/` 禁新增单模型命名文件。`ModelConformanceSuite` 在保留既有 10 个 `test_*` 方法签名不变前提下提供 `M1` FP32 落盘校验、`M2`/`M3` HF Twin 门禁与 `I6` DCP 钩子（契约见 `xtuner/_testing/model_conformance.py` 与两份 README）；Stage 1 边界回归见 `tests/model/test_stage1_architecture_boundaries.py`。
 
 ## 构建、文档与测试约定
 

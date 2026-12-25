@@ -2,9 +2,13 @@
 
 修改 `xtuner/v1/module/`（`attention/`、`dispatcher/`、`decoder_layer/`、`linear/`、`grouped_linear/`、`mtp/`、`head/`、`router/`）或 `xtuner/v1/float8/` 时，先核对以下边界与源码实坑（模型层 FSDP/SP/Offload 坑见 [model/README.md](../model/README.md)）。
 
-## 1. 模块边界（零反向依赖）
+## 1. 模块边界（零反向依赖与 L1/L2 算子归属）
 
-- `xtuner/v1/module/` 与 `xtuner/v1/ops/` **严禁反向 import `xtuner/v1/model/`**，也不得为单个模型往共享 `router/`、`ops/` 塞布尔开关或模型专用反量化逻辑（单模型特化通过子类或注入槽位留在 `xtuner/v1/model/<family>/`）。
+- `xtuner/v1/module/` 与 `xtuner/v1/ops/` **严禁在模块顶层反向 import `xtuner/v1/model/`**（AST 解析绝对与相对 import，忽略 `TYPE_CHECKING` 块；`rope.py` 等存量函数内懒导入仅限历史兼容，新代码不得新增任何反向依赖），也不得为单个模型往共享 `router/`、`ops/` 塞布尔开关或模型专用反量化逻辑（单模型特化通过子类或注入槽位留在 `xtuner/v1/model/<family>/`）。
+- **L1 `xtuner/v1/ops/` vs L2 / 模型私有算子归属**：
+  - L1 `xtuner/v1/ops/` 只放跨模型复用的共享算子族（如 `act_fn`、`moe` permute 等），**禁止新增单模型命名文件**（`deepseek_v41*`、`qwen*`、`glm*`、`gpt_oss*` 等）；仅 Stage 2 待下沉的存量 `flash_attn/flash_sink_varlen_attn_gpt_oss.py` 与 `sparse_mla/` 留显式遗留白名单（白名单内也禁新增 `deepseek`/`qwen`/`glm` 前缀文件）。
+  - 模型私有算子（如 V4.1 `weight_dequant`、Engram、CSA2 私有核）放在 `module/decoder_layer/<family>/`、`module/attention/<family>/` 专属子包（`module/` 内同样严禁反向 import `model/`），或新模型的 `model/<family>/ops/`；含 Triton 等可选加速依赖的参考实现（如 `reference.py`）**只允许在函数体内懒导入 `triton` / `reference_triton`**，保证 CPU/NPU 导入安全。
+  - 上述 Stage 1 边界由 `tests/model/test_stage1_architecture_boundaries.py` 机器门禁锁定；`ContextExtra` 私有负载遵循 `SequenceContext.extras` 的 `fill_missing` / `is_visual` 可选钩子契约（见 [model/README.md](../model/README.md) §2）。
 
 ## 2. EP Dispatcher 与 Expert TP（ETP）
 
