@@ -48,10 +48,9 @@ dataset replaces it with a fake sample and logs a warning. Paths are relative to
 A JSONL row with ``reasoning_effort="none"`` selects plain chat. Rows that also request thinking
 or supply reasoning content are rejected to keep that supervision from being silently discarded.
 
-The tiny launcher uses ``VL_MAX_PIXELS=auto``. With image budget support this caps each image at
-1048576 pixels including patch padding. With the original tokenizer, or when the variable is unset,
-the config uses the checkpoint's native sizing. ``VL_MIN_PIXELS`` sets the
-upscaling target. ``VL_MAX_IMAGE_TOKENS`` separately limits the image span in the language
+By default, the tiny launcher uses the checkpoint's native sizing (``max_image_tokens=1024``).
+``VL_MAX_PIXELS`` optionally limits the padded area per image. ``VL_MIN_PIXELS`` sets the
+upscaling target. ``VL_MAX_IMAGE_TOKENS`` overrides the image token limit in the language
 sequence, including two delimiters and one newline per row. Both ceilings take precedence
 over upscaling. Cache and runtime share the same resize plan. Changing either budget changes
 the tokenizer hash even when reusing a ``CACHE_TAG``.
@@ -187,8 +186,6 @@ if "literal_special_tokens" in DeepseekV41VLTokenizeFnConfig.model_fields:
 for field in ("min_pixels", "max_pixels", "max_image_tokens"):
     option = "VL_" + field.upper()
     value = os.environ.get(option)
-    if field == "max_pixels" and value == "auto":
-        value = "1048576" if field in DeepseekV41VLTokenizeFnConfig.model_fields else None
     if value is not None:
         if field not in DeepseekV41VLTokenizeFnConfig.model_fields:
             raise ValueError(f"{option} requires a DeepSeek-V4.1 tokenizer with image budget support")
