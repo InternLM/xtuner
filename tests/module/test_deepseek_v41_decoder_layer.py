@@ -291,6 +291,7 @@ class TestDeepseekV41DecoderLayerStructure:
             "csa2_state",
             "capture_dspark_feature",
             "detach_dspark_feature",
+            "router_layout",
         )
         assert DeepseekV41LayerExtra._fields == ("pre_mix", "csa2_state", "dspark_feature")
         assert LayerForwardOutput._fields == ("hidden_states", "router_results", "layer_extra")

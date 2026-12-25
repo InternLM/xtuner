@@ -63,11 +63,50 @@ class CSA2Compressor(nn.Module):
             torch.Tensor: Tensor of shape ``[batch, sequence // ratio, head_dim]`` in the input
             dtype.
         """
-        if self.ratio == 1:
-            return self.norm(linear_as_input(self.wkv, hidden_states))
         length = hidden_states.shape[1] // self.ratio * self.ratio
-        tokens = hidden_states[:, :length].float()
-        values = linear_as_input(self.wkv, tokens).unflatten(1, (-1, self.ratio))
-        scores = linear_as_input(self.wgate, tokens).unflatten(1, (-1, self.ratio))
-        pooled = (values * scores.softmax(dim=2)).sum(dim=2).to(hidden_states.dtype)
+        values, scores = self.project(hidden_states[:, :length])
+        return self.pool(values, scores, length=length, dtype=hidden_states.dtype)
+
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Project every token on its main-KV value and, above a ratio of one,
+        on its gate.
+
+        The projections are per token, so under sequence parallelism a rank runs them on its own
+        stretch of the row and the stretches are gathered before the pooling.
+
+        Args:
+            hidden_states (torch.Tensor): Tensor of shape ``[batch, sequence, hidden_size]``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor | None]: Values of shape ``[batch, sequence, head_dim]``
+            and gate scores of the same shape, or ``None`` with a ratio of one. Above a ratio of one
+            both are FP32, as the pooling is.
+        """
+        if self.ratio == 1:
+            return linear_as_input(self.wkv, hidden_states), None
+        tokens = hidden_states.float()
+        return linear_as_input(self.wkv, tokens), linear_as_input(self.wgate, tokens)
+
+    def pool(
+        self, values: torch.Tensor, scores: torch.Tensor | None, *, length: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Pool the projected tokens of a row into its complete compression
+        groups.
+
+        Args:
+            values (torch.Tensor): Per-token values of shape ``[batch, row_length, head_dim]``.
+            scores (torch.Tensor | None): Per-token gate scores of the same shape, or ``None``
+                with a ratio of one.
+            length (int): Number of tokens of the row that lie in complete groups.
+            dtype (torch.dtype): Dtype of the result.
+
+        Returns:
+            torch.Tensor: Tensor of shape ``[batch, length // ratio, head_dim]`` in ``dtype``.
+        """
+        values = values[:, :length]
+        if scores is None:
+            return self.norm(values)
+        values = values.unflatten(1, (-1, self.ratio))
+        scores = scores[:, :length].unflatten(1, (-1, self.ratio))
+        pooled = (values * scores.softmax(dim=2)).sum(dim=2).to(dtype)
         return self.norm(pooled)
