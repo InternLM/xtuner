@@ -5,6 +5,7 @@
   - test_modality_id_frozen_values_and_exports
   - test_extras_get_with_type_check_and_with_extra_immutability
   - test_deepstack_extra_lifecycle_and_split_fail_fast
+  - test_deepstack_extra_is_visual_without_slots_dict
   - test_legacy_deepstack_top_level_fields_preserved
 - TestSequenceContextLifecycle
   - test_to_keeps_media_on_cpu_and_moves_eager_and_extras
@@ -17,19 +18,29 @@
   - test_split_delegates_extras_and_deepstack_extra_rejects_sp_gt_one
   - test_split_handles_inputs_embeds_only_context
   - test_cat_and_from_list_merge_extras_via_classmethod
+  - test_cat_fills_partial_extras_via_fill_missing_hook
+  - test_cat_partial_extras_without_hook_or_mixed_types_still_raise
+- TestVisualExtraTeacherStripping
+  - test_pack_strips_visual_extras_only_for_plain_text_consumer
 """
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import Any, ClassVar, cast
 
+import numpy as np
 import pytest
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from xtuner.v1.data_proto import ContextExtra, DeepStackExtra, ModalityId, SequenceContext
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
+from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
 
 
 class _MarkerExtra:
@@ -58,6 +69,39 @@ class _MarkerExtra:
 
     @classmethod
     def cat(cls, extras: Sequence[_MarkerExtra], seq_ctxs: Sequence[SequenceContext]) -> _MarkerExtra:
+        return cls(tokens=torch.cat([e.tokens for e in extras], dim=-1))
+
+
+class _FillableExtra:
+    """实现可选 fill_missing 与 is_visual=True 的测试用 ContextExtra。"""
+
+    is_visual: ClassVar[bool] = True
+    __slots__ = ("tokens",)
+
+    def __init__(self, tokens: torch.Tensor) -> None:
+        self.tokens = tokens
+
+    def to(self, device: torch.device | str) -> _FillableExtra:
+        return type(self)(self.tokens.to(device))
+
+    def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> _FillableExtra:
+        return self
+
+    def to_broadcast_payload(self) -> dict[str, Any]:
+        return {"tokens": self.tokens}
+
+    @classmethod
+    def from_broadcast_payload(cls, payload: Mapping[str, Any]) -> _FillableExtra:
+        return cls(tokens=payload["tokens"])
+
+    @classmethod
+    def fill_missing(cls, seq_ctx: SequenceContext, reference: _FillableExtra) -> _FillableExtra:
+        assert seq_ctx.input_ids is not None
+        return cls(reference.tokens.new_full(seq_ctx.input_ids.shape, -1))
+
+    @classmethod
+    def cat(cls, extras: Sequence[_FillableExtra], seq_ctxs: Sequence[SequenceContext]) -> _FillableExtra:
+        assert len(extras) == len(seq_ctxs)
         return cls(tokens=torch.cat([e.tokens for e in extras], dim=-1))
 
 
@@ -170,6 +214,13 @@ class TestSequenceContextContract:
         assert ds.split_sp(one_mesh, pad_len=0) is ds  # type: ignore[arg-type]
         with pytest.raises(RuntimeError, match="post-SP"):
             ds.split_sp(_FakeMesh(2, 0), pad_len=1)  # type: ignore[arg-type]
+
+    def test_deepstack_extra_is_visual_without_slots_dict(self) -> None:
+        # 验证 DeepStackExtra.is_visual 为类属性 True，不进入 __slots__ 也不产生 __dict__
+        assert DeepStackExtra.is_visual is True
+        assert "is_visual" not in DeepStackExtra.__slots__
+        ds = DeepStackExtra((torch.ones(1, 4),), torch.ones(1, 2, dtype=torch.bool))
+        assert ds.is_visual is True and not hasattr(ds, "__dict__")
 
     def test_legacy_deepstack_top_level_fields_preserved(self) -> None:
         # 验证过渡期顶层 deepstack_visual_embeds / visual_pos_masks 构造、copy、data 兼容不丢字段
@@ -428,3 +479,123 @@ class TestSequenceContextLifecycle:
         ]
         with pytest.raises(TypeError, match="matching ContextExtra types"):
             SequenceContext.cat(same_key_diff_type)
+
+    def test_cat_fills_partial_extras_via_fill_missing_hook(self) -> None:
+        # 验证部分分段缺 extra 时按并集遍历并调用 fill_missing 补齐，即使首段缺该 key 也能定位参考 extra
+        c_missing_first = _make_ctx(seq_len=3, num_padding=0)
+        c_has = _make_ctx(seq_len=2, num_padding=0, extras={"f": _FillableExtra(torch.tensor([[10, 11]]))})
+        c_missing_last = _make_ctx(seq_len=4, num_padding=1)
+        c_has_2 = _make_ctx(seq_len=2, num_padding=0, extras={"f": _FillableExtra(torch.tensor([[20, 21]]))})
+
+        packed = SequenceContext.cat([c_missing_first, c_has, c_missing_last])
+        f = packed.get_extra("f", _FillableExtra)
+        assert f is not None
+        assert f.tokens.tolist() == [[-1, -1, -1, 10, 11, -1, -1, -1, -1]]
+        assert packed.input_ids is not None and packed.input_ids.shape == (1, 9)
+        assert packed.num_padding == 1
+
+        # 全部分段均持有 key 时不调用 fill_missing，直接 cat
+        packed_all = SequenceContext.cat([c_has, c_has_2])
+        f_all = packed_all.get_extra("f", _FillableExtra)
+        assert f_all is not None and f_all.tokens.tolist() == [[10, 11, 20, 21]]
+
+    def test_cat_partial_extras_without_hook_or_mixed_types_still_raise(self) -> None:
+        # 验证缺 fill_missing 钩子的 extra 在部分缺失时仍抛 ValueError；同 key 持有者类型不同仍抛 TypeError
+        c_marker = _make_ctx(seq_len=2, extras={"m": _MarkerExtra(torch.tensor([[1, 2]]))})
+        c_plain = _make_ctx(seq_len=3)
+        with pytest.raises(ValueError, match="matching extras keys"):
+            SequenceContext.cat([c_marker, c_plain])
+        with pytest.raises(ValueError, match="matching extras keys"):
+            SequenceContext.cat([c_plain, c_marker])
+
+        mixed_types_partial = [
+            _make_ctx(seq_len=2, extras={"k": _FillableExtra(torch.ones(1, 2))}),
+            _make_ctx(seq_len=3),
+            _make_ctx(
+                seq_len=2, extras={"k": DeepStackExtra((torch.ones(2, 4),), torch.ones(1, 2, dtype=torch.bool))}
+            ),
+        ]
+        with pytest.raises(TypeError, match="matching ContextExtra types"):
+            SequenceContext.cat(mixed_types_partial)
+
+
+class TestVisualExtraTeacherStripping:
+    """验证 TrainBatch.pack 按 ContextExtra.is_visual 剥离视觉 extra 且不污染源 sample。"""
+
+    def test_pack_strips_visual_extras_only_for_plain_text_consumer(self) -> None:
+        # 验证纯文本 consumer 剥离 DeepStackExtra 与 is_visual extra 并保留普通 extra；视觉 consumer 仅剥离 DeepStackExtra；源 sample.extras 不被原地修改
+        def _make_batch(mm_info: dict | None) -> TrainBatch:
+            state = RolloutState(
+                rollout_id=1,
+                group_id=1,
+                message=[],
+                prompt_ids=[10, 11, 12, 13],
+                response_ids=[20, 21, 22],
+                status=Status.COMPLETED,
+                mm_info=mm_info,
+            )
+            state.set_training_fields(
+                input_ids=[10, 11, 12, 13, 20, 21, 22],
+                labels=[-100, -100, -100, -100, 20, 21, 22],
+                logprobs=None,
+            )
+            batch = TrainBatch(
+                [state],
+                RankPlan(global_indices=(0,), steps=(((0,),),)),
+                {"rollout_idx": 0, "use_3d_position_ids": True, "pack_loss_keys": [], "has_routed_experts": False},
+                DistillationTrainerAdapter(None),
+                pack_max_length=6,
+                model_cfg=cast(Any, SimpleNamespace(n_routed_experts=0)),
+                teacher_loss_keys=[],
+                distillation_config=None,
+            )
+            sample_ctx = batch._samples[0].seq_ctx
+            sample_ctx.extras["deepstack"] = DeepStackExtra((torch.ones(1, 4),), torch.ones(1, 6, dtype=torch.bool))
+            sample_ctx.extras["fillable"] = _FillableExtra(torch.ones(1, 6, dtype=torch.long))
+            sample_ctx.extras["plain"] = _MarkerExtra(torch.tensor([[7]]))
+            return batch
+
+        pixels = torch.randn(4, 8)
+        vlm_batch = _make_batch(
+            {
+                "pixel_values": pixels,
+                "image_grid_thw": np.array([[1, 2, 2]]),
+                "mm_token_type_ids": np.array([[0, 1, 1, 0, 0, 0]]),
+                "num_img_tokens": [1],
+            }
+        )
+        vlm_student = vlm_batch._samples[0].seq_ctx
+        vlm_student_mm = vlm_student.mm_token_type_ids
+        vlm_original_keys = set(vlm_student.extras)
+        vl_ctx = vlm_batch.pack(
+            (0,),
+            PackSpec(need_visual=True, need_routed_experts=False, position_layout="mrope_3d", device="cpu"),
+        ).seq_ctx
+        assert set(vl_ctx.extras) == {"fillable", "plain"}
+        assert "deepstack" not in vl_ctx.extras
+        fillable = vl_ctx.get_extra("fillable", _FillableExtra)
+        assert fillable is not None and fillable.tokens.tolist() == [[1, 1, 1, 1, 1, 1]]
+        assert vl_ctx.pixel_values is not None and torch.equal(vl_ctx.pixel_values, pixels)
+        assert vl_ctx.mm_token_type_ids is not None and torch.equal(vl_ctx.mm_token_type_ids, vlm_student_mm)
+        assert vl_ctx.position_ids is not None and vl_ctx.position_ids.ndim == 3
+
+        # 视觉 pack 不改写源 student 的 extras 字典与视觉张量
+        assert set(vlm_student.extras) == vlm_original_keys
+        assert vlm_student.pixel_values is pixels
+        assert vlm_student.mm_token_type_ids is vlm_student_mm
+
+        text_batch = _make_batch(None)
+        text_student = text_batch._samples[0].seq_ctx
+        text_original_keys = set(text_student.extras)
+        text_student_position_ids = text_student.position_ids
+        plain_ctx = text_batch.pack(
+            (0,),
+            PackSpec(need_visual=False, need_routed_experts=False, device="cpu"),
+        ).seq_ctx
+        assert set(plain_ctx.extras) == {"plain"}
+        marker = plain_ctx.get_extra("plain", _MarkerExtra)
+        assert marker is not None and marker.tokens.tolist() == [[7]]
+        assert plain_ctx.pixel_values is None and plain_ctx.mm_token_type_ids is None
+        assert plain_ctx.position_ids is not None and plain_ctx.position_ids.ndim == 2
+        assert set(text_student.extras) == text_original_keys
+        assert text_student.position_ids is text_student_position_ids

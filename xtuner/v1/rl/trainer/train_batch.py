@@ -747,6 +747,8 @@ class TrainBatch:
         placement."""
         if spec.need_visual:
             resolve_mm_inputs(seq_ctx, sp_mesh=spec.sp_mesh)
+            if "deepstack" in seq_ctx.extras:
+                seq_ctx.extras = {k: v for k, v in seq_ctx.extras.items() if k != "deepstack"}
         else:
             visual_fields = [name for name in MM_PIXEL_FIELDS if getattr(seq_ctx, name, None) is not None]
             if visual_fields:
@@ -757,6 +759,10 @@ class TrainBatch:
             seq_ctx.video_grid_thw = None
             seq_ctx.mm_token_type_ids = None
             seq_ctx.num_img_tokens = None
+            if seq_ctx.extras:
+                seq_ctx.extras = {
+                    k: v for k, v in seq_ctx.extras.items() if k != "deepstack" and not getattr(v, "is_visual", False)
+                }
 
     def _attach_routed_experts_shard(
         self,
