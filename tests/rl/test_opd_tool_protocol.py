@@ -335,7 +335,7 @@ class TestToolEvidence:
         assert part.extra_fields["glm_tool_audit"]["errors"] == [(2, 5, "missing_required", "")]
         assert part.extra_fields["glm_tool_protocol_stats"]["audited_tokens"] == 4
         assert part.extra_fields["glm_tool_protocol_stats"]["masked_error_tokens"] == 3
-        assert part.labels == [-100] * 5 + [TEXT]
+        assert part.labels.tolist() == [-100] * 5 + [TEXT]
 
     def test_mask_truncated_turns_interaction(self):
         # 默认 mask_truncated_turns=True 屏蔽 length 轮且不导出其 ToolTurn；显式 False 时保留监督并导出 truncated=True 的 ToolTurn。
@@ -581,7 +581,7 @@ class TestCommonLayerToolMasking:
             apply_glm_tool_protocol(
                 part, tool_turns=trace["tool_turns"], tool_detector=GLMToolDetector(Tokenizer()), mask_errors=True
             )
-        assert part.labels == [-100, OPEN, AGENT, CLOSE]
+        assert part.labels.tolist() == [-100, OPEN, AGENT, CLOSE]
         assert "glm_tool_audit" not in part.extra_fields
         assert "glm_tool_protocol_stats" not in part.extra_fields
 
@@ -600,7 +600,7 @@ class TestCommonLayerToolMasking:
         )
         assert isinstance(parts, list)
         part = parts[0]
-        assert part.labels == [-100, -100, *response]
+        assert part.labels.tolist() == [-100, -100, *response]
         assert part.train_meta.supervised_tokens == 7
         assert part.extra_fields["glm_tool_protocol_stats"] == {
             "audited_tokens": 7,
@@ -635,7 +635,7 @@ class TestCommonLayerToolMasking:
             mask_glm_tool_errors=True,
         )
         assert isinstance(parts, list)
-        assert parts[0].labels == [-100, -100, -100, -100, OPEN, -100, CLOSE]
+        assert parts[0].labels.tolist() == [-100, -100, -100, -100, OPEN, -100, CLOSE]
         assert parts[0].extra_fields["glm_tool_protocol_stats"] == {
             "audited_tokens": 4,
             "student_error_tokens": 2,
@@ -661,7 +661,7 @@ class TestCommonLayerToolMasking:
         )
         assert isinstance(parts, list)
         part = parts[0]
-        assert part.labels == [-100, OPEN, SHELL, *([-100] * 11), CLOSE]
+        assert part.labels.tolist() == [-100, OPEN, SHELL, *([-100] * 11), CLOSE]
         assert part.train_meta.supervised_tokens == 3
         assert part.extra_fields["glm_tool_protocol_stats"]["error_tokens_by_reason"] == {
             "duplicate_conflicting_value": 11
@@ -687,7 +687,7 @@ class TestCommonLayerToolMasking:
         assert part.train_meta is not None
         assert part.train_meta.prompt_length == 2
         assert part.train_meta.supervised_tokens == 4
-        assert part.labels == [-100, -100, TEXT, -100, -100, -100, OPEN, FREE, CLOSE]
+        assert part.labels.tolist() == [-100, -100, TEXT, -100, -100, -100, OPEN, FREE, CLOSE]
         assert part.extra_fields["glm_tool_protocol_stats"] == {
             "audited_tokens": 7,
             "student_error_tokens": 3,
@@ -717,7 +717,7 @@ class TestCommonLayerToolMasking:
         # 叠加二次 apply_response_mask（模拟 token_stale_threshold）保留原有工具错误空洞且不改变 prompt_length。
         stale_keep = [True, True, True, True, False, True, True]
         part.apply_response_mask(stale_keep)
-        assert part.labels == [-100, -100, TEXT, -100, -100, -100, -100, FREE, CLOSE]
+        assert part.labels.tolist() == [-100, -100, TEXT, -100, -100, -100, -100, FREE, CLOSE]
         assert part.train_meta.prompt_length == 2
         assert part.train_meta.supervised_tokens == 3
         part.validate_training()
@@ -892,12 +892,16 @@ class TestLegacyLoopToolMasking:
         assert part.status == Status.COMPLETED, part.error_msg
         if mode in ("off", "eval"):
             assert loop.tool_detector is None
-            assert part.labels == (None if mode == "eval" else [-100, -100, *response])
+            assert (None if part.labels is None else part.labels.tolist()) == (
+                None if mode == "eval" else [-100, -100, *response]
+            )
             assert "glm_tool_audit" not in part.extra_fields
             assert "glm_tool_protocol_stats" not in part.extra_fields
             return
         masked = 11 if mode == "mask" else 0
-        assert part.labels == ([-100, -100, OPEN, SHELL, *([-100] * 11), CLOSE] if masked else [-100, -100, *response])
+        assert part.labels.tolist() == (
+            [-100, -100, OPEN, SHELL, *([-100] * 11), CLOSE] if masked else [-100, -100, *response]
+        )
         assert part.extra_fields["glm_tool_audit"]["turns"] == [(2, 16)]
         assert part.extra_fields["glm_tool_protocol_stats"] == {
             "audited_tokens": 14,
@@ -910,7 +914,7 @@ class TestLegacyLoopToolMasking:
         loop.canonicalize_train_fields([part])
         assert part.train_meta == meta
         if loop_name == "sandbox":
-            assert part.response_model_steps == [1] * len(response)
+            assert part.response_model_steps.tolist() == [1] * len(response)
         metrics = trainer_log_info([part])
         assert metrics["tool_protocol/student_error_tokens"] == 11
         assert metrics["tool_protocol/masked_error_tokens"] == masked
@@ -966,7 +970,7 @@ class TestLegacyLoopToolMasking:
                 return
             assert part.status == Status.COMPLETED, part.error_msg
             assert legacy_store.list_sessions() == ["2"]
-            assert part.labels == [-100] * 5 + [TEXT, FREE]
+            assert part.labels.tolist() == [-100] * 5 + [TEXT, FREE]
             assert part.train_meta.prompt_length == 2 and part.train_meta.supervised_tokens == 2
             metrics = trainer_log_info([part])
             assert metrics["tool_protocol/audited_tokens"] == 5
@@ -979,7 +983,7 @@ class TestLegacyLoopToolMasking:
                 payload = post.await_args.kwargs["json"]
                 assert payload["input_ids"] == [TEXT, TEXT, *bad, TEXT, FREE]
                 assert payload["logprob_start_len"] == 4
-                assert part.teacher_targets.tokens == [[TEXT, A], [FREE, B]]
+                assert part.teacher_targets.tokens.tolist() == [[TEXT, A], [FREE, B]]
 
     @pytest.mark.parametrize("loop_name", ["localhost", "sandbox"])
     @pytest.mark.parametrize("masked", [True, False])
@@ -1007,7 +1011,7 @@ class TestLegacyLoopToolMasking:
         ).build_local()
         group = asyncio.run(loop.generate_group(states))
         if minimum == 1:
-            assert [part.response_ids for part in group] == [[TEXT], [FREE]]
+            assert [part.response_ids.tolist() for part in group] == [[TEXT], [FREE]]
             assert "agent_artifacts" in group[0].extra_fields
             assert "agent_trace_selection" in group[0].extra_fields
             assert legacy_store.list_sessions() == ["2"]
@@ -1026,7 +1030,7 @@ class TestLegacyLoopToolMasking:
         (part,) = asyncio.run(loop.generate_sample(state))
         assert part.status == Status.COMPLETED, part.error_msg
         assert part.finish_reason == "timeout"
-        assert part.labels == [-100] * 5 + suffix
+        assert part.labels.tolist() == [-100] * 5 + suffix
         assert part.train_meta.supervised_tokens == len(suffix)
         assert part.extra_fields["glm_tool_protocol_stats"]["masked_error_tokens"] == 3
 
@@ -1199,7 +1203,7 @@ class TestDistillationToolProtocol:
         assert isinstance(parts, list) and len(parts) == 1
         part = parts[0]
         seq_len = len(response)
-        assert part.labels == [-100, -100, -100, -100, *response[3:]]
+        assert part.labels.tolist() == [-100, -100, -100, -100, *response[3:]]
 
         model = Qwen3Dense4BConfig()
         vocab = 17
@@ -1357,7 +1361,7 @@ class TestDistillationToolProtocol:
         part = parts[0]
         assert part.labels is not None
         shifted_labels = part.labels[1:]
-        assert shifted_labels == [-100, -100, -100, -100, TEXT, FREE]
+        assert shifted_labels.tolist() == [-100, -100, -100, -100, TEXT, FREE]
 
         client = RolloutTeacherClient.__new__(RolloutTeacherClient)
         client.name = "teacher"

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import NotRequired, Self, TypedDict
 
 # ====================================
@@ -21,6 +22,48 @@ else:
     RayObjectRef: TypeAlias = Any
 
 logger = get_logger()
+
+_INT32_ARRAY_FIELDS: frozenset[str] = frozenset(
+    {"prompt_ids", "tokens", "response_ids", "response_model_steps", "input_ids", "labels"}
+)
+_FLOAT32_ARRAY_FIELDS: frozenset[str] = frozenset({"logprobs"})
+
+
+def _empty_int32() -> np.ndarray:
+    return np.empty(0, dtype=np.int32)
+
+
+def _empty_float32() -> np.ndarray:
+    return np.empty(0, dtype=np.float32)
+
+
+def _seq_len(value: np.ndarray | Sequence[Any] | None) -> int:
+    return 0 if value is None else len(value)
+
+
+def _tensor_to_numpy(value: Any) -> np.ndarray | None:
+    if not (hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy")):
+        return None
+    tensor = value.detach().cpu()
+    # NumPy has no native bfloat16 dtype; promote losslessly to float32 before .numpy().
+    if str(getattr(tensor, "dtype", "")) == "torch.bfloat16":
+        tensor = tensor.float()
+    return tensor.numpy()
+
+
+def _as_1d_array(value: Any, dtype: Any, *, copy: bool = False) -> np.ndarray | None:
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray):
+        arr = value if value.ndim == 1 else value.reshape(-1)
+        if arr.dtype != dtype:
+            return np.asarray(arr, dtype=dtype)
+        return arr.copy() if copy else arr
+    tensor_arr = _tensor_to_numpy(value)
+    if tensor_arr is not None:
+        arr = np.asarray(tensor_arr.reshape(-1), dtype=dtype)
+        return arr.copy() if copy else arr
+    return np.asarray(value, dtype=dtype).reshape(-1)
 
 
 class SampleParams(BaseModel):
@@ -93,27 +136,81 @@ class RolloutToolCall(BaseModel):
 class TeacherTargets(BaseModel):
     """Sampled-token or top-k Teacher outputs for one rollout response."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
     kind: Literal["sampled", "topk"]
-    tokens: list[int] | list[list[int]]
-    logprobs: list[float] | list[list[float]]
+    tokens: np.ndarray
+    logprobs: np.ndarray
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_arrays(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        kind = data.get("kind")
+        raw_tokens = data.get("tokens")
+        raw_logprobs = data.get("logprobs")
+        if raw_tokens is None or raw_logprobs is None:
+            return data
+        if kind == "topk":
+            tensor_tokens = _tensor_to_numpy(raw_tokens)
+            if tensor_tokens is not None:
+                raw_tokens = tensor_tokens
+            if isinstance(raw_tokens, np.ndarray):
+                if raw_tokens.ndim != 2 or raw_tokens.shape[0] == 0 or raw_tokens.shape[1] == 0:
+                    raise ValueError("Top-k Teacher token rows must have one consistent positive width")
+                tokens_arr = raw_tokens if raw_tokens.dtype == np.int32 else np.asarray(raw_tokens, dtype=np.int32)
+            else:
+                token_rows = list(raw_tokens)
+                if not token_rows:
+                    raise ValueError("Top-k Teacher token rows must have one consistent positive width")
+                widths = {len(row) for row in token_rows}
+                if widths == {0} or len(widths) != 1:
+                    raise ValueError("Top-k Teacher token rows must have one consistent positive width")
+                tokens_arr = np.asarray(token_rows, dtype=np.int32)
+
+            tensor_logprobs = _tensor_to_numpy(raw_logprobs)
+            if tensor_logprobs is not None:
+                raw_logprobs = tensor_logprobs
+            if isinstance(raw_logprobs, np.ndarray):
+                if raw_logprobs.ndim != 2:
+                    raise ValueError("Top-k Teacher token and logprob rows must have equal widths")
+                if raw_logprobs.shape[0] != tokens_arr.shape[0]:
+                    raise ValueError("Top-k Teacher tokens and logprobs must have equal row counts")
+                if raw_logprobs.shape[1] != tokens_arr.shape[1]:
+                    raise ValueError("Top-k Teacher token and logprob rows must have equal widths")
+                logprobs_arr = (
+                    raw_logprobs if raw_logprobs.dtype == np.float32 else np.asarray(raw_logprobs, dtype=np.float32)
+                )
+            else:
+                logprob_rows = list(raw_logprobs)
+                if len(tokens_arr) != len(logprob_rows):
+                    raise ValueError("Top-k Teacher tokens and logprobs must have equal row counts")
+                expected_width = tokens_arr.shape[1]
+                if any(len(row) != expected_width for row in logprob_rows):
+                    raise ValueError("Top-k Teacher token and logprob rows must have equal widths")
+                logprobs_arr = np.asarray(logprob_rows, dtype=np.float32)
+            return {**data, "tokens": tokens_arr, "logprobs": logprobs_arr}
+
+        if kind == "sampled":
+            tokens_arr = _as_1d_array(raw_tokens, np.int32)
+            logprobs_arr = _as_1d_array(raw_logprobs, np.float32)
+            assert tokens_arr is not None and logprobs_arr is not None
+            return {**data, "tokens": tokens_arr, "logprobs": logprobs_arr}
+        return data
 
     @model_validator(mode="after")
     def _check_shapes(self) -> Self:
         if self.kind == "sampled":
-            if len(self.tokens) != len(self.logprobs):
+            if self.tokens.ndim != 1 or self.logprobs.ndim != 1 or len(self.tokens) != len(self.logprobs):
                 raise ValueError("Sampled-token Teacher tokens and logprobs must have equal lengths")
             return self
 
-        token_rows = cast(list[list[int]], self.tokens)
-        logprob_rows = cast(list[list[float]], self.logprobs)
-        if len(token_rows) != len(logprob_rows):
-            raise ValueError("Top-k Teacher tokens and logprobs must have equal row counts")
-        widths = {len(row) for row in token_rows}
-        if not widths or widths == {0} or len(widths) != 1:
+        if self.tokens.ndim != 2 or self.tokens.shape[0] == 0 or self.tokens.shape[1] == 0:
             raise ValueError("Top-k Teacher token rows must have one consistent positive width")
-        if any(len(token_row) != len(logprob_row) for token_row, logprob_row in zip(token_rows, logprob_rows)):
+        if self.logprobs.ndim != 2 or self.tokens.shape[0] != self.logprobs.shape[0]:
+            raise ValueError("Top-k Teacher tokens and logprobs must have equal row counts")
+        if self.tokens.shape[1] != self.logprobs.shape[1]:
             raise ValueError("Top-k Teacher token and logprob rows must have equal widths")
         return self
 
@@ -145,7 +242,7 @@ class RolloutState(BaseModel):
     group_id: int | None = None
     message: list[dict[str, Any]]  # dataset输出，需要在AgentLoop中转换成input_ids
     # 原始 prompt 的 token ids；agentic trace 样本为 trace 首个 prompt 段（会话初始 prompt）。
-    prompt_ids: list[int] | None = None
+    prompt_ids: np.ndarray | None = None
     num_tokens: int | None = None
     proxy_attn_flops: float | None = None
     data_source: dict[str, Any] | str | None = None
@@ -159,7 +256,7 @@ class RolloutState(BaseModel):
     # keeps the prompt_repeat_k copies of one prompt on one engine, where only
     # the first copy pays for the prefix prefill.
     group_affinity: bool = False
-    tokens: list[int] | None = None  # 每一次推理引擎的实际输入
+    tokens: np.ndarray | None = None  # 每一次推理引擎的实际输入
     tools: list | None = None
     tool_choice: str | dict[str, Any] | None = None
     sample_params: SampleParams = SampleParams()
@@ -168,8 +265,8 @@ class RolloutState(BaseModel):
     # 每一次推理引擎的实际输出, 在rollout worker中被覆盖写
     response: str | None = None
     tool_calls: list[RolloutToolCall] | None = None
-    response_ids: list[int] | None = None
-    logprobs: list[float] | None = None
+    response_ids: np.ndarray | None = None
+    logprobs: np.ndarray | None = None
     teacher_targets: TeacherTargets | None = None
     routed_experts: np.ndarray | RayObjectRef | list[RayObjectRef] | None = None
     # request-aware trace refs are shared with sibling segments; cleanup detaches instead of freeing them.
@@ -177,12 +274,12 @@ class RolloutState(BaseModel):
     finish_reason: str | None = None
     # response_model_steps：记录 response_ids 中每个 token 来自哪个 model_step，与 response_ids 长度相同。
     # 环境/工具等非模型生成位沿用所在 rollout cycle 的 model_step 占位（勿填 0，避免污染 min() 语义）。
-    response_model_steps: list[int] | None = None
+    response_model_steps: np.ndarray | None = None
     # 记录该样本过期程度，即最早生成 token 的模型版本与当前训练步数的差值，数值越大表示越过期。
     seq_staleness: int = 0
 
-    input_ids: list[int] | None = None
-    labels: list[int] | None = None
+    input_ids: np.ndarray | None = None
+    labels: np.ndarray | None = None
     # 训练字段的唯一摘要；只有 set_training_fields / apply_response_mask / reset_response 维护它。
     train_meta: TrainMeta | None = None
 
@@ -201,27 +298,53 @@ class RolloutState(BaseModel):
     position_ids: np.ndarray | None = None
     extra_fields: dict[str, Any] = {}
 
+    @field_validator(
+        "prompt_ids", "tokens", "response_ids", "response_model_steps", "input_ids", "labels", mode="before"
+    )
+    @classmethod
+    def _coerce_int32_array(cls, value: Any) -> np.ndarray | None:
+        return _as_1d_array(value, np.int32)
+
+    @field_validator("logprobs", mode="before")
+    @classmethod
+    def _coerce_float32_array(cls, value: Any) -> np.ndarray | None:
+        return _as_1d_array(value, np.float32)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _INT32_ARRAY_FIELDS:
+            value = _as_1d_array(value, np.int32)
+        elif name in _FLOAT32_ARRAY_FIELDS:
+            value = _as_1d_array(value, np.float32)
+        super().__setattr__(name, value)
+
     def model_post_init(self, __context: Any) -> None:
         if self.rollout_id is None:
             self.rollout_id = self.uid
         else:
             self.uid = self.rollout_id
 
-    def set_training_fields(self, *, input_ids: list[int], labels: list[int], logprobs: list[float] | None) -> None:
+    def set_training_fields(
+        self,
+        *,
+        input_ids: np.ndarray | Sequence[int],
+        labels: np.ndarray | Sequence[int],
+        logprobs: np.ndarray | Sequence[float] | None,
+    ) -> None:
         """Validate and publish the full, unshifted training fields.
 
         Args:
-            input_ids (list[int]): Full training sequence.
-            labels (list[int]): Per-position targets, aligned with ``input_ids``.
-            logprobs (list[float] | None): Full rollout logprobs, aligned with ``input_ids``.
+            input_ids (np.ndarray | Sequence[int]): Full training sequence.
+            labels (np.ndarray | Sequence[int]): Per-position targets, aligned with ``input_ids``.
+            logprobs (np.ndarray | Sequence[float] | None): Full rollout logprobs, aligned with ``input_ids``.
 
         Returns:
             None
         """
-        # 复制轻量 token lists，避免调用方随后修改别名污染已发布字段。
-        ids = list(input_ids)
-        target_labels = list(labels)
-        full_logprobs = list(logprobs) if logprobs is not None else None
+        # 复制轻量数组，避免调用方随后修改别名污染已发布字段。
+        ids = _as_1d_array(input_ids, np.int32, copy=True)
+        target_labels = _as_1d_array(labels, np.int32, copy=True)
+        full_logprobs = _as_1d_array(logprobs, np.float32, copy=True)
+        assert ids is not None and target_labels is not None
         meta = self._build_train_meta(input_ids=ids, labels=target_labels, logprobs=full_logprobs)
         # 验证成功后才赋值：训练字段、训练长度和摘要一起发布。
         self.input_ids = ids
@@ -230,29 +353,29 @@ class RolloutState(BaseModel):
         self.num_tokens = len(ids) - 1
         self.train_meta = meta
 
-    def apply_response_mask(self, effective_mask: list[bool]) -> None:
+    def apply_response_mask(self, effective_mask: np.ndarray | Sequence[bool]) -> None:
         """Bake one effective response mask into ``labels``.
 
         The mask aligns with ``response_ids``; positions that are not kept become ignore
         tokens. Length, prompt length and existing semantic holes are preserved.
 
         Args:
-            effective_mask (list[bool]): Per-response-token keep mask.
+            effective_mask (np.ndarray | Sequence[bool]): Per-response-token keep mask.
 
         Returns:
             None
         """
         if self.labels is None or self.train_meta is None:
             raise ValueError("Training fields must be published before applying a response mask")
-        if len(effective_mask) != len(self.response_ids or []):
+        if len(effective_mask) != _seq_len(self.response_ids):
             raise ValueError("Response mask must align with response_ids")
-        labels = list(self.labels)
-        start = len(labels) - len(effective_mask)
-        for index, keep in enumerate(effective_mask):
-            if not keep:
-                labels[start + index] = -100
+        labels = self.labels.copy()
+        mask = np.asarray(effective_mask, dtype=np.bool_)
+        start = len(labels) - len(mask)
+        if len(mask) > 0:
+            labels[start:][~mask] = -100
         self.labels = labels
-        self.train_meta = replace(self.train_meta, supervised_tokens=sum(label != -100 for label in labels[1:]))
+        self.train_meta = replace(self.train_meta, supervised_tokens=int(np.count_nonzero(labels[1:] != -100)))
         # 不重新推导 prompt_length：缺失显式 prompt 时，mask 后的非监督位计数会变大。
 
     def reset_response(self) -> None:
@@ -276,13 +399,13 @@ class RolloutState(BaseModel):
         self.routed_experts = None
         self.routed_experts_shared = False
         prompt_ids = self.prompt_ids
-        self.tokens = list(prompt_ids) if prompt_ids is not None else None
+        self.tokens = prompt_ids.copy() if prompt_ids is not None else None
         self.response = ""
-        self.response_ids = []
-        self.logprobs = []
+        self.response_ids = _empty_int32()
+        self.logprobs = _empty_float32()
         self.teacher_targets = None
         self.finish_reason = None
-        self.response_model_steps = []
+        self.response_model_steps = _empty_int32()
         self.reward = None
         self.error_msg = None
         # input_ids/labels 是上一轮 canonicalize 的产物，必须一并清掉，否则重生成后
@@ -311,18 +434,18 @@ class RolloutState(BaseModel):
         )
         if self.num_tokens != len(self.input_ids) - 1 or self.train_meta != expected:
             raise ValueError("Training fields and metadata are inconsistent")
-        if len(self.response_model_steps or []) != len(self.response_ids or []):
+        if _seq_len(self.response_model_steps) != _seq_len(self.response_ids):
             raise ValueError(
-                f"response_model_steps length={len(self.response_model_steps or [])}, "
-                f"expected response_ids={len(self.response_ids or [])}"
+                f"response_model_steps length={_seq_len(self.response_model_steps)}, "
+                f"expected response_ids={_seq_len(self.response_ids)}"
             )
 
     def _build_train_meta(
         self,
         *,
-        input_ids: list[int],
-        labels: list[int],
-        logprobs: list[float] | None,
+        input_ids: np.ndarray,
+        labels: np.ndarray,
+        logprobs: np.ndarray | None,
         prompt_length: int | None = None,
     ) -> TrainMeta:
         if len(input_ids) < 2:
@@ -331,15 +454,20 @@ class RolloutState(BaseModel):
             raise ValueError(f"labels length mismatch: {len(labels)} vs input_ids={len(input_ids)}")
         if logprobs is not None and len(logprobs) != len(input_ids):
             raise ValueError(f"logprobs length mismatch: {len(logprobs)} vs input_ids={len(input_ids)}")
-        response_length = len(self.response_ids or [])
+        response_length = _seq_len(self.response_ids)
         if response_length > len(labels):
             raise ValueError("Response suffix exceeds full labels")
-        kept = sum(label != -100 for label in labels[1:])
+        kept = int(np.count_nonzero(labels[1:] != -100))
         if prompt_length is None:
             # prompt_len 统计原始输入 prompt 长度（VLM 的 prompt 在 train_prompt_ids）；
             # prompt_ids 缺失时退回 shifted_labels 的非监督位计数。
-            prompt_ids = self.extra_fields.get("train_prompt_ids") or self.prompt_ids
-            prompt_length = len(prompt_ids) if prompt_ids else len(input_ids) - 1 - kept
+            train_prompt_ids = self.extra_fields.get("train_prompt_ids")
+            prompt_ids = (
+                train_prompt_ids if train_prompt_ids is not None and len(train_prompt_ids) > 0 else self.prompt_ids
+            )
+            prompt_length = (
+                len(prompt_ids) if prompt_ids is not None and len(prompt_ids) > 0 else len(input_ids) - 1 - kept
+            )
         if prompt_length < 0:
             raise ValueError("prompt_length must be nonnegative")
         position_ids = self.position_ids
@@ -512,12 +640,17 @@ def get_group_status(rollout_states: list[RolloutState]) -> Status:
 def update_sample_version(rollout_state: RolloutState, model_step: int) -> RolloutState:
     """Append token source model version for newly generated response
     tokens."""
-    response_len = len(rollout_state.response_ids or [])
-    response_model_steps = list(rollout_state.response_model_steps or [])
-    missing_response_steps = max(0, response_len - len(response_model_steps))
+    response_len = _seq_len(rollout_state.response_ids)
+    existing = rollout_state.response_model_steps
+    existing_len = _seq_len(existing)
+    missing_response_steps = max(0, response_len - existing_len)
     if missing_response_steps:
-        response_model_steps.extend([model_step] * missing_response_steps)
-    rollout_state.response_model_steps = response_model_steps
+        added = np.full(missing_response_steps, model_step, dtype=np.int32)
+        rollout_state.response_model_steps = (
+            added if existing is None or existing_len == 0 else np.concatenate([existing, added])
+        )
+    elif existing is None:
+        rollout_state.response_model_steps = _empty_int32()
     return rollout_state
 
 
@@ -525,9 +658,9 @@ def refresh_seq_staleness(group: list[RolloutState], current_train_step: int) ->
     for rollout_state in group:
         # response_model_steps 记录每个 response token 的模型版本；
         # 最早版本决定整条样本的滞后程度。
-        response_model_steps = rollout_state.response_model_steps or []
-        if response_model_steps:
-            rollout_state.seq_staleness = calculate_seq_staleness(min(response_model_steps), current_train_step)
+        response_model_steps = rollout_state.response_model_steps
+        if response_model_steps is not None and len(response_model_steps) > 0:
+            rollout_state.seq_staleness = calculate_seq_staleness(int(response_model_steps.min()), current_train_step)
         else:
             rollout_state.seq_staleness = 0
     return group
@@ -555,25 +688,20 @@ def _calculate_effective_response_mask(
         token_stale_threshold (int): Maximum token staleness, measured in trainer steps, allowed for training.
 
     Returns:
-        list[int]: The effective mask aligned with ``response_ids``.
+        list[bool]: The effective mask aligned with ``response_ids``.
     """
-    labels = cast(list[int], rollout_state.labels)
-    response_ids = cast(list[int], rollout_state.response_ids)
-    response_model_steps = cast(list[int], rollout_state.response_model_steps)
+    labels = cast(np.ndarray, rollout_state.labels)
+    response_ids = cast(np.ndarray, rollout_state.response_ids)
+    response_model_steps = cast(np.ndarray, rollout_state.response_model_steps)
 
     # response_ids 是 input_ids 去掉 prompt 前缀的连续后缀，offset 即 prompt 长度。
     offset = len(labels) - len(response_ids)
     # semantic_mask: labels 中非 -100 的监督位；token_staleness_mask: 逐 token 新鲜度
     # （语义洞位的 staleness 值无意义，乘上 semantic_mask 后自然归零）。
-    semantic_mask = [label != -100 for label in labels[offset:]]
-    token_staleness_mask = [
-        calculate_seq_staleness(response_model_step, current_train_step) < token_stale_threshold
-        for response_model_step in response_model_steps
-    ]
-    return [
-        semantic_mask_value and token_staleness_mask_value
-        for semantic_mask_value, token_staleness_mask_value in zip(semantic_mask, token_staleness_mask)
-    ]
+    semantic_mask = labels[offset:] != -100
+    n = min(len(semantic_mask), len(response_model_steps))
+    token_staleness_mask = (current_train_step - response_model_steps[:n] - 1) < token_stale_threshold
+    return (semantic_mask[:n] & token_staleness_mask).tolist()
 
 
 def calculate_group_effective_response_masks(
@@ -598,14 +726,19 @@ def calculate_group_effective_response_masks(
             steps, allowed for training. ``None`` disables token staleness.
 
     Returns:
-        list[list[int] | None]: Per-state effective masks.
+        list[list[bool] | None]: Per-state effective masks.
     """
     if token_stale_threshold is None:
         return [None] * len(group)
 
     masks: list[list[bool] | None] = []
     for item in group:
-        if item.labels is None or not item.response_ids or len(item.labels) < len(item.response_ids):
+        if (
+            item.labels is None
+            or item.response_ids is None
+            or len(item.response_ids) == 0
+            or len(item.labels) < len(item.response_ids)
+        ):
             masks.append(None)
             continue
         masks.append(
@@ -629,8 +762,8 @@ def validate_rollout_group(group: list[RolloutState], *, task_name: str) -> None
         context = f"task={task_name!r}, group_id={state.group_id}, rollout_id={state.rollout_id}"
         if state.status not in allowed:
             raise ValueError(f"{context}: invalid generated status {state.status}")
-        response_length = len(state.response_ids or [])
-        version_length = len(state.response_model_steps or [])
+        response_length = _seq_len(state.response_ids)
+        version_length = _seq_len(state.response_model_steps)
         if version_length > response_length:
             raise ValueError(
                 f"{context}: response_model_steps length={version_length}, expected at most response_ids={response_length}"

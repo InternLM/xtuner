@@ -22,6 +22,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import ray
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, discard_rollout_state
@@ -326,7 +327,7 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.replay_buffer.count(task_name, Status.COMPLETED), 0)
         self.assertEqual(await self.replay_buffer.count(task_name, Status.EXPIRED), 1)
         self.assertEqual(state.status, Status.EXPIRED)
-        self.assertEqual(state.response_ids, [])
+        self.assertEqual(state.response_ids.tolist(), [])
 
     async def test_sampler_with_replay_buffer(self):
         # 验证 sampler 优先复用 replay buffer 中可重试的 rollout group，耗尽后回退 dataloader。
@@ -388,7 +389,7 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         group = await ctx.generate_group([state])
         self.assertTrue(await ctx.put_generated_group(group))
         ctx.progress.add_produced.assert_called_once_with(task_name, samples=1, tokens=2)
-        self.assertEqual(group[0].response_model_steps, [0, 1, 1])
+        self.assertEqual(group[0].response_model_steps.tolist(), [0, 1, 1])
 
     async def test_generation_filters_only_completed_group(self):
         # 过滤由 AgentLoop generation 执行；Producer 只处理返回状态和数据所有权。
@@ -972,11 +973,11 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(completed), 1)
         self.assertEqual([state.status for state in completed[0]], [Status.COMPLETED, Status.COMPLETED])
         self.assertEqual(completed[0][0].response, "rerolled response")
-        self.assertEqual(completed[0][0].response_model_steps, [5])
+        self.assertEqual(completed[0][0].response_model_steps.tolist(), [5])
         self.assertEqual(completed[0][1].response, "fresh response")
-        self.assertEqual(completed[0][1].response_ids, [21])
-        self.assertEqual(completed[0][1].response_model_steps, [5])
-        self.assertEqual(completed[0][1].logprobs, [-0.2])
+        self.assertEqual(completed[0][1].response_ids.tolist(), [21])
+        self.assertEqual(completed[0][1].response_model_steps.tolist(), [5])
+        np.testing.assert_allclose(completed[0][1].logprobs, [-0.2], rtol=1e-6, atol=1e-6)
 
     async def test_async_produce_strategy_fails_fast_on_invalid_progress(self):
         # 验证 progress 缺少当前 task key 时 fail fast，避免静默用 0 掩盖调度状态损坏。
@@ -1051,7 +1052,7 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         )
         await strategy.produce_batch(ctx)
         completed = await self.replay_buffer.get(1, task_name, Status.COMPLETED)
-        self.assertEqual(completed[0][0].response_model_steps, [3, 3])
+        self.assertEqual(completed[0][0].response_model_steps.tolist(), [3, 3])
         self.assertEqual(completed[0][0].seq_staleness, 1)
 
     async def test_async_produce_strategy_preserves_partial_rollout_old_versions(self):
@@ -1092,7 +1093,7 @@ class TestProducer(unittest.IsolatedAsyncioTestCase):
         await strategy.produce_batch(ctx)
 
         completed = await self.replay_buffer.get(1, task_name, Status.COMPLETED)
-        self.assertEqual(completed[0][0].response_model_steps, [1, 3, 3])
+        self.assertEqual(completed[0][0].response_model_steps.tolist(), [1, 3, 3])
         self.assertEqual(completed[0][0].seq_staleness, 3)
 
     async def test_legacy_complete_group_tasks_deliver_once_and_pause_owns_them(self):

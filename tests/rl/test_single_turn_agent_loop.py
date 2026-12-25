@@ -126,10 +126,11 @@ class TestSingleTurnAgentLoop(unittest.IsolatedAsyncioTestCase):
 
         async def compute_logprobs(state):
             events.append("teacher")
+            response_ids = state.response_ids.tolist() if state.response_ids is not None else []
             state.teacher_targets = TeacherTargets(
                 kind="sampled",
-                tokens=list(state.response_ids or []),
-                logprobs=[-0.5] * len(state.response_ids or []),
+                tokens=response_ids,
+                logprobs=[-0.5] * len(response_ids),
             )
             return state
 
@@ -232,7 +233,7 @@ class TestSingleTurnAgentLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events.count("teacher"), 2)
         self.assertEqual(events[-1], "judge")
         self.assertTrue(all(state.teacher_targets is not None for state in result))
-        self.assertTrue(all(state.teacher_targets.logprobs == [-0.5] for state in result))
+        self.assertTrue(all(state.teacher_targets.logprobs.tolist() == [-0.5] for state in result))
         self.assertEqual(teacher.compute_logprobs.await_count, 2)
 
     async def test_valid_group_is_scored_after_batch_judge_and_filter(self):

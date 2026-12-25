@@ -106,9 +106,9 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         returned = loop.canonicalize_train_fields([state])
 
         self.assertIs(returned[0], state)
-        self.assertEqual(state.input_ids, [10, 11, 12, 20, 21, 22])
-        self.assertEqual(state.labels, [-100, -100, -100, 20, 21, 22])
-        self.assertEqual(state.logprobs, [0.0, 0.0, 0.0, 0.1, 0.2, 0.3])
+        self.assertEqual(state.input_ids.tolist(), [10, 11, 12, 20, 21, 22])
+        self.assertEqual(state.labels.tolist(), [-100, -100, -100, 20, 21, 22])
+        np.testing.assert_allclose(state.logprobs, [0.0, 0.0, 0.0, 0.1, 0.2, 0.3], rtol=1e-6, atol=1e-6)
         self.assertEqual(state.status, Status.COMPLETED)
 
     def test_tokenizer_fallback_when_response_ids_missing(self):
@@ -119,9 +119,9 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         loop.canonicalize_train_fields([state])
 
         loop.tokenizer.assert_called_once_with("ok", return_tensors="pt")
-        self.assertEqual(state.response_ids, [999, 998])
-        self.assertEqual(state.input_ids, [10, 11, 12, 999, 998])
-        self.assertEqual(state.labels, [-100, -100, -100, 999, 998])
+        self.assertEqual(state.response_ids.tolist(), [999, 998])
+        self.assertEqual(state.input_ids.tolist(), [10, 11, 12, 999, 998])
+        self.assertEqual(state.labels.tolist(), [-100, -100, -100, 999, 998])
 
     def test_flattens_tensor_response_ids(self):
         # rollout backend 可能返回 Tensor 形态的 response_ids，构造前需 flatten。
@@ -131,8 +131,8 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
 
         loop.canonicalize_train_fields([state])
 
-        self.assertEqual(state.response_ids, [20, 21, 22])
-        self.assertEqual(state.input_ids, [10, 11, 12, 20, 21, 22])
+        self.assertEqual(state.response_ids.tolist(), [20, 21, 22])
+        self.assertEqual(state.input_ids.tolist(), [10, 11, 12, 20, 21, 22])
 
     def test_vlm_uses_train_prompt_ids(self):
         # VLM 分支用 extra_fields["train_prompt_ids"] 作为训练 prompt 构造全序列。
@@ -141,8 +141,8 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
 
         loop.canonicalize_train_fields([state])
 
-        self.assertEqual(state.input_ids, [100, 101, 102, 103])
-        self.assertEqual(state.labels, [-100, -100, 102, 103])
+        self.assertEqual(state.input_ids.tolist(), [100, 101, 102, 103])
+        self.assertEqual(state.labels.tolist(), [-100, -100, 102, 103])
 
     def test_logprobs_stay_none_when_missing(self):
         loop = self._make_loop()
@@ -156,11 +156,11 @@ class TestAgentLoopCanonicalizeTrainFields(unittest.TestCase):
         # 已有 input_ids 的全序列样本（agentic loop 产出）满足约定，零改动。
         loop = self._make_loop()
         state = self._state(input_ids=[30, 31, 40], labels=[-100, -100, 40], logprobs=[0.0, -0.1, -0.2])
-        before = (list(state.input_ids), list(state.labels), list(state.logprobs))
+        before = (state.input_ids.tolist(), state.labels.tolist(), state.logprobs.tolist())
 
         loop.canonicalize_train_fields([state])
 
-        self.assertEqual((state.input_ids, state.labels, state.logprobs), before)
+        self.assertEqual((state.input_ids.tolist(), state.labels.tolist(), state.logprobs.tolist()), before)
         loop.tokenizer.assert_not_called()
 
     def test_existing_full_sequence_fields_are_validated(self):
@@ -686,7 +686,7 @@ class TestPrepareRolloutItems(unittest.TestCase):
                 current_train_step=5,
             )
 
-            self.assertEqual(state.labels, [-100, -100, -100, 21])
+            self.assertEqual(state.labels.tolist(), [-100, -100, -100, 21])
             self.assertEqual(state.train_meta.supervised_tokens, 1)
             self.assertEqual(state.extra_fields, {})
             state.validate_training()

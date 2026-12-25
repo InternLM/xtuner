@@ -182,10 +182,10 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                     current_train_step=5,
                 )
 
-                assert generated.response_model_steps == [3, 3]
+                assert generated.response_model_steps.tolist() == [3, 3]
                 assert generated.seq_staleness == 1
                 completed = await replay_buffer.get(1, "task", Status.COMPLETED)
-                assert completed[0][0].response_model_steps == [3, 3]
+                assert completed[0][0].response_model_steps.tolist() == [3, 3]
                 assert completed[0][0].seq_staleness == 1
 
     async def test_common_put_drops_expired_group_when_tail_batch_is_disabled(self):
@@ -268,12 +268,12 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                 reusable = expired[0][0]
                 assert reusable.status == Status.EXPIRED
                 assert reusable.seq_staleness == 3
-                assert reusable.prompt_ids == [101, 102]
-                assert reusable.tokens == [101, 102]
+                assert reusable.prompt_ids.tolist() == [101, 102]
+                assert reusable.tokens.tolist() == [101, 102]
                 assert reusable.response == ""
-                assert reusable.response_ids == []
-                assert reusable.response_model_steps == []
-                assert reusable.logprobs == []
+                assert reusable.response_ids.tolist() == []
+                assert reusable.response_model_steps.tolist() == []
+                assert reusable.logprobs.tolist() == []
                 assert reusable.reward is None
                 assert reusable.error_msg is None
                 assert reusable.routed_experts is None
@@ -311,8 +311,8 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                     expected_status = Status.EXPIRED if should_expire else Status.ABORTED
                     group = (await buffer.get(1, "task", expected_status))[0]
                     self.assertEqual(group[0].status, expected_status)
-                    self.assertEqual(group[0].response_ids, [] if should_expire else response_ids)
-                    self.assertEqual(group[0].response_model_steps, [] if should_expire else steps)
+                    self.assertEqual(group[0].response_ids.tolist(), [] if should_expire else response_ids)
+                    self.assertEqual(group[0].response_model_steps.tolist(), [] if should_expire else steps)
                     self.assertIsNone(group[0].labels)
 
     async def test_common_put_token_expiry_preserves_fresh_group_members(self):
@@ -351,11 +351,11 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                 group = (await replay_buffer.get(1, "task", Status.EXPIRED))[0]
                 self.assertEqual([item.status for item in group], [Status.EXPIRED, Status.COMPLETED])
                 self.assertEqual(group[0].response, "")
-                self.assertEqual(group[0].response_ids, [])
+                self.assertEqual(group[0].response_ids.tolist(), [])
                 self.assertIsNone(group[0].reward)
                 self.assertEqual(group[1].response, "fresh response")
-                self.assertEqual(group[1].response_ids, [21, 22])
-                self.assertEqual(group[1].response_model_steps, [4, 4])
+                self.assertEqual(group[1].response_ids.tolist(), [21, 22])
+                self.assertEqual(group[1].response_model_steps.tolist(), [4, 4])
                 self.assertEqual(group[1].reward, {"score": 0.9})
 
     async def test_common_put_token_expiry_applies_to_agentic_group(self):
@@ -393,8 +393,8 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([item.status for item in group], [Status.EXPIRED, Status.COMPLETED])
                 self.assertEqual(group[0].response, "")
                 self.assertEqual(group[1].response, "fresh agentic response")
-                self.assertEqual(group[1].input_ids, [3, 4])
-                self.assertEqual(group[1].labels, [-100, 4])
+                self.assertEqual(group[1].input_ids.tolist(), [3, 4])
+                self.assertEqual(group[1].labels.tolist(), [-100, 4])
 
     async def test_common_put_seq_expiry_preserves_fresh_group_members(self):
         # seq expiry 路由整组到 EXPIRED pool，但只标记和清理实际过期的 state。
@@ -468,8 +468,8 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await replay_buffer.count("task", Status.EXPIRED), 1)
                 group = (await replay_buffer.get(1, "task", Status.EXPIRED))[0]
                 self.assertEqual([item.status for item in group], [Status.EXPIRED, Status.COMPLETED])
-                self.assertEqual(group[0].response_ids, [])
-                self.assertEqual(group[1].response_ids, [12])
+                self.assertEqual(group[0].response_ids.tolist(), [])
+                self.assertEqual(group[1].response_ids.tolist(), [12])
                 self.assertEqual(group[1].reward, {"score": 0.9})
 
     async def test_common_refresh_staleness_drops_only_non_retryable_expired_groups(self):
@@ -512,7 +512,7 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
                 assert non_retryable_stale.prompt_ids is None
                 assert non_retryable_stale.mm_info is None
                 assert retryable_stale.status == Status.EXPIRED
-                assert retryable_stale.prompt_ids == [2, 1002]
+                assert retryable_stale.prompt_ids.tolist() == [2, 1002]
                 assert retryable_stale.mm_info is not None
                 assert await replay_buffer.count("non_retryable_task", Status.COMPLETED) == 0
                 assert await replay_buffer.count("non_retryable_task", Status.EXPIRED) == 0
@@ -681,9 +681,9 @@ class TestReplayBuffer(unittest.IsolatedAsyncioTestCase):
         def state_signature(state: RolloutState) -> tuple:
             return (
                 state.rollout_id,
-                tuple(state.prompt_ids or []),
-                tuple(state.response_ids or []),
-                tuple(state.response_model_steps or []),
+                tuple(state.prompt_ids.tolist()) if state.prompt_ids is not None else (),
+                tuple(state.response_ids.tolist()) if state.response_ids is not None else (),
+                tuple(state.response_model_steps.tolist()) if state.response_model_steps is not None else (),
                 state.seq_staleness,
                 state.status,
             )

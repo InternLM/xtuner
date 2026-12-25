@@ -587,8 +587,8 @@ class AgentInSandboxLoop(AgentLoop):
             # segment and the contiguous suffix after it (tool-result tokens included), so
             # input_ids == prompt_ids + response_ids holds. Dataset-side prompt_ids is not used
             # because agent requests render with system/tools.
-            segment_state.prompt_ids = list(data["prompt_ids"])
-            segment_state.response_ids = list(data["response_ids"])
+            segment_state.prompt_ids = data["prompt_ids"]
+            segment_state.response_ids = data["response_ids"]
             if self.require_turn_provenance:
                 # The trace owns the real prompt and a complete suffix version per token, including tool/history
                 # positions the model did not generate in this window.
@@ -604,8 +604,8 @@ class AgentInSandboxLoop(AgentLoop):
             segment_state.routed_experts = data["routed_experts"]
             segment_state.routed_experts_shared = data.get("routed_experts_shared", False)
             self.apply_trace_glm_tool_protocol(segment_state, data["tool_turns"] if self.tool_detector else [])
-            if segment_state.response_ids:
-                segment_state.response = self.tokenizer.decode(segment_state.response_ids)
+            if segment_state.response_ids is not None and len(segment_state.response_ids) > 0:
+                segment_state.response = self.tokenizer.decode(segment_state.response_ids.tolist())
             else:
                 segment_state.response = _response_text(response_message)
             rollout_states.append(segment_state)
@@ -642,14 +642,16 @@ class AgentInSandboxLoop(AgentLoop):
         rollout_state.labels = labels
         # 与正常路径一致：prompt_ids/response_ids 都取自 trace（会话初始 prompt 段 + 其后的
         # 连续后缀），恢复 input_ids == prompt_ids + response_ids，不依赖 dataset 侧渲染。
-        rollout_state.prompt_ids = list(data["prompt_ids"])
-        rollout_state.response_ids = list(data["response_ids"])
+        rollout_state.prompt_ids = data["prompt_ids"]
+        rollout_state.response_ids = data["response_ids"]
         rollout_state.logprobs = data["logprobs"]
         rollout_state.routed_experts = data["routed_experts"]
         rollout_state.routed_experts_shared = data.get("routed_experts_shared", False)
         self.apply_trace_glm_tool_protocol(rollout_state, data["tool_turns"] if self.tool_detector else [])
         rollout_state.response = (
-            self.tokenizer.decode(rollout_state.response_ids) if rollout_state.response_ids else ""
+            self.tokenizer.decode(rollout_state.response_ids.tolist())
+            if rollout_state.response_ids is not None and len(rollout_state.response_ids) > 0
+            else ""
         )
         rollout_state.extra_fields["agent_session_id"] = rollout_state.session_id
         # Trace-side count is source-of-truth: it only counts the turns actually

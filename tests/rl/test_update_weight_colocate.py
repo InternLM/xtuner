@@ -240,12 +240,15 @@ class TestUpdateWeightColocate(unittest.TestCase):
     ) -> None:
         self.assertEqual(actual.status, Status.COMPLETED, actual.error_msg)
         self.assertEqual(actual.response, expected.response)
-        self.assertEqual(actual.response_ids, expected.response_ids)
+        self.assertEqual(
+            actual.response_ids.tolist() if actual.response_ids is not None else None,
+            expected.response_ids.tolist() if expected.response_ids is not None else None,
+        )
         self.assertIsNotNone(expected.logprobs)
         self.assertIsNotNone(actual.logprobs)
         self.assertGreater(len(expected.logprobs), 0)
         self.assertEqual(len(actual.logprobs), len(expected.logprobs))
-        self.assertEqual(len(actual.logprobs), len(actual.response_ids or []))
+        self.assertEqual(len(actual.logprobs), len(actual.response_ids) if actual.response_ids is not None else 0)
         np.testing.assert_allclose(
             actual.logprobs,
             expected.logprobs,

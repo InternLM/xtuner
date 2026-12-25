@@ -63,14 +63,14 @@ class TestTrainFields(unittest.TestCase):
         state = canonical_state()
         state.response_model_steps = [0]
         self.assertIsNone(self.admit([state]))
-        self.assertEqual(state.response_model_steps, [0])
+        self.assertEqual(state.response_model_steps.tolist(), [0])
 
     def test_training_validation_does_not_infer_missing_historical_versions(self):
         state = canonical_state()
         state.response_model_steps = [0]
         with self.assertRaisesRegex(ValueError, "response_model_steps length"):
             validate_train_group([state], task_name="math")
-        self.assertEqual(state.response_model_steps, [0])
+        self.assertEqual(state.response_model_steps.tolist(), [0])
 
     def test_eval_and_partial_results_need_no_train_payload(self):
         for status in (Status.COMPLETED, Status.ABORTED, Status.EXPIRED):
@@ -122,7 +122,7 @@ class TestTrainFields(unittest.TestCase):
         state.response_model_steps = [1] * 5
         with self.assertRaisesRegex(ValueError, "response_model_steps length=5.*response_ids=4"):
             self.admit([state])
-        self.assertEqual(state.response_model_steps, [1] * 5)
+        self.assertEqual(state.response_model_steps.tolist(), [1] * 5)
 
 
 class TestTrainBatchContract(unittest.IsolatedAsyncioTestCase):
@@ -158,7 +158,7 @@ class TestTrainBatchContract(unittest.IsolatedAsyncioTestCase):
             await buffer.put([state], "math")
             result = await self.take(buffer, 1)
             state = result.rollout_states[0][0]
-            self.assertEqual(state.labels, [-100, -100, -100, -100, 22, 23])
+            self.assertEqual(state.labels.tolist(), [-100, -100, -100, -100, 22, 23])
             assert state.train_meta is not None and old_meta is not None
             self.assertEqual(state.train_meta.supervised_tokens, 2)
             self.assertEqual(state.num_tokens, old_length)
@@ -198,7 +198,7 @@ class TestTrainBatchContract(unittest.IsolatedAsyncioTestCase):
         trainer = SimpleNamespace(logger=MagicMock())
         batch = [[state]]
         await BaseRLTrainer._prepare_train_batch(trainer, batch, 2)
-        self.assertEqual(state.labels, [-100, -100, -100, -100, 22, 23])
+        self.assertEqual(state.labels.tolist(), [-100, -100, -100, -100, 22, 23])
         assert state.train_meta is not None
         self.assertEqual(state.train_meta.supervised_tokens, 2)
 
@@ -243,9 +243,9 @@ class TestTrainBatchContract(unittest.IsolatedAsyncioTestCase):
         state = canonical_state()
         state.response_model_steps = [0]
         await buffer.put([state], "math", model_step=2, current_train_step=2)
-        self.assertEqual(state.response_model_steps, [0, 2, 2, 2])
+        self.assertEqual(state.response_model_steps.tolist(), [0, 2, 2, 2])
         result = await self.take(buffer, None)
-        self.assertEqual(result.rollout_states[0][0].response_model_steps, [0, 2, 2, 2])
+        self.assertEqual(result.rollout_states[0][0].response_model_steps.tolist(), [0, 2, 2, 2])
 
     async def test_bad_versions_are_discarded_at_training_boundary(self):
         buffer = SyncReplayBufferConfig().build()

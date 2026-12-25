@@ -227,7 +227,9 @@ class vLLMWorker(RolloutWorker):
         # vLLM-Ascend (USE_TOKEN_IN=1) accepts explicit input_ids; partial-rollout
         # replay passes the request prefix via rollout_state.tokens.
         if rollout_state.tokens is not None:
-            payload["input_ids"] = rollout_state.tokens
+            payload["input_ids"] = (
+                rollout_state.tokens.tolist() if isinstance(rollout_state.tokens, np.ndarray) else rollout_state.tokens
+            )
         elif "train_prompt_ids" in rollout_state.extra_fields:
             payload["input_ids"] = rollout_state.extra_fields["train_prompt_ids"]
 

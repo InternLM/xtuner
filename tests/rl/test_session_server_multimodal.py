@@ -3614,8 +3614,8 @@ class TestTrialAgentLoopMultimodal:
                 )
                 [part] = await loop.generate_sample(state)
                 assert part.status == Status.COMPLETED
-                assert part.prompt_ids == prompt_ids
-                assert part.input_ids == [*prompt_ids, 8]
+                assert part.prompt_ids.tolist() == prompt_ids
+                assert part.input_ids.tolist() == [*prompt_ids, 8]
                 assert "image_processor_kwargs" not in part.extra_fields
                 assert part.extra_fields["image_data"] == [image_uri()]
                 assert isinstance(part.mm_info["pixel_values"], ray.ObjectRef)
@@ -3905,10 +3905,10 @@ class TestTrialAgentLoopMultimodal:
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client._client:
                 await client.compute_logprobs(state)
             assert state.status == Status.COMPLETED, state.error_msg
-            assert state.input_ids == trace_item["input_ids"]
-            assert state.labels == trace_item["labels"]
+            assert state.input_ids.tolist() == trace_item["input_ids"]
+            assert state.labels.tolist() == trace_item["labels"]
             assert state.teacher_targets is not None
-            assert state.teacher_targets.tokens == expected_targets
+            assert state.teacher_targets.tokens.tolist() == expected_targets
             assert len(state.teacher_targets.logprobs) == len(trace_item["input_ids"]) - expected_scoring_start
 
         async def run_all():

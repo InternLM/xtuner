@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast, overload
 
+import numpy as np
 import ray
 import torch
 from pydantic import BaseModel, ConfigDict
@@ -62,7 +63,7 @@ def apply_glm_tool_protocol(
 ) -> None:
     if part.input_ids is None or part.labels is None or part.response_ids is None or part.train_meta is None:
         raise ValueError("GLM tool auditing requires training fields and response_ids")
-    audit = tool_detector.inspect(part.input_ids, tool_turns)
+    audit = tool_detector.inspect(part.input_ids.tolist(), tool_turns)
     if audit.length != len(part.labels):
         raise ValueError("GLM tool audit length does not match training labels")
     labels = part.labels
@@ -387,25 +388,32 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
                 if state.input_ids is None:
                     if not state.response:
                         raise ValueError("response must be non-empty")
-                    prompt_ids = state.extra_fields.get("train_prompt_ids", state.prompt_ids)
-                    assert prompt_ids is not None and len(prompt_ids) > 0, (
+                    prompt_ids_raw = state.extra_fields.get("train_prompt_ids")
+                    if prompt_ids_raw is None:
+                        prompt_ids_raw = state.prompt_ids
+                    assert prompt_ids_raw is not None and len(prompt_ids_raw) > 0, (
                         f"Prompt ids cannot be None or empty in data: {state}"
                     )
-                    response_ids: list[int]
+                    prompt_ids = np.asarray(prompt_ids_raw, dtype=np.int32).reshape(-1)
                     if state.response_ids is not None:
                         resp_ids_raw = state.response_ids
                         if isinstance(resp_ids_raw, torch.Tensor):
-                            response_ids = resp_ids_raw.flatten().tolist()
+                            response_ids = resp_ids_raw.detach().cpu().numpy().reshape(-1).astype(np.int32, copy=False)
                         else:
-                            response_ids = cast(list[int], resp_ids_raw)
+                            response_ids = np.asarray(resp_ids_raw, dtype=np.int32).reshape(-1)
                     else:
                         assert state.response is not None, "response item cannot be None"
                         response_ids = (
-                            self.tokenizer(state.response, return_tensors="pt")["input_ids"].flatten().tolist()
+                            self.tokenizer(state.response, return_tensors="pt")["input_ids"]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                            .reshape(-1)
+                            .astype(np.int32, copy=False)
                         )
-                    if not response_ids:
+                    if len(response_ids) == 0:
                         raise ValueError("response_ids must be non-empty")
-                    # 归一化写回：Tensor 展平为 list、tokenizer 兜底结果也落到 response_ids，后续消费者零分支。
+                    # 归一化写回：Tensor / tokenizer 兜底结果统一落为 1D int32 ndarray，后续消费者零分支。
                     state.response_ids = response_ids
 
                     if state.logprobs is not None:
@@ -413,11 +421,11 @@ class BaseAgentLoop(ABC, Generic[SampleT]):
                             f"{len(state.logprobs)} vs {len(response_ids)}, data: {state}"
                         )
                         # 只有 response 部分有 logprobs, 前面补 0 对齐全序列
-                        state.logprobs = [0.0] * len(prompt_ids) + list(state.logprobs)
+                        state.logprobs = np.concatenate([np.zeros(len(prompt_ids), dtype=np.float32), state.logprobs])
 
                     # 返回的 routed_experts 不包括 eos 的值，实际上也不需要，训练输入会去掉最后一位
-                    state.input_ids = list(prompt_ids) + response_ids
-                    state.labels = [-100] * len(prompt_ids) + list(response_ids)
+                    state.input_ids = np.concatenate([prompt_ids, response_ids])
+                    state.labels = np.concatenate([np.full(len(prompt_ids), -100, dtype=np.int32), response_ids])
                 # 训练字段与摘要只通过 state 入口发布；已组装的全序列样本也在这里校验并生成 TrainMeta。
                 if state.input_ids is None or state.labels is None:
                     raise ValueError("Training input_ids and labels must be full and aligned")

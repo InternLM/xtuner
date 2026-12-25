@@ -524,7 +524,12 @@ class TrainingController:
         )
         return TokenStats.merge(
             [
-                TokenStats.from_masked(advantage, torch.tensor(state.labels or [])[1:].ne(-100))
+                TokenStats.from_masked(
+                    advantage,
+                    torch.as_tensor(state.labels[1:], dtype=torch.int64).ne(-100)
+                    if state.labels is not None
+                    else torch.empty(0, dtype=torch.bool),
+                )
                 for state, advantage in zip(prepared["rollout_items"], advantages)
             ]
         )

@@ -176,7 +176,9 @@ class BaseProduceContext:
         for item in rollout_state:
             item.extra_fields["producer_future_step"] = self.train_step
 
-        inherited_tokens = sum(len(item.response_ids or []) for item in rollout_state)
+        inherited_tokens = sum(
+            len(item.response_ids) if item.response_ids is not None else 0 for item in rollout_state
+        )
         start = time.perf_counter()
         if isinstance(self.agent_loop, ray.actor.ActorHandle):
             # Keep the original ObjectRef so cancellation reaches the remote Agent, not only the local waiter.
@@ -195,7 +197,11 @@ class BaseProduceContext:
             )
         elapsed = time.perf_counter() - start
         if isinstance(result, list):
-            new_tokens = max(0, sum(len(item.response_ids or []) for item in result) - inherited_tokens)
+            new_tokens = max(
+                0,
+                sum(len(item.response_ids) if item.response_ids is not None else 0 for item in result)
+                - inherited_tokens,
+            )
             for index, item in enumerate(result):
                 item.extra_fields[GROUP_GENERATE_TIME_KEY] = elapsed
                 # Provenance already versions every new token, so version-array length cannot count generation.
@@ -236,7 +242,12 @@ class BaseProduceContext:
             raise ValueError(f"empty rollout group for task {self.task_name}")
         produced_tokens = sum(
             item.extra_fields.get(
-                "new_response_tokens", max(0, len(item.response_ids or []) - len(item.response_model_steps or []))
+                "new_response_tokens",
+                max(
+                    0,
+                    (len(item.response_ids) if item.response_ids is not None else 0)
+                    - (len(item.response_model_steps) if item.response_model_steps is not None else 0),
+                ),
             )
             for item in group
         )

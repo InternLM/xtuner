@@ -118,7 +118,7 @@ def test_sampler_does_not_mutate_reused_source_state(monkeypatch, prompt_repeat_
         for idx, state in enumerate(group1):
             assert state is not source
             state.message[0]["content"].append({"type": "text", "text": f"mutated-{idx}"})
-            state.prompt_ids.append(100 + idx)
+            state.prompt_ids[0] = 100 + idx
             state.extra_fields["train_prompt_ids"].append(200 + idx)
             state.extra_fields["meta"]["turn"] = idx + 1
             state.mm_info["image_grid_thw"][0, 0] = 50 + idx
@@ -127,7 +127,7 @@ def test_sampler_does_not_mutate_reused_source_state(monkeypatch, prompt_repeat_
         assert source.group_id is None
         assert source.rollout_id is None
         assert len(source.message[0]["content"]) == 1
-        assert source.prompt_ids == [1, 2, 3]
+        assert source.prompt_ids.tolist() == [1, 2, 3]
         assert source.extra_fields["train_prompt_ids"] == [1, 2, 3, 4]
         assert source.extra_fields["meta"]["turn"] == 0
         assert int(source.mm_info["image_grid_thw"][0, 0]) == 1
@@ -135,7 +135,7 @@ def test_sampler_does_not_mutate_reused_source_state(monkeypatch, prompt_repeat_
         group2 = await sampler.sample("mm_task")
         for state in group2:
             assert len(state.message[0]["content"]) == 1
-            assert state.prompt_ids == [1, 2, 3]
+            assert state.prompt_ids.tolist() == [1, 2, 3]
             assert state.extra_fields["train_prompt_ids"] == [1, 2, 3, 4]
             assert state.extra_fields["meta"]["turn"] == 0
             assert int(state.mm_info["image_grid_thw"][0, 0]) == 1
@@ -232,14 +232,14 @@ def test_sampler_public_entry_isolates_siblings_with_put_to_ray_replay_and_resum
             first, mid, last = group[0], group[1], group[-1]
             # Mutate both first and last siblings in place.
             first.message[0]["content"].append({"type": "text", "text": "first-turn2"})
-            first.prompt_ids.append(901)
+            first.prompt_ids[0] = 901
             first.extra_fields["train_prompt_ids"].append(902)
             first.extra_fields["image_data"].append("first-extra")
             first.extra_fields["meta"]["turn"] = 1
             first.mm_info["image_grid_thw"][0, 0] = 99
 
             last.message[0]["content"].append({"type": "text", "text": "last-turn2"})
-            last.prompt_ids.append(801)
+            last.prompt_ids[0] = 801
             last.extra_fields["train_prompt_ids"].append(802)
             last.extra_fields["image_data"].append("last-extra")
             last.extra_fields["meta"]["turn"] = 2
@@ -247,19 +247,19 @@ def test_sampler_public_entry_isolates_siblings_with_put_to_ray_replay_and_resum
 
             # Middle sibling remains completely untouched.
             assert len(mid.message[0]["content"]) == 2
-            assert mid.prompt_ids == [10, 11, 12]
+            assert mid.prompt_ids.tolist() == [10, 11, 12]
             assert mid.extra_fields["train_prompt_ids"] == [10, 11, 12, 13]
             assert mid.extra_fields["image_data"] == [b64_uri]
             assert mid.extra_fields["meta"]["turn"] == 0
             assert int(mid.mm_info["image_grid_thw"][0, 0]) == 1
             # First and last did not alias each other either.
-            assert first.prompt_ids == [10, 11, 12, 901]
-            assert last.prompt_ids == [10, 11, 12, 801]
+            assert first.prompt_ids.tolist() == [901, 11, 12]
+            assert last.prompt_ids.tolist() == [801, 11, 12]
             assert first.extra_fields["meta"]["turn"] == 1
             assert last.extra_fields["meta"]["turn"] == 2
         else:
             group[0].message[0]["content"].append({"type": "text", "text": "single-turn2"})
-            group[0].prompt_ids.append(777)
+            group[0].prompt_ids[0] = 777
 
         # Replay preserves group state & identities.
         for s in group:
@@ -267,7 +267,7 @@ def test_sampler_public_entry_isolates_siblings_with_put_to_ray_replay_and_resum
         await buffer.put(group, task_name="mm_task")
         replayed = await sampler.sample("mm_task", group_status=[Status.COMPLETED])
         assert [s.session_id for s in replayed] == [s.session_id for s in group]
-        assert replayed[0].prompt_ids == group[0].prompt_ids
+        assert replayed[0].prompt_ids.tolist() == group[0].prompt_ids.tolist()
 
         # Save, resume, and verify next sample (and next epoch wrap) are clean & uncorrupted.
         sampler.save(tmp_path)
@@ -279,14 +279,14 @@ def test_sampler_public_entry_isolates_siblings_with_put_to_ray_replay_and_resum
         restored.resume(tmp_path)
         next_group = await restored.sample("mm_task")
         assert next_group[0].message[0]["content"][1]["text"] == "sample-1"
-        assert next_group[0].prompt_ids == [10, 11, 12]
+        assert next_group[0].prompt_ids.tolist() == [10, 11, 12]
         assert [s.rollout_id for s in next_group] == list(range(prompt_repeat_k, 2 * prompt_repeat_k))
 
         # Epoch wraparound yields fresh uncorrupted sample-0.
         epoch2_group = await restored.sample("mm_task")
         assert restored.cur_epoch == 1
         assert epoch2_group[0].message[0]["content"][1]["text"] == "sample-0"
-        assert epoch2_group[0].prompt_ids == [10, 11, 12]
+        assert epoch2_group[0].prompt_ids.tolist() == [10, 11, 12]
         assert len(epoch2_group[0].message[0]["content"]) == 2
 
     asyncio.run(scenario())

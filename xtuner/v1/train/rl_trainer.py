@@ -10,6 +10,7 @@ from pathlib import Path
 from shutil import rmtree
 from typing import TYPE_CHECKING, Any, List, cast
 
+import numpy as np
 import ray
 import torch
 from mmengine.dist import get_rank
@@ -1601,11 +1602,12 @@ class BaseRLTrainer:
 
     def _get_trajectory_response_ids(self, data: RolloutState) -> list[int]:
         if data.response_ids is not None:
-            if isinstance(data.response_ids, torch.Tensor):
-                return data.response_ids.flatten().tolist()
-            return data.response_ids
+            if isinstance(data.response_ids, (torch.Tensor, np.ndarray)):
+                return data.response_ids.reshape(-1).tolist()
+            return list(data.response_ids)
         if data.input_ids is not None and data.labels is not None:
-            return [label for label in data.labels[1:] if label != -100]
+            shifted = data.labels[1:]
+            return shifted[shifted != -100].tolist()
         if data.response is not None:
             return self.tokenizer.encode(data.response, add_special_tokens=False)
         return []
