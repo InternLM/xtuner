@@ -312,8 +312,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
                     mkdir_or_exist(cache_dir)
             barrier()
 
-            file_hash = calculate_xxhash(self._shared_memory.buf)
-            # file_hash = calculate_bytes_sha256(self._shared_memory.buf)
+            file_hash = calculate_xxhash(self._shared_memory.buf[: self._file_size])
             file_cache_dir = os.path.join(cache_dir, file_hash)
 
             if file_hash not in os.listdir(cache_dir):
@@ -580,6 +579,8 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
         return self._meta["proxy_attn_flops"]
 
     def _init_shared_memory(self, path: str) -> SharedMemory:
+        # Shared memory may be rounded up to a page boundary. Hash and scan only the JSONL bytes.
+        self._file_size = os.path.getsize(path)
         if dist.is_initialized():
             rank = dist.get_rank()
             output: list[None | str] = [None] * dist.get_world_size()
@@ -592,7 +593,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
             # ...
             if rank % local_concurrency == 0:
                 shared_memory = SharedMemory(
-                    size=os.path.getsize(path),
+                    size=self._file_size,
                     create=True,
                 )
                 _streaming_parallel_open_inplace(path, shared_memory.buf, self.executor)
@@ -612,7 +613,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
         else:
             shared_memory = SharedMemory(
                 create=True,
-                size=os.path.getsize(path),
+                size=self._file_size,
             )
             _streaming_parallel_open_inplace(path, shared_memory.buf, self.executor)
         return shared_memory
@@ -621,7 +622,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
         offsets = [0]
         assert self._shared_memory is not None, "Shared memory is not initialized. Call `_init_shared_memory` first."
 
-        with BytesIO(self._shared_memory.buf) as f:
+        with BytesIO(self._shared_memory.buf[: self._file_size]) as f:
             for line in f:
                 offsets.append(offsets[-1] + len(line))
 
