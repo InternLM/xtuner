@@ -1,0 +1,41 @@
+# ModelAdapterSpec — 新模型适配单一事实源模板（AI 读官方仓后自动填初稿）
+model: "<model-name>"
+
+official_ref:
+  hf_repo: "<org/repo>"
+  commit: "<40-char-sha>"
+  authority: "<e.g. encoding/encoding.py or chat_template.jinja>"
+  secondary_ref: "<optional: chat_template.jinja or automodel commit>"
+
+chat:
+  thinking_mode_default: "thinking"           # "thinking" | "chat"
+  reasoning_effort_default: "max"             # 偏离官方时同步登记到 policy.yaml
+  drop_thinking_default:
+    text: true
+    vl: false
+  literal_special_tokens_default: true
+  exempt_assistant_tokens: []                 # 如 8 个视觉 Grounding 标记
+  reject_in_text: []                          # 正文/思考中禁止手写的占位符，如 "<｜deepseek_image｜>"
+  reject_aliases: []                          # 显式拒收的非标别名，防静默偏离
+  loss_mask_fields: ["loss", "mask"]          # 轮级屏蔽监督字段
+
+vision:
+  supported_media: ["image"]                  # ["image"] | ["image", "video"]
+  allowed_image_roles: ["system", "user", "assistant", "tool"]
+  image_token_id: null                        # 从 checkpoint config.json 读取
+  token_type_field: "token_types"             # 与其他模型物理隔离（如 GLM 用 mm_token_type_ids）
+  token_type_domain: {}                       # 如 {pad: -1, text: 0, img_start: 1, img: 2, img_end: 3}
+  require_image_wh_in_cache: true
+
+cache_and_collator:
+  cache_hash_keys:
+    - "patch_size"
+    - "downsample_ratio"
+    - "min_pixels"
+    - "max_pixels"
+    - "max_image_tokens"
+    - "literal_special_tokens"
+    - "drop_thinking"
+    - "only_last_assistant_loss"
+    - "version"
+  collator_dirty_policy: "warn_and_drop"      # 单条脏样本告警丢弃，不中断 SFT
