@@ -10,6 +10,7 @@ import torch
 from typing_extensions import TypedDict, override
 
 from xtuner.v1.ops import permute, unpermute
+from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, token_unpermute_sum_fp32
 
 from .expert_tp import ExpertTP
 
@@ -84,9 +85,17 @@ def _permute_topk_weights(
     return w_flat.index_select(0, row_ids_map.to(torch.int64))
 
 
-def _unpermute_probs(topk_weights: torch.Tensor, router_weight_in_activation: bool) -> torch.Tensor:
-    # 权重已在激活内乘过；grouped_gemm 的 unpermute(probs=None) 不按 topk 求和，故传全 1 常数仅做 topk 归约
-    return torch.ones_like(topk_weights) if router_weight_in_activation else topk_weights
+def _row_of_slot_from_row_ids_map(
+    row_ids_map: torch.Tensor, num_tokens: int, topk: int, *, torch_permuted: bool
+) -> torch.Tensor:
+    """Invert ``permute``'s ``row_ids_map`` to ``row_of_slot`` without re-sorting ``topk_ids``.
+
+    For torch permute ``row_ids_map[p]`` is the flat row-major slot at permuted row ``p``; for
+    grouped_gemm ``row_ids_map[k * N + n]`` is already the permuted row of slot ``(n, k)``.
+    """
+    if torch_permuted or getattr(permute, "__name__", "") != "cuda_token_permute":
+        return row_ids_map.argsort()
+    return row_ids_map.view(topk, num_tokens).t().reshape(-1)
 
 
 class PreCombineResult(TypedDict):
@@ -124,6 +133,8 @@ class GenericDispatcher(
 ):
     _n_routed_experts: int
     _process_group: torch.distributed.ProcessGroup | None
+    # 仅作用于激活内加权路径：按全局专家 ID 顺序做 FP32 求和（参考实现对齐模式）。
+    sum_in_expert_order: bool = False
 
     def __init__(
         self,
@@ -423,10 +434,20 @@ class NaiveDispatcher(
             torch.cuda.current_stream().wait_event(forward_finished_event)
 
         topk_ids = dispatched["topk_ids"] if self._expert_tp is not None else pre_dispatched["topk_ids"]
-        hidden_states, row_id_maps = permute(
-            dispatched["hidden_states"],
-            topk_ids.to(torch.int32),
+        torch_permuted = (
+            self.sum_in_expert_order
+            and self._router_weight_in_activation
+            and dispatched["hidden_states"].requires_grad
         )
+        if torch_permuted:
+            hidden_states, row_id_maps = cuda_token_permute_torch(
+                dispatched["hidden_states"], topk_ids.to(torch.int32), expert_ordered_backward=True
+            )
+        else:
+            hidden_states, row_id_maps = permute(
+                dispatched["hidden_states"],
+                topk_ids.to(torch.int32),
+            )
         tokens_per_expert = torch.histc(topk_ids, bins=self._n_routed_experts, min=0, max=self._n_routed_experts)
         if async_op:
             backward_previous_event = dispatched["backward_previous_event"]
@@ -437,11 +458,16 @@ class NaiveDispatcher(
         if decoding:
             raise NotImplementedError
         else:
-            permuted_weights = (
-                _permute_topk_weights(dispatched["topk_weights"], row_id_maps, hidden_states.shape[0])
-                if self._router_weight_in_activation
-                else None
-            )
+            permuted_weights: torch.Tensor | None
+            if not self._router_weight_in_activation:
+                permuted_weights = None
+            elif torch_permuted:
+                # torch permute 的 row_id_maps 直接给出每个置换行对应的扁平槽位号
+                permuted_weights = dispatched["topk_weights"].reshape(-1).index_select(0, row_id_maps)
+            else:
+                permuted_weights = _permute_topk_weights(
+                    dispatched["topk_weights"], row_id_maps, hidden_states.shape[0]
+                )
             if async_op and permuted_weights is not None and permuted_weights.grad_fn is not None:
                 # 激活内加权时 topk_weights 梯度来自 experts 反向，需在 permuted_weights 完成反向后释放 TP 事件
                 topk_weights_backward_previous_event = dispatched["topk_weights_backward_previous_event"]
@@ -469,11 +495,36 @@ class NaiveDispatcher(
             if self._expert_tp is None:
                 raise NotImplementedError("Naive dispatcher async_op=True requires ExpertTP.")
 
-        hidden_states = unpermute(
-            input_act=hidden_states,
-            row_id_map=post_dispatched["row_ids_map"],
-            probs=_unpermute_probs(dispatched["topk_weights"], self._router_weight_in_activation),
-        )
+        row_ids_map = post_dispatched["row_ids_map"]
+        topk = dispatched["topk_weights"].shape[-1]
+        num_slots = row_ids_map.numel() if row_ids_map is not None else 0
+        if not self._router_weight_in_activation:
+            hidden_states = unpermute(
+                input_act=hidden_states, row_id_map=row_ids_map, probs=dispatched["topk_weights"]
+            )
+        elif num_slots == 0:
+            # 0-token 切片保留 grad_fn，避免空输入走 unpermute 或全 1 probs 兜底
+            hidden_states = hidden_states[:0]
+        elif (
+            row_ids_map is not None
+            and num_slots % topk == 0
+            and num_slots == hidden_states.shape[0]
+            and num_slots == dispatched["topk_weights"].numel()
+        ):
+            # 路由权重已由 MoEBlock 在激活内按 out.dtype 乘入；此处仅在 FP32 中合并各专家输出并舍入一次。
+            torch_permuted = self.sum_in_expert_order and dispatched["hidden_states"].requires_grad
+            row_of_slot = _row_of_slot_from_row_ids_map(
+                row_ids_map, num_slots // topk, topk, torch_permuted=torch_permuted
+            )
+            hidden_states = token_unpermute_sum_fp32(
+                hidden_states, row_of_slot, topk, expert_order=self.sum_in_expert_order
+            )
+        else:
+            hidden_states = unpermute(
+                input_act=hidden_states,
+                row_id_map=row_ids_map,
+                probs=torch.ones_like(dispatched["topk_weights"]),
+            )
         if async_op:
             backward_previous_event = torch.cuda.Event()
             forward_finished_event = torch.cuda.Event()

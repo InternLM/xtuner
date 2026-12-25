@@ -1,8 +1,7 @@
 """共享 Dispatcher ``router_weight_in_activation`` 公开行为测试索引。
 
 TestPostDispatchResultContract:
-  - test_permuted_weights_key_is_required_non_optional: PostDispatchResult 及各子类均含必填非 optional 键 permuted_weights
-  - test_torch_all2all_fail_fast_not_implemented: TorchAll2AllDispatcher 显式抛出 NotImplementedError 不静默丢梯度
+  - test_permuted_weights_key_is_required_non_optional: PostDispatchResult 及各子类均含必填非 optional 键 permuted_weights 且无 optional-key
 TestNaiveCPUAndGPUActivationWeights:
   - test_naive_cpu_forward_and_router_grad_parity: CPU 上 Naive 前向与 router 梯度在 True/False 间等价
   - test_naive_gpu_moeffn_forward_and_gate_grad_parity: GPU 上真实 MoEBlock + MoEFFN 前向与 gate.weight.grad 等价
@@ -12,6 +11,9 @@ TestDistributedRouterWeightInActivation:
   - test_naive_etp_sync_and_domino_parity: 2-GPU Naive+ETP 同步单批与 Domino 异步微批前向及 gate 梯度等价
   - test_agrs_sync_and_domino_router_grad_nonzero_and_parity: 2-GPU AGRS 同步与 Domino 的 router 梯度非零且 True/False 等价
   - test_deepep_sync_and_async_parity: 2-GPU DeepEP 同步、异步与 2 微批 Domino 前向及梯度等价且 backward 内部无同步 current_stream_wait
+  - test_torch_all2all_unsupported_submodes_fail_fast: TorchAll2AllDispatcher RWA 拒绝 tp_size>1 与 async_op=True
+  - test_torch_all2all_rwa_parity_with_naive: 2-GPU TorchAll2All RWA（含 sum_in_expert_order=True）与 Naive 前向及 gate.weight.grad 一致
+  - test_fp32_combine_precision_witness_dispatchers: Naive/TorchAll2All/DeepEP/AGRS 在 RWA 下 FP32 本地 combine 得 130.0 而非 BF16 截断的 128.0
 """
 
 import inspect
@@ -35,10 +37,22 @@ from xtuner.v1.module.dispatcher import (
     PostDispatchResult,
     build_dispatcher,
 )
-from xtuner.v1.module.dispatcher.agrs import MoEAGRSPostDispatchResult
+from xtuner.v1.module.dispatcher.agrs import (
+    MoEAGRSCombineResult,
+    MoEAGRSDispatcher,
+    MoEAGRSDispatchResult,
+    MoEAGRSPostDispatchResult,
+    MoEAGRSPreCombineResult,
+    MoEAGRSPreDispatchResult,
+)
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher, NaivePostDispatchResult
 from xtuner.v1.module.dispatcher.deepep import DeepEPPostDispatchResult
-from xtuner.v1.module.dispatcher.torch_all2all import TorchAll2AllDispatcher, TorchAll2AllPostDispatchResult
+from xtuner.v1.module.dispatcher.torch_all2all import (
+    TorchAll2AllDispatcher,
+    TorchAll2AllDispatchResult,
+    TorchAll2AllPostDispatchResult,
+    TorchAll2AllPreDispatchResult,
+)
 from xtuner.v1.module.router import RouterResults
 from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 
@@ -47,7 +61,7 @@ class TestPostDispatchResultContract:
     """TypedDict 契约与 fail-fast 边界测试。"""
 
     def test_permuted_weights_key_is_required_non_optional(self):
-        # 验证所有 PostDispatchResult 变体的 permuted_weights 均为必填键而非 optional-key
+        # 验证所有 PostDispatchResult 变体的 permuted_weights 均为必填键，且各结果 TypedDict 无 optional-key
         for cls in (
             PostDispatchResult,
             NaivePostDispatchResult,
@@ -57,13 +71,20 @@ class TestPostDispatchResultContract:
         ):
             assert "permuted_weights" in cls.__required_keys__, cls.__name__
             assert "permuted_weights" not in cls.__optional_keys__, cls.__name__
-
-    def test_torch_all2all_fail_fast_not_implemented(self):
-        # 验证 TorchAll2All 未支持时显式 fail-fast 抛出指定 NotImplementedError
-        with pytest.raises(
-            NotImplementedError, match="TorchAll2AllDispatcher does not yet support router_weight_in_activation=True"
+        for cls in (
+            TorchAll2AllPreDispatchResult,
+            TorchAll2AllDispatchResult,
+            TorchAll2AllPostDispatchResult,
+            MoEAGRSPreDispatchResult,
+            MoEAGRSDispatchResult,
+            MoEAGRSPostDispatchResult,
+            MoEAGRSPreCombineResult,
+            MoEAGRSCombineResult,
         ):
-            TorchAll2AllDispatcher(n_routed_experts=4, process_group=None, router_weight_in_activation=True)  # type: ignore[arg-type]
+            assert not cls.__optional_keys__, (cls.__name__, cls.__optional_keys__)
+        for key in ("router_weights", "row_of_slot"):
+            assert key in TorchAll2AllPreDispatchResult.__required_keys__
+        assert "router_weights" in TorchAll2AllDispatchResult.__required_keys__
 
 
 def _make_ffn_for_naive(rwa: bool) -> MoEFFN:
@@ -380,6 +401,250 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
         dist.barrier()
         dist.destroy_process_group(pg)
 
+    def test_torch_all2all_unsupported_submodes_fail_fast(self):
+        # 验证 TorchAll2All RWA 对 tp_size>1 与 async_op=True 子模式显式 fail-fast 抛 NotImplementedError
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+
+        with pytest.raises(NotImplementedError, match="tp_group"):
+            TorchAll2AllDispatcher(
+                n_routed_experts=8,
+                process_group=pg,
+                tp_group=pg,
+                router_weight_in_activation=True,
+            )
+
+        d = TorchAll2AllDispatcher(n_routed_experts=8, process_group=pg, router_weight_in_activation=True)
+        x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(0, 8, (8, 2), device="cuda", dtype=torch.int32)
+        w = torch.ones(8, 2, device="cuda", dtype=torch.float32)
+
+        with pytest.raises(NotImplementedError, match="async_op"):
+            d.dispatch_preprocess(hidden_states=x, topk_ids=ids, topk_weights=w, async_op=True)
+
+        pre = d.dispatch_preprocess(hidden_states=x, topk_ids=ids, topk_weights=w)
+        disp = d.dispatch(pre_dispatched=pre, topk_weights=w)
+        post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+        ex = post["hidden_states"] * post["permuted_weights"].unsqueeze(-1).to(torch.bfloat16)
+        pre_c = d.combine_preprocess(hidden_states=ex, pre_dispatched=pre, dispatched=disp, post_dispatched=post)
+        comb = d.combine(pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c)
+        with pytest.raises(NotImplementedError, match="async_op"):
+            d.combine_postprocess(
+                pre_dispatched=pre,
+                dispatched=disp,
+                post_dispatched=post,
+                pre_combined=pre_c,
+                combined=comb,
+                async_op=True,
+            )
+
+        dist.barrier()
+        dist.destroy_process_group(pg)
+
+    def test_torch_all2all_rwa_parity_with_naive(self):
+        # 验证 2-GPU TorchAll2All RWA（含 sum_in_expert_order=True）与 Naive 的前向、gate.weight.grad 及输入梯度一致
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        ep_size = dist.get_world_size(pg)
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+
+        seq_len, hidden, n_experts, topk = 16, 64, 16, 2
+        local_experts = n_experts // ep_size
+
+        def make_inputs():
+            with torch.random.fork_rng(devices=["cuda"]):
+                torch.manual_seed(1234)
+                gate = torch.nn.Linear(hidden, n_experts, bias=False, device="cuda", dtype=torch.float32)
+                w_exp = torch.randn(n_experts, hidden, hidden, device="cuda", dtype=torch.float32) * 0.05
+                loss_w = torch.randn(seq_len, hidden, device="cuda", dtype=torch.float32)
+            torch.manual_seed(999 + rank)
+            x = torch.randn(seq_len, hidden, device="cuda", dtype=torch.float32, requires_grad=True)
+            return gate, w_exp, x, loss_w
+
+        def run_once(cls: Any, rwa: bool, sum_in_order: bool):
+            gate, w_exp, x, loss_w = make_inputs()
+            d: Any
+            if cls is NaiveDispatcher:
+                d = NaiveDispatcher(n_routed_experts=n_experts, router_weight_in_activation=rwa)
+            else:
+                d = cls(n_routed_experts=n_experts, process_group=pg, router_weight_in_activation=rwa)
+            d.sum_in_expert_order = sum_in_order
+            tw, tid = gate(x).softmax(dim=-1).topk(topk, dim=-1)
+            tw = tw.float()
+            pre = d.dispatch_preprocess(hidden_states=x, topk_ids=tid.to(torch.int32), topk_weights=tw)
+            disp = d.dispatch(pre_dispatched=pre, topk_weights=tw)
+            post = d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+            xp = post["hidden_states"]
+            tpe = post["tokens_per_expert"].tolist()
+            w_local = w_exp if cls is NaiveDispatcher else w_exp[rank * local_experts : (rank + 1) * local_experts]
+            parts, off = [], 0
+            for e, cnt in enumerate(tpe):
+                if cnt:
+                    parts.append(torch.nn.functional.linear(xp[off : off + cnt], w_local[e]))
+                    off += cnt
+            ex = torch.cat(parts, dim=0).to(x.dtype)
+            if post["permuted_weights"] is not None:
+                ex = ex * post["permuted_weights"].unsqueeze(-1)
+            pre_c = d.combine_preprocess(hidden_states=ex, pre_dispatched=pre, dispatched=disp, post_dispatched=post)
+            comb = d.combine(pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c)
+            out = d.combine_postprocess(
+                pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, combined=comb
+            )["hidden_states"]
+            (out * loss_w).sum().backward()
+            assert gate.weight.grad is not None and gate.weight.grad.abs().sum() > 0
+            assert x.grad is not None
+            return out.detach(), gate.weight.grad.detach(), x.grad.detach()
+
+        ref_off = run_once(NaiveDispatcher, False, False)
+        act_off = run_once(TorchAll2AllDispatcher, False, False)
+        for a, b in zip(act_off, ref_off):
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+        ref_rwa = run_once(NaiveDispatcher, True, True)
+        for sum_in_order in (False, True):
+            act_rwa = run_once(TorchAll2AllDispatcher, True, sum_in_order)
+            for a, b in zip(act_rwa, ref_rwa):
+                torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+        dist.barrier()
+        dist.destroy_process_group(pg)
+
+    def test_fp32_combine_precision_witness_dispatchers(self):
+        # 验证 Naive/TorchAll2All/DeepEP/AGRS 在 RWA 下本地 combine 以 FP32 累加得 130.0，而非 BF16 逐次舍入的 128.0
+        from xtuner.v1.module.dispatcher.deepep import DeepEPDispatcher
+
+        pg = self.create_pg("cuda")
+        rank = dist.get_rank()
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+
+        vals5 = torch.tensor([128.0, 0.5, 0.5, 0.5, 0.5], device="cuda", dtype=torch.bfloat16)
+
+        def assert_all_130(out: torch.Tensor, label: str):
+            assert out.dtype == torch.bfloat16, f"{label} expected bfloat16 output, got {out.dtype}"
+            torch.testing.assert_close(
+                out[:, :1].float(),
+                torch.full((out.shape[0], 1), 130.0, device="cuda", dtype=torch.float32),
+                atol=0,
+                rtol=0,
+                msg=f"{label} FP32 combine witness expected 130.0, got {out[:, 0].float().tolist()}",
+            )
+
+        def expert_outputs_by_tpe(tpe: list[int], expert_vals: torch.Tensor, hidden: int) -> torch.Tensor:
+            # 按置换后的专家分段构造 BF16 专家输出，每个专家段值固定，不依赖 row_ids_map 的具体布局
+            parts = [expert_vals[e].expand(cnt, hidden) for e, cnt in enumerate(tpe) if cnt > 0]
+            return torch.cat(parts, dim=0).to(torch.bfloat16) if parts else expert_vals.new_zeros((0, hidden))
+
+        expert_vals5 = torch.zeros(16, device="cuda", dtype=torch.bfloat16)
+        expert_vals5[:5] = vals5
+
+        # 1) Naive：覆盖 sum_in_expert_order=False/True（后者同时走 torch_permuted 路径）
+        ids_n = torch.tensor([[0, 1, 2, 3, 4]] * 4, device="cuda", dtype=torch.int32)
+        tw_n = torch.ones(4, 5, device="cuda", dtype=torch.float32)
+        for sio in (False, True):
+            d_n = NaiveDispatcher(n_routed_experts=8, router_weight_in_activation=True)
+            d_n.sum_in_expert_order = sio
+            xin = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16, requires_grad=sio)
+            pre = d_n.dispatch_preprocess(hidden_states=xin, topk_ids=ids_n, topk_weights=tw_n)
+            disp = d_n.dispatch(pre_dispatched=pre, topk_weights=tw_n)
+            post = d_n.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+            ex = expert_outputs_by_tpe(post["tokens_per_expert"].tolist(), expert_vals5[:8], 64)
+            ex = ex * post["permuted_weights"].unsqueeze(-1).to(torch.bfloat16)
+            pre_c = d_n.combine_preprocess(hidden_states=ex, pre_dispatched=pre, dispatched=disp, post_dispatched=post)
+            comb = d_n.combine(pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c)
+            out = d_n.combine_postprocess(
+                pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, combined=comb
+            )["hidden_states"]
+            assert_all_130(out, f"Naive(sio={sio})")
+
+        # 2) TorchAll2All：5 个非零槽都在 rank 0 本地专家 0..4，跨卡 all-to-all 回来后按 row_of_slot FP32 求和
+        n_exp_a2a, n_tok_a2a = 16, 4
+        ids_a = torch.tensor([[0, 1, 2, 3, 4]] * n_tok_a2a, device="cuda", dtype=torch.int32)
+        tw_a = torch.ones(n_tok_a2a, 5, device="cuda", dtype=torch.float32)
+        for sio in (False, True):
+            d_a = TorchAll2AllDispatcher(
+                n_routed_experts=n_exp_a2a, process_group=pg, router_weight_in_activation=True
+            )
+            d_a.sum_in_expert_order = sio
+            xin_a = torch.randn(n_tok_a2a, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            pre = d_a.dispatch_preprocess(hidden_states=xin_a, topk_ids=ids_a, topk_weights=tw_a)
+            disp = d_a.dispatch(pre_dispatched=pre, topk_weights=tw_a)
+            post = d_a.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+            local_vals_a = expert_vals5[rank * 8 : rank * 8 + 8]
+            ex_a2a = expert_outputs_by_tpe(post["tokens_per_expert"].tolist(), local_vals_a, 64)
+            ex_a2a = ex_a2a * post["permuted_weights"].unsqueeze(-1).to(torch.bfloat16)
+            pre_c = d_a.combine_preprocess(
+                hidden_states=ex_a2a, pre_dispatched=pre, dispatched=disp, post_dispatched=post
+            )
+            comb = d_a.combine(pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c)
+            out_a = d_a.combine_postprocess(
+                pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, combined=comb
+            )["hidden_states"]
+            assert_all_130(out_a, f"TorchAll2All(sio={sio})")
+
+        # 3) DeepEP：真实 k-major row_ids_map（rank 1 含 -1 非本地槽位）；5 个槽在 rank 0 本地，第 6 槽在 rank 1 贡献 0.0
+        if is_installed("deep_ep"):
+            n_exp_d, topk_d, n_tok_d = 16, 6, 4
+            ids_d = torch.tensor([[0, 1, 2, 3, 4, 8]] * n_tok_d, device="cuda", dtype=torch.int32)
+            tw_d = torch.ones(n_tok_d, topk_d, device="cuda", dtype=torch.float32)
+            d_d = DeepEPDispatcher(n_routed_experts=n_exp_d, process_group=pg, router_weight_in_activation=True)
+            xin_d = torch.randn(n_tok_d, 64, device="cuda", dtype=torch.bfloat16)
+            pre = d_d.dispatch_preprocess(hidden_states=xin_d, topk_ids=ids_d, topk_weights=tw_d)
+            disp = d_d.dispatch(pre_dispatched=pre, topk_weights=tw_d)
+            post = d_d.dispatch_postprocess(pre_dispatched=pre, dispatched=disp)
+            local_vals_d = expert_vals5[rank * 8 : rank * 8 + 8]
+            ex_d = expert_outputs_by_tpe(post["tokens_per_expert"].tolist(), local_vals_d, 64)
+            ex_d = ex_d * post["permuted_weights"].unsqueeze(-1).to(torch.bfloat16)
+            pre_c = d_d.combine_preprocess(
+                hidden_states=ex_d, pre_dispatched=pre, dispatched=disp, post_dispatched=post
+            )
+            comb = d_d.combine(pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c)
+            out_d = d_d.combine_postprocess(
+                pre_dispatched=pre, dispatched=disp, post_dispatched=post, pre_combined=pre_c, combined=comb
+            )["hidden_states"]
+            assert_all_130(out_d, "DeepEP")
+
+        # 4) AGRS：直接调用公开 combine_preprocess 验证 RWA 分支 FP32 求和（AGRS 全链路要求 K==ep_size，K=2 时 BF16 单加与 FP32 等价）
+        d_g = MoEAGRSDispatcher(n_routed_experts=8, process_group=pg, router_weight_in_activation=True)
+        ex_g = torch.zeros(5, 64, device="cuda", dtype=torch.bfloat16)
+        ex_g[:, 0] = vals5
+        # 负对照：旧 grouped_gemm unpermute(probs=ones) 对同一输入给出 BF16 截断的 128.0
+        from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_unpermute
+
+        old_bf16 = cuda_token_unpermute(
+            ex_g,
+            torch.arange(5, device="cuda", dtype=torch.int32),
+            torch.ones(1, 5, device="cuda", dtype=torch.float32),
+        )
+        torch.testing.assert_close(old_bf16[:, 0].float(), torch.tensor([128.0], device="cuda"), atol=0, rtol=0)
+
+        pre_c_g = d_g.combine_preprocess(
+            hidden_states=ex_g,
+            pre_dispatched=MoEAGRSPreDispatchResult(
+                hidden_states=ex_g,
+                topk_ids=ids_n[:1],
+                forward_finished_event=None,
+                backward_previous_event=None,
+            ),
+            dispatched=MoEAGRSDispatchResult(
+                hidden_states=ex_g,
+                topk_weights=torch.ones(1, 5, device="cuda", dtype=torch.float32),
+                topk_ids=ids_n[:1],
+                forward_finished_event=None,
+                backward_previous_event=None,
+            ),
+            post_dispatched=MoEAGRSPostDispatchResult(
+                hidden_states=ex_g,
+                tokens_per_expert=torch.tensor([5], device="cuda"),
+                row_ids_map=torch.arange(5, device="cuda", dtype=torch.int32),
+                permuted_weights=ex_g.new_ones(5),
+            ),
+        )
+        assert_all_130(pre_c_g["hidden_states"], "AGRS")
+
+        dist.barrier()
+        dist.destroy_process_group(pg)
+
     def test_agrs_sync_and_domino_router_grad_nonzero_and_parity(self):
         # 验证 2-GPU AGRS 同步与 Domino 异步微批在 True/False 下 router 梯度均非零且数值一致
         pg = self.create_pg("cuda")
@@ -450,13 +715,13 @@ class TestDistributedRouterWeightInActivation(DeterministicDDPTestCase):
             rel_async = (async_grads[1].float() - async_grads[0].float()).norm() / async_grads[0].float().norm()
             assert rel_async < 0.05, f"AGRS domino round {_round} gate grad rel diff {rel_async}"
 
-        with pytest.raises(NotImplementedError, match="TorchAll2AllDispatcher"):
-            build_dispatcher(
-                dispatcher="all2all",
-                n_routed_experts=8,
-                ep_group=pg,
-                router_weight_in_activation=True,
-            )
+        d_a2a = build_dispatcher(
+            dispatcher="all2all",
+            n_routed_experts=8,
+            ep_group=pg,
+            router_weight_in_activation=True,
+        )
+        assert isinstance(d_a2a, TorchAll2AllDispatcher)
 
         dist.barrier()
         dist.destroy_process_group(pg)

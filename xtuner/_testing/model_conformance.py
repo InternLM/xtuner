@@ -24,6 +24,7 @@ import socket
 import tempfile
 import unittest
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -828,8 +829,22 @@ def _dist_worker_entry(rank: int, payload: bytes, gate: str, world_size: int, po
         init_method=f"tcp://127.0.0.1:{port}",
         timeout=timedelta(seconds=120),
     )
+    # common_utils 导入后冻结了 cudnn 裸赋值；用 flags() 上下文仅关闭 TF32 并保留其余 cudnn 开关，退出时还原
+    tf32_guard = (
+        torch.backends.cudnn.flags(
+            enabled=torch.backends.cudnn.enabled,
+            benchmark=torch.backends.cudnn.benchmark,
+            deterministic=torch.backends.cudnn.deterministic,
+            allow_tf32=False,
+        )
+        if has_cuda
+        else nullcontext()
+    )
     try:
-        _DIST_GATE_WORKERS[gate](spec)
+        with tf32_guard:
+            if has_cuda:
+                torch.backends.cuda.matmul.allow_tf32 = False
+            _DIST_GATE_WORKERS[gate](spec)
     finally:
         dist.destroy_process_group()
 
@@ -883,7 +898,9 @@ def _sp_default_worker(spec: ModelConformanceSpec) -> None:
         assert p.grad is not None and pr is not None, f"SP grad None mismatch on {name}"
         grad_sum = _full_tensor(p.grad).clone().contiguous()
         dist.all_reduce(grad_sum, op=dist.ReduceOp.SUM, group=sp_group)
-        torch.testing.assert_close(grad_sum, _full_tensor(pr), rtol=spec.rtol, atol=spec.atol)
+        torch.testing.assert_close(
+            grad_sum, _full_tensor(pr), rtol=spec.rtol, atol=spec.atol, msg=f"SP grad mismatch on {name}"
+        )
 
 
 def _ep_default_worker(spec: ModelConformanceSpec) -> None:

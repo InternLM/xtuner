@@ -12,6 +12,7 @@ from torch.distributed._functional_collectives import (
 from typing_extensions import override
 
 from xtuner.v1.ops import permute, unpermute
+from xtuner.v1.ops.moe.cuda.permute_unpermute import token_unpermute_sum_fp32_from_map
 from xtuner.v1.utils import copy_method_signature, get_device, get_logger
 
 from . import XTUNER_DISPATCHER_DEBUG
@@ -24,7 +25,6 @@ from .base import (
     PreCombineResult,
     PreDispatchResult,
     _permute_topk_weights,
-    _unpermute_probs,
 )
 
 
@@ -466,11 +466,21 @@ class MoEAGRSDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> MoEAGRSPreCombineResult:
-        hidden_states = unpermute(
-            hidden_states,
-            post_dispatched["row_ids_map"],
-            probs=_unpermute_probs(dispatched["topk_weights"], self._router_weight_in_activation),
-        )
+        if self._router_weight_in_activation:
+            # 权重已在激活内乘入，在 FP32 中求和；AGRS 此处 row_ids_map 对应 [num_recv, 1] 单列索引
+            hidden_states = token_unpermute_sum_fp32_from_map(
+                hidden_states,
+                post_dispatched["row_ids_map"],
+                num_tokens=dispatched["topk_weights"].shape[0],
+                topk=dispatched["topk_weights"].shape[1],
+                is_cuda_permute=(getattr(permute, "__name__", "") == "cuda_token_permute"),
+            )
+        else:
+            hidden_states = unpermute(
+                hidden_states,
+                post_dispatched["row_ids_map"],
+                probs=dispatched["topk_weights"],
+            )
 
         if async_op:
             backward_previous_event = cast(torch.cuda.Event, torch.cuda.Event())

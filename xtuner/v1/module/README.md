@@ -9,11 +9,12 @@
 ## 2. EP Dispatcher 与 Expert TP（ETP）
 
 - **Dynamo 禁用 optional-key `TypedDict`**（`module/dispatcher/base.py:192`）：`PreDispatchResult` / `DispatchResult` / `PostDispatchResult` 等所有返回 `TypedDict` 的键必须始终存在（未启用时显式填 `None`），否则 `torch.compile` 构图失败。
-- **`router_weight_in_activation` 逐 Dispatcher 梯度契约**：
-  - `Naive`（含 ETP `expert_tp.py:278-282`）与 `DeepEP`（`deepep.py:112-165`）已在 `dispatch` 搬运可微 `topk_weights`，前移至激活乘法且 `combine_preprocess` 传 `probs=None` 与 ETP 数学等价且零额外通信；
-  - **`AGRS` 隐蔽梯度断链坑**（`module/dispatcher/agrs.py:122-161,316-323`）：现网 `AGRS` 对 `topk_weights` 用的是**不可微** raw `dist.all_to_all_single` 且 `_AsyncDispatch.backward` 直接返回 `None`；若前移权重乘法到激活，**必须把 `topk_weights` `all_to_all_single` 包进可微 `autograd.Function`（补反向 `all_to_all_single`）**，否则 router 梯度静默全 0；
-  - `TorchAll2All`（`module/dispatcher/torch_all2all.py:664-680`）当前在源 rank `combine_postprocess` 才乘 `topk_weights`，支持激活内加权须在 `dispatch` 补轻量可微 `all_to_all` 或显式 `NotImplementedError` 拦截。
-- **单次排序与 ETP 互斥项**：激活内加权须复用同一 `row_ids_map`（禁止 3× 冗余 `argsort` 与隐式 C++ tie-break 赌注）；`per_expert_output_norm` 在 ETP 下 `fused_w2` 输出为部分和，必须断言 `expert_tp_size == 1`。
+- **`router_weight_in_activation` 逐 Dispatcher 梯度与 FP32 combine 契约**：
+  - `Naive`、`TorchAll2All`、`AGRS`、`DeepEP` 在 `router_weight_in_activation=True` 时，均在专家激活内乘入路由权重（`permuted_weights`），并在本地 combine 用 `token_unpermute_sum_fp32` / `token_unpermute_sum_fp32_from_map` 以 **FP32 求和后只舍入一次**，禁止回退到 `unpermute(probs=ones)`（其 k-major 内核逐专家 BF16 舍入，产生正漂移）；
+  - `Naive`（含 ETP）与 `DeepEP` 在 `dispatch` 搬运可微 `topk_weights`；`DeepEP`/`AGRS` 的 `token_unpermute_sum_fp32_from_map` 兼容 k-major `-1` 丢弃槽位、0-token 与 0-local-row 的 autograd 连通；
+  - **`AGRS` 隐蔽梯度断链坑**：`AGRS` 的 `topk_weights` `all_to_all_single` 必须包进可微 autograd（`_WeightsAllToAll`），否则激活内加权 router 梯度静默全 0；
+  - `TorchAll2All` 支持 `router_weight_in_activation=True`（默认 `sum_in_expert_order=False`，置 True 时按全局专家 ID 顺序 FP32 累加）：在 `dispatch` 用 `all_to_all_single_autograd` 同步搬运 `router_weights`，经 `permuted_rows_of` 对齐二次置换后填入 `permuted_weights`，在 `combine_postprocess` 用 `row_of_slot` 做 FP32 归约；仅支持同步且 `tp_group` 大小为 1（`async_op=True` 或 `tp_size>1` 显式 `NotImplementedError`）。
+- **单次排序与 ETP 互斥项**：激活内加权中 `Naive`/`DeepEP`/`AGRS` 复用 `permute` 返回的 `row_ids_map` 反演行号（禁止重复对 `topk_ids` 做多遍 `argsort`）；`TorchAll2All` 因跨卡 all-to-all 改变行归属，由 `routing_weights_by_row` 与 `permuted_rows_of` 生成 `row_of_slot` 和 `permuted_weights` 对齐二次置换；`per_expert_output_norm` 在 ETP 下 `fused_w2` 输出为部分和，必须断言 `expert_tp_size == 1`。
 
 ## 3. `torch.compile` 与 FP8 Linear / GroupedLinear
 
