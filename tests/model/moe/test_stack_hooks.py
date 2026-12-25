@@ -9,7 +9,7 @@ TestStage1TransitionAndCheckpointHelpers:
   - test_normalize_stage1_layer_output_maps_router_weights_and_extra: 单批字典适配读取 [N,E] router_weights 并保留额外键到 layer_extra
   - test_normalize_stage1_micro_batch_outputs_columnar_and_list: 微批列式字典与 list[LayerForwardOutput] 适配保留全专家 router_weights
   - test_decoder_stack_keep_router_records_full_expert_router_weights: 主干 keep_router 记录的 router_weights 形状为全专家 [N,E] 而非 topk
-  - test_unwrap_checkpoint_and_clean_checkpoint_fqn: unwrap_checkpoint 解包官方 CheckpointWrapper 且 clean_checkpoint_fqn 清除前缀
+  - test_unwrap_checkpoint_and_clean_checkpoint_fqn: unwrap_checkpoint 解包单层/嵌套 CheckpointWrapper 且 clean_checkpoint_fqn 清除所有层包装段
 TestStackHooksACAndCarry:
   - test_reentrant_ac_namedtuple_carry_grad_and_static_meta_no_replace: 重入 AC 下 NamedTuple Carry 经 layer_ctx/layer_extra 梯度不断裂且 StaticMeta 不触发 dataclasses.replace
   - test_after_stack_runs_before_norm_and_mtp: after_stack 在最终 norm 与 MTPBlock 之前执行
@@ -76,7 +76,7 @@ from xtuner.v1.module.decoder_layer.moe_ffn import (
     forward_domino_moe_layer,
 )
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
-from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
+from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
 from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 from xtuner.v1.utils.activation_offload import OffloadManager
 
@@ -117,7 +117,16 @@ class _SyncNaiveDispatcher(NaiveDispatcher):
 
 
 def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅在 CUDA 运行时/算子内核边界打桩，MoE 主干、decoder layer、gate、MoEBlock 与 NaiveDispatcher 全走真实代码。"""
+    """隔离 CPU 设备边界并仅在 CUDA 算子内核边界打桩，MoE 主干、decoder layer、gate、MoEBlock 与 NaiveDispatcher 全走真实代码。"""
+    # GPU 宿主机上 get_device() 与导入期 DEVICE 常量为 "cuda"，会把 loss 标签/权重、RoPE inv_freq、
+    # NoAuxRouter e_score_correction_bias 放到 CUDA；CPU 用例须统一收口到 "cpu"。
+    monkeypatch.setattr("xtuner.v1.utils.device._DEVICE", "cpu", raising=False)
+    monkeypatch.setattr("xtuner.v1.loss.ce_loss.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.loss.moe_loss.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.loss.mtp_loss.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.base.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.model.moe.moe.DEVICE", "cpu")
+    monkeypatch.setattr("xtuner.v1.module.rope.rope.DEVICE", "cpu")
     orig_histc = torch.histc
 
     def _group_gemm_torch(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
@@ -179,9 +188,12 @@ def _tiny_moe_config(**overrides: Any) -> MoEConfig:
 
 def _build_tiny_moe(device: str | torch.device = "cpu", **overrides: Any) -> MoE:
     cfg = _tiny_moe_config(**overrides)
-    model = MoE(cfg)
-    model = model.to(device=device, dtype=torch.bfloat16)
+    model = MoE(cfg).to(device=device, dtype=torch.bfloat16)
     model.init_weights()
+    model.to(device=device, dtype=torch.bfloat16)
+    for module in model.modules():
+        if isinstance(module, NoAuxRouter):
+            module.e_score_correction_bias.zero_()
     return model
 
 
@@ -547,7 +559,7 @@ class TestStage1TransitionAndCheckpointHelpers:
             assert lg.shape[-1] == n_exp
 
     def test_unwrap_checkpoint_and_clean_checkpoint_fqn(self):
-        # 验证 unwrap_checkpoint 解包官方 CheckpointWrapper、未包装原样返回，clean_checkpoint_fqn 清理各位置前缀/后缀
+        # 验证 unwrap_checkpoint 解包单层与多层嵌套 CheckpointWrapper、未包装原样返回，clean_checkpoint_fqn 清除所有位置的包装段（含相邻双段）
         lin = nn.Linear(4, 4)
         wrapped = apply_activation_checkpointing(lin)
         assert isinstance(wrapped, CheckpointWrapper)
@@ -555,7 +567,9 @@ class TestStage1TransitionAndCheckpointHelpers:
         assert unwrap_checkpoint(lin) is lin
 
         double_wrapped = apply_activation_checkpointing(wrapped)
-        assert unwrap_checkpoint(double_wrapped) is wrapped
+        assert isinstance(double_wrapped, CheckpointWrapper)
+        assert unwrap_checkpoint(double_wrapped) is lin
+        assert unwrap_checkpoint(apply_activation_checkpointing(apply_activation_checkpointing(lin))) is lin
 
         seq = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
         seq[0] = apply_activation_checkpointing(seq[0])  # type: ignore[assignment]
@@ -569,6 +583,16 @@ class TestStage1TransitionAndCheckpointHelpers:
         )
         assert clean_checkpoint_fqn("model._checkpoint_wrapped_module") == "model"
         assert clean_checkpoint_fqn("plain.fqn") == "plain.fqn"
+
+        # 回归：相邻双 CheckpointWrapper 段（如双层 AC 或 FSDP+AC 嵌套）不得因 middle-dot 重叠只剥一层
+        double_fqn = "layers.0._checkpoint_wrapped_module._checkpoint_wrapped_module.input_layernorm.weight"
+        assert clean_checkpoint_fqn(double_fqn) == "layers.0.input_layernorm.weight"
+        assert clean_checkpoint_fqn("_checkpoint_wrapped_module._checkpoint_wrapped_module.weight") == "weight"
+
+        # 模拟 CheckpointWrapper 嵌套下 named_parameters 的 FQN 清理后与未整体包装时一致
+        nested_seq = apply_activation_checkpointing(apply_activation_checkpointing(seq))
+        nested_cleaned = {clean_checkpoint_fqn(n) for n, _ in nested_seq.named_parameters()}
+        assert nested_cleaned == cleaned
 
         assert checkpointing_mod.unwrap_checkpoint is unwrap_checkpoint
         assert checkpointing_mod.clean_checkpoint_fqn is clean_checkpoint_fqn
@@ -644,7 +668,7 @@ class TestStackHooksACAndCarry:
 
         layer_sds = []
         for _ in range(3):
-            layer = _CarryTestLayer(32).to(dtype=torch.bfloat16)
+            layer = _CarryTestLayer(32).to(device="cpu", dtype=torch.bfloat16)
             nn.init.normal_(layer.lin.weight, std=0.05)
             layer_sds.append({k: v.detach().clone() for k, v in layer.state_dict().items()})
 
@@ -676,7 +700,7 @@ class TestStackHooksACAndCarry:
         # 1) 重入 AC 路径
         ac_layers = []
         for i in range(3):
-            layer = _CarryTestLayer(32).to(dtype=torch.bfloat16)
+            layer = _CarryTestLayer(32).to(device="cpu", dtype=torch.bfloat16)
             layer.load_state_dict(layer_sds[i])
             ac_layers.append(apply_activation_checkpointing(layer, preserve_rng_state=True))
         model.layers = nn.ModuleDict({str(i): ac_layers[i] for i in range(3)})
@@ -700,7 +724,7 @@ class TestStackHooksACAndCarry:
         # 2) 非 checkpoint 参考路径（同权重、同输入、同初始 carry）
         eager_layers = []
         for i in range(3):
-            layer = _CarryTestLayer(32).to(dtype=torch.bfloat16)
+            layer = _CarryTestLayer(32).to(device="cpu", dtype=torch.bfloat16)
             layer.load_state_dict(layer_sds[i])
             eager_layers.append(layer)
         model.layers = nn.ModuleDict({str(i): eager_layers[i] for i in range(3)})
@@ -985,7 +1009,12 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
                     "router_topk_ids": [torch.zeros(n, 2, dtype=torch.long) for _ in outs],
                 }
 
-        model.layers = nn.ModuleDict({"0": _MBProbeLayer(), "1": _MBProbeLayer()})
+        model.layers = nn.ModuleDict(
+            {
+                "0": _MBProbeLayer().to(device="cpu", dtype=torch.bfloat16),
+                "1": _MBProbeLayer().to(device="cpu", dtype=torch.bfloat16),
+            }
+        )
         model.config.first_k_dense_replace = 0
 
         seqs_both = [seq_both.copy(), seq_both.copy()]
@@ -1017,8 +1046,9 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
                 router_bias_update_speed=0.5,
             ),
         )
-        model: Any = MoE(cfg).to(dtype=torch.bfloat16)
+        model: Any = MoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
+        model.to(device="cpu", dtype=torch.bfloat16)
         torch.manual_seed(99)
         mlp_layer = _MoEFFNWrapperLayer(
             MoEFFN(
@@ -1033,9 +1063,10 @@ class TestMoEBackboneInputsEmbedsAndDiscovery:
                 layer_idx=2,
             ),
             32,
-        ).to(dtype=torch.bfloat16)
+        ).to(device="cpu", dtype=torch.bfloat16)
         for p in mlp_layer.parameters():
             torch.nn.init.normal_(p, std=0.02)
+        cast(NoAuxRouter, mlp_layer.mlp.gate.router).e_score_correction_bias.zero_()
         model.layers["2"] = mlp_layer
 
         blocks = dict(model.iter_moe_blocks())
@@ -1124,14 +1155,14 @@ class TestLegacyModelsUntouchedCompatibility:
 
         model.zero_grad(set_to_none=True)
         out_s = model(seq_ctx=s0, loss_ctx=lcs[0])
-        assert out_s.loss is not None and torch.isfinite(out_s.loss)
+        assert out_s.loss is not None and out_s.loss.device.type == "cpu" and torch.isfinite(out_s.loss)
         out_s.loss.backward()
         grads_s = [p.grad for p in model.parameters() if p.grad is not None]
-        assert grads_s and any(g.abs().sum() > 0 for g in grads_s)
+        assert grads_s and all(g.device.type == "cpu" for g in grads_s) and any(g.abs().sum() > 0 for g in grads_s)
 
         model.zero_grad(set_to_none=True)
         out_m = model(seq_ctx=[s0, s1], loss_ctx=lcs)
-        assert out_m.loss is not None and torch.isfinite(out_m.loss)
+        assert out_m.loss is not None and out_m.loss.device.type == "cpu" and torch.isfinite(out_m.loss)
         out_m.loss.backward()
         grads_m = [p.grad for p in model.parameters() if p.grad is not None]
         assert grads_m and any(g.abs().sum() > 0 for g in grads_m)
@@ -1145,8 +1176,9 @@ class TestLegacyModelsUntouchedCompatibility:
         assert "_call_decoder_layer" in Glm52MoE.__dict__
         torch.manual_seed(31)
         cfg = _tiny_glm52_cfg()
-        model = Glm52MoE(cfg).to(dtype=torch.bfloat16)
+        model = Glm52MoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
+        model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
         assert type(model)._call_decoder_layer is not MoE._call_decoder_layer
         assert set(inspect.signature(model._call_decoder_layer).parameters) == {
@@ -1201,8 +1233,9 @@ class TestLegacyModelsUntouchedCompatibility:
         assert "_micro_batch_decoder_stack" in Glm53TextMoE.__dict__
         torch.manual_seed(55)
         cfg = _tiny_glm53_cfg()
-        model = Glm53TextMoE(cfg).to(dtype=torch.bfloat16)
+        model = Glm53TextMoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
+        model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
 
         ids = torch.randint(0, 64, (1, 16))
@@ -1222,8 +1255,9 @@ class TestLegacyModelsUntouchedCompatibility:
         assert "_forward" in Qwen3VLTextMoE.__dict__
         torch.manual_seed(7)
         cfg = _tiny_qwen3vl_cfg()
-        model = Qwen3VLTextMoE(cfg).to(dtype=torch.bfloat16)
+        model = Qwen3VLTextMoE(cfg).to(device="cpu", dtype=torch.bfloat16)
         model.init_weights()
+        model.to(device="cpu", dtype=torch.bfloat16)
         _use_sync_naive_dispatchers(model)
 
         ids = torch.randint(0, 64, (1, 12))
