@@ -16,6 +16,16 @@ links the files of the release and writes the two small files: it takes no space
 release to stay where it is. The first four layers hold one Engram table, the one of layer 1;
 the second is in layer 14.
 
+``--vision`` also keeps the vision side, for training with images
+(``examples/v1/config/sft_deepseek_v41_vl.py``): the vision tower, the aligner and the image
+delimiters, 0.9 GiB more in the release. The router bias of the image tokens of a layer is kept
+with its layer either way.
+
+Use ``--mtp-target-layers 1 2 3`` with a four-layer crop to keep the native DSpark stages,
+including their scales, and take their inputs from these zero-based layers. This changes the
+features the pretrained drafter sees. Use the crop for single-node training checks.
+The default crop omits the drafter.
+
 Usage::
 
     python xtuner/tools/model_converters/make_deepseek_v41_crop.py \\
@@ -37,7 +47,9 @@ from safetensors.torch import save_file
 
 INDEX_NAME = "model.safetensors.index.json"
 LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
+DRAFT_KEY = re.compile(r"^mtp\.(\d+)\.")
 TOP_LEVEL_KEYS = ("embed.weight", "norm.weight", "head.weight")
+VISION_KEY = re.compile(r"^(?:vision\.|aligner\.|image_(?:start|end|newline)$)")
 SHARD_BYTES = 5 * 2**30
 
 
@@ -46,6 +58,17 @@ def parse_args():
     parser.add_argument("--source", type=Path, required=True, help="The released checkpoint, read only")
     parser.add_argument("--save", type=Path, required=True, help="Directory to write the cropped checkpoint")
     parser.add_argument("--layers", type=int, default=4, help="How many layers to keep, from layer 0")
+    parser.add_argument(
+        "--vision",
+        action="store_true",
+        help="Also keep the vision tower, the aligner and the image delimiters, for training with images",
+    )
+    parser.add_argument(
+        "--mtp-target-layers",
+        type=int,
+        nargs="+",
+        help="Keep DSpark and read features from these increasing zero-based target layers, e.g. 1 2 3",
+    )
     parser.add_argument(
         "--mode", choices=("copy", "symlink"), default="copy", help="copy writes a directory of its own"
     )
@@ -57,9 +80,12 @@ def parse_args():
     return parser.parse_args()
 
 
-def kept(key: str, layers: int) -> bool:
+def kept(key: str, layers: int, vision: bool = False) -> bool:
     """Whether a released key is one of the first ``layers`` layers, the
-    embedding, the norm or the head."""
+    embedding, the norm or the head; with ``vision``, of the vision side
+    too."""
+    if VISION_KEY.match(key):
+        return vision
     match = LAYER_KEY.match(key)
     if match is None:
         return key in TOP_LEVEL_KEYS
@@ -82,9 +108,14 @@ def tensor_bytes(path: Path) -> dict[str, int]:
 class Crop:
     """What the first ``layers`` layers of a release take from it."""
 
-    def __init__(self, source: Path, layers: int):
-        self.source, self.layers = source, layers
+    def __init__(
+        self, source: Path, layers: int, vision: bool = False, mtp_target_layers: list[int] | None = None
+    ) -> None:
+        self.source, self.layers, self.vision = source, layers, vision
         self.index = json.loads((source / INDEX_NAME).read_text())
+        self.config = json.loads((source / "config.json").read_text())
+        self.mtp_target_layers = mtp_target_layers
+        self._configure_crop(self.config.get("text_config", self.config))
         self.weight_map: "OrderedDict[str, str]" = OrderedDict()
         self.sizes: dict[str, dict[str, int]] = {}
         self.whole: list[str] = []
@@ -94,7 +125,7 @@ class Crop:
             keys_of_shard[shard].append(key)
         selected_of_shard = defaultdict(list)
         for key, shard in self.index["weight_map"].items():
-            if kept(key, layers):
+            if kept(key, layers, vision) or (mtp_target_layers is not None and DRAFT_KEY.match(key)):
                 selected_of_shard[shard].append(key)
         for shard, keys in selected_of_shard.items():
             self.sizes[shard] = tensor_bytes(source / shard)
@@ -102,10 +133,58 @@ class Crop:
         self.total = sum(self.sizes[shard][key] for shard in selected_of_shard for key in selected_of_shard[shard])
         self.selected_of_shard = selected_of_shard
 
+    def _configure_crop(self, text: dict) -> None:
+        original = text["num_hidden_layers"]
+        if not 1 <= self.layers <= original:
+            raise ValueError(f"Expected between 1 and {original} backbone layers")
+        text["num_hidden_layers"] = self.layers
+        # 主干裁剪后，源层和 Engram 表只引用保留下来的层。
+        for field in ("kv_source_layer_ids", "index_source_layer_ids"):
+            if field in text:
+                text[field] = [i for i in text[field] if i < self.layers]
+        if text.get("candidate_source_layer_id", -1) >= self.layers:
+            text["candidate_source_layer_id"] = -1
+        if text.get("engram_layer_ids"):
+            ids = text["engram_layer_ids"]
+            text["engram_layer_ids"] = [i for i in ids if i < self.layers]
+            if "engram_num_embeddings" in text:
+                tables = zip(ids, text["engram_num_embeddings"], strict=True)
+                text["engram_num_embeddings"] = [n for i, n in tables if i < self.layers]
+
+        targets = self.mtp_target_layers
+        if targets is None:
+            if "compress_ratios" in text:
+                text["compress_ratios"] = text["compress_ratios"][: self.layers]
+            if "num_nextn_predict_layers" in text:
+                text["num_nextn_predict_layers"] = 0
+            for field in list(text):
+                if field.startswith("dspark_"):
+                    del text[field]
+            return
+
+        # 首层投影的输入宽度固定，映射必须保留相同数量的主干特征。
+        if len(targets) != len(text.get("dspark_target_layer_ids", [])) or not targets:
+            raise ValueError("DSpark needs as many target layers as the released projection")
+        if targets != sorted(set(targets)) or targets[0] < -1 or targets[-1] >= self.layers:
+            raise ValueError(
+                "DSpark target layers must be strictly increasing and inside the crop (-1 for embeddings)"
+            )
+        count = text.get("num_nextn_predict_layers", 0)
+        stages = {int(match[1]) for key in self.index["weight_map"] if (match := DRAFT_KEY.match(key))}
+        if count <= 0 or stages != set(range(count)):
+            raise ValueError("DSpark needs the complete set of mtp.* stages in the source index")
+        ratios = text["compress_ratios"]
+        if ratios[original : original + count] != [0] * count:
+            raise ValueError("DSpark requires an uncompressed schedule for the draft stages")
+        text["dspark_target_layer_ids"] = targets
+        text["compress_ratios"] = ratios[: self.layers] + [0] * count
+
     def describe(self) -> str:
         lines = [
-            f"{sum(len(k) for k in self.selected_of_shard.values())} keys of the first {self.layers} layers, "
-            f"{self.total / 2**30:.1f} GiB; {len(self.whole)} shards copied whole, "
+            f"{sum(len(k) for k in self.selected_of_shard.values())} keys of the first {self.layers} layers"
+            + (", vision side included" if self.vision else "")
+            + (f", DSpark targets {self.mtp_target_layers}" if self.mtp_target_layers is not None else "")
+            + f", {self.total / 2**30:.2f} GiB; {len(self.whole)} shards copied whole, "
             f"{len(self.partial)} with tensors extracted:"
         ]
         for shard in self.partial:
@@ -134,22 +213,7 @@ class Crop:
         (target / INDEX_NAME).write_text(
             json.dumps({"metadata": {"total_size": self.total}, "weight_map": self.weight_map})
         )
-        config = json.loads((self.source / "config.json").read_text())
-        # The text fields sit under ``text_config`` in the release; a text-only checkpoint keeps them
-        # at the top level, where the model's ``from_hf`` reads them too.
-        text = config.get("text_config", config)
-        text["num_hidden_layers"] = self.layers
-        # A table past the crop would leave the config naming a layer the checkpoint does not hold:
-        # the layer ids and their row counts describe the same tables, so they are cut together.
-        engram_layer_ids = text.get("engram_layer_ids")
-        if engram_layer_ids:
-            kept = [layer_idx < self.layers for layer_idx in engram_layer_ids]
-            text["engram_layer_ids"] = [layer_idx for layer_idx, keep in zip(engram_layer_ids, kept) if keep]
-            if "engram_num_embeddings" in text:
-                text["engram_num_embeddings"] = [
-                    rows for rows, keep in zip(text["engram_num_embeddings"], kept) if keep
-                ]
-        (target / "config.json").write_text(json.dumps(config, indent=2))
+        (target / "config.json").write_text(json.dumps(self.config, indent=2))
 
     def link(self, target: Path):
         """symlink mode: the files of the release stay where they are."""
@@ -201,12 +265,16 @@ def main():
         raise SystemExit(f"--layers must be between 1 and the checkpoint's {available} layers, got {args.layers}")
     if args.shard_bytes <= 0:
         raise SystemExit(f"--shard-bytes must be positive, got {args.shard_bytes}")
-    crop = Crop(args.source, args.layers)
+    crop = Crop(args.source, args.layers, args.vision, args.mtp_target_layers)
     if args.dry_run:
         print(crop.describe())
         return
-    if args.save.exists() and not args.overwrite:
-        raise SystemExit(f"{args.save} exists; give --overwrite or another directory")
+    if args.save.exists():
+        if not args.overwrite:
+            raise SystemExit(f"{args.save} exists; give --overwrite or another directory")
+        source, destination = args.source.resolve(), args.save.resolve()
+        if source == destination or destination in source.parents:
+            raise SystemExit("Cannot overwrite the source checkpoint or a directory containing it")
     # Everything is built in a staging sibling and renamed into place at the end, so an
     # interrupted crop never leaves a half-written <save> that would load as a checkpoint; a
     # failed --overwrite keeps the previous crop, because the old directory is only removed
