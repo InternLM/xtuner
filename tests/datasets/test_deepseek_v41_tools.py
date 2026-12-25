@@ -296,7 +296,7 @@ class TestStructuredSFT:
         result = fn(row, media_root=str(tmp_path))
         for k in ("input_ids", "labels", "num_tokens", "num_img_tokens", "num_imgs"):
             assert result[k] == prefix[k]
-        for k in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+        for k in ("pixel_values", "image_grid_thw", "token_types"):
             assert torch.equal(result[k], prefix[k])
         fn.set_state("cache")
         assert fn(row)["num_tokens"] == result["num_tokens"]
