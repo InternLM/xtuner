@@ -190,7 +190,7 @@ class StrictMessageMatcher:
             return _str_dict_equal(raw_b, raw_a)
         if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
             return False
-        return _json_equal(raw_a, raw_b)
+        return _json_equal(raw_a, raw_b, preserve_key_order=True)
 
 
 class ClaudeCodeMessageMatcher(StrictMessageMatcher):

@@ -446,10 +446,10 @@ class RolloutController:
                 ]
                 if settlement_errors:
                     raise settlement_errors[0]
-            # 全部 entrypoint 均已排空且无结算故障，统一封口共享 TraceStore（仅 1 次 RPC，不隐式创建不存在的 Store）。
-            store = get_existing_store()
-            if store is not None:
-                await store.finalize_session.remote(session_id)
+                # 全部 entrypoint 均已排空且无结算故障，在 timeout 预算内统一封口共享 TraceStore（仅 1 次 RPC，不隐式创建）。
+                store = get_existing_store()
+                if store is not None:
+                    await store.finalize_session.remote(session_id)
         except TimeoutError:
             if not scope.expired():
                 raise
