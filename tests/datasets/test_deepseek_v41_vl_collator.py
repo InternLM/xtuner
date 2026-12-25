@@ -276,3 +276,11 @@ class TestUnpackedAndTextOnlyItems:
         assert seq_ctx.input_ids.shape == seq_ctx.token_types.shape == (1, 10)
         span = [IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END]
         assert seq_ctx.token_types[0].tolist() == [TEXT, TEXT] + span + [TEXT] * 4
+
+    def test_collating_the_same_oversized_item_twice(self):
+        item = _item([(3, 3)], text=2, tail=8)
+        first = _collate([[item]], pack_max_length=10)
+        second = _collate([[item]], pack_max_length=10)
+        assert len(item["input_ids"]) == len(item["labels"]) == item["num_tokens"] == item["token_types"].size(1) == 14
+        assert torch.equal(first["seq_ctx"].token_types, second["seq_ctx"].token_types)
+        assert torch.equal(first["shifted_labels"], second["shifted_labels"])

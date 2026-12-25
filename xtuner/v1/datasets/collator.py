@@ -60,7 +60,9 @@ def build_text_ctx_labels(
                 if drop_from != 0:
                     instance = instance[:drop_from]
                 else:
-                    data_item = instance[0]
+                    # Truncation is local to this pack. A cached item may be collated again
+                    # with its original per-token metadata. Keep the media tensors shared.
+                    data_item = instance[0].copy()
                     data_item["input_ids"] = data_item["input_ids"][:pack_max_length]
                     data_item["labels"] = data_item["labels"][:pack_max_length]
                     data_item["num_tokens"] = len(data_item["input_ids"])
@@ -361,9 +363,6 @@ def _mm_type_vl_sft_collator(
     for data in items:
         placeholders = data["input_ids"].count(image_token_id)
         expected = expected_span_tokens(data)
-        item_types = get_types(data)
-        if item_types is None and expected > 0:
-            raise ValueError(f"{model} visual item requires its per-token type field (expected {expected} tokens)")
         if placeholders == 0 and expected > 0 and refuse_absent_placeholder:
             raise ValueError(
                 f"The collator's image_token_id={image_token_id} matches no token of an item "
@@ -376,6 +375,10 @@ def _mm_type_vl_sft_collator(
                 "of halting training."
             )
             continue
+        # Only surviving samples need a type field. Validate it before pack-level truncation.
+        item_types = get_types(data)
+        if item_types is None and expected > 0:
+            raise ValueError(f"{model} visual item requires its per-token type field (expected {expected} tokens)")
         if item_types is not None and tuple(item_types.shape) != (1, len(data["input_ids"])):
             raise ValueError(
                 f"{model} per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
