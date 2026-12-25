@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -20,6 +20,10 @@ from .base_loss import (
     compute_kl_loss_weight,
 )
 from .loss_fn import get_policy_loss_fn, kl_penalty
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 DEVICE = get_device()
@@ -109,15 +113,25 @@ class DistillationLossConfig(BaseRLLossConfig):
 
     @property
     def requires_old_logprobs(self) -> bool:
-        """Whether an old-policy forward pass is required before updates."""
+        """Each term below independently reads old-policy logprobs.
+
+        The skip switch is an explicit opt-in, the policy-gradient and task-advantage terms score against the old
+        policy, reference KL needs them for its metric, rollout importance sampling derives weights and rejection masks
+        (threshold, mask and veto alike) from them, and a custom policy loss may read them in ways this config cannot
+        prove zero.
+        """
         if not self.skip_unused_old_logprobs:
             return True
-        rollout_is_enabled = (
-            self.rollout_is.rollout_is_threshold is not None
+        loss_type = self.policy_loss_cfg.get("loss_type", "vanilla")
+        return (
+            self.use_policy_gradient
+            or self.task_adv_weight != 0.0
+            or self.use_kl_loss
+            or self.rollout_is.rollout_is_threshold is not None
             or self.rollout_is.rollout_is_mask_threshold is not None
             or self.rollout_is.rollout_is_veto_threshold is not None
+            or loss_type not in ("vanilla", "mask_pg")
         )
-        return self.use_policy_gradient or self.task_adv_weight > 0.0 or self.use_kl_loss or rollout_is_enabled
 
     @property
     def loss_ctx_cls(self) -> type["DistillationLossContext"]:
@@ -137,11 +151,12 @@ class DistillationLossConfig(BaseRLLossConfig):
         data: dict,
         sp_mesh: DeviceMesh | None = None,
         device: str | torch.device | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "DistillationLossContext | None":
         if "shifted_labels" not in data or "advantages" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        sp_mesh, device = self._resolve_build_target(sp_mesh, device, like, DEVICE)
         loss_kwargs = DistillationLossKwargs(
             shifted_labels=data["shifted_labels"],
             advantages=data["advantages"],
@@ -218,6 +233,21 @@ class DistillationLossContext(BaseRLLossContext):
     def __init__(self, loss_cfg: DistillationLossConfig, loss_kwargs: DistillationLossKwargs):
         super().__init__(loss_cfg, loss_kwargs)
         self.policy_loss_fn = get_policy_loss_fn(self.loss_cfg.policy_loss_cfg.get("loss_type", "vanilla"))
+        # Enabled by the worker only for the first optimizer step of a config
+        # that does not require old logprobs; loss_fn then records one entry per
+        # loss chunk, in order, so ``cat`` reproduces the start-policy logprobs.
+        self.capture_start_logprobs = False
+        self._start_logprobs_chunks: list[torch.Tensor] = []
+
+    def consume_captured_logprobs(self) -> torch.Tensor:
+        """Return the concatenated captured logprobs and clear the capture."""
+        assert self._start_logprobs_chunks, "step 0 forward must populate start logprobs"
+        logprobs = torch.cat(self._start_logprobs_chunks, dim=1)
+        self._start_logprobs_chunks.clear()
+        # 捕获只在 step 0 消费一次；复位开关避免后续 step 继续累积（Nit #2）。
+        self.capture_start_logprobs = False
+        self.loss_kwargs.old_logprobs = logprobs
+        return logprobs
 
     @staticmethod
     def build_batches(  # type: ignore[override]
@@ -237,8 +267,9 @@ class DistillationLossContext(BaseRLLossContext):
         for loss_ctx in loss_ctx_list:
             loss_kwargs = loss_ctx.loss_kwargs
             shifted_labels = loss_kwargs.shifted_labels
-            if loss_cfg.requires_old_logprobs:
-                assert loss_kwargs.old_logprobs is not None, "old_logprobs can not be None"
+            assert loss_kwargs.old_logprobs is not None or not loss_cfg.requires_old_logprobs, (
+                "old_logprobs can not be None when loss_cfg.requires_old_logprobs is True"
+            )
 
             policy_loss_weight = torch.ones_like(shifted_labels, dtype=torch.float32) / global_grad_tokens
             policy_loss_weight[shifted_labels == loss_cfg.ignore_idx] = 0.0
@@ -288,11 +319,11 @@ class DistillationLossContext(BaseRLLossContext):
         self,
         logits: torch.Tensor,
         loss_kwargs: DistillationLossKwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         target_token_ids = cast(torch.Tensor, loss_kwargs.target_token_ids)
         teacher_logprobs = cast(torch.Tensor, loss_kwargs.teacher_logprobs)
-        student_topk_logprobs = torch.gather(logits, dim=-1, index=target_token_ids)
-        student_topk_logprobs = student_topk_logprobs - torch.logsumexp(logits, dim=-1, keepdim=True)
+        log_z = torch.logsumexp(logits, dim=-1, keepdim=True)
+        student_topk_logprobs = torch.gather(logits, dim=-1, index=target_token_ids) - log_z
 
         loss_mode = cast(TopKDistillationMode, self.loss_cfg.loss_mode)
 
@@ -305,7 +336,7 @@ class DistillationLossContext(BaseRLLossContext):
         )
         student_topk_ids = torch.topk(logits.detach(), k=target_token_ids.size(-1), dim=-1).indices
         overlap = (student_topk_ids.unsqueeze(-1) == target_token_ids.detach().unsqueeze(-2)).any(dim=-1)
-        return loss, student_mass, teacher_mass, overlap.float().mean(dim=-1)
+        return loss, student_mass, teacher_mass, overlap.float().mean(dim=-1), log_z
 
     def loss_fn(
         self,
@@ -318,15 +349,14 @@ class DistillationLossContext(BaseRLLossContext):
         shifted_labels = loss_kwargs.shifted_labels
         old_logprobs = loss_kwargs.old_logprobs
         policy_loss_weight = cast(torch.Tensor, loss_kwargs.policy_loss_weight)
-        need_current_logprobs_grad = (
-            self.loss_cfg.use_policy_gradient or self.loss_cfg.task_adv_weight > 0.0 or self.loss_cfg.use_kl_loss
-        )
-        if need_current_logprobs_grad:
-            current_logprobs = gather_logprobs(logits, shifted_labels)
-        elif old_logprobs is not None:
-            current_logprobs = gather_logprobs(logits.detach(), shifted_labels)
-        else:
-            current_logprobs = None
+        # Single narrowing of the old-logprob contract: only a config that
+        # cannot consume them may omit them.
+        if self.loss_cfg.requires_old_logprobs:
+            assert old_logprobs is not None, "loss_cfg.requires_old_logprobs=True but old_logprobs is None"
+        # The policy term and old-policy metrics are the only consumers of
+        # current logprobs. The fast path leaves them unset; its step-0 capture
+        # reuses the top-k log-partition so no full-vocabulary softmax runs twice.
+        current_logprobs: torch.Tensor | None = None
 
         topk_metrics: dict[str, torch.Tensor] = {}
         protocol_metrics: dict[str, torch.Tensor] = {}
@@ -357,10 +387,16 @@ class DistillationLossContext(BaseRLLossContext):
                 "reduced_tool_teacher_error_tokens": teacher_error.sum(),
             }
         if self.loss_cfg.uses_sampled_token_targets:
+            current_logprobs = gather_logprobs(logits, shifted_labels)
+            if self.capture_start_logprobs:
+                self._start_logprobs_chunks.append(current_logprobs.detach())
             teacher_logprobs = cast(torch.Tensor, loss_kwargs.teacher_logprobs)
-            assert old_logprobs is not None
+            if self.loss_cfg.use_policy_gradient:
+                distillation_student_logprobs = cast(torch.Tensor, old_logprobs)
+            else:
+                distillation_student_logprobs = current_logprobs
             per_token_distillation_loss = self._compute_sampled_distillation_loss(
-                old_logprobs,
+                distillation_student_logprobs,
                 teacher_logprobs,
             )
         else:
@@ -369,12 +405,19 @@ class DistillationLossContext(BaseRLLossContext):
                 student_selected_mass,
                 teacher_selected_mass,
                 overlap_fraction,
+                log_z,
             ) = self._compute_topk_distillation_loss(logits, loss_kwargs)
             topk_metrics = {
                 "reduced_topk_opd_student_selected_mass_sum": student_selected_mass.detach(),
                 "reduced_topk_opd_teacher_selected_mass_sum": teacher_selected_mass.detach(),
                 "reduced_topk_opd_overlap_fraction_sum": overlap_fraction.detach(),
             }
+            if old_logprobs is not None:
+                current_logprobs = gather_logprobs(logits, shifted_labels)
+            elif self.capture_start_logprobs:
+                with torch.no_grad():
+                    gathered = torch.gather(logits.detach(), -1, shifted_labels.clip(min=0).unsqueeze(-1))
+                    self._start_logprobs_chunks.append(gathered.squeeze(-1) - log_z.detach().squeeze(-1))
 
         if self.loss_cfg.use_policy_gradient:
             assert current_logprobs is not None and old_logprobs is not None
@@ -383,8 +426,8 @@ class DistillationLossContext(BaseRLLossContext):
                 - self.loss_cfg.distillation_loss_weight * per_token_distillation_loss.detach()
             )
             loss = self.policy_loss_fn(
-                current_logprobs,
-                old_logprobs,
+                cast(torch.Tensor, current_logprobs),
+                cast(torch.Tensor, old_logprobs),
                 combined_advantages,
                 policy_loss_weight,
                 self.loss_cfg.policy_loss_cfg,
@@ -392,19 +435,20 @@ class DistillationLossContext(BaseRLLossContext):
         else:
             distillation_loss_weight = cast(torch.Tensor, loss_kwargs.distillation_loss_weight)
             distillation_loss = (per_token_distillation_loss * distillation_loss_weight).sum()
-            if self.loss_cfg.task_adv_weight > 0.0:
-                assert current_logprobs is not None and old_logprobs is not None
+            if old_logprobs is None:
+                # task_adv_weight == 0 makes the policy term a zero constant:
+                # dropping it leaves loss and gradients bit-identical.
+                loss = distillation_loss
+            else:
                 task_advantages = self.loss_cfg.task_adv_weight * loss_kwargs.advantages
                 task_loss = self.policy_loss_fn(
-                    current_logprobs,
+                    cast(torch.Tensor, current_logprobs),
                     old_logprobs,
                     task_advantages,
                     policy_loss_weight,
                     self.loss_cfg.policy_loss_cfg,
                 )
                 loss = task_loss + distillation_loss
-            else:
-                loss = distillation_loss
             if self.loss_cfg.uses_topk_targets:
                 topk_metrics["reduced_topk_opd_loss_sum"] = distillation_loss.detach()
 
@@ -460,7 +504,7 @@ class DistillationLossContext(BaseRLLossContext):
             kl_loss_weight = loss_kwargs.kl_loss_weight
             assert current_logprobs is not None and ref_logprobs is not None and kl_loss_weight is not None
             loss = loss + kl_penalty(
-                current_logprobs,
+                cast(torch.Tensor, current_logprobs),
                 ref_logprobs,
                 kl_loss_weight,
                 self.loss_cfg.kl_loss_type,

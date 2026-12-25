@@ -220,7 +220,9 @@ def attach_trace_multimodal_inputs(
 ) -> None:
     """Clear source prompt media metadata and rebuild training media inputs
     from a settled trace."""
+    # 数据集阶段的共享像素 Ref 在此解绑；段级 mm_info 由本段重算并独占，恢复单段释放语义。
     part.mm_info = None
+    part.mm_info_shared = False
     part.position_ids = None
     part.extra_fields.pop("image_data", None)
     part.extra_fields.pop("image_processor_kwargs", None)

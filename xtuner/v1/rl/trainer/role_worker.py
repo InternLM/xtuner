@@ -16,7 +16,7 @@ from xtuner.v1.rl.loss import BaseRLLossConfig
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
-from .train_batch import resolve_mm_inputs
+from .train_batch import PackSpec
 
 
 DEVICE = get_device()
@@ -280,31 +280,36 @@ class RoleWorker(ABC):
             return None
         return {"lr_cfg": self.config.lr_cfg.model_dump(), "scheduler_steps": self.config.scheduler_steps}
 
-    def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
-        """Materialize object refs on the CPU side before device transfer.
+    def _pack_spec(
+        self,
+        batch: TrainBatch,
+        *,
+        loss_keys: tuple[str, ...] | None = (),
+        require_teacher_targets: bool = False,
+        need_routed_experts: bool = False,
+    ) -> PackSpec:
+        """Declare this role's exact pack requirements.
 
         Args:
-            seq_ctx (SequenceContext): Packed CPU context.
+            batch (TrainBatch): Local batch whose position layout is used.
+            loss_keys (tuple[str, ...] | None): Extra loss fields every pack must carry;
+                ``()`` keeps only ``shifted_labels`` and ``None`` requests all fields.
+            require_teacher_targets (bool): Fail fast on samples without Teacher targets.
+            need_routed_experts (bool): Whether the role reads MoE routed experts.
 
         Returns:
-            None
+            PackSpec: The role's pack requirements.
         """
-        resolve_mm_inputs(seq_ctx, sp_mesh=getattr(self, "sp_mesh", None))
-
-    def _to_device_seq(self, seq_ctx: SequenceContext) -> SequenceContext:
-        """Copy a packed CPU context to the device and split it for SP.
-
-        Args:
-            seq_ctx (SequenceContext): Packed CPU context.
-
-        Returns:
-            SequenceContext: The device context of this rank (SP-split when configured).
-        """
-        seq_ctx.offload_rollout_routed_experts = getattr(self.config, "offload_rollout_routed_experts", False)
-        device_seq = seq_ctx.copy().to(self.device)
-        if self.sp_mesh.size() > 1:
-            device_seq = device_seq.split(sequence_parallel_mesh=self.sp_mesh)
-        return device_seq
+        return PackSpec.from_model_cfg(
+            self.config.model_cfg,
+            need_routed_experts=need_routed_experts,
+            offload_rollout_routed_experts=getattr(self.config, "offload_rollout_routed_experts", False),
+            position_layout="mrope_3d" if batch.attrs["use_3d_position_ids"] else "2d",
+            loss_keys=loss_keys,
+            require_teacher_targets=require_teacher_targets,
+            sp_mesh=self.sp_mesh,
+            device=self.device,
+        )
 
     def _train_update(self, items: list[ModelItem]) -> WorkerTrainLogItem:
         """Run one optimizer update for an already calibrated step.

@@ -2,6 +2,7 @@
 from typing import cast
 
 import torch
+import torch.distributed as dist
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
@@ -61,13 +62,16 @@ class SequenceContext:
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
     offload_rollout_routed_experts: bool
-    _rollout_routed_experts_sp_meta: tuple[int, int] | None
 
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
     _raw_inputs_embeds: torch.FloatTensor | None
     _shard_start: int
     _shard_size: int
+    # Length of the sequence before ``split`` added SP padding. Required to trim
+    # gathered tensors back to the original layout, because ``cu_seq_lens`` is
+    # rewritten to global *padded* coordinates during the split.
+    _global_seq_len: int | None
 
     def __init__(
         self,
@@ -95,13 +99,13 @@ class SequenceContext:
         mm_token_type_ids: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         offload_rollout_routed_experts: bool = False,
-        rollout_routed_experts_sp_meta: tuple[int, int] | None = None,
         # SP shard metadata: private, accessed via properties below
         raw_input_ids: torch.LongTensor | None = None,
         raw_inputs_embeds: torch.FloatTensor | None = None,
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
+        global_seq_len: int | None = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -137,12 +141,11 @@ class SequenceContext:
         self.mm_token_type_ids = mm_token_type_ids
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
-        assert rollout_routed_experts_sp_meta is None or rollout_routed_experts is not None
-        self._rollout_routed_experts_sp_meta = rollout_routed_experts_sp_meta
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._shard_start = shard_start
         self._shard_size = shard_size
+        self._global_seq_len = global_seq_len
         self.seq_idx = None
 
         # `DeviceMesh.get_local_rank` is not compatible with `torch.compile`, we calculate `_sp_rank` in
@@ -167,6 +170,62 @@ class SequenceContext:
     @property
     def sp_rank(self):
         return self._sp_rank
+
+    @property
+    def sp_mesh(self) -> DeviceMesh | None:
+        """Sequence-parallel mesh this context was split on, if any.
+
+        Returns:
+            DeviceMesh | None: The SP mesh, or ``None`` without sequence parallelism.
+        """
+        return self.sequence_parallel_mesh
+
+    @property
+    def global_seq_len(self) -> int:
+        """Sequence length before :meth:`split` added SP padding.
+
+        Returns:
+            int: The un-padded global sequence length.
+        """
+        if self._global_seq_len is not None:
+            return self._global_seq_len
+        if self.input_ids is not None:
+            return int(self.input_ids.shape[-1])
+        assert self.inputs_embeds is not None, "input_ids or inputs_embeds must be provided"
+        return int(self.inputs_embeds.shape[-2])
+
+    def gather_sequence(self, local: torch.Tensor, *, dim: int = 1) -> torch.Tensor:
+        """Gather one SP-local tensor back to the pre-split global layout.
+
+        This is the inverse of :meth:`split` for tensors produced by a model run on
+        the split context: without sequence parallelism it only trims the tensor to
+        :attr:`global_seq_len`; with SP it runs one all-gather and then trims the
+        trailing SP padding, so callers never track lengths or padding themselves.
+
+        Args:
+            local (torch.Tensor): This rank's SP-local tensor.
+            dim (int): Sequence dimension of ``local``. Defaults to 1.
+
+        Returns:
+            torch.Tensor: The full-length tensor covering the original sequence.
+        """
+        mesh = self.sequence_parallel_mesh
+        if mesh is None or mesh.size() <= 1:
+            gathered = local
+        else:
+            # Same all-gather as ``loss.utils.sp_gather``; kept generic so CPU
+            # process groups work in distributed tests.
+            shards = [torch.empty_like(local) for _ in range(mesh.size())]
+            dist.all_gather(shards, local.contiguous(), group=mesh.get_group())
+            gathered = torch.cat(shards, dim=dim)
+        if gathered.shape[dim] < self.global_seq_len:
+            raise ValueError(
+                f"Gathered tensor length {gathered.shape[dim]} along dim={dim} is shorter than "
+                f"global_seq_len={self.global_seq_len}; the tensor does not belong to this context"
+            )
+        if gathered.shape[dim] > self.global_seq_len:
+            return gathered.narrow(dim, 0, self.global_seq_len)
+        return gathered
 
     @property
     def shard_start(self) -> int:
@@ -225,14 +284,24 @@ class SequenceContext:
     def split(self, sequence_parallel_mesh: DeviceMesh | None = None) -> Self:
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
-        self.sequence_parallel_mesh = sequence_parallel_mesh
+        # ``cu_seq_lens`` is rewritten to padded coordinates below, so the original
+        # length must be remembered to gather SP outputs back to the real layout.
+        global_seq_len = self._global_seq_len
+        if global_seq_len is None:
+            if self.input_ids is not None:
+                global_seq_len = int(self.input_ids.shape[-1])
+            elif self.inputs_embeds is not None:
+                global_seq_len = int(self.inputs_embeds.shape[-2])
 
-        if sequence_parallel_mesh is None:
-            assert self._rollout_routed_experts_sp_meta is None, (
-                "Pre-sharded rollout_routed_experts requires a matching sequence_parallel_mesh in split()"
-            )
+        # No SP (or a size-1 mesh) is a true no-op: zero cloning, zero device sync,
+        # and ``gather_sequence`` shares the same predicate.
+        if sequence_parallel_mesh is None or sequence_parallel_mesh.size() <= 1:
+            self.sequence_parallel_mesh = sequence_parallel_mesh
+            self._sp_rank = 0
+            self._global_seq_len = global_seq_len
             return self
 
+        self.sequence_parallel_mesh = sequence_parallel_mesh
         multiple_of = sequence_parallel_mesh.size()
         if self.input_ids is not None:
             pad_input_ids = pad_to_multiple_of(self.input_ids, 0, multiple_of, 1)
@@ -289,33 +358,15 @@ class SequenceContext:
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
-            sp_rollout_routed_experts = self.rollout_routed_experts
-            sp_routed_meta: tuple[int, int] | None = None
-            if sp_rollout_routed_experts is not None:
-                assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
-                    f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
+            if self.rollout_routed_experts is not None:
+                assert isinstance(self.rollout_routed_experts, torch.Tensor), (
+                    f"rollout_routed_experts must be a tensor, but got {type(self.rollout_routed_experts)}"
                 )
-                expected_meta = (multiple_of, sequence_parallel_mesh.get_local_rank())
-                if self._rollout_routed_experts_sp_meta is not None:
-                    assert self._rollout_routed_experts_sp_meta == expected_meta, (
-                        f"Pre-sharded rollout_routed_experts SP meta {self._rollout_routed_experts_sp_meta} "
-                        f"!= expected {expected_meta}"
-                    )
-                    assert sp_rollout_routed_experts.size(0) == shard_size, (
-                        f"Pre-sharded rollout_routed_experts.size(0) {sp_rollout_routed_experts.size(0)} "
-                        f"!= SP shard_size {shard_size}"
-                    )
-                    sp_routed_meta = expected_meta
-                else:
-                    pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, multiple_of, 0)
-                    sp_rollout_routed_experts = split_for_sequence_parallel(
-                        pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
-                    )
-                    sp_routed_meta = expected_meta if multiple_of > 1 else None
-            else:
-                assert self._rollout_routed_experts_sp_meta is None, (
-                    "Pre-sharded rollout_routed_experts metadata set without rollout_routed_experts"
+                pad_rollout_routed_experts = pad_to_multiple_of(self.rollout_routed_experts, 0, multiple_of, 0)
+                rollout_routed_experts = split_for_sequence_parallel(
+                    pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
                 )
+                self.rollout_routed_experts = rollout_routed_experts
 
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
@@ -337,18 +388,16 @@ class SequenceContext:
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=sp_rollout_routed_experts,
+                rollout_routed_experts=self.rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
-                rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,
                 shard_size=shard_size,
+                global_seq_len=global_seq_len,
             )
             return sp_seq_ctx
         else:
-            assert self._rollout_routed_experts_sp_meta is None, (
-                "Pre-sharded rollout_routed_experts requires input_ids in split()"
-            )
+            self._global_seq_len = global_seq_len
             return self
 
     @classmethod
@@ -383,7 +432,6 @@ class SequenceContext:
 
         for seq_ctx in sequence_context_list:
             assert seq_ctx.sequence_parallel_mesh is None
-            assert seq_ctx._rollout_routed_experts_sp_meta is None
             if seq_ctx.input_ids is not None:
                 packed_input_ids.append(seq_ctx.input_ids)
             cu_seq_lens_q.append(
@@ -589,17 +637,6 @@ class SequenceContext:
         self._sp_rank = sp_mesh.get_local_rank()
         return self
 
-    def set_rollout_routed_experts(
-        self,
-        routed_experts: torch.Tensor | None,
-        *,
-        sp_meta: tuple[int, int] | None = None,
-    ) -> None:
-        """Update rollout_routed_experts and its SP shard metadata together."""
-        assert sp_meta is None or routed_experts is not None
-        self.rollout_routed_experts = routed_experts
-        self._rollout_routed_experts_sp_meta = sp_meta
-
     def copy(self, **overrides) -> Self:
         """Create a shallow copy of the SequenceContext with optional attribute
         overrides.
@@ -637,14 +674,11 @@ class SequenceContext:
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts
             ),
-            rollout_routed_experts_sp_meta=overrides.get(
-                "rollout_routed_experts_sp_meta",
-                self._rollout_routed_experts_sp_meta if "rollout_routed_experts" not in overrides else None,
-            ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
+            global_seq_len=overrides.get("global_seq_len", self._global_seq_len),
         )
 
     def to(self, device: torch.device | str):
@@ -749,7 +783,6 @@ class SequenceContext:
             "mm_token_type_ids": self.mm_token_type_ids,
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
-            "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
         }
 
     @classmethod

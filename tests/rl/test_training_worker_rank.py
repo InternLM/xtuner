@@ -564,14 +564,14 @@ class TestConfiguredTeacherLossKeys(unittest.TestCase):
         with_train_teacher = SimpleNamespace(
             rollout_teachers=[],
             train_teachers=[object()],
-            loss_config=SimpleNamespace(uses_sampled_token_targets=True),
+            loss_config=SimpleNamespace(uses_sampled_token_targets=True, tool_protocol_mode="off"),
         )
         worker = ActorWorker.__new__(ActorWorker)
         for config, expected in (
             (None, []),
             (topk, ["teacher_logprobs", "target_token_ids"]),
             (sampled, ["teacher_logprobs"]),
-            (with_train_teacher, ["teacher_indices"]),
+            (with_train_teacher, ["teacher_logprobs", "teacher_indices"]),
         ):
             with self.subTest(config=config):
                 worker.config = SimpleNamespace(distillation_config=config)

@@ -7,6 +7,9 @@
 - TestCriticLossSP
     - test_sp_value_loss_parity: SP 分片与 SP=1 参照的 loss / head 梯度 / hidden 梯度对齐
       (奇数长度、跨样本 ignore、空 rank、多 microbatch 共用全局分母,MSE / clipped 两分支)
+- TestCriticLossLikeBuild
+    - test_like_supplies_device_and_supervision_weight: like=seq_ctx 提供设备与全样本监督权重
+    - test_legacy_signature_still_accepts_sp_mesh: 旧签名保持可用
 """
 
 import os
@@ -18,6 +21,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.testing._internal.common_distributed import DistributedTestBase
 
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss.critic_loss import CriticLossConfig, CriticLossContext, CriticLossKwargs
 from xtuner.v1.loss.utils import sp_split
 from xtuner.v1.utils.test_utils import init_data_mesh
@@ -274,3 +278,31 @@ class TestCriticLossSP(DistributedTestBase):
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
+
+
+class TestCriticLossLikeBuild(unittest.TestCase):
+    """``CriticLossConfig.build(..., like=seq_ctx)`` 从 like 推导设备并保持旧签名。"""
+
+    def test_like_supplies_device_and_supervision_weight(self):
+        # 行为：like=seq_ctx 时监督权重按完整标签生成并随 like 设备返回。
+        labels = torch.tensor([[-100, 5, 6]])
+        returns = torch.zeros(1, 3)
+        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, 3, dtype=torch.long),), device="cpu")
+
+        ctx = CriticLossConfig().build({"shifted_labels": labels, "returns": returns}, like=seq_ctx)
+
+        assert ctx is not None
+        self.assertEqual(ctx.loss_kwargs.shifted_labels.device.type, "cpu")
+        self.assertEqual(ctx.loss_kwargs.loss_weight.tolist(), [[0.0, 1.0, 1.0]])
+
+    def test_legacy_signature_still_accepts_sp_mesh(self):
+        # 行为：不传 like 的旧签名保持可用。
+        labels = torch.tensor([[-100, 5, 6]])
+        returns = torch.zeros(1, 3)
+        ctx = CriticLossConfig().build(
+            {"shifted_labels": labels, "returns": returns},
+            sp_mesh=None,
+            device="cpu",
+        )
+        assert ctx is not None
+        self.assertEqual(ctx.loss_kwargs.returns.shape, labels.shape)

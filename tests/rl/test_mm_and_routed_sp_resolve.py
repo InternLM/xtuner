@@ -36,7 +36,9 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import (
     materialize_training_segments,
 )
 from xtuner.v1.rl.agent_loop_manager.sampler import Sampler, SamplerConfig
-from xtuner.v1.rl.trainer.train_batch import resolve_mm_inputs, resolve_pack_refs
+from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.trainer.pack import RankPlan
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch, resolve_mm_inputs
 from xtuner.v1.rl.utils.ray_utils import put_to_ray
 
 
@@ -56,12 +58,10 @@ def _install_fake_ray_put(monkeypatch) -> dict[ray.ObjectRef, object]:
     return store
 
 
-def _make_seq_ctx(seq_len: int, *, pixel_values=None, pixel_values_videos=None, rollout_routed_experts=None):
+def _make_seq_ctx(seq_len: int, *, pixel_values=None, pixel_values_videos=None):
     ctx = SequenceContext.from_input_ids((torch.arange(seq_len, dtype=torch.long).unsqueeze(0),), device="cpu")
     ctx.pixel_values = pixel_values
     ctx.pixel_values_videos = pixel_values_videos
-    if rollout_routed_experts is not None:
-        ctx.set_rollout_routed_experts(rollout_routed_experts)
     return ctx
 
 
@@ -127,8 +127,12 @@ class TestMediaDtypeRayStorage:
         assert len(store) == 2
 
         stored_img, stored_vid = store[img_ref], store[vid_ref]
-        assert isinstance(stored_img, torch.Tensor) and stored_img.dtype == torch.bfloat16 and stored_img.is_contiguous()
-        assert isinstance(stored_vid, torch.Tensor) and stored_vid.dtype == torch.bfloat16 and stored_vid.is_contiguous()
+        assert (
+            isinstance(stored_img, torch.Tensor) and stored_img.dtype == torch.bfloat16 and stored_img.is_contiguous()
+        )
+        assert (
+            isinstance(stored_vid, torch.Tensor) and stored_vid.dtype == torch.bfloat16 and stored_vid.is_contiguous()
+        )
         assert stored_img.device.type == "cpu" and stored_vid.device.type == "cpu"
         torch.testing.assert_close(stored_img, torch.from_numpy(img_np.copy()).to(torch.bfloat16))
         torch.testing.assert_close(stored_vid, vid_t.to(torch.bfloat16))
@@ -154,7 +158,9 @@ class TestMediaDtypeRayStorage:
         )
         put_to_ray(neg_state)
         stored_neg = store[neg_state.mm_info["pixel_values"]]
-        assert isinstance(stored_neg, torch.Tensor) and stored_neg.dtype == torch.bfloat16 and stored_neg.is_contiguous()
+        assert (
+            isinstance(stored_neg, torch.Tensor) and stored_neg.dtype == torch.bfloat16 and stored_neg.is_contiguous()
+        )
         assert stored_neg.device.type == "cpu"
         torch.testing.assert_close(stored_neg, torch.from_numpy(neg_base[::-1].copy()).to(torch.bfloat16))
         torch.testing.assert_close(
@@ -188,7 +194,10 @@ class TestMediaDtypeRayStorage:
         assert SamplerConfig(dataloader_cfg=dummy_dl_cfg, prompt_repeat_k=2).media_dtype == torch.bfloat16
         fp32_cfg = SamplerConfig(dataloader_cfg=dummy_dl_cfg, prompt_repeat_k=2, media_dtype=torch.float32)
         assert fp32_cfg.media_dtype == torch.float32
-        assert SamplerConfig(dataloader_cfg=dummy_dl_cfg, prompt_repeat_k=1, media_dtype=torch.float16).media_dtype == torch.float16
+        assert (
+            SamplerConfig(dataloader_cfg=dummy_dl_cfg, prompt_repeat_k=1, media_dtype=torch.float16).media_dtype
+            == torch.float16
+        )
         assert SamplerConfig(dataloader_cfg=dummy_dl_cfg, prompt_repeat_k=1, media_dtype=None).media_dtype is None
 
         class _SingleItemLoader:
@@ -202,11 +211,16 @@ class TestMediaDtypeRayStorage:
                 del epoch
 
         raw_pixels = np.linspace(-1.0, 1.0, 12, dtype=np.float32).reshape(4, 3)
-        bf16_group = Sampler(_SingleItemLoader(raw_pixels), prompt_repeat_k=2, replay_buffer=None).sample_from_dataloader()  # type: ignore[arg-type]
+        bf16_group = Sampler(
+            _SingleItemLoader(raw_pixels), prompt_repeat_k=2, replay_buffer=None
+        ).sample_from_dataloader()  # type: ignore[arg-type]
         assert store[bf16_group[0].mm_info["pixel_values"]].dtype == torch.bfloat16
 
         fp32_group = Sampler(
-            _SingleItemLoader(raw_pixels), prompt_repeat_k=2, replay_buffer=None, media_dtype=fp32_cfg.media_dtype  # type: ignore[arg-type]
+            _SingleItemLoader(raw_pixels),
+            prompt_repeat_k=2,
+            replay_buffer=None,
+            media_dtype=fp32_cfg.media_dtype,  # type: ignore[arg-type]
         ).sample_from_dataloader()
         fp32_stored = store[fp32_group[0].mm_info["pixel_values"]]
         assert isinstance(fp32_stored, torch.Tensor) and fp32_stored.dtype == torch.float32
@@ -270,9 +284,17 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         sp_rank = sp_mesh.get_local_rank()
 
         img_a = torch.arange(dp_rank * 100, dp_rank * 100 + 35, dtype=torch.float32).reshape(7, 5).to(torch.bfloat16)
-        img_b = torch.arange(dp_rank * 100 + 50, dp_rank * 100 + 100, dtype=torch.float32).reshape(10, 5).to(torch.bfloat16)
+        img_b = (
+            torch.arange(dp_rank * 100 + 50, dp_rank * 100 + 100, dtype=torch.float32)
+            .reshape(10, 5)
+            .to(torch.bfloat16)
+        )
         vid_a = torch.arange(dp_rank * 200, dp_rank * 200 + 36, dtype=torch.float32).reshape(9, 4).to(torch.bfloat16)
-        ref_img_a, ref_img_b, ref_vid_a = _fake_ref(dp_rank * 10 + 1), _fake_ref(dp_rank * 10 + 2), _fake_ref(dp_rank * 10 + 3)
+        ref_img_a, ref_img_b, ref_vid_a = (
+            _fake_ref(dp_rank * 10 + 1),
+            _fake_ref(dp_rank * 10 + 2),
+            _fake_ref(dp_rank * 10 + 3),
+        )
         local_store: dict[ray.ObjectRef, object] = {ref_img_a: img_a, ref_img_b: img_b, ref_vid_a: vid_a}
         mm_refs = {ref_img_a, ref_img_b, ref_vid_a}
         mm_ray_get_calls = 0
@@ -293,21 +315,35 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         assert ctx_mm.pixel_values.equal(torch.cat([img_a, img_b], dim=0))
         assert ctx_mm.pixel_values_videos.equal(vid_a)
 
-        # 2) resolve_pack_refs: 像素走 SP rank 0 广播，routed_experts 保留 PR #2449 本地 SP 预分片。
+        # 2) TrainBatch.iter_packs: 像素走 SP rank 0 广播，routed_experts 在 split 后按本地 SP 区间预分片。
         r0 = np.array([[[dp_rank, 32768], [40000, 65535]], [[10 + dp_rank, 32769], [50000, 65534]]], dtype=np.uint16)
         pix = torch.full((6, 4), float(dp_rank + 1), dtype=torch.bfloat16)
         ref_r0, ref_pix = _fake_ref(1000 + dp_rank * 10 + 1), _fake_ref(1000 + dp_rank * 10 + 2)
         mm_refs.add(ref_pix)
         local_store.update({ref_r0: r0, ref_pix: pix})
 
-        ctx_pack = _make_seq_ctx(2, pixel_values=[ref_pix], rollout_routed_experts=[ref_r0])
+        state = RolloutState(message=[], prompt_ids=[1], response_ids=[2, 3], mm_info={"pixel_values": ref_pix})
+        state.set_training_fields(input_ids=[1, 2, 3], labels=[-100, 2, 3], logprobs=None)
+        state.routed_experts = ref_r0
         cfg = SimpleNamespace(n_routed_experts=65536, num_hidden_layers=2, num_experts_per_tok=2)
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": True},
+            DistillationTrainerAdapter(None),
+            pack_max_length=2,
+            model_cfg=cfg,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        spec = PackSpec(need_visual=True, need_routed_experts=True, sp_mesh=sp_mesh, device="cpu")
         with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
-            resolve_pack_refs(ctx_pack, model_cfg=cfg, pack_max_length=2, sp_mesh=sp_mesh)
+            ready_pack = next(batch.iter_packs([(0,)], spec))
         assert mm_ray_get_calls == (3 if sp_rank == 0 else 0)
-        assert ctx_pack.pixel_values.equal(pix)
-        assert ctx_pack.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))
-        assert ctx_pack.split(sequence_parallel_mesh=sp_mesh).rollout_routed_experts is ctx_pack.rollout_routed_experts
+        assert ready_pack.seq_ctx.pixel_values.equal(pix)
+        assert ready_pack.seq_ctx.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))
+        assert ready_pack.seq_ctx.input_ids.shape[1] == 1
+        assert ready_pack.seq_ctx.global_seq_len == 2
 
         # 3) Leader 异常（ray.get 抛错或空 ref 列表）经 metadata 通道同步至 follower，防止阻塞。
         for ctx_bad, patch_kwargs, expected_leader_err in [

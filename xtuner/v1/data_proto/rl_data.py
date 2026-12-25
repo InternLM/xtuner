@@ -150,6 +150,8 @@ class RolloutState(BaseModel):
     proxy_attn_flops: float | None = None
     data_source: dict[str, Any] | str | None = None
     mm_info: MultimodalInfo | None = None
+    # 与 routed_experts_shared 对称：Sampler 跨 K 份 sibling 共享像素 Ray Ref 时置 True。
+    mm_info_shared: bool = False
     reward_model: dict[str, Any] | None = None
 
     # --- InferEngine 输入 ---
@@ -206,6 +208,63 @@ class RolloutState(BaseModel):
             self.rollout_id = self.uid
         else:
             self.uid = self.rollout_id
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        # 兼容 PR 5 之前由 torch.save/pickle 落盘的历史 replay_buffer.pth：Pydantic v2 的
+        # __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
+        if "mm_info_shared" not in self.__dict__:
+            object.__setattr__(self, "mm_info_shared", False)
+
+    def clone_for_attempt(
+        self,
+        *,
+        group_id: int,
+        rollout_id: int,
+        session_id: int,
+        share_mm_info: bool | None = None,
+    ) -> RolloutState:
+        """Derive one Attempt state with its own identity and mutable
+        containers.
+
+        Read-only prompt payloads (``message``, ``prompt_ids``, ``position_ids``, ``mm_info`` and
+        dataset ``extra_fields`` values such as ``task``/``train_prompt_ids``) stay shared by
+        reference, so cloning never copies large token lists or pixel arrays. Callers must not
+        mutate those shared payloads in place; rebind the whole field instead.
+
+        When ``mm_info`` is shared with the derived Attempts, the source template is marked
+        ``mm_info_shared`` as well, so dropping the template detaches its references without
+        freeing a live sibling's pixels.
+
+        Args:
+            group_id (int): Group shared by all sibling Attempts of one prompt.
+            rollout_id (int): Identity of this Attempt; also written to the deprecated ``uid``.
+            session_id (int): Inference session routed to this Attempt.
+            share_mm_info (bool | None): Whether this Attempt shares its ``mm_info`` Ray refs with
+                siblings. Defaults to ``True`` when ``mm_info`` is present.
+
+        Returns:
+            RolloutState: A new Attempt sharing read-only payloads with ``self``.
+        """
+        if self.routed_experts is not None:
+            raise ValueError("clone_for_attempt expects an unexecuted prompt RolloutState without routed_experts")
+        if share_mm_info is False and self.mm_info_shared:
+            raise ValueError("Cannot derive an unshared Attempt from a RolloutState with mm_info_shared=True")
+        is_shared_mm = self.mm_info is not None and (True if share_mm_info is None else share_mm_info)
+        if is_shared_mm:
+            self.mm_info_shared = True
+        return self.model_copy(
+            update={
+                "group_id": group_id,
+                "rollout_id": rollout_id,
+                "uid": rollout_id,
+                "session_id": session_id,
+                "mm_info_shared": is_shared_mm,
+                # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/train_prompt_ids 等仍共享引用。
+                "extra_fields": dict(self.extra_fields),
+                "sample_params": self.sample_params.model_copy(deep=True),
+            }
+        )
 
     def set_training_fields(self, *, input_ids: list[int], labels: list[int], logprobs: list[float] | None) -> None:
         """Validate and publish the full, unshifted training fields.
@@ -364,6 +423,11 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     if rollout_state.routed_experts_shared:
         rollout_state.routed_experts = None
         rollout_state.routed_experts_shared = False
+    # Sampler 克隆共享同一份像素 Ray Ref：单份 discard 仅解绑本份，交给 Ray 引用计数回收，
+    # 避免在遍历 mm_info 时就地清空 sibling 仍在使用的 ObjectRef。
+    if rollout_state.mm_info_shared:
+        rollout_state.mm_info = None
+        rollout_state.mm_info_shared = False
     refs: list[ObjectRef] = []
 
     def clear_object_refs(value: Any) -> Any:

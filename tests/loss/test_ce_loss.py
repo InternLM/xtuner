@@ -1,8 +1,25 @@
+"""Cross-entropy loss calibration and `build(..., like=seq_ctx)` CPU-first sharding.
+
+Covered behavior:
+- TestCELoss
+    - test_global_loss_reduction: token 归一化的 eager/chunk 全局 loss 与梯度
+    - test_other_loss_reduction: sample/square 归一化的全局权重
+- TestCELossWithSP
+    - test_sp_global_loss_reduction / test_sp_others_loss_reduction: SP=2 全局 loss 对齐
+- TestCELossLikeBuild
+    - test_like_supplies_packed_boundaries_and_device: like 提供 packed 边界与设备
+    - test_legacy_signature_matches_like_build: 旧签名与 like 路径数值一致
+- TestLossBuildLikeCPUFirst
+    - test_base_rl_and_distillation_split_on_cpu_before_to: sp_split 先于 to(device)，只搬 1/sp_size 分片
+    - test_resolve_build_target_rejects_conflicting_mesh: sp_mesh 与 like mesh 冲突报错
+"""
+
 import os
 from functools import wraps
 from unittest import TestCase
 
 import parametrize
+import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -12,6 +29,7 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.utils import pad_to_multiple_of, split_for_sequence_parallel
 from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
 from xtuner.v1.loss.utils import cal_global_grad_tokens, cal_global_sum_loss_weight, len2weight
+from xtuner.v1.rl.loss import DistillationLossConfig, GRPOLossConfig
 from xtuner.v1.utils.test_utils import assert_verbose_allclose, init_data_mesh
 
 
@@ -424,3 +442,144 @@ class TestCELossWithSP(DistributedTestBase):
     @property
     def world_size(self) -> int:
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
+
+
+class TestCELossLikeBuild(TestCase):
+    """``build(..., like=seq_ctx)`` 保持旧签名，并从 like 推导 packed 边界与输出设备。"""
+
+    def test_like_supplies_packed_boundaries_and_device(self):
+        # 行为：sample reduction 使用 like 的 packed 边界计算权重，输出留在 like 设备。
+        labels = torch.tensor([[-100, 5, 6, -100]])
+        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
+
+        ctx = CELossConfig(loss_reduction="sample").build({"shifted_labels": labels}, like=seq_ctx)
+
+        assert ctx is not None
+        self.assertEqual(ctx.loss_kwargs.shifted_labels.device.type, "cpu")
+        self.assertEqual(ctx.loss_kwargs.loss_weight.tolist(), [[0.0, 0.5, 0.5, 0.0]])
+
+    def test_legacy_signature_matches_like_build(self):
+        # 行为：旧签名 build(data, seq_ctx=..., device=...) 与 like= 路径数值一致。
+        labels = torch.tensor([[-100, 5, 6, 7]])
+        seq_ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
+        cfg = CELossConfig(loss_reduction="sample")
+
+        by_like = cfg.build({"shifted_labels": labels}, like=seq_ctx)
+        legacy = cfg.build({"shifted_labels": labels, "seq_ctx": seq_ctx}, device="cpu")
+
+        assert by_like is not None and legacy is not None
+        torch.testing.assert_close(by_like.loss_kwargs.loss_weight, legacy.loss_kwargs.loss_weight)
+
+
+class _FakeSPMesh:
+    def size(self) -> int:
+        return 2
+
+    def get_local_rank(self) -> int:
+        return 0
+
+
+def _cpu_split(tensor: torch.Tensor, split_dim: int, padding_value) -> torch.Tensor:
+    pad = (-tensor.shape[split_dim]) % 2
+    if pad:
+        shape = list(tensor.shape)
+        shape[split_dim] = pad
+        tensor = torch.cat([tensor, torch.full(shape, padding_value, dtype=tensor.dtype)], dim=split_dim)
+    return tensor.narrow(split_dim, 0, tensor.shape[split_dim] // 2)
+
+
+class TestLossBuildLikeCPUFirst(TestCase):
+    """`build(..., like=...)` 必须在 CPU 完成 sp_split，再把 1/sp_size 分片搬到 device。"""
+
+    def _instrument(self, modules, to_cls):
+        events: list[tuple] = []
+        originals = [(module, module.sp_split) for module in modules]
+        original_to = to_cls.to
+
+        def recording_split(tensor, sp_mesh, split_dim, padding_value):
+            events.append(("sp_split", tensor.device.type, list(tensor.shape)))
+            return _cpu_split(tensor, split_dim, padding_value)
+
+        def recording_to(self, device):
+            tensor_shapes = {key: list(value.shape) for key, value in self.__dict__.items() if torch.is_tensor(value)}
+            events.append(("to", str(device), tensor_shapes))
+            return original_to(self, device)
+
+        for module, _ in originals:
+            module.sp_split = recording_split
+        to_cls.to = recording_to
+        return events, originals, original_to
+
+    @staticmethod
+    def _restore(originals, to_cls, original_to):
+        for module, original in originals:
+            module.sp_split = original
+        to_cls.to = original_to
+
+    @staticmethod
+    def _fake_split_ctx() -> SequenceContext:
+        ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
+        ctx.sequence_parallel_mesh = _FakeSPMesh()  # type: ignore[assignment]
+        ctx._sp_rank = 0
+        return ctx
+
+    def test_base_rl_and_distillation_split_on_cpu_before_to(self):
+        # 行为：GRPO/Distillation 的 sp_split 全部先于 to(device)，且 to 只看到 1/2 本地分片。
+        import xtuner.v1.loss.ce_loss as ce_mod
+        import xtuner.v1.rl.loss.base_loss as rl_mod
+        import xtuner.v1.rl.loss.distillation_loss as distill_mod
+        from xtuner.v1.rl.loss.base_loss import BaseRLLossKwargs
+
+        ctx = self._fake_split_ctx()
+        labels = torch.tensor([[-100, 5, 6, 7]])
+        advantages = torch.ones(1, 4)
+        rollout_logprobs = torch.full((1, 4), -0.3)
+        modules = [ce_mod, rl_mod, distill_mod]
+
+        events, originals, original_to = self._instrument(modules, BaseRLLossKwargs)
+        try:
+            grpo = GRPOLossConfig(policy_loss_cfg={"loss_type": "vanilla"}).build(
+                {"shifted_labels": labels, "advantages": advantages, "rollout_logprobs": rollout_logprobs},
+                like=ctx,
+            )
+        finally:
+            self._restore(originals, BaseRLLossKwargs, original_to)
+        assert grpo is not None
+        names = [event[0] for event in events]
+        self.assertEqual(names[-1], "to")
+        self.assertNotIn("sp_split", names[names.index("to") :])
+        self.assertTrue(all(event[1] == "cpu" for event in events if event[0] == "sp_split"))
+        to_shapes = events[-1][2]
+        self.assertEqual(to_shapes["shifted_labels"], [1, 2])
+        self.assertEqual(to_shapes["advantages"], [1, 2])
+        self.assertEqual(to_shapes["rollout_logprobs"], [1, 2])
+
+        events, originals, original_to = self._instrument(modules, BaseRLLossKwargs)
+        try:
+            distill = DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"}).build(
+                {
+                    "shifted_labels": labels,
+                    "advantages": advantages,
+                    "rollout_logprobs": rollout_logprobs,
+                    "teacher_logprobs": torch.full((1, 4), -0.2),
+                },
+                like=ctx,
+            )
+        finally:
+            self._restore(originals, BaseRLLossKwargs, original_to)
+        assert distill is not None
+        names = [event[0] for event in events]
+        self.assertEqual(names[-1], "to")
+        self.assertNotIn("sp_split", names[names.index("to") :])
+        self.assertTrue(all(event[1] == "cpu" for event in events if event[0] == "sp_split"))
+        self.assertEqual(events[-1][2]["teacher_logprobs"], [1, 2])
+
+    def test_resolve_build_target_rejects_conflicting_mesh(self):
+        # 行为：sp_mesh 与 like 的 mesh 不是同一对象时直接报错，避免静默覆盖。
+        ctx = self._fake_split_ctx()
+        labels = torch.tensor([[-100, 5, 6, 7]])
+        cfg = GRPOLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
+        data = {"shifted_labels": labels, "advantages": torch.ones(1, 4)}
+
+        with pytest.raises(ValueError, match="Conflicting sp_mesh"):
+            cfg.build(data, sp_mesh=_FakeSPMesh(), like=ctx, device="cpu")  # type: ignore[arg-type]
