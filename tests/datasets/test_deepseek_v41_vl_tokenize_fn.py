@@ -450,7 +450,8 @@ class TestCachePath:
         spelling = "<｜another_image｜>"
         tokenizer.add_tokens([spelling])
         image_token_id = tokenizer.convert_tokens_to_ids(spelling)
-        function = build(tokenizer, write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id))
+        model_path = write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id)
+        function = build(tokenizer, model_path, literal_special_tokens=False)
         item = {"messages": [{"role": "user", "content": f"Look {spelling}"}, {"role": "assistant", "content": "x"}]}
         function.set_state("cache")
         assert _discarded(function(item))

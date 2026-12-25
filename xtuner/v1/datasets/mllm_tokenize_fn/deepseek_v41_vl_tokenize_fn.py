@@ -1,11 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block in a user message or tool reply is rendered as a placeholder and expanded into its
-image span. The span length follows from the pixel size of the image alone, so the cache path counts
-the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
-runtime path reads the images and produces their patches. Both paths tokenize the conversation the
-same way.
+An image block in a user message or tool reply is rendered as a placeholder and expanded into its image span. The span
+length follows from the pixel size of the image alone, so the cache path counts the tokens of a sample from the
+``image_wh`` of its image blocks, without reading the images, and the runtime path reads the images and produces their
+patches. Both paths tokenize the conversation the same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """
@@ -72,7 +71,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Enabled by default to match official DeepSeek-V4.1 encoding.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -95,7 +94,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         min_pixels: int | None = None,
         max_pixels: int | None = None,
         max_image_tokens: int | None = None,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> None:
         if max_length is not None and max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -298,7 +297,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
         max_pixels (int | None): Maximum padded area in pixels per image.
         max_image_tokens (int | None): Per-image token limit including row separators and delimiters.
         literal_special_tokens (bool): Treat added-token spellings in data as ordinary text. Requires
-            a fast tokenizer. Off by default for compatibility with existing datasets.
+            a fast tokenizer. Enabled by default to match official DeepSeek-V4.1 encoding.
         oss_loader_cfg (OSSLoaderConfig | None): Backend that reads images from OSS.
     """
 
@@ -308,7 +307,7 @@ class DeepseekV41VLTokenizeFnConfig(BaseMLLMTokenizeFnConfig):
     min_pixels: int | None = Field(default=None, gt=0)
     max_pixels: int | None = Field(default=None, gt=0)
     max_image_tokens: int | None = Field(default=None, ge=4)
-    literal_special_tokens: bool = False
+    literal_special_tokens: bool = True
     oss_loader_cfg: OSSLoaderConfig | None = None
 
     @model_validator(mode="after")
