@@ -56,7 +56,10 @@ class SequenceContext:
     # Glm53VL
     pixel_values_videos: torch.FloatTensor | None
     video_grid_thw: torch.Tensor | None
-    mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids
+    mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids.
+    # The values other than 0 are each model's own: GLM-5.3 writes 1 for an image and 2 for a video,
+    # DeepSeek-V4.1 writes 1 to 4 inside an image span (messages/deepseek_v41_chat.py). Zero is the one
+    # value shared code relies on: padding and a sequence-parallel shard are filled with it.
 
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
