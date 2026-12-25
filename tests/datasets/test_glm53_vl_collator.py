@@ -235,6 +235,20 @@ class TestGlm53VlSftCollator:
         assert seq_ctx.image_grid_thw is None
         assert (seq_ctx.mm_token_type_ids == 0).all()
 
+    def test_a_lone_item_is_a_pack_of_one(self):
+        # pack_level="none" 时一批是一个个样本，不是一包：单个样本照常处理，结果和装成一包一样。
+        item = _glm53_item(text_len=10, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=2)
+        common = dict(
+            pack_max_length=32,
+            padding_token_idx=0,
+            image_token_id=self.IMAGE_TOKEN_ID,
+            merge_unit=self.MERGE_UNIT,
+        )
+        lone = glm53_vl_sft_collator([item], **common)
+        packed = glm53_vl_sft_collator([[item]], **common)
+        assert torch.equal(lone[0]["seq_ctx"].input_ids, packed[0]["seq_ctx"].input_ids)
+        assert torch.equal(lone[0]["seq_ctx"].mm_token_type_ids, packed[0]["seq_ctx"].mm_token_type_ids)
+
     def test_glm53_collator_drops_placeholder_mismatch_sample(self, monkeypatch: pytest.MonkeyPatch):
         # 纯文本样本带字面 image_token_id（input_ids 含占位 token 但 num_img_tokens=0，线上
         # 256 卡 Step 8 崩溃的根因样本形态）：打包前丢弃并告警，pack 里其余样本正常训练，
