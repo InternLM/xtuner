@@ -461,7 +461,7 @@ class TestOfficial1214Parity:
         messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]
         chat = DeepseekV41ChatMessages(messages=messages, thinking_mode=None)
         prompt = chat.get_prompt()
-        assert "Reasoning Effort: 75 " in prompt
+        assert "Reasoning Effort: 100 " in prompt
         assert prompt.endswith(f"{THINK_START}{THINK_END}world{EOS}")
         labels = chat.tokenize(tokenizer)["labels"]
         assert [label for label in labels if label != IGNORE_INDEX] == tokenizer.encode(

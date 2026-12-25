@@ -56,7 +56,7 @@ CHECKPOINT = os.environ.get("XTUNER_TEST_DEEPSEEK_V41_WEIGHTS")
 REFERENCE = os.environ.get("XTUNER_TEST_AUTOMODEL_DIR")
 REFERENCE_TEMPLATE = "examples/llm_finetune/deepseek_v41/tulu3_chat_template.jinja"
 DEFAULT_PREFIX = (
-    f"{BOS}{SYSTEM}Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+    f"{BOS}{SYSTEM}Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 )
 
 
