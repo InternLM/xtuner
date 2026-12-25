@@ -117,6 +117,9 @@ CHAT_TEMPLATE_MAP = {
         stop_words=["<｜end▁of▁sentence｜>"],
         sep="",
     ),
+    # Rendered by `DeepseekV41ChatMessages`, not by format strings, so none is given. Nothing reads the
+    # stop words yet; they are kept because every template carries them.
+    "deepseek-v4.1": HybridChatTemplate(stop_words=["<｜end▁of▁sentence｜>"], sep=""),
 }
 
 __all__ = ["ChatTemplate", "HybridChatTemplate"]
