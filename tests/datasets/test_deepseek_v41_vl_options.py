@@ -21,9 +21,19 @@ from copy import deepcopy
 import pytest
 import torch
 from PIL import Image
+from tokenizers.normalizers import Lowercase
 
 from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import EOS, IMAGE_PLACEHOLDER, TEXT, THINK_END, THINK_START
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
+    BOS,
+    EOS,
+    IMAGE_PLACEHOLDER,
+    TEXT,
+    THINK_END,
+    THINK_START,
+    USER,
+    DeepseekV41ChatMessages,
+)
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_vl_tokenize_fn import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunctionConfig
 from xtuner.v1.utils import IGNORE_INDEX
@@ -222,10 +232,10 @@ class TestLiteralControls:
 
     def test_literal_image_and_thinking(self, build, tmp_path):
         # 同一轮既有真实图像和思考标记，又有用户和助手引用的同名字符串。
-        fn = build(min_pixels=1, literal_special_tokens=True)
+        fn = build(min_pixels=1)
         tokenizer = fn.tokenizer
         before = tokenizer.backend_tokenizer.to_str()
-        literal = IMAGE_PLACEHOLDER + THINK_END + EOS
+        literal = THINK_END + EOS
         item = {
             "messages": [
                 {"role": "user", "content": [_image("a.png", 42, 42), {"type": "text", "text": literal}]},
@@ -245,7 +255,116 @@ class TestLiteralControls:
         assert out["labels"].count(tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)) == 0
         assert out["labels"][-1] == tokenizer.eos_token_id
         assert before == tokenizer.backend_tokenizer.to_str()
-        assert fn.hash() != build(min_pixels=1).hash()
+
+    @pytest.mark.parametrize("literal", [True, False])
+    @pytest.mark.parametrize(
+        "index, field", [(0, "content"), (1, "content"), (2, "content"), (2, "reasoning_content"), (3, "content")]
+    )
+    def test_reject_text_placeholder(self, literal, index, field):
+        # 即使历史推理会被丢弃，正文里的图片占位符也必须拒绝。
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "query"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "a", "function": {"name": "lookup", "arguments": {}}}],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "result"},
+            {"role": "user", "content": "next"},
+        ]
+        messages[index][field] = "before" + IMAGE_PLACEHOLDER + "after"
+        with pytest.raises(ValueError, match="image placeholder"):
+            DeepseekV41ChatMessages(messages=messages).tokenize(tiny_tokenizer(), literal_special_tokens=literal)
+
+    def test_literal_hash(self, build):
+        # 缓存键使用实际生效的字面编码开关。
+        assert (
+            build().hash() == build(literal_special_tokens=True).hash() != build(literal_special_tokens=False).hash()
+        )
+
+    def test_added_tokens_refresh_literal_encoding(self, build):
+        # 先填充缓存，再用大小写归一化区分扩词前后的后端快照。
+        fn = build()
+        tokenizer = fn.tokenizer
+        fn({"messages": [{"role": "user", "content": THINK_START}]})
+        tokenizer.backend_tokenizer.normalizer = Lowercase()
+        tokenizer.add_tokens(["<new>"])
+        ids = fn({"messages": [{"role": "user", "content": "WORLD <new>"}]})["input_ids"]
+        assert tokenizer.convert_tokens_to_ids("world") in ids
+        assert tokenizer.convert_tokens_to_ids("<new>") not in ids
+
+    def test_grounding_tokens_preserved_only_in_assistant(self, build):
+        # 四对开闭标签在助手正文、思考与参数键值各保留一次，在用户、工具名和结果中按字面拆分。
+        vl_fn = build()
+        tokenizer = vl_fn.tokenizer
+        grounding = [f"<｜{prefix}{name}｜>" for name in ("ref", "box", "point", "polygon") for prefix in ("", "/")]
+        tokenizer.add_tokens(grounding)
+        text = "".join(grounding) + THINK_START
+        item = {
+            "thinking_mode": "thinking",
+            "drop_thinking": False,
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "reasoning_content": text,
+                    "content": text,
+                    "tool_calls": [{"id": "c1", "function": {"name": text, "arguments": {text: text}}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": text},
+                {"role": "assistant", "content": "ok"},
+            ],
+        }
+        vl_out = vl_fn(item)
+        text_out = DeepseekV41ChatMessages.from_sample(item["messages"], item).tokenize(tokenizer)
+        ids = tokenizer.convert_tokens_to_ids(grounding)
+        for field in ("input_ids", "labels"):
+            assert vl_out[field] == text_out[field]
+            assert [i for i in vl_out[field] if i in ids] == ids * 4
+        assert vl_out["input_ids"].count(tokenizer.convert_tokens_to_ids(THINK_START)) == 2
+
+    def test_literal_isolation_padding_truncation_and_reused_prompt(self):
+        # 忽略后端 padding/truncation 且不改调用方配置；旧 prompt 作字面输入不注入额外角色控制符。
+        base_tok = tiny_tokenizer()
+        configured = tiny_tokenizer()
+        configured.backend_tokenizer.enable_padding(length=16, pad_id=2)
+        configured.backend_tokenizer.enable_truncation(max_length=2)
+
+        sample = {
+            "thinking_mode": "thinking",
+            "messages": [
+                {"role": "user", "content": "Hello world thanks for asking " + THINK_START},
+                {"role": "assistant", "reasoning_content": "好的", "content": "Sure"},
+            ],
+        }
+        chat = DeepseekV41ChatMessages.from_sample(sample["messages"], sample)
+        expected = chat.tokenize(base_tok)
+        actual = chat.tokenize(configured)
+        assert actual["input_ids"] == expected["input_ids"]
+        assert actual["labels"] == expected["labels"]
+        assert configured.backend_tokenizer.padding is not None
+        assert configured.backend_tokenizer.truncation is not None
+
+        previous = DeepseekV41ChatMessages(
+            messages=[{"role": "user", "content": "Hello"}], thinking_mode="chat"
+        ).get_prompt()
+        reused = {
+            "thinking_mode": "chat",
+            "messages": [
+                {"role": "user", "content": previous},
+                {
+                    "role": "assistant",
+                    "content": "Sure",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "echo", "arguments": {}}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": previous},
+                {"role": "assistant", "content": "world"},
+            ],
+        }
+        reused_out = DeepseekV41ChatMessages.from_sample(reused["messages"], reused).tokenize(base_tok)
+        assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(BOS)) == 1
+        assert reused_out["input_ids"].count(base_tok.convert_tokens_to_ids(USER)) == 2
 
     def test_literal_tool_fields(self, tmp_path):
         # 字段中的伪控制符按正文编码，不影响模板引入的 DSML、思考或结束标记的监督。
@@ -272,7 +391,7 @@ class TestLiteralControls:
                 ],
             }
 
-        literal = "<｜latest_reminder｜>" + THINK_START + "｜DSML｜" + THINK_END + EOS + IMAGE_PLACEHOLDER
+        literal = "<｜latest_reminder｜>" + THINK_START + "｜DSML｜" + THINK_END + EOS
         actual, expected = fn(sample(literal)), fn(sample("Hello"))
         ids = set(tokenizer.get_added_vocab().values()) - {tokenizer.unk_token_id}
         for field in ("input_ids", "labels"):

@@ -32,7 +32,13 @@ from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.templates import HybridChatTemplate
 from xtuner.v1.utils import IGNORE_INDEX
 
-from .deepseek_v41_tools import iter_content_parts, merge_tool_results, render_tool_calls, render_tool_schemas
+from .deepseek_v41_tools import (
+    append_assistant_literal,
+    iter_content_parts,
+    merge_tool_results,
+    render_tool_calls,
+    render_tool_schemas,
+)
 from .literal_tokens import encode_with_literal_spans
 
 
@@ -184,7 +190,7 @@ def render_deepseek_v41_chat(
     thinking_mode: ThinkingMode | None = None,
     reasoning_effort: str | int | None = None,
     drop_thinking: bool = True,
-    literal_special_tokens: bool = False,
+    literal_special_tokens: bool = True,
 ) -> list[Piece]:
     """Render the prompt and its assistant supervision boundaries.
 
@@ -239,42 +245,48 @@ def render_deepseek_v41_chat(
             loss = message.get("loss")
             supervised = True if loss is None else bool(loss)
             reason = _reasoning(message)
-            if not literal_special_tokens:
-                _reject_placeholder(reason)
+            _reject_placeholder(reason)
             keep = thinking and (not drop_history or i > last_user)
             pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if keep else THINK_END, False, True)]
             if keep:
-                spans = _literal_spans(reason, literal_special_tokens)
+                spans = [] if literal_special_tokens else None
+                append_assistant_literal("", reason, spans)
                 pieces += [Piece(reason, supervised, False, literal_spans=spans), Piece(THINK_END, supervised, True)]
-            # 答案和工具调用共享 BPE 边界，仅模板生成的 DSML 标记保留控制符 ID。
-            spans = _literal_spans(text, literal_special_tokens)
+            # 答案和工具调用共享 BPE 边界，仅模板生成的 DSML 标记与 8 个 Grounding 标记保留控制符 ID。
+            spans = [] if literal_special_tokens else None
+            append_assistant_literal("", text, spans)
             text += render_tool_calls(message.get("tool_calls") or [], literal_spans=spans, offset=len(text))
             pieces.append(Piece(text, supervised, False, literal_spans=spans))
             if not message.get("wo_eos", False):
                 pieces.append(Piece(EOS, supervised, True))
     if add_generation_prompt:
         pieces += [Piece(ASSISTANT_TOKEN, False, True), Piece(THINK_START if thinking else THINK_END, False, True)]
-    if not literal_special_tokens:
-        for piece in pieces:
-            if not piece.image:
-                _reject_placeholder(piece.text)
+    for piece in pieces:
+        if not piece.image:
+            _reject_placeholder(piece.text)
     return pieces
 
 
-def check_special_tokens(tokenizer: PreTrainedTokenizer) -> set[int]:
+def check_special_tokens(tokenizer: PreTrainedTokenizer, added_vocab: Mapping[str, int] | None = None) -> set[int]:
     """Fail early, with ``ValueError``, when the tokenizer does not carry the
     special tokens as single added tokens.
 
     Args:
         tokenizer (PreTrainedTokenizer): Tokenizer of a DeepSeek-V4.1 checkpoint.
+        added_vocab (Mapping[str, int] | None): Pre-fetched added vocabulary, if available.
 
     Returns:
         set[int]: All added IDs for checking literal data fields across the conversation.
     """
-    added = tokenizer.get_added_vocab()
+    added = tokenizer.get_added_vocab() if added_vocab is None else added_vocab
     for token in SPECIAL_TOKENS:
-        ids = tokenizer.encode(token, add_special_tokens=False)
-        if token not in added or len(ids) != 1 or ids[0] != added[token]:
+        if token not in added:
+            raise ValueError(f"The tokenizer does not carry {token} as a single added token")
+        if hasattr(tokenizer, "backend_tokenizer"):
+            ids, _ = encode_with_literal_spans(tokenizer, token, None)
+        else:
+            ids = tokenizer.encode(token, add_special_tokens=False)
+        if len(ids) != 1 or ids[0] != added[token]:
             raise ValueError(f"The tokenizer does not carry {token} as a single added token")
     return set(added.values())
 
@@ -296,8 +308,8 @@ def llm_grid(n_vit_h: int, n_vit_w: int, downsample_ratio: int) -> Tuple[int, in
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
-    """Tokens of one image span: the tokens of the grid, one ``[IMAGE_NEW_LINE]``
-    per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
+    """Tokens of one image span: the tokens of the grid, one
+    ``[IMAGE_NEW_LINE]`` per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
 
     Args:
         n_llm_h (int): Token rows of the image.
@@ -363,7 +375,8 @@ def tokenize_deepseek_v41_pieces(
         raise RuntimeError(
             f"The conversation has {placeholders} image placeholders, got {len(image_spans)} image spans"
         )
-    added_ids = check_special_tokens(tokenizer)
+    added_vocab = tokenizer.get_added_vocab()
+    added_ids = check_special_tokens(tokenizer, added_vocab)
     input_ids: List[int] = []
     labels: List[int] = []
     token_types: List[int] = []
@@ -373,8 +386,11 @@ def tokenize_deepseek_v41_pieces(
             ids, types = image_spans[next_image]
             next_image += 1
         elif piece.special:
-            ids, types = [tokenizer.convert_tokens_to_ids(piece.text)], []
-        elif piece.literal_spans:
+            token_id = added_vocab.get(piece.text)
+            if token_id is None:
+                raise ValueError(f"Tokenizer does not define control token {piece.text!r}")
+            ids, types = [token_id], []
+        elif piece.text and (piece.literal_spans is not None or hasattr(tokenizer, "backend_tokenizer")):
             ids, _ = encode_with_literal_spans(tokenizer, piece.text, piece.literal_spans, added_ids=added_ids)
             types = []
         elif piece.text:
@@ -396,6 +412,7 @@ def tokenize_deepseek_v41_chat(
     thinking_mode: ThinkingMode | None = None,
     reasoning_effort: str | int | None = None,
     drop_thinking: bool = True,
+    literal_special_tokens: bool = True,
 ) -> tuple[list[int], list[int]]:
     """Tokenize a text-only conversation.
 
@@ -418,6 +435,7 @@ def tokenize_deepseek_v41_chat(
         thinking_mode=thinking_mode,
         reasoning_effort=reasoning_effort,
         drop_thinking=drop_thinking,
+        literal_special_tokens=literal_special_tokens,
     )
     input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
     return input_ids, labels
@@ -481,7 +499,13 @@ class DeepseekV41ChatMessages(BaseModel):
         return "".join(piece.text for piece in pieces)
 
     def tokenize(
-        self, tokenizer: PreTrainedTokenizer, chat_template=None, *, add_generation_prompt: bool = False, **kwargs
+        self,
+        tokenizer: PreTrainedTokenizer,
+        chat_template=None,
+        *,
+        add_generation_prompt: bool = False,
+        literal_special_tokens: bool = True,
+        **kwargs,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with the labels of the supervised tokens.
 
@@ -490,11 +514,12 @@ class DeepseekV41ChatMessages(BaseModel):
             chat_template (Optional[HybridChatTemplate]): Its ``only_last_assistant_loss`` keeps the
                 loss on the last assistant message only.
             add_generation_prompt (bool): Append the assistant prompt after the last message.
+            literal_special_tokens (bool): Encode control-token spellings in data as ordinary text by default.
 
         Returns:
             Dict[str, List[int]]: ``input_ids`` and ``labels`` of the conversation.
         """
-        pieces = self._render(chat_template, add_generation_prompt)
+        pieces = self._render(chat_template, add_generation_prompt, literal_special_tokens=literal_special_tokens)
         input_ids, labels, _ = tokenize_deepseek_v41_pieces(tokenizer, pieces)
         return {"input_ids": input_ids, "labels": labels}
 
@@ -504,7 +529,7 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template: Optional[HybridChatTemplate] = None,
         *,
         image_spans: Sequence[Tuple[List[int], List[int]]],
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> Dict[str, List[int]]:
         """Tokenize the conversation with its images expanded into their spans.
 
@@ -583,7 +608,7 @@ class DeepseekV41ChatMessages(BaseModel):
         chat_template: HybridChatTemplate | None,
         add_generation_prompt: bool = False,
         *,
-        literal_special_tokens: bool = False,
+        literal_special_tokens: bool = True,
     ) -> list[Piece]:
         return render_deepseek_v41_chat(
             self._loss_messages(chat_template),
