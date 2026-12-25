@@ -31,6 +31,9 @@ TestLegacyLoopToolMasking
     test_failed_and_masked_attempts
     test_min_valid_attempts_after_masking
     test_timeout_finished_turn
+    test_mask_truncated_turns_default_and_enabled
+    test_mask_truncated_turns_filters_zero_supervised_and_skips_teacher
+    test_sandbox_timeout_mask_truncated_turns
 TestGRPOToolMasking
     test_grpo_token_and_sample_mean_mask
     test_sample_mean_across_masked_segments
@@ -292,9 +295,21 @@ class TestToolEvidence:
             assert store.export_training_trace(
                 "sid", "PAOBC", expected_request_ids=expected, include_tool_turns=True
             ) == {**plain, "tool_turns": turns}
+            masked = store.export_training_trace(
+                "sid",
+                "PAOBC",
+                expected_request_ids=expected,
+                include_tool_turns=True,
+                mask_truncated_turns=True,
+            )
+            assert masked["labels"] == [*plain["labels"][:-2], -100, -100]
+            assert masked["tool_turns"] == [turns[0]]
         partial = store.export_partial_training_trace("sid")
         assert "tool_turns" not in partial
         assert store.export_partial_training_trace("sid", include_tool_turns=True) == {**partial, "tool_turns": turns}
+        masked_partial = store.export_partial_training_trace("sid", include_tool_turns=True, mask_truncated_turns=True)
+        assert masked_partial["labels"] == [*partial["labels"][:-2], -100, -100]
+        assert masked_partial["tool_turns"] == [turns[0]]
 
     @pytest.mark.parametrize("response", [[OPEN, SHELL, CLOSE, TEXT], []])
     def test_unleased_response_tool_turn(self, response):
@@ -1029,6 +1044,223 @@ class TestLegacyLoopToolMasking:
         assert part.labels == [-100] * 5 + suffix
         assert part.train_meta.supervised_tokens == len(suffix)
         assert part.extra_fields["glm_tool_protocol_stats"]["masked_error_tokens"] == 3
+
+    @pytest.mark.parametrize("loop_name", ["localhost", "sandbox"])
+    @pytest.mark.parametrize("mask_truncated_turns", [False, True])
+    def test_mask_truncated_turns_default_and_enabled(
+        self, legacy_loops, legacy_store, loop_name, mask_truncated_turns
+    ):
+        # Localhost/Sandbox 默认 mask_truncated_turns=False 保留 length 轮监督与审计；
+        # 显式开启 True 时仅掩码 length 轮标签为 -100 且跳过该轮 ToolTurn，早期 stop 轮不受影响。
+        from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
+
+        assert legacy_loops[loop_name].model_fields["mask_truncated_turns"].default is False
+        tok = Tokenizer()
+        first_ids = [TEXT]
+        trunc_ids = [OPEN, SHELL]
+        first_text = tok.decode(first_ids)
+        trunc_text = tok.decode(trunc_ids)
+        legacy_store.insert(
+            "1", "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="r0", model_step=1)
+        )
+        legacy_store.insert(
+            "1",
+            "P" + first_text,
+            TokenizedSegment(
+                text=first_text,
+                token_ids=first_ids,
+                labels=first_ids,
+                tools=SHELL_TOOLS,
+                request_id="r0",
+                model_step=1,
+                finish_reason="stop",
+            ),
+        )
+        legacy_store.insert(
+            "1",
+            "P" + first_text + "O",
+            TokenizedSegment(text="O", token_ids=[FREE], request_id="r1", model_step=1),
+        )
+        legacy_store.insert(
+            "1",
+            "P" + first_text + "O" + trunc_text,
+            TokenizedSegment(
+                text=trunc_text,
+                token_ids=trunc_ids,
+                labels=trunc_ids,
+                tools=SHELL_TOOLS,
+                request_id="r1",
+                model_step=1,
+                finish_reason="length",
+            ),
+        )
+        # 测试桩 Tokenizer.apply_chat_template 固定返回 "P" + messages[-1]["content"]，
+        # 用末条 content 拼接两轮路径文本以命中 4 节点多轮 Trie。
+        messages = [
+            {"role": "user", "content": "P"},
+            {"role": "assistant", "content": first_text + "O" + trunc_text},
+        ]
+
+        async def run(item):
+            item.status = RolloutStatus.COMPLETED
+            item.reward = 1.0
+            item.artifacts = {
+                "messages": [{"messages": messages, "tools": SHELL_TOOLS, "request_ids": ["r0", "r1"]}],
+                "response_message": {"content": trunc_text, "finish_reason": "length"},
+            }
+            return item
+
+        item = AgentRolloutItem(id="item", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run))
+        state = RolloutState(
+            message=[], session_id=1, extra_fields={"rollout_item": item, "origin_data_source": "test"}
+        )
+        loop = legacy_loops[loop_name](
+            hf_checkpoint="unused",
+            glm_tool_protocol_mode="audit",
+            mask_truncated_turns=mask_truncated_turns,
+            require_turn_provenance=loop_name == "sandbox",
+        ).build_local()
+        (part,) = asyncio.run(loop.generate_group([state]))
+        assert part.status == Status.COMPLETED, part.error_msg
+        assert part.finish_reason == "length"
+        if mask_truncated_turns:
+            assert part.labels == [-100, -100, TEXT, -100, -100, -100]
+            assert part.train_meta.supervised_tokens == 1
+            assert part.extra_fields["glm_tool_audit"]["turns"] == [(2, 3)]
+        else:
+            assert part.labels == [-100, -100, TEXT, -100, OPEN, SHELL]
+            assert part.train_meta.supervised_tokens == 3
+            assert part.extra_fields["glm_tool_audit"]["turns"] == [(2, 3), (4, 6)]
+
+    @pytest.mark.parametrize("loop_name", ["localhost", "sandbox"])
+    def test_mask_truncated_turns_filters_zero_supervised_and_skips_teacher(
+        self, legacy_loops, legacy_store, loop_name
+    ):
+        # 单轮 length 样本在 mask_truncated_turns=True 下监督归零：全截断组返回 FILTERED 且不打分，
+        # 混合组中剔除截断样本并释放其 TraceStore 会话。
+        from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutStatus
+
+        def make_single_turn(sid, tokens, finish_reason):
+            content = Tokenizer().decode(tokens)
+            legacy_store.insert(
+                str(sid), "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="r0", model_step=1)
+            )
+            legacy_store.insert(
+                str(sid),
+                "P" + content,
+                TokenizedSegment(
+                    text=content,
+                    token_ids=tokens,
+                    labels=tokens,
+                    tools=SHELL_TOOLS,
+                    request_id="r0",
+                    model_step=1,
+                    finish_reason=finish_reason,
+                ),
+            )
+            messages = [{"role": "user", "content": "P"}, {"role": "assistant", "content": content}]
+
+            async def run(item):
+                item.status = RolloutStatus.COMPLETED
+                item.reward = 1.0
+                item.artifacts = {
+                    "messages": [{"messages": messages, "tools": SHELL_TOOLS, "request_ids": ["r0"]}],
+                    "response_message": {"content": content, "finish_reason": finish_reason},
+                }
+                return item
+
+            item = AgentRolloutItem(
+                id=f"item-{sid}", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run)
+            )
+            return RolloutState(
+                message=[], session_id=sid, extra_fields={"rollout_item": item, "origin_data_source": "test"}
+            )
+
+        loop = legacy_loops[loop_name](hf_checkpoint="unused", mask_truncated_turns=True).build_local()
+        scorer = SimpleNamespace(
+            on_sample_ready=AsyncMock(side_effect=lambda s: s),
+            on_group_ready=AsyncMock(side_effect=lambda g: g),
+        )
+        loop._set_teacher_scorer(scorer)
+
+        (filtered,) = asyncio.run(loop.generate_group([make_single_turn(1, [TEXT, FREE], "length")]))
+        assert filtered.status == Status.FILTERED
+        assert filtered.extra_fields["filter_reason"] == "no_supervised_tokens"
+        scorer.on_sample_ready.assert_not_awaited()
+
+        (kept,) = asyncio.run(
+            loop.generate_group([make_single_turn(2, [TEXT, FREE], "length"), make_single_turn(3, [TEXT], "stop")])
+        )
+        assert kept.session_id == 3 and kept.status == Status.COMPLETED
+        assert kept.train_meta.supervised_tokens == 1
+        assert scorer.on_sample_ready.await_count == 1
+        assert "2" not in legacy_store.list_sessions() and "3" in legacy_store.list_sessions()
+
+    @pytest.mark.parametrize("has_stop_prefix", [True, False])
+    def test_sandbox_timeout_mask_truncated_turns(self, legacy_loops, legacy_store, has_stop_prefix):
+        # 沙箱超时恢复透传 mask_truncated_turns：有早期 stop 轮时保留 stop 轮监督并掩码 length 轮；
+        # 仅含 length 轮时掩码后无有效监督 token，回退为 FAILED。
+        from xtuner.v1.rl.agent_loop.sandbox_agent_loop.schemas import AgentRolloutItem, RolloutError, RolloutStatus
+
+        tok = Tokenizer()
+        legacy_store.insert(
+            "1", "P", TokenizedSegment(text="P", token_ids=[TEXT, TEXT], request_id="r0", model_step=1)
+        )
+        prefix = "P"
+        if has_stop_prefix:
+            first_text = tok.decode([TEXT])
+            prefix += first_text
+            legacy_store.insert(
+                "1",
+                prefix,
+                TokenizedSegment(
+                    text=first_text,
+                    token_ids=[TEXT],
+                    labels=[TEXT],
+                    request_id="r0",
+                    model_step=1,
+                    finish_reason="stop",
+                ),
+            )
+            prefix += "O"
+            legacy_store.insert(
+                "1", prefix, TokenizedSegment(text="O", token_ids=[FREE], request_id="r1", model_step=1)
+            )
+        trunc_ids = [OPEN, SHELL]
+        trunc_text = tok.decode(trunc_ids)
+        legacy_store.insert(
+            "1",
+            prefix + trunc_text,
+            TokenizedSegment(
+                text=trunc_text,
+                token_ids=trunc_ids,
+                labels=trunc_ids,
+                request_id="r1" if has_stop_prefix else "r0",
+                model_step=1,
+                finish_reason="length",
+            ),
+        )
+
+        async def run(item):
+            item.status = RolloutStatus.FAILED
+            item.error = RolloutError(category="timeout", message="entry timed out")
+            return item
+
+        item = AgentRolloutItem(id="item", instruction="task", data_source="test", pipeline=SimpleNamespace(run=run))
+        state = RolloutState(
+            message=[], session_id=1, extra_fields={"rollout_item": item, "origin_data_source": "test"}
+        )
+        loop = legacy_loops["sandbox"](
+            hf_checkpoint="unused", train_on_timeout=True, mask_truncated_turns=True
+        ).build_local()
+        (part,) = asyncio.run(loop.generate_sample(state))
+        if has_stop_prefix:
+            assert part.status == Status.COMPLETED, part.error_msg
+            assert part.finish_reason == "timeout"
+            assert part.labels == [-100, -100, TEXT, -100, -100, -100]
+            assert part.train_meta.supervised_tokens == 1
+        else:
+            assert part.status == Status.FAILED
 
 
 class TestGRPOToolMasking:

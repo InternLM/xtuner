@@ -153,7 +153,7 @@ def _tool_turn_for_segment(seg: "TokenizedSegment", offset: int, size: int) -> T
     return None
 
 
-def _collect_tool_turns(nodes: Sequence["TreeNode"]) -> list[ToolTurn]:
+def _collect_tool_turns(nodes: Sequence["TreeNode"], *, mask_truncated_turns: bool = False) -> list[ToolTurn]:
     """Collect supervised tool turns in full, unshifted trace coordinates."""
     turns = []
     offset = 0
@@ -161,14 +161,21 @@ def _collect_tool_turns(nodes: Sequence["TreeNode"]) -> list[ToolTurn]:
         seg = node.value
         assert seg is not None
         size = len(seg.token_ids)
-        turn = _tool_turn_for_segment(seg, offset, size)
-        if turn is not None:
-            turns.append(turn)
+        if not (mask_truncated_turns and seg.finish_reason == "length"):
+            turn = _tool_turn_for_segment(seg, offset, size)
+            if turn is not None:
+                turns.append(turn)
         offset += size
     return turns
 
 
-def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, include_tool_turns: bool = False) -> dict:
+def _assemble_trace(
+    nodes: List["TreeNode"],
+    session_id: str,
+    *,
+    include_tool_turns: bool = False,
+    mask_truncated_turns: bool = False,
+) -> dict:
     """Assemble an exportable trace dict from trie nodes in path order.
 
     Args:
@@ -176,6 +183,8 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, include_tool_tu
             ``TokenizedSegment`` instances, in chronological order.
         session_id (str): The session identifier, used for error messages.
         include_tool_turns (bool): Include supervised tool spans and per-turn declarations.
+        mask_truncated_turns (bool): Mask labels on turns with ``finish_reason == "length"`` to ``-100``
+            and exclude those turns from ``tool_turns``.
 
     Returns:
         dict: The trace dictionary containing `input_ids`, `labels`,
@@ -198,7 +207,14 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, include_tool_tu
         assert node_val.labels is not None
         assert node_val.logprobs is not None
         trace["input_ids"].extend(node_val.token_ids)
-        trace["labels"].extend(node_val.labels)
+        if (
+            mask_truncated_turns
+            and node_val.finish_reason == "length"
+            and len(node_val.labels) == len(node_val.token_ids)
+        ):
+            trace["labels"].extend([-100] * len(node_val.token_ids))
+        else:
+            trace["labels"].extend(node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
         if node_val.image_data:
             trace.setdefault("image_data", []).extend(node_val.image_data)
@@ -234,7 +250,7 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str, *, include_tool_tu
         trace["prompt_ids"] = []
     trace["response_ids"] = list(trace["input_ids"][prompt_token_count:])
     if include_tool_turns:
-        trace["tool_turns"] = _collect_tool_turns(nodes)
+        trace["tool_turns"] = _collect_tool_turns(nodes, mask_truncated_turns=mask_truncated_turns)
     return trace
 
 
@@ -919,7 +935,13 @@ class RolloutTraceStore:
         self.objects.clear()
         self.updated_at.clear()
 
-    def export_partial_training_trace(self, session_id: str, *, include_tool_turns: bool = False) -> dict:
+    def export_partial_training_trace(
+        self,
+        session_id: str,
+        *,
+        include_tool_turns: bool = False,
+        mask_truncated_turns: bool = False,
+    ) -> dict:
         """Export the whole session trace without requiring a prompt text.
 
         Only fully finished turns are stored, so the export ends exactly at
@@ -937,6 +959,8 @@ class RolloutTraceStore:
         Args:
             session_id (str): The session identifier.
             include_tool_turns (bool): Include tool turns from the finished chain, empty if none.
+            mask_truncated_turns (bool): Mask labels on turns with ``finish_reason == "length"`` to ``-100``
+                and exclude those turns from ``tool_turns``.
 
         Returns:
             dict: The trace dictionary with the same contract as
@@ -944,7 +968,12 @@ class RolloutTraceStore:
         """
         trie = self.sessions.get(session_id)
         nodes = _latest_chain(trie) if trie is not None else []
-        return _assemble_trace(nodes, session_id, include_tool_turns=include_tool_turns)
+        return _assemble_trace(
+            nodes,
+            session_id,
+            include_tool_turns=include_tool_turns,
+            mask_truncated_turns=mask_truncated_turns,
+        )
 
     def export_training_trace(
         self,
@@ -954,6 +983,7 @@ class RolloutTraceStore:
         expected_request_ids: list[str] | None = None,
         require_routed_experts: bool = False,
         include_tool_turns: bool = False,
+        mask_truncated_turns: bool = False,
     ) -> dict:
         """Export the stored training trace given a complete prompt text.
 
@@ -963,7 +993,9 @@ class RolloutTraceStore:
             expected_request_ids (list[str] | None): Request ids carried by the Agent transcript. When given,
                 the export validates cross-request provenance and returns the strict suffix fields.
             require_routed_experts (bool): Require routed experts on every node (MoE training).
-            include_tool_turns (bool): Include supervised tool turns without masking truncated turns.
+            include_tool_turns (bool): Include supervised tool turns (excluding truncated turns when
+                ``mask_truncated_turns=True``).
+            mask_truncated_turns (bool): Mask labels on turns with ``finish_reason == "length"`` to ``-100``.
 
         Returns:
             dict: The trace dictionary containing `input_ids`, `labels`, `logprobs`, `routed_experts`,
@@ -975,7 +1007,12 @@ class RolloutTraceStore:
                 requested provenance contract does not hold.
         """
         nodes = self._match_nodes(session_id, prompt_text)
-        trace = _assemble_trace(nodes, session_id, include_tool_turns=include_tool_turns)
+        trace = _assemble_trace(
+            nodes,
+            session_id,
+            include_tool_turns=include_tool_turns,
+            mask_truncated_turns=mask_truncated_turns,
+        )
         input_ids: list[int] = trace["input_ids"]
         versions: list[int | None] = []
         path_ids: list[str] = []
