@@ -2,8 +2,8 @@
 """DeepSeek-V4.1 image preprocessing: sizing, padding, patches and the layout
 of an image span.
 
-The comparison with the processor of the AutoModel recipes needs a source checkout of AutoModel; it
-runs when ``XTUNER_TEST_AUTOMODEL_DIR`` is set.
+The comparison with the processor of the AutoModel recipes needs a source checkout of AutoModel; it runs when
+``XTUNER_TEST_AUTOMODEL_DIR`` is set.
 """
 
 import numpy as np
@@ -156,8 +156,8 @@ class TestImageSpanLayout:
         assert ids == [7] * 10
         assert types == [IMAGE_START] + [IMAGE] * 3 + [IMAGE_NEW_LINE] + [IMAGE] * 3 + [IMAGE_NEW_LINE] + [IMAGE_END]
         assert num_image_tokens(2, 3) == len(types)
-        # 0 is text, the value the framework pads `mm_token_type_ids` with; the image span is 1 to 4.
-        assert (TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END) == (0, 1, 2, 3, 4)
+        # -1 is text, matching official DeepSeek-V4.1 `token_types`; the image span is 0 to 3.
+        assert (TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END) == (-1, 0, 1, 2, 3)
 
     def test_llm_grid_rounds_up(self):
         assert llm_grid(3, 6, 3) == (1, 2)

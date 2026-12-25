@@ -166,18 +166,19 @@ def test_text_blocks_are_joined_by_blank_lines():
 
 
 @pytest.mark.parametrize(
-    "message, tools",
+    "message",
     [
-        ({"role": "tool", "content": "42"}, None),
-        ({"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}, None),
-        ({"role": "assistant", "content": "x", "thinking": "let me think"}, None),
-        ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]}, None),
-        ({"role": "user", "content": "Hello"}, [{"type": "function", "function": {"name": "f"}}]),
+        {"role": "unknown", "content": "42"},
+        {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a.mp4"}}]},
+        {"role": "tool", "content": [{"type": "video_url", "video_url": {"url": "result.mp4"}}]},
     ],
 )
-def test_what_the_template_does_not_render_is_rejected(message, tools):
+def test_what_the_template_does_not_render_is_rejected(message):
+    messages = [message]
+    if message["role"] == "tool":
+        messages.insert(0, {"role": "assistant", "tool_calls": [{"function": {"name": "lookup", "arguments": {}}}]})
     with pytest.raises(NotImplementedError):
-        DeepseekV41ChatMessages(messages=[message], tools=tools).get_prompt()
+        DeepseekV41ChatMessages(messages=messages).get_prompt()
 
 
 def _image(url="a.png"):
@@ -254,7 +255,7 @@ def test_the_entry_point_of_the_other_templates_keeps_its_hash():
     tokenizer = tiny_tokenizer()
     others = OpenaiTokenizeFunction(tokenizer, "qwen3", tokenizer_hash="test").hash()
     deepseek = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
-    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v1")
+    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v5_None")
 
 
 needs_reference = pytest.mark.skipif(
@@ -370,9 +371,9 @@ class TestImageBlocks:
             _tokens(tokenizer, "world", supervised=True),
             _special(tokenizer, EOS, supervised=True),
         ]
-        for column, name in enumerate(("input_ids", "labels", "mm_token_type_ids")):
+        for column, name in enumerate(("input_ids", "labels", "token_types")):
             assert tokenized[name] == [token for entry in expected for token in entry[column]]
-        assert tokenized["mm_token_type_ids"].count(IMAGE) == 4
+        assert tokenized["token_types"].count(IMAGE) == 4
 
         # The loss can be kept on the last answer only; the caller's messages are not modified.
         template = CHAT_TEMPLATE_MAP["deepseek-v4.1"].model_copy(update={"only_last_assistant_loss": True})
@@ -419,7 +420,7 @@ class TestImageBlocks:
                 expanded.extend(next(images)[0] if token == placeholder else [token])
             tokenized = DeepseekV41ChatMessages(messages=messages).tokenize_with_images(tokenizer, image_spans=spans)
             assert tokenized["input_ids"] == expanded
-            assert len(tokenized["labels"]) == len(tokenized["mm_token_type_ids"]) == len(expanded)
+            assert len(tokenized["labels"]) == len(tokenized["token_types"]) == len(expanded)
 
     @needs_checkpoint
     def test_image_pieces_tokenize_like_the_whole_prompt_with_the_released_tokenizer(self):
@@ -444,4 +445,4 @@ class TestImageBlocks:
             expanded.extend(next(images)[0] if token == placeholder else [token])
         tokenized = chat.tokenize_with_images(tokenizer, image_spans=spans)
         assert tokenized["input_ids"] == expanded
-        assert tokenized["mm_token_type_ids"].count(IMAGE_NEW_LINE) == 16 + 13
+        assert tokenized["token_types"].count(IMAGE_NEW_LINE) == 16 + 13
