@@ -97,9 +97,16 @@ def make_controller(settings, workers, server_urls, backend_urls):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("healthy_rank", "fail_offload"), [(0, False), (1, False), (1, True)])
+@pytest.mark.parametrize(
+    ("healthy_rank", "fail_offload", "offload_kwargs", "sleep_query"),
+    [
+        (0, False, {}, {"level": "2"}),
+        (1, False, {"preserve_weights": True}, {"level": "1"}),
+        (1, True, {"weight_version": "committed"}, {"level": "1", "weight_version": "committed"}),
+    ],
+)
 async def test_forward_timeout_waits_for_ordinary_offload(
-    trace_store_and_tokenizer, monkeypatch, healthy_rank, fail_offload
+    trace_store_and_tokenizer, monkeypatch, healthy_rank, fail_offload, offload_kwargs, sleep_query
 ):
     store, tokenizer = trace_store_and_tokenizer
     settings = CrossWeightUpdateRolloutConfig(wait_timeout=5, freeze_timeout=5, drain_timeout=5)
@@ -122,7 +129,7 @@ async def test_forward_timeout_waits_for_ordinary_offload(
                 events.append(("pause", rank))
                 return web.Response()
             if request.path == "/sleep":
-                assert request.query["level"] == "2"
+                assert dict(request.query) == sleep_query
                 events.append(("offload", rank))
                 sleep_started[rank].set()
                 if rank == 1:
@@ -249,7 +256,7 @@ async def test_forward_timeout_waits_for_ordinary_offload(
 
             with pytest.raises(RuntimeError, match="confirmed offload"):
                 await asyncio.to_thread(controller.continue_generation, 0)
-            offload = asyncio.create_task(asyncio.to_thread(controller.offload))
+            offload = asyncio.create_task(asyncio.to_thread(controller.offload, **offload_kwargs))
             pending_tasks.append(offload)
             await asyncio.wait_for(asyncio.gather(*(event.wait() for event in sleep_started)), 5)
             await asyncio.wait_for(timed_out_stopped.wait(), 5)

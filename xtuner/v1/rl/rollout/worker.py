@@ -51,6 +51,36 @@ from .session_server import SessionServerActor
 from .utils import PartialRolloutHandler, merge_incremental_routed_experts, routed_expert_row_count
 
 
+SSM_PREFIX_CACHE_FIELDS = (
+    "prefill_save_alignment",
+    "prefill_save_last_only",
+    "prefix_cache_decode_save_first",
+    "prefix_cache_decode_state_interval",
+    "prefix_cache_state_budget",
+)
+
+
+def normalize_store_options(value: Any) -> dict[str, Any]:
+    """Copy and validate the RL Store connector options.
+
+    Args:
+        value (Any): Connector extra options, or None for defaults.
+
+    Returns:
+        dict[str, Any]: A fresh options mapping with weight versioning enabled.
+    """
+    if value is None:
+        options: dict[str, Any] = {}
+    elif isinstance(value, dict):
+        options = value.copy()
+    else:
+        raise TypeError("kv_connector_extra_config must be a dict or None")
+    if options.get("rl_weight_versioning", True) is not True:
+        raise ValueError("RL Store requires rl_weight_versioning=True")
+    options["rl_weight_versioning"] = True
+    return options
+
+
 if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
 
@@ -534,7 +564,21 @@ class RolloutConfig(BaseModel):
     def num_gpus_per_engine(self) -> int:
         return self.expert_parallel_size if self.expert_parallel_size > 1 else self.tensor_parallel_size
 
+    @property
+    def is_shared_rl_store_enabled(self) -> bool:
+        """Whether rollout instances coordinate a common Store version."""
+        transfer = (self.extra_rollout_config or {}).get("lmdeploy_kv_transfer_config")
+        raw = (
+            transfer.get("kv_connector_extra_config")
+            if isinstance(transfer, dict)
+            else getattr(transfer, "kv_connector_extra_config", None)
+        )
+        return bool(normalize_store_options(raw).get("rl_share_across_engines", False))
+
     def model_post_init(self, __context: Any) -> None:
+        for name in SSM_PREFIX_CACHE_FIELDS:
+            if f"lmdeploy_{name}" in (self.extra_rollout_config or {}):
+                raise ValueError(f"Use top-level RolloutConfig.{name}, not extra_rollout_config['lmdeploy_{name}']")
         default_allow_over_concurrency_ratio = type(self).model_fields["allow_over_concurrency_ratio"].default
         if self.allow_over_concurrency_ratio != default_allow_over_concurrency_ratio:
             get_logger().warning(

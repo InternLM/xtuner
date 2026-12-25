@@ -1,9 +1,11 @@
 import json
 import os
 from argparse import Namespace
+from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict, List, Mapping
+from uuid import uuid4
 
 import numpy as np
 import ray
@@ -16,7 +18,7 @@ from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .utils import fetch_lmdeploy_routes
-from .worker import RolloutConfig, RolloutWorker
+from .worker import SSM_PREFIX_CACHE_FIELDS, RolloutConfig, RolloutWorker, normalize_store_options
 
 
 def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
@@ -39,13 +41,7 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
 def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
     """Forward supported SSM options and warn about ignored settings."""
     supported = {field.name for field in fields(engine_config_type) if field.init}
-    options = {
-        "prefill_save_alignment": config.prefill_save_alignment,
-        "prefill_save_last_only": config.prefill_save_last_only,
-        "prefix_cache_decode_save_first": config.prefix_cache_decode_save_first,
-        "prefix_cache_decode_state_interval": config.prefix_cache_decode_state_interval,
-        "prefix_cache_state_budget": config.prefix_cache_state_budget,
-    }
+    options = {name: getattr(config, name) for name in SSM_PREFIX_CACHE_FIELDS}
     ssm_config = {}
     ignored = []
     for name, value in options.items():
@@ -259,9 +255,16 @@ class LMDeployWorker(RolloutWorker):
 
         return RolloutTopology(engines=tuple(engines))
 
-    def offload(self):
-        """Offloads the model weights and KV cache."""
-        return self._sleep(level=2)
+    def offload(self, weight_version: str | None = None, *, preserve_weights: bool = False):
+        """Offloads the model weights and KV cache.
+
+        Args:
+            weight_version (str | None): Committed shared Store version to retain.
+            preserve_weights (bool): Keep CPU weights when the next weight refresh is skipped, even without Store.
+        """
+        return self._sleep(
+            level=1 if preserve_weights or weight_version is not None else 2, weight_version=weight_version
+        )
 
     def onload_weights(self):
         """Onloads the model weights by waking up the model."""
@@ -337,7 +340,7 @@ class LMDeployWorker(RolloutWorker):
             payload["mm_processor_kwargs"] = {"image": image_options}
         return payload
 
-    def _sleep(self, level: int = 1):
+    def _sleep(self, level: int = 1, weight_version: str | None = None):
         """Put the model into a sleep state to save resources.
 
         Args:
@@ -348,10 +351,13 @@ class LMDeployWorker(RolloutWorker):
         """
         url = f"{self.server_url}/{self.endpoints['sleep']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
-        data = {"level": level}
+        data: dict[str, Any] = {"level": level}
+        if weight_version is not None:
+            data["weight_version"] = weight_version
         response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
         if response.status_code != 200:
-            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
+            detail = " ".join(response.text[:512].splitlines())
+            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}: {detail}")
         return response.text
 
     def _wake_up(self, tags: List[str] | None = None):
@@ -406,7 +412,7 @@ class LMDeployWorker(RolloutWorker):
         Returns:
             Namespace: A namespace object containing the server configuration.
         """
-        from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig, TurbomindEngineConfig
+        from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, SpeculativeConfig, TurbomindEngineConfig
 
         accelerator_to_device_type = {
             "GPU": "cuda",
@@ -452,6 +458,30 @@ class LMDeployWorker(RolloutWorker):
             )
 
         extra_engine_config: Dict[str, Any] = {}
+        if "num_gpu_blocks" in lmdeploy_config_kwargs:
+            if backend != "pytorch":
+                raise ValueError("num_gpu_blocks requires the LMDeploy PyTorch backend")
+            extra_engine_config["num_gpu_blocks"] = lmdeploy_config_kwargs.pop("num_gpu_blocks")
+        transfer = lmdeploy_config_kwargs.pop("kv_transfer_config", None)
+        if transfer is not None:
+            if backend != "pytorch":
+                raise ValueError("RL KV connectors require the LMDeploy PyTorch backend")
+            transfer = KVTransferConfig(**deepcopy(transfer)) if isinstance(transfer, dict) else deepcopy(transfer)
+            if not isinstance(transfer, KVTransferConfig) or transfer.kv_connector != "MooncakeStoreConnector":
+                raise ValueError("RL currently supports MooncakeStoreConnector only")
+            transfer.kv_connector_extra_config = normalize_store_options(transfer.kv_connector_extra_config)
+            if transfer.kv_role != "kv_both":
+                raise ValueError("RL Mooncake Store requires kv_role=kv_both")
+            if transfer.kv_connector_extra_config.get(
+                "rl_share_across_engines", False
+            ) and self.config.weight_transport_type not in (None, "ipc", "nccl"):
+                raise ValueError("Shared RL Store requires IPC or NCCL weight updates")
+            transfer.kv_connector_extra_config["store_routed_experts"] = self.config.enable_return_routed_experts
+            # A fresh bootstrap identity prevents cross-run/restart stale hits.
+            # Sharing starts after the first successful coordinated full refresh.
+            # A restarted worker remains private until that refresh commits.
+            transfer.kv_connector_extra_config.update(rl_weight_versioning=True, weight_version=uuid4().hex)
+            extra_engine_config["kv_transfer_config"] = transfer
         if backend == "pytorch" and self.config.enable_return_routed_experts:
             extra_engine_config["enable_return_routed_experts"] = True
         if backend == "pytorch" and self.config.router_n_groups:

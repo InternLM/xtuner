@@ -520,6 +520,13 @@ class RLColocateTrainerConfig(BaseRLTrainerConfig):
     resources: AcceleratorResourcesConfig
 
     @model_validator(mode="after")
+    def _validate_skipped_refresh(self):
+        if not (self.debug_train or self.debug_rollout) and self.sync_weights_interval > 1:
+            if self.rollout_config.rollout_backend != "lmdeploy":
+                raise ValueError("Colocated sync_weights_interval > 1 requires LMDeploy to preserve rollout weights")
+        return self
+
+    @model_validator(mode="after")
     def _validate_cross_weight_update_rollout_strategy(self):
         if self.rollout_config.cross_weight_update_rollout is None:
             return self
@@ -1173,7 +1180,15 @@ class BaseRLTrainer:
 
             # 共卡训练前切换资源：检查 rollout -> offload rollout
             if offload_rollout_before_train:
-                ray.get(self.rollout_controller.offload.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+                should_sync_weights = train_step % self._sync_weights_interval == 0
+                needs_rollout_ready = train_step < self._total_train_steps or self._is_eval_step(train_step)
+                preserve_weights = needs_rollout_ready and not should_sync_weights
+                offload_kwargs: dict[str, Any] = {}
+                if preserve_weights and self._rollout_config.rollout_backend == "lmdeploy":
+                    offload_kwargs["preserve_weights"] = True
+                    if self._rollout_config.is_shared_rl_store_enabled:
+                        offload_kwargs["weight_version"] = self.train_controller.get_committed_weight_version()
+                ray.get(self.rollout_controller.offload.remote(**offload_kwargs), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             if resume_train_nccl_before_train and getattr(self, "_train_nccl_suspended", False):
                 with timer("resume_train_nccl", step_timer_dict):
                     self.train_controller.resume_train_nccl_process_groups()
@@ -1683,9 +1698,9 @@ class RLColocateTrainer(BaseRLTrainer):
         # 先释放训练显存，再启动共卡 rollout worker。
         self.train_controller.offload(target="all")
 
-        self.rollout_controller = self._rollout_config.build(self._pg)
         if self._rollout_config.weight_transport_type is None:
             self._rollout_config.weight_transport_type = "ipc"
+        self.rollout_controller = self._rollout_config.build(self._pg)
 
         self.rl_health_manager = RLHealthManager(
             train_controller=self.train_controller,
@@ -1737,7 +1752,7 @@ class RLColocateTrainer(BaseRLTrainer):
             self.logger.info("Rollout workers updated weights from Checkpoint Engine.")
             return
         else:
-            self.logger.info("Rollout workers skip load weights, update weights from train workers.")
+            self.logger.info("Synchronizing initial rollout weights from train workers.")
             ray.get(self.rollout_controller.offload.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             self.train_controller.onload(target="model")
             ray.get(self.rollout_controller.onload_weights.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
@@ -1880,10 +1895,16 @@ class RLColocateTrainer(BaseRLTrainer):
     async def _initialize_rollout(self, checkpoint_path: Path | str | None) -> int:
         # The first window serves the last fully synced version; a resumed run starts from its restored step.
         model_step = self._get_colocate_rollout_model_step(self._cur_step + 1)
+        # Checkpoint-loaded replicas have private versions until the first coordinated refresh.
+        initial_sync = self._rollout_config.skip_load_weights or (
+            not self._debug_rollout
+            and self._sync_weights_interval > 1
+            and self._rollout_config.is_shared_rl_store_enabled
+        )
         if self._rollout_config.cross_weight_update_rollout is None:
             if checkpoint_path is not None:
                 await self._resume_agent_loop_manager(checkpoint_path)
-            if self._rollout_config.skip_load_weights:
+            if initial_sync:
                 await await_owned_operation(asyncio.to_thread(self._sync_weights_from_train_workers))
             return model_step
 
@@ -1893,7 +1914,7 @@ class RLColocateTrainer(BaseRLTrainer):
             restored_step = await self._resume_agent_loop_manager(checkpoint_path)
             if restored_step != self._cur_step:
                 raise ValueError("Restored manager model_step disagrees with train state")
-        if checkpoint_path is not None or self._rollout_config.skip_load_weights:
+        if checkpoint_path is not None or initial_sync:
             await await_owned_operation(asyncio.to_thread(self._sync_weights_from_train_workers))
         await self.rollout_controller.continue_generation.remote(model_step=model_step)
         return model_step
@@ -1993,13 +2014,12 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             return
         if self._debug_rollout:
             self._rollout_config.skip_load_weights = False
-        self.rollout_controller = self._rollout_config.build(self._rollout_pg)
-
         if self._rollout_config.weight_transport_type != "nccl":
             self.logger.warning(
                 "Currently, disaggregated mode only support nccl as weight update transport. It will use NCCL for weight transport."
             )
             self._rollout_config.weight_transport_type = "nccl"
+        self.rollout_controller = self._rollout_config.build(self._rollout_pg)
         replay_buffer = cfg.replay_buffer_config.build()
         self._build_agent_loop_components(cfg, replay_buffer)
         # 非共卡 producer 不允许早停，否则 consumer 可能永久等不到 batch。
