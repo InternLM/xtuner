@@ -225,3 +225,28 @@ class TestUnpackedAndTextOnlyItems:
         result = _collate([[item]], pack_max_length=32)
         assert result["seq_ctx"].input_ids.shape == (1, 32)
         assert (result["seq_ctx"].token_types == TEXT).all()
+
+    def test_a_visual_item_without_token_types_is_rejected(self):
+        # 带图样本缺少 token_types 不是合法纯文本回退，必须直接报错。
+        item = _item([(6, 9)])
+        del item["token_types"]
+        with pytest.raises(ValueError, match="visual item requires its per-token type field"):
+            _collate([[item]], pack_max_length=32)
+
+    def test_token_types_survive_copy_to_data_and_cat_with_text_only_ctx(self):
+        # SequenceContext 的 copy/to/data 以及 cat 混入无 token_types 的纯文本段时保持 -1 填充。
+        with_image = _collate([[_item([(3, 3)])]], pack_max_length=8)["seq_ctx"]
+        text_only = SequenceContext.from_input_ids([torch.tensor([[10, 11, 12]])], device="cpu")
+        assert text_only.token_types is None
+
+        packed = SequenceContext.cat([text_only, with_image])
+        assert packed.mm_token_type_ids is None
+        assert packed.token_types is not None
+        assert (packed.token_types[:, :3] == TEXT).all()
+        assert torch.equal(packed.token_types[:, 3:], with_image.token_types)
+
+        copied = packed.copy()
+        assert copied.token_types is packed.token_types
+        assert copied.data["token_types"] is packed.token_types
+        moved = copied.to("cpu")
+        assert moved.token_types is not None and moved.token_types.device.type == "cpu"
