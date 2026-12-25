@@ -123,6 +123,26 @@ class TestGlm53VlSftCollator:
     IMAGE_TOKEN_ID = 999
     MERGE_UNIT = 4
 
+    def test_reused_oversized_item_keeps_its_original_length(self):
+        item = _glm53_item(14, self.IMAGE_TOKEN_ID, 2)
+        first, second = glm53_vl_sft_collator([[item], [item]], 10, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+        assert len(item["input_ids"]) == len(item["labels"]) == item["num_tokens"] == 14
+        assert torch.equal(first["seq_ctx"].mm_token_type_ids, second["seq_ctx"].mm_token_type_ids)
+        assert torch.equal(first["shifted_labels"], second["shifted_labels"])
+
+    @pytest.mark.parametrize("keep_one", [True, False])
+    def test_placeholder_mismatch_is_filtered_before_type_lookup(self, keep_one):
+        broken = _glm53_item(6, self.IMAGE_TOKEN_ID, 2)
+        broken["input_ids"][0] = 100
+        del broken["mm_token_type_ids"]
+        pack = [broken]
+        if keep_one:
+            pack.append(_glm53_item(6, self.IMAGE_TOKEN_ID, 2))
+        (batch,) = glm53_vl_sft_collator([pack], 16, 0, self.IMAGE_TOKEN_ID, self.MERGE_UNIT)
+        expected = [[8]] if keep_one else [[0]]
+        assert batch["seq_ctx"].num_img_tokens == expected
+        assert batch["shifted_labels"].ne(IGNORE_INDEX).any().item() is keep_one
+
     def test_glm53_collator_keeps_media_with_instance(self):
         # 4 placeholders * merge_unit(4) = 16 raw patches.
         item = _glm53_item(text_len=10, image_token_id=self.IMAGE_TOKEN_ID, num_placeholders=4)

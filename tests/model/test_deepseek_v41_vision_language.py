@@ -214,7 +214,7 @@ def image_row(documents, *, with_engram=False, seed=0, padding=0):
         max_length_k=max(segments),
         num_padding=padding,
         device="cpu",
-        mm_token_type_ids=torch.tensor([types]),
+        token_types=torch.tensor([types]),
         pixel_values=torch.cat(pixels) if pixels else None,
         image_grid_thw=grid_thw(*grids) if grids else None,
     )
@@ -223,7 +223,7 @@ def image_row(documents, *, with_engram=False, seed=0, padding=0):
 def crafted_images(ctx, width):
     """What the vision side is said to have made of the images of a row: one row of consecutive
     numbers per image token, and one value per delimiter."""
-    tokens = int((ctx.mm_token_type_ids == IMAGE).sum())
+    tokens = int((ctx.token_types == IMAGE).sum())
     delimiters = {name: torch.full((width,), value) for name, value in DELIMITER_VALUES.items()}
     return AlignedImages(
         features=torch.arange(tokens * width, dtype=torch.float32).view(tokens, width),
@@ -300,7 +300,7 @@ class TestImageSpans:
     def test_the_features_are_written_over_the_image_tokens_and_the_markers(self):
         model = build()
         ctx = image_row([WITH_TWO_IMAGES])
-        types = ctx.mm_token_type_ids[0]
+        types = ctx.token_types[0]
         hidden = torch.randn(1, types.numel(), model.config.text_config.hidden_size)
         untouched = hidden.clone()
         merged = model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
@@ -318,7 +318,7 @@ class TestImageSpans:
         the aligner keeps float32 parameters."""
         model = build()
         ctx = image_row([WITH_TWO_IMAGES])
-        types = ctx.mm_token_type_ids[0]
+        types = ctx.token_types[0]
         hidden = torch.randn(1, types.numel(), model.config.text_config.hidden_size, dtype=torch.bfloat16)
         merged = model._merge_images(hidden, ctx, crafted_images(ctx, hidden.shape[-1]))[0]
         assert merged.dtype == torch.bfloat16
@@ -342,7 +342,7 @@ class TestImageSpans:
     def test_a_stretch_of_the_row_takes_the_features_of_its_own_tokens(self, start, length):
         model = build()
         ctx = image_row([WITH_TWO_IMAGES])
-        types = ctx.mm_token_type_ids
+        types = ctx.token_types
         hidden = torch.randn(1, types.shape[1], model.config.text_config.hidden_size)
         images = crafted_images(ctx, hidden.shape[-1])
         whole = model._merge_images(hidden, ctx, images)
@@ -356,8 +356,8 @@ class TestImageSpans:
             max_length_q=int(ctx.cu_seq_lens_q[-1]),
             max_length_k=int(ctx.cu_seq_lens_q[-1]),
             device="cpu",
-            mm_token_type_ids=F.pad(types[:, start : start + length], (0, padding), value=0),
-            raw_mm_token_type_ids=types,
+            token_types=F.pad(types[:, start : start + length], (0, padding), value=TEXT),
+            raw_token_types=types,
             shard_start=start,
         )
         stretched = F.pad(hidden[:, start : start + length], (0, 0, 0, padding))
@@ -376,7 +376,7 @@ class TestImageSpans:
         for documents, padding in (([[("text", 12)]], 0), ([[("text", 4)], [("text", 5)]], 3)):
             ctx = image_row(documents, padding=padding)
             assert torch.equal(xtuner_logits(model, ctx), xtuner_logits(text, ctx))
-            without_types = ctx.copy(mm_token_type_ids=None)
+            without_types = ctx.copy(token_types=None)
             assert torch.equal(xtuner_logits(model, without_types), xtuner_logits(text, without_types))
         model.train()
         ctx = image_row([[("text", 12)]])
@@ -399,8 +399,8 @@ class TestImageSpans:
             max_length_q=int(ctx.cu_seq_lens_q[-1]),
             max_length_k=int(ctx.cu_seq_lens_q[-1]),
             device="cpu",
-            mm_token_type_ids=ctx.mm_token_type_ids[:, 12:],
-            raw_mm_token_type_ids=ctx.mm_token_type_ids,
+            token_types=ctx.token_types[:, 12:],
+            raw_token_types=ctx.token_types,
             shard_start=12,
         )
         hidden = torch.randn(1, 6, model.config.text_config.hidden_size, requires_grad=True)
@@ -432,13 +432,13 @@ class TestImageSpans:
         # The patches and the grid of one image behind the span of the other.
         span, images = (smaller, larger) if larger_behind else (larger, smaller)
         ctx = span.copy(pixel_values=images.pixel_values, image_grid_thw=images.image_grid_thw)
-        with pytest.raises(ValueError, match="mm_token_type_ids"):
+        with pytest.raises(ValueError, match="token_types"):
             model(ctx, None)
 
     def test_images_without_token_types_are_refused(self):
         model = build()
-        ctx = image_row([[("text", 2), ("image", *GRIDS[1])]]).copy(mm_token_type_ids=None)
-        with pytest.raises(ValueError, match="mm_token_type_ids"):
+        ctx = image_row([[("text", 2), ("image", *GRIDS[1])]]).copy(token_types=None)
+        with pytest.raises(ValueError, match="token_types"):
             model(ctx, None)
 
     def test_image_spans_without_images_are_refused(self):
@@ -476,14 +476,14 @@ class TestImageSpans:
             seen["ids"], seen["embeddings"], seen["raw_types"] = (
                 seq_ctx.input_ids,
                 seq_ctx.inputs_embeds,
-                seq_ctx.raw_mm_token_type_ids,
+                seq_ctx.raw_token_types,
             )
             return DeepseekV41.forward(model.language_model, seq_ctx, loss_ctx, return_router_logits)
 
         monkeypatch.setattr(model.language_model, "forward", spy)
         with torch_moe_path():
             model(ctx, None)
-        assert seen["ids"] is ctx.input_ids and seen["raw_types"] is ctx.mm_token_type_ids
+        assert seen["ids"] is ctx.input_ids and seen["raw_types"] is ctx.token_types
         assert seen["embeddings"].shape == (*ctx.input_ids.shape, model.config.text_config.hidden_size)
 
     @pytest.mark.parametrize("packed", [False, True])
@@ -502,8 +502,8 @@ class TestImageSpans:
             with_image = image_row([[("text", 3), ("image", 4, 4), ("text", 4)]], with_engram=True)
             without = image_row([[("text", 3)], [("text", 4)]], with_engram=True)
         state = model._row_state(with_image, None).engram_hash_ids[0]
-        types = with_image.mm_token_type_ids[0]
-        expected = model._row_state(without, None).engram_hash_ids[0, without.mm_token_type_ids[0] == TEXT]
+        types = with_image.token_types[0]
+        expected = model._row_state(without, None).engram_hash_ids[0, without.token_types[0] == TEXT]
         torch.testing.assert_close(state[types == TEXT], expected, rtol=0, atol=0)
 
 
@@ -856,7 +856,7 @@ def reference_vision_logits(reference_model, ctx, pixel_values=None):
     images = dict(
         pixel_values=ctx.pixel_values if pixel_values is None else pixel_values,
         image_grid_hws=ctx.image_grid_thw[:, 1:],
-        vision_token_types=(ctx.mm_token_type_ids - 1).long(),
+        vision_token_types=ctx.token_types.long(),
     )
     lengths = (ctx.cu_seq_lens_q[1:] - ctx.cu_seq_lens_q[:-1]).tolist()
     lengths[-1] -= ctx.num_padding

@@ -160,7 +160,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
             AlignedImages: The features of the image tokens of the row, none for a row without
                 images, and the embeddings of the delimiters of the image spans.
         """
-        token_types = seq_ctx.raw_mm_token_type_ids
+        token_types = seq_ctx.raw_token_types
         if seq_ctx.pixel_values is None or seq_ctx.image_grid_thw is None:
             if seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None:
                 raise ValueError("Images need both `pixel_values` and `image_grid_thw` on the row")
@@ -174,7 +174,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
             )
         else:
             if token_types is None:
-                raise ValueError("Images need `mm_token_type_ids` on the row")
+                raise ValueError("Images need `token_types` on the row")
             patches, grid = seq_ctx.pixel_values, seq_ctx.image_grid_thw
             sp_mesh = seq_ctx.sequence_parallel_mesh
             if (
@@ -205,7 +205,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
                 added as a zero (see :func:`_linked`). A row without token types has no image span: its
                 embeddings come back as they are, linked all the same.
         """
-        types, raw_types = seq_ctx.mm_token_type_ids, seq_ctx.raw_mm_token_type_ids
+        types, raw_types = seq_ctx.token_types, seq_ctx.raw_token_types
         if types is None or raw_types is None:
             return _linked(embedded, images)
         types, raw_types = types[0], raw_types[0]
@@ -213,7 +213,7 @@ class DeepseekV41ForConditionalGeneration(BaseComposeModel):
         whole_image = torch.nonzero(raw_types == IMAGE).flatten()
         if images.features.shape[0] != whole_image.numel():
             raise ValueError(
-                f"The row marks {whole_image.numel()} image tokens in `mm_token_type_ids`, the images "
+                f"The row marks {whole_image.numel()} image tokens in `token_types`, the images "
                 f"of the row make {images.features.shape[0]}"
             )
         image_index = torch.zeros(raw_types.shape, dtype=torch.long, device=raw_types.device)

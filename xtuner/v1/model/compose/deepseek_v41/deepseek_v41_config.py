@@ -166,7 +166,7 @@ class DeepseekV41BaseConfig(BaseComposeConfig):
         projector_config (DeepseekV41AlignerConfig): The aligner, which also carries the learned
             embeddings of the delimiters of an image span.
         text_config (DeepseekV41Config): The text backbone. ``build`` turns its ``vision_enabled``
-            on, so that the backbone reads the image spans of ``mm_token_type_ids``.
+            on, so that the backbone reads the image spans of ``token_types``.
         freeze_vision (bool): Leave the vision tower out of training.
         freeze_projector (bool): Leave the aligner out of training.
         freeze_language (bool): Leave the text backbone out of training.

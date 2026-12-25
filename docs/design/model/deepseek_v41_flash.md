@@ -167,6 +167,56 @@ old path.
 
 ### 3.8 Chat template
 
+Use `OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1")` for text
+and `DeepseekV41VLTokenizeFnConfig` for rows with images. Both read OpenAI
+`messages` and share the same renderer. A minimal reasoning row is
+
+```json
+{"messages":[{"role":"user","content":"What is 12 + 8?"},{"role":"assistant","reasoning_content":"Adding 8 completes the second ten.","content":"20"}]}
+```
+
+The renderer infers thinking from an assistant's `reasoning_content`
+(also accepted as `thinking`), a reasoning budget, or `thinking_mode="thinking"`.
+**Thinking defaults to `reasoning_effort="max"` (100) in XTuner.** For the
+release encoder's original default, pass `"high"` (75). `"low"` selects 50.
+An integer from 1 to 100 selects the exact budget. A plain conversation
+stays in chat mode. In JSONL, `"none"` explicitly selects chat and rejects
+conflicting reasoning. Rebuild any manually named token caches when changing
+the budget. Automatic cache keys include the renderer revision.
+
+The effort prefix and opening `<think>` belong to the prompt. Supervision
+covers the assistant's reasoning, closing `</think>`, answer, DSML calls and
+EOS, subject to the message loss mask. `drop_thinking` defaults to true and
+removes earlier reasoning in conversations without tool schemas. Set it to
+false to retain that history.
+
+Pass `tools` with the sample or its system prompt. Put `tool_calls` on the
+assistant and reply with one `role="tool"` message per `tool_call_id`, or
+supply a list of `{"id": "...", "output": [...]}` results in one tool message.
+Results follow call order, including any images. Schemas and results carry
+no loss. If a length limit cuts a supervised structured response, the
+tokenizer rolls back to a complete response. A row with no usable response
+left gets length zero.
+
+For image blocks, supply `image_url.url` and `image_url.image_wh` (width,
+height). `min_pixels` is an upscaling target. `max_pixels` caps the padded
+area and `max_image_tokens` caps a whole image span, including delimiters
+and row separators. The cache and runtime use the same grid. With a fast
+tokenizer, `literal_special_tokens=True` preserves control-token spellings
+in data as ordinary text while the template still emits control IDs.
+
+To pack several widths, set `DataloaderConfig(pack_level="soft",
+pack_to_max_length=True, pack_max_length=32768, pack_length_buckets=[16384,
+32768], ...)`. Each sample enters the smallest fitting bucket. The sampler
+forms a global batch of one width before sharding across DP. Rounding up
+repeats rows within the same bucket. Resume with matching boundaries,
+batch size and packing options. Omit the buckets to keep a single width.
+
+#### Plain chat in the original stage 2 comparison
+
+The following records the initial text-only interface used in §5.3. The
+structured SFT interface above extends that coverage.
+
 `data_proto/messages/deepseek_v41_chat.py` renders the standard chat mode, the
 layout the AutoModel recipes fine-tune with (`tulu3_chat_template.jinja`):
 
@@ -1141,11 +1191,12 @@ another size is refused at the runtime, and `VLMJsonlDataset` replaces it with
 a fake sample and logs a warning. A cut by `max_length` may not fall inside an
 image span.
 
-`mm_token_type_ids` numbers the positions of a span 1 to 4 and text 0. These
-are the reference's numbers (text -1, span 0 to 3) shifted by one: 0 has to
-stay "text", because the field is padded with 0 when packs are concatenated.
-Under sequence parallelism the split pads the last stretch with 0 as well:
-the backbone only looks for the markers of an image (`> 0`).
+`token_types` uses the reference numbering directly. Text and padding are
+`-1`. Image start, patch, newline and end are `0`, `1`, `2` and `3`.
+The collator, packing and sequence-parallel split all pad with `-1`, so
+`token_types > TEXT` includes the start marker. DSpark selects anchors and
+targets from text positions only, after excluding padding. GLM uses its own
+`mm_token_type_ids` field with text and padding set to `0`.
 
 The collator `deepseek_v41_vl_sft_collator` concatenates the patches of a pack
 (`pixel_values`, `[patches, 3, 14, 14]`) and their grids (`image_grid_thw`, rows
@@ -1240,7 +1291,7 @@ wherever its parameters are, on every rank alike.
 Under `SP_SIZE` every rank holds the images of the whole row and reads what the
 tokens of its own stretch take: the image tokens of a stretch are the same
 tokens as in the whole row, at the same positions, so a token takes its feature
-by its index in the whole row, whoever made it. `SequenceContext.raw_mm_token_type_ids`
+by its index in the whole row, whoever made it. `SequenceContext.raw_token_types`
 carries the types of the whole padded row to every rank.
 
 **The ranks share the images.** They are cut into one run of neighbouring

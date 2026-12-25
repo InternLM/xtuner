@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import cast
+from typing import Literal, NamedTuple, cast
 
 import torch
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
@@ -7,6 +7,17 @@ from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
 
 from .utils import gather_for_sequence_parallel, pad_to_multiple_of, split_for_sequence_parallel
+
+
+class _TokenTypeFieldSpec(NamedTuple):
+    attr: Literal["mm_token_type_ids", "token_types"]
+    text_value: int
+
+
+TOKEN_TYPE_FIELDS: tuple[_TokenTypeFieldSpec, ...] = (
+    _TokenTypeFieldSpec("mm_token_type_ids", 0),  # GLM-5.3: 0=text, 1=image, 2=video
+    _TokenTypeFieldSpec("token_types", -1),  # DeepSeek-V4.1: -1=text, 0..3=START/IMAGE/NEWLINE/END
+)
 
 
 # Avoid using dataclass decorator here to get rid of extra ops called in pytorch 2.8 and above
@@ -57,9 +68,9 @@ class SequenceContext:
     pixel_values_videos: torch.FloatTensor | None
     video_grid_thw: torch.Tensor | None
     mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids.
-    # The values other than 0 are each model's own: GLM-5.3 writes 1 for an image and 2 for a video,
-    # DeepSeek-V4.1 writes 1 to 4 inside an image span (messages/deepseek_v41_chat.py). Zero is the one
-    # value shared code relies on: padding and a sequence-parallel shard are filled with it.
+
+    # DeepSeek-V4.1: official token_types (-1=text, 0=IMAGE_START, 1=IMAGE, 2=IMAGE_NEW_LINE, 3=IMAGE_END)
+    token_types: torch.Tensor | None
 
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
@@ -70,6 +81,7 @@ class SequenceContext:
     _raw_input_ids: torch.LongTensor | None
     _raw_inputs_embeds: torch.FloatTensor | None
     _raw_mm_token_type_ids: torch.Tensor | None
+    _raw_token_types: torch.Tensor | None
     _shard_start: int
     _shard_size: int
 
@@ -107,6 +119,9 @@ class SequenceContext:
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
+        # DeepSeek-V4.1
+        token_types: torch.Tensor | None = None,
+        raw_token_types: torch.Tensor | None = None,
     ):
         # Only to distinguish parameters accepted by the constructor from attributes. For example, for `max_length_q`,
         # the argument can be an int, but as an attribute it can only be a tensor
@@ -140,6 +155,7 @@ class SequenceContext:
         self.pixel_values_videos = pixel_values_videos
         self.video_grid_thw = video_grid_thw
         self.mm_token_type_ids = mm_token_type_ids
+        self.token_types = token_types
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
         assert rollout_routed_experts_sp_meta is None or rollout_routed_experts is not None
@@ -147,6 +163,7 @@ class SequenceContext:
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
         self._raw_mm_token_type_ids = raw_mm_token_type_ids
+        self._raw_token_types = raw_token_types
         self._shard_start = shard_start
         self._shard_size = shard_size
         self.seq_idx = None
@@ -283,8 +300,6 @@ class SequenceContext:
             sp_num_padding = max(0, min(sp_input_ids.shape[1], end - num_non_padding))
             shard_size = sp_input_ids.shape[1]
             position_ids = self.position_ids
-            mm_token_type_ids = self.mm_token_type_ids
-            raw_mm_token_type_ids = None
 
             if self.position_ids is not None:
                 pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
@@ -293,15 +308,7 @@ class SequenceContext:
                     split_for_sequence_parallel(pad_position_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
-            if self.mm_token_type_ids is not None:
-                # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
-                # from a local shard's begin/end tokens alone.
-                pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
-                raw_mm_token_type_ids = pad_mm_token_type_ids
-                mm_token_type_ids = cast(
-                    torch.Tensor,
-                    split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
-                )
+            split_type_fields = self._split_token_type_fields(multiple_of, sequence_parallel_mesh)
 
             sp_rollout_routed_experts = self.rollout_routed_experts
             sp_routed_meta: tuple[int, int] | None = None
@@ -343,19 +350,20 @@ class SequenceContext:
                 block_table=self.block_table,
                 device=sp_input_ids.device,
                 sequence_parallel_mesh=sequence_parallel_mesh,
-                # TODO: 没有 copy 方法比较难受,容易漏掉变量
                 pixel_values=self.pixel_values,
                 image_grid_thw=self.image_grid_thw,
                 inputs_embeds=self.inputs_embeds,
                 num_img_tokens=self.num_img_tokens,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
-                mm_token_type_ids=mm_token_type_ids,
+                mm_token_type_ids=split_type_fields["mm_token_type_ids"],
+                token_types=split_type_fields["token_types"],
                 rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
-                raw_mm_token_type_ids=raw_mm_token_type_ids,
+                raw_mm_token_type_ids=split_type_fields.get("raw_mm_token_type_ids"),
+                raw_token_types=split_type_fields.get("raw_token_types"),
                 shard_start=start,
                 shard_size=shard_size,
             )
@@ -390,12 +398,7 @@ class SequenceContext:
         pixel_values_videos: list | torch.Tensor | None
         pixel_values_videos = []
         video_grid_thw = []
-        mm_token_type_ids = []
-        # 提前找到首个非空模态标记张量：pack 开头也可能是纯文本或 padding。
-        # 后续补零沿用它的 dtype/device；若整个 pack 都没有模态标记，则保持原行为。
-        mm_reference = next(
-            (ctx.mm_token_type_ids for ctx in sequence_context_list if ctx.mm_token_type_ids is not None), None
-        )
+        packed_type_fields = cls._cat_token_type_fields(sequence_context_list)
 
         for seq_ctx in sequence_context_list:
             assert seq_ctx.sequence_parallel_mesh is None
@@ -428,8 +431,6 @@ class SequenceContext:
                 pixel_values_videos.append(seq_ctx.pixel_values_videos)
             if seq_ctx.video_grid_thw is not None:
                 video_grid_thw.append(seq_ctx.video_grid_thw)
-            if mm_reference is not None:
-                mm_token_type_ids.append(cls._pack_mm_token_type_ids(seq_ctx, mm_reference))
             if seq_ctx.rollout_routed_experts is not None:
                 rollout_routed_experts.append(seq_ctx.rollout_routed_experts)
             offload_rollout_routed_experts = offload_rollout_routed_experts or seq_ctx.offload_rollout_routed_experts
@@ -462,7 +463,8 @@ class SequenceContext:
             num_img_tokens=num_img_tokens if num_img_tokens else None,
             pixel_values_videos=pixel_values_videos,  # type: ignore
             video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
-            mm_token_type_ids=torch.cat(mm_token_type_ids, dim=-1) if mm_token_type_ids else None,  # type: ignore
+            mm_token_type_ids=packed_type_fields["mm_token_type_ids"],
+            token_types=packed_type_fields["token_types"],
             position_ids=torch.cat(position_ids, dim=-1) if position_ids else None,  # type: ignore
             rollout_routed_experts=rollout_routed_experts if len(rollout_routed_experts) > 0 else None,  # type: ignore
             offload_rollout_routed_experts=offload_rollout_routed_experts,
@@ -523,28 +525,27 @@ class SequenceContext:
 
     @property
     def raw_mm_token_type_ids(self) -> torch.Tensor | None:
-        """The token types of the whole row, split and padding included.
+        """GLM modality IDs of the whole row, including text padding (0)."""
+        return self._whole_row_types("mm_token_type_ids")
 
-        In non-SP mode, returns ``mm_token_type_ids`` directly. In SP mode, returns the types
-        the split kept before cutting the row, or gathers them from the ranks when the context
-        arrived shard by shard; ``None`` when the row has none.
+    @property
+    def raw_token_types(self) -> torch.Tensor | None:
+        """DeepSeek types of the whole row, padded with text (-1)."""
+        return self._whole_row_types("token_types")
 
-        Returns:
-            torch.Tensor | None: The token types of the whole row, or ``None`` when there are none.
-        """
-        if self._raw_mm_token_type_ids is not None:
-            return self._raw_mm_token_type_ids
-        if self.mm_token_type_ids is None:
-            return None
-        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() == 1:
-            return self.mm_token_type_ids
-        # A context rebuilt from a shard (`SequenceContext(**ctx.data)` and friends) arrives with
-        # the types of its shard only: gather the row back, as raw_input_ids does.
-        gathered = gather_for_sequence_parallel(
-            self.mm_token_type_ids, dim=1, sp_group=self.sequence_parallel_mesh.get_group()
-        )
-        self._raw_mm_token_type_ids = gathered
-        return self._raw_mm_token_type_ids
+    def _whole_row_types(self, field: Literal["mm_token_type_ids", "token_types"]) -> torch.Tensor | None:
+        # split() already saved the padded row. Only a context built from a lone shard needs a gather.
+        cache = f"_raw_{field}"
+        whole: torch.Tensor | None = getattr(self, cache)
+        if whole is not None:
+            return whole
+        local: torch.Tensor | None = getattr(self, field)
+        mesh = self.sequence_parallel_mesh
+        if local is None or mesh is None or mesh.size() == 1:
+            return local
+        whole = gather_for_sequence_parallel(local, dim=1, sp_group=mesh.get_group())
+        setattr(self, cache, whole)
+        return whole
 
     @property
     def raw_inputs_embeds(self) -> torch.FloatTensor | None:
@@ -674,6 +675,7 @@ class SequenceContext:
             pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
             video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
             mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
+            token_types=overrides.get("token_types", self.token_types),
             rollout_routed_experts=overrides.get("rollout_routed_experts", self.rollout_routed_experts),
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts
@@ -684,10 +686,12 @@ class SequenceContext:
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
-            # The types of the whole row describe the types being replaced: an override drops
-            # them, unless the caller says what the row's types now are.
+            # Replacing a shard invalidates only its own whole-row cache.
             raw_mm_token_type_ids=overrides.get(
                 "raw_mm_token_type_ids", None if "mm_token_type_ids" in overrides else self._raw_mm_token_type_ids
+            ),
+            raw_token_types=overrides.get(
+                "raw_token_types", None if "token_types" in overrides else self._raw_token_types
             ),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
@@ -749,8 +753,11 @@ class SequenceContext:
         if self.video_grid_thw is not None and hasattr(self.video_grid_thw, "to"):
             self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
 
-        if self.mm_token_type_ids is not None and hasattr(self.mm_token_type_ids, "to"):
-            self.mm_token_type_ids = self.mm_token_type_ids.to(device)  # type: ignore
+        for spec in TOKEN_TYPE_FIELDS:
+            for attr in (spec.attr, f"_raw_{spec.attr}"):
+                value = getattr(self, attr)
+                if value is not None and hasattr(value, "to"):
+                    setattr(self, attr, value.to(device))
 
         # The raw caches describe the same row as the tensors above: leaving them behind would hand
         # out a tensor of another device than the one the context says it is on.
@@ -758,8 +765,6 @@ class SequenceContext:
             self._raw_input_ids = self._raw_input_ids.to(device)  # type: ignore
         if self._raw_inputs_embeds is not None:
             self._raw_inputs_embeds = self._raw_inputs_embeds.to(device)  # type: ignore[assignment]
-        if self._raw_mm_token_type_ids is not None:
-            self._raw_mm_token_type_ids = self._raw_mm_token_type_ids.to(device)  # type: ignore
 
         # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
 
@@ -801,7 +806,7 @@ class SequenceContext:
             "num_img_tokens": self.num_img_tokens,
             "pixel_values_videos": self.pixel_values_videos,
             "video_grid_thw": self.video_grid_thw,
-            "mm_token_type_ids": self.mm_token_type_ids,
+            **{spec.attr: getattr(self, spec.attr) for spec in TOKEN_TYPE_FIELDS},
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
             "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
@@ -809,29 +814,67 @@ class SequenceContext:
             # row that starts at token zero.
             "raw_input_ids": self._raw_input_ids,
             "raw_inputs_embeds": self._raw_inputs_embeds,
-            "raw_mm_token_type_ids": self._raw_mm_token_type_ids,
+            **{f"raw_{spec.attr}": getattr(self, f"_raw_{spec.attr}") for spec in TOKEN_TYPE_FIELDS},
             "shard_start": self._shard_start,
             "shard_size": self._shard_size,
         }
 
+    def _split_token_type_fields(
+        self,
+        multiple_of: int,
+        sequence_parallel_mesh: DeviceMesh,
+    ) -> dict[str, torch.Tensor | None]:
+        result: dict[str, torch.Tensor | None] = {}
+        for spec in TOKEN_TYPE_FIELDS:
+            value = getattr(self, spec.attr)
+            if value is not None:
+                # Must use the same pad/split as input_ids (§8.3): per-token types cannot be
+                # re-derived from a local shard's boundary tokens alone.
+                padded = pad_to_multiple_of(value, spec.text_value, multiple_of, -1)
+                result[f"raw_{spec.attr}"] = padded
+                value = cast(
+                    torch.Tensor,
+                    split_for_sequence_parallel(padded, dim=-1, sp_mesh=sequence_parallel_mesh),
+                )
+            result[spec.attr] = value
+        return result
+
     @classmethod
-    def _pack_mm_token_type_ids(cls, seq_ctx: "SequenceContext", mm_reference: torch.Tensor) -> torch.Tensor:
+    def _cat_token_type_fields(cls, sequence_context_list: list["SequenceContext"]) -> dict[str, torch.Tensor | None]:
+        result: dict[str, torch.Tensor | None] = {}
+        for spec in TOKEN_TYPE_FIELDS:
+            reference = next(
+                (getattr(ctx, spec.attr) for ctx in sequence_context_list if getattr(ctx, spec.attr) is not None),
+                None,
+            )
+            if reference is not None:
+                result[spec.attr] = torch.cat(
+                    [cls._pack_type_field(ctx, spec, reference) for ctx in sequence_context_list], dim=-1
+                )
+            else:
+                result[spec.attr] = None
+        return result
+
+    @classmethod
+    def _pack_type_field(
+        cls,
+        seq_ctx: "SequenceContext",
+        spec: _TokenTypeFieldSpec,
+        reference: torch.Tensor,
+    ) -> torch.Tensor:
         if seq_ctx.input_ids is not None:
             token_shape = seq_ctx.input_ids.shape
         elif seq_ctx.inputs_embeds is not None:
             token_shape = seq_ctx.inputs_embeds.shape[:-1]
         else:
-            raise ValueError("Packing modality IDs requires input_ids or inputs_embeds for every sequence")
+            raise ValueError(f"Packing {spec.attr} requires input_ids or inputs_embeds for every sequence")
 
-        local_mm_token_type_ids = seq_ctx.mm_token_type_ids
-        if local_mm_token_type_ids is None:
+        local_types = getattr(seq_ctx, spec.attr)
+        if local_types is None:
             if seq_ctx.pixel_values is not None or seq_ctx.pixel_values_videos is not None:
-                raise ValueError("Cannot pack a visual sequence without mm_token_type_ids")
-            # 纯文本和 padding 也占 token 位置，按该段完整长度补文本模态标记。
-            # 保留这些位置，才能让拼接后的模态标记与 input_ids/inputs_embeds 同长、同序。
-            return mm_reference.new_full(token_shape, cls.TEXT_MODALITY_ID)
-        if local_mm_token_type_ids.shape != token_shape:
-            raise ValueError(
-                f"mm_token_type_ids shape {local_mm_token_type_ids.shape} does not match token shape {token_shape}"
-            )
-        return local_mm_token_type_ids
+                raise ValueError(f"Cannot pack a visual sequence without {spec.attr}")
+            # 纯文本和 padding 也占 token 位置，按该段完整长度补对应模型的文本标记值。
+            return reference.new_full(token_shape, spec.text_value)
+        if local_types.shape != token_shape:
+            raise ValueError(f"{spec.attr} shape {local_types.shape} does not match token shape {token_shape}")
+        return local_types

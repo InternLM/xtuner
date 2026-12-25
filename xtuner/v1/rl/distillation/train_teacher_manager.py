@@ -885,6 +885,7 @@ class TrainTeacherManager:
                 "pixel_values_videos": None,
                 "video_grid_thw": None,
                 "mm_token_type_ids": None,
+                "token_types": None,
                 "num_img_tokens": None,
             }
         )

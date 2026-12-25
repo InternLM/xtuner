@@ -1300,10 +1300,17 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
         # A draft predicts text. Image patches and their delimiters are context even if
         # the caller supplies dense labels or an explicit loss mask.
         text_positions = None
-        if seq_ctx.mm_token_type_ids is not None:
-            text_positions = seq_ctx.mm_token_type_ids.to(input_ids.device) == TEXT
+        if seq_ctx.token_types is not None:
+            text_positions = seq_ctx.token_types.to(input_ids.device) == TEXT
             if text_positions.shape != input_ids.shape:
-                raise ValueError("DSpark needs one mm_token_type_ids entry per input token")
+                raise ValueError("DSpark needs one token_types entry per input token")
+        elif seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None:
+            raise ValueError("DSpark needs token_types for rows with images")
+        # Padding has the text type. An explicit anchor list or loss mask may include it.
+        if seq_ctx.num_padding:
+            real = doc_ids >= 0
+            text_positions = real if text_positions is None else text_positions & real
+        if text_positions is not None:
             token_loss_mask = token_loss_mask.masked_fill(~text_positions, 0.0)
 
         if "anchor_positions" in data:

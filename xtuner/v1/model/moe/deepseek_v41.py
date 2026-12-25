@@ -389,7 +389,7 @@ class DeepseekV41(MoE):
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
         else:
             state, input_ids = row.state, row.context.input_ids
-        image_mask = self._image_mask(seq_ctx.mm_token_type_ids)
+        image_mask = self._image_mask(seq_ctx.token_types)
         if image_mask is not None and row is not None:
             image_mask = row.gather(image_mask)
         if self.engram_hash is None:
@@ -426,8 +426,7 @@ class DeepseekV41(MoE):
         token_valid = torch.where(kept, mask[source], False)
         seq_ids = document_ids(maps.offsets, maps.length, token_valid)
         stretch = slice(shard.start, shard.start + shard.length)
-        raw_mm_token_type_ids = seq_ctx.raw_mm_token_type_ids
-        image_mask = self._image_mask(raw_mm_token_type_ids)
+        image_mask = self._image_mask(seq_ctx.raw_token_types)
         if image_mask is not None:
             image_mask = torch.where(kept, image_mask[0, source], False)
         hash_ids = None
@@ -447,21 +446,21 @@ class DeepseekV41(MoE):
             shard=shard,
         )
 
-    def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
+    def _image_mask(self, token_types: torch.Tensor | None) -> torch.Tensor | None:
         """Tell the tokens inside image spans apart, for a backbone that reads
         images.
 
         Args:
-            mm_token_type_ids (torch.Tensor | None): Token types of a row, ``[1, sequence]``: zero
-                at text and at the tokens of the row that are padding.
+            token_types (torch.Tensor | None): DeepSeek types of shape ``[1, sequence]``.
+                Text and padding are -1. Image spans include their delimiters (0 through 3).
 
         Returns:
             torch.Tensor | None: ``None`` when images are off or the row carries no token types;
             otherwise a bool tensor of the same shape, ``True`` at the tokens inside image spans.
         """
-        if mm_token_type_ids is None or not self.config.vision_enabled:
+        if token_types is None or not self.config.vision_enabled:
             return None
-        return mm_token_type_ids > TEXT
+        return token_types > TEXT
 
     @override
     def _decoder_stack(
@@ -479,7 +478,7 @@ class DeepseekV41(MoE):
         num_tokens_global: torch.Tensor | None,
         z_world_size: int,
     ) -> torch.Tensor:
-        types = seq_ctx.mm_token_type_ids
+        types = seq_ctx.token_types
         if self.config.vision_enabled and seq_ctx.inputs_embeds is None and types is not None:
             # The vision-language model hands the row over with what the vision side made of the
             # images written into its embeddings. A row with image spans and no embeddings has
