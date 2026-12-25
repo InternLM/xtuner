@@ -414,7 +414,8 @@ class TestTrainerSaveHF(DistributedTestBase):
             },
         ]
         dataloader_cfg = DataloaderConfig()
-        lr_cfg = LRConfig(lr_type="constant", warmup_ratio=0.1, lr_min=1e-6)
+        # Keep warmup_steps > 0 at total_step 6 and 10 so both sides build SequentialLR (0 returns LambdaLR).
+        lr_cfg = LRConfig(lr_type="constant", warmup_ratio=0.2, lr_min=1e-6)
 
         # 1. Only save checkpoint at last step
         trainer = Trainer(
@@ -637,6 +638,7 @@ class TestTrainerConfig(DeterministicDDPTestCase):
             (8, 1, 8),
         ],
     )
+    @patch("xtuner.v1.train.trainer.Trainer.build_engine", Mock(side_effect=lambda *args, **kwargs: FakeEngine()))
     def test_resolve_ep_size(self, model_ep_size, fsdp_ep_size, target_ep_size):
         model_cfg = Qwen3MoE30BA3Config()
         trainer_cfg = self.build_trainer_cfg(model_cfg)
@@ -712,7 +714,7 @@ class TestTrainerConfig(DeterministicDDPTestCase):
 
     @property
     def world_size(self) -> int:
-        return 8
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "8"))
 
 
 class CheckpointHookPickle:
@@ -724,6 +726,10 @@ class CheckpointHookPickle:
 
 
 class TestHooksConfig(DeterministicDDPTestCase):
+    @property
+    def world_size(self) -> int:
+        return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "4"))
+
     TOTAL_STEP = 10
     CHECKPOINT_INTERVAL = 5
     SNAPSHOT_INTERVAL = 2
