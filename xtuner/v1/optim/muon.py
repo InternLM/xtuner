@@ -24,6 +24,7 @@
 
 import math
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain, product
@@ -48,17 +49,21 @@ from .optimizer import Optimizer
 DEVICE_MODULE = get_torch_device_module()
 
 
+def _local_tensor(value: Tensor) -> Tensor:
+    return value.to_local() if isinstance(value, DTensor) else value
+
+
 def maybe_to_local(tensor: list[Tensor]) -> list[Tensor]:
-    return [t.to_local() if isinstance(t, DTensor) else t for t in tensor]
+    return [_local_tensor(t) for t in tensor]
 
 
-def _to_pinned_host(tensor: Tensor) -> Tensor:
-    if isinstance(tensor, DTensor):
-        # Preserve the DTensor wrapper and placements for optimizer checkpoints.
-        host = cast(DTensor, tensor.to("cpu"))
-        host._local_tensor = host._local_tensor.pin_memory()
-        return host
-    return tensor.to("cpu").pin_memory()
+def _moment_keys(algorithm: str) -> tuple[str, ...]:
+    return ("momentum", "variance") if algorithm == "adamw" else ("momentum",)
+
+
+def _empty_host_moment(param: Tensor) -> Tensor:
+    # As in SwapAdamW, empty_like preserves DTensor placement without a temporary device allocation.
+    return torch.empty_like(param, device="cpu", memory_format=torch.preserve_format, pin_memory=True)
 
 
 def create_param_batches(
@@ -514,15 +519,13 @@ class Muon(Optimizer):
             num_experts=1,  # Default: no MoE expert handling
         )
         super().__init__(params, defaults)
-        # Keep fresh state empty so DCP can initialize it through its zero-gradient step.
+        # Keep fresh state lazy until training starts or DCP needs destination shards.
         self._enable_all2all = enable_all2all
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
         self._swap_optimizer = swap_optimizer
         self.register_state_dict_post_hook(self._remove_clip_grad_policy)
         self.register_load_state_dict_pre_hook(self._restore_clip_grad_policy)
-        if swap_optimizer:
-            self.register_load_state_dict_post_hook(self._swap_loaded_states_to_host)
 
         # Validate MuonSplit before any optimizer update or collective.
         for group in self.param_groups:
@@ -633,26 +636,87 @@ class Muon(Optimizer):
         initialize it if it doesn't exist."""
         state = self.state[param]
         if "momentum" not in state:
-            state["momentum"] = torch.zeros_like(param)
-            if algo == "adamw":
-                state["variance"] = torch.zeros_like(param)
-            if self._swap_optimizer:
-                state["momentum"] = _to_pinned_host(state["momentum"])
-                if algo == "adamw":
-                    state["variance"] = _to_pinned_host(state["variance"])
+            for key in _moment_keys(algo):
+                if self._swap_optimizer:
+                    state[key] = _empty_host_moment(param)
+                    _local_tensor(state[key]).zero_()
+                else:
+                    state[key] = torch.zeros_like(param)
         return state
 
-    @staticmethod
-    def _swap_loaded_states_to_host(optimizer: TorchOptimizer) -> None:
-        # load_state_dict casts state tensors to the parameter device; restore host residency.
-        for group in optimizer.param_groups:
-            keys = ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",)
+    @torch.no_grad()
+    def prepare_for_dcp_load(self) -> bool:
+        """Prepare swapped optimizer shards for a direct DCP restore.
+
+        Returns:
+            bool: Whether DCP can fill the existing model and optimizer shards in place.
+        """
+        if not self._swap_optimizer:
+            return False
+        # get_optimizer_state_dict otherwise runs a dummy zero-gradient optimizer step. Construct the
+        # same state layout directly, without gradients, temporary device copies or a group step.
+        for group in self.param_groups:
+            algorithm = group["algorithm"]
             for param in group["params"]:
-                state = optimizer.state[param]
-                for key in keys:
-                    value = state.get(key)
-                    if isinstance(value, Tensor):
-                        state[key] = _to_pinned_host(value)
+                if not param.requires_grad:
+                    continue
+                state = self._get_or_initialize_state(param, algorithm)
+                if algorithm == "muon":
+                    state.setdefault("lr_ratio", self._param_lr_ratio(param, group))
+        return True
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        """Reuse swapped moments when restoring optimizer state.
+
+        Args:
+            state_dict (Mapping[str, Any]): Serialized optimizer state and parameter groups.
+        """
+        if not self._swap_optimizer:
+            super().load_state_dict(state_dict)
+            return
+
+        # Torch loads the parameter groups and scalar metadata. Its default cast would move all
+        # moments to the parameter device, so set them aside until the cast is complete.
+        pending: list[tuple[Tensor, str, Tensor, Tensor | None]] = []
+
+        def take_host_moments(optimizer: TorchOptimizer, saved: dict[str, Any]) -> dict[str, Any]:
+            states = saved["state"].copy()
+            for current, loaded in zip(optimizer.param_groups, saved["param_groups"]):
+                for param, index in zip(current["params"], loaded["params"]):
+                    if not states.get(index):
+                        continue
+                    entry = states[index] = states[index].copy()
+                    previous = self.state.get(param, {})
+                    for key in _moment_keys(loaded.get("algorithm", current["algorithm"])):
+                        source = entry.pop(key, None)
+                        if not isinstance(source, Tensor):
+                            raise ValueError(f"Missing Muon {key} tensor for parameter {index}")
+                        expected = _local_tensor(param).shape
+                        actual = _local_tensor(source).shape
+                        if actual != expected:
+                            raise ValueError(
+                                f"Muon {key} for parameter {index} has shape {actual}, expected {expected}"
+                            )
+                        pending.append((param, key, source, previous.get(key)))
+            return {**saved, "state": states}
+
+        def restore_host_moments(optimizer: TorchOptimizer) -> None:
+            for param, key, source, target in pending:
+                if target is None:
+                    target = _empty_host_moment(param)
+                # DCP already wrote into these tensors. Independent state dicts need a real copy.
+                if source is not target:
+                    _local_tensor(target).copy_(_local_tensor(source))
+                optimizer.state[param][key] = target
+
+        # User pre-hooks see the complete incoming state, and post-hooks see its final placement.
+        # The scoped handles also release the saved tensors on validation errors.
+        with (
+            self.register_load_state_dict_pre_hook(take_host_moments),
+            self.register_load_state_dict_post_hook(restore_host_moments, prepend=True),
+        ):
+            super().load_state_dict(state_dict)
 
     @staticmethod
     def _find_fsdp_mesh_dim(device_mesh: DeviceMesh) -> int | None:

@@ -15,6 +15,12 @@
                           (all_to_all, agrs, local, subgroup_allgather).
 4. TestMuonConfigBackend — CPU optimizer construction.
     test_muon_nesterov_build                 默认开启或显式关闭 Nesterov 时，各参数组继承配置
+
+5. TestMuonHostLoad — Restore swapped moments without temporary device copies.
+    test_prepare_swapped_state_without_a_step  准备 DCP 目标缓冲区时跳过冻结参数且不推进步数
+    test_external_state_hooks_and_retry  普通状态字典保留加载钩子，失败后可以重试
+    test_disabled_keeps_torch_loading  禁用换出时保留原有加载行为
+
 """
 
 import copy
@@ -496,6 +502,108 @@ def test_muon_remainder_strategy_defaults_to_pad_all2all():
     assert Muon([param], enable_all2all=False)._remainder_strategy == "agrs"
 
 
+class TestMuonHostLoad:
+    """Restore moments on the host while preserving optimizer state and hooks."""
+
+    @pytest.mark.gpu
+    def test_prepare_swapped_state_without_a_step(self) -> None:
+        # 准备 DCP 目标缓冲区时跳过冻结参数且不推进步数。
+        x = nn.Parameter(torch.randn(4, 5))
+        y = nn.Parameter(torch.randn(3))
+        frozen = nn.Parameter(torch.empty(1), requires_grad=False)
+        opt = Muon(
+            [{"params": [x], "algorithm": "muon"}, {"params": [y, frozen], "algorithm": "adamw"}],
+            swap_optimizer=True,
+        )
+        assert not opt.state
+        assert opt.prepare_for_dcp_load()
+        assert set(opt.state[x]) == {"momentum", "lr_ratio"}
+        assert set(opt.state[y]) == {"momentum", "variance"}
+        assert frozen not in opt.state
+        for param in (x, y):
+            for key in ("momentum", "variance") if param is y else ("momentum",):
+                value = opt.state[param][key]
+                assert value.is_pinned() and not value.count_nonzero()
+        assert x.grad is None and y.grad is None
+        assert all(group["step"] == 0 for group in opt.param_groups)
+        moment = opt.state[x]["momentum"]
+        moment.fill_(3)
+        assert opt.prepare_for_dcp_load()
+        assert opt.state[x]["momentum"] is moment
+        assert torch.equal(moment, torch.full_like(x, 3))
+
+    @pytest.mark.gpu
+    def test_external_state_hooks_and_retry(self) -> None:
+        # 普通状态字典保留加载钩子，遇到不完整的 AdamW 状态后可重试。
+        x = nn.Parameter(torch.empty(5, 3))
+        y = nn.Parameter(torch.empty(2))
+        optimizer = Muon(
+            [
+                {"params": [x], "algorithm": "muon", "clip_grad": True},
+                {"params": [y], "algorithm": "adamw"},
+            ],
+            swap_optimizer=True,
+        )
+        saved = optimizer.state_dict()
+        saved["param_groups"][0].update(lr=0.25, step=5, params=["weight"])
+        saved["param_groups"][1].update(step=5, params=["bias"])
+        saved["state"] = {
+            "weight": {"momentum": torch.ones_like(x, dtype=torch.float64), "lr_ratio": 0.5},
+            "bias": {"momentum": torch.full_like(y, 2), "variance": torch.full_like(y, 3)},
+        }
+        events = []
+
+        def before(_optim, payload):
+            events.append("before")
+            assert "momentum" in payload["state"]["weight"]
+            return payload.copy()
+
+        def after(optim):
+            events.append("after")
+            assert torch.equal(optim.state[y]["variance"], saved["state"]["bias"]["variance"])
+
+        with optimizer.register_load_state_dict_pre_hook(before), optimizer.register_load_state_dict_post_hook(after):
+            optimizer.load_state_dict(saved)
+            assert optimizer.param_groups[0]["lr"] == 0.25
+            assert optimizer.param_groups[0]["step"] == 5
+            assert optimizer.param_groups[0]["clip_grad"]
+            assert optimizer.state[x]["lr_ratio"] == 0.5
+            original = optimizer.state[x]["momentum"]
+            assert original.dtype == x.dtype and torch.equal(original, torch.ones_like(x))
+
+            # A malformed late entry must leave earlier host buffers and the input dict untouched.
+            saved["state"]["weight"]["momentum"].fill_(4)
+            broken = copy.deepcopy(saved)
+            broken["state"]["bias"]["variance"] = torch.ones(1)
+            with pytest.raises(ValueError, match="variance"):
+                optimizer.load_state_dict(broken)
+            assert torch.equal(original, torch.ones_like(x))
+            del broken["state"]["bias"]["variance"]
+            with pytest.raises(ValueError, match="Missing Muon variance"):
+                optimizer.load_state_dict(broken)
+            assert torch.equal(original, torch.ones_like(x))
+            saved["state"]["bias"]["variance"].fill_(6)
+            optimizer.load_state_dict(saved)
+            assert optimizer.state[x]["momentum"] is original
+            assert torch.equal(original, torch.full_like(x, 4))
+        assert events == ["before", "after", "before", "before", "before", "after"]
+        assert saved["state"]["weight"]["momentum"].dtype == torch.float64
+        assert "clip_grad" not in saved["param_groups"][0]
+        optimizer.load_state_dict({**saved, "state": {}})
+        assert not optimizer.state
+
+    def test_disabled_keeps_torch_loading(self) -> None:
+        # 关闭换出时不预分配状态，由 PyTorch 根据参数的 dtype 恢复。
+        param = nn.Parameter(torch.empty(3, 3))
+        optimizer = Muon([param], swap_optimizer=False)
+        assert not optimizer.prepare_for_dcp_load() and not optimizer.state
+        saved = optimizer.state_dict()
+        saved["state"][0] = {"momentum": torch.ones_like(param, dtype=torch.float64)}
+        optimizer.load_state_dict(saved)
+        assert optimizer.state[param]["momentum"].dtype == param.dtype
+        assert torch.equal(optimizer.state[param]["momentum"], torch.ones_like(param))
+
+
 class TestMuonSingleGPU(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
@@ -700,7 +808,23 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
             loaded_engine.model_cfg = loaded_model.config
             loaded_engine.optimizer = loaded_optimizer
             loaded_engine.has_freeze_params = False
-            loaded_engine.load_dcp(Path(directory) / "checkpoint")
+            # 记录 DCP 写入的目标缓冲区，确认恢复超参数时不再替换这份锁页内存。
+            pinned = {}
+
+            def capture_pinned(optim, _state):
+                for param, state in optim.state.items():
+                    for key, value in state.items():
+                        if key in ("momentum", "variance"):
+                            pinned[param, key] = value
+
+            with (
+                loaded_optimizer.register_load_state_dict_pre_hook(capture_pinned),
+                patch.object(loaded_optimizer, "step", side_effect=AssertionError("unexpected optimizer step")),
+            ):
+                loaded_engine.load_dcp(Path(directory) / "checkpoint")
+            assert pinned
+            for (param, key), previous in pinned.items():
+                assert loaded_optimizer.state[param][key] is previous
 
         for p, q in zip(swap_model.parameters(), loaded_model.parameters()):
             assert torch.equal(p.to_local(), q.to_local())
