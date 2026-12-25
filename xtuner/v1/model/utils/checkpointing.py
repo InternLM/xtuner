@@ -25,14 +25,15 @@ __all__ = [
 
 
 def unwrap_checkpoint(module: nn.Module) -> nn.Module:
-    """Unwrap a PyTorch ``CheckpointWrapper`` to its underlying module, or return ``module`` as-is."""
-    return module._checkpoint_wrapped_module if isinstance(module, CheckpointWrapper) else module
+    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying module, or return ``module`` as-is."""
+    while isinstance(module, CheckpointWrapper):
+        module = module._checkpoint_wrapped_module
+    return module
 
 
 def clean_checkpoint_fqn(fqn: str) -> str:
-    """Strip PyTorch ``CheckpointWrapper`` internal segment from a module/parameter FQN."""
-    cleaned = fqn.replace("._checkpoint_wrapped_module.", ".").removeprefix("_checkpoint_wrapped_module.")
-    return cleaned.removesuffix("._checkpoint_wrapped_module")
+    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a module/parameter FQN."""
+    return ".".join(part for part in fqn.split(".") if part != "_checkpoint_wrapped_module")
 
 
 def is_checkpoint_replay() -> bool:
