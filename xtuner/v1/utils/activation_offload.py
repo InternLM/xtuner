@@ -54,11 +54,13 @@ class GetCnt:
             return []
 
         prefetch_block_tensor_nums = self._block_tensor_nums[prefetch_block_idx]
-        block_tensor_nums = self._block_tensor_nums[block_idx]
+        block_tensor_nums = self._block_tensor_nums.get(block_idx, 0)
+        if block_tensor_nums == 0:
+            return []
         start = tensor_idx * prefetch_block_tensor_nums // block_tensor_nums
         end = (tensor_idx + 1) * prefetch_block_tensor_nums // block_tensor_nums
         prefetch_idxs = list(range(start, end))
-        return [f"{block_idx - 1}_{prefetch_idx}" for prefetch_idx in prefetch_idxs]
+        return [f"{prefetch_block_idx}_{prefetch_idx}" for prefetch_idx in prefetch_idxs]
 
 
 class SwapTensor:
@@ -79,6 +81,7 @@ class SwapTensor:
         self.key = key
 
         self.h2d_event = torch.cuda.Event()
+        self.d2h_event: torch.cuda.Event | None = None
 
     # device to host
     def launch_d2h(self, stream):
@@ -94,6 +97,8 @@ class SwapTensor:
                     self.tensor_cpu.copy_(self.tensor, non_blocking=True)
                 else:
                     self.tensor_cpu.storage().copy_(self.tensor.storage(), non_blocking=True)
+                self.d2h_event = torch.cuda.Event()
+                self.d2h_event.record()
                 self.stat = "host"
 
     # synchronize d2h and resize 0
@@ -113,6 +118,9 @@ class SwapTensor:
             working_stream.wait_event(self.h2d_event)
             # working_stream.wait_stream(h2d_stream)
             return
+        if self.d2h_event is not None:
+            # 末块等未走 wait_d2h_finished 的张量须先等本张量 D2H 完成，再在 working_stream 发起 H2D
+            working_stream.wait_event(self.d2h_event)
         if flag:
             self.tensor.storage().resize_(self.storage_size)
         with torch.no_grad():
@@ -203,6 +211,7 @@ class OffloadManager(metaclass=SingletonMeta):
         self.device_item = []
         self.getcnt = {}
         self.may_npu_tensors = {}
+        self._dirty_groups: set[str] = set()
         # Cache of reusable pinned CPU buffers keyed by full_key ("{group}_{block}_{tensor_idx}").
         # Populated only when async_save_on_cpu is constructed with reserve_pin_memory=True;
         # buffer is reused across iterations as long as shape and dtype still match.
@@ -216,11 +225,12 @@ class OffloadManager(metaclass=SingletonMeta):
         Args:
             group (str | None): Optional group to clear. If omitted, clear all groups.
         """
-        if not (self.items or self.may_npu_tensors):
+        if not (self.items or self.may_npu_tensors or self._dirty_groups):
             return
         # Offload copies run on streams this manager does not own. Drain the device before
-        # dropping references: launch_d2h reads tensor on the d2h stream without record_stream,
-        # and prefetch_launch_h2d reads the pinned CPU buffer, which record_stream cannot cover.
+        # dropping references or reusing/replacing pinned buffers at the next step: launch_d2h
+        # reads tensor on the d2h stream without record_stream, and prefetch_launch_h2d reads
+        # the pinned CPU buffer, which record_stream cannot cover.
         torch.cuda.synchronize()
         self.clear(group=group)
 
@@ -269,13 +279,34 @@ class OffloadManager(metaclass=SingletonMeta):
             if key.startswith(profile_key):
                 self.items[key].act.wait_d2h_finished(d2h_stream, True)
 
-    def del_may_npu_tensor(self, profile_keys, h2d_stream):
-        may_npu_tensor_keys = list(self.may_npu_tensors.keys())
-        for key in may_npu_tensor_keys:
-            if key.startswith(profile_keys):
-                with torch.cuda.stream(h2d_stream):
-                    h2d_stream.wait_event(self.may_npu_tensors[key].act.h2d_event)
-                    del self.may_npu_tensors[key]
+    def release(self, swap_tensor: SwapTensor, group: str) -> None:
+        """Release manager-side references once a saved tensor has been
+        unpacked.
+
+        Args:
+            swap_tensor (SwapTensor): The unpacked swap tensor to detach from runtime tracking.
+            group (str): Offload group name (e.g. ``"text"`` or ``"vision"``).
+        """
+        key = f"{group}_{swap_tensor.key}"
+        item = self.items.get(key)
+        if item is not None and item.act is swap_tensor:
+            item.ref_cnt -= 1
+            if item.ref_cnt <= 0:
+                self.items.pop(key, None)
+
+        may_item = self.may_npu_tensors.get(key)
+        if may_item is not None and may_item.act is swap_tensor:
+            self.may_npu_tensors.pop(key, None)
+
+        self._dirty_groups.add(group)
+
+        # 同组所有已 pack 的张量均解包后重置计数，避免单块多 micro-batch 场景 key 递增；
+        # 若存在未被 backward 解包的 saved tensor，则由 step 末 clear_step() 兜底复位。
+        prefix = f"{group}_"
+        if not any(k.startswith(prefix) for k in self.items) and not any(
+            k.startswith(prefix) for k in self.may_npu_tensors
+        ):
+            self.getcnt.pop(group, None)
 
     def get(self, key):
         self.assert_exist(key)
@@ -332,6 +363,7 @@ class OffloadManager(metaclass=SingletonMeta):
                 if item_key.startswith(prefix):
                     self.may_npu_tensors.pop(item_key, None)
             self.getcnt.pop(group, None)
+            self._dirty_groups.discard(group)
             if clear_pin_memory_cache:
                 for item_key in list(self.pin_memory_cache.keys()):
                     if item_key.startswith(prefix):
@@ -341,6 +373,7 @@ class OffloadManager(metaclass=SingletonMeta):
         self.items.clear()
         self.may_npu_tensors.clear()
         self.getcnt.clear()
+        self._dirty_groups.clear()
         if clear_pin_memory_cache:
             self.pin_memory_cache.clear()
 
@@ -408,23 +441,17 @@ class async_save_on_cpu(saved_tensors_hooks):
 
             working_stream = torch.cuda.current_stream()
 
-            # working_stream.wait_stream(d2h_stream)  # make sure all d2h copy is done before into backward
             h2d_stream.wait_stream(working_stream)
 
-            block_idx, tensor_idx = swap_tensor.key.split("_")
+            block_idx, tensor_idx = map(int, swap_tensor.key.split("_"))
 
-            OffloadManager().del_may_npu_tensor(f"{group}_{int(block_idx) + 1}_", h2d_stream)
             swap_tensor.launch_h2d(h2d_stream, True, working_stream)
-            # if block_idx in ["0", "2", "3"]:
-            # if block_idx in ["0"]:
-            #     torch.cuda.synchronize()
 
             if prefetch and block_idx != 0:
-                OffloadManager().prefetch_get(int(block_idx), int(tensor_idx), h2d_stream, d2h_stream, group=group)
+                OffloadManager().prefetch_get(block_idx, tensor_idx, h2d_stream, d2h_stream, group=group)
 
-            # if block_idx in ["0"] and tensor_idx == "1":
-            #     swap_tensor.load()
-            # torch.cuda.synchronize()
+            # 已完成 H2D 的顺序保证与引用交接，释放 manager 侧引用，避免首尾块跨 micro-batch 滞留
+            OffloadManager().release(swap_tensor, group=group)
             return swap_tensor.tensor
 
         super().__init__(_pack_to_cpu, _unpack_from_cpu)
