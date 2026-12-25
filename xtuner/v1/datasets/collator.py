@@ -1,9 +1,10 @@
-from typing import Any, Callable, Mapping, Sequence, TypeVar, cast
+from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar, cast
 
 import torch
 from typing_extensions import TypedDict
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT as DS_TEXT
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import llm_grid, num_image_tokens
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
 from xtuner.v1.utils.pad import pad_to_max_length
@@ -338,40 +339,19 @@ def _mm_type_vl_sft_collator(
     pad_chunk_size: int,
     expected_span_tokens: Callable[[D], int],
     model: str,
+    type_field: Literal["mm_token_type_ids", "token_types"],
+    text_type_value: int,
     refuse_absent_placeholder: bool,
-    allow_missing_mm_token_type_ids: bool,
+    allow_missing_type_field: bool,
 ) -> tuple[SequenceContext, torch.Tensor, list[D]]:
-    """Collate one pack of vision-language items up to the token-type fields.
+    """Collate one pack of vision-language items up to the model's per-token
+    type tensor.
 
-    The shared spine of ``glm53_vl_sft_collator`` and ``deepseek_v41_vl_sft_collator``: wrap a
-    lone item as a pack of one (``pack_level="none"``), drop the items whose placeholder count
-    does not match their media, pack the rest, and align ``mm_token_type_ids`` with the packed
-    ``input_ids``. The model-specific media concat and the fields it attaches stay with the
-    callers.
-
-    Args:
-        instance (list[D] | D): Tokenized items of one pack, or a lone item.
-        pack_max_length (int): Maximum packed token length.
-        padding_token_idx (int): Padding token id for ``input_ids``.
-        image_token_id (int): Image placeholder token id, re-checked against the media after
-            pack-level truncation.
-        pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
-        pad_chunk_size (int): Size of the pieces the padding of a pack is cut into, when
-            ``pack_to_max_length`` is on.
-        expected_span_tokens (Callable[[D], int]): Tokens the media of one item take in the
-            text, per model.
-        model (str): Model name for the warnings and asserts.
-        refuse_absent_placeholder (bool): Raise when an item with media carries no placeholder
-            at all — a wrong ``image_token_id`` configuration, which would silently strip every
-            image from training; models that cannot tell the two apart drop the item instead.
-        allow_missing_mm_token_type_ids (bool): An item without ``mm_token_type_ids`` counts as
-            all-text (zero types); models whose tokenizer always writes the field keep the
-            loud key error instead.
-
-    Returns:
-        tuple[SequenceContext, torch.Tensor, list[D]]: The packed context (with
-        ``mm_token_type_ids`` and ``num_img_tokens`` attached), the shifted labels, and the
-        items as the pack-level truncation left them.
+    Shared packing spine of ``glm53_vl_sft_collator`` (``mm_token_type_ids``, padded with ``0``) and
+    ``deepseek_v41_vl_sft_collator`` (``token_types``, padded with ``-1``): wrap a lone item as a pack of one
+    (``pack_level="none"``), drop items whose placeholder count does not match their media, pack the rest, and align
+    the model's own per-token type field with ``input_ids``. The two models' type fields stay strictly separate on
+    ``SequenceContext``.
     """
     items = cast(list[D], [instance] if isinstance(instance, dict) else instance)
     # 占位符计数与媒体特征不符的样本（纯文本含字面 <|image|>、cache/runtime 计数漂移等）
@@ -411,7 +391,7 @@ def _mm_type_vl_sft_collator(
                     "num_tokens": 2,
                     "num_imgs": [0],
                     "num_img_tokens": [0],
-                    "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.long),
+                    type_field: torch.full((1, 2), text_type_value, dtype=torch.long),
                 },
             )
         ]
@@ -428,26 +408,26 @@ def _mm_type_vl_sft_collator(
     # The token types go through the same drop of the last token and the same padding as
     # `input_ids`, and each item is cut to its own token length first: the single-oversized-item
     # truncation in `build_text_ctx_labels` knows nothing about them.
-    if allow_missing_mm_token_type_ids:
-        # An item that went through the text tokenizer alone carries no types: it is all text.
+    if allow_missing_type_field:
+        # An item that went through the text tokenizer alone carries no type tensor: it is all text.
         types = [
             (
-                item["mm_token_type_ids"]
-                if "mm_token_type_ids" in item
-                else torch.zeros((1, len(item["input_ids"])), dtype=torch.long)
+                item[type_field]
+                if type_field in item
+                else torch.full((1, len(item["input_ids"])), text_type_value, dtype=torch.long)
             )
             for item in packed
         ]
     else:
-        types = [item["mm_token_type_ids"] for item in packed]
-    mm_token_type_ids = torch.cat([t[:, : len(item["input_ids"])] for t, item in zip(types, packed)], dim=-1)
-    mm_token_type_ids = mm_token_type_ids[:, :-1]
+        types = [item[type_field] for item in packed]
+    type_tensor = torch.cat([t[:, : len(item["input_ids"])] for t, item in zip(types, packed)], dim=-1)
+    type_tensor = type_tensor[:, :-1]
     if seq_ctx.num_padding > 0:
-        mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)
+        type_tensor = pad_to_max_length(type_tensor, text_type_value, max_length=pack_max_length, dim=-1)
 
     assert seq_ctx.input_ids is not None, "input_ids should not be None"
-    assert mm_token_type_ids.shape[-1] == seq_ctx.input_ids.shape[-1], (
-        f"mm_token_type_ids length {mm_token_type_ids.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
+    assert type_tensor.shape[-1] == seq_ctx.input_ids.shape[-1], (
+        f"{type_field} length {type_tensor.shape[-1]} != input_ids length {seq_ctx.input_ids.shape[-1]}"
     )
 
     # The items that were corrupt on arrival are gone, so a mismatch here means the pack-level
@@ -461,7 +441,7 @@ def _mm_type_vl_sft_collator(
             "truncation; pack_max_length is too small to hold this sample's image span."
         )
 
-    seq_ctx.mm_token_type_ids = mm_token_type_ids
+    setattr(seq_ctx, type_field, type_tensor)
     seq_ctx.num_img_tokens = [data.get("num_img_tokens", [0]) for data in packed]  # type: ignore
     return seq_ctx, shifted_labels, packed
 
@@ -508,8 +488,10 @@ def glm53_vl_sft_collator(
             pad_chunk_size=pad_chunk_size,
             expected_span_tokens=lambda data: sum(data.get("num_img_tokens", [])) // merge_unit,
             model="GLM-5.3-Flash",
+            type_field="mm_token_type_ids",
+            text_type_value=SequenceContext.TEXT_MODALITY_ID,
             refuse_absent_placeholder=False,
-            allow_missing_mm_token_type_ids=False,
+            allow_missing_type_field=False,
         )
 
         # Cast image/video patches to the transport dtype (default bf16) on the worker side,
@@ -592,8 +574,10 @@ def deepseek_v41_vl_sft_collator(
             pad_chunk_size=pad_chunk_size,
             expected_span_tokens=lambda data: _deepseek_v41_span_tokens(data, downsample_ratio),
             model="DeepSeek-V4.1",
+            type_field="token_types",
+            text_type_value=DS_TEXT,
             refuse_absent_placeholder=True,
-            allow_missing_mm_token_type_ids=True,
+            allow_missing_type_field=True,
         )
 
         pixel_values = _reuse_single_or_cat(

@@ -2,9 +2,9 @@
 """DeepSeek-V4.1 VL tokenize function: the cache and the runtime paths of chats
 with images.
 
-The comparison with the preprocessor of the official inference code needs ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS``
-(a checkpoint directory); the one with the processor of the AutoModel recipes also needs a source
-checkout of AutoModel in ``XTUNER_TEST_AUTOMODEL_DIR``.
+The comparison with the preprocessor of the official inference code needs ``XTUNER_TEST_DEEPSEEK_V41_WEIGHTS`` (a
+checkpoint directory); the one with the processor of the AutoModel recipes also needs a source checkout of AutoModel in
+``XTUNER_TEST_AUTOMODEL_DIR``.
 """
 
 import base64
@@ -58,7 +58,8 @@ def image_token_id(tokenizer):
 @pytest.fixture()
 def model_path(tmp_path, image_token_id):
     """A checkpoint directory without the weights: its ``config.json`` carries
-    the released image settings and the image token ID of the tiny tokenizer."""
+    the released image settings and the image token ID of the tiny
+    tokenizer."""
     return write_checkpoint_config(tmp_path / "checkpoint", image_token_id=image_token_id)
 
 
@@ -129,7 +130,8 @@ def _tail(tokenizer, answer="Sure !"):
 
 
 def _image_spans(token_types):
-    """The image spans in the token types: each one begins at its ``IMAGE_START``."""
+    """The image spans in the token types: each one begins at its
+    ``IMAGE_START``."""
     spans = []
     for token_type in token_types:
         if token_type == IMAGE_START:
@@ -141,14 +143,16 @@ def _image_spans(token_types):
 
 def _check_item(item, tokenizer, image_token_id, sizes, *, prefix=(), answer="Sure !", tail=None):
     """Check the layout of a tokenized sample: the prompt, one image span per
-    image in reading order, then the rest of the conversation. Only the answer
-    and its end count towards the loss."""
+    image in reading order, then the rest of the conversation.
+
+    Only the answer and its end count towards the loss.
+    """
     grids = [plan_image_grid(*size) for size in sizes]
     input_ids, labels = item["input_ids"], item["labels"]
-    token_types = item["mm_token_type_ids"][0].tolist()
+    token_types = item["token_types"][0].tolist()
     tail = _tail(tokenizer, answer) if tail is None else tail
     assert item["num_tokens"] == len(input_ids) == len(labels) == len(token_types)
-    assert item["mm_token_type_ids"].dtype == torch.long and item["mm_token_type_ids"].shape[0] == 1
+    assert item["token_types"].dtype == torch.long and item["token_types"].shape[0] == 1
     assert input_ids[: len(prefix)] == list(prefix) and token_types[: len(prefix)] == [TEXT] * len(prefix)
     assert _image_spans(token_types) == [image_span(grid.n_llm_h, grid.n_llm_w, image_token_id)[1] for grid in grids]
     assert input_ids.count(image_token_id) == sum(grid.num_tokens for grid in grids)
@@ -207,7 +211,7 @@ class TestRuntimeItem:
         # between the blocks; the released tokenizer keeps it as a token (see the tests against the
         # reference implementations).
         end = len(item["input_ids"]) - len(_tail(tokenizer)) - grids[1].num_tokens
-        assert item["mm_token_type_ids"][0, end - 1 : end + 1].tolist() == [IMAGE_END, IMAGE_START]
+        assert item["token_types"][0, end - 1 : end + 1].tolist() == [IMAGE_END, IMAGE_START]
         assert item["pixel_values"].shape[0] == grids[0].num_patches + grids[1].num_patches
 
     def test_pure_text(self, tokenizer, model_path):
@@ -216,7 +220,7 @@ class TestRuntimeItem:
         _check_item(
             item, tokenizer, None, [], prefix=prefix + tokenizer.encode("What is this?", add_special_tokens=False)
         )
-        assert item["mm_token_type_ids"].count_nonzero() == 0
+        assert (item["token_types"] == TEXT).all()
         assert item["num_img_tokens"] == [0] and item["num_imgs"] == [0]
 
     def test_a_system_message_from_the_config(self, tokenizer, image_token_id, model_path, images):
@@ -379,7 +383,7 @@ class TestCachePath:
         runtime = function(item, media_root=str(first.parent))
         assert runtime["num_tokens"] == 2 + 184
         assert runtime["input_ids"].count(image_token_id) == 184
-        assert _image_spans(runtime["mm_token_type_ids"][0].tolist()) == [image_span(13, 13, image_token_id)[1]]
+        assert _image_spans(runtime["token_types"][0].tolist()) == [image_span(13, 13, image_token_id)[1]]
         # The second image is gone with its patches, and with it the answer.
         assert runtime["image_grid_thw"].tolist() == [[1, 39, 39]]
         assert runtime["pixel_values"].shape == (39 * 39, 3, 14, 14)
@@ -596,9 +600,10 @@ def _ours(tokenizer, messages, root):
 
 def _check_against(ours, tokens, token_types, patches, grids):
     """Ours against a reference: the token IDs; the token types, ours being the
-    reference's plus one; the patches; and the patch grids (rows, columns)."""
+    reference's exact values; the patches; and the patch grids (rows,
+    columns)."""
     assert ours["input_ids"] == tokens
-    assert ours["mm_token_type_ids"][0].tolist() == [token_type + 1 for token_type in token_types]
+    assert ours["token_types"][0].tolist() == token_types
     assert torch.equal(ours["pixel_values"], patches)
     assert ours["image_grid_thw"][:, 1:].tolist() == grids
 
@@ -698,7 +703,8 @@ class TestAgainstTheAutoModelRecipes:
 
 
 class _RecordingOssLoader:
-    """Stands in for the singleton loader: records the call and hands back a small image."""
+    """Stands in for the singleton loader: records the call and hands back a
+    small image."""
 
     def __init__(self):
         self.calls = []

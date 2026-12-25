@@ -9,7 +9,14 @@ import pytest
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, image_span
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
+    IMAGE,
+    IMAGE_END,
+    IMAGE_NEW_LINE,
+    IMAGE_START,
+    TEXT,
+    image_span,
+)
 from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.utils import IGNORE_INDEX
@@ -21,14 +28,16 @@ DOWNSAMPLE_RATIO = 3
 
 def _item(grids=(), *, text=2, tail=1):
     """An item: ``text`` tokens, one image span per (patch rows, patch columns)
-    of ``grids``, each followed by ``tail`` tokens. The labels are the token
-    IDs, so that every token can be seen in the labels."""
+    of ``grids``, each followed by ``tail`` tokens.
+
+    The labels are the token IDs, so that every token can be seen in the labels.
+    """
     input_ids = list(range(1000, 1000 + text))
-    token_types = [0] * text
+    token_types = [TEXT] * text
     for n_vit_h, n_vit_w in grids:
         span_ids, span_types = image_span(-(-n_vit_h // 3), -(-n_vit_w // 3), IMAGE_TOKEN_ID)
         input_ids += span_ids + list(range(2000, 2000 + tail))
-        token_types += span_types + [0] * tail
+        token_types += span_types + [TEXT] * tail
     item = {
         "input_ids": input_ids,
         "labels": list(input_ids),
@@ -36,7 +45,7 @@ def _item(grids=(), *, text=2, tail=1):
         "num_imgs": [len(grids)],
         # As the tokenize function reports them: one patch count per image, `[0]` without images.
         "num_img_tokens": [rows * columns for rows, columns in grids] or [0],
-        "mm_token_type_ids": torch.tensor([token_types], dtype=torch.long),
+        "token_types": torch.tensor([token_types], dtype=torch.long),
     }
     if grids:
         item["pixel_values"] = torch.rand(sum(rows * columns for rows, columns in grids), 3, 14, 14)
@@ -54,11 +63,12 @@ class TestDeepseekV41VlSftCollator:
         item = _item([(6, 9)])
         result = _collate([[item]], pack_max_length=32)
         seq_ctx = result["seq_ctx"]
-        assert seq_ctx.input_ids.shape == seq_ctx.mm_token_type_ids.shape == (1, 32)
+        assert seq_ctx.input_ids.shape == seq_ctx.token_types.shape == (1, 32)
+        assert seq_ctx.mm_token_type_ids is None
         assert result["shifted_labels"].shape == (1, 32)
         # The last token of the pack is dropped and the pack is padded: the types of both are text.
         span = [IMAGE_START] + [IMAGE] * 3 + [IMAGE_NEW_LINE] + [IMAGE] * 3 + [IMAGE_NEW_LINE] + [IMAGE_END]
-        assert seq_ctx.mm_token_type_ids[0].tolist() == [0, 0] + span + [0] * 20
+        assert seq_ctx.token_types[0].tolist() == [TEXT, TEXT] + span + [TEXT] * 20
         assert seq_ctx.input_ids[0, :6].tolist() == [
             1000,
             1001,
@@ -92,17 +102,17 @@ class TestDeepseekV41VlSftCollator:
         assert torch.equal(seq_ctx.pixel_values[:54], first["pixel_values"].to(torch.bfloat16))
         assert seq_ctx.num_img_tokens == [[54], [1521], [0]]
         # 13 + 189 + 5 tokens, the last one dropped, the rest of the pack padded.
-        types = torch.cat([item["mm_token_type_ids"] for item in (first, second, text)], dim=1)
-        assert torch.equal(seq_ctx.mm_token_type_ids[:, :206], types[:, :206])
-        assert (seq_ctx.mm_token_type_ids[:, 206:] == 0).all()
-        assert seq_ctx.mm_token_type_ids.shape == seq_ctx.input_ids.shape == (1, 256)
+        types = torch.cat([item["token_types"] for item in (first, second, text)], dim=1)
+        assert torch.equal(seq_ctx.token_types[:, :206], types[:, :206])
+        assert (seq_ctx.token_types[:, 206:] == TEXT).all()
+        assert seq_ctx.token_types.shape == seq_ctx.input_ids.shape == (1, 256)
 
     def test_a_pack_without_images_has_no_media(self):
         result = _collate([[_item(text=5)]], pack_max_length=16)
         seq_ctx = result["seq_ctx"]
         assert seq_ctx.pixel_values is None and seq_ctx.image_grid_thw is None
-        assert (seq_ctx.mm_token_type_ids == 0).all()
-        assert seq_ctx.mm_token_type_ids.shape == seq_ctx.input_ids.shape
+        assert (seq_ctx.token_types == TEXT).all()
+        assert seq_ctx.token_types.shape == seq_ctx.input_ids.shape
 
     def test_an_item_whose_placeholders_do_not_match_its_grids_is_dropped(self, monkeypatch):
         """An image token in the text, or a span of another length than the
@@ -115,8 +125,8 @@ class TestDeepseekV41VlSftCollator:
         bad["input_ids"] = bad["input_ids"][:3] + [IMAGE_TOKEN_ID] + bad["input_ids"][3:]
         bad["labels"] = list(bad["input_ids"])
         bad["num_tokens"] = len(bad["input_ids"])
-        bad["mm_token_type_ids"] = torch.cat(
-            [bad["mm_token_type_ids"][:, :3], torch.full((1, 1), IMAGE), bad["mm_token_type_ids"][:, 3:]], dim=1
+        bad["token_types"] = torch.cat(
+            [bad["token_types"][:, :3], torch.full((1, 1), IMAGE), bad["token_types"][:, 3:]], dim=1
         )
         good = _item([(6, 9)])
         result = _collate([[bad, good]], pack_max_length=32)
@@ -143,7 +153,7 @@ class TestDeepseekV41VlSftCollator:
         assert (result["shifted_labels"] == IGNORE_INDEX).all()
         assert seq_ctx.pixel_values is None and seq_ctx.image_grid_thw is None
         assert seq_ctx.num_img_tokens == [[0]]
-        assert (seq_ctx.mm_token_type_ids == 0).all()
+        assert (seq_ctx.token_types == TEXT).all()
 
     def test_the_patches_are_cast_to_the_transport_dtype(self):
         item = _item([(3, 3)])
@@ -178,7 +188,7 @@ class TestDeepseekV41TokenTypesThroughCatAndSplit:
     @pytest.mark.parametrize("rank", [0, 1])
     def test_padding_is_text_after_the_split(self, monkeypatch, rank):
         """Packs are concatenated, then split over two ranks; the padding both
-        add is text, the value ``mm_token_type_ids`` is padded with."""
+        add is text, the value ``token_types`` is padded with."""
         monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group: rank)
         mesh = Mock()
         mesh.size.return_value = 2
@@ -190,13 +200,13 @@ class TestDeepseekV41TokenTypesThroughCatAndSplit:
         packed = SequenceContext.cat([with_image, without])
         shard = packed.split(mesh)
 
-        expected = torch.tensor([[0, 0, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END, 0, 0] + [0] * 5])
-        assert packed.mm_token_type_ids.shape == (1, 13)
-        assert torch.equal(packed.mm_token_type_ids, expected)
+        expected = torch.tensor([[TEXT, TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END, TEXT, TEXT] + [TEXT] * 5])
+        assert packed.token_types.shape == (1, 13)
+        assert torch.equal(packed.token_types, expected)
         # The position the split pads is text too.
-        expected = torch.nn.functional.pad(expected, (0, 1))
-        assert shard.mm_token_type_ids.shape == shard.input_ids.shape == (1, 7)
-        assert torch.equal(shard.mm_token_type_ids, expected[:, rank * 7 : (rank + 1) * 7])
+        expected = torch.nn.functional.pad(expected, (0, 1), value=TEXT)
+        assert shard.token_types.shape == shard.input_ids.shape == (1, 7)
+        assert torch.equal(shard.token_types, expected[:, rank * 7 : (rank + 1) * 7])
 
 
 class TestUnpackedAndTextOnlyItems:
@@ -206,12 +216,12 @@ class TestUnpackedAndTextOnlyItems:
         lone = _collate([item], pack_max_length=32)
         packed = _collate([[item]], pack_max_length=32)
         assert torch.equal(lone["seq_ctx"].input_ids, packed["seq_ctx"].input_ids)
-        assert torch.equal(lone["seq_ctx"].mm_token_type_ids, packed["seq_ctx"].mm_token_type_ids)
+        assert torch.equal(lone["seq_ctx"].token_types, packed["seq_ctx"].token_types)
 
     def test_an_item_without_token_types_is_text(self):
-        # 只走文本 tokenize 的样本没有 mm_token_type_ids：当全是文本处理。
+        # 只走文本 tokenize 的样本没有 token_types：当全是文本处理。
         item = _item()
-        del item["mm_token_type_ids"]
+        del item["token_types"]
         result = _collate([[item]], pack_max_length=32)
         assert result["seq_ctx"].input_ids.shape == (1, 32)
-        assert not result["seq_ctx"].mm_token_type_ids.any()
+        assert (result["seq_ctx"].token_types == TEXT).all()

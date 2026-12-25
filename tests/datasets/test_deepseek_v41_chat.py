@@ -377,9 +377,9 @@ class TestImageBlocks:
             _tokens(tokenizer, "world", supervised=True),
             _special(tokenizer, EOS, supervised=True),
         ]
-        for column, name in enumerate(("input_ids", "labels", "mm_token_type_ids")):
+        for column, name in enumerate(("input_ids", "labels", "token_types")):
             assert tokenized[name] == [token for entry in expected for token in entry[column]]
-        assert tokenized["mm_token_type_ids"].count(IMAGE) == 4
+        assert tokenized["token_types"].count(IMAGE) == 4
 
         # The loss can be kept on the last answer only; the caller's messages are not modified.
         template = CHAT_TEMPLATE_MAP["deepseek-v4.1"].model_copy(update={"only_last_assistant_loss": True})
@@ -426,7 +426,7 @@ class TestImageBlocks:
                 expanded.extend(next(images)[0] if token == placeholder else [token])
             tokenized = DeepseekV41ChatMessages(messages=messages).tokenize_with_images(tokenizer, image_spans=spans)
             assert tokenized["input_ids"] == expanded
-            assert len(tokenized["labels"]) == len(tokenized["mm_token_type_ids"]) == len(expanded)
+            assert len(tokenized["labels"]) == len(tokenized["token_types"]) == len(expanded)
 
     @needs_checkpoint
     def test_image_pieces_tokenize_like_the_whole_prompt_with_the_released_tokenizer(self):
@@ -451,4 +451,4 @@ class TestImageBlocks:
             expanded.extend(next(images)[0] if token == placeholder else [token])
         tokenized = chat.tokenize_with_images(tokenizer, image_spans=spans)
         assert tokenized["input_ids"] == expanded
-        assert tokenized["mm_token_type_ids"].count(IMAGE_NEW_LINE) == 16 + 13
+        assert tokenized["token_types"].count(IMAGE_NEW_LINE) == 16 + 13

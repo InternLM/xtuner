@@ -1,11 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block in a user message or tool reply is rendered as a placeholder and expanded into its
-image span. The span length follows from the pixel size of the image alone, so the cache path counts
-the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
-runtime path reads the images and produces their patches. Both paths tokenize the conversation the
-same way.
+An image block in a user message or tool reply is rendered as a placeholder and expanded into its image span. The span
+length follows from the pixel size of the image alone, so the cache path counts the tokens of a sample from the
+``image_wh`` of its image blocks, without reading the images, and the runtime path reads the images and produces their
+patches. Both paths tokenize the conversation the same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """
@@ -189,7 +188,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             "num_tokens": len(input_ids),
             "num_imgs": [kept],
             "num_img_tokens": [grid.num_patches for grid in grids] or [0],  # a cut that drops every image
-            "mm_token_type_ids": torch.tensor([token_types], dtype=torch.long),
+            "token_types": torch.tensor([token_types], dtype=torch.long),
         }
         if kept:
             item["pixel_values"] = patches_list[0] if kept == 1 else torch.cat(patches_list[:kept], dim=0)
@@ -210,7 +209,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             "num_tokens": len(input_ids),
             "num_imgs": [0],
             "num_img_tokens": [0],
-            "mm_token_type_ids": torch.tensor([token_types], dtype=torch.long),
+            "token_types": torch.tensor([token_types], dtype=torch.long),
         }
 
     # ---- shared by the cache and the runtime paths ----
@@ -261,7 +260,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         input_ids, labels, token_types = (
             tokenized["input_ids"],
             tokenized["labels"],
-            tokenized["mm_token_type_ids"],
+            tokenized["token_types"],
         )
         # Only real image blocks may contribute image IDs, regardless of the tokenizer's spelling.
         if input_ids.count(self.image_token_id) != sum(len(ids) for ids, _ in spans):

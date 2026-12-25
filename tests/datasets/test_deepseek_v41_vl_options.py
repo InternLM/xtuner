@@ -23,7 +23,7 @@ import torch
 from PIL import Image
 
 from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint_config
-from xtuner.v1.data_proto.messages.deepseek_v41_chat import EOS, IMAGE_PLACEHOLDER, THINK_END, THINK_START
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import EOS, IMAGE_PLACEHOLDER, TEXT, THINK_END, THINK_START
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_vl_tokenize_fn import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.sft_tokenize_fn.openai import OpenaiTokenizeFunctionConfig
 from xtuner.v1.utils import IGNORE_INDEX
@@ -75,7 +75,7 @@ class TestImageBudget:
         assert actual["image_grid_thw"].tolist() == [[1, grid, grid]]
         assert cached["num_img_tokens"] == actual["num_img_tokens"] == [grid**2]
         assert actual["pixel_values"].shape == (grid**2, 3, 14, 14)
-        assert actual["mm_token_type_ids"].count_nonzero().item() == span_length
+        assert (actual["token_types"] != TEXT).sum().item() == span_length
         assert all(label == IGNORE_INDEX for label in actual["labels"][:-2])
 
     @pytest.mark.parametrize(
@@ -200,7 +200,7 @@ class TestToolImages:
         assert cached["num_img_tokens"] == actual["num_img_tokens"] == [18, 18]
         for key in ("input_ids", "labels"):
             assert actual[key] == expected[key]
-        for key in ("mm_token_type_ids", "image_grid_thw", "pixel_values"):
+        for key in ("token_types", "image_grid_thw", "pixel_values"):
             torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
         assert actual["image_grid_thw"].tolist() == [[1, 3, 6], [1, 6, 3]]
         assert actual["pixel_values"][[0, 18], :, 0, 0].tolist() == [[1, -1, -1], [-1, -1, 1]]

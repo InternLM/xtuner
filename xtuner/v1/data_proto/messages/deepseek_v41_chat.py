@@ -48,13 +48,12 @@ SPECIAL_TOKENS = (BOS, SYSTEM, USER, ASSISTANT_TOKEN, THINK_END, EOS, THINK_STAR
 # One image block of the content, before it is expanded into its image span.
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
-# Token types of the image span, for ``mm_token_type_ids``. The language model sees one image as
+# Token types of the image span, matching official DeepSeek-V4.1 ``token_types``.
+# The language model sees one image as
 # ``[IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]``, every position of
-# it carrying the image token id. These are the reference's numbers shifted by one: the reference
-# numbers text ``-1`` and the span ``0`` to ``3``, but ``0`` has to stay "text" here, because
-# ``mm_token_type_ids`` is padded with ``0`` under sequence parallelism and when packs are concatenated.
-TEXT = 0
-IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(1, 5)
+# it carrying ``image_token_id`` in ``input_ids`` and distinguished only by ``token_types`` (``TEXT=-1`` elsewhere).
+TEXT = -1
+IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 _ROLES = ("system", "user", "assistant", "tool", "latest_reminder")
 # Images travel in user messages, where the dataset's media collector looks for them.
@@ -297,8 +296,8 @@ def llm_grid(n_vit_h: int, n_vit_w: int, downsample_ratio: int) -> Tuple[int, in
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
-    """Tokens of one image span: the tokens of the grid, one ``[IMAGE_NEW_LINE]``
-    per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
+    """Tokens of one image span: the tokens of the grid, one
+    ``[IMAGE_NEW_LINE]`` per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
 
     Args:
         n_llm_h (int): Token rows of the image.
@@ -518,12 +517,12 @@ class DeepseekV41ChatMessages(BaseModel):
             literal_special_tokens (bool): Preserve literal control-token spellings in data.
 
         Returns:
-            Dict[str, List[int]]: ``input_ids``, ``labels`` and ``mm_token_type_ids`` (the token
-            types) of the conversation.
+            Dict[str, List[int]]: ``input_ids``, ``labels`` and ``token_types`` (matching official
+            DeepSeek-V4.1 ``token_types``: ``-1`` for text, ``0..3`` inside image spans).
         """
         pieces = self._render(chat_template, literal_special_tokens=literal_special_tokens)
         input_ids, labels, token_types = tokenize_deepseek_v41_pieces(tokenizer, pieces, image_spans)
-        return {"input_ids": input_ids, "labels": labels, "mm_token_type_ids": token_types}
+        return {"input_ids": input_ids, "labels": labels, "token_types": token_types}
 
     def sft_cutoff(self, labels: list[int], max_length: int) -> int:
         """Find a safe prefix for an overlong SFT row.

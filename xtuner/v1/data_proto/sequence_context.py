@@ -30,6 +30,7 @@ class SequenceContext:
     """
 
     TEXT_MODALITY_ID = 0
+    TEXT_TOKEN_TYPE = -1
 
     input_ids: torch.LongTensor | None  # shape (1, seq_len)
     cu_seq_lens_q: torch.IntTensor
@@ -57,9 +58,9 @@ class SequenceContext:
     pixel_values_videos: torch.FloatTensor | None
     video_grid_thw: torch.Tensor | None
     mm_token_type_ids: torch.Tensor | None  # 0=text, 1=image, 2=video; same layout as input_ids.
-    # The values other than 0 are each model's own: GLM-5.3 writes 1 for an image and 2 for a video,
-    # DeepSeek-V4.1 writes 1 to 4 inside an image span (messages/deepseek_v41_chat.py). Zero is the one
-    # value shared code relies on: padding and a sequence-parallel shard are filled with it.
+
+    # DeepSeek-V4.1: official token_types (-1=text, 0=IMAGE_START, 1=IMAGE, 2=IMAGE_NEW_LINE, 3=IMAGE_END)
+    token_types: torch.Tensor | None
 
     # moe routed_experts
     rollout_routed_experts: torch.Tensor | None
@@ -96,6 +97,8 @@ class SequenceContext:
         pixel_values_videos: torch.FloatTensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
+        # DeepSeek-V4.1
+        token_types: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         offload_rollout_routed_experts: bool = False,
         rollout_routed_experts_sp_meta: tuple[int, int] | None = None,
@@ -138,6 +141,7 @@ class SequenceContext:
         self.pixel_values_videos = pixel_values_videos
         self.video_grid_thw = video_grid_thw
         self.mm_token_type_ids = mm_token_type_ids
+        self.token_types = token_types
         self.rollout_routed_experts = rollout_routed_experts
         self.offload_rollout_routed_experts = offload_rollout_routed_experts
         assert rollout_routed_experts_sp_meta is None or rollout_routed_experts is not None
@@ -175,9 +179,9 @@ class SequenceContext:
     def shard_start(self) -> int:
         """Global position of this rank's first local token.
 
-        ``split()`` keeps ``cu_seq_lens_q`` in **global** coordinates and records the local
-        shard's offset here, so anything mapping local positions onto document boundaries must
-        add it -- see :meth:`packed_causal_query_ranges`. ``0`` without sequence parallelism.
+        ``split()`` keeps ``cu_seq_lens_q`` in **global** coordinates and records the local shard's offset here, so
+        anything mapping local positions onto document boundaries must add it -- see
+        :meth:`packed_causal_query_ranges`. ``0`` without sequence parallelism.
         """
         return self._shard_start
 
@@ -229,8 +233,7 @@ class SequenceContext:
         """This rank's shard of the row as a new context; the context itself is
         left as it is, so it can be split again.
 
-        A context without ``input_ids`` has nothing to cut: its shard is a
-        copy of it that remembers the mesh.
+        A context without ``input_ids`` has nothing to cut: its shard is a copy of it that remembers the mesh.
         """
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
@@ -281,6 +284,7 @@ class SequenceContext:
             shard_size = sp_input_ids.shape[1]
             position_ids = self.position_ids
             mm_token_type_ids = self.mm_token_type_ids
+            token_types = self.token_types
 
             if self.position_ids is not None:
                 pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
@@ -292,10 +296,19 @@ class SequenceContext:
             if self.mm_token_type_ids is not None:
                 # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
                 # from a local shard's begin/end tokens alone.
-                pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
+                pad_mm_token_type_ids = pad_to_multiple_of(
+                    self.mm_token_type_ids, self.TEXT_MODALITY_ID, multiple_of, -1
+                )
                 mm_token_type_ids = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
+                )
+
+            if self.token_types is not None:
+                pad_token_types = pad_to_multiple_of(self.token_types, self.TEXT_TOKEN_TYPE, multiple_of, -1)
+                token_types = cast(
+                    torch.Tensor,
+                    split_for_sequence_parallel(pad_token_types, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
             sp_rollout_routed_experts = self.rollout_routed_experts
@@ -346,6 +359,7 @@ class SequenceContext:
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
                 mm_token_type_ids=mm_token_type_ids,
+                token_types=token_types,
                 rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 rollout_routed_experts_sp_meta=sp_routed_meta,
@@ -390,6 +404,10 @@ class SequenceContext:
         mm_reference = next(
             (ctx.mm_token_type_ids for ctx in sequence_context_list if ctx.mm_token_type_ids is not None), None
         )
+        token_types = []
+        token_types_reference = next(
+            (ctx.token_types for ctx in sequence_context_list if ctx.token_types is not None), None
+        )
 
         for seq_ctx in sequence_context_list:
             assert seq_ctx.sequence_parallel_mesh is None
@@ -424,6 +442,8 @@ class SequenceContext:
                 video_grid_thw.append(seq_ctx.video_grid_thw)
             if mm_reference is not None:
                 mm_token_type_ids.append(cls._pack_mm_token_type_ids(seq_ctx, mm_reference))
+            if token_types_reference is not None:
+                token_types.append(cls._pack_token_types(seq_ctx, token_types_reference))
             if seq_ctx.rollout_routed_experts is not None:
                 rollout_routed_experts.append(seq_ctx.rollout_routed_experts)
             offload_rollout_routed_experts = offload_rollout_routed_experts or seq_ctx.offload_rollout_routed_experts
@@ -457,6 +477,7 @@ class SequenceContext:
             pixel_values_videos=pixel_values_videos,  # type: ignore
             video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
             mm_token_type_ids=torch.cat(mm_token_type_ids, dim=-1) if mm_token_type_ids else None,  # type: ignore
+            token_types=torch.cat(token_types, dim=-1) if token_types else None,  # type: ignore
             position_ids=torch.cat(position_ids, dim=-1) if position_ids else None,  # type: ignore
             rollout_routed_experts=rollout_routed_experts if len(rollout_routed_experts) > 0 else None,  # type: ignore
             offload_rollout_routed_experts=offload_rollout_routed_experts,
@@ -643,6 +664,7 @@ class SequenceContext:
             pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
             video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
             mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
+            token_types=overrides.get("token_types", self.token_types),
             rollout_routed_experts=overrides.get("rollout_routed_experts", self.rollout_routed_experts),
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts
@@ -716,6 +738,9 @@ class SequenceContext:
         if self.mm_token_type_ids is not None and hasattr(self.mm_token_type_ids, "to"):
             self.mm_token_type_ids = self.mm_token_type_ids.to(device)  # type: ignore
 
+        if self.token_types is not None and hasattr(self.token_types, "to"):
+            self.token_types = self.token_types.to(device)  # type: ignore
+
         # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
 
         if (
@@ -757,29 +782,41 @@ class SequenceContext:
             "pixel_values_videos": self.pixel_values_videos,
             "video_grid_thw": self.video_grid_thw,
             "mm_token_type_ids": self.mm_token_type_ids,
+            "token_types": self.token_types,
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
             "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
         }
 
     @classmethod
-    def _pack_mm_token_type_ids(cls, seq_ctx: "SequenceContext", mm_reference: torch.Tensor) -> torch.Tensor:
+    def _pack_type_field(
+        cls,
+        seq_ctx: "SequenceContext",
+        attr: str,
+        reference: torch.Tensor,
+        fill_value: int,
+    ) -> torch.Tensor:
         if seq_ctx.input_ids is not None:
             token_shape = seq_ctx.input_ids.shape
         elif seq_ctx.inputs_embeds is not None:
             token_shape = seq_ctx.inputs_embeds.shape[:-1]
         else:
-            raise ValueError("Packing modality IDs requires input_ids or inputs_embeds for every sequence")
+            raise ValueError(f"Packing {attr} requires input_ids or inputs_embeds for every sequence")
 
-        local_mm_token_type_ids = seq_ctx.mm_token_type_ids
-        if local_mm_token_type_ids is None:
+        local_types = getattr(seq_ctx, attr)
+        if local_types is None:
             if seq_ctx.pixel_values is not None or seq_ctx.pixel_values_videos is not None:
-                raise ValueError("Cannot pack a visual sequence without mm_token_type_ids")
-            # 纯文本和 padding 也占 token 位置，按该段完整长度补文本模态标记。
-            # 保留这些位置，才能让拼接后的模态标记与 input_ids/inputs_embeds 同长、同序。
-            return mm_reference.new_full(token_shape, cls.TEXT_MODALITY_ID)
-        if local_mm_token_type_ids.shape != token_shape:
-            raise ValueError(
-                f"mm_token_type_ids shape {local_mm_token_type_ids.shape} does not match token shape {token_shape}"
-            )
-        return local_mm_token_type_ids
+                raise ValueError(f"Cannot pack a visual sequence without {attr}")
+            # 纯文本和 padding 也占 token 位置，按该段完整长度补对应模型的文本标记值。
+            return reference.new_full(token_shape, fill_value)
+        if local_types.shape != token_shape:
+            raise ValueError(f"{attr} shape {local_types.shape} does not match token shape {token_shape}")
+        return local_types
+
+    @classmethod
+    def _pack_mm_token_type_ids(cls, seq_ctx: "SequenceContext", mm_reference: torch.Tensor) -> torch.Tensor:
+        return cls._pack_type_field(seq_ctx, "mm_token_type_ids", mm_reference, cls.TEXT_MODALITY_ID)
+
+    @classmethod
+    def _pack_token_types(cls, seq_ctx: "SequenceContext", token_types_reference: torch.Tensor) -> torch.Tensor:
+        return cls._pack_type_field(seq_ctx, "token_types", token_types_reference, cls.TEXT_TOKEN_TYPE)
