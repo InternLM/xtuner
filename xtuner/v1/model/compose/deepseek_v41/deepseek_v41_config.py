@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Configs of the DeepSeek-V4.1 vision tower and aligner.
+"""Configs of the DeepSeek-V4.1 vision tower, aligner and vision-language model.
 
 The release has no transformers implementation, so the fields are read from the checkpoint's
 ``config.json`` directly and keep the names of its ``vision_config``. The sizing fields of the same
@@ -15,6 +15,8 @@ from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
 
 from xtuner.v1.model.base import XTunerBaseModelConfig
+from xtuner.v1.model.compose.base import BaseComposeConfig
+from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config
 
 
 class DeepseekV41VisionConfig(XTunerBaseModelConfig):
@@ -153,6 +155,65 @@ class DeepseekV41AlignerConfig(XTunerBaseModelConfig):
             downsample_ratio=config["vision_config"]["downsample_ratio"],
             out_hidden_size=config["text_config"]["hidden_size"],
         )
+
+
+def _with_vision_router(text_config: DeepseekV41Config) -> DeepseekV41Config:
+    """Return ``text_config`` with the image-token router bias enabled (``router.vision_bias=True``)."""
+    return text_config.model_copy(update={"router": text_config.router.model_copy(update={"vision_bias": True})})
+
+
+class DeepseekV41BaseConfig(BaseComposeConfig):
+    """DeepSeek-V4.1-Flash with its vision tower, aligner and text backbone.
+
+    Args:
+        vision_config (DeepseekV41VisionConfig): The vision tower.
+        projector_config (DeepseekV41AlignerConfig): The aligner, which also carries the learned
+            embeddings of the delimiters of an image span.
+        text_config (DeepseekV41Config): The text backbone. ``build`` enables its
+            ``router.vision_bias``, so that the backbone routes image-span tokens with the image bias
+            and excludes image spans from Engram; the row's native ``-1..3`` span markers (``TEXT=-1``
+            on text and padding, ``0..3`` inside image spans) travel in ``extras["v41_image_markers"]``
+            and ``mm_token_type_ids`` carries ``ModalityId`` values (``0`` on text and padding, ``1`` on image spans).
+        freeze_vision (bool): Leave the vision tower out of training.
+        freeze_projector (bool): Leave the aligner out of training.
+        freeze_language (bool): Leave the text backbone out of training.
+        image_token_id (int): Token every position of an image span carries.
+    """
+
+    model_config = ConfigDict(title="DeepSeek-V4.1 VL config for xtuner", extra="forbid")
+
+    vision_config: DeepseekV41VisionConfig = DeepseekV41VisionConfig()
+    projector_config: DeepseekV41AlignerConfig = DeepseekV41AlignerConfig()
+    text_config: DeepseekV41Config = _with_vision_router(DeepseekV41Config())
+    image_token_id: int = 129264
+
+    def build(self):
+        from .modeling_deepseek_v41 import DeepseekV41ForConditionalGeneration
+
+        config = self.model_copy(update={"text_config": _with_vision_router(self.text_config)})
+        return DeepseekV41ForConditionalGeneration(config)
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
+        """Read the ``config.json`` of a DeepSeek-V4.1 checkpoint.
+
+        Args:
+            hf_path (str | Path): Directory of the checkpoint.
+            enable_mtp (bool): Load the parallel DSpark drafter together with the text backbone.
+
+        Returns:
+            Self: The config of the checkpoint's vision tower, aligner and text backbone.
+        """
+        return cls(
+            vision_config=DeepseekV41VisionConfig.from_hf(hf_path),
+            projector_config=DeepseekV41AlignerConfig.from_hf(hf_path),
+            text_config=_with_vision_router(DeepseekV41Config.from_hf(hf_path, enable_mtp=enable_mtp)),
+            image_token_id=_checkpoint_config(hf_path)["image_token_id"],
+        )
+
+    @property
+    def hf_config(self):
+        return None
 
 
 def _checkpoint_config(hf_path: str | Path) -> dict:
