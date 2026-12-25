@@ -39,7 +39,7 @@ from xtuner.v1.model.base import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.optim.optimizer import Optimizer
+from xtuner.v1.optim import Muon, Optimizer
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
 from xtuner.v1.patch.xtuner_storage import XtunerCacheWriter, _get_async_dcp_save_timeout
 from xtuner.v1.profiler.prober import ProberList
@@ -557,12 +557,12 @@ class TrainEngine:
                 _ = mod.float8_handler
 
         load_optimizer = load_states or load_args
-        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer)
+        # With swapped Muon, DCP can fill the pinned moments and the model shards directly.
+        # Staging them on the CPU again would duplicate the model in host memory.
+        direct = load_states and isinstance(self.optimizer, Muon) and self.optimizer.prepare_for_dcp_load()
+        state_dict = self._get_dcp_state_dict(cpu_offload=not direct, save_optimizer=load_optimizer)
 
-        if self.has_freeze_params:
-            set_options = StateDictOptions(cpu_offload=True, strict=False)
-        else:
-            set_options = StateDictOptions(cpu_offload=True, strict=True)
+        set_options = StateDictOptions(cpu_offload=not direct, strict=not self.has_freeze_params)
 
         with profile_time_and_memory(f"[Load DCP from {weights_dir}]"):
             dcp.load(
