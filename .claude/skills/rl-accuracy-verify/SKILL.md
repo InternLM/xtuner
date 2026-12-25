@@ -334,21 +334,21 @@ bash examples/v1/scripts/run_rl.sh \
 
 Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl` (`exp_tracker="jsonl"`).
 
-**Baseline** (32-step run 2026-12-25 on `upstream/main` commit `17fcdf7e`, 8xH200, LMDeploy 0.18.0,
-`main_17fcdf7e_verify_qwen35_mopd_sp4_32s_jsonl_20261225_053550`; copy its `tracker.jsonl` into the e2e
-baseline store as `qwen3-5-rl-lmdeploy-mopd-disk-sp4/tracker.jsonl` before comparing). Key golden values:
+**Baseline**: `${CI_SHARE_BASELINE}/qwen3-5-rl-lmdeploy-mopd-disk-sp4/tracker.jsonl`
+(32-step run 2026-12-25 on `upstream/main` commit `17fcdf7e`, 8xH200, LMDeploy `main` / 0.18.0+,
+with official `${CI_SHARE_DATA}/on_policy_distillation/gsm8k_geo3k_train.json`). Key golden values:
 
 | metric | value |
 |---|---|
-| `distillation/reduced_topk_opd_kl` step 1 / mean / step 32 | 0.0698 / 0.0649 / 0.0714 |
-| `distillation/reduced_topk_opd_overlap_fraction` step 1 / mean / step 32 | 0.7384 / 0.7475 / 0.7541 |
-| `distillation/reduced_topk_opd_student_selected_mass` (mean / min) | 0.9949 / 0.9921 |
-| `distillation/reduced_topk_opd_teacher_selected_mass` (mean / min) | 0.9966 / 0.9946 |
-| `mismatch/mismatch_k3_kl` (mean / max) | 0.00030 / 0.00038 |
-| `response/rewards/mean` (mean over steps) | 0.3587 |
-| `response/response_len/mean` (mean over steps) | 1644.0 |
+| `distillation/reduced_topk_opd_kl` step 1 / mean / step 32 | 0.0648 / 0.0596 / 0.0582 |
+| `distillation/reduced_topk_opd_overlap_fraction` step 1 / mean / step 32 | 0.7587 / 0.7594 / 0.7572 |
+| `distillation/reduced_topk_opd_student_selected_mass` (mean / min) | 0.9943 / 0.9915 |
+| `distillation/reduced_topk_opd_teacher_selected_mass` (mean / min) | 0.9963 / 0.9943 |
+| `mismatch/mismatch_k3_kl` (mean / max) | 0.00028 / 0.00036 |
+| `response/rewards/mean` (mean over steps) | 0.4667 |
+| `response/response_len/mean` (mean over steps) | 1549.9 |
 | `train_metrics/worker_0/step_avg_max_memory` (steps 2–32) | 19.12 GB (drift < 0.02 GB) |
-| `time/step` (median, steps 2–32) | ~98.6 s |
+| `time/step` (median, steps 2–32) | ~90.1 s |
 
 **Thresholds** (calibrated from 2 same-config `main` runs on the same 8xH200 node x safety margin):
 
