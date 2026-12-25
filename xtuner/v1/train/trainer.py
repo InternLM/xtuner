@@ -120,6 +120,27 @@ class PerformanceStatistics(TypedDict):
     e2e_train_time: float
 
 
+def estimate_eta_seconds(
+    *, remaining_steps: int, step_time: float, sp_size: int, avg_tokens_per_step: float, tgs: float
+) -> float:
+    """Estimate remaining training time using the most recent step.
+
+    Args:
+        remaining_steps (int): Steps left after the current update.
+        step_time (float): Seconds spent on the current update.
+        sp_size (int): Number of ranks sharing one sequence.
+        avg_tokens_per_step (float): Estimated mean token count per rank per step.
+        tgs (float): Current non-padding tokens per second on this rank.
+
+    Returns:
+        float: Estimated seconds until the final update.
+    """
+    # SP ranks share updates, but one rank can receive only padding and report zero local throughput.
+    if sp_size > 1:
+        return remaining_steps * step_time
+    return remaining_steps * avg_tokens_per_step / max(tgs, 1)
+
+
 class ExpInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
     history: list[ExpHistory]
@@ -1741,14 +1762,16 @@ class Trainer:
             self._init_total_tokens + self._local_total_consumed_tokens * self.world_size
         )
         # TODO: approximate_total_consumed_tokens_per_rank could be incorrect if world_size changed.
-        #       So calculate `eta_seconds = step_time * remaining_steps` instead?
         approximate_total_consumed_tokens_per_rank = approximate_total_consumed_tokens / self.world_size
         exp_tgs = self._local_total_consumed_tokens / self._train_time if self._train_time > 0 else 0.0
 
-        remaining_steps = self.total_step - self.cur_step
-        avg_tokens_per_step = approximate_total_consumed_tokens_per_rank / self.cur_step
-        remaining_tokens = remaining_steps * avg_tokens_per_step
-        eta_seconds = remaining_tokens / max(tgs, 1)
+        eta_seconds = estimate_eta_seconds(
+            remaining_steps=self.total_step - self.cur_step,
+            step_time=step_time,
+            sp_size=self._sp_size,
+            avg_tokens_per_step=approximate_total_consumed_tokens_per_rank / self.cur_step,
+            tgs=tgs,
+        )
         eta_hms = str(timedelta(seconds=int(eta_seconds)))
 
         return PerformanceStatistics(
