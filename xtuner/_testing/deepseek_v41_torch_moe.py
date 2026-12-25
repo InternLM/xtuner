@@ -183,7 +183,8 @@ def routed_expert_records(model: Any) -> Iterator[dict[int, list]]:
     records: dict[int, list] = {}
     restored = []
     try:
-        for index, layer in enumerate(model.layers.values()):
+        all_layers = list(model.layers.values()) + list(getattr(model, "mtp", None) or ())
+        for index, layer in enumerate(all_layers):
             target_layer: Any = unwrap_checkpoint(layer)
             mlp = target_layer.mlp
             original_mlp_forward = mlp.forward

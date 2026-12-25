@@ -298,7 +298,11 @@ def _run_vision_sp_on_cpu(rank, world_size, store, output):
         # lookback of image tokens on this rank or the other.
         mm_token_type_ids = torch.zeros(1, 18, dtype=torch.long)
         mm_token_type_ids[0, [2, 7, 8, 9, 10]] = 1
-        context = packed_row(ids, (7, 9), padding=2).copy(mm_token_type_ids=mm_token_type_ids)
+        # 图像 span 行进入文本主干须带 inputs_embeds（与 VL 外层写入图像特征后的契约一致），input_ids 供 Engram 哈希。
+        inputs_embeds = baseline_model.embed_tokens(ids).detach()
+        context = packed_row(ids, (7, 9), padding=2).copy(
+            mm_token_type_ids=mm_token_type_ids, inputs_embeds=inputs_embeds
+        )
         real = context.mask[0]
         labels = torch.where(real[1:] & real[:-1], context.input_ids[0, 1:], -100)
         labels = torch.cat((labels, torch.full((1,), -100, dtype=torch.long))).view(1, -1)

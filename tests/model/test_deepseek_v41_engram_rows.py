@@ -13,9 +13,9 @@ TestEngramSave:
 
 * CPU, one process: the checkpoint loader reads a range of rows.
 * CPU, three fresh interpreters over gloo: a split table and a model with split tables give the
-  outputs and the gradients of whole ones. A released table loads by row. Text models export
-  their tables through both HF save paths and load the results strictly, and FSDP DCP resume is
-  checked after an optimizer step. gloo has
+  outputs and the gradients of whole ones. A released table loads by row. Text and VL models
+  export their tables through both HF save paths and load the results strictly, and FSDP DCP
+  resume is checked after an optimizer step. gloo has
   ``all_to_all_single`` as well, so the code is the one the GPUs run and only the backend differs.
 * GPU, ``XTUNER_TEST_WORLD_SIZE`` processes (``gpu`` mark): the tables under FSDP and NCCL,
   without and with expert parallelism.
@@ -51,6 +51,11 @@ from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
 from xtuner.v1.model.base import DEVICE_MODULE
+from xtuner.v1.model.compose.deepseek_v41 import (
+    DeepseekV41AlignerConfig,
+    DeepseekV41BaseConfig,
+    DeepseekV41VisionConfig,
+)
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
 from xtuner.v1.module.decoder_layer.deepseek_v41 import dequantize_released_weight, engram, engram_save
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
@@ -555,6 +560,75 @@ def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
             assert torch.equal(file.get_tensor(TABLE_KEY), expected.bfloat16())
 
 
+def _check_composed_hf_save(source: Path) -> None:
+    # Two frozen tables on the language side must coexist with the tower and the projector.
+    text = _tiny_config()
+    text.engram = _tiny_engram_config(layer_ids=[1, 4], num_embeddings=[113, 265])
+    text.freeze_engram_tables = True
+    config = DeepseekV41BaseConfig(
+        text_config=text,
+        vision_config=DeepseekV41VisionConfig(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            intermediate_size=32,
+            patch_size=7,
+            attn_impl="eager_attention",
+            fully_shard=False,
+            compile_cfg=False,
+        ),
+        projector_config=DeepseekV41AlignerConfig(
+            vision_hidden_size=16, out_hidden_size=text.hidden_size, fully_shard=False
+        ),
+    )
+    torch.manual_seed(3)
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    language = model.language_model
+    language.fsdp_config = FSDPConfig(param_dtype=torch.bfloat16)
+    language._shard_engram_tables("cpu")
+    model.to_empty(device="cpu")
+    model.init_weights()
+    for part in (model, language, model.vision_tower, model.multi_modal_projector):
+        part.set_hf(source)
+    tables = {name: param for name, param in language.named_parameters() if name.endswith(".engram.embed.weight")}
+    assert len(tables) == 2
+    for i, table in enumerate(tables.values()):
+        assert not table.requires_grad and table.dtype == torch.bfloat16
+        cast(DTensor, table).to_local().fill_(10 * i + dist.get_rank() + 1)
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch.object(DEVICE_MODULE, "empty_cache", create=True),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        for asynchronous in (False, True):
+            target = source.parent / ("vl_async" if asynchronous else "vl")
+            if asynchronous:
+                try:
+                    assert model.async_save_hf(target).result(timeout=60) == target
+                finally:
+                    model.destroy_async_hf_resources()
+            else:
+                model.save_hf(target)
+            index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+            raw = json.loads((target / "config.json").read_text())
+            assert "quantization_config" not in raw
+            assert raw["text_config"] == {"num_nextn_predict_layers": 0}
+            assert raw["vision_config"] == {"hidden_size": 16}
+            assert index["vision.patch_embed.proj.weight"].startswith("model-vision-")
+            assert index["aligner.w1.weight"].startswith("model-projector-")
+            assert len({index[key] for key in tables}) == 2
+            for key, table in tables.items():
+                assert index[key].startswith("model-language-")
+                start, end = shard_row_range(dist.get_rank(), table.shape[0], dist.get_world_size())
+                with safe_open(target / index[key], framework="pt") as file:
+                    assert torch.equal(file.get_slice(key)[start:end], cast(DTensor, table).to_local())
+            whole = _build(config)
+            whole.from_hf(target, strict=True)
+            for key, table in tables.items():
+                assert torch.equal(whole.language_model.get_parameter(key), table.full_tensor())
+
+
 def _check_fsdp_resume(source: Path) -> None:
     # Exercise the training engine after FSDP wrapping. A deterministic gradient avoids the
     # CUDA-only expert dispatcher and makes the first update after DCP reload reproducible.
@@ -618,6 +692,7 @@ def _run_on_cpu(rank, world_size, store, released, output):
         _check_released_table_is_loaded_by_rows(mesh, Path(released))
         _check_a_failed_split_is_retried(mesh)
         _check_hf_save_by_rows(mesh, Path(released))
+        _check_composed_hf_save(Path(released))
         _check_fsdp_resume(Path(released))
         dist.barrier()
         if rank == 0:
