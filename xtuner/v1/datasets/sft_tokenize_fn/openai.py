@@ -119,9 +119,7 @@ class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
 
     @with_proxy_attention_flops
     def __call__(self, item: dict | list, **kwargs) -> DataItem | CacheItem:
-        tools = None
-        if isinstance(item, dict) and "tools" in item:
-            tools = item["tools"]
+        sample = item if isinstance(item, dict) else {}
         if isinstance(item, dict) and "messages" in item:
             item = item["messages"]
         if isinstance(item, dict) and "dialogs" in item:
@@ -131,18 +129,20 @@ class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
         if not item:
             return CacheItem(num_tokens=0)
 
-        tokenized = DeepseekV41ChatMessages(messages=item, tools=tools).tokenize(self.tokenizer, self.chat_template)
+        if not isinstance(item, list):
+            raise ValueError("DeepSeek V4.1 SFT expects a list of messages in 'messages' or 'dialogs'")
+        messages = DeepseekV41ChatMessages.from_sample(item, sample)
+        tokenized = messages.tokenize(self.tokenizer, self.chat_template)
         input_ids, labels = tokenized["input_ids"], tokenized["labels"]
         if self.max_length is not None and len(input_ids) > self.max_length:
-            logger.info(
-                f"WARNING: input_ids length {len(input_ids)} exceeds model_max_length {self.max_length}. truncated!"
-            )
-            input_ids, labels = input_ids[: self.max_length], labels[: self.max_length]
+            end = messages.sft_cutoff(labels, self.max_length)
+            logger.info(f"Truncating {len(input_ids)} tokens to {end} (max_length={self.max_length})")
+            input_ids, labels = input_ids[:end], labels[:end]
         return DataItem(input_ids=input_ids, labels=labels, num_tokens=len(input_ids))
 
     def hash(self) -> str:
         # Renderer changes are not included in the entry-point source hash.
-        return f"{super().hash()}_deepseek_v41_chat_v1"
+        return f"{super().hash()}_deepseek_v41_chat_v5_{self.max_length}"
 
 
 # A template whose entry point is a subclass of the OpenAI one.
