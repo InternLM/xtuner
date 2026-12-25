@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
-from typing import Any, Literal, NamedTuple, Protocol, TypeVar, cast, runtime_checkable
+from typing import Any, ClassVar, Literal, NamedTuple, Protocol, TypeVar, cast, runtime_checkable
 
 import torch
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
@@ -33,6 +33,12 @@ class ContextExtra(Protocol):
     Implementations MUST be plain ``__slots__`` classes (never ``@dataclass``) so PyTorch 2.8+ FSDP2
     ``_apply_to_tensors`` does not call ``dataclasses.replace``, and implement broadcast payload hooks so
     ``sp_batch_broadcast.py`` sends embedded tensors over NCCL instead of pickling them as metadata.
+
+    Optional class hooks (queried via ``getattr`` so existing implementations stay compatible):
+      - ``fill_missing(seq_ctx, reference)``: classmethod building a default payload for segments missing
+        this extra key during ``SequenceContext.cat``; absent hook keeps mixed-key ``cat`` strict (``ValueError``).
+      - ``is_visual: ClassVar[bool]`` (default ``False``): when ``True``, ``TrainTeacherManager`` strips the
+        payload for plain-text teachers while composed/VLM teachers keep it.
     """
 
     def to(self, device: torch.device | str) -> Self: ...
@@ -55,6 +61,8 @@ class DeepStackExtra:
         visual_embeds (Sequence[torch.Tensor]): Per-DeepStack-layer visual embeddings.
         visual_pos_masks (torch.Tensor): Mask of visual token positions in the local sequence.
     """
+
+    is_visual: ClassVar[bool] = True
 
     __slots__ = ("visual_embeds", "visual_pos_masks")
 
@@ -622,19 +630,24 @@ class SequenceContext:
             elif spec.cat == "list":
                 packed[spec.arg] = non_none if non_none else None
 
-        # extras 键集合必须一致（全空或同名齐全），不一致时显式报错而非静默丢弃模型私有负载。
-        extra_keys = set(sequence_context_list[0].extras)
-        for ctx in sequence_context_list[1:]:
-            if set(ctx.extras) != extra_keys:
-                raise ValueError("SequenceContext.cat requires matching extras keys across packed contexts")
+        # extras 按键并集合并：缺 key 的分段仅在类型声明 fill_missing 时补齐，否则保持严格报错。
+        extra_keys = sorted({k for ctx in sequence_context_list for k in ctx.extras})
         extras: dict[str, ContextExtra] = {}
-        for key in sorted(extra_keys):
-            extra_cls: Any = type(sequence_context_list[0].extras[key])
-            if any(type(ctx.extras[key]) is not extra_cls for ctx in sequence_context_list[1:]):
+        for key in extra_keys:
+            ref_extra = next(ctx.extras[key] for ctx in sequence_context_list if key in ctx.extras)
+            extra_cls: Any = type(ref_extra)
+            if any(type(ctx.extras[key]) is not extra_cls for ctx in sequence_context_list if key in ctx.extras):
                 raise TypeError(f"SequenceContext.cat requires matching ContextExtra types for key {key!r}")
-            extras[key] = extra_cls.cat(
-                [ctx.extras[key] for ctx in sequence_context_list], list(sequence_context_list)
-            )
+            if all(key in ctx.extras for ctx in sequence_context_list):
+                items = [ctx.extras[key] for ctx in sequence_context_list]
+            else:
+                fill_fn = getattr(extra_cls, "fill_missing", None)
+                if fill_fn is None:
+                    raise ValueError("SequenceContext.cat requires matching extras keys across packed contexts")
+                items = [
+                    ctx.extras[key] if key in ctx.extras else fill_fn(ctx, ref_extra) for ctx in sequence_context_list
+                ]
+            extras[key] = extra_cls.cat(items, list(sequence_context_list))
         packed["extras"] = extras
         return cls(**packed)
 

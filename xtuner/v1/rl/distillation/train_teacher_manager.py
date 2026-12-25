@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -95,7 +95,7 @@ class TrainTeacherManager:
 
     def __init__(self, config: TrainTeacherManagerConfig, *, chunk_size: int | None) -> None:
         self.target_config = config.target_config
-        mode = "chunk" if chunk_size is not None else "eager"
+        mode: Literal["eager", "chunk"] = "chunk" if chunk_size is not None else "eager"
         self.logprob_config = LogProbConfig(chunk_size=chunk_size, mode=mode)
         self.topk_logprob_config: TopKLogProbConfig | None = None
         if self.target_config.uses_topk_targets:
@@ -860,6 +860,8 @@ class TrainTeacherManager:
                 "video_grid_thw": None,
                 "mm_token_type_ids": None,
                 "num_img_tokens": None,
+                # 纯文本教师剥离所有 is_visual=True 的私有 extra，源 seq_ctx.extras 不被原地修改。
+                "extras": {k: v for k, v in seq_ctx.extras.items() if not getattr(v, "is_visual", False)},
             }
         )
         return seq_ctx.copy(

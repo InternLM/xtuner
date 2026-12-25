@@ -86,7 +86,9 @@ def build_text_ctx_labels(
                 if drop_from != 0:
                     instance = instance[:drop_from]
                 else:
-                    data_item = instance[0]
+                    # 截断只改当前 pack 的浅拷贝，避免篡改调用方缓存 item 的 input_ids/labels/num_tokens；
+                    # pixel_values 等媒体张量仍共享引用保持零拷贝。
+                    data_item = instance[0].copy()
                     data_item["input_ids"] = data_item["input_ids"][:pack_max_length]
                     data_item["labels"] = data_item["labels"][:pack_max_length]
                     data_item["num_tokens"] = len(data_item["input_ids"])
@@ -517,6 +519,16 @@ def glm53_vl_sft_collator(
                     "halting training."
                 )
                 continue
+            # 先过滤占位符不匹配的脏行，再对幸存样本做截断前类型字段存在性与 (1, L) 形状校验。
+            item_types = data.get("mm_token_type_ids")
+            if item_types is None and expected_count > 0:
+                raise ValueError(
+                    f"GLM-5.3 visual item requires its per-token type field (expected {expected_count} tokens)"
+                )
+            if item_types is not None and tuple(item_types.shape) != (1, len(data["input_ids"])):
+                raise ValueError(
+                    f"GLM-5.3 per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
+                )
             kept_instance.append(data)
         if not kept_instance:
             # 单样本 pack 是正常情况（长样本独占一个 pack、长度分组尾部等），整包被滤只说明
@@ -562,7 +574,16 @@ def glm53_vl_sft_collator(
         # length first, so the rare single-oversized-item edge case in `build_text_ctx_labels`
         # (which truncates that item's input_ids/labels but knows nothing about this
         # GLM53-specific field) can't leave a stale, longer mm_token_type_ids behind.
-        mm_token_type_ids = torch.cat([i["mm_token_type_ids"][:, : len(i["input_ids"])] for i in instance], dim=-1)
+        # Pure-text survivors without mm_token_type_ids default to 0.
+        mm_token_type_ids = torch.cat(
+            [
+                i["mm_token_type_ids"][:, : len(i["input_ids"])]
+                if i.get("mm_token_type_ids") is not None
+                else torch.zeros((1, len(i["input_ids"])), dtype=torch.long)
+                for i in instance
+            ],
+            dim=-1,
+        )
         mm_token_type_ids = mm_token_type_ids[:, :-1]
         if seq_ctx.num_padding > 0:
             mm_token_type_ids = pad_to_max_length(mm_token_type_ids, 0, max_length=pack_max_length, dim=-1)
