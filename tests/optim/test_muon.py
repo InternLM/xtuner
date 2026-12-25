@@ -6,6 +6,9 @@
     test_muonsplit_matches_independent_blocks MuonSplit 逐块独立正交化并按块缩放
 2. TestMuonSingleGPU   — Single-GPU correctness: production Muon must match the
                           reference within tight tolerances (fp32, no comms).
+    test_swapped_local_expert_step  分批更新完整专家，检查末批、动量和每步显存峰值
+   TestMuonSwapStaging — Host-to-device batches of initialized optimizer states.
+    test_large_adamw_swap_step               大矩阵分块搬运、更新和锁页状态
 3. TestMuonFSDP        — End-to-end correctness: one Muon step on a fully-sharded
                           model must match a single-process reference for every
                           parameter, covering all four communication strategies
@@ -605,6 +608,31 @@ class TestMuonSingleGPU(DeterministicDDPTestCase):
     @property
     def world_size(self) -> int:
         return 1
+
+    @pytest.mark.gpu
+    def test_swapped_local_expert_step(self) -> None:
+        # 本卡独占的专家数无法均分，逐步检查参数和动量与常驻版本一致。
+        self.create_pg("cuda")
+        mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("fsdp",))
+        experts = 33
+        data = torch.randn(experts * 1024, 4096, device="cuda")
+        param = nn.Parameter(distribute_tensor(data, mesh, [Shard(0)]))
+        expected = nn.Parameter(param.detach().clone())
+        optimizer = Muon([{"params": [param], "num_experts": experts}], nesterov=True, swap_optimizer=True)
+        resident = Muon([{"params": [expected], "num_experts": experts}], nesterov=True)
+        for _ in range(2):
+            param.grad = torch.randn_like(param)
+            expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            extra = torch.cuda.max_memory_allocated() - baseline
+            assert extra < 2 * data.nbytes, (extra, data.nbytes)
+            assert torch.equal(param.to_local(), expected.to_local())
+            momentum = optimizer.state[param]["momentum"].to_local()
+            assert momentum.is_pinned()
+            assert torch.equal(momentum.cuda(), resident.state[expected]["momentum"].to_local())
 
     def test_triton_optimizer_step(self) -> None:
         """Compare three sharded updates from identical gradients with an
@@ -1339,3 +1367,39 @@ class TestMuonFSDP(DeterministicDDPTestCase):
                 atol=1e-2,
                 rtol=1e-2,
             )
+
+
+class TestMuonSwapStaging:
+    """Bound the device buffers of swapped AdamW states."""
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_large_adamw_swap_step(self) -> None:
+        # 大矩阵末块不满，逐步核对不同尺寸参数的更新和锁页状态。
+        large = nn.Parameter(torch.randn(8193, 8192, device="cuda"))
+        small = nn.Parameter(torch.randn(13, device="cuda"))
+        params = [small, large]
+        reference = [nn.Parameter(p.detach().clone()) for p in params]
+        optimizer = Muon(
+            [{"params": params, "algorithm": "adamw"}],
+            swap_optimizer=True,
+        )
+        resident = Muon([{"params": reference, "algorithm": "adamw"}])
+        for step in range(3):
+            for param, expected in zip(params, reference):
+                param.grad = torch.randn_like(param)
+                expected.grad = param.grad
+            resident.step()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            optimizer.step()
+            peak = torch.cuda.max_memory_allocated() - baseline
+            # 第一步还包括优化器状态的延迟创建。之后的每一步都只应分块搬入已存在的两个矩。
+            if step:
+                assert peak < 2 * large.nbytes, (peak, large.nbytes)
+            for param, expected in zip(params, reference):
+                assert torch.equal(param, expected)
+                for key in ("momentum", "variance"):
+                    actual = optimizer.state[param][key]
+                    assert actual.is_pinned()
+                    assert torch.equal(actual.to(expected.device), resident.state[expected][key])

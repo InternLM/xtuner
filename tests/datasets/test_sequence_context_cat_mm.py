@@ -110,3 +110,56 @@ def test_cat_does_not_silently_fill_missing_visual_modality_ids(media_field):
     setattr(visual, media_field, torch.ones(4, 3))
     with pytest.raises(ValueError, match="visual sequence without mm_token_type_ids"):
         SequenceContext.cat([make_context(2, [0, 0]), visual])
+
+
+def test_raw_mm_token_type_ids_gathers_the_row_of_a_lone_shard(monkeypatch):
+    shard = make_context(4, [0, 1, 1, 0])
+    mesh = Mock()
+    mesh.size.return_value = 2
+    shard.sequence_parallel_mesh = mesh
+    gathers = []
+
+    def fake_gather(tensor, dim, sp_group):
+        gathers.append(dim)
+        return torch.cat([tensor, tensor], dim=dim)
+
+    monkeypatch.setattr("xtuner.v1.data_proto.sequence_context.gather_for_sequence_parallel", fake_gather)
+    assert shard.raw_mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0]]
+    assert gathers == [1]  # the gather is paid once and its result cached
+    assert shard.raw_mm_token_type_ids is shard._raw_mm_token_type_ids
+
+
+def test_to_moves_the_raw_caches_with_the_row():
+    whole = make_context(4, [0, 1, 1, 0])
+    whole._raw_input_ids = whole.input_ids.clone()
+    whole._raw_inputs_embeds = torch.zeros(1, 4, 3)
+    whole._raw_mm_token_type_ids = whole.mm_token_type_ids.clone()
+    whole.to("meta")
+    assert whole._raw_input_ids.device.type == "meta"
+    assert whole._raw_inputs_embeds.device.type == "meta"
+    assert whole._raw_mm_token_type_ids.device.type == "meta"
+
+
+def test_data_round_trips_the_shard_of_a_row():
+    # .data 导出的是"全部属性"：分片信息不带上的话，按它重建出来的上下文每个 rank 都从第 0 个 token 起算。
+    shard = make_context(4, [0, 1, 1, 0])
+    shard._raw_input_ids = torch.arange(8).view(1, -1)
+    shard._raw_inputs_embeds = torch.zeros(1, 8, 3)
+    shard._raw_mm_token_type_ids = shard.mm_token_type_ids
+    shard._shard_start, shard._shard_size = 4, 4
+
+    rebuilt = SequenceContext(**shard.data)
+
+    assert (rebuilt.shard_start, rebuilt._shard_size) == (4, 4)
+    assert rebuilt.raw_input_ids is shard.raw_input_ids
+    assert rebuilt.raw_inputs_embeds is shard.raw_inputs_embeds
+    assert rebuilt.raw_mm_token_type_ids is shard.raw_mm_token_type_ids
+
+
+def test_copy_drops_the_raw_types_when_the_types_are_replaced():
+    whole = make_context(4, [0, 1, 1, 0])
+    whole._raw_mm_token_type_ids = whole.mm_token_type_ids
+    assert whole.copy()._raw_mm_token_type_ids is whole._raw_mm_token_type_ids
+    assert whole.copy(mm_token_type_ids=None)._raw_mm_token_type_ids is None
+    kept = whole.mm_token_type_ids
+    assert whole.copy(mm_token_type_ids=None, raw_mm_token_type_ids=kept)._raw_mm_token_type_ids is kept

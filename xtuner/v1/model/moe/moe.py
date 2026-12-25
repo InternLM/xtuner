@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
 from tqdm import tqdm
-from typing_extensions import overload, override
+from typing_extensions import NotRequired, overload, override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
@@ -154,6 +154,7 @@ class MoELossContextDict(TypedDict):
     z_loss: ZLossContext | None
     mtp: list[BaseLossContext] | None
     mtp_e2e_tv: BaseLossContext | None
+    dspark: NotRequired[BaseLossContext | None]
 
 
 class MoEConfig(TransformerConfig):
@@ -216,6 +217,7 @@ class MoE(BaseModel):
     expert_tp_mesh: DeviceMesh | None = None
     ep_tp_mesh: DeviceMesh | None = None
     dense_decoder_layer_cls = DenseDecoderLayer
+    replica_reduce_dtype: torch.dtype | None = None
     moe_decoder_layer_cls = MoEDecoderLayer
     mtp_layer_cls = MTPLayer
     mtp_block_cls = MTPBlock
@@ -690,8 +692,9 @@ class MoE(BaseModel):
             for seq_ctx in seq_ctx_list
         ), "intra-layer micro-batches must have the same local sequence length"
 
-        # Prepare input embeddings for all micro-batches
-        if seq_ctx_list[0].input_ids is None:
+        # Prepare input embeddings for all micro-batches. The embeddings win when a row carries both,
+        # as in `_forward`.
+        if seq_ctx_list[0].inputs_embeds is not None:
             cat_hidden_states = torch.cat([ctx.inputs_embeds for ctx in seq_ctx_list], dim=1)  # type: ignore
         else:
             cat_input_ids = torch.cat([ctx.input_ids for ctx in seq_ctx_list], dim=1)  # type: ignore
@@ -968,10 +971,11 @@ class MoE(BaseModel):
         input_ids = seq_ctx.input_ids
         position_ids = seq_ctx.position_ids
 
-        if input_ids is not None:
-            hidden_states = self.embed_tokens(input_ids)
-        else:
-            assert seq_ctx.inputs_embeds is not None, "inputs_embeds should not be None when input_ids is None"
+        if seq_ctx.inputs_embeds is not None:
+            # The embeddings win when a row carries both. A vision-language model whose backbone
+            # reads the token IDs of the row (DeepSeek-V4.1 hashes them for Engram) keeps them and
+            # hands the row over with the images written into its embeddings, like
+            # `MTPBlock._embed_future`.
             # The clone here is mainly for ActivationOffload. The current offload implementation modifies
             # the input tensor in-place, causing subsequent accesses to input_embeds to get a tensor with
             # empty storage and trigger errors. So we clone here to ensure later accesses to input_embeds
@@ -979,6 +983,9 @@ class MoE(BaseModel):
             # 1. The extra clone may introduce a slight performance overhead.
             # 2. hidden_states itself still cannot be reused, as offload will leave it with empty storage.
             hidden_states = seq_ctx.inputs_embeds.clone()
+        else:
+            assert input_ids is not None, "input_ids should not be None when inputs_embeds is None"
+            hidden_states = self.embed_tokens(input_ids)
 
         # create position embeddings to be shared across the decoder layers
         assert position_ids is not None
@@ -1584,7 +1591,7 @@ class MoE(BaseModel):
                     continue
                 yield name, param
 
-        reduce_replicated_grads(jobs())
+        reduce_replicated_grads(jobs(), accumulation_dtype=self.replica_reduce_dtype)
 
     def cal_grad_norm(self, grads: list[DTensor], dtype=torch.float32):
         # Keep the established reduction order (and therefore FP8 training

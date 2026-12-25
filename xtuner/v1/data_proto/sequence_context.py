@@ -69,6 +69,7 @@ class SequenceContext:
     # Private backing attributes for SP shard reconstruction
     _raw_input_ids: torch.LongTensor | None
     _raw_inputs_embeds: torch.FloatTensor | None
+    _raw_mm_token_type_ids: torch.Tensor | None
     _shard_start: int
     _shard_size: int
 
@@ -102,6 +103,7 @@ class SequenceContext:
         # SP shard metadata: private, accessed via properties below
         raw_input_ids: torch.LongTensor | None = None,
         raw_inputs_embeds: torch.FloatTensor | None = None,
+        raw_mm_token_type_ids: torch.Tensor | None = None,
         shard_start: int = 0,
         shard_size: int = 0,
         cu_seq_lens_q_cpu: torch.IntTensor | None = None,
@@ -144,6 +146,7 @@ class SequenceContext:
         self._rollout_routed_experts_sp_meta = rollout_routed_experts_sp_meta
         self._raw_input_ids = raw_input_ids
         self._raw_inputs_embeds = raw_inputs_embeds
+        self._raw_mm_token_type_ids = raw_mm_token_type_ids
         self._shard_start = shard_start
         self._shard_size = shard_size
         self.seq_idx = None
@@ -281,6 +284,7 @@ class SequenceContext:
             shard_size = sp_input_ids.shape[1]
             position_ids = self.position_ids
             mm_token_type_ids = self.mm_token_type_ids
+            raw_mm_token_type_ids = None
 
             if self.position_ids is not None:
                 pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
@@ -293,6 +297,7 @@ class SequenceContext:
                 # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
                 # from a local shard's begin/end tokens alone.
                 pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
+                raw_mm_token_type_ids = pad_mm_token_type_ids
                 mm_token_type_ids = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
@@ -350,6 +355,7 @@ class SequenceContext:
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 rollout_routed_experts_sp_meta=sp_routed_meta,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
+                raw_mm_token_type_ids=raw_mm_token_type_ids,
                 shard_start=start,
                 shard_size=shard_size,
             )
@@ -516,6 +522,31 @@ class SequenceContext:
         return self._raw_input_ids
 
     @property
+    def raw_mm_token_type_ids(self) -> torch.Tensor | None:
+        """The token types of the whole row, split and padding included.
+
+        In non-SP mode, returns ``mm_token_type_ids`` directly. In SP mode, returns the types
+        the split kept before cutting the row, or gathers them from the ranks when the context
+        arrived shard by shard; ``None`` when the row has none.
+
+        Returns:
+            torch.Tensor | None: The token types of the whole row, or ``None`` when there are none.
+        """
+        if self._raw_mm_token_type_ids is not None:
+            return self._raw_mm_token_type_ids
+        if self.mm_token_type_ids is None:
+            return None
+        if self.sequence_parallel_mesh is None or self.sequence_parallel_mesh.size() == 1:
+            return self.mm_token_type_ids
+        # A context rebuilt from a shard (`SequenceContext(**ctx.data)` and friends) arrives with
+        # the types of its shard only: gather the row back, as raw_input_ids does.
+        gathered = gather_for_sequence_parallel(
+            self.mm_token_type_ids, dim=1, sp_group=self.sequence_parallel_mesh.get_group()
+        )
+        self._raw_mm_token_type_ids = gathered
+        return self._raw_mm_token_type_ids
+
+    @property
     def raw_inputs_embeds(self) -> torch.FloatTensor | None:
         """Full (un-split) inputs_embeds across all SP ranks.
 
@@ -653,6 +684,11 @@ class SequenceContext:
             ),
             raw_input_ids=overrides.get("raw_input_ids", self._raw_input_ids),
             raw_inputs_embeds=overrides.get("raw_inputs_embeds", self._raw_inputs_embeds),
+            # The types of the whole row describe the types being replaced: an override drops
+            # them, unless the caller says what the row's types now are.
+            raw_mm_token_type_ids=overrides.get(
+                "raw_mm_token_type_ids", None if "mm_token_type_ids" in overrides else self._raw_mm_token_type_ids
+            ),
             shard_start=overrides.get("shard_start", self._shard_start),
             shard_size=overrides.get("shard_size", self._shard_size),
         )
@@ -716,6 +752,15 @@ class SequenceContext:
         if self.mm_token_type_ids is not None and hasattr(self.mm_token_type_ids, "to"):
             self.mm_token_type_ids = self.mm_token_type_ids.to(device)  # type: ignore
 
+        # The raw caches describe the same row as the tensors above: leaving them behind would hand
+        # out a tensor of another device than the one the context says it is on.
+        if self._raw_input_ids is not None:
+            self._raw_input_ids = self._raw_input_ids.to(device)  # type: ignore
+        if self._raw_inputs_embeds is not None:
+            self._raw_inputs_embeds = self._raw_inputs_embeds.to(device)  # type: ignore[assignment]
+        if self._raw_mm_token_type_ids is not None:
+            self._raw_mm_token_type_ids = self._raw_mm_token_type_ids.to(device)  # type: ignore
+
         # pixel_values_videos intentionally stays on CPU, same rationale as pixel_values above.
 
         if (
@@ -760,6 +805,13 @@ class SequenceContext:
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
             "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
+            # The shard's metadata: a context rebuilt from this dict is this rank's shard again, not a
+            # row that starts at token zero.
+            "raw_input_ids": self._raw_input_ids,
+            "raw_inputs_embeds": self._raw_inputs_embeds,
+            "raw_mm_token_type_ids": self._raw_mm_token_type_ids,
+            "shard_start": self._shard_start,
+            "shard_size": self._shard_size,
         }
 
     @classmethod

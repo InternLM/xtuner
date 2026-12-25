@@ -44,7 +44,7 @@ def test_a_misaligned_row_of_a_rollout_is_refused_rather_than_rerouted():
     assert compression_aligned_row(ctx, alignment=2) is None
 
 
-@pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 3), ([6, 2, 8], 5)])
+@pytest.mark.parametrize("lengths, padding", [([12], 0), ([4, 8], 0), ([4, 8], 2), ([6, 2, 8], 6)])
 def test_a_row_whose_documents_start_on_boundaries_is_left_alone(lengths, padding):
     assert compression_aligned_row(row(lengths, padding), alignment=2) is None
 
@@ -53,33 +53,48 @@ def test_every_compression_ratio_of_one_needs_no_alignment():
     assert compression_aligned_row(row([3, 5]), alignment=1) is None
 
 
+class TestCSA2Tail:
+    """验证文档起点已对齐时的末尾压缩组。"""
+
+    @pytest.mark.parametrize("lengths, padding", [([4, 8], 3), ([6, 2, 8], 5), ([3], 0)])
+    def test_incomplete_final_group(self, lengths, padding):
+        # 最后一篇文档也补齐到压缩组边界，原行 padding 不参与输入或梯度。
+        count = sum(lengths)
+        layout = compression_aligned_row(row(lengths, padding), alignment=2)
+        assert layout.source.tolist() == [[*range(count), *([-1] * (padding + 1))]]
+        assert layout.state.doc_offsets[-1] == count + padding + 1
+        assert layout.state.seq_ids[0, count:].eq(0).all()
+        assert layout.target[0, count:].eq(-1).all()
+
+
 def test_padding_is_inserted_after_a_document_that_leaves_the_next_one_off_a_boundary():
     layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
-    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7]]
+    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, -1, -1, -1]]
     assert layout.target.tolist() == [[0, 1, 2, 4, 5, 6, 7, 8, -1, -1, -1]]
-    assert layout.state.doc_offsets == (0, 4, 9)
-    assert layout.state.token_valid.tolist() == [[True] * 3 + [False] + [True] * 5]
-    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5]
-    # The inserted padding belongs to the document before it, and the row lost its own tail padding.
-    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 9]
-    assert layout.context.position_ids.tolist() == [[0, 1, 2, 0, 0, 1, 2, 3, 4]]
-    assert layout.context.input_ids.tolist() == [[0, 1, 2, 0, 3, 4, 5, 6, 7]]
+    assert layout.state.doc_offsets == (0, 4, 12)
+    assert layout.state.token_valid.tolist() == [[True] * 3 + [False] + [True] * 5 + [False] * 3]
+    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5 + [0] * 3]
+    # 末尾三项无效，只为保持行宽并补全最后一个压缩组。
+    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 12]
+    assert layout.context.position_ids.tolist() == [[0, 1, 2, 0, 0, 1, 2, 3, 4, 0, 0, 0]]
+    assert layout.context.input_ids.tolist() == [[0, 1, 2, 0, 3, 4, 5, 6, 7, 0, 0, 0]]
     assert layout.context.num_padding == 0 and layout.context.mask.all()
 
 
 def test_only_documents_with_an_odd_span_push_the_next_one():
     layout = compression_aligned_row(row([3, 5, 4], padding=3), alignment=2)
-    assert layout.state.doc_offsets == (0, 4, 10, 14)
-    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5 + [0] + [3] * 4]
-    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11]]
-    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 10, 14]
+    assert layout.state.doc_offsets == (0, 4, 10, 16)
+    assert layout.state.seq_ids.tolist() == [[1] * 3 + [0] + [2] * 5 + [0] + [3] * 4 + [0] * 2]
+    assert layout.source.tolist() == [[0, 1, 2, -1, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, -1]]
+    assert layout.context.cu_seq_lens_q.tolist() == [0, 4, 10, 16]
 
 
 def test_gather_and_restore_round_trip_keeps_real_tokens_and_their_gradients():
     layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
     values = torch.randn(1, 11, 4, 3, requires_grad=True)
     gathered = layout.gather(values)
-    assert gathered.shape == (1, 9, 4, 3)
+    assert gathered.shape == (1, 12, 4, 3)
+    assert gathered[0, 9:].eq(0).all()
     assert torch.equal(gathered[0, 3], torch.zeros(4, 3))
     assert torch.equal(gathered[0, [0, 1, 2, 4, 5, 6, 7, 8]], values[0, :8])
     restored = layout.restore(gathered)
@@ -92,7 +107,7 @@ def test_gather_and_restore_round_trip_keeps_real_tokens_and_their_gradients():
 
 def test_token_tensors_and_positions_map_between_the_rows():
     layout = compression_aligned_row(row([3, 5], padding=3), alignment=2)
-    tokens = torch.randn(9, 7)
+    tokens = torch.randn(12, 7)
     restored = layout.restore_tokens(tokens)
     assert restored.shape == (11, 7)
     assert torch.equal(restored[[0, 1, 2, 3, 4, 5, 6, 7]], tokens[[0, 1, 2, 4, 5, 6, 7, 8]])

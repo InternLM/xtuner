@@ -349,6 +349,74 @@ class _MuonMeshCommPlan:
     num_experts: int  # Local expert count after accounting for EP sharding.
 
 
+# Local views of weights, gradients, first moments and second moments, in matching order.
+_AdamWBatch = tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]]
+
+
+def _swapped_adamw_batches(batch: _AdamWBatch) -> Iterator[_AdamWBatch]:
+    """Stage about 64 MiB per moment at a time, with at least one row per
+    update.
+
+    AdamW is elementwise. Splitting all four local tensors at the same row boundaries preserves parameter storage, bias
+    correction and pinned state layout, including on uneven FSDP shards.
+    """
+    limit = 64 * 2**20
+    if sum(m.nbytes for m in batch[2] if m.is_cpu) <= limit:
+        yield batch
+        return
+
+    pending: _AdamWBatch = ([], [], [], [])
+    staged = 0
+    for weight, grad, momentum, variance in zip(*batch, strict=True):
+        size = momentum.nbytes if momentum.is_cpu else 0
+        if pending[0] and staged + size > limit:
+            yield pending
+            pending = ([], [], [], [])
+            staged = 0
+        if size > limit:
+            # 词嵌入与输出头的单个状态就可能有数 GiB，必须在搬入显卡前切分。
+            rows = max(1, momentum.size(0) * limit // size)
+            for x, g, m, v in zip(
+                weight.split(rows), grad.split(rows), momentum.split(rows), variance.split(rows), strict=True
+            ):
+                yield [x], [g], [m], [v]
+            continue
+        for items, value in zip(pending, (weight, grad, momentum, variance), strict=True):
+            items.append(value)
+        staged += size
+    if pending[0]:
+        yield pending
+
+
+def _swap_in(host: list[Tensor], targets: list[Tensor]) -> tuple[list[Tensor], list[Tensor]]:
+    """Stage one batch and retain its pinned destinations for asynchronous
+    copy-back."""
+    return host, [m.to(t.device, non_blocking=True) for m, t in zip(host, targets, strict=True)]
+
+
+def _local_expert_batches(
+    weights: list[Tensor], grads: list[Tensor], moments: list[Tensor], plan: _MuonMeshCommPlan
+) -> Iterator[tuple[list[Tensor], list[Tensor], list[Tensor], int]]:
+    """Bound device staging for a host momentum containing multiple complete
+    local experts."""
+    limit = 256 * 2**20
+    if plan.comm_strategy != "local" or plan.world_size != 1 or plan.num_experts <= 1 or not moments[0].is_cpu:
+        yield weights, grads, moments, plan.num_experts
+        return
+    state = maybe_to_local(moments)[0]
+    if weights[0].is_cpu or state.nbytes <= limit:
+        yield weights, grads, moments, plan.num_experts
+        return
+
+    # 每个专家独立正交化。只在完整专家边界切分，保留原始学习率和全局参数布局。
+    assert state.ndim == 2 and state.shape[0] % plan.num_experts == 0
+    rows = state.shape[0] // plan.num_experts
+    batch_rows = rows * max(1, plan.num_experts * limit // state.nbytes)
+    weight, grad = maybe_to_local([weights[0], grads[0]])
+    for x, g, m in zip(weight.split(batch_rows), grad.split(batch_rows), state.split(batch_rows), strict=True):
+        yield [x], [g], [m], x.shape[0] // rows
+
+
 class Muon(Optimizer):
     """Distributed Muon optimizer for PyTorch FSDP2.
 
@@ -800,7 +868,7 @@ class Muon(Optimizer):
                     batch_size=plan.world_size,
                     extra_group_key=self._muon_split_sizes.get,
                 ):
-                    yield self._build_muon_task(group, params, plan, algo_name)
+                    yield AsyncTask(self._build_muon_task(group, params, plan, algo_name))
 
     def _resolve_mesh_comm_plan(
         self,
@@ -957,9 +1025,9 @@ class Muon(Optimizer):
         params: list[Tensor],
         plan: _MuonMeshCommPlan,
         algo_name: str,
-    ) -> "AsyncTask":
-        """Resolve batch-specific (shape-dependent) metadata and build the
-        AsyncTask for one shape-homogeneous batch of Muon parameters."""
+    ) -> Generator[None, None, None]:
+        """Run one shape-homogeneous batch of Muon parameters, yielding at
+        communication points."""
         # Step 1: resolve the FSDP-visible shard dimension for this batch's shape
         # (the EP-adjusted `non_fsdp_shard_factor` itself is shape-independent).
         # None when this mesh group isn't sharded on a tensor dim ("local" strategy);
@@ -976,10 +1044,6 @@ class Muon(Optimizer):
 
         states = [self._get_or_initialize_state(p, algo_name) for p in params]
         momentums = [s["momentum"] for s in states]
-        host_momentums = None
-        if self._swap_optimizer:
-            host_momentums = maybe_to_local(momentums)
-            momentums = [m.to(g.device, non_blocking=True) for m, g in zip(host_momentums, gradients)]
         # Use original global shapes before communication or to_local(), and the
         # current group configuration (including values restored from a checkpoint).
         lr_ratios = [self._param_lr_ratio(p, group) for p in params]
@@ -1015,13 +1079,15 @@ class Muon(Optimizer):
                 batch_comm_strategy = self._remainder_strategy
         batch_size = None if batch_comm_strategy in ("agrs", "ragged_all_to_all") else plan.world_size
 
-        # Step 5: assemble the AsyncTask, which starts running immediately up to its
-        # first yielded communication point (see `AsyncTask.__init__`).
-        return AsyncTask(
-            muon_update_batch_async(
-                X=params,
-                G=gradients,
-                M=momentums,
+        # Stage each local expert batch just before its update. Communication plans keep the full batch.
+        for weights, grads, moments, experts in _local_expert_batches(params, gradients, momentums, plan):
+            host_momentums = None
+            if self._swap_optimizer:
+                host_momentums, moments = _swap_in(maybe_to_local(moments), grads)
+            yield from muon_update_batch_async(
+                X=weights,
+                G=grads,
+                M=moments,
                 batch_size=batch_size,
                 lr=torch.tensor(group["lr"]),
                 lr_ratio=lr_ratios[0],
@@ -1034,11 +1100,10 @@ class Muon(Optimizer):
                 comm_strategy=batch_comm_strategy,
                 shard_dim=plan.sharded_tensor_dim,
                 process_group=plan.comm_pg,
-                num_experts=plan.num_experts,
+                num_experts=experts,
                 global_shard_dim_size=global_shard_dim_size,
                 M_host=host_momentums,
             )
-        )
 
     def _create_adamw_tasks(
         self,
@@ -1055,44 +1120,39 @@ class Muon(Optimizer):
             if not params:
                 continue
 
-            gradients = [p.grad for p in params]
             states = [self._get_or_initialize_state(p, algo_name) for p in params]
-
-            local_params = maybe_to_local(params)
-            momentums = maybe_to_local([s["momentum"] for s in states])
-            variances = maybe_to_local([s["variance"] for s in states])
-            host_momentums = None
-            host_variances = None
-            if self._swap_optimizer:
-                host_momentums = momentums
-                host_variances = variances
-                momentums = [m.to(p.device, non_blocking=True) for m, p in zip(momentums, local_params)]
-                variances = [v.to(p.device, non_blocking=True) for v, p in zip(variances, local_params)]
-
+            batch: _AdamWBatch = (
+                maybe_to_local(params),
+                maybe_to_local([p.grad for p in params]),
+                maybe_to_local([s["momentum"] for s in states]),
+                maybe_to_local([s["variance"] for s in states]),
+            )
             lr = torch.tensor(group["lr"])
             beta1 = torch.tensor(group["beta1"])
             beta2 = torch.tensor(group["beta2"])
             weight_decay = torch.tensor(group["weight_decay"])
-            epsilon = group["epsilon"]  # Keep as float
-
-            step = group["step"]  # Keep as int
-
-            yield AsyncTask(
-                adamw_update_foreach_async(
-                    X=local_params,
-                    G=maybe_to_local(gradients),
-                    M=momentums,
-                    V=variances,
-                    lr=lr,
-                    beta1=beta1,
-                    beta2=beta2,
-                    weight_decay=weight_decay,
-                    step=step,
-                    epsilon=epsilon,
-                    M_host=host_momentums,
-                    V_host=host_variances,
+            batches = _swapped_adamw_batches(batch) if self._swap_optimizer else (batch,)
+            for weights, grads, momentums, variances in batches:
+                host_momentums = host_variances = None
+                if self._swap_optimizer:
+                    host_momentums, momentums = _swap_in(momentums, weights)
+                    host_variances, variances = _swap_in(variances, weights)
+                yield AsyncTask(
+                    adamw_update_foreach_async(
+                        X=weights,
+                        G=grads,
+                        M=momentums,
+                        V=variances,
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        weight_decay=weight_decay,
+                        step=group["step"],
+                        epsilon=group["epsilon"],
+                        M_host=host_momentums,
+                        V_host=host_variances,
+                    )
                 )
-            )
 
 
 def muon_update_batch_async(

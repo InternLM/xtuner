@@ -2,8 +2,29 @@
 
 The configuration is read from the released ``config.json`` (the pinned transformers has no
 ``deepseek_v41``), and the FP8 and FP4 weights of the checkpoint are decoded while they are loaded.
-Only the text backbone is trained; the vision tower, the aligner and the DSpark draft module of the
-checkpoint are left alone.
+By default only the text backbone is trained. Set ``ENABLE_MTP=1`` to also train the native
+DSpark drafter, and ``FREEZE_BACKBONE=1`` to train just the drafter. ``MTP_NUM_ANCHORS`` sets
+the number of anchor positions sampled per row. The vision tower and aligner are omitted.
+
+Optionally set ``MTP_TOKENS_PER_ANCHOR=1024`` to allocate one anchor per 1024 eligible
+positions, rounded up per packed row. Each document with eligible positions gets one
+anchor first, subject to the ``MTP_NUM_ANCHORS`` cap. Unused slots stay masked.
+Optionally set ``MTP_PRIORITIZE_SPANS=1`` to cover documents first, then distinct
+supervised spans within the same budget. Leave both options unset for uniform
+sampling. Keep the settings unchanged when resuming.
+
+``MTP_ANCHOR_MODE=dynamic`` samples each packed row from ``MTP_ANCHOR_SEED`` (default 101) plus
+its zero-based position in the training stream. Keep the seed, global batch size and input order
+on resume. ``MTP_ANCHOR_MODE=fixed`` replays the base seed on every row for alignment and is the
+default with ``REFERENCE_NUMERICS=1``.
+
+With length-bucket packing support, set ``PACK_LENGTH_BUCKETS=16384,32768`` to group samples
+up to 16K separately from longer samples. The largest bucket sets both length limits. Each global
+batch uses one width. By default an incomplete batch repeats rows from its own bucket. Resume
+with the same bucket boundaries and packing settings.
+
+With the structured SFT renderer, thinking defaults to ``reasoning_effort="max"`` (100).
+Pass ``"high"`` (75) for the original release default. Plain chat stays in chat mode.
 
 ``EP_SIZE`` splits the routed experts over that many GPUs; eight is what one node needs for the
 release. ``SP_SIZE`` splits every packed row over that many GPUs (sequence parallelism): a GPU runs
@@ -16,9 +37,14 @@ selects it. ``OPTIMIZER`` selects ``adamw`` (the default) or ``muon``.
 table keeps float32 master weights and two moments on every rank, which does not fit a node; frozen,
 it is stored in the dtype of the forward. Set it to 0 to train them.
 
-Nothing is exported in the Huggingface format by default (``HF_INTERVAL=0``): the Engram tables are
-split by rows over the GPUs and ``save_hf`` and the asynchronous export refuse them. Checkpoints are saved in the DCP format
-every ``CHECKPOINT_INTERVAL`` steps. ``FP32_LM_HEAD`` and ``REDUCE_DTYPE`` open the arithmetic of
+HF exports are off by default. Use ``CHECKPOINT_INTERVAL`` for periodic DCP checkpoints or
+``SNAPSHOT_INTERVAL`` for rolling snapshots.
+Set ``HF_INTERVAL`` to a positive number to export weights to a shared filesystem. Each rank
+writes its own Engram rows. A full release table takes about 183 GiB of disk in BF16.
+Use ``RESUME_FROM`` for a DCP checkpoint or ``AUTO_RESUME=1`` for the latest training state in
+``WORK_DIR``. Keep the source weights for frozen parameters. HF exports omit optimizer state.
+
+``FP32_LM_HEAD`` and ``REDUCE_DTYPE`` open the arithmetic of
 the runs aligned with AutoModel, a float32 head and float32 reductions; both are off by default.
 
 What is not validated for this model is refused by the model's configuration rather than run another
@@ -38,7 +64,7 @@ from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.train import TrainerConfig
+from xtuner.v1.train import LoadCheckpointConfig, TrainerConfig
 
 
 def _get_bool_env(name: str, default: bool = False) -> bool:
@@ -52,9 +78,20 @@ SP_SIZE = int(os.environ.get("SP_SIZE", "1"))
 EP_SIZE = int(os.environ.get("EP_SIZE", "8"))
 
 work_dir = os.environ.get("WORK_DIR", "work_dirs/deepseek_v41_sft")
+resume_from = os.environ.get("RESUME_FROM") or None
+auto_resume = _get_bool_env("AUTO_RESUME")
+if auto_resume and resume_from:
+    raise ValueError("Choose either RESUME_FROM or AUTO_RESUME so the checkpoint is unambiguous.")
+
 global_batch_size = int(os.environ.get("GLOBAL_BATCH_SIZE", os.environ.get("WORLD_SIZE", "8")))
-sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", "4096"))
-pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "16384"))
+bucket_spec = os.environ.get("PACK_LENGTH_BUCKETS")
+pack_length_buckets = [int(width) for width in bucket_spec.split(",")] if bucket_spec else None
+if pack_length_buckets and "pack_length_buckets" not in DataloaderConfig.model_fields:
+    raise ValueError("PACK_LENGTH_BUCKETS requires a dataloader with length-bucket packing support")
+pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", pack_length_buckets[-1] if pack_length_buckets else 16384))
+sample_max_length = int(os.environ.get("SAMPLE_MAX_LENGTH", pack_max_length if pack_length_buckets else 4096))
+if pack_length_buckets and sample_max_length > pack_max_length:
+    raise ValueError("SAMPLE_MAX_LENGTH cannot exceed PACK_MAX_LENGTH when using PACK_LENGTH_BUCKETS")
 total_step = int(os.environ.get("TOTAL_STEP", "10"))
 
 loss_cfg = CELossConfig(
@@ -62,13 +99,27 @@ loss_cfg = CELossConfig(
     chunk_size=int(os.environ.get("LOSS_CHUNK_SIZE", "1024")),
 )
 
-model_cfg = get_model_config_from_hf(DEEPSEEK_V41_MODEL_PATH)
+model_cfg = get_model_config_from_hf(DEEPSEEK_V41_MODEL_PATH, enable_mtp=_get_bool_env("ENABLE_MTP", False))
 model_cfg.lm_loss_cfg = loss_cfg
 # Eight-way expert parallelism is what one node needs for the release. The Engram tables stay out of
 # training by default (see above), and the model is not compiled: compile is refused below and FP8
 # where the environment is read.
 model_cfg.ep_size = EP_SIZE
 model_cfg.freeze_engram_tables = _get_bool_env("FREEZE_ENGRAM_TABLES", True)
+model_cfg.freeze_backbone = _get_bool_env("FREEZE_BACKBONE", False)
+if model_cfg.freeze_backbone and model_cfg.dspark is None:
+    raise ValueError("FREEZE_BACKBONE=1 requires ENABLE_MTP=1 for draft-only training.")
+model_cfg.reference_numerics = _get_bool_env("REFERENCE_NUMERICS")
+if model_cfg.dspark is not None:
+    if "MTP_NUM_ANCHORS" in os.environ:
+        model_cfg.dspark.num_anchors = int(os.environ["MTP_NUM_ANCHORS"])
+    if "MTP_TOKENS_PER_ANCHOR" in os.environ:
+        model_cfg.dspark.tokens_per_anchor = int(os.environ["MTP_TOKENS_PER_ANCHOR"])
+    model_cfg.dspark.prioritize_spans = _get_bool_env("MTP_PRIORITIZE_SPANS")
+    model_cfg.dspark.anchor_seed = int(os.environ.get("MTP_ANCHOR_SEED", "101"))
+    model_cfg.dspark.anchor_mode = os.environ.get(
+        "MTP_ANCHOR_MODE", "fixed" if model_cfg.reference_numerics else "dynamic"
+    )
 model_cfg.compile_cfg = False
 model_cfg.attention.sparse_attn_backend = os.environ.get("SPARSE_ATTN_BACKEND", "torch").strip().lower()
 
@@ -84,7 +135,7 @@ dataset_config = [
         "dataset": DatasetConfig(
             name="alpaca",
             anno_path=ALPACA_PATH,
-            sample_ratio=1.0,
+            sample_ratio=float(os.environ.get("DATASET_SAMPLE_RATIO", "1.0")),
             cache_dir=os.path.join(work_dir, "jsonl_cache"),
             cache_tag=f"deepseek_v41_{sample_max_length}",
         ),
@@ -96,6 +147,7 @@ dataloader_config = DataloaderConfig(
     dataset_config_list=dataset_config,
     pack_level=os.environ.get("PACK_LEVEL", "soft"),
     pack_max_length=pack_max_length,
+    **({"pack_length_buckets": pack_length_buckets} if pack_length_buckets else {}),
     pack_chunk_size=int(os.environ.get("PACK_CHUNK_SIZE", "10000")),
     pack_workers=int(os.environ.get("PACK_WORKERS", "4")),
     global_pack=_get_bool_env("GLOBAL_PACK", True),
@@ -119,6 +171,7 @@ if optimizer == "muon":
     # (``get_muon_excluded_params``).
     optim_cfg = MuonConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.1")),
         clip_grad_mode="all",
         lm_head_lr=lr / (model_cfg.hidden_size**0.5),
         split_fused_projections=False,
@@ -130,6 +183,7 @@ if optimizer == "muon":
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
         lr=lr,
+        weight_decay=float(os.environ.get("WEIGHT_DECAY", "0.01")),
         foreach=_get_bool_env("ADAMW_FOREACH", False),
         swap_optimizer=_get_bool_env("SWAP_OPTIMIZER", False),
     )
@@ -142,7 +196,7 @@ fsdp_cfg = FSDPConfig(
     torch_compile=False,
     ep_size=EP_SIZE,
     fp32_lm_head=_get_bool_env("FP32_LM_HEAD", False),
-    reduce_dtype=os.environ.get("REDUCE_DTYPE", "bfloat16"),
+    reduce_dtype=os.environ.get("REDUCE_DTYPE", "float32" if _get_bool_env("FP32_REDUCE") else "bfloat16"),
 )
 
 trainer = TrainerConfig(
@@ -160,14 +214,21 @@ trainer = TrainerConfig(
     # Intra-layer micro-batches are not supported by this model.
     intra_layer_micro_batch=1,
     sp_size=SP_SIZE,
-    checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
+    # A rolling snapshot alone should not also create a full checkpoint at the end.
+    checkpoint_interval=(
+        None
+        if "SNAPSHOT_INTERVAL" in os.environ and "CHECKPOINT_INTERVAL" not in os.environ
+        else int(os.environ.get("CHECKPOINT_INTERVAL", "200"))
+    ),
+    snapshot_interval=int(os.environ["SNAPSHOT_INTERVAL"]) if "SNAPSHOT_INTERVAL" in os.environ else None,
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    # Zero never exports and keeps nothing: save_hf refuses the Engram tables once they are split
-    # by rows, and a keep count is refused when `load_from` is not a Huggingface model path.
     hf_interval=int(os.environ.get("HF_INTERVAL", "0")),
     hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "0")) or None,
+    auto_resume=auto_resume,
+    load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=resume_from),
     work_dir=work_dir,
     profile_time=_get_bool_env("PROFILE_TIME", False),
     profile_step=[int(x) for x in os.environ.get("PROFILE_STEP", "2,3").split(",") if x],
+    profile_memory=_get_bool_env("PROFILE_MEMORY"),
     debug_skip_save=_get_bool_env("DEBUG_SKIP_SAVE", False),
 )

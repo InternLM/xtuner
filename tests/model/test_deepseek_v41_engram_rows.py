@@ -4,9 +4,17 @@
 The release has two tables of 384 million rows. Split, each rank keeps a contiguous range of rows and
 answers the lookups of every rank through all-to-all.
 
+TestHFExportConfig:
+    test_match_saved_keys_without_modifying_source: Quantization and draft metadata follow the export.
+    test_orphan_scale_and_incomplete_draft: Ignore orphan scales and reject gaps in draft stages.
+TestEngramSave:
+    test_header_covers_the_entire_released_table: Byte offsets for a full-size BF16 table.
+    test_writes_partial_rows_and_noncontiguous_sources: Load streamed strided rows with safetensors.
+
 * CPU, one process: the checkpoint loader reads a range of rows.
 * CPU, three fresh interpreters over gloo: a split table and a model with split tables give the
-  outputs and the gradients of whole ones, and a released table is loaded row by row. gloo has
+  outputs and the gradients of whole ones. A released table loads by row. Text and VL models
+  export their tables through both HF save paths and load the results strictly. gloo has
   ``all_to_all_single`` as well, so the code is the one the GPUs run and only the backend differs.
 * GPU, eight processes (``gpu`` mark): the tables under FSDP and NCCL, without and with expert
   parallelism.
@@ -14,9 +22,9 @@ answers the lookups of every rank through all-to-all.
 
 import json
 import os
+import struct
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import nullcontext
 from datetime import timedelta
@@ -38,11 +46,17 @@ from torch.distributed.tensor import DTensor, Shard
 from transformers import PreTrainedTokenizerFast
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner._testing.deepseek_v41_torch_moe import torch_moe_path
-from xtuner.v1.config import FSDPConfig
+from xtuner.v1.config import AdamWConfig, FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model import DeepseekV41Config
+from xtuner.v1.model.base import DEVICE_MODULE
+from xtuner.v1.model.compose.deepseek_v41 import (
+    DeepseekV41AlignerConfig,
+    DeepseekV41BaseConfig,
+    DeepseekV41VisionConfig,
+)
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
-from xtuner.v1.module.decoder_layer.deepseek_v41 import engram
+from xtuner.v1.module.decoder_layer.deepseek_v41 import engram, engram_save
 from xtuner.v1.module.decoder_layer.deepseek_v41.engram import (
     EngramConfig,
     EngramTable,
@@ -204,6 +218,94 @@ def test_rows_cannot_be_read_from_a_bin_checkpoint(tmp_path):
         loader.load_rows("table.weight", 0, 3)
 
 
+class TestHFExportConfig:
+    """Exported configuration follows the weight index."""
+
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("scale", [None, "embed.scale", "embed.weight_scale_inv"])
+    def test_match_saved_keys_without_modifying_source(self, tmp_path: Path, nested: bool, scale: str | None) -> None:
+        # 导出的量化与草稿配置匹配权重，源文件保持原样。
+        source, target = tmp_path / "source", tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+        text = {"num_nextn_predict_layers": 3, "dspark_target_layer_ids": [3, 4, 5], "keep": 42}
+        raw = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fp8"}}
+        if nested:
+            raw.update(text_config={**text, "quantization_config": raw["quantization_config"]})
+        else:
+            raw.update(text)
+        path = source / "config.json"
+        path.write_text(json.dumps(raw))
+        model = _build(_tiny_config())
+        model.set_hf(source)
+        files = {"embed.weight": "model.safetensors"}
+        if scale:
+            files[scale] = "model.safetensors"
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        config = out.get("text_config", out)
+        assert config["num_nextn_predict_layers"] == 0 and "dspark_target_layer_ids" not in config
+        assert config["keep"] == 42
+        assert ("quantization_config" in out) == (scale is not None)
+        assert ("quantization_config" in config) == (scale is not None)
+
+        files.update({f"mtp.{i}.norm.weight": "model.safetensors" for i in range(3)})
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        config = out.get("text_config", out)
+        assert config["num_nextn_predict_layers"] == 3
+        assert config["dspark_target_layer_ids"] == [3, 4, 5]
+        assert json.loads(path.read_text()) == raw
+
+    def test_orphan_scale_and_incomplete_draft(self, tmp_path: Path) -> None:
+        # 孤立缩放项不能保留量化声明，草稿层号必须连续。
+        source, target = tmp_path / "source", tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+        raw = {"model_type": "deepseek_v41", "num_nextn_predict_layers": 3, "quantization_config": {}}
+        (source / "config.json").write_text(json.dumps(raw))
+        model = _build(_tiny_config())
+        model.set_hf(source)
+        files = {"layers.0.attn.scale": "model.safetensors", "mtp.0.norm.weight": "model.safetensors"}
+        model._write_hf_index_and_config(target, files)
+        out = json.loads((target / "config.json").read_text())
+        assert out["num_nextn_predict_layers"] == 1 and "quantization_config" not in out
+        files["mtp.2.norm.weight"] = "model.safetensors"
+        with pytest.raises(ValueError, match="contiguous"):
+            model._write_hf_index_and_config(target, files)
+
+
+class TestEngramSave:
+    """A streamed table is a standard safetensors file."""
+
+    def test_header_covers_the_entire_released_table(self) -> None:
+        # 只构造文件头，验证完整发布表的字节偏移。
+        rows, width = 384006168, 256
+        header = engram_save._safetensors_header(TABLE_KEY, rows, width, torch.bfloat16)
+        assert struct.unpack("<Q", header[:8]) == (len(header) - 8,)
+        assert len(header) % 8 == 0
+        assert json.loads(header[8:]) == {
+            TABLE_KEY: {"dtype": "BF16", "shape": [rows, width], "data_offsets": [0, rows * width * 2]}
+        }
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("bucket_size", [1, 41])
+    def test_writes_partial_rows_and_noncontiguous_sources(
+        self, tmp_path: Path, dtype: torch.dtype, bucket_size: int
+    ) -> None:
+        # 不同分块大小下，非连续行数据都能由标准读取器还原。
+        path = tmp_path / "table.safetensors"
+        header = engram_save._safetensors_header(TABLE_KEY, 11, 5, dtype)
+        table = torch.arange(55, dtype=torch.float32).view(5, 11).T / 7
+        assert not table.is_contiguous()
+        path.write_bytes(header + bytes(table.numel() * dtype.itemsize))
+        for start, end in ((4, 8), (8, 11), (0, 4)):
+            engram_save._write_rows(path, header, start, table[start:end], dtype, bucket_size)
+        with safe_open(path, framework="pt") as file:
+            assert file.get_tensor(TABLE_KEY).dtype == dtype
+            assert torch.equal(file.get_tensor(TABLE_KEY), table.to(dtype))
+
+
 # --------------------------------------------------------------------------- three processes over gloo (CPU)
 
 
@@ -289,13 +391,6 @@ def _check_model_with_split_tables(mesh: DeviceMesh):
         norm, grouped = split.cal_grad_norm([gradient])
         assert float(_plain(norm)) > 0 and torch.isfinite(_plain(norm))
         assert [key[0] for key in grouped] == [split.engram_mesh]
-
-        # An export would gather every table whole, the asynchronous one too; refused until it can
-        # copy the released rows.
-        with pytest.raises(NotImplementedError, match="split by rows"):
-            split.save_hf("unused")
-        with tempfile.TemporaryDirectory() as scratch, pytest.raises(NotImplementedError, match="split by rows"):
-            split.async_save_hf(Path(scratch) / "unused")
 
 
 def _check_released_table_is_loaded_by_rows(mesh: DeviceMesh, checkpoint: Path):
@@ -399,6 +494,187 @@ def _check_a_failed_split_is_retried(mesh: DeviceMesh):
     assert table.weight.device_mesh.size() == mesh.size()
 
 
+def _check_hf_save_by_rows(mesh: DeviceMesh, source: Path) -> None:
+    # The full table is deliberately tiny. Fail on the *operation* that tried to allocate 183 GiB
+    # in the original save path, without requiring any GPU or large checkpoint in CI.
+    torch.manual_seed(2)
+    model = _split_model(_tiny_config(), mesh)
+    model.set_hf(source)
+    table = model.get_parameter(TABLE_KEY)
+    start, end = shard_row_range(mesh.get_local_rank(), table.shape[0], mesh.size())
+    expected = torch.arange(table.numel(), dtype=torch.float32).reshape(table.shape) / 17
+    with torch.no_grad():
+        table.to_local().copy_(expected[start:end])
+    target = source.parent / "saved"
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch.object(DEVICE_MODULE, "empty_cache", create=True),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+        patch.object(engram_save, "_MAX_CHUNK_BYTES", 24),  # three BF16 rows per write
+        patch.object(model, "_make_hf_save_item", wraps=model._make_hf_save_item) as bucket,
+    ):
+        model.save_hf(target, safetensors_prefix="model-language")
+        assert bucket.call_count and all(call.args[1].name != TABLE_KEY for call in bucket.call_args_list), (
+            "The sharded Engram table must never enter the full-tensor gather"
+        )
+        index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+        assert "embed.weight" in index and index[TABLE_KEY].startswith("model-language-")
+        assert TABLE_KEY.removesuffix(".weight") + ".scale" not in index
+        with safe_open(target / index[TABLE_KEY], framework="pt") as file:
+            assert file.keys() == [TABLE_KEY]
+            assert torch.equal(file.get_tensor(TABLE_KEY), expected.bfloat16())
+        restored = _split_model(_tiny_config(), mesh)
+        _, unloaded, missing = restored.from_hf(target, strict=True)
+        assert not unloaded and not missing
+        assert torch.equal(restored.get_parameter(TABLE_KEY).to_local(), expected[start:end].bfloat16())
+        whole = _build(_tiny_config())
+        _, unloaded, missing = whole.from_hf(target, strict=True)
+        assert not unloaded and not missing
+        assert torch.equal(whole.get_parameter(TABLE_KEY), expected.bfloat16())
+
+        # The async staging path must stream the same rows and leave no table in the pinned cache.
+        async_target = source.parent / "async"
+        try:
+            assert model.async_save_hf(async_target).result(timeout=60) == async_target
+            assert (("root", "hf"), ("name", TABLE_KEY)) not in model._async_hf_tensor_cache
+            for saved in (target, async_target):
+                raw = json.loads((saved / "config.json").read_text())
+                assert "quantization_config" not in raw
+                assert raw["text_config"] == {"num_nextn_predict_layers": 0}
+            loader = HFCheckpointLoader(str(async_target))
+            assert torch.equal(loader.load_rows(TABLE_KEY, start, end), expected[start:end].bfloat16())
+        finally:
+            model.destroy_async_hf_resources()
+
+        # A single failed rank must prevent publication, and every rank must learn of the failure.
+        previous = target / index[TABLE_KEY]
+        fail = patch.object(engram_save, "_write_rows", side_effect=OSError("disk full"))
+        with fail if dist.get_rank() == 1 else nullcontext(), pytest.raises(RuntimeError, match="rank 1: .*disk full"):
+            engram_save.save_engram_rows(previous, TABLE_KEY, table, torch.float32, 24)
+        dist.barrier()
+        assert not list(target.glob("*.tmp"))
+        with safe_open(previous, framework="pt") as file:
+            assert file.get_tensor(TABLE_KEY).dtype == torch.bfloat16
+            assert torch.equal(file.get_tensor(TABLE_KEY), expected.bfloat16())
+
+
+def _check_composed_hf_save(source: Path) -> None:
+    # Two frozen tables on the language side must coexist with the tower and the projector.
+    text = _tiny_config()
+    text.engram = _tiny_engram_config(layer_ids=[1, 4], num_embeddings=[113, 265])
+    text.freeze_engram_tables = True
+    config = DeepseekV41BaseConfig(
+        text_config=text,
+        vision_config=DeepseekV41VisionConfig(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            intermediate_size=32,
+            patch_size=7,
+            attn_impl="eager_attention",
+            fully_shard=False,
+            compile_cfg=False,
+        ),
+        projector_config=DeepseekV41AlignerConfig(
+            vision_hidden_size=16, out_hidden_size=text.hidden_size, fully_shard=False
+        ),
+    )
+    torch.manual_seed(3)
+    with patch("torch.cuda.Stream"):
+        model = config.build()
+    language = model.language_model
+    language.fsdp_config = FSDPConfig(param_dtype=torch.bfloat16)
+    language._shard_engram_tables("cpu")
+    model.to_empty(device="cpu")
+    model.init_weights()
+    for part in (model, language, model.vision_tower, model.multi_modal_projector):
+        part.set_hf(source)
+    tables = {name: param for name, param in language.named_parameters() if name.endswith(".engram.embed.weight")}
+    assert len(tables) == 2
+    for i, table in enumerate(tables.values()):
+        assert not table.requires_grad and table.dtype == torch.bfloat16
+        table.to_local().fill_(10 * i + dist.get_rank() + 1)
+    with (
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch.object(DEVICE_MODULE, "empty_cache", create=True),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+    ):
+        for asynchronous in (False, True):
+            target = source.parent / ("vl_async" if asynchronous else "vl")
+            if asynchronous:
+                try:
+                    assert model.async_save_hf(target).result(timeout=60) == target
+                finally:
+                    model.destroy_async_hf_resources()
+            else:
+                model.save_hf(target)
+            index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+            raw = json.loads((target / "config.json").read_text())
+            assert "quantization_config" not in raw
+            assert raw["text_config"] == {"num_nextn_predict_layers": 0}
+            assert raw["vision_config"] == {"hidden_size": 16}
+            assert index["vision.patch_embed.proj.weight"].startswith("model-vision-")
+            assert index["aligner.w1.weight"].startswith("model-projector-")
+            assert len({index[key] for key in tables}) == 2
+            for key, table in tables.items():
+                assert index[key].startswith("model-language-")
+                start, end = shard_row_range(dist.get_rank(), table.shape[0], dist.get_world_size())
+                with safe_open(target / index[key], framework="pt") as file:
+                    assert torch.equal(file.get_slice(key)[start:end], table.to_local())
+            whole = _build(config)
+            whole.from_hf(target, strict=True)
+            for key, table in tables.items():
+                assert torch.equal(whole.language_model.get_parameter(key), table.full_tensor())
+
+
+def _check_fsdp_resume(source: Path) -> None:
+    # Exercise the training engine after FSDP wrapping. A deterministic gradient avoids the
+    # CUDA-only expert dispatcher and makes the first update after DCP reload reproducible.
+    from xtuner.v1.engine.train_engine import TrainEngine
+
+    config = _tiny_config()
+    config.compile_cfg = False
+    with (
+        patch("torch.cuda.Stream"),
+        patch("torch.accelerator.synchronize", lambda *_args, **_kwargs: None),
+        patch.object(DEVICE_MODULE, "empty_cache", create=True),
+        patch("xtuner.v1.model.base.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+        patch("xtuner.v1.engine.train_engine.profile_time_and_memory", lambda *_args, **_kwargs: nullcontext()),
+    ):
+        engine = TrainEngine(config, AdamWConfig(lr=0.01, foreach=False), FSDPConfig(torch_compile=False))
+        model = engine.model
+        model.init_weights()
+        model.set_hf(source)
+        table = model._engram_tables()[0].weight
+        assert isinstance(table, DTensor) and table.placements == (Shard(0),)
+
+        def update(gradient: float) -> None:
+            engine.optimizer.zero_grad()
+            for parameter in model.parameters():
+                if parameter.requires_grad:
+                    parameter.grad = torch.full_like(parameter, gradient)
+            engine.optimizer.step()
+
+        update(0.25)
+        before = table.to_local().detach().clone()
+        state = engine.optimizer.state[table]
+        moments = {k: _plain(state[k]).clone() for k in ("exp_avg", "exp_avg_sq", "step")}
+        dcp, hf = source.parent / "dcp", source.parent / "fsdp_hf"
+        engine.save_hf(hf)
+        engine.save_dcp(dcp)
+        update(-0.5)
+        expected = table.to_local().detach().clone()
+        assert not torch.equal(before, expected)
+        engine.load_dcp(dcp)
+        assert torch.equal(table.to_local(), before)
+        for key, moment in moments.items():
+            assert torch.equal(_plain(engine.optimizer.state[table][key]), moment), key
+        update(-0.5)
+        assert torch.equal(table.to_local(), expected)
+        model.from_hf(hf, strict=True)
+        assert torch.equal(table.to_local(), before.bfloat16())
+
+
 def _run_on_cpu(rank, world_size, store, released, output):
     """One process of three."""
     # A rank that fails leaves the others waiting in a collective: they give up after the timeout.
@@ -413,6 +689,9 @@ def _run_on_cpu(rank, world_size, store, released, output):
         _check_model_with_split_tables(mesh)
         _check_released_table_is_loaded_by_rows(mesh, Path(released))
         _check_a_failed_split_is_retried(mesh)
+        _check_hf_save_by_rows(mesh, Path(released))
+        _check_composed_hf_save(Path(released))
+        _check_fsdp_resume(Path(released))
         dist.barrier()
         if rank == 0:
             Path(output).write_text("ok")
@@ -428,13 +707,21 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
     weight, scale = _encode_table(torch.randn(113, 4))
     scale_key = TABLE_KEY.removesuffix(".weight") + ".scale"
     save_file({TABLE_KEY: weight, scale_key: scale}, str(released / "model.safetensors"))
+    config = {
+        "model_type": "deepseek_v41",
+        "quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4"},
+        "text_config": {"num_nextn_predict_layers": 3, "dspark_block_size": 5},
+        "vision_config": {"hidden_size": 16},
+    }
+    (released / "config.json").write_text(json.dumps(config))
     store, output = tmp_path / "store", tmp_path / "output"
     # Each process is a fresh interpreter: a process forked after earlier tests already used torch's
     # threads can be left waiting on one of their locks.
     processes = [
         subprocess.Popen(
             [sys.executable, __file__, str(rank), str(world_size), str(store), str(released), str(output)],
-            stdout=subprocess.PIPE,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
@@ -446,7 +733,7 @@ def test_split_tables_match_whole_tables_in_three_processes(tmp_path):
         for process in processes:
             process.kill()
         raise
-    assert [process.returncode for process in processes] == [0] * world_size, outcomes
+    assert [process.returncode for process in processes] == [0] * world_size, "\n".join(outcomes)
     assert output.read_text() == "ok"
 
 

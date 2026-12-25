@@ -36,7 +36,7 @@ class AlignedImages(NamedTuple):
     """What the aligner makes of the patches of a row: ``features`` of the image tokens,
     ``[tokens, out_hidden_size]``, and the embeddings of the start, the end and the newline of an
     image span, each ``[out_hidden_size]``. Every tensor is a plain one, whole on every rank: the
-    text backbone writes them into its row after the forward of the aligner.
+    vision-language model writes them into the embeddings of its row after the forward of the aligner.
     """
 
     features: torch.Tensor

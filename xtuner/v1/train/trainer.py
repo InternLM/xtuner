@@ -120,6 +120,27 @@ class PerformanceStatistics(TypedDict):
     e2e_train_time: float
 
 
+def estimate_eta_seconds(
+    *, remaining_steps: int, step_time: float, sp_size: int, avg_tokens_per_step: float, tgs: float
+) -> float:
+    """Estimate remaining training time using the most recent step.
+
+    Args:
+        remaining_steps (int): Steps left after the current update.
+        step_time (float): Seconds spent on the current update.
+        sp_size (int): Number of ranks sharing one sequence.
+        avg_tokens_per_step (float): Estimated mean token count per rank per step.
+        tgs (float): Current non-padding tokens per second on this rank.
+
+    Returns:
+        float: Estimated seconds until the final update.
+    """
+    # SP ranks share updates, but one rank can receive only padding and report zero local throughput.
+    if sp_size > 1:
+        return remaining_steps * step_time
+    return remaining_steps * avg_tokens_per_step / max(tgs, 1)
+
+
 class ExpInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
     history: list[ExpHistory]
@@ -989,6 +1010,10 @@ class Trainer:
 
         # 2. Compute cu_seq_lens_list (for calibration)
         # 3. Call model's interface to build and calibrate all loss_ctx (done in one shot)
+        # 按采样器的 DP 交错顺序还原全局行号。续训沿用已完成的步数，同一行的 SP 分片共享行号。
+        dp = self.data_mesh["dp"]
+        first_row = self.cur_step * self.global_batch_size + dp.get_local_rank()
+        data_batch = [dict(row, global_row_index=first_row + i * dp.size()) for i, row in enumerate(data_batch)]
         loss_ctx_dict_list = self._engine.model.build_loss_ctx_batch(data_batch, sp_mesh=self.sp_mesh)
 
         # TODO: Consider moving data_batch deletion to the caller for better memory management.
@@ -1741,14 +1766,16 @@ class Trainer:
             self._init_total_tokens + self._local_total_consumed_tokens * self.world_size
         )
         # TODO: approximate_total_consumed_tokens_per_rank could be incorrect if world_size changed.
-        #       So calculate `eta_seconds = step_time * remaining_steps` instead?
         approximate_total_consumed_tokens_per_rank = approximate_total_consumed_tokens / self.world_size
         exp_tgs = self._local_total_consumed_tokens / self._train_time if self._train_time > 0 else 0.0
 
-        remaining_steps = self.total_step - self.cur_step
-        avg_tokens_per_step = approximate_total_consumed_tokens_per_rank / self.cur_step
-        remaining_tokens = remaining_steps * avg_tokens_per_step
-        eta_seconds = remaining_tokens / max(tgs, 1)
+        eta_seconds = estimate_eta_seconds(
+            remaining_steps=self.total_step - self.cur_step,
+            step_time=step_time,
+            sp_size=self._sp_size,
+            avg_tokens_per_step=approximate_total_consumed_tokens_per_rank / self.cur_step,
+            tgs=tgs,
+        )
         eta_hms = str(timedelta(seconds=int(eta_seconds)))
 
         return PerformanceStatistics(
