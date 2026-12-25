@@ -2,6 +2,7 @@
 
 - TestSequenceContextContract
   - test_plain_dict_non_dataclass_supports_vars_roundtrip
+  - test_from_broadcast_dict_resets_mesh_and_device_preserving_tensors
   - test_modality_id_frozen_values_and_exports
   - test_extras_get_with_type_check_and_with_extra_immutability
   - test_deepstack_extra_lifecycle_and_split_fail_fast
@@ -143,11 +144,30 @@ class TestSequenceContextContract:
         assert hasattr(ctx, "__dict__") and vars(ctx) is ctx.__dict__
         assert "__slots__" not in SequenceContext.__dict__
 
-        clone = SequenceContext.__new__(SequenceContext)
-        clone.__dict__.update(vars(ctx))
+        clone = SequenceContext.from_broadcast_dict(vars(ctx))
         assert clone.input_ids is ctx.input_ids
         assert clone.raw_num_padding == 1
         assert clone.get_extra("m", _MarkerExtra) is ctx.extras["m"]
+
+    def test_from_broadcast_dict_resets_mesh_and_device_preserving_tensors(self) -> None:
+        # 验证 from_broadcast_dict 重置本地 mesh/device（默认 None/cpu 或显式指定值），保留张量对象身份且不修改源 fields
+        mesh = _FakeMesh(2, 1)
+        ctx = _make_ctx(sequence_parallel_mesh=mesh, device="meta")  # type: ignore[arg-type]
+        fields = dict(vars(ctx))
+        assert fields["sequence_parallel_mesh"] is mesh and fields["device"] == "meta"
+
+        restored = SequenceContext.from_broadcast_dict(fields)
+        assert restored is not ctx
+        assert restored.sequence_parallel_mesh is None and restored.device == "cpu"
+        assert restored.input_ids is ctx.input_ids
+        assert restored.cu_seq_lens_q is ctx.cu_seq_lens_q and restored.cu_seq_lens_k is ctx.cu_seq_lens_k
+        assert restored.position_ids is ctx.position_ids
+        assert fields["sequence_parallel_mesh"] is mesh and fields["device"] == "meta"
+
+        custom_dev = torch.device("cpu")
+        bound = SequenceContext.from_broadcast_dict(fields, device=custom_dev, sequence_parallel_mesh=mesh)  # type: ignore[arg-type]
+        assert bound.device is custom_dev and bound.sequence_parallel_mesh is mesh
+        assert bound.input_ids is ctx.input_ids
 
     def test_modality_id_frozen_values_and_exports(self) -> None:
         # 验证 ModalityId 冻结 0/1/2/3 整数值（含 AUDIO=3 预留）并从 data_proto 包导出

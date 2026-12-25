@@ -51,7 +51,7 @@ from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.base import BaseModel
 from xtuner.v1.model.compose.base import BaseComposeModel
-from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, clean_checkpoint_fqn
 from xtuner.v1.rl.weight_update.data import (
     RolloutWeightUpdateInfo,
     RolloutWeightUpdateTarget,
@@ -530,14 +530,8 @@ class ModelConformanceSuite:
         loss_t_e.backward()
         loss_t_a.backward()
 
-        params_e = {
-            n.replace("_checkpoint_wrapped_module.", ""): p
-            for n, p in model_eager.named_parameters()
-            if p.requires_grad
-        }
-        params_a = {
-            n.replace("_checkpoint_wrapped_module.", ""): p for n, p in model_ac.named_parameters() if p.requires_grad
-        }
+        params_e = {clean_checkpoint_fqn(n): p for n, p in model_eager.named_parameters() if p.requires_grad}
+        params_a = {clean_checkpoint_fqn(n): p for n, p in model_ac.named_parameters() if p.requires_grad}
         assert set(params_e) == set(params_a)
         compared = 0
         nonzero = False
@@ -910,7 +904,7 @@ def _m3_twin_default_check(spec: ModelConformanceSpec) -> None:
             f"{spec.name}: M3 make_samples() must return >= 2 samples per call, got {len(xt_samples)} and {len(hf_samples)}"
         )
 
-    xt_named = {n.replace("_checkpoint_wrapped_module.", ""): p for n, p in xt_model.named_parameters()}
+    xt_named = {clean_checkpoint_fqn(n): p for n, p in xt_model.named_parameters()}
     for xt_name, _hf_name in probes:
         if xt_name not in xt_named:
             raise AssertionError(f"{spec.name}: M3 probe {xt_name!r} missing on xt_cropped_model parameters")

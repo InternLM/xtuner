@@ -6,12 +6,33 @@ from typing import Any, Callable
 
 import torch
 import torch.nn as nn
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    CheckpointImpl,
+    CheckpointWrapper,
+    checkpoint_wrapper,
+)
 from torch.utils._pytree import TreeSpec, tree_flatten, tree_unflatten
 from torch.utils.checkpoint import checkpoint
 
 
-__all__ = ["apply_activation_checkpointing", "is_checkpoint_replay", "reuse_during_recompute"]
+__all__ = [
+    "apply_activation_checkpointing",
+    "is_checkpoint_replay",
+    "reuse_during_recompute",
+    "unwrap_checkpoint",
+    "clean_checkpoint_fqn",
+]
+
+
+def unwrap_checkpoint(module: nn.Module) -> nn.Module:
+    """Unwrap a PyTorch ``CheckpointWrapper`` to its underlying module, or return ``module`` as-is."""
+    return module._checkpoint_wrapped_module if isinstance(module, CheckpointWrapper) else module
+
+
+def clean_checkpoint_fqn(fqn: str) -> str:
+    """Strip PyTorch ``CheckpointWrapper`` internal segment from a module/parameter FQN."""
+    cleaned = fqn.replace("._checkpoint_wrapped_module.", ".").removeprefix("_checkpoint_wrapped_module.")
+    return cleaned.removesuffix("._checkpoint_wrapped_module")
 
 
 def is_checkpoint_replay() -> bool:

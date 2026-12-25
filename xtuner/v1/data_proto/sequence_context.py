@@ -354,6 +354,22 @@ class SequenceContext:
 
         self.position_ids = position_ids
 
+    @classmethod
+    def from_broadcast_dict(
+        cls,
+        fields: Mapping[str, Any],
+        *,
+        device: torch.device | str = "cpu",
+        sequence_parallel_mesh: DeviceMesh | None = None,
+    ) -> Self:
+        """Explicit SP broadcast deserialization entry point (encapsulates raw ``__dict__`` restoration)."""
+        ctx = cls.__new__(cls)
+        # 广播恢复直接回填已广播字段，不重算 position/offset，保留张量引用共享；mesh/device 为各 rank 本地状态。
+        ctx.__dict__.update(fields)
+        ctx.sequence_parallel_mesh = sequence_parallel_mesh
+        ctx.device = device
+        return ctx
+
     @property
     def sp_rank(self):
         return self._sp_rank
