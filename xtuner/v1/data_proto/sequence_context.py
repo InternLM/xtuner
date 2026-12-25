@@ -14,7 +14,7 @@ class _TokenTypeFieldSpec(NamedTuple):
     text_value: int
 
 
-_TOKEN_TYPE_FIELDS: tuple[_TokenTypeFieldSpec, ...] = (
+TOKEN_TYPE_FIELDS: tuple[_TokenTypeFieldSpec, ...] = (
     _TokenTypeFieldSpec("mm_token_type_ids", 0),  # GLM-5.3: 0=text, 1=image, 2=video
     _TokenTypeFieldSpec("token_types", -1),  # DeepSeek-V4.1: -1=text, 0..3=START/IMAGE/NEWLINE/END
 )
@@ -753,7 +753,7 @@ class SequenceContext:
         if self.video_grid_thw is not None and hasattr(self.video_grid_thw, "to"):
             self.video_grid_thw = self.video_grid_thw.to(device)  # type: ignore
 
-        for spec in _TOKEN_TYPE_FIELDS:
+        for spec in TOKEN_TYPE_FIELDS:
             for attr in (spec.attr, f"_raw_{spec.attr}"):
                 value = getattr(self, attr)
                 if value is not None and hasattr(value, "to"):
@@ -806,7 +806,7 @@ class SequenceContext:
             "num_img_tokens": self.num_img_tokens,
             "pixel_values_videos": self.pixel_values_videos,
             "video_grid_thw": self.video_grid_thw,
-            **{spec.attr: getattr(self, spec.attr) for spec in _TOKEN_TYPE_FIELDS},
+            **{spec.attr: getattr(self, spec.attr) for spec in TOKEN_TYPE_FIELDS},
             "rollout_routed_experts": self.rollout_routed_experts,
             "offload_rollout_routed_experts": self.offload_rollout_routed_experts,
             "rollout_routed_experts_sp_meta": self._rollout_routed_experts_sp_meta,
@@ -814,7 +814,7 @@ class SequenceContext:
             # row that starts at token zero.
             "raw_input_ids": self._raw_input_ids,
             "raw_inputs_embeds": self._raw_inputs_embeds,
-            **{f"raw_{spec.attr}": getattr(self, f"_raw_{spec.attr}") for spec in _TOKEN_TYPE_FIELDS},
+            **{f"raw_{spec.attr}": getattr(self, f"_raw_{spec.attr}") for spec in TOKEN_TYPE_FIELDS},
             "shard_start": self._shard_start,
             "shard_size": self._shard_size,
         }
@@ -825,7 +825,7 @@ class SequenceContext:
         sequence_parallel_mesh: DeviceMesh,
     ) -> dict[str, torch.Tensor | None]:
         result: dict[str, torch.Tensor | None] = {}
-        for spec in _TOKEN_TYPE_FIELDS:
+        for spec in TOKEN_TYPE_FIELDS:
             value = getattr(self, spec.attr)
             if value is not None:
                 # Must use the same pad/split as input_ids (§8.3): per-token types cannot be
@@ -842,7 +842,7 @@ class SequenceContext:
     @classmethod
     def _cat_token_type_fields(cls, sequence_context_list: list["SequenceContext"]) -> dict[str, torch.Tensor | None]:
         result: dict[str, torch.Tensor | None] = {}
-        for spec in _TOKEN_TYPE_FIELDS:
+        for spec in TOKEN_TYPE_FIELDS:
             reference = next(
                 (getattr(ctx, spec.attr) for ctx in sequence_context_list if getattr(ctx, spec.attr) is not None),
                 None,
