@@ -538,6 +538,76 @@ over the ranks within 1e-2 relative; a gradient tensor of norm 1e-3 or more
 within 2e-2 of its norm with a cosine above 0.9999, a smaller one within 5e-5.
 The results are in §5.9.
 
+### 3.14 DSpark training
+
+A **4+3** crop keeps four backbone layers and all three released DSpark
+stages. The first stage reads three backbone features (`main_proj` expects
+three), so the crop maps them to increasing zero-based layers (e.g. `1 2 3`).
+This changes depth and feature selection while preserving released tensor
+widths and quantization scales.
+
+```bash
+python xtuner/tools/model_converters/make_deepseek_v41_crop.py \
+    --source "$RELEASE" --save "$CROP" --layers 4 --vision \
+    --mtp-target-layers 1 2 3 --mode symlink
+```
+
+Keep the source mounted when using symlinks; `--mode copy` writes standalone
+shards. Omit `--mtp-target-layers` for a backbone-only crop (stale `dspark_*`
+metadata and `num_nextn_predict_layers` are cleared). The model config enables
+the draft only via `from_hf(..., enable_mtp=True)` (`DeepseekV41BaseConfig.from_hf`
+and `get_model_config_from_hf` both accept `enable_mtp`).
+
+**DSpark stages on composed layers.** `dspark.py` subclasses Layer 4's
+`DeepseekV41DecoderLayer` (no `MoEDecoderLayer` subclass, no `hc.py`): each
+`DeepseekV41MTPStage` drives `self.attn_hc` / `self.ffn_hc` (`SinglePassHC`) and
+`self.mlp.execute` (`MoEFFN` with `DeepseekV41Gate`) with SWA-only
+`DeepseekV41DSparkAttention` over `[target_kv, draft_kv]` plus learned attention
+sink. Stage 0 owns `main_proj`/`main_norm`, the last stage owns `norm`,
+`markov_head` and `confidence_head` (FP32 `proj.weight` via `fp32_param_names`).
+`get_muon_param_roles` marks the Markov lookup as embedding (AdamW) and the
+confidence projection as matrix; `MoEBlock.num_routed_experts` lets `MuonConfig`
+group the draft's `n_routed_experts` (128 in release) separately from the
+backbone's.
+
+**Stack capture without overriding `MoE._decoder_stack`.** Backbone feature
+capture uses Layer 4's `capture_dspark_feature` / `detach_dspark_feature`
+forward arguments (pre-attention stream mean after Engram, matching AutoModel's
+`get_dspark_target_feature_modules`). `DeepseekV41StackHooks.layer_kwargs` passes
+them per layer and `after_layer` restores `dspark_feature` from the aligned/SP
+layout to the caller's row/shard layout (`plan.restore`); `-1` captures the input
+stream mean before gathering. `after_stack` concatenates `target_layer_ids` in
+order. Only `_forward` is overridden on `DeepseekV41` (and only when DSpark loss
+runs or `freeze_backbone=True`); it reuses `MoE._decoder_stack` so aux-loss stats,
+AC and offload stay on `MoE`. Target features are gathered across SP via
+`gather_sp_sequence` (differentiable) and DSpark loss normalizes with the global
+denominator (`DeepseekV41DSparkLossContext`).
+
+**SFT.** The two tiny launchers default to training only the drafter, with
+backbone, vision tower and projector frozen (`ENABLE_MTP=1`, `FREEZE_BACKBONE=1`).
+The Python configs default to `ENABLE_MTP=0`; set `ENABLE_MTP=1 FREEZE_BACKBONE=0`
+for joint training. `MTP_NUM_ANCHORS` caps anchors per row; `MTP_ANCHOR_MODE=dynamic`
+seeds sampling from `MTP_ANCHOR_SEED` + `global_row_index` (trainer stamps
+`global_row_index` per DP-interleaved row), and `fixed` replays the base seed.
+`MTP_TOKENS_PER_ANCHOR` and `MTP_PRIORITIZE_SPANS` budget anchors by eligible
+supervised positions and spans. DSpark anchors/targets exclude every position
+marked non-text in `mm_token_type_ids` (all image-span positions on VL rows).
+Because padding slots also carry `ModalityId.TEXT` (`0`), whenever
+`seq_ctx.num_padding > 0` DSpark intersects `text_positions` with `doc_ids >= 0`
+before masking `token_loss_mask` (`#2553` `af0f8829d`): dynamic anchor sampling,
+explicit `anchor_positions` (`block_keep_mask & text_positions.gather(...)`) and
+explicit `loss_mask` all exclude trailing padding as well as image spans. When
+`mm_token_type_ids` is absent on a row, DSpark fails fast with `ValueError` if
+`pixel_values` or `image_grid_thw` is present or `v41_image_markers` has any
+marker `!= TEXT` (native `TEXT = -1`, never `0`), so native text/padding `-1`
+markers never masquerade as image markers or trigger false failures.
+Training exports (`save_hf` / `async_save_hf`) reconcile `config.json` from the
+final merged weight map: `num_nextn_predict_layers` follows exported `mtp.<i>`
+stages (must be contiguous from `mtp.0`), `dspark_*` fields drop when no draft is
+exported, and `quantization_config` drops unless weights carry `.scale` or
+`_scale_inv` companions. Engram tables split by rows stream row-shards straight
+into per-table safetensors files on both save paths.
+
 ## 4. Deferred — decisions
 
 - **A reference forward of more than the first layers.** With the released
@@ -1149,3 +1219,110 @@ The integration is four stacked PRs on `main`; each one is checked on its own
    CPU stand-in on the production expert path, the docstrings.
 4. **Sequence parallelism** (`pr_dsv41_04_sequence_parallel`): local queries
    with gathered K/V under `SP_SIZE`, the 8-GPU parity test.
+
+## 9. Vision-language compose model (Layer 8 on 8A)
+
+Layer 8 adds the VL compose model `DeepseekV41ForConditionalGeneration(BaseComposeModel)`
+and its `DeepseekV41BaseConfig`, on top of Layer 1's compose primitives, Layer 6's
+VL data/collator, Layer 7's vision tower/aligner and Layer 5's text backbone.
+
+### 9.1 Spans and markers in the data
+
+An image block renders one image span of `h * (w + 1) + 2` tokens, all carrying
+`image_token_id` (129264 in the release), with span roles `[IMAGE_START]`, per-row
+`[IMAGE] * w + [IMAGE_NEW_LINE]`, `[IMAGE_END]`. `h` and `w` are patch rows/cols
+rounded up to `downsample_ratio` (3 in the release).
+
+Layer 6 separates two type encodings (never conflate them):
+- `mm_token_type_ids` uses shared `ModalityId` values: `0` (`TEXT`) on text and
+  padding, `1` (`ModalityId.IMAGE`) on **every position inside an image span**
+  (delimiters included). The backbone's `_image_mask` is `mm_token_type_ids > TEXT`,
+  which matches AutoModel's `vision_token_types >= 0` and drives both the router
+  `bias_vl` and Engram exclusion/n-gram breaking, and tells DSpark which positions
+  are text.
+- `extras["v41_image_markers"]` holds `V41ImageMarkersExtra` (plain `__slots__`,
+  non-dataclass `ContextExtra`) in HF-native `-1..3` numbering (`TEXT=-1`,
+  `IMAGE_START=0, IMAGE=1, IMAGE_NEW_LINE=2, IMAGE_END=3` — never `+1`-shifted,
+  so text/padding `-1` never collides with `ModalityId.TEXT=0`).
+  `SequenceContext.split` calls its `split_sp` automatically: `.markers` is the
+  local SP shard (padded with `TEXT=-1`), while `.unsharded_markers`
+  (`raw_markers` fallback `markers`) keeps the full SP-padded row's markers —
+  no `raw_mm_token_type_ids` and no SP `all_gather` for markers.
+
+`deepseek_v41_vl_sft_collator` builds on `pack_vl_instances` via
+`DeepseekV41VLPackAdapter`, reads each item's native `-1..3` `token_types`,
+concatenates `pixel_values` and `image_grid_thw` (leaving patches on CPU in
+transport dtype), pads `v41_image_markers` with `TEXT=-1`, derives
+`mm_token_type_ids` (`0` for text and padding, `1` for image spans), and checks
+span token counts against patch grids after pack-level truncation.
+
+### 9.2 Merge and forward on `BaseComposeModel`
+
+`DeepseekV41ForConditionalGeneration` inherits `named_towers()` (`language_model`
+-> `model-language`, `vision_tower` -> `model-vision`, `multi_modal_projector` ->
+`model-projector`), `prefetch_chain()` (wires `embed_tokens -> vision_tower.blocks[0]`
+and `vision_tower.blocks[-1] -> multi_modal_projector -> language_model ->
+layers["0"]` dynamically) and `iter_weight_sync_towers()` from Layer 1.
+
+`forward(seq_ctx, loss_ctx)`:
+1. Embeds `seq_ctx.input_ids` with `language_model.embed_tokens`.
+2. Calls `encode_aligned_images(vision_tower, multi_modal_projector, pixel_values,
+   image_grid_thw, sp_mesh=vision_sp_mesh)` from Layer 7's `vision_utils.py`. That
+   helper delegates whole-image LPT partitioning, local tower+aligner encoding,
+   empty-rank dummy forward and differentiable variable-length gather/unpad to
+   `ImageFrameSharder.run_sharded`, and links delimiter embeddings by `* 0.0`.
+   When `vision_config.shard_images_over_sequence_parallel=False`, `vision_sp_mesh`
+   is `None` so every rank encodes all images. Rows without images pass 0 image
+   grids through the same entry so `dummy_fn` runs once per rank.
+3. `_merge_images` reads `v41_image_markers` via `seq_ctx.get_extra`: global image
+   token count from `extra.unsharded_markers` is checked against
+   `images.features.shape[0]` (raises `ValueError` before backbone collectives if
+   spans cannot be filled), and local `IMAGE` positions gather features via a
+   `cumsum` index map over `unsharded_markers` and `seq_ctx.shard_start` (zero SP
+   collectives, no `.item()` on local counts). Delimiters (`image_start`,
+   `image_newline`, `image_end`) are written with `torch.where` on local markers,
+   everything cast to `embedded.dtype`, and `_linked` adds all vision tensors as
+   `* 0.0` so every vision/aligner parameter gets a gradient on every rank (zero on
+   ranks whose shard reads none).
+4. Calls `self.language_model(seq_ctx.copy(inputs_embeds=inputs_embeds), loss_ctx)`
+   keeping `input_ids` next to `inputs_embeds`. `MoE._forward` clones `inputs_embeds`
+   for the residual stream while Engram hashes `seq_ctx.input_ids`.
+
+`DeepseekV41BaseConfig.build()` and `from_hf()` force
+`text_config.router.vision_bias=True` (`DeepseekV41NoAuxRouterConfig`), which makes
+`DeepseekV41` build `bias_vl` on backbone and DSpark routers and set
+`_router_vision_bias=True` (so `image_mask` masks Engram and selects `bias_vl` in
+`DeepseekV41NoAuxRouter`). From-scratch `init_weights` starts `bias_vl` at zero.
+A text-only `DeepseekV41Config.from_hf` leaves `vision_bias=False` and tolerates
+`bias_vl`, `vision.*`, `aligner.*` and `image_*` keys as unbuilt extras.
+
+`save_hf` / `async_save_hf` / `from_hf` reuse `BaseComposeModel` tower loops;
+`_write_hf_index` delegates to `language_model._write_hf_index` to align
+`config.json` once against the merged `weight_map`, and `save_hf` re-runs
+`_write_hf_index_and_config` after tower saves so tower config copies cannot leave
+stale draft/quantization metadata behind.
+
+### 9.3 Verification
+
+- `tests/model/test_deepseek_v41_vision_language.py`: marker splicing, empty-rank /
+  stretch zero-linking, router `bias_vl`, checkpoint strict load, `save_hf` and
+  `async_save_hf` round-trip (FP32 `bias_vl` exact), AutoModel CPU FP32 logits/loss/grad
+  parity (single, aligned and misaligned packed, Engram on/off), SP=2 Gloo loss/logit/grad
+  parity with shared vs replicated images, 2-GPU FSDP+EP tests.
+- `tests/model/test_deepseek_v41_mtp.py` and `test_deepseek_v41_mtp_vl.py`: DSpark
+  config/keys/Muon/strict load, masks, anchor sampling, joint/frozen training, AC,
+  SP=2 FSDP parity, AutoModel DSpark logits/loss/grad parity, GPU MoE/save and EP+Muon,
+  VL DSpark training and launcher contracts. `test_collated_image_row` covers native
+  `-1..3` `token_types` through `deepseek_v41_vl_sft_collator` (`num_padding=2`) into
+  `mm_token_type_ids` + `v41_image_markers` and checks both image-span and padding
+  exclusion on dynamic and explicit draft anchors/targets.
+- `tests/model/test_deepseek_v41_conformance.py`: `ModelConformanceSuite` gates on a
+  tiny synthetic VL compose (HF byte-equal round-trip, RL `WeightIterator` bucket
+  parity, micro-batch/AC/FSDP2 hygiene, 2-GPU SP parity) plus the 8A external Gold
+  gates `M2` (`test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd`, `XTUNER_HF_IMPL=true`
+  + `reference_numerics=True` VLM Twin full-vocab logits, text CE loss and
+  `dL/d(pixel_values)` parity on CUDA) and `M3`
+  (`test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf`, 2-GPU FSDP2 production
+  path on two distinct image rows checking token-weighted `loss`, supervised `logits`
+  and six key gradients — vision `wqkv`, aligner `w1`, CSA2 `wkv`, mHC `attn_hc.base`,
+  MoE `fused_w1w3`, `lm_head` — against the AutoModel VLM Twin).
