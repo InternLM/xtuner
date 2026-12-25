@@ -45,9 +45,6 @@ export DATASET_SAMPLE_RATIO="${DATASET_SAMPLE_RATIO:-1.0}"
 widths="${PACK_LENGTH_BUCKETS:-16384}"
 export PACK_MAX_LENGTH="${PACK_MAX_LENGTH:-${widths##*,}}"
 export SAMPLE_MAX_LENGTH="${SAMPLE_MAX_LENGTH:-${PACK_MAX_LENGTH}}"
-# Auto caps padded pixels at 1048576 with image-budget support, otherwise uses the checkpoint.
-# VL_MAX_IMAGE_TOKENS independently bounds the language span.
-export VL_MAX_PIXELS="${VL_MAX_PIXELS:-auto}"
 # Keep eight packed rows per update across one or two nodes.
 export GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-8}"
 export TOTAL_STEP="${TOTAL_STEP:-20}"
