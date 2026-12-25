@@ -1,7 +1,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Callable, Literal, cast
 
 import torch
 from pydantic import Field, computed_field
@@ -13,16 +13,28 @@ try:
 except ImportError:
     HFGlmMoeDsaConfig = None  # type: ignore[misc, assignment]
 
+from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.base import DEFAULT_FLOAT8_CFG, TorchCompileOption
 from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig, ZLossConfig
-from xtuner.v1.model.moe.stack_hooks import StackHooks
+from xtuner.v1.module.decoder_layer.dense_decoder_layer import (
+    DenseDecoderLayerMicroBatchOutput,
+    DenseDecoderLayerOutput,
+)
+from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
+    MoEDecoderLayerMicroBatchOutput,
+    MoEDecoderLayerOutput,
+)
 from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
 
 from .decoder_layer import (
     GLM52DenseDecoderLayer,
+    GLM52DenseDecoderLayerMicroBatchOutput,
+    GLM52DenseDecoderLayerOutput,
     GLM52MoEDecoderLayer,
+    GLM52MoEDecoderLayerMicroBatchOutput,
+    GLM52MoEDecoderLayerOutput,
 )
 from .dsa_mla import DSAMLAConfig, DSAMultiLatentAttention
 from .dsa_topk_sharing import dsa_topk_source_layer, dsa_topk_source_layers
@@ -50,41 +62,6 @@ MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
 
 MOE_EP_COMPILE_CFG = MOE_NON_EP_COMPILE_CFG.copy()
 MOE_EP_COMPILE_CFG.pop("xtuner.v1.model.moe.glm52.decoder_layer.GLM52MoEDecoderLayer.forward")
-
-
-class Glm52DSAStackHooks(StackHooks[None, torch.Tensor]):
-    """Thread GLM-5.2 DSA ``topk_ids`` across layers and offload them only at last consumers."""
-
-    def __init__(self, source_layers: tuple[int, ...], last_consumers: frozenset[int]) -> None:
-        self._source_layers = source_layers
-        self._last_consumers = last_consumers
-
-    def layer_kwargs(self, layer_idx: int, static_meta: None, carry: torch.Tensor | None) -> dict[str, Any]:
-        is_source = self._source_layers[layer_idx] == layer_idx
-        return {"dsa_topk_ids": None if is_source else carry}
-
-    def offload_tensors_for_layer(
-        self, layer_idx: int, hidden_states: torch.Tensor, carry: torch.Tensor | None
-    ) -> list[torch.Tensor]:
-        # 末消费者契约：仅在本层是 carry 的最后一个消费者且非 source 重算层时返回（防下一窗口 resize_(0) 清空后续读取）
-        if (
-            int(os.getenv("XTUNER_DSA_TOPK_OFFLOAD", "0")) == 1
-            and layer_idx in self._last_consumers
-            and self._source_layers[layer_idx] != layer_idx
-            and carry is not None
-        ):
-            return [carry]
-        return []
-
-    def after_layer(
-        self,
-        layer_idx: int,
-        hidden_states: torch.Tensor,
-        layer_out: dict[str, Any],
-        static_meta: None,
-        carry: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return hidden_states, layer_out["dsa_topk_ids"]
 
 
 class Glm52MoE(MoE):
@@ -135,11 +112,87 @@ class Glm52MoE(MoE):
         )
 
     @override
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
-        return Glm52DSAStackHooks(
-            source_layers=self._dsa_topk_source_layers,
-            last_consumers=self._dsa_topk_last_consumers,
+    def _call_decoder_layer(
+        self,
+        *,
+        decoder_layer: torch.nn.Module,
+        layer_idx: int,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
+        seq_ctx: SequenceContext | list[SequenceContext],
+        previous_layer_results: (
+            DenseDecoderLayerOutput
+            | DenseDecoderLayerMicroBatchOutput
+            | MoEDecoderLayerOutput
+            | MoEDecoderLayerMicroBatchOutput
+            | None
+        ),
+    ) -> (
+        DenseDecoderLayerOutput
+        | DenseDecoderLayerMicroBatchOutput
+        | MoEDecoderLayerOutput
+        | MoEDecoderLayerMicroBatchOutput
+    ):
+        """Arrange GLM-5.2 DSA dataflow and offload around one decoder
+        layer."""
+        is_micro_batch = isinstance(hidden_states, list)
+        is_source_layer = self._dsa_topk_source_layers[layer_idx] == layer_idx
+        if is_source_layer:
+            dsa_topk_ids: torch.Tensor | list[torch.Tensor] | None = None
+        else:
+            previous_results = cast(
+                GLM52DenseDecoderLayerOutput
+                | GLM52DenseDecoderLayerMicroBatchOutput
+                | GLM52MoEDecoderLayerOutput
+                | GLM52MoEDecoderLayerMicroBatchOutput,
+                previous_layer_results,
+            )
+            dsa_topk_ids = previous_results["dsa_topk_ids"]
+
+        activation_offload = int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1
+        dsa_topk_offload = int(os.getenv("XTUNER_DSA_TOPK_OFFLOAD", "0")) == 1
+        offload_tensors: list[torch.Tensor] = []
+        if activation_offload and layer_idx >= self.config.first_k_dense_replace:
+            offload_tensors = list(hidden_states) if is_micro_batch else [cast(torch.Tensor, hidden_states)]
+        if dsa_topk_offload and layer_idx in self._dsa_topk_last_consumers and dsa_topk_ids is not None:
+            offload_tensors.extend(dsa_topk_ids if isinstance(dsa_topk_ids, list) else [dsa_topk_ids])
+
+        # The offload context expects a dense zero-based block index across every
+        # active activation or DSA-ID window, including dense GLM layers.
+        offload_block_idx = sum(
+            (activation_offload and previous_idx >= self.config.first_k_dense_replace)
+            or (
+                dsa_topk_offload
+                and previous_idx in self._dsa_topk_last_consumers
+                and self._dsa_topk_source_layers[previous_idx] != previous_idx
+            )
+            for previous_idx in (int(idx) for idx in self.layers)
+            if previous_idx < layer_idx
         )
+        decoder_forward = cast(
+            Callable[
+                ...,
+                DenseDecoderLayerOutput
+                | DenseDecoderLayerMicroBatchOutput
+                | MoEDecoderLayerOutput
+                | MoEDecoderLayerMicroBatchOutput,
+            ],
+            decoder_layer,
+        )
+        with self._saved_tensors_offload_ctx(offload_block_idx, offload_tensors):
+            layer_results = decoder_forward(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                seq_ctx=seq_ctx,
+                dsa_topk_ids=dsa_topk_ids,
+            )
+        if layer_idx < self.config.first_k_dense_replace:
+            if is_micro_batch:
+                return cast(GLM52DenseDecoderLayerMicroBatchOutput, layer_results)
+            return cast(GLM52DenseDecoderLayerOutput, layer_results)
+        if is_micro_batch:
+            return cast(GLM52MoEDecoderLayerMicroBatchOutput, layer_results)
+        return cast(GLM52MoEDecoderLayerOutput, layer_results)
 
     def _model_hf_keys(self, key: str) -> list[str]:
         if self.config.tie_word_embeddings and "lm_head" in key:

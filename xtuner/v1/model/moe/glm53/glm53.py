@@ -11,8 +11,8 @@ a plain pre-norm residual, achieved simply by building it with ``mhc_cfg=None`` 
 ``xtuner/v1/model/moe/glm53/decoder_layer.py`` module docstring). Because every layer's
 ``indexer_types`` is ``"full"`` (12 independent indexers: 11 main-stack DSA layers + 1 MTP,
 confirmed against the real checkpoint), GLM-5.3-Flash needs none of GLM-5.2's cross-layer
-``dsa_topk_ids`` IndexShare machinery -- cross-layer mHC expand/collapse is expressed by
-``MHCStackHooks`` on the base ``MoE`` stack loop, and ``MTPLayer``/``MTPBlock`` are reused unmodified.
+``dsa_topk_ids`` IndexShare machinery -- the base ``MoE._call_decoder_layer`` /
+``MTPLayer``/``MTPBlock`` are reused unmodified.
 
 mHC makes the *residual stream itself* four-way: ``embed_tokens`` output is expanded once to
 ``[B, S, hc_mult, hidden_size]`` before the first layer, each layer's ``hc_pre``/``hc_post``
@@ -24,17 +24,15 @@ via a peer review of this exact expand/collapse boundary).
 
 import re
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import torch
 import torch.nn as nn
 from pydantic import Field, computed_field
 from typing_extensions import Self, override
 
-from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.base import DEFAULT_FLOAT8_CFG, TorchCompileOption
 from xtuner.v1.model.moe.moe import BalancingLossConfig, MoE, MoEConfig
-from xtuner.v1.model.moe.stack_hooks import StackHooks
 from xtuner.v1.module.decoder_layer.mhc import MHCConfig
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig
 from xtuner.v1.module.mtp import MTPConfig
@@ -90,24 +88,6 @@ GLM53_MOE_EP_COMPILE_CFG.pop("xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDe
 GLM53_MOE_EP_COMPILE_CFG.pop("xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._post_moe_forward")
 
 
-class MHCStackHooks(StackHooks[None, None]):
-    """Expand residual into ``hc_mult`` streams in ``before_stack`` and collapse in ``after_stack``."""
-
-    def __init__(self, hc_mult: int) -> None:
-        self.hc_mult = hc_mult
-
-    def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext) -> tuple[torch.Tensor, None, None]:
-        expanded = (
-            hidden_states.unsqueeze(-2)
-            .expand(*hidden_states.shape[:-1], self.hc_mult, hidden_states.shape[-1])
-            .contiguous()
-        )
-        return expanded, None, None
-
-    def after_stack(self, hidden_states: torch.Tensor, static_meta: None, carry: None) -> torch.Tensor:
-        return hidden_states.mean(dim=-2)
-
-
 class Glm53TextMoE(MoE):
     # mHC's extra required `mhc_cfg` keyword makes these constructors intentionally incompatible
     # with the base MoE.build_layers()/build_mtp_block() generic calling convention -- both are
@@ -129,9 +109,29 @@ class Glm53TextMoE(MoE):
             return GLM53_MOE_EP_COMPILE_CFG
         return GLM53_MOE_NON_EP_COMPILE_CFG
 
+    def _expand_hc(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hc_mult = self.config.mhc.hc_mult
+        return (
+            hidden_states.unsqueeze(-2)
+            .expand(*hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1])
+            .contiguous()
+        )
+
+    @staticmethod
+    def _collapse_hc(hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states.mean(dim=-2)
+
     @override
-    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
-        return MHCStackHooks(hc_mult=self.config.mhc.hc_mult)
+    def _decoder_stack(self, *, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        hidden_states = self._expand_hc(hidden_states)
+        hidden_states = super()._decoder_stack(hidden_states=hidden_states, **kwargs)
+        return self._collapse_hc(hidden_states)
+
+    @override
+    def _micro_batch_decoder_stack(self, *, hidden_states_list: list[torch.Tensor], **kwargs) -> list[torch.Tensor]:
+        hidden_states_list = [self._expand_hc(h) for h in hidden_states_list]
+        hidden_states_list = super()._micro_batch_decoder_stack(hidden_states_list=hidden_states_list, **kwargs)
+        return [self._collapse_hc(h) for h in hidden_states_list]
 
     @override
     def build_layers(self, config: "Glm53TextMoEConfig") -> nn.ModuleDict:  # type: ignore[override]

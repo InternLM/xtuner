@@ -33,3 +33,15 @@
 - **`MHA` `with_sink=True` + SP 未切片 Bug**（`module/attention/mha.py:397-402`）：Ulysses all-to-all 已按 `scatter_dim=1` 切分 Q heads，但 `kwargs["s_aux"] = sinks` 未按 `sp_rank` 切片 `self.sinks`（应切 `[sp_rank * local_q : (sp_rank + 1) * local_q]`）；涉及 sink 注意力模型开 SP 必须修复并补 SP=2 vs SP=1 回归。
 - **`MTPBlock` 双字段共存冗余通信**（`module/mtp/mtp_block.py:299-339`、`module/mtp/utils.py:146-166`）：`MTPBlock` 已优先消费 `inputs_embeds`，但若 `input_ids` 与 `inputs_embeds` 同时存在且 `use_local_future_embeddings=False`，`roll_sequence_context` 会对两者都执行 `all_gather + roll`，修改时应跳过无用的 `raw_input_ids` 通信。
 - **`LMHead` 与 Loss 解耦**（`module/head/lm_head.py:32-52`）：传入 `loss_ctx` 时 `LMHead` 不执行 `F.linear`，直接下发 `(hidden_states, w, b)` 给各 Loss 类；任何头端 logits 后处理不得只写在 `LMHead.forward` 的 `loss_ctx is None` 分支，否则训推不一致。
+
+## 5. `MoEFFN` 线性前向与 Domino 编排（Stage 1 PR 1.2）
+
+- **线性 PyTorch `forward`，严禁回调反转**：`MoEFFN` 作为普通 `nn.Module` 挂在 `layer.mlp`；单批在层 `forward` 内直接调 `self.mlp(ffn_in, seq_ctx, ...)`（`MoEFFN.forward` 返回 `(out, router_results)`，`return_split=True` 时 `out=(routed, shared)`），**严禁恢复 `MoEFFN.execute`/`pre_fn`/`post_fn`/`PreMoEOutput`/`run_domino`**——否则 `mlp` 的 forward hook / Profiler / FSDP 子模块钩子会把 `self_attn` 卷入作用域。`reuse_during_recompute` 留在 `fullgraph=True` 外并传稳定 callable。
+- **`_run_tickets` 显存与重叠双分支（`-238 MiB` 护栏，`8e736ce23`）**：
+  - 同步 `async_op=False`（单批 `forward` 调 `_run_tickets(..., async_op=False)`）：每票先 `combine(async_op=False)` → `combine_postprocess(async_op=False)` → **`del combined`** → `shared_experts_forward(shared_input or ffn_input)`；**绝不让 `combined` 活过 `shared_experts_forward`**。
+  - 异步 `async_op=True`（`forward_domino`）：保留 Loop C 一次性发射全部 `combine(async_op=True)` 并与全部 `shared_experts_forward` 重叠，再进 Loop D 逐票 `combine_postprocess(async_op=True)`。
+  - 输出合并仅在 `self.hidden_factor != 1.0` 时乘 `hidden_factor`（`==1.0` 零额外分配且逐位一致）；`route`/`pre_dispatch`/`forward` 允许 `seq_ctx=None`（跳过 `rollout_routed_experts` 回放，直调 `gate(x, None, **router_kwargs)`，供无 `SequenceContext` 的草稿阶段调用）。
+- **层级 Domino 与显式交接类型**（均在 `module/decoder_layer/moe_ffn.py` 并从 `decoder_layer/__init__.py` 导出，零 `xtuner.v1.model` 依赖）：
+  - `forward_domino_moe_layer(mlp, hidden_states_list, *, seq_ctx_list, position_embeddings_list, before_mlp, after_mlp, layer_ctx_list=None, return_split=False)` 统一编排：Loop A 交错 `before_mlp` 与 `mlp.pre_dispatch(..., async_op=True)`，再 `mlp.forward_domino` → `after_mlp`；函数内**直接读 `PreMLPStep` 字段，0 处 `getattr`**。
+  - 无 ETP 的 `NaiveDispatcher`（`isinstance(mlp.dispatcher, NaiveDispatcher) and mlp.dispatcher._expert_tp is None`）不支持 `async_op=True`，由 `forward_domino_moe_layer` 统一走逐微批同步 `mlp(...)` 回退；**不得用 `try/except NotImplementedError` 吞掉 `TorchAll2AllDispatcher` RWA 的 `async_op=True` fail-fast**。
+  - `LayerForwardOutput` 与 `DispatchTicket` 必须是 **`NamedTuple`**（原生 PyTree 暴露张量叶子且非 dataclass，可安全跨重入 AC 与 FSDP2）；`PreMLPStep[StateT]` 必须是纯 **`__slots__`**（非 `@dataclass`）并在 `__init__` 显式声明关键字参数，拼错参数名（如 `route_kwargs=`）构造期直接 `TypeError`。

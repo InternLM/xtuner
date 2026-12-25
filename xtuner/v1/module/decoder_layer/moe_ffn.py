@@ -3,14 +3,14 @@
 
 ``MoEFFN`` is a true ``nn.Module`` mounted at ``layer.mlp`` (symmetric with dense ``mlp``) owning
 ``gate``, ``experts`` (``MoEBlock``), ``shared_experts``, ``shared_expert_gate`` and ``dispatcher``.
-Its single ``execute`` entry point handles both single ``Tensor`` input and ``list[Tensor]`` Domino
-micro-batches without subclassing ``MoEDecoderLayer``.
+Single-batch forward calls standard ``self.mlp(ffn_input, seq_ctx)`` inline in the decoder layer;
+micro-batch Domino delegates to ``forward_domino_moe_layer`` without callback inversion.
 
 Import boundary: lives in ``xtuner/v1/module/`` and never imports ``xtuner/v1/model/``.
 """
 
-from collections.abc import Callable
-from typing import Any, Generic, Literal, TypeVar, cast, overload
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast, overload
 
 import torch
 import torch.nn as nn
@@ -28,12 +28,52 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     _prepare_rollout_routed_experts_for_router,
 )
 from xtuner.v1.module.dispatcher import build_dispatcher
+from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.router import GreedyRouterConfig, NoAuxRouterConfig, RouterResults
 
 
-CarryT = TypeVar("CarryT")
-OutT = TypeVar("OutT")
+StateT = TypeVar("StateT")
+
+
+class LayerForwardOutput(NamedTuple):
+    """Explicit PyTree-native decoder-layer output (zero dict key guessing or collision)."""
+
+    hidden_states: torch.Tensor
+    router_results: RouterResults | None = None
+    layer_extra: Any = None
+
+
+class PreMLPStep(Generic[StateT]):
+    """Explicit typed handoff between ``_before_mlp``, ``MoEFFN``, and ``_after_mlp`` (zero ``getattr`` reflection)."""
+
+    __slots__ = ("ffn_input", "state", "shared_input", "route_step_idx", "router_kwargs")
+
+    def __init__(
+        self,
+        ffn_input: torch.Tensor,
+        state: StateT,
+        *,
+        shared_input: torch.Tensor | None = None,
+        route_step_idx: int | None = None,
+        router_kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.ffn_input = ffn_input
+        self.state = state
+        # 预留给 Latent MoE 等 routed/shared 输入不同的模型在 Domino Loop 3 异步重叠；None 时默认复用 ffn_input
+        self.shared_input = shared_input
+        # 预留 route_step_idx：服务未来 Looped 层按执行步做 RL 路由回放；None 时默认沿用物理 layer_idx
+        self.route_step_idx = route_step_idx
+        self.router_kwargs: Mapping[str, Any] = router_kwargs if router_kwargs is not None else {}
+
+
+class DispatchTicket(NamedTuple):
+    """Per-micro-batch pre-dispatch handle preserving Autograd ``sequence_nr_`` interleaving in Domino."""
+
+    ffn_input: torch.Tensor
+    router_results: RouterResults
+    pre_dispatched: Any
+    shared_input: torch.Tensor | None = None  # None -> 默认复用 ffn_input
 
 
 class MoEMeshContext:
@@ -126,25 +166,6 @@ class MoEFFNConfig(BaseModel):
             gate_override=gate_override,
             layer_fqn=layer_fqn,
         )
-
-
-class PreMoEOutput(Generic[CarryT]):
-    """Typed handoff from ``pre_fn`` into ``MoEFFN.execute`` (plain ``__slots__``, never ``@dataclass``)."""
-
-    __slots__ = ("ffn_input", "router_results", "carry", "shared_input")
-
-    def __init__(
-        self,
-        ffn_input: torch.Tensor,
-        router_results: RouterResults,
-        carry: CarryT,
-        shared_input: torch.Tensor | None = None,
-    ) -> None:
-        self.ffn_input = ffn_input
-        self.router_results = router_results
-        self.carry = carry
-        # 预留给 Latent MoE 等 routed/shared 输入不同的模型在 Domino Loop 3 异步重叠；None 时默认复用 ffn_input
-        self.shared_input = shared_input
 
 
 class MoEFFN(nn.Module):
@@ -246,26 +267,31 @@ class MoEFFN(nn.Module):
     def route(
         self,
         x: torch.Tensor,
-        seq_ctx: SequenceContext,
+        seq_ctx: SequenceContext | None = None,
         *,
         route_step_idx: int | None = None,
         **router_kwargs: Any,
     ) -> RouterResults:
-        """Compute router results for ``x``, replaying rollout routes when available.
+        """Compute router results for ``x``, replaying rollout routes when ``seq_ctx`` provides them.
 
         Args:
             x (torch.Tensor): Normalized MoE input hidden states.
-            seq_ctx (SequenceContext): Sequence context carrying optional ``rollout_routed_experts``.
+            seq_ctx (SequenceContext | None): Sequence context carrying optional ``rollout_routed_experts``;
+                ``None`` skips rollout replay (e.g. draft-model stages without a SequenceContext).
             route_step_idx (int | None): Optional execution step for route replay lookup.
             **router_kwargs (Any): Extra keyword arguments forwarded to a custom gate.
 
         Returns:
-            RouterResults: Router logits, selected top-k ids and weights.
+            RouterResults: Router logits, full-expert probabilities, selected top-k ids and weights.
         """
         # 预留 route_step_idx：服务未来 Looped 层按执行步做 RL 路由回放；None 时默认沿用物理 layer_idx
         step = self.layer_idx if route_step_idx is None else route_step_idx
         rollout_routed_experts: torch.Tensor | None = None
-        if seq_ctx.rollout_routed_experts is not None and step < seq_ctx.rollout_routed_experts.shape[1]:
+        if (
+            seq_ctx is not None
+            and seq_ctx.rollout_routed_experts is not None
+            and step < seq_ctx.rollout_routed_experts.shape[1]
+        ):
             rollout_routed_experts = seq_ctx.rollout_routed_experts[:, step, :]
             rollout_routed_experts = _prepare_rollout_routed_experts_for_router(
                 rollout_routed_experts,
@@ -288,6 +314,11 @@ class MoEFFN(nn.Module):
             return hidden_states_list, [None] * len(hidden_states_list)
         return prepare_fn(hidden_states_list)
 
+    def prepare_single_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, Any]:
+        """Run ``prepare_layer_inputs`` for one sequence and unwrap the single input and layer state."""
+        inputs, states = self.prepare_layer_inputs([hidden_states])
+        return inputs[0], states[0]
+
     def shared_experts_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Run the shared-experts branch (with optional sigmoid gate), or return ``None``."""
         if self.shared_experts is None:
@@ -298,138 +329,55 @@ class MoEFFN(nn.Module):
             shared_experts_out = torch.sigmoid(self.shared_expert_gate(hidden_states)) * shared_experts_out
         return shared_experts_out
 
-    def forward(
+    def pre_dispatch(
         self,
         ffn_input: torch.Tensor,
-        router_results: RouterResults,
+        seq_ctx: SequenceContext | None = None,
         *,
         shared_input: torch.Tensor | None = None,
         layer_state: Any = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Single-batch routed + shared execution.
-
-        Args:
-            ffn_input (torch.Tensor): MoE input hidden states of shape ``[..., hidden_size]``.
-            router_results (RouterResults): Router output for ``ffn_input``.
-            shared_input (torch.Tensor | None): Input to shared experts; defaults to ``ffn_input``.
-            layer_state (Any): Reserved layer state from ``prepare_layer_inputs``.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor | None]: ``(routed_out, shared_out)``.
-        """
-        origin_shape = ffn_input.shape
+        route_step_idx: int | None = None,
+        async_op: bool = True,
+        **router_kwargs: Any,
+    ) -> DispatchTicket:
+        """Route and run ``dispatch_preprocess`` for one micro-batch (interleaved with attention in Loop A)."""
+        router_results = self.route(ffn_input, seq_ctx, route_step_idx=route_step_idx, **router_kwargs)
         pre_dispatched = self.dispatcher.dispatch_preprocess(
-            hidden_states=ffn_input.reshape(-1, origin_shape[-1]),
+            hidden_states=ffn_input.reshape(-1, ffn_input.shape[-1]),
             topk_ids=router_results["topk_ids"],
             topk_weights=router_results["topk_weights"],
-            async_op=False,
+            async_op=async_op,
         )
-        dispatched = self.dispatcher.dispatch(
+        return DispatchTicket(
+            ffn_input=ffn_input,
+            router_results=router_results,
             pre_dispatched=pre_dispatched,
-            topk_weights=router_results["topk_weights"],
-            async_op=False,
-            decoding=False,
+            shared_input=shared_input,
         )
-        post_dispatched = self.dispatcher.dispatch_postprocess(
-            pre_dispatched=pre_dispatched,
-            dispatched=dispatched,
-            async_op=False,
-        )
-        if self.recv_tokens_hook is not None:
-            self.recv_tokens_hook(int(post_dispatched["hidden_states"].shape[0]))
-        if self.ep_mesh is not None:
-            torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
-            if post_dispatched["permuted_weights"] is not None:
-                torch._dynamo.mark_dynamic(post_dispatched["permuted_weights"], 0)
-        experts_out = self.experts(
-            post_dispatched["hidden_states"],
-            post_dispatched["tokens_per_expert"],
-            decoding=False,
-            permuted_weights=post_dispatched["permuted_weights"],
-        )
-        pre_combined = self.dispatcher.combine_preprocess(
-            hidden_states=experts_out,
-            pre_dispatched=pre_dispatched,
-            dispatched=dispatched,
-            post_dispatched=post_dispatched,
-            async_op=False,
-            decoding=False,
-        )
-        combined = self.dispatcher.combine(
-            pre_dispatched=pre_dispatched,
-            dispatched=dispatched,
-            post_dispatched=post_dispatched,
-            pre_combined=pre_combined,
-            async_op=False,
-            decoding=False,
-        )
-        post_combined = self.dispatcher.combine_postprocess(
-            pre_dispatched=pre_dispatched,
-            dispatched=dispatched,
-            post_dispatched=post_dispatched,
-            pre_combined=pre_combined,
-            combined=combined,
-            async_op=False,
-        )
-        # 同步 combine 无通信重叠收益，先 postprocess 释放 [N*topk, H] 预反置换缓冲再跑 shared_experts，避免反向峰值显存膨胀（对齐 MoEDecoderLayer）
-        del combined
-        routed_out = post_combined["hidden_states"].view(*origin_shape)
-        shared_out = self.shared_experts_forward(shared_input if shared_input is not None else ffn_input)
-        return routed_out, shared_out
 
-    def run_domino(
+    def _run_tickets(
         self,
-        hidden_states_list: list[torch.Tensor],
+        tickets: list[DispatchTicket],
         *,
-        pre_fn: Callable[[int, torch.Tensor], PreMoEOutput[CarryT]],
-        post_fn: Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor],
-    ) -> tuple[list[torch.Tensor], list[RouterResults], list[CarryT]]:
-        """Run the 4-loop Domino micro-batch overlap with typed ``CarryT``.
-
-        Args:
-            hidden_states_list (list[torch.Tensor]): Per-micro-batch hidden states.
-            pre_fn (Callable[[int, torch.Tensor], PreMoEOutput[CarryT]]): Per-micro-batch pre-MoE callback.
-            post_fn (Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor]): Post-MoE callback.
-
-        Returns:
-            tuple[list[torch.Tensor], list[RouterResults], list[CarryT]]: Outputs, router results, and carries.
-        """
-        n = len(hidden_states_list)
-        layer_inputs, _layer_states = self.prepare_layer_inputs(hidden_states_list)
-
-        # Loop A：attention + gate + pre-dispatch（由各层 pre_fn 完成 attention，dispatch_preprocess 入通信流）
-        pre_outs: list[PreMoEOutput[CarryT]] = []
-        pre_disps: list[Any] = []
-        for i in range(n):
-            pre_out = pre_fn(i, layer_inputs[i])
-            ffn_in = pre_out.ffn_input
-            pre_disps.append(
-                self.dispatcher.dispatch_preprocess(
-                    hidden_states=ffn_in.reshape(-1, ffn_in.shape[-1]),
-                    topk_ids=pre_out.router_results["topk_ids"],
-                    topk_weights=pre_out.router_results["topk_weights"],
-                    async_op=True,
-                )
-            )
-            pre_outs.append(pre_out)
-
-        # Loop B：dispatch + experts + pre-combine
+        async_op: bool,
+        return_split: bool = False,
+    ) -> list[Any]:
+        """Run Loop B (dispatch + experts + pre-combine) and Loop C/D combine + shared experts for ``tickets``."""
+        pre_disps = [t.pre_dispatched for t in tickets]
         disp_list: list[Any] = []
         post_list: list[Any] = []
         pre_comb_list: list[Any] = []
-        for i in range(n):
-            router_results = pre_outs[i].router_results
-            pre_disp = pre_disps[i]
+        for t, pre_disp in zip(tickets, pre_disps, strict=True):
             disp = self.dispatcher.dispatch(
                 pre_dispatched=pre_disp,
-                topk_weights=router_results["topk_weights"],
-                async_op=True,
+                topk_weights=t.router_results["topk_weights"],
+                async_op=async_op,
                 decoding=False,
             )
             post = self.dispatcher.dispatch_postprocess(
                 pre_dispatched=pre_disp,
                 dispatched=disp,
-                async_op=True,
+                async_op=async_op,
             )
             if self.recv_tokens_hook is not None:
                 self.recv_tokens_hook(int(post["hidden_states"].shape[0]))
@@ -448,12 +396,44 @@ class MoEFFN(nn.Module):
                 pre_dispatched=pre_disp,
                 dispatched=disp,
                 post_dispatched=post,
-                async_op=True,
+                async_op=async_op,
                 decoding=False,
             )
             disp_list.append(disp)
             post_list.append(post)
             pre_comb_list.append(pre_comb)
+
+        results: list[Any] = []
+        if not async_op:
+            for i, t in enumerate(tickets):
+                combined = self.dispatcher.combine(
+                    pre_dispatched=pre_disps[i],
+                    dispatched=disp_list[i],
+                    post_dispatched=post_list[i],
+                    pre_combined=pre_comb_list[i],
+                    async_op=False,
+                    decoding=False,
+                )
+                post_combined = self.dispatcher.combine_postprocess(
+                    pre_dispatched=pre_disps[i],
+                    dispatched=disp_list[i],
+                    post_dispatched=post_list[i],
+                    pre_combined=pre_comb_list[i],
+                    combined=combined,
+                    async_op=False,
+                )
+                # 同步 combine 无通信重叠收益，先 postprocess 释放 [N*topk, H] 预反置换缓冲再跑 shared_experts，避免反向峰值显存膨胀
+                del combined
+                routed = post_combined["hidden_states"].view(*t.ffn_input.shape)
+                shared = self.shared_experts_forward(t.shared_input if t.shared_input is not None else t.ffn_input)
+                if return_split:
+                    results.append((routed, shared))
+                else:
+                    out = routed if shared is None else routed + shared
+                    if self.hidden_factor != 1.0:
+                        out = out * self.hidden_factor
+                    results.append(out)
+            return results
 
         # Loop C：异步发射全部 combine，在通信流上重叠全部 shared_experts（输入取 shared_input 或 ffn_input）
         combs = [
@@ -465,16 +445,13 @@ class MoEFFN(nn.Module):
                 async_op=True,
                 decoding=False,
             )
-            for i in range(n)
+            for i in range(len(tickets))
         ]
         shareds = [
-            self.shared_experts_forward(p.shared_input if p.shared_input is not None else p.ffn_input)
-            for p in pre_outs
+            self.shared_experts_forward(t.shared_input if t.shared_input is not None else t.ffn_input) for t in tickets
         ]
-
-        # Loop D：等待 combine 完成并执行 post_fn（residual / HC 写回）
-        outputs: list[torch.Tensor] = []
-        for i in range(n):
+        # Loop D：等待 combine 完成并做 combine_postprocess
+        for i, t in enumerate(tickets):
             post_comb = self.dispatcher.combine_postprocess(
                 pre_dispatched=pre_disps[i],
                 dispatched=disp_list[i],
@@ -483,64 +460,146 @@ class MoEFFN(nn.Module):
                 combined=combs[i],
                 async_op=True,
             )
-            routed = post_comb["hidden_states"].view(*pre_outs[i].ffn_input.shape)
-            outputs.append(post_fn(i, routed, shareds[i], pre_outs[i].carry))
-        return outputs, [p.router_results for p in pre_outs], [p.carry for p in pre_outs]
+            routed = post_comb["hidden_states"].view(*t.ffn_input.shape)
+            shared = shareds[i]
+            if return_split:
+                results.append((routed, shared))
+            else:
+                out = routed if shared is None else routed + shared
+                if self.hidden_factor != 1.0:
+                    out = out * self.hidden_factor
+                results.append(out)
+        return results
 
     @overload
-    def execute(
+    def forward(
         self,
-        hidden_states: torch.Tensor,
+        ffn_input: torch.Tensor,
+        seq_ctx: SequenceContext | None = None,
         *,
-        pre_fn: Callable[[int, torch.Tensor], PreMoEOutput[CarryT]],
-        post_fn: Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor],
-        pack_fn: Callable[[torch.Tensor, RouterResults, CarryT], OutT],
-    ) -> OutT: ...
+        shared_input: torch.Tensor | None = None,
+        layer_state: Any = None,
+        route_step_idx: int | None = None,
+        return_split: Literal[False] = False,
+        **router_kwargs: Any,
+    ) -> tuple[torch.Tensor, RouterResults]: ...
 
     @overload
-    def execute(
+    def forward(
         self,
-        hidden_states: list[torch.Tensor],
+        ffn_input: torch.Tensor,
+        seq_ctx: SequenceContext | None = None,
         *,
-        pre_fn: Callable[[int, torch.Tensor], PreMoEOutput[CarryT]],
-        post_fn: Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor],
-        pack_fn: Callable[[torch.Tensor, RouterResults, CarryT], OutT],
-    ) -> list[OutT]: ...
+        shared_input: torch.Tensor | None = None,
+        layer_state: Any = None,
+        route_step_idx: int | None = None,
+        return_split: Literal[True],
+        **router_kwargs: Any,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor | None], RouterResults]: ...
 
-    def execute(
+    @overload
+    def forward(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
+        ffn_input: torch.Tensor,
+        seq_ctx: SequenceContext | None = None,
         *,
-        pre_fn: Callable[[int, torch.Tensor], PreMoEOutput[CarryT]],
-        post_fn: Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor],
-        pack_fn: Callable[[torch.Tensor, RouterResults, CarryT], Any],
-    ) -> Any:
-        """Unified single-batch and Domino micro-batch entry point.
+        shared_input: torch.Tensor | None = None,
+        layer_state: Any = None,
+        route_step_idx: int | None = None,
+        return_split: bool,
+        **router_kwargs: Any,
+    ) -> tuple[Any, RouterResults]: ...
 
-        Kept outside ``fullgraph=True`` compilation so callers may safely wrap frozen router
-        outputs with ``reuse_during_recompute`` (which carries ``@torch.compiler.disable``) using a
-        stable callable inside ``pre_fn``.
+    def forward(
+        self,
+        ffn_input: torch.Tensor,
+        seq_ctx: SequenceContext | None = None,
+        *,
+        shared_input: torch.Tensor | None = None,
+        layer_state: Any = None,
+        route_step_idx: int | None = None,
+        return_split: bool = False,
+        **router_kwargs: Any,
+    ) -> tuple[Any, RouterResults]:
+        """Standard PyTorch single-batch ``forward`` (called directly as ``self.mlp(ffn_in, seq_ctx)``).
 
-        Args:
-            hidden_states (torch.Tensor | list[torch.Tensor]): Single tensor or micro-batch list.
-            pre_fn (Callable[[int, torch.Tensor], PreMoEOutput[CarryT]]): Pre-MoE callback per micro-batch.
-            post_fn (Callable[[int, torch.Tensor, torch.Tensor | None, CarryT], torch.Tensor]): Post-MoE callback.
-            pack_fn (Callable[[torch.Tensor, RouterResults, CarryT], Any]): Output packer per micro-batch.
-
-        Returns:
-            Any: ``pack_fn`` result for a single tensor, or list of results for micro-batches.
+        ``reuse_during_recompute`` stays outside ``fullgraph=True`` regions with a stable callable.
         """
-        if not isinstance(hidden_states, list):
-            inputs, states = self.prepare_layer_inputs([hidden_states])
-            pre = pre_fn(0, inputs[0])
-            routed, shared = self.forward(
-                pre.ffn_input,
-                pre.router_results,
-                shared_input=pre.shared_input,
-                layer_state=states[0],
-            )
-            out = post_fn(0, routed, shared, pre.carry)
-            return pack_fn(out, pre.router_results, pre.carry)
+        ticket = self.pre_dispatch(
+            ffn_input,
+            seq_ctx,
+            shared_input=shared_input,
+            layer_state=layer_state,
+            route_step_idx=route_step_idx,
+            async_op=False,
+            **router_kwargs,
+        )
+        out = self._run_tickets([ticket], async_op=False, return_split=return_split)[0]
+        return out, ticket.router_results
 
-        outs, routers, carries = self.run_domino(hidden_states, pre_fn=pre_fn, post_fn=post_fn)
-        return [pack_fn(h, rt, c) for h, rt, c in zip(outs, routers, carries, strict=True)]
+    def forward_domino(self, tickets: list[DispatchTicket], *, return_split: bool = False) -> list[Any]:
+        """Run async Domino overlap over pre-dispatched tickets (Loops B, C, D)."""
+        return self._run_tickets(tickets, async_op=True, return_split=return_split)
+
+
+def forward_domino_moe_layer(
+    mlp: MoEFFN,
+    hidden_states_list: list[torch.Tensor],
+    *,
+    seq_ctx_list: list[SequenceContext],
+    position_embeddings_list: Sequence[Any],
+    before_mlp: Callable[..., PreMLPStep[StateT]],
+    after_mlp: Callable[[Any, RouterResults, PreMLPStep[StateT]], LayerForwardOutput],
+    layer_ctx_list: Sequence[Any] | None = None,
+    return_split: bool = False,
+) -> list[LayerForwardOutput]:
+    """Layer-level Domino orchestrator (single-batch forward stays inline in each DecoderLayer).
+
+    When ``NaiveDispatcher`` runs without ETP (``_expert_tp is None``), ``async_op=True`` is unsupported,
+    so each micro-batch falls back to synchronous ``mlp(...)``. Other dispatchers (e.g. ``TorchAll2All``
+    with ``router_weight_in_activation=True``) keep their explicit ``async_op=True`` fail-fast contract.
+    """
+    hs_list, l_states = mlp.prepare_layer_inputs(hidden_states_list)
+    ctxs = layer_ctx_list if layer_ctx_list is not None else [None] * len(hs_list)
+    if isinstance(mlp.dispatcher, NaiveDispatcher) and mlp.dispatcher._expert_tp is None:
+        fallback_outs: list[LayerForwardOutput] = []
+        for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
+            hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
+        ):
+            step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
+            out_i, rr_i = mlp(
+                step_i.ffn_input,
+                s_ctx_i,
+                shared_input=step_i.shared_input,
+                layer_state=ls_i,
+                route_step_idx=step_i.route_step_idx,
+                return_split=return_split,
+                **step_i.router_kwargs,
+            )
+            fallback_outs.append(after_mlp(out_i, rr_i, step_i))
+        return fallback_outs
+
+    # Loop A：逐微批交错执行 before_mlp 与 pre_dispatch(async_op=True)，保持反向 Autograd sequence_nr_ 交错重叠
+    steps: list[PreMLPStep[StateT]] = []
+    tickets: list[DispatchTicket] = []
+    for h_i, ls_i, s_ctx_i, pos_i, l_ctx_i in zip(
+        hs_list, l_states, seq_ctx_list, position_embeddings_list, ctxs, strict=True
+    ):
+        step_i = before_mlp(h_i, seq_ctx=s_ctx_i, pos_emb=pos_i, layer_ctx=l_ctx_i)
+        tickets.append(
+            mlp.pre_dispatch(
+                step_i.ffn_input,
+                s_ctx_i,
+                shared_input=step_i.shared_input,
+                layer_state=ls_i,
+                route_step_idx=step_i.route_step_idx,
+                async_op=True,
+                **step_i.router_kwargs,
+            )
+        )
+        steps.append(step_i)
+    mlp_outs = mlp.forward_domino(tickets, return_split=return_split)
+    return [
+        after_mlp(out_i, t_i.router_results, step_i)
+        for out_i, t_i, step_i in zip(mlp_outs, tickets, steps, strict=True)
+    ]
