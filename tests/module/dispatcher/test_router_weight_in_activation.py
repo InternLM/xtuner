@@ -32,7 +32,13 @@ from torch.distributed.tensor import DTensor
 from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig, PreMoEOutput
+from xtuner.v1.module.decoder_layer.moe_ffn import (
+    LayerForwardOutput,
+    MoEFFN,
+    MoEFFNConfig,
+    PreMLPStep,
+    forward_domino_moe_layer,
+)
 from xtuner.v1.module.dispatcher import (
     PostDispatchResult,
     build_dispatcher,
@@ -106,24 +112,31 @@ def _make_ffn_for_naive(rwa: bool) -> MoEFFN:
 
 def _execute_moeffn_once(
     m: MoEFFN, x: torch.Tensor | list[torch.Tensor], seq_ctx: SequenceContext | list[SequenceContext]
-):
-    ctx_list = seq_ctx if isinstance(seq_ctx, list) else [seq_ctx]
+) -> tuple[Any, Any]:
+    if not isinstance(x, list):
+        assert isinstance(seq_ctx, SequenceContext)
+        h0, l_state = m.prepare_single_input(x)
+        normed = torch.nn.functional.rms_norm(h0, (h0.shape[-1],))
+        out, rr = m(normed, seq_ctx, layer_state=l_state)
+        return h0 + out, rr["logits"]
 
-    def pre_fn(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
-        normed = torch.nn.functional.rms_norm(h, (h.shape[-1],))
-        rr = m.route(normed, ctx_list[i])
-        return PreMoEOutput(ffn_input=normed, router_results=rr, carry=h)
+    assert isinstance(seq_ctx, list)
 
-    def post_fn(i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor) -> torch.Tensor:
-        comb = routed + shared if shared is not None else routed
-        return carry + comb
+    def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, **_kwargs: Any) -> PreMLPStep[torch.Tensor]:
+        return PreMLPStep(torch.nn.functional.rms_norm(h, (h.shape[-1],)), h)
 
-    return m.execute(
+    def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
+        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
+
+    outs = forward_domino_moe_layer(
+        m,
         x,
-        pre_fn=pre_fn,
-        post_fn=post_fn,
-        pack_fn=lambda h, rr, c: (h, rr["logits"]),
+        seq_ctx_list=seq_ctx,
+        position_embeddings_list=[None] * len(x),
+        before_mlp=before_mlp,
+        after_mlp=after_mlp,
     )
+    return [o.hidden_states for o in outs], [o.router_results["logits"] for o in outs if o.router_results is not None]
 
 
 class TestNaiveCPUAndGPUActivationWeights:

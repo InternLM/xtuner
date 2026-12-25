@@ -12,7 +12,7 @@
 
 - **严禁 `@dataclass`，也不可改为无 `__dict__` 的 `__slots__`**：
   - 加 `@dataclass` 会触发 PyTorch 2.8+ FSDP2 `_apply_to_tensors` 在每个 FSDP 边界调用 `dataclasses.replace`（`data_proto/sequence_context.py:12-16`）；
-  - `train/sp_batch_broadcast.py:70,88` 直接读写 `vars(value)` 与 `ctx.__dict__.update(...)`，若改为纯 `__slots__` 会在 SP 启动第一步报 `TypeError`。
+  - `train/sp_batch_broadcast.py` 发送侧读 `vars(value)` 提取字段，接收侧统一调 `SequenceContext.from_broadcast_dict(...)` 恢复（内部封装 `__new__` 与 `__dict__.update` 并重置本地 `sequence_parallel_mesh`/`device`）；**严禁在 `sp_batch_broadcast.py` 或外部裸调 `SequenceContext.__new__`**，若改为纯 `__slots__` 会在 SP 启动第一步报 `TypeError`。
 - **SP 广播白名单**（`train/sp_batch_broadcast.py:59-78`）：`extract()` 仅识别 `Tensor / SequenceContext / dict / list / tuple / 基础标量`，往 `SequenceContext` 新增自定义类字段（如未来的 `ContextExtra`）必须同步扩展 `sp_batch_broadcast.py` 递归提取内含 Tensor 走直接广播（绝不把 Tensor 塞进 pickle 元数据）。
 - **多模态大张量刻意留 CPU**（`data_proto/sequence_context.py:678-710`）：`SequenceContext.to(device)` 故意跳过 `pixel_values` 与 `pixel_values_videos`，由视觉 SP 切分后再按需 H2D；切勿放回 `.to()`，否则 VLM+SP 单步暴涨 4–5 GB 显存。
 - **单源元数据与尾部 padding**：`.to()` / `.copy()` / `.split()` / `.data` 须同步保留 `_shard_start`、`_shard_size`、`cu_seq_lens_q_cpu`（NPU 留 CPU）；SP 下 `num_padding` 只落在全局序列尾部的 rank，前部 rank 为 0，不可直接沿用全局值误掩有效 token。
@@ -30,6 +30,17 @@
 - **`block_idx` 严禁传物理 `layer_idx`**（`utils/activation_offload.py:35-61`）：`GetCnt` 在 `block_idx` 回退时直接重置状态，且 `get_prefetch_keys` 写死 `block_idx - 1`（跳号必坏预取）；调用 `_saved_tensors_offload_ctx` 必须维护稠密 0-based 单调递增序号（仅 `offload_tensors` 非空时 `+1`）。
 - **跨层张量末消费者才允许 offload**（`utils/activation_offload.py:100-108`）：`wait_d2h_finished` 会在下一窗口原地执行 `tensor.storage().resize_(0)`；跨层复用的激活/Carry 张量（如 DSA `topk_ids`、CSA² `compressed_kv`）只允许在最后一个消费者层加入 `offload_tensors`（或先 `clone()`），否则下游读取会被原地清零。
 - **重入式 AC 与 `reuse_during_recompute`**（`model/utils/checkpointing.py:51-72`）：跨层非张量元数据不得混入 AC PyTree 张量叶子；`reuse_during_recompute` 带 `@torch.compiler.disable(recursive=False)`，**禁止放进 `fullgraph=True` 函数内部**，且必须传稳定 callable（禁止临时 `lambda`）。
+- **公开 checkpoint 解包助手**（`model/utils/checkpointing.py` 与 `model/utils/__init__.py` 导出）：新触及代码解包官方 `CheckpointWrapper` 统一用 `unwrap_checkpoint(module)`，清理模块/参数 FQN 统一用 `clean_checkpoint_fqn(fqn)`；不再手写 `getattr(m, "_checkpoint_wrapped_module", m)` 或内联 `.replace("_checkpoint_wrapped_module.", "")`（未触及的存量 `train_engine.py`/`base.py` 等留 Stage 2 收编）。
+
+## 4.1 Stage 1 `StackHooks` 跨层契约与存量模型零改动边界
+
+- **单一 `layer_ctx` 入参 + `LayerForwardOutput` 返回**：跨层状态经 `StackHooks.build_layer_ctx(layer_idx, static_meta, carry) -> Any`（默认 `None`）传入，替代旧 `layer_kwargs` 散装字典；`after_layer(layer_idx, hidden_states, layer_out: LayerForwardOutput, ...)` 接收 `LayerForwardOutput`（定义在 `module/decoder_layer/moe_ffn.py`，`NamedTuple` 原生 PyTree，`layer_extra` 放注意力扩展产物）。
+- **Stage 1 过渡适配与 6 参 `_call_decoder_layer` 护栏**（`model/moe/moe.py`）：
+  - 存量模型若覆写 `_call_decoder_layer`（如未改动的 `Glm52MoE`），`_decoder_stack`/`_micro_batch_decoder_stack` 检测 `type(self)._call_decoder_layer is not MoE._call_decoder_layer` 后**只传原 6 个参数**并原样透传原始 `previous_layer_results` 字典；`MoE._call_decoder_layer` 本身保持原 6 参签名。
+  - 默认路径在 `_saved_tensors_offload_ctx(offload_block_idx, offload_tensors)` 内直接调 `decoder_layer(...)`，**仅当 `layer_ctx is not None`（微批为 `any(c is not None for c in l_ctx_list)`）才传 `layer_ctx=`**，确保无该形参的存量层不抛 `TypeError`。
+  - `normalize_stage1_layer_output` / `normalize_stage1_micro_batch_outputs` 统一旧字典 / 列式字典与新 `LayerForwardOutput` / `list[LayerForwardOutput]`：路由结果**必须映射 `raw["router_weights"]`（全专家 `[N, E]` 概率）到 `router_results["router_weights"]`**，严禁误写 `topk_weights`；非 `_LEGACY_LAYER_KEYS` 键收进 `layer_extra`。Stage 2 PR 2.2 切换 `StandardDecoderLayer` 时删除该适配。
+- **8 个存量模型 Stage 1 零改动**：`glm52/glm52.py`、`glm53/glm53.py`、`qwen3vl_text.py` 保持与 `stack8/base-main` 0 字节差异（已删提前迁移，兼容测试在 `tests/model/moe/test_stack_hooks.py::TestLegacyModelsUntouchedCompatibility`），DeepStack/DSA/mHC 迁入 `StackHooks` 留 Stage 2 PR 2.2。
+- **严禁删除 `seq_ctx.inputs_embeds.clone()`**：`moe.py` 单批 `_forward` 与 MTP `mtp_seq_ctx` 构造中的 `.clone()` 用于防 `activation_offload` 原地 `storage().resize_(0)` 清空共享存储导致后续 `mtp_block` 重读崩溃，留 Stage 2 PR 2.1 统一 offload 生命周期后再评估。
 
 ## 5. Loss、AuxLoss 与权重同步
 

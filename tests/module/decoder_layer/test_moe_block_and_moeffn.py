@@ -5,19 +5,22 @@ TestMoEBlockSeams:
   - test_act_fn_custom_open_protocol: 开放 act_fn 自定义激活在门控与非门控块均生效
   - test_moe_block_default_state_dict_backward_compatible: 默认门控 MoEBlock 的 state_dict 键保持兼容
 TestMoEFFNSeams:
-  - test_pre_moe_output_plain_slots_not_dataclass: PreMoEOutput 为纯 __slots__ 非 dataclass 且含 shared_input
+  - test_pre_mlp_step_slots_and_fail_fast_misspelled_kwarg: PreMLPStep 为纯 __slots__ 非 dataclass 且拼错关键字当场 TypeError
+  - test_layer_forward_output_and_dispatch_ticket_namedtuple_pytree: LayerForwardOutput 与 DispatchTicket 为 NamedTuple 原生 PyTree
   - test_moeffn_owns_expected_children_and_hf_state_keys: MoEFFN 拥有 gate/experts/shared_experts/dispatcher 且键含 mlp.
-  - test_route_step_idx_selects_rollout_step: route 的 route_step_idx 覆盖默认 layer_idx 做路由回放
+  - test_route_step_idx_selects_rollout_step: route 的 route_step_idx 覆盖默认 layer_idx 做路由回放且 seq_ctx=None 跳过回放
   - test_single_batch_combine_postprocess_before_shared_experts: 单批 forward 先完成 combine_postprocess 再执行 shared_experts 且输出梯度不变
-  - test_execute_single_calls_prepare_and_shared_input: execute 单批调用 prepare_layer_inputs 并按 shared_input 路由共享分支
-  - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外安全复用
+  - test_single_batch_forward_hook_scope_excludes_self_attn: 单批标准 mlp forward 的 hook 作用域只包 MoEFFN 不卷入 self_attn
+  - test_prepare_single_input_and_shared_input_routing: prepare_single_input、shared_input、return_split 与 hidden_factor 守卫行为正确
+  - test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast: 无 ETP Naive 走同步回退且不吞其他 dispatcher 的 async NotImplementedError
+  - test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile: reuse_during_recompute 在 AC 与 compile 边界外配合标准 mlp(normed, seq_ctx) 正常复用
 TestMoEFFNDominoDistributed:
-  - test_domino_shared_input_and_carry_pack: 2-GPU Domino 4 循环使用 shared_input 重叠并保持 carry/router_results 对齐
+  - test_domino_shared_input_and_carry_pack: 2-GPU Domino 经 forward_domino_moe_layer 使用 shared_input 重叠并保持 state/router_results 对齐
 """
 
 import dataclasses
 import unittest
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -31,10 +34,42 @@ from xtuner._testing import DeterministicDDPTestCase
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.model.utils import apply_activation_checkpointing, reuse_during_recompute
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEBlock
-from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig, PreMoEOutput
+from xtuner.v1.module.decoder_layer.moe_ffn import (
+    DispatchTicket,
+    LayerForwardOutput,
+    MoEFFN,
+    MoEFFNConfig,
+    PreMLPStep,
+    forward_domino_moe_layer,
+)
 from xtuner.v1.module.dispatcher.base import NaiveDispatcher
 from xtuner.v1.module.router import RouterResults
 from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+
+
+def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
+    outs = []
+    offset = 0
+    for i, count in enumerate(split_sizes.to(torch.long).tolist()):
+        if count > 0:
+            outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
+        offset += count
+    return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
+
+
+def _apply_cpu_moe_shims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径。"""
+    orig_histc = torch.histc
+
+    def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
+        if input.device.type == "cpu" and not input.is_floating_point():
+            return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
+        return orig_histc(input, bins=bins, min=min, max=max)
+
+    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
+    monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
+    monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
+    monkeypatch.setattr(torch, "histc", _histc_cpu)
 
 
 class TestMoEBlockSeams:
@@ -112,28 +147,55 @@ class TestMoEBlockSeams:
 
 
 class TestMoEFFNSeams:
-    """MoEFFN 结构、route、execute 与编译边界接缝测试。"""
+    """MoEFFN 结构、线性 forward/pre_dispatch/forward_domino 与编译边界接缝测试。"""
 
-    def test_pre_moe_output_plain_slots_not_dataclass(self):
-        # 验证 PreMoEOutput 不是 dataclass、无 __dict__、__slots__ 含 shared_input 且不作为 PyTree 节点展开
-        assert not dataclasses.is_dataclass(PreMoEOutput)
-        assert set(PreMoEOutput.__slots__) == {"ffn_input", "router_results", "carry", "shared_input"}
+    def test_pre_mlp_step_slots_and_fail_fast_misspelled_kwarg(self):
+        # 验证 PreMLPStep 不是 dataclass、无 __dict__、__slots__ 字段精确，拼错关键字 route_kwargs 当场抛 TypeError
+        assert not dataclasses.is_dataclass(PreMLPStep)
+        assert set(PreMLPStep.__slots__) == {
+            "ffn_input",
+            "state",
+            "shared_input",
+            "route_step_idx",
+            "router_kwargs",
+        }
         x = torch.randn(2, 4)
+        step = PreMLPStep(x, "carry0")
+        assert not hasattr(step, "__dict__")
+        assert step.ffn_input is x and step.state == "carry0"
+        assert step.shared_input is None and step.route_step_idx is None and step.router_kwargs == {}
+        flat, _ = tree_flatten(step)
+        assert flat == [step]
+
+        shared = torch.randn(2, 4)
+        step2 = PreMLPStep(x, "carry1", shared_input=shared, route_step_idx=3, router_kwargs={"flag": True})
+        assert step2.shared_input is shared and step2.route_step_idx == 3 and step2.router_kwargs == {"flag": True}
+
+        with pytest.raises(TypeError):
+            PreMLPStep(x, None, route_kwargs={})  # type: ignore[call-arg]
+
+    def test_layer_forward_output_and_dispatch_ticket_namedtuple_pytree(self):
+        # 验证 LayerForwardOutput 与 DispatchTicket 均为 NamedTuple（原生 PyTree 暴露张量叶子且非 dataclass）
+        assert issubclass(LayerForwardOutput, tuple) and issubclass(DispatchTicket, tuple)
+        assert not dataclasses.is_dataclass(LayerForwardOutput) and not dataclasses.is_dataclass(DispatchTicket)
+        h = torch.randn(1, 4, 8)
         rr: RouterResults = {
-            "logits": torch.randn(2, 4),
-            "router_weights": torch.randn(2, 4),
-            "topk_weights": torch.randn(2, 2),
-            "topk_ids": torch.zeros(2, 2, dtype=torch.long),
+            "logits": torch.randn(4, 4),
+            "router_weights": torch.randn(4, 4),
+            "topk_weights": torch.randn(4, 2),
+            "topk_ids": torch.zeros(4, 2, dtype=torch.long),
             "topkens_per_expert": torch.zeros(4, dtype=torch.long),
         }
-        p0 = PreMoEOutput(x, rr, "c0")
-        assert p0.shared_input is None and p0.carry == "c0"
-        assert not hasattr(p0, "__dict__")
-        shared = torch.randn(2, 4)
-        p1 = PreMoEOutput(x, rr, "c1", shared_input=shared)
-        assert p1.shared_input is shared
-        flat, _ = tree_flatten(p1)
-        assert flat == [p1]
+        extra = torch.randn(1, 4, 8)
+        out = LayerForwardOutput(h, rr, extra)
+        assert LayerForwardOutput(h).router_results is None and LayerForwardOutput(h).layer_extra is None
+        leaves, _ = tree_flatten(out)
+        assert any(l is h for l in leaves) and any(l is extra for l in leaves) and len(leaves) > 2
+
+        ticket = DispatchTicket(ffn_input=h, router_results=rr, pre_dispatched={"p": 1})
+        assert ticket.shared_input is None
+        t_leaves, _ = tree_flatten(ticket)
+        assert any(l is h for l in t_leaves) and any(l is rr["topk_ids"] for l in t_leaves)
 
     def test_moeffn_owns_expected_children_and_hf_state_keys(self):
         # 验证 MoEFFN 作为 layer.mlp 拥有完整子模块且 state_dict 键与 HF layers.{i}.mlp.* 布局一致
@@ -159,15 +221,18 @@ class TestMoEFFNSeams:
         assert "mlp.shared_experts.gate_proj.weight" in keys
         assert "mlp.shared_expert_gate.weight" in keys
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_route_step_idx_selects_rollout_step(self):
-        # 验证 route(route_step_idx=...) 优先按指定步做路由回放，None 时默认用物理 layer_idx
+    def test_route_step_idx_selects_rollout_step(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 route(route_step_idx=...) 优先按指定步做路由回放，None 时默认用物理 layer_idx，seq_ctx=None 时跳过回放
+        _apply_cpu_moe_shims(monkeypatch)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         cfg = MoEFFNConfig(hidden_size=32, moe_intermediate_size=32, n_routed_experts=8, num_experts_per_tok=2)
-        m = MoEFFN(config=cfg, layer_idx=1).cuda().to(torch.bfloat16)
-        m.gate.weight.data.normal_(0, 0.1)
-        seq_ctx = SequenceContext.from_input_ids((torch.randint(0, 10, (1, 6), device="cuda"),), device="cuda")
-        seq_ctx.rollout_routed_experts = torch.tensor([[[0, 1], [2, 3], [4, 5], [6, 7]]], device="cuda")
-        x = torch.randn(1, 6, 32, device="cuda", dtype=torch.bfloat16)
+        m = MoEFFN(config=cfg, layer_idx=1).to(device=device, dtype=torch.float32)
+        nn.init.normal_(cast(torch.Tensor, m.gate.weight), mean=0.0, std=0.1)
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.randint(0, 10, (1, 6), device=device)),), device=device
+        )
+        seq_ctx.rollout_routed_experts = torch.tensor([[[0, 1], [2, 3], [4, 5], [6, 7]]], device=device)
+        x = torch.randn(1, 6, 32, device=device, dtype=torch.float32)
 
         default_res = m.route(x, seq_ctx)
         step3_res = m.route(x, seq_ctx, route_step_idx=3)
@@ -180,33 +245,13 @@ class TestMoEFFNSeams:
         fallback = m.route(x, seq_ctx, route_step_idx=99)
         assert fallback["topk_ids"].shape == (6, 2)
 
+        # seq_ctx=None（无 SequenceContext 的草稿阶段）直接实时路由不报错
+        live = m.route(x, None)
+        assert torch.equal(live["topk_ids"], fallback["topk_ids"])
+
     def test_single_batch_combine_postprocess_before_shared_experts(self, monkeypatch: pytest.MonkeyPatch):
         # 验证单批 forward 先完成同步 combine_postprocess 释放预反置换缓冲再跑 shared_experts，且输出与梯度同旧顺序 0 误差
-        # 示例:
-        #   旧顺序: combine(async_op=False) -> shared_experts -> combine_postprocess（combined 缓冲横跨 shared_experts）
-        #   新顺序: combine(async_op=False) -> combine_postprocess -> del combined -> shared_experts（输出/梯度 diff == 0.0）
-        # 仅在系统内核边界替换 CPU 未实现的 permute/unpermute/group_gemm/histc，MoEFFN/NaiveDispatcher/MoEBlock 全走真实路径
-        def _group_gemm_cpu(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
-            outs = []
-            offset = 0
-            for i, count in enumerate(split_sizes.to(torch.long).tolist()):
-                if count > 0:
-                    outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
-                offset += count
-            return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
-
-        orig_histc = torch.histc
-
-        def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
-            if input.device.type == "cpu" and not input.is_floating_point():
-                return torch.bincount(input.reshape(-1), minlength=bins).to(torch.float32)[:bins]
-            return orig_histc(input, bins=bins, min=min, max=max)
-
-        monkeypatch.setattr("xtuner.v1.module.dispatcher.base.permute", cuda_token_permute_torch)
-        monkeypatch.setattr("xtuner.v1.module.dispatcher.base.unpermute", cuda_token_unpermute_torch)
-        monkeypatch.setattr("xtuner.v1.module.grouped_linear.moe_group_linear.group_gemm", _group_gemm_cpu)
-        monkeypatch.setattr(torch, "histc", _histc_cpu)
-
+        _apply_cpu_moe_shims(monkeypatch)
         events: list[str] = []
 
         class _RecordingDispatcher(NaiveDispatcher):
@@ -236,21 +281,15 @@ class TestMoEFFNSeams:
             events.append("shared_experts_start")
 
         mlp.shared_experts.register_forward_pre_hook(_on_shared_pre)
+        seq_ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(12).view(1, 12)),), device="cpu")
 
-        topk_ids = torch.tensor(
-            [[0, 2], [3, 1], [2, 0], [1, 3], [0, 3], [2, 1], [3, 0], [1, 2], [0, 1], [2, 3], [1, 0], [3, 2]],
-            dtype=torch.long,
-        )
-        x0 = torch.randn(2, 6, hidden)
-        tw0 = torch.softmax(torch.randn(12, 2), dim=-1)
-        logits0 = torch.randn(12, n_exp)
-
-        def _run_previous_order(x_in: torch.Tensor, tw_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-            # 基线：复刻修改前顺序（shared_experts_forward 在 combine_postprocess 之前）
+        def _run_previous_order(x_in: torch.Tensor, rr: RouterResults) -> tuple[torch.Tensor, torch.Tensor | None]:
+            # 基线：复刻修改前顺序（shared_experts_forward 在 combine_postprocess 之前，combined 横跨 shared_experts）
             origin_shape = x_in.shape
+            tw_in = rr["topk_weights"]
             pre_d = mlp.dispatcher.dispatch_preprocess(
                 hidden_states=x_in.reshape(-1, origin_shape[-1]),
-                topk_ids=topk_ids,
+                topk_ids=rr["topk_ids"],
                 topk_weights=tw_in,
                 async_op=False,
             )
@@ -290,177 +329,277 @@ class TestMoEFFNSeams:
             return post_c["hidden_states"].view(*origin_shape), shared
 
         def _backward_and_grads(
-            routed: torch.Tensor, shared: torch.Tensor | None, x_in: torch.Tensor, tw_in: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, torch.Tensor]]:
+            routed: torch.Tensor, shared: torch.Tensor | None
+        ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
             assert shared is not None
             (routed.float().square().sum() + shared.float().square().sum()).backward()
             grads = {name: p.grad.detach().clone() for name, p in mlp.named_parameters() if p.grad is not None}
-            return routed.detach(), shared.detach(), x_in.grad, tw_in.grad, grads
+            return routed.detach(), shared.detach(), grads
+
+        x0 = torch.randn(2, 6, hidden)
 
         mlp.zero_grad(set_to_none=True)
         x_ref = x0.clone().requires_grad_()
-        tw_ref = tw0.clone().requires_grad_()
-        r_ref, s_ref = _run_previous_order(x_ref, tw_ref)
-        ref_out = _backward_and_grads(r_ref, s_ref, x_ref, tw_ref)
+        rr_ref = mlp.route(x_ref, seq_ctx)
+        r_ref, s_ref = _run_previous_order(x_ref, rr_ref)
+        r_ref_d, s_ref_d, grads_ref = _backward_and_grads(r_ref, s_ref)
+        assert x_ref.grad is not None
+        x_ref_grad = x_ref.grad.detach().clone()
         events.clear()
 
         mlp.zero_grad(set_to_none=True)
         x_new = x0.clone().requires_grad_()
-        tw_new = tw0.clone().requires_grad_()
-        rr: RouterResults = {
-            "logits": logits0,
-            "router_weights": torch.softmax(logits0, dim=-1),
-            "topk_weights": tw_new,
-            "topk_ids": topk_ids,
-            "topkens_per_expert": torch.zeros(n_exp, dtype=torch.long),
-        }
-        r_new, s_new = mlp(x_new, rr)
-        new_out = _backward_and_grads(r_new, s_new, x_new, tw_new)
+        (r_new, s_new), _ = mlp(x_new, seq_ctx, return_split=True)
+        r_new_d, s_new_d, grads_new = _backward_and_grads(r_new, s_new)
 
         # combine_postprocess 完成后 shared_experts 才开始执行
         assert events == ["combine_postprocess_done", "shared_experts_start"], events
 
-        # 输出、输入/topk_weights 梯度及所有参数梯度与旧顺序严格 0 误差
-        assert torch.equal(new_out[0], ref_out[0])
-        assert torch.equal(new_out[1], ref_out[1])
-        assert new_out[2] is not None and ref_out[2] is not None and torch.equal(new_out[2], ref_out[2])
-        assert new_out[3] is not None and ref_out[3] is not None and torch.equal(new_out[3], ref_out[3])
-        assert new_out[4].keys() == ref_out[4].keys()
-        for name in new_out[4]:
-            assert torch.equal(new_out[4][name], ref_out[4][name]), name
+        # 输出、输入梯度及所有参数梯度与旧顺序严格 0 误差（0-ULP）
+        assert torch.equal(r_new_d, r_ref_d)
+        assert torch.equal(s_new_d, s_ref_d)
+        assert x_new.grad is not None and torch.equal(x_new.grad, x_ref_grad)
+        assert grads_new.keys() == grads_ref.keys()
+        for name in grads_new:
+            assert torch.equal(grads_new[name], grads_ref[name]), name
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_execute_single_calls_prepare_and_shared_input(self):
-        # 验证单批 execute 调用 dispatcher.prepare_layer_inputs 且 shared_input 非空时替代 ffn_input 进入共享分支
+    def test_single_batch_forward_hook_scope_excludes_self_attn(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证单批内联 self.mlp(normed, seq_ctx) 时 mlp 的 forward hook 只包裹 MoEFFN 自身，不卷入 self_attn
+        _apply_cpu_moe_shims(monkeypatch)
+        hidden = 32
         cfg = MoEFFNConfig(
-            hidden_size=32,
+            hidden_size=hidden,
             moe_intermediate_size=32,
             n_routed_experts=4,
             num_experts_per_tok=2,
             n_shared_experts=1,
-            with_shared_expert_gate=True,
         )
-        m = MoEFFN(config=cfg, layer_idx=0).cuda().to(torch.bfloat16)
-        for p in m.parameters():
-            torch.nn.init.normal_(p, std=0.05)
+        torch.manual_seed(3)
+
+        class _TinyLayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = nn.Linear(hidden, hidden, bias=False)
+                self.norm = nn.RMSNorm(hidden)
+                self.mlp = MoEFFN(config=cfg, layer_idx=0)
+                for p in self.parameters():
+                    torch.nn.init.normal_(p, std=0.05)
+
+            def forward(self, x: torch.Tensor, seq_ctx: SequenceContext) -> torch.Tensor:
+                h_post = x + self.self_attn(x)
+                mlp_out, _ = self.mlp(self.norm(h_post), seq_ctx)
+                return h_post + mlp_out
+
+        layer = _TinyLayer()
+        hook_order: list[str] = []
+        layer.self_attn.register_forward_hook(lambda m, args, out: hook_order.append("attn_done"))
+        layer.mlp.register_forward_pre_hook(lambda m, args: hook_order.append("mlp_start"))
+        layer.mlp.register_forward_hook(lambda m, args, out: hook_order.append("mlp_done"))
+
+        x = torch.randn(1, 6, hidden, requires_grad=True)
+        seq_ctx = SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6)),), device="cpu")
+        out = layer(x, seq_ctx)
+        out.float().square().mean().backward()
+
+        assert hook_order == ["attn_done", "mlp_start", "mlp_done"], hook_order
+        assert layer.mlp.gate.weight.grad is not None
+
+    def test_prepare_single_input_and_shared_input_routing(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证 prepare_single_input 委派 prepare_layer_inputs，shared_input 分支路由、return_split 与 hidden_factor!=1 守卫正确
+        _apply_cpu_moe_shims(monkeypatch)
+        hidden = 32
 
         class _PrepareDispatcher(NaiveDispatcher):
             def __init__(self) -> None:
                 super().__init__(n_routed_experts=4)
                 self.seen_inputs: list[list[torch.Tensor]] = []
 
-            def prepare_layer_inputs(self, xs: list[torch.Tensor]):
+            def prepare_layer_inputs(self, xs: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[Any]]:
                 self.seen_inputs.append(list(xs))
-                return [x * 2.0 for x in xs], ["moon_state_0"]
+                return [x * 2.0 for x in xs], [f"moon_state_{i}" for i in range(len(xs))]
 
-        m.dispatcher = _PrepareDispatcher()
-        x = torch.randn(1, 8, 32, device="cuda", dtype=torch.bfloat16)
-        shared_in = torch.randn(1, 8, 32, device="cuda", dtype=torch.bfloat16)
-        seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 8, dtype=torch.long, device="cuda"),), device="cuda")
-        seen_pre_inputs = []
-        seen_shares: list[torch.Tensor] = []
-        carry_obj = torch.randn(1, 8, 32, device="cuda", dtype=torch.bfloat16)
+        torch.manual_seed(11)
+        m1 = MoEFFN(
+            config=MoEFFNConfig(
+                hidden_size=hidden,
+                moe_intermediate_size=32,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+                hidden_factor=1.0,
+            ),
+            layer_idx=0,
+        )
+        m2 = MoEFFN(
+            config=MoEFFNConfig(
+                hidden_size=hidden,
+                moe_intermediate_size=32,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+                hidden_factor=2.5,
+            ),
+            layer_idx=0,
+        )
+        for m in (m1, m2):
+            for p in m.parameters():
+                torch.nn.init.normal_(p, std=0.05)
+        m2.load_state_dict(m1.state_dict())
+        prep_d = _PrepareDispatcher()
+        m1.dispatcher = prep_d
+        m2.dispatcher = _PrepareDispatcher()
 
-        def pre_fn(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
-            seen_pre_inputs.append(h.detach().clone())
-            normed = torch.nn.functional.rms_norm(h, (32,))
-            return PreMoEOutput(
-                ffn_input=normed, router_results=m.route(normed, seq_ctx), carry=carry_obj, shared_input=shared_in
+        x = torch.randn(1, 8, hidden)
+        shared_in = x + 5.0
+        prepared, state = m1.prepare_single_input(x)
+        assert torch.equal(prepared, x * 2.0) and state == "moon_state_0"
+        assert len(prep_d.seen_inputs) == 1 and prep_d.seen_inputs[0][0] is x
+
+        ffn_in = torch.nn.functional.rms_norm(prepared, (hidden,))
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.ones(1, 8, dtype=torch.long)),), device="cpu"
+        )
+
+        # seq_ctx=None + 显式 shared_input + return_split=True：shared 分支用 shared_in 而非 ffn_in
+        (r_s, s_s), rr = m1(ffn_in, None, shared_input=shared_in, return_split=True)
+        exp_shared_s = m1.shared_experts_forward(shared_in)
+        exp_shared_default = m1.shared_experts_forward(ffn_in)
+        assert exp_shared_s is not None and exp_shared_default is not None and s_s is not None
+        torch.testing.assert_close(s_s, exp_shared_s, atol=1e-5, rtol=1e-5)
+        assert not torch.allclose(s_s, exp_shared_default, atol=1e-2)
+        assert r_s.shape == ffn_in.shape and rr["topk_ids"].shape == (8, 2)
+
+        # shared_input=None 回退使用 ffn_input；hidden_factor==1.0 时 return_split=False 与 routed+shared 逐位一致
+        (r_d, s_d), _ = m1(ffn_in, seq_ctx, return_split=True)
+        assert s_d is not None
+        torch.testing.assert_close(s_d, exp_shared_default, atol=1e-5, rtol=1e-5)
+        out_hf1, _ = m1(ffn_in, seq_ctx, return_split=False)
+        assert torch.equal(out_hf1, r_d + s_d)
+
+        # hidden_factor != 1.0 时按 hidden_factor 缩放合并输出
+        out_hf2, _ = m2(ffn_in, None, shared_input=shared_in, return_split=False)
+        assert torch.equal(out_hf2, (r_s + s_s) * 2.5)
+
+    def test_forward_domino_moe_layer_naive_fallback_and_async_fail_fast(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证无 ETP NaiveDispatcher 在 forward_domino_moe_layer 下走同步 mlp 回退，非 Naive dispatcher 的 async NotImplementedError 不被吞
+        _apply_cpu_moe_shims(monkeypatch)
+        hidden = 32
+        cfg = MoEFFNConfig(
+            hidden_size=hidden,
+            moe_intermediate_size=32,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+        )
+        torch.manual_seed(17)
+        m = MoEFFN(config=cfg, layer_idx=0)
+        for p in m.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+        assert isinstance(m.dispatcher, NaiveDispatcher) and m.dispatcher._expert_tp is None
+
+        xs = [torch.randn(1, 6, hidden) for _ in range(2)]
+        seq_ctxs = [
+            SequenceContext.from_input_ids((cast(torch.LongTensor, torch.arange(6).view(1, 6) + i),), device="cpu")
+            for i in range(2)
+        ]
+        pos_list: list[Any] = [None, None]
+
+        def before_mlp(h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any) -> PreMLPStep[str]:
+            assert pos_emb is None and layer_ctx == "ctx_tag"
+            in_ids = seq_ctx.input_ids
+            assert in_ids is not None
+            return PreMLPStep(torch.nn.functional.rms_norm(h, (hidden,)), f"state-{in_ids[0, 0].item()}")
+
+        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[str]) -> LayerForwardOutput:
+            routed, shared = out
+            return LayerForwardOutput(
+                hidden_states=routed + (shared if shared is not None else 0.0),
+                router_results=rr,
+                layer_extra=step.state,
             )
 
-        def post_fn(i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor) -> torch.Tensor:
-            assert shared is not None and carry is carry_obj
-            seen_shares.append(shared)
-            return carry + routed + shared
-
-        packed = m.execute(
-            x,
-            pre_fn=pre_fn,
-            post_fn=post_fn,
-            pack_fn=lambda h, rr, c: (h, rr["topk_ids"], c),
+        outs = forward_domino_moe_layer(
+            m,
+            xs,
+            seq_ctx_list=seq_ctxs,
+            position_embeddings_list=pos_list,
+            before_mlp=before_mlp,
+            after_mlp=after_mlp,
+            layer_ctx_list=["ctx_tag", "ctx_tag"],
+            return_split=True,
         )
-        assert len(m.dispatcher.seen_inputs) == 1
-        torch.testing.assert_close(seen_pre_inputs[0], x * 2.0)
-        # pre_fn 的 ffn_input 是 normed(2x)，而 shared_input 是原始 shared_in（未乘 2）——区分二者即可验证分支输入
-        expected_shared = m.shared_experts_forward(shared_in)
-        assert expected_shared is not None
-        torch.testing.assert_close(seen_shares[0], expected_shared)
-        assert packed[2] is carry_obj
+        assert [o.layer_extra for o in outs] == ["state-0", "state-1"]
+        for i, o in enumerate(outs):
+            ffn_in = torch.nn.functional.rms_norm(xs[i], (hidden,))
+            (r_ref, s_ref), rr_ref = m(ffn_in, seq_ctxs[i], return_split=True)
+            assert s_ref is not None
+            torch.testing.assert_close(o.hidden_states, r_ref + s_ref, atol=1e-5, rtol=1e-5)
 
-        # shared_input=None 时回退使用 pre.ffn_input
-        default_shares: list[torch.Tensor] = []
+        class _AsyncFailFastDispatcher:
+            """模拟 TorchAll2All RWA 等非 Naive dispatcher 在 async_op=True 下的显式 fail-fast（系统通信边界）。"""
 
-        def pre_fn_default(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
-            normed = torch.nn.functional.rms_norm(h, (32,))
-            return PreMoEOutput(ffn_input=normed, router_results=m.route(normed, seq_ctx), carry=h)
+            def dispatch_preprocess(self, *, hidden_states: torch.Tensor, **kwargs: Any) -> Any:
+                assert kwargs.get("async_op") is True
+                raise NotImplementedError("router_weight_in_activation is not implemented with async_op")
 
-        def post_fn_default(
-            i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor
-        ) -> torch.Tensor:
-            assert shared is not None
-            default_shares.append(shared)
-            return carry + routed + shared
+        m.dispatcher = _AsyncFailFastDispatcher()
+        with pytest.raises(NotImplementedError, match="async_op"):
+            forward_domino_moe_layer(
+                m,
+                xs,
+                seq_ctx_list=seq_ctxs,
+                position_embeddings_list=pos_list,
+                before_mlp=before_mlp,
+                after_mlp=after_mlp,
+                layer_ctx_list=["ctx_tag", "ctx_tag"],
+            )
 
-        m.execute(x, pre_fn=pre_fn_default, post_fn=post_fn_default, pack_fn=lambda h, rr, c: h)
-        normed_expected = m.shared_experts_forward(torch.nn.functional.rms_norm(x * 2.0, (32,)))
-        assert normed_expected is not None
-        torch.testing.assert_close(default_shares[0], normed_expected)
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile(self):
-        # 验证稳定 callable 的 reuse_during_recompute 放在 MoEFFN 外层，在重入 AC 与 fullgraph=False 编译下正常工作
+    def test_reuse_during_recompute_outside_fullgraph_with_ac_and_compile(self, monkeypatch: pytest.MonkeyPatch):
+        # 验证稳定 callable 的 reuse_during_recompute 放在标准 self.mlp(normed, seq_ctx) 外层，在重入 AC 与 fullgraph=False 编译下正常工作
+        _apply_cpu_moe_shims(monkeypatch)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         cfg = MoEFFNConfig(hidden_size=32, moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2)
-        mlp = MoEFFN(config=cfg, layer_idx=0).cuda().to(torch.bfloat16)
+        mlp = MoEFFN(config=cfg, layer_idx=0).to(device=device, dtype=torch.float32)
         for p in mlp.parameters():
             torch.nn.init.normal_(p, std=0.05)
-        seq_ctx = SequenceContext.from_input_ids((torch.ones(1, 8, dtype=torch.long, device="cuda"),), device="cuda")
+        seq_ctx = SequenceContext.from_input_ids(
+            (cast(torch.LongTensor, torch.ones(1, 8, dtype=torch.long, device=device)),), device=device
+        )
 
-        class _FrozenRouteLayer(nn.Module):
+        class _FrozenScaleLayer(nn.Module):
             def __init__(self, mlp: MoEFFN) -> None:
                 super().__init__()
                 self.mlp = mlp
-                self.route_calls = 0
+                self.scale_calls = 0
                 # 稳定 callable：在 __init__ 固定引用，避免每次访问生成新临时 lambda/闭包
-                self._frozen_route_fn = self._frozen_route
+                self._frozen_scale_fn = self._frozen_scale
 
-            def _frozen_route(self, h: torch.Tensor) -> dict[str, Any]:
+            def _frozen_scale(self, h: torch.Tensor) -> torch.Tensor:
+                self.scale_calls += 1
                 with torch.no_grad():
-                    rr = self.mlp.route(torch.nn.functional.rms_norm(h, (32,)), seq_ctx)
-                self.route_calls += 1
-                return dict(rr)
+                    return h.detach().float().mean(dim=-1, keepdim=True) * 0.1 + 1.0
 
             def forward(self, h: torch.Tensor) -> torch.Tensor:
-                frozen = reuse_during_recompute(self._frozen_route_fn, h)
+                frozen = reuse_during_recompute(self._frozen_scale_fn, h)
                 normed = torch.nn.functional.rms_norm(h, (32,))
-                rr: RouterResults = {
-                    "logits": frozen["logits"],
-                    "router_weights": frozen["router_weights"],
-                    "topk_weights": frozen["topk_weights"],
-                    "topk_ids": frozen["topk_ids"],
-                    "topkens_per_expert": frozen["topkens_per_expert"],
-                }
-                routed, shared = self.mlp(normed, rr)
-                out = h + routed + (shared if shared is not None else 0.0)
-                return out
+                mlp_out, _ = self.mlp(normed, seq_ctx)
+                return h + mlp_out * frozen.to(h.dtype)
 
-        layer = _FrozenRouteLayer(mlp)
+        layer = _FrozenScaleLayer(mlp)
         ckpt_layer = apply_activation_checkpointing(layer, preserve_rng_state=True)
-        h = torch.randn(1, 8, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        h = torch.randn(1, 8, 32, device=device, dtype=torch.float32, requires_grad=True)
         out = ckpt_layer(h)
         out.float().square().mean().backward()
-        assert layer.route_calls == 1, f"expected frozen route computed once and replayed, got {layer.route_calls}"
+        assert layer.scale_calls == 1, f"expected frozen scale computed once and replayed, got {layer.scale_calls}"
         assert layer.mlp.experts.fused_w2.weight.grad is not None
 
         # 编译边界检查：外层 torch.compile(fullgraph=False) 不会因 reuse_during_recompute 的 compiler.disable 报错
-        mlp_compile = MoEFFN(config=cfg, layer_idx=0).cuda().to(torch.bfloat16)
-        for p in mlp_compile.parameters():
-            torch.nn.init.normal_(p, std=0.05)
         route_cache: dict[str, Any] = {}
 
         def stable_cached_route(h: torch.Tensor) -> torch.Tensor:
             if "ids" not in route_cache:
                 with torch.no_grad():
-                    route_cache["ids"] = mlp_compile.route(torch.nn.functional.rms_norm(h, (32,)), seq_ctx)["topk_ids"]
+                    route_cache["ids"] = mlp.route(torch.nn.functional.rms_norm(h, (32,)), seq_ctx)["topk_ids"]
             return route_cache["ids"]
 
         def outer(h: torch.Tensor) -> torch.Tensor:
@@ -483,7 +622,7 @@ class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
         return int(os.getenv("XTUNER_TEST_WORLD_SIZE", "2"))
 
     def test_domino_shared_input_and_carry_pack(self):
-        # 验证 Domino execute 在 Loop 3 使用 PreMoEOutput.shared_input 并将 router_results/carry 原样交给 pack_fn
+        # 验证 Domino 经 forward_domino_moe_layer + PreMLPStep 在 Loop 3 使用 shared_input 重叠并将 router_results/state 交给 after_mlp
         pg = self.create_pg("cuda")
         rank = dist.get_rank()
         torch.cuda.set_device(rank % torch.cuda.device_count())
@@ -517,41 +656,48 @@ class TestMoEFFNDominoDistributed(DeterministicDDPTestCase):
             for _ in range(3)
         ]
         carries = [torch.randn(1, 16, 32, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
-        expected_ffn_inputs: list[torch.Tensor] = []
+        idx_of_ctx = {id(sc): i for i, sc in enumerate(seq_ctxs)}
+        expected_ffn_inputs: list[torch.Tensor] = [torch.empty(0)] * 3
 
-        def pre_fn(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
+        def before_mlp(
+            h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any
+        ) -> PreMLPStep[torch.Tensor]:
+            i = idx_of_ctx[id(seq_ctx)]
             normed = torch.nn.functional.rms_norm(h, (32,))
-            expected_ffn_inputs.append(normed)
-            rr = m.route(normed, seq_ctxs[i])
+            expected_ffn_inputs[i] = normed
             # 微批 0/1 使用独立 shared_input，微批 2 设 None 验证回退 ffn_input
             si = None if i == 2 else shareds[i]
-            return PreMoEOutput(ffn_input=normed, router_results=rr, carry=carries[i], shared_input=si)
+            return PreMLPStep(ffn_input=normed, state=carries[i], shared_input=si)
 
-        captured_shared: list[torch.Tensor | None] = [None] * 3
-        captured_routed: list[torch.Tensor] = [torch.empty(0)] * 3
+        def after_mlp(out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
+            routed, shared = out
+            return LayerForwardOutput(
+                hidden_states=routed + (shared if shared is not None else 0.0),
+                router_results=rr,
+                layer_extra=(step.state, routed, shared),
+            )
 
-        def post_fn(i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor) -> torch.Tensor:
-            captured_shared[i] = shared
-            captured_routed[i] = routed
-            assert carry is carries[i]
-            return routed + (shared if shared is not None else 0.0)
-
-        packed = m.execute(
+        packed = forward_domino_moe_layer(
+            m,
             xs,
-            pre_fn=pre_fn,
-            post_fn=post_fn,
-            pack_fn=lambda h, rr, c: (h, rr["logits"], c),
+            seq_ctx_list=seq_ctxs,
+            position_embeddings_list=[None, None, None],
+            before_mlp=before_mlp,
+            after_mlp=after_mlp,
+            return_split=True,
         )
         assert len(packed) == 3
-        for i in range(3):
-            _, packed_logits, packed_carry = packed[i]
+        for i, out in enumerate(packed):
+            assert out.router_results is not None
+            packed_carry, packed_routed, packed_shared = out.layer_extra
             assert packed_carry is carries[i]
+            assert packed_shared is not None and isinstance(packed_routed, torch.Tensor)
             exp_shared = m.shared_experts_forward(shareds[i] if i < 2 else expected_ffn_inputs[i])
-            assert exp_shared is not None and captured_shared[i] is not None
-            torch.testing.assert_close(captured_shared[i].float(), exp_shared.float(), atol=1e-3, rtol=1e-3)
+            assert exp_shared is not None
+            torch.testing.assert_close(packed_shared.float(), exp_shared.float(), atol=1e-3, rtol=1e-3)
             # 输出应等于 routed + shared（由 Loop 3 重叠产出）
             torch.testing.assert_close(
-                packed[i][0].float(), (captured_routed[i] + exp_shared).float(), atol=1e-3, rtol=1e-3
+                out.hidden_states.float(), (packed_routed + exp_shared).float(), atol=1e-3, rtol=1e-3
             )
 
         dist.barrier()

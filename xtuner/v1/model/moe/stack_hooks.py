@@ -12,6 +12,7 @@ from typing import Any, Generic, TypeVar
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.module.decoder_layer.moe_ffn import LayerForwardOutput
 
 
 MetaT = TypeVar("MetaT")
@@ -22,7 +23,7 @@ class StackHooks(Generic[MetaT, CarryT]):
     """Declarative cross-layer dataflow hooks driven by the ``MoE`` backbone stack loop.
 
     Subclasses override only the hooks a model needs; the default implementation is a zero-behavior
-    passthrough (identity on ``hidden_states`` and ``carry``, no extra kwargs or offload tensors).
+    passthrough (identity on ``hidden_states`` and ``carry``, ``layer_ctx=None``, no extra offload tensors).
     """
 
     def before_stack(
@@ -36,9 +37,9 @@ class StackHooks(Generic[MetaT, CarryT]):
         # 预留执行序列钩子：服务未来 Looped / 共享物理层重复访问同一层；默认按注册顺序逐层执行一次
         return layer_keys
 
-    def layer_kwargs(self, layer_idx: int, static_meta: MetaT | None, carry: CarryT | None) -> dict[str, Any]:
-        """Extra keyword arguments forwarded into decoder layer ``layer_idx``."""
-        return {}
+    def build_layer_ctx(self, layer_idx: int, static_meta: MetaT | None, carry: CarryT | None) -> Any:
+        """Single typed ``layer_ctx`` object forwarded into ``layer_idx`` (``None`` omits the kwarg)."""
+        return None
 
     def offload_tensors_for_layer(
         self, layer_idx: int, hidden_states: torch.Tensor, carry: CarryT | None
@@ -58,7 +59,7 @@ class StackHooks(Generic[MetaT, CarryT]):
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
-        layer_out: dict[str, Any],
+        layer_out: LayerForwardOutput,
         static_meta: MetaT | None,
         carry: CarryT | None,
     ) -> tuple[torch.Tensor, CarryT | None]:

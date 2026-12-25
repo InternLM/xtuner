@@ -34,12 +34,19 @@ from xtuner.v1.data_proto import DeepStackExtra, SequenceContext
 from xtuner.v1.model.base import BaseModel, XTunerBaseModelConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
 from xtuner.v1.model.moe.moe import MoEConfig
-from xtuner.v1.model.moe.qwen3 import Qwen3MoEConfig
-from xtuner.v1.model.moe.qwen3vl_text import Qwen3VLTextMoE
+from xtuner.v1.model.moe.qwen3 import Qwen3MoE, Qwen3MoEConfig
+from xtuner.v1.model.moe.stack_hooks import StackHooks
 from xtuner.v1.module import RMSNorm
 from xtuner.v1.module.attention import MHAConfig
-from xtuner.v1.module.decoder_layer.moe_ffn import MoEFFN, MoEFFNConfig, PreMoEOutput
+from xtuner.v1.module.decoder_layer.moe_ffn import (
+    LayerForwardOutput,
+    MoEFFN,
+    MoEFFNConfig,
+    PreMLPStep,
+    forward_domino_moe_layer,
+)
 from xtuner.v1.module.router import GreedyRouterConfig, RouterResults
+from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
 
@@ -47,6 +54,45 @@ _HIDDEN = 32
 _VOCAB = 64
 _SEQ_LEN = 16
 _VIS_POSITIONS = (2, 5, 10, 13)
+
+
+class _DummyStream:
+    """CPU 无卡环境下替代 torch.cuda.Stream 的外部 CUDA 运行时边界桩（mp.spawn 子进程导入模块时同样生效）。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+def _ensure_cpu_moe_runtime() -> None:
+    if torch.cuda.is_available():
+        return
+    orig_histc = torch.histc
+
+    def _group_gemm_torch(x: torch.Tensor, weight: torch.Tensor, split_sizes: torch.Tensor) -> torch.Tensor:
+        outs = []
+        offset = 0
+        for i, count in enumerate(split_sizes.to(torch.long).tolist()):
+            if count > 0:
+                outs.append(torch.nn.functional.linear(x[offset : offset + count], weight[i]))
+            offset += count
+        return torch.cat(outs, dim=0) if outs else x.new_empty((0, weight.shape[1]))
+
+    def _histc_cpu(input: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:
+        if input.device.type == "cpu" and not input.is_floating_point():
+            return torch.bincount(input.reshape(-1).long(), minlength=bins).to(torch.float32)[:bins]
+        return orig_histc(input, bins=bins, min=min, max=min)
+
+    import xtuner.v1.module.dispatcher.base as _disp_base
+    import xtuner.v1.module.grouped_linear.moe_group_linear as _mgl
+
+    setattr(torch.cuda, "Stream", _DummyStream)
+    setattr(_disp_base, "permute", cuda_token_permute_torch)
+    setattr(_disp_base, "unpermute", cuda_token_unpermute_torch)
+    setattr(_mgl, "group_gemm", _group_gemm_torch)
+    setattr(torch, "histc", _histc_cpu)
+
+
+_ensure_cpu_moe_runtime()
 
 
 class _DeepStackSPExtra(DeepStackExtra):
@@ -95,30 +141,18 @@ class _Stage1MoEFFNLayer(nn.Module):
             router_weight_in_activation=True,
         ).build(layer_idx=layer_idx)
 
-    def _forward_one(
-        self, hidden_states: torch.Tensor, position_embeddings: Any, seq_ctx: SequenceContext
-    ) -> dict[str, torch.Tensor]:
-        def pre_fn(i: int, h: torch.Tensor) -> PreMoEOutput[torch.Tensor]:
-            attn_out = self.self_attn(
-                self.input_layernorm(h), position_embeddings=position_embeddings, seq_ctx=seq_ctx
-            )["projected_output"]
-            h_post = h + attn_out
-            ffn_in = self.post_attention_layernorm(h_post)
-            return PreMoEOutput(ffn_input=ffn_in, router_results=self.mlp.route(ffn_in, seq_ctx), carry=h_post)
+    def _before_mlp(
+        self, h: torch.Tensor, *, seq_ctx: SequenceContext, pos_emb: Any, layer_ctx: Any = None
+    ) -> PreMLPStep[torch.Tensor]:
+        attn_out = self.self_attn(self.input_layernorm(h), position_embeddings=pos_emb, seq_ctx=seq_ctx)[
+            "projected_output"
+        ]
+        h_post = h + attn_out
+        ffn_in = self.post_attention_layernorm(h_post)
+        return PreMLPStep(ffn_input=ffn_in, state=h_post)
 
-        def post_fn(i: int, routed: torch.Tensor, shared: torch.Tensor | None, carry: torch.Tensor) -> torch.Tensor:
-            assert shared is None
-            return carry + routed
-
-        def pack_fn(h: torch.Tensor, rr: RouterResults, carry: torch.Tensor) -> dict[str, torch.Tensor]:
-            return {
-                "hidden_states": h,
-                "router_logits": rr["logits"],
-                "router_weights": rr["router_weights"],
-                "router_topk_ids": rr["topk_ids"],
-            }
-
-        return self.mlp.execute(hidden_states, pre_fn=pre_fn, post_fn=post_fn, pack_fn=pack_fn)
+    def _after_mlp(self, out: Any, rr: RouterResults, step: PreMLPStep[torch.Tensor]) -> LayerForwardOutput:
+        return LayerForwardOutput(hidden_states=step.state + out, router_results=rr)
 
     def forward(
         self,
@@ -126,13 +160,49 @@ class _Stage1MoEFFNLayer(nn.Module):
         *,
         seq_ctx: SequenceContext | list[SequenceContext],
         position_embeddings: Any,
+        layer_ctx: Any = None,
     ) -> Any:
         if isinstance(hidden_states, list):
             assert isinstance(seq_ctx, list)
-            outs = [self._forward_one(h, position_embeddings[i], seq_ctx[i]) for i, h in enumerate(hidden_states)]
-            return {k: [out[k] for out in outs] for k in outs[0]}
+            pos_list = (
+                position_embeddings
+                if isinstance(position_embeddings, list)
+                else [position_embeddings] * len(hidden_states)
+            )
+            return forward_domino_moe_layer(
+                self.mlp,
+                hidden_states,
+                seq_ctx_list=seq_ctx,
+                position_embeddings_list=pos_list,
+                before_mlp=self._before_mlp,
+                after_mlp=self._after_mlp,
+                layer_ctx_list=layer_ctx,
+            )
         assert isinstance(seq_ctx, SequenceContext)
-        return self._forward_one(hidden_states, position_embeddings, seq_ctx)
+        step = self._before_mlp(hidden_states, seq_ctx=seq_ctx, pos_emb=position_embeddings)
+        out, rr = self.mlp(step.ffn_input, seq_ctx)
+        return self._after_mlp(out, rr, step)
+
+
+class _TestDeepStackHooks(StackHooks[DeepStackExtra, None]):
+    """测试局部 DeepStack 钩子：从 extras["deepstack"] 读取视觉嵌入并按层注入 hidden_states。"""
+
+    def before_stack(self, hidden_states: torch.Tensor, seq_ctx: SequenceContext):
+        return hidden_states, seq_ctx.get_extra("deepstack", DeepStackExtra), None
+
+    def after_layer(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        layer_out: LayerForwardOutput,
+        static_meta: DeepStackExtra | None,
+        carry: None,
+    ) -> tuple[torch.Tensor, None]:
+        if static_meta is not None and layer_idx < len(static_meta.visual_embeds):
+            mask = static_meta.visual_pos_masks.to(device=hidden_states.device)
+            emb = static_meta.visual_embeds[layer_idx].to(device=hidden_states.device, dtype=hidden_states.dtype)
+            hidden_states[mask, :] = hidden_states[mask, :].clone() + emb
+        return hidden_states, carry
 
 
 class _Stage1TextConfig(Qwen3MoEConfig):
@@ -140,11 +210,14 @@ class _Stage1TextConfig(Qwen3MoEConfig):
         return _Stage1TextMoE(self)
 
 
-class _Stage1TextMoE(Qwen3VLTextMoE):
-    """Qwen3VLTextMoE with MoEFFN layers and inherited Qwen3VLDeepStackHooks (reads extras first)."""
+class _Stage1TextMoE(Qwen3MoE):
+    """Qwen3MoE with MoEFFN layers and local _TestDeepStackHooks reading extras["deepstack"]."""
 
     def build_layers(self, config: MoEConfig) -> nn.ModuleDict:
         return nn.ModuleDict({str(i): _Stage1MoEFFNLayer(config, i) for i in range(config.num_hidden_layers)})
+
+    def _build_stack_hooks(self) -> StackHooks[Any, Any]:
+        return _TestDeepStackHooks()
 
 
 class _Stage1VisionConfig(XTunerBaseModelConfig):
@@ -269,6 +342,7 @@ def _make_compose_config() -> _Stage1ComposeConfig:
 
 
 def _build_tiny_compose() -> _Stage1ComposeModel:
+    _ensure_cpu_moe_runtime()
     model = _make_compose_config().build()
     model.to(dtype=torch.bfloat16)
     model.init_weights()
@@ -330,9 +404,9 @@ _STAGE1_SPEC = ModelConformanceSpec(
     build_sample_inputs=_sample_inputs,
     forward_fn=_run_forward,
     domino_forward_fn=_run_domino,
-    device="cuda",
+    device="cuda" if torch.cuda.is_available() else "cpu",
     supports_hf_roundtrip=True,
-    supports_rl_weight_sync=True,
+    supports_rl_weight_sync=torch.cuda.is_available(),
     supports_domino=True,
     supports_sp=True,
     supports_ep=False,
