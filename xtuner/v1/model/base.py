@@ -24,7 +24,7 @@ from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ConfigDict, Field, computed_field, model_validator
 from pydantic.fields import FieldInfo
 from safetensors.torch import save_file
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -50,6 +50,7 @@ from xtuner.v1.module.mtp.config import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0, profile_time_and_memory
 from xtuner.v1.utils.compile import MaybeCompile, is_compiled_function, maybe_compile
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.load_spec import (
     HFSavePlan,
     LoadSpec,
@@ -2677,7 +2678,7 @@ class BaseModel(nn.Module):
         world_size = dist.get_world_size()
 
         # TODO: Support hsdp_sharding_size
-        fsdp_mesh = init_device_mesh(device, (world_size,))
+        fsdp_mesh = get_device_mesh(device, (world_size,))
         return fsdp_mesh
 
     def _collect_full_state_dict(self, module: nn.Module):

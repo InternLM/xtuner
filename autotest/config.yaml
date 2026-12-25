@@ -389,6 +389,78 @@ case:
                        operator: <
             timeout: 10800
 
+    qwen3-5-rl-lmdeploy-mopd-disk-sp4:
+        -
+            type: rl
+            parameters:
+                config: autotest/config/rl_qwen35_9b_mopd_disk_sp4.py
+                infer_backend: lmdeploy
+                output_path: /mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/test_output
+            resource:
+                memory_per_task: 1200
+                envs:
+                    - MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3.5-9B
+                    - TEACHER_27B_MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3.5-27B
+                    - TEACHER_35B_MODEL_PATH=/mnt/shared-storage-user/llmrazor-share/model/Qwen3.5-35B-A3B
+                    - DATA_PATH=/mnt/shared-storage-user/llmrazor-share/data/on_policy_distillation/gsm8k_geo3k_train.json
+                    - XTUNER_USE_LMDEPLOY=1
+                    - XTUNER_USE_FA3=1
+                    - LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1
+                    - NCCL_CUMEM_ENABLE=0
+                    - GRPC_ENABLE_HTTP_PROXY=0
+                    - NVSHMEM_INFO=0
+                    - TRAIN_SP_SIZE=4
+                    - TOTAL_TRAIN_STEPS=32
+                    - TEACHER_PREFETCH=1
+                    - SWAP_OPTIMIZER=1
+            assert_info:
+                base_metric: qwen3-5-rl-lmdeploy-mopd-disk-sp4/tracker.jsonl
+                check_metrics:
+                    -
+                       metric: distillation/reduced_topk_opd_kl
+                       threshold: 0.01
+                       method: absolute
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: distillation/reduced_topk_opd_overlap_fraction
+                       threshold: 0.02
+                       method: absolute
+                       operator: <
+                       aggregate: 80
+                    -
+                       metric: distillation/reduced_topk_opd_student_selected_mass
+                       threshold: 0.01
+                       method: absolute
+                       operator: <
+                    -
+                       metric: distillation/reduced_topk_opd_teacher_selected_mass
+                       threshold: 0.01
+                       method: absolute
+                       operator: <
+                    -
+                       metric: mismatch/mismatch_k3_kl
+                       threshold: 0.001
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/rewards/mean
+                       threshold: 0.15
+                       method: absolute
+                       operator: <
+                    -
+                       metric: response/response_len/mean
+                       threshold: 0.15
+                       method: relative
+                       operator: <
+                    -
+                       metric: time/step
+                       threshold: 0.3
+                       method: relative
+                       operator: <
+                       aggregate: 80
+            timeout: 7200
+
     glm5-3-flash-sft-25B:
         -
             type: sft

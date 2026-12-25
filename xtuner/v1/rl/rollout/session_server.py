@@ -76,6 +76,7 @@ from .session_forest import PrefixMatch, TurnNode, unpack_token_ids
 from .session_routing import (
     DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
     bind_session_id,
+    enable_request_tcp_keepalive,
     split_session_path,
     validate_client_max_size,
 )
@@ -998,6 +999,7 @@ class SessionServer:
     async def _handle_request(self, request: web.Request) -> web.Response:
         """Admit generation requests behind the gate; forward everything else
         directly."""
+        enable_request_tcp_keepalive(request)
         bound_body: dict[str, object] | None = None
         try:
             path_session, path = split_session_path(request.path)

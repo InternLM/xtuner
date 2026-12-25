@@ -26,11 +26,14 @@ Coverage map (one level per TestClass, one level per test):
   - test_fp8_precompute_skipped_when_scale_cache_exists
   - test_lifecycle_timings_are_recorded_for_every_teacher
   - test_disk_teacher_is_rebuilt_and_dropped_for_each_use
-  - test_disk_teacher_destroys_only_process_groups_created_by_its_build
-  - test_prefetch_take_folds_materialize_process_groups_into_ownership
-  - test_prefetch_fallback_releases_materialize_process_groups
   - test_disk_teacher_consumes_cpu_prefetch_and_starts_next
+  - test_disk_teacher_prefetch_not_implemented_falls_back_to_sync_build
   - test_disk_teacher_is_dropped_when_compute_fails
+- TestDeviceMeshReuse: cached DeviceMesh reuse across repeated FSDP rebuilds
+  and distributed re-initialization.
+  - test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit
+  - test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds
+  - test_xtuner_v1_uses_cached_get_device_mesh
 - TestTeacherOutputRegroupAndScatter: sample regrouping, dynamic padding,
   SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
@@ -58,6 +61,7 @@ Coverage map (one level per TestClass, one level per test):
   - test_direct_gkd_loss_and_grad_identical_without_old_logprobs
 """
 
+import ast
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -69,6 +73,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import torch
+import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 
 from recipe.on_policy_distillation.build_teacher_server_commands import (
     build_teacher_launch_server_commands,
@@ -76,8 +82,9 @@ from recipe.on_policy_distillation.build_teacher_server_commands import (
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.loss import LogProbConfig, TopKLogProbConfig
-from xtuner.v1.model import Qwen3Dense4BConfig
+from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config
 from xtuner.v1.model.compose.base import BaseComposeModel
+from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.rl import model_utils as model_utils_module
 from xtuner.v1.rl.distillation import (
     DistillationConfig,
@@ -105,6 +112,9 @@ from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
 from xtuner.v1.rl.trainer import role_worker as role_worker_module
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.train.rl_trainer import BaseRLTrainer, BaseRLTrainerConfig
+from xtuner.v1.utils import dist_utils as dist_utils_module
+from xtuner.v1.utils.dist_utils import get_device_mesh
+from xtuner.v1.utils.interleaved_shard import RuntimeLayout
 
 
 def _make_loss_config(**kwargs: Any) -> DistillationLossConfig:
@@ -369,7 +379,6 @@ class TestTrainTeacherConfig(unittest.TestCase):
         )
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         manager._teacher_configs = [teacher_config]
-        manager._teacher_process_groups = [[]]
         manager._fp8_scale_cache = [None]
 
         with patch(
@@ -450,7 +459,6 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         ]
         manager._teachers = [None]
         manager._teacher_names = ["teacher"]
-        manager._teacher_process_groups = [[]]
         manager._fp8_scale_cache = [None]
         manager._prefetch_enabled = False
         manager._prefetch_executor = None
@@ -649,97 +657,6 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         first_teacher.to_device.assert_called_once()
         second_teacher.to_device.assert_called_once()
 
-    def test_disk_teacher_destroys_only_process_groups_created_by_its_build(self) -> None:
-        # 行为:disk Teacher 释放时只销毁自己 build 期间新建的进程组。
-        manager = self._make_disk_manager()
-        existing_group = object()
-        teacher_group = object()
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
-                return_value=MagicMock(),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(existing_group,), (existing_group, teacher_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-            patch.object(manager, "_synchronize_device"),
-            patch.object(manager, "_empty_device_cache"),
-        ):
-            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher"):
-                pass
-
-        destroy.assert_called_once_with([teacher_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
-    def test_prefetch_take_folds_materialize_process_groups_into_ownership(self) -> None:
-        # 行为:prefetch materialize 期间新建的进程组并入 Teacher ownership,
-        # 保留创建顺序,不立即销毁。
-        manager = self._make_disk_manager()
-        prefetched_teacher = MagicMock()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        # shell-time ownership snapshot already recorded `shell_group`;
-        # materialize (FP8 handler/reduce mesh) registers `fp8_group` after it.
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                return_value=prefetched_teacher,
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIs(teacher, prefetched_teacher)
-        destroy.assert_not_called()
-        self.assertEqual(manager._teacher_process_groups[0], [shell_group, fp8_group])
-
-    def test_prefetch_fallback_releases_materialize_process_groups(self) -> None:
-        # 行为:prefetch 回退到同步加载时,shell 与 materialize 创建的进程组
-        # 一并按创建顺序释放。
-        manager = self._make_disk_manager()
-        future: Future[tuple[MagicMock, MagicMock]] = Future()
-        future.set_result((MagicMock(), MagicMock()))
-        manager._prefetch_executor = MagicMock()
-        manager._prefetch_future = future
-        manager._prefetch_teacher_index = 0
-        shell_group = object()
-        fp8_group = object()
-        manager._teacher_process_groups[0] = [shell_group]
-
-        with (
-            patch(
-                "xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model",
-                side_effect=NotImplementedError("CPU materialization is not supported for Float8 Teachers"),
-            ),
-            patch.object(
-                manager,
-                "_snapshot_process_groups",
-                side_effect=[(shell_group,), (shell_group, fp8_group)],
-            ),
-            patch.object(manager, "_destroy_process_groups") as destroy,
-        ):
-            teacher = manager._take_teacher_prefetch(0)
-
-        self.assertIsNone(teacher)
-        destroy.assert_called_once_with([shell_group, fp8_group])
-        self.assertEqual(manager._teacher_process_groups, [[]])
-
     def test_disk_teacher_consumes_cpu_prefetch_and_starts_next(self) -> None:
         # 行为:onload 优先消费 prefetch future,并预取下一个 Teacher。
         manager = self._make_disk_manager()
@@ -772,6 +689,35 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
         self.assertIsNone(manager._prefetch_future)
         self.assertIsNone(manager._prefetch_teacher_index)
 
+    def test_disk_teacher_prefetch_not_implemented_falls_back_to_sync_build(self) -> None:
+        # 行为:后台 prepare_hf 对 FP8 checkpoint 抛出 NotImplementedError 时,清空预取状态并回退到同步 GPU 加载。
+        manager = self._make_disk_manager()
+        fallback_teacher = MagicMock()
+        future: Future[tuple[MagicMock, MagicMock]] = Future()
+        future.set_exception(NotImplementedError("Loading FP8 checkpoint tensors directly to CPU is not supported"))
+        manager._prefetch_executor = MagicMock()
+        manager._prefetch_future = future
+        manager._prefetch_teacher_index = 0
+
+        with (
+            patch("xtuner.v1.rl.distillation.train_teacher_manager.materialize_frozen_model") as materialize,
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+                return_value=fallback_teacher,
+            ) as sync_build,
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_empty_device_cache"),
+        ):
+            with manager._teacher_on_device(0, TrainTeacherTimings(), "teacher") as teacher:
+                self.assertIs(teacher, fallback_teacher)
+
+        materialize.assert_not_called()
+        sync_build.assert_called_once()
+        fallback_teacher.to_device.assert_called_once()
+        self.assertIsNone(manager._prefetch_future)
+        self.assertIsNone(manager._prefetch_teacher_index)
+        self.assertIsNone(manager._teachers[0])
+
     def test_disk_teacher_is_dropped_when_compute_fails(self) -> None:
         # 行为:Teacher 前向异常时 disk Teacher 被丢弃并回收设备缓存。
         manager = self._make_disk_manager()
@@ -790,6 +736,197 @@ class TestTrainTeacherManagerLifecycle(unittest.TestCase):
 
         self.assertIsNone(manager._teachers[0])
         empty_cache.assert_called_once_with()
+
+
+class TestDeviceMeshReuse(unittest.TestCase):
+    """进程级 DeviceMesh 按拓扑缓存复用与异构 disk Teacher 跨步重建行为。"""
+
+    def setUp(self) -> None:
+        if dist.is_initialized():
+            self.skipTest("Requires isolated single-rank gloo process group")
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+    @staticmethod
+    def _clear_dtensor_sharding_cache() -> None:
+        dispatcher = getattr(DTensor, "_op_dispatcher", None)
+        propagator = getattr(dispatcher, "sharding_propagator", None)
+        propagate_fn = getattr(propagator, "propagate_op_sharding", None)
+        cache = getattr(propagate_fn, "cache", None)
+        if hasattr(cache, "cache_clear"):
+            cache.cache_clear()
+
+    def tearDown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        self._clear_dtensor_sharding_cache()
+
+    @staticmethod
+    def _make_tiny_dense_cfg(hidden_size: int) -> Qwen3Dense4BConfig:
+        return Qwen3Dense4BConfig(
+            vocab_size=64,
+            max_position_embeddings=64,
+            num_hidden_layers=1,
+            max_window_layers=1,
+            hidden_size=hidden_size,
+            intermediate_size=hidden_size * 2,
+            attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=16, qk_norm=True),
+            compile_cfg=False,
+        )
+
+    @staticmethod
+    def _make_tiny_moe_cfg(hidden_size: int) -> Qwen3MoE30BA3Config:
+        return Qwen3MoE30BA3Config(
+            vocab_size=64,
+            max_position_embeddings=64,
+            num_hidden_layers=1,
+            max_window_layers=1,
+            hidden_size=hidden_size,
+            intermediate_size=hidden_size * 2,
+            moe_intermediate_size=hidden_size,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            ep_size=1,
+            dispatcher=None,
+            attention=MHAConfig(num_attention_heads=2, num_key_value_heads=2, head_dim=16, qk_norm=True),
+            compile_cfg=False,
+        )
+
+    @staticmethod
+    def _collect_dtensor_groups(model: torch.nn.Module) -> dict[str, tuple[dist.ProcessGroup, ...]]:
+        groups: dict[str, tuple[dist.ProcessGroup, ...]] = {}
+        for name, param in model.named_parameters():
+            if isinstance(param, DTensor):
+                layout = RuntimeLayout.from_dtensor(param)
+                groups[name] = tuple(shard.group for shard in layout.ordered_shards)
+        return groups
+
+    def test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit(self) -> None:
+        # 行为:相同拓扑复用同一通信组,不同 shape/dim_names 隔离缓存,未初始化时显式报错,分布式重启后自动刷新全部缓存。
+        mesh_1 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        mesh_2 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        self.assertIs(mesh_1, mesh_2)
+        self.assertIs(mesh_1.get_group(0), mesh_2.get_group(0))
+
+        mesh_diff_names = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.ep"))
+        mesh_1d = get_device_mesh("cpu", (1,))
+        self.assertIsNot(mesh_1, mesh_diff_names)
+        self.assertIsNot(mesh_1, mesh_1d)
+        self.assertIs(mesh_1d, get_device_mesh("cpu", (1,)))
+
+        dist.destroy_process_group()
+        with self.assertRaises(RuntimeError):
+            get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+        mesh_3 = get_device_mesh("cpu", (1, 1), mesh_dim_names=("default.fsdp", "default.others"))
+        mesh_1d_after = get_device_mesh("cpu", (1,))
+        self.assertIsNot(mesh_1, mesh_3)
+        self.assertIsNot(mesh_1d, mesh_1d_after)
+        self.assertIsNotNone(mesh_3.get_group(0))
+
+    def test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds(self) -> None:
+        # 行为:异构 Dense/MoE disk Teacher 经由 TrainTeacherManager 跨两轮重建与释放,
+        # 第 2 轮不再新建通信组且 DTensor 通信组解析持续有效。
+        # 改前:每轮重建新建多维 DeviceMesh 并在释放后 destroy_process_group,第 2 轮命中
+        # DTensor ShardingPropagator LRU 缓存绑上已销毁通信组而抛 RuntimeError。
+        # 改后:按拓扑复用进程级 DeviceMesh,第 2 轮 0 新增通信组且 DTensor 组解析一致。
+        student_cfg = self._make_tiny_dense_cfg(hidden_size=32)
+        dense_teacher_cfg = self._make_tiny_dense_cfg(hidden_size=64)
+        moe_teacher_cfg = self._make_tiny_moe_cfg(hidden_size=64)
+        fsdp_cfg = FSDPConfig(torch_compile=False, cpu_offload=False, ep_size=1, requires_grad=False)
+
+        manager_cfg = TrainTeacherManagerConfig(
+            teachers=[
+                TrainTeacherConfig(
+                    name="dense_teacher",
+                    model_path="/models/dense_teacher",
+                    model_cfg=dense_teacher_cfg,
+                    fsdp_cfg=fsdp_cfg,
+                    residency="disk",
+                ),
+                TrainTeacherConfig(
+                    name="moe_teacher",
+                    model_path="/models/moe_teacher",
+                    model_cfg=moe_teacher_cfg,
+                    fsdp_cfg=fsdp_cfg,
+                    residency="disk",
+                ),
+            ],
+            data_source_teacher_map={"gsm8k": "dense_teacher", "geo3k": "moe_teacher"},
+            target_config=TeacherTargetConfig(mode="topk", top_k=8),
+            prefetch=False,
+        )
+        manager = manager_cfg.build(chunk_size=128)
+
+        def _build_cpu_teacher(cfg: Any, _path: Any, cfg_fsdp: FSDPConfig, **_kw: Any) -> Any:
+            with torch.device("meta"):
+                model = cfg.build()
+            return model.fully_shard(cfg_fsdp, materialize_device="cpu")
+
+        real_init_device_mesh = dist_utils_module.init_device_mesh
+        with (
+            patch("xtuner.v1.model.base.DEVICE", "cpu"),
+            patch("xtuner.v1.model.dense.dense.DEVICE", "cpu"),
+            patch("xtuner.v1.model.moe.moe.DEVICE", "cpu"),
+            patch("xtuner.v1.rl.distillation.train_teacher_manager.DEVICE", "cpu"),
+            patch("torch.cuda.Stream", return_value=MagicMock()),
+            patch.object(dist_utils_module, "init_device_mesh", wraps=real_init_device_mesh) as init_mesh_spy,
+            patch(
+                "xtuner.v1.rl.distillation.train_teacher_manager.build_frozen_model",
+                side_effect=_build_cpu_teacher,
+            ),
+            patch.object(manager, "_synchronize_device"),
+            patch.object(manager, "_empty_device_cache"),
+        ):
+            student = _build_cpu_teacher(student_cfg, "/models/student", fsdp_cfg)
+            self.assertTrue(self._collect_dtensor_groups(student))
+
+            step1_groups: list[dict[str, tuple[dist.ProcessGroup, ...]]] = []
+            for idx, name in enumerate(("dense_teacher", "moe_teacher")):
+                with manager._teacher_on_device(idx, TrainTeacherTimings(), name) as teacher:
+                    groups = self._collect_dtensor_groups(teacher)
+                    self.assertTrue(groups)
+                    step1_groups.append(groups)
+                self.assertIsNone(manager._teachers[idx])
+
+            calls_after_step1 = init_mesh_spy.call_count
+            self.assertGreaterEqual(calls_after_step1, 2)
+
+            for idx, name in enumerate(("dense_teacher", "moe_teacher")):
+                with manager._teacher_on_device(idx, TrainTeacherTimings(), name) as teacher:
+                    step2_groups = self._collect_dtensor_groups(teacher)
+                    self.assertEqual(step2_groups.keys(), step1_groups[idx].keys())
+                    for param_name, expected_pgs in step1_groups[idx].items():
+                        for pg1, pg2 in zip(expected_pgs, step2_groups[param_name]):
+                            self.assertIs(pg1, pg2)
+                self.assertIsNone(manager._teachers[idx])
+
+            # 第 2 轮重建 Dense 与 MoE Teacher 全部命中缓存,不再调用 init_device_mesh 新建组。
+            self.assertEqual(init_mesh_spy.call_count, calls_after_step1)
+
+    def test_xtuner_v1_uses_cached_get_device_mesh(self) -> None:
+        # 行为:xtuner/v1 生产代码禁止绕过 get_device_mesh 直接导入或调用 init_device_mesh,
+        # 防止未来新增模型(含被 ruff 排除的 modeling_*)静默重新引入通信组泄漏。
+        repo_root = Path(__file__).resolve().parents[2]
+        allowed = {
+            repo_root / "xtuner/v1/utils/dist_utils.py",
+            repo_root / "xtuner/v1/utils/test_utils.py",
+        }
+        violations: list[str] = []
+        for path in sorted((repo_root / "xtuner/v1").rglob("*.py")):
+            if path in allowed:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and any(alias.name == "init_device_mesh" for alias in node.names):
+                    violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+                elif isinstance(node, ast.Call) and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "init_device_mesh")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "init_device_mesh")
+                ):
+                    violations.append(f"{path.relative_to(repo_root)}:{node.lineno}")
+        self.assertEqual(violations, [], f"Direct init_device_mesh usage found: {violations}")
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
@@ -864,7 +1001,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         manager._teacher_names = [f"teacher_{i}" for i in range(len(teachers))]
         manager._teacher_is_composed = [False] * len(teachers)
         manager._teachers = list(teachers)
-        manager._teacher_process_groups = [[] for _ in teachers]
         manager._fp8_scale_cache = [None for _ in teachers]
         manager._prefetch_enabled = False
         manager._prefetch_executor = None

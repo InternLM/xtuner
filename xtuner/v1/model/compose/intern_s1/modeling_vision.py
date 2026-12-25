@@ -25,7 +25,7 @@ from xtuner.v1.model import BaseModel
 from xtuner.v1.config import FSDPConfig
 from .intern_s1_config import InternS1VisionConfig
 from xtuner.v1.float8.float8_handler import Float8Handler
-from torch.distributed.device_mesh import init_device_mesh
+from xtuner.v1.utils.dist_utils import get_device_mesh
 import torch.distributed as dist
 from xtuner.v1.utils.compile import maybe_compile
 from torch.distributed.fsdp import (
@@ -53,7 +53,7 @@ def init_world_mesh():
     world_size = dist.get_world_size()
 
     # TODO: Support hsdp_sharding_size
-    fsdp_mesh = init_device_mesh(device, (world_size,))
+    fsdp_mesh = get_device_mesh(device, (world_size,))
     return fsdp_mesh
 
 
