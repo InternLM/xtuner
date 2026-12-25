@@ -33,8 +33,12 @@ def is_data_uri(value: str) -> bool:
     return value.startswith("data:")
 
 
-def decode_image_data_uri(value: str) -> bytes:
-    """Validate and decode the base64 payload without exposing it in error messages."""
+def load_image_data_uri(value: str) -> Image.Image:
+    """Decode a canonical image data URI into an independent RGB image.
+
+    Error messages deliberately omit the URI and suppress decoder exceptions that could expose the input. No temporary
+    file or network access is used.
+    """
     header, separator, payload = value.partition(",")
     if not separator or _IMAGE_HEADER.fullmatch(header) is None or not payload:
         raise ValueError("Invalid image data URI: expected data:image/<subtype>;base64,<payload>")
@@ -45,12 +49,6 @@ def decode_image_data_uri(value: str) -> bytes:
     # validate=True alone accepts nonzero pad bits and some unnecessary padding.
     if base64.b64encode(image_bytes).decode("ascii") != payload:
         raise ValueError("Invalid image data URI: noncanonical base64 payload")
-    return image_bytes
-
-
-def load_image_data_uri(value: str) -> Image.Image:
-    """Decode a canonical image data URI into an independent RGB image."""
-    image_bytes = decode_image_data_uri(value)
     try:
         with io.BytesIO(image_bytes) as buffer, Image.open(buffer) as image:
             return image.convert("RGB")

@@ -31,7 +31,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from PIL import Image, ImageFile
+from PIL import Image
 from pydantic import ValidationError
 from tokenizers import Tokenizer, models
 
@@ -54,7 +54,6 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.mllm_tokenize_fn import DeepseekV41VLTokenizeFnConfig, DeepseekV41VLTokenizeFunction
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_image import plan_image_grid, preprocess_image
-from xtuner.v1.datasets.vlm_jsonl import VLMJsonlDataset
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
 
 
@@ -333,66 +332,6 @@ class TestCachePath:
         with patch.object(Image, "open", side_effect=AssertionError("unexpected image I/O")):
             assert function(item)["num_img_tokens"] == [18, 9]
 
-    @pytest.mark.parametrize("embedded", [False, True])
-    def test_missing_size_reads_only_header(self, tokenizer, model_path, tmp_path, embedded):
-        # 非方形 JPEG 带旋转标记，缓存与训练均按 Pillow 原始宽高计数。
-        path = tmp_path / "rotated.jpg"
-        exif = Image.Exif()
-        exif[274] = 6
-        Image.new("RGB", (126, 42)).save(path, exif=exif)
-        url = "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode() if embedded else path.name
-        item = _item(blocks_before=[{"type": "image_url", "image_url": {"url": url}}])
-        function = build(tokenizer, model_path, min_pixels=1)
-        function.set_state("cache")
-        warnings = []
-        logger = get_logger()
-        sink = logger.add(warnings.append, level="WARNING", filter=lambda record: "image_wh" in record["message"])
-        try:
-            with patch.object(ImageFile.ImageFile, "load", side_effect=AssertionError("decoded pixels")):
-                cached = function(item, media_root=str(tmp_path))
-                assert function(item, media_root=str(tmp_path)) == cached
-        finally:
-            logger.remove(sink)
-        assert len(warnings) == 1
-        function.set_state("runtime")
-        runtime = function(item, media_root=str(tmp_path))
-        assert cached["num_tokens"] == runtime["num_tokens"] == len(runtime["input_ids"]) > 0
-        assert cached["num_img_tokens"] == runtime["num_img_tokens"] == [27]
-        assert runtime["image_grid_thw"].tolist() == [[1, 3, 9]]
-
-    @pytest.mark.parametrize("tag", [None, "fixed"])
-    def test_cache_key_includes_media_root(self, tokenizer, model_path, tmp_path, monkeypatch, tag):
-        # 同一份标注在 A 缺图，在 B 有图，两次切换均不能复用另一个根目录的过滤结果。
-        monkeypatch.setenv("XTUNER_TOKENIZE_WORKERS", "1")
-        empty, valid = tmp_path / "empty", tmp_path / "valid"
-        empty.mkdir()
-        valid.mkdir()
-        Image.new("RGB", (84, 42)).save(valid / "a.png")
-        annotation = tmp_path / "images.jsonl"
-        row = _item(blocks_before=[{"type": "image_url", "image_url": "a.png"}])
-        annotation.write_text(json.dumps(_item()) + "\n" + json.dumps(row) + "\n")
-        cache = tmp_path / "cache"
-        fn = build(tokenizer, model_path, min_pixels=1)
-
-        def dataset(root):
-            return VLMJsonlDataset(
-                anno_path=annotation,
-                tokenize_fn=fn,
-                media_root=str(root),
-                cache_dir=cache,
-                cache_tag=tag,
-                enable_mmap_shared=True,
-            )
-
-        monkeypatch.chdir(empty)
-        assert len(dataset("")) == 1
-        loaded = dataset(valid)
-        assert len(loaded) == 2 and loaded.num_tokens[1] == loaded[1]["num_tokens"]
-        assert loaded[1]["num_img_tokens"] == [18]
-        assert len(dataset(empty)) == 1
-        assert len(list(cache.glob("*/offsets.npy"))) == 1
-        assert len(list(cache.glob("*/*/jsonl_meta"))) == 2
-
     def test_assistant_image_cutoff(self, tokenizer, model_path, tmp_path):
         # 图前、图内、图后和 EOS 前的上限都必须连同本轮文本和图像一起回退。
         Image.new("RGB", (42, 42)).save(tmp_path / "a.png")
@@ -450,7 +389,7 @@ class TestCachePath:
             )
         finally:
             logger.remove(sink)
-        assert "require image_wh" in "".join(warnings) and "SECRET" not in "".join(warnings)
+        assert "Missing image_wh" in "".join(warnings) and "SECRET" not in "".join(warnings)
         path = tmp_path / "a.png"
         Image.new("RGB", (42, 42)).save(path)
         payload = base64.b64encode(path.read_bytes()).decode()
@@ -460,42 +399,19 @@ class TestCachePath:
             fn(_item(blocks_before=[block]))
         assert payload not in str(error.value)
 
-    def test_mixed_sizes_in_dataset(self, tokenizer, model_path, tmp_path, monkeypatch):
-        # 前后两张缺尺寸时，中间一张仍按自己的尺寸校验，JSONL 缓存与训练复用相同的 media_root。
-        monkeypatch.setenv("XTUNER_TOKENIZE_WORKERS", "1")
-        paths = [(84, 42, "a.png"), (42, 42, "b.png"), (42, 126, "c.png")]
-        for width, height, name in paths:
-            Image.new("RGB", (width, height)).save(tmp_path / name)
-        item = _item(paths)
-        blocks = item["messages"][0]["content"]
-        for index in (0, 2):
-            del blocks[index]["image_url"]["image_wh"]
-        annotation = tmp_path / "images.jsonl"
-        annotation.write_text(json.dumps(item) + "\n")
-        function = build(tokenizer, model_path, min_pixels=1)
-        dataset = VLMJsonlDataset(anno_path=annotation, tokenize_fn=function, media_root=str(tmp_path))
-        assert len(dataset) == 1
-        runtime = dataset[0]
-        assert dataset.num_tokens[0] == runtime["num_tokens"] > 0
-        assert runtime["num_img_tokens"] == [18, 9, 27]
-        blocks[1]["image_url"]["image_wh"] = [84, 42]
-        with pytest.raises(RuntimeError, match="does not match"):
-            function(item, media_root=str(tmp_path))
-
     @pytest.mark.parametrize(
         "url",
         ["s3://bucket/a", "http://host/a", "https://host/a", "absent.png", "broken.png", "data:image/png;base64,?"],
     )
     def test_unavailable_image_without_size_is_discarded(self, tokenizer, model_path, tmp_path, url):
-        # 缺失尺寸的远端或损坏图片只丢弃当前样本，远端不尝试打开。
+        # 缓存路径缺 image_wh 时直接丢弃样本，不触发任何磁盘或远端读图 I/O。
         (tmp_path / "broken.png").write_bytes(b"bad image")
         item = _item(blocks_before=[{"type": "image_url", "image_url": {"url": url}}])
         function = build(tokenizer, model_path)
         function.set_state("cache")
         with patch.object(Image, "open", wraps=Image.open) as opened:
             assert _discarded(function(item, media_root=str(tmp_path)))
-            if "://" in url:
-                opened.assert_not_called()
+            opened.assert_not_called()
 
     def test_a_size_that_disagrees_with_the_image(self, tokenizer, model_path, images):
         """The cache counts from the size in the data; the runtime refuses an

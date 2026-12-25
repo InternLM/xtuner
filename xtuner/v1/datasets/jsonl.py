@@ -293,8 +293,8 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         self._has_chunk = isinstance(tokenize_fn, LongTextPretrainTokenizeFunction)
 
-        tok_hash = self._cache_hash(tokenize_fn) if isinstance(tokenize_fn, CachableTokenizeFunction) else None
-        if cache_tag is not None and (cached := self._get_cached_tag(cache_tag, tok_hash)) is not None:
+        tok_cache_dir: str | None = None  # set inside cache_dir branch when tokenize_fn is CachableTokenizeFunction
+        if cache_tag is not None and (cached := self._get_cached_tag(cache_tag, tokenize_fn)) is not None:
             logger.debug(f"[Dataset] Load cached [{self.name}]{self.path} of cache tags {cache_tag}.")
             offset_path = cached["offsets"]
             meta_path = cached.get("jsonl_meta")
@@ -381,7 +381,8 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
             offsets = np.load(_cached_file, mmap_mode="r" if enable_mmap_shared else None)
 
-            if tok_hash is not None:
+            if tokenize_fn and isinstance(tokenize_fn, CachableTokenizeFunction):
+                tok_hash = tokenize_fn.hash()
                 tok_cache_dir = os.path.join(file_cache_dir, tok_hash)
                 if tok_hash not in os.listdir(file_cache_dir):
                     if get_rank() == 0:
@@ -453,11 +454,15 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         ################################## Post-processing of offsets, num_tokens and _meta #######################################
 
+        tok_hash_str = ""
+        if isinstance(tokenize_fn, CachableTokenizeFunction):
+            tok_hash_str = tokenize_fn.hash()
+
         job_discriminator = os.environ.get("MASTER_PORT", "")
         tmp_dir = os.path.join(
             "/tmp",
             hashlib.md5(
-                f"jsonl_mmap_{self.path}_{sample_ratio}_{max_length}_{tok_hash or ''}_{job_discriminator}".encode()
+                f"jsonl_mmap_{self.path}_{sample_ratio}_{max_length}_{tok_hash_str}_{job_discriminator}".encode()
             ).hexdigest(),
         )
 
@@ -628,22 +633,16 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         return offsets
 
-    def cache_row_callable(self) -> Callable[[dict], Any]:
-        """Bind dataset context once, keeping metadata hooks on the original tokenizer."""
-        assert self.tokenize_fn is not None
-        return self.tokenize_fn
-
     @staticmethod
     def _tokenize_by_offset(
         data: bytes,
-        tokenize_fn: Callable[[dict], Any],
-        cache_extra_item: Callable = _empty_cache_extras,
+        tokenize_fn: Callable[[dict], CacheItem | BaseModel],
     ) -> dict:
-        item = json.loads(data.decode())
-        tokenized = tokenize_fn(item)
+        line = data.decode()
+        tokenized = tokenize_fn(json.loads(line))
         if isinstance(tokenized, dict):
             res = {"num_tokens": tokenized["num_tokens"], "proxy_attn_flops": tokenized["proxy_attn_flops"]}
-            res.update(cache_extra_item(tokenized))
+            res.update(getattr(tokenize_fn, "cache_extra_item", _empty_cache_extras)(tokenized))
             if "chunks" in tokenized:
                 tokenized = cast(dict[str, Any], tokenized)
                 res["chunks"] = tokenized["chunks"]
@@ -691,11 +690,8 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         assert self._shared_memory is not None and self._shared_memory.name is not None
         shm_name = self._shared_memory.name
-        worker = partial(
-            self._tokenize_by_offset,
-            tokenize_fn=self.cache_row_callable(),
-            cache_extra_item=getattr(self.tokenize_fn, "cache_extra_item", _empty_cache_extras),
-        )
+        worker = partial(JsonlDataset._tokenize_by_offset, tokenize_fn=self.tokenize_fn)
+
         if self.tokenizer_workers > 1:
             chunked_size = XTUNER_TOKENIZE_CHUNK_SIZE
             # chunked_range = list(batched(range_list_shard, math.ceil(len(range_list_shard) / self.tokenizer_workers)))
@@ -822,12 +818,9 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
             self._shared_memory.unlink()
         self._shared_memory = None
 
-    def _cache_hash(self, tokenize_fn: CachableTokenizeFunction) -> str:
-        return tokenize_fn.hash()
-
-    def _get_cached_tag(self, tag: str, tok_hash: str | None) -> dict | None:
+    def _get_cached_tag(self, tag: str, tokenizer_fn: CachableTokenizeFunction | Callable | None) -> dict | None:
         """Check if the dataset is cached with the given tag."""
-        if tok_hash is None:
+        if not isinstance(tokenizer_fn, CachableTokenizeFunction):
             return None
 
         if self.meta_path is None or not os.path.exists(self.meta_path):
@@ -851,6 +844,8 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         if dist.is_initialized():
             dist.barrier()
+
+        tok_hash = tokenizer_fn.hash()
 
         return meta.get("tags", {}).get(tag, {}).get(self.path, {}).get(tok_hash)
 

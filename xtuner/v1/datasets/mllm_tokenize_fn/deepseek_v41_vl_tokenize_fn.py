@@ -1,16 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-Each image block is rendered as a placeholder and expanded into its unsupervised
-image span. The cache uses ``image_wh`` when present and reads only the header of a local or embedded
-image otherwise. Remote images require ``image_wh``. The runtime produces the patches and checks
-any supplied sizes. Both paths tokenize the conversation the same way.
+Each image block is rendered as a placeholder and expanded into its unsupervised image span.
+The cache path requires ``image_wh`` on each image block; the runtime produces the patches and
+checks any supplied sizes. Both paths tokenize the conversation the same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """
 
 from collections.abc import Mapping, Sequence
-from io import BytesIO
 from pathlib import Path
 from typing import Tuple
 
@@ -40,7 +38,7 @@ from .base_mllm_tokenize_fn import (
     load_image,
 )
 from .deepseek_v41_image import ImageGrid, load_image_sizing, plan_image_grid, preprocess_image
-from .image_data_uri import decode_image_data_uri, is_data_uri, load_image_data_uri
+from .image_data_uri import is_data_uri, load_image_data_uri
 from .qwen3_vl_utils import Qwen3VLOSSLoader
 
 
@@ -161,7 +159,6 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 **oss_loader_cfg.backend_kwargs,
             )
         self.data_name = Path(anno_name).name
-        self._warned_missing_image_wh = False
         sizing = self.sizing
         # Every parameter that changes the number of tokens of a sample goes into the hash: it is the
         # only thing that invalidates the on-disk length cache. The directory of the checkpoint is
@@ -190,38 +187,21 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         )
 
     def __call__(self, item: dict, media_root: str = "", **kwargs) -> DeepseekV41VLDataItem | CacheItem:
-        # 解析后的消息和媒体根目录仅在本次采集与编码之间共享。
-        return super().__call__({**item, "_media_root": media_root}, media_root=media_root, **kwargs)
+        # 浅拷贝隔离临时 _chat 字段，避免污染调用方原始样本字典。
+        return super().__call__(dict(item), media_root=media_root, **kwargs)
 
     # ---- images ----
 
     def calc_num_tokens_multi_modal_get_item(self, data_item: dict) -> CacheItem:
         grids = []
-        for image_file, size in zip(self._image_path, self._image_wh_list, strict=True):
-            width, height = size or self._read_image_size(image_file, data_item["_media_root"])
+        for size in self._image_wh_list:
+            if size is None:
+                raise RuntimeError("Missing image_wh; cache path requires [width, height] on every image block")
+            width, height = size
             grids.append(plan_image_grid(width, height, self.sizing))
         input_ids, _, _, kept = self._tokenize(data_item, grids)
         # A cut that drops every image leaves an item that counts zero image tokens, as a text item does.
         return {"num_tokens": len(input_ids), "num_img_tokens": [grid.num_patches for grid in grids[:kept]] or [0]}
-
-    def _read_image_size(self, image_file: str, media_root: str) -> tuple[int, int]:
-        embedded = is_data_uri(image_file)
-        path = "data URI" if embedded else get_image_path(image_file, media_root)
-        if "://" in path:
-            raise RuntimeError("Remote images require image_wh")
-        try:
-            source = BytesIO(decode_image_data_uri(image_file)) if embedded else path
-            with Image.open(source) as image:
-                # 与运行时一致，直接使用 Pillow 的宽高，不额外按 EXIF 旋转。
-                size = image.size
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-            raise RuntimeError("Missing image_wh and cannot read image header") from None
-        if not self._warned_missing_image_wh:
-            logger.warning(
-                f"{self.data_name}: reading image headers for missing image_wh. Supply [width, height] to avoid cache I/O."
-            )
-            self._warned_missing_image_wh = True
-        return size
 
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> DeepseekV41VLDataItem:
         patches_list: list[torch.Tensor] = []

@@ -652,8 +652,11 @@ class TestOfficial1214Parity:
             sample = {"messages": [{"role": "user", "content": [block]}, {"role": "assistant", "content": "ok"}]}
             fn.set_state("cache")
             cached = fn(sample, media_root=str(tmp_path))
-            assert cached["num_tokens"] == len(ref["input_ids"])
-            assert cached["num_img_tokens"] == ref["num_img_tokens"]
+            if with_size:
+                assert cached["num_tokens"] == len(ref["input_ids"])
+                assert cached["num_img_tokens"] == ref["num_img_tokens"]
+            else:
+                assert cached["num_tokens"] == 0 and cached["num_img_tokens"] == [0]
             fn.set_state("runtime")
             out = fn(sample, media_root=str(tmp_path))
             assert out["input_ids"] == ref["input_ids"]
