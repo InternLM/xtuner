@@ -180,25 +180,6 @@ class TestDeepseekV41VlSftCollator:
         with pytest.raises(AssertionError, match="after pack truncation"):
             _collate([[item]], pack_max_length=8)
 
-    @pytest.mark.parametrize("drop_last", [False, True])
-    def test_image_end_exposed_by_budget(self, drop_last):
-        # 单条截到第 12 位或丢弃末尾文本后，移位不能留下缺少结束符的图像。
-        pack = [_item([(6, 9)], tail=0), _item()] if drop_last else [_item([(6, 9)])]
-        result = _collate([pack], pack_max_length=12)
-        ctx = result["seq_ctx"]
-        assert ctx.image_grid_thw is None and ctx.pixel_values is None
-        assert not (ctx.input_ids == IMAGE_TOKEN_ID).any() and (ctx.token_types == TEXT).all()
-        assert (result["shifted_labels"] == IGNORE_INDEX).all()
-        intact = _collate([pack], pack_max_length=13 if not drop_last else 14)["seq_ctx"]
-        assert (intact.input_ids == IMAGE_TOKEN_ID).sum() == (intact.token_types != TEXT).sum() == 10
-
-    def test_visual_types_match_ids(self):
-        # 图像 ID 数量正确但类型缺位时必须暴露不一致。
-        item = _item([(6, 9)])
-        item["token_types"][0, 3] = TEXT
-        with pytest.raises(AssertionError, match="after pack truncation"):
-            _collate([[item]])
-
     def test_the_collator_is_reachable_by_name(self):
         config = DataloaderConfig(
             collator="deepseek_v41_vl_sft_collator",

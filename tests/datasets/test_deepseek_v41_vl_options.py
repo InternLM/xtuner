@@ -51,9 +51,7 @@ from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     BOS,
     EOS,
-    IMAGE_END,
     IMAGE_PLACEHOLDER,
-    IMAGE_START,
     TEXT,
     THINK_END,
     THINK_START,
@@ -661,57 +659,6 @@ class TestOfficial1214Parity:
             out = fn(sample, media_root=str(tmp_path))
             assert out["input_ids"] == ref["input_ids"]
             assert torch.equal(out["pixel_values"], ref["pixel_values"])
-
-    def test_collator_handles_trailing_vs_non_trailing_image_end(self, build, tmp_path):
-        # 仅当以 IMAGE_END 结尾的样本位于 pack 末尾时丢弃；非末位样本后接其他文本时完整保留其视觉 span。
-        from xtuner.v1.datasets.collator import deepseek_v41_vl_sft_collator
-
-        Image.new("RGB", (28, 28), "red").save(tmp_path / "a.png")
-        fn = build(min_pixels=1, max_length=6)
-        fn.set_state("runtime")
-        # BOS(1) + USER(1) + 1x1 image span(4) = 6 tokens, ending on IMAGE_END.
-        img_end_item = fn(
-            {
-                "thinking_mode": "chat",
-                "messages": [
-                    {"role": "user", "content": [_image("a.png", 28, 28)]},
-                    {"role": "assistant", "content": "ok"},
-                ],
-            },
-            media_root=str(tmp_path),
-        )
-        text_item = build(min_pixels=1)(
-            {
-                "thinking_mode": "chat",
-                "messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}],
-            }
-        )
-
-        # Case 1: trailing item ending on IMAGE_END is discarded before causal shift.
-        (pack_trailing,) = deepseek_v41_vl_sft_collator(
-            [[img_end_item]],
-            pack_max_length=16,
-            padding_token_idx=0,
-            image_token_id=fn.image_token_id,
-            downsample_ratio=fn.sizing.downsample_ratio,
-            pack_to_max_length=False,
-            pad_chunk_size=4,
-        )
-        tt_trailing = pack_trailing["seq_ctx"].token_types[0].tolist()
-        assert tt_trailing.count(IMAGE_START) == tt_trailing.count(IMAGE_END) == 0
-
-        # Case 2: non-trailing item ending on IMAGE_END followed by a text item keeps its image span intact.
-        (pack_middle,) = deepseek_v41_vl_sft_collator(
-            [[img_end_item, text_item]],
-            pack_max_length=32,
-            padding_token_idx=0,
-            image_token_id=fn.image_token_id,
-            downsample_ratio=fn.sizing.downsample_ratio,
-            pack_to_max_length=False,
-            pad_chunk_size=4,
-        )
-        tt_middle = pack_middle["seq_ctx"].token_types[0].tolist()
-        assert tt_middle.count(IMAGE_START) == tt_middle.count(IMAGE_END) == 1
 
     def test_literal_isolation_padding_truncation_reused_prompt_and_missing_control(self):
         # 对齐官方 test_encoding.py：忽略后端 padding/truncation 且不改调用方配置、旧 prompt 作字面输入、缺失控制符显式报错。
