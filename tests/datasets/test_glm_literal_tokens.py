@@ -284,14 +284,23 @@ def test_ordinary_ids_labels_and_render_api_are_unchanged(tokenizer, chat):
         assert fast(tokenizer, messages, tools=tools) == slow(tokenizer, messages, tools=tools)
 
 
-def test_original_tokenizer_and_cached_backend_are_preserved(tokenizer, chat):
+@pytest.mark.parametrize("batch_settings", [False, True])
+def test_original_tokenizer_and_cached_backend_are_preserved(tokenizer, chat, batch_settings):
+    # 启用批处理选项不应改变 GLM 的正文、控制符、监督或调用方配置。
+    tokenizer = copy.deepcopy(tokenizer)
     _, fast, _ = chat
-    before = tokenizer.backend_tokenizer.to_str()
     messages, _ = _fixture("assistant", "<tool_call><|endoftext|>")
-    fast(tokenizer, messages)
-    backend = literal_tokens._content_tokenizer(tokenizer)
-    fast(tokenizer, messages)
-    assert literal_tokens._content_tokenizer(tokenizer) is backend
+    expected = fast(tokenizer, messages)
+    raw = tokenizer.backend_tokenizer
+    if batch_settings:
+        raw.enable_padding(length=32, pad_id=2)
+        raw.enable_truncation(max_length=2)
+    before = raw.to_str()
+    assert fast(tokenizer, messages) == expected
+    version = literal_tokens._backend_version(raw)
+    backend = literal_tokens._content_tokenizer(*version)
+    assert fast(tokenizer, messages) == expected
+    assert literal_tokens._content_tokenizer(*version) is backend
     assert backend.get_vocab() == tokenizer.get_vocab()
     assert all(token.special for token in backend.get_added_tokens_decoder().values())
     assert tokenizer.backend_tokenizer.to_str() == before
@@ -307,7 +316,7 @@ def test_content_backend_rejects_missing_special_promotion(tokenizer, monkeypatc
 
     monkeypatch.setattr(literal_tokens.copy, "deepcopy", lambda _: BackendWithoutSpecialPromotion())
     with pytest.raises(AssertionError, match="special"):
-        literal_tokens._content_tokenizer.__wrapped__(tokenizer)
+        literal_tokens._content_tokenizer.__wrapped__(*literal_tokens._backend_version(tokenizer.backend_tokenizer))
 
 
 def test_multiturn_reasoning_clearing_and_generation_prompt(tokenizer, chat):

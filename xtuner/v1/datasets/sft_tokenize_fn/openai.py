@@ -111,10 +111,9 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
 class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
     """The text SFT entry point of DeepSeek-V4.1.
 
-    ``OpenaiTokenizeFunction.hash`` covers the source of ``__call__`` and ``__init__``: a template
-    added to them changes the hash every other model keeps its caches under. A template whose
-    renderer is a class of its own is a subclass instead; ``OpenaiTokenizeFunctionConfig.build``
-    hands it out by template.
+    ``OpenaiTokenizeFunction.hash`` covers the source of ``__call__`` and ``__init__``: a template added to them
+    changes the hash every other model keeps its caches under. A template whose renderer is a class of its own is a
+    subclass instead; ``OpenaiTokenizeFunctionConfig.build`` hands it out by template.
     """
 
     @with_proxy_attention_flops
@@ -142,7 +141,7 @@ class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
 
     def hash(self) -> str:
         # Renderer changes are not included in the entry-point source hash.
-        return f"{super().hash()}_deepseek_v41_chat_v5_{self.max_length}"
+        return f"{super().hash()}_deepseek_v41_chat_v6_{self.max_length}"
 
 
 # A template whose entry point is a subclass of the OpenAI one.
