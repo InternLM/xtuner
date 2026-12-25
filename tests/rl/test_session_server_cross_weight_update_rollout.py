@@ -90,7 +90,7 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.session_server.tokenizer = Mock()
         self.session_server.tokenizer.apply_chat_template.return_value = "rendered prompt"
         self.session_server.tokenizer.encode.return_value = [101, 102]
-        self.session_server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        self.session_server.store = _AsyncStoreProxy(RolloutTraceStore.__ray_metadata__.modified_class())
         self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
         self.on_response = AsyncMock(return_value=None)
         self.session_server.on_response = self.on_response

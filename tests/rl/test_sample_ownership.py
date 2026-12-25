@@ -1,7 +1,7 @@
 """Public sample lifetime through real model traces, Store and shared Ray refs.
 
-Only external HTTP and Ray RPC submission are controlled. Store export/release,
-conversion, validation, observation and discard execute production code.
+Only external HTTP and Ray RPC submission are controlled. Store export/release, conversion, validation, observation and
+discard execute production code.
 """
 
 import asyncio
@@ -29,7 +29,8 @@ pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer")
 
 
 class ObservedState(RolloutState):
-    """Observe public training-field publication, including rejected publication."""
+    """Observe public training-field publication, including rejected
+    publication."""
 
     parts: ClassVar[list[RolloutState]] = []
     refs: ClassVar[list] = []
@@ -56,7 +57,8 @@ def observed_state(*, fault=None):
 
 
 def gate_rpc(monkeypatch, method, *, corrupt=False):
-    """Delay external Ray transport; still call the real Store implementation."""
+    """Delay external Ray transport; still call the real Store
+    implementation."""
     entered, release = asyncio.Event(), asyncio.Event()
     original = method.remote
     transport = ActorMethod.remote
@@ -128,7 +130,7 @@ def test_later_malformed_trace_reclaims_completed_and_current_parts(tmp_path):
     async def scenario():
         async with services(tmp_path, r3=True) as rig:
             loop, _ = rig.build(fail_fast=True)
-            with pytest.raises(ValueError, match="labels length mismatch"):
+            with pytest.raises(ValueError, match="at least 2 tokens"):
                 await loop.generate_sample(observed_state(fault="corrupt"))
             assert len(ObservedState.parts) == 3
             assert_discarded()
@@ -167,7 +169,7 @@ def test_store_release_wait_owns_all_parts_until_handoff_or_error(tmp_path, monk
                         await owner
                     if fault:
                         assert isinstance(raised.value.__context__, ValueError)
-                        assert "labels length mismatch" in str(raised.value.__context__)
+                        assert "at least 2 tokens" in str(raised.value.__context__)
                     assert_discarded()
                 elif result == "cancel":
                     with pytest.raises(asyncio.CancelledError):

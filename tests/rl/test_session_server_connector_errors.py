@@ -1,4 +1,5 @@
-"""Public HTTP receipts for failures before and after a leased POST reaches the model."""
+"""Public HTTP receipts for failures before and after a leased POST reaches the
+model."""
 
 import asyncio
 import json
@@ -12,6 +13,7 @@ from test_rollout_forward_timeout_offload import trace_store_and_tokenizer  # no
 
 from xtuner.v1.rl.rollout import session_server as session_module
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from xtuner.v1.rl.rollout.session_forest import PrefixMatch
 from xtuner.v1.rl.rollout.session_server import SessionServerActor
 from xtuner.v1.utils import get_logger
 
@@ -79,21 +81,31 @@ def successful_reply():
 
 
 class _BlockingSearch:
-    """Trace-store search double that holds on_request() open until released."""
+    """Trace-store prepare_turn double that holds on_request() open until
+    released."""
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def remote(self, session_id, prompt_text, *, filter_none):
+    async def remote(
+        self,
+        session_id,
+        *,
+        messages,
+        tools,
+        template_args,
+        media_keys=(),
+        require_multimodal_eligible=False,
+    ):
         self.entered.set()
         await self.release.wait()
-        return "", []
+        return PrefixMatch.empty()
 
 
 class _BlockingTraceStore:
     def __init__(self) -> None:
-        self.search = _BlockingSearch()
+        self.prepare_turn = _BlockingSearch()
 
 
 class TestClosedGateShortCircuit:
@@ -125,9 +137,9 @@ class TestClosedGateShortCircuit:
                         return response.status, await response.json()
 
                 request_task = asyncio.create_task(post())
-                await asyncio.wait_for(store.search.entered.wait(), 5)
+                await asyncio.wait_for(store.prepare_turn.entered.wait(), 5)
                 await server.close_requests()
-                store.search.release.set()
+                store.prepare_turn.release.set()
 
                 status, payload = await asyncio.wait_for(request_task, 5)
                 assert status == 410
@@ -184,11 +196,11 @@ async def test_connector_failure_settles_without_resending(
                     "object": "error",
                 }
             assert not calls
-            (diagnostic,) = [
+            (diagnostic,) = (
                 json.loads(message.removeprefix("request_connector_error "))
                 for message in logged_warnings
                 if message.startswith("request_connector_error ")
-            ]
+            )
             assert diagnostic["request_id"].startswith("chatcmpl-")
             assert diagnostic["exception_type"] == (
                 "ClientConnectorDNSError" if dns_failure else "ClientConnectorError"

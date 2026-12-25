@@ -141,6 +141,8 @@ class RolloutConfig(BaseModel):
             workers. Defaults to 1200.0.
         session_http_max_body_bytes (int): Maximum inference request body size in bytes for SessionServer
             and the affinity router. Defaults to 16 MiB.
+        trace_store_matcher (Literal["strict", "claude_code"]): MessageMatcher alias used by the shared
+            RolloutTraceStore for prefix matching and rollback. Defaults to "strict".
         context_length (int): Context length for the rollout worker.
         launch_server_method (Literal["ray", "multiprocessing"]): Server launch method. Defaults to "ray".
         system_prompt (Optional[str]): System prompt to guide generation behavior. Defaults to None.
@@ -356,6 +358,13 @@ class RolloutConfig(BaseModel):
         PositiveBytes,
         Parameter(group=infer_group, help="Maximum request body size in bytes for the rollout session HTTP servers."),
     ] = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
+    trace_store_matcher: Annotated[
+        Literal["strict", "claude_code"],
+        Parameter(
+            group=infer_group,
+            help="MessageMatcher alias used by the shared RolloutTraceStore for prefix matching and rollback.",
+        ),
+    ] = "strict"
     cross_weight_update_rollout: Annotated[
         CrossWeightUpdateRolloutConfig | None,
         Parameter(
@@ -890,6 +899,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 else None,
                 run_id=self.config.model_name,
                 multimodal_trace_image_token_id=img_tid if type(img_tid) is int and img_tid >= 0 else None,
+                trace_store_matcher=self.config.trace_store_matcher,
             )
         )
         self.session_server_url = ray.get(

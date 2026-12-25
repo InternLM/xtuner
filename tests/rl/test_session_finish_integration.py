@@ -156,7 +156,9 @@ def test_controller_finish_waits_for_backend_and_trace_before_retiring_http(cpu_
                     assert response.status == 200
                     await finishing
                     trace = await get_store().export_training_trace.remote(
-                        "attempt", "<user>hi<assistant>ok", expected_request_ids=[payload["id"]]
+                        "attempt",
+                        messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                        expected_request_ids=[payload["id"]],
                     )
                     assert trace["response_ids"] == [2]
                     assert trace["logprobs"][-1] == -0.25
@@ -240,7 +242,8 @@ def test_http_commits_different_text_branches_and_exports_observed_trie_paths(cp
             await actor.finish_agent_session.remote("branches", 2)
             traces = await get_store().export_session.remote("branches", ids)
             assert isinstance(traces, list), traces
-            assert [trace["request_ids"] for trace in traces] == [[ids[0], ids[2]], [ids[0], ids[1]]]
+            # P0-a 1 TurnNode = 1 次生成：同 prompt 独立采样 id1 为根兄弟，不再共享 prompt-only ancestor。
+            assert [trace["request_ids"] for trace in traces] == [[ids[0], ids[2]], [ids[1]]]
             assert traces[0]["input_ids"][-1] == 5
             assert 3 in calls[2]["input_ids"]
             assert traces[1]["response_ids"] == [4]
@@ -251,7 +254,7 @@ def test_http_commits_different_text_branches_and_exports_observed_trie_paths(cp
     asyncio.run(scenario())
 
 
-def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample(cpu_ray_and_tokenizer):
+def test_http_same_full_text_writes_coexist_as_independent_siblings(cpu_ray_and_tokenizer):
     async def scenario():
         calls = []
 
@@ -286,13 +289,14 @@ def test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample
             assert first.status == 200, await first.text()
             rid = (await first.json())["id"]
             second = await client.post(url + "/sessions/conflict/v1/chat/completions", json=body)
-            assert second.status == 500
-            assert "Conflicting trace write" in await second.text()
+            assert second.status == 200, await second.text()
+            rid2 = (await second.json())["id"]
             await actor.finish_agent_session.remote("conflict", 2)
-            traces = await get_store().export_session.remote("conflict", [rid])
-            assert len(traces) == 1
-            assert traces[0]["response_ids"] == [3]
-            assert len(calls) == 2  # A conflict never replays generation.
+            traces = await get_store().export_session.remote("conflict", [rid, rid2])
+            assert len(traces) == 2
+            assert [trace["request_ids"] for trace in traces] == [[rid], [rid2]]
+            assert [trace["response_ids"] for trace in traces] == [[3], [4]]
+            assert len(calls) == 2
             await get_store().release_sessions.remote(["conflict"])
 
     asyncio.run(scenario())
@@ -331,19 +335,19 @@ def test_http_empty_response_keeps_real_input_and_no_supervised_tokens(cpu_ray_a
             response = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
             assert response.status == 200, await response.text()
             rid = (await response.json())["id"]
-            # Only one request's adjacent equal boundaries are folded. A new
-            # independent sample at the same text still has baseline rejection.
+            # Independent sample at the same full text becomes a sibling empty turn.
             repeated = await client.post(url + "/sessions/empty-turn/v1/chat/completions", json=body)
-            assert repeated.status == 500
-            assert "Conflicting trace write" in await repeated.text()
+            assert repeated.status == 200, await repeated.text()
+            rid2 = (await repeated.json())["id"]
             await actor.finish_agent_session.remote("empty-turn", 2)
-            traces = await get_store().export_session.remote("empty-turn", [rid])
-            assert len(traces) == 1
-            assert traces[0]["input_ids"] == calls[0]["input_ids"]
-            assert traces[0]["prompt_ids"] == calls[0]["input_ids"]
-            assert traces[0]["response_ids"] == traces[0]["response_model_steps"] == []
-            assert all(label == -100 for label in traces[0]["labels"])
-            assert traces[0]["request_ids"] == [rid]
+            traces = await get_store().export_session.remote("empty-turn", [rid, rid2])
+            assert len(traces) == 2
+            assert [trace["request_ids"] for trace in traces] == [[rid], [rid2]]
+            for trace, call in zip(traces, calls):
+                assert trace["input_ids"] == call["input_ids"]
+                assert trace["prompt_ids"] == call["input_ids"]
+                assert trace["response_ids"] == trace["response_model_steps"] == []
+                assert all(label == -100 for label in trace["labels"])
             assert len(calls) == 2
             await get_store().release_sessions.remote(["empty-turn"])
 
@@ -545,7 +549,9 @@ def test_session_prefix_is_normalized_and_mismatched_body_cannot_start_generatio
                     assert response.status == 200, await response.text()
                     reply = await response.json()
                     trace = await get_store().export_training_trace.remote(
-                        sid, "<user>hi<assistant>ok", expected_request_ids=[reply["id"]]
+                        sid,
+                        messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                        expected_request_ids=[reply["id"]],
                     )
                     assert trace["response_ids"] == [2]
                     assert calls[0][0] == "/v1/chat/completions"
@@ -885,3 +891,235 @@ def test_native_anthropic_context_rejection_is_safely_settled(cpu_ray_and_tokeni
             await get_store().release_sessions.remote(["native-rejected"])
 
     asyncio.run(scenario())
+
+
+def test_multi_worker_finish_waits_for_all_workers_before_finalizing_store(cpu_ray_and_tokenizer):
+    # 行为：2 台共享同一 Store 的 Worker 并发 finish_agent_session 时，空闲 Worker 不得提前封口 Store；
+    # 在途 Turn 1（0 节点空会话）与 Turn 2（已有节点）均完整落盘导出、finalize_session 仅 1 次且迟到请求返 410。
+    from xtuner.v1.rl.rollout import trace_store as trace_store_module
+    from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+    base_store_cls = RolloutTraceStore.__ray_metadata__.modified_class
+
+    class CountingTraceStore(base_store_cls):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._finalize_log = []
+
+        def finalize_session(self, session_id: str) -> None:
+            forest = self.forests.get(session_id)
+            self._finalize_log.append((session_id, len(forest.nodes) if forest is not None else 0))
+            super().finalize_session(session_id)
+
+        def get_finalize_log(self, session_id: str) -> list:
+            return [item for item in self._finalize_log if item[0] == session_id]
+
+    class _SessionServerRemote:
+        def __init__(self, server):
+            self._server = server
+
+        def remote(self):
+            async def _get():
+                return self._server
+
+            return _get()
+
+    class LocalModelWorkerHandle:
+        def __init__(self, server):
+            self.get_session_server = _SessionServerRemote(server)
+
+    # 复用模块级 Ray 集群：仅临时替换命名 Store 供新启动的 SessionServer 与本进程 get_existing_store 解析。
+    ray.kill(get_store(), no_restart=True)
+    store_cls = ray.remote(num_cpus=0, num_gpus=0)(CountingTraceStore)
+    store = store_cls.options(
+        name=trace_store_module._STORE_NAME,
+        namespace=trace_store_module._STORE_NAMESPACE,
+        max_restarts=0,
+    ).remote()
+    trace_store_module._handle_cache = None
+    trace_store_module._matcher_cache = None
+    try:
+
+        async def scenario():
+            cases = {
+                turn: {
+                    "turn": turn,
+                    "sid": f"multi-worker-turn-{turn}",
+                    "seen": asyncio.Event(),
+                    "release": asyncio.Event(),
+                    "calls": [],
+                }
+                for turn in (1, 2)
+            }
+            current: dict = {}
+
+            async def backend(request):
+                body = await request.json()
+                entry = current["entry"]
+                entry["calls"].append(body)
+                if len(entry["calls"]) == entry["turn"]:
+                    # 本轮在途请求卡住后端直到测试放行，复现跨 Worker 排空窗口。
+                    entry["seen"].set()
+                    await entry["release"].wait()
+                    output_ids = [11]
+                else:
+                    output_ids = [10]
+                return web.json_response(
+                    {
+                        "id": "backend-id",
+                        "model": "test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                                "output_ids": output_ids,
+                                "output_token_logprobs": [[-0.25, tid] for tid in output_ids],
+                            }
+                        ],
+                    }
+                )
+
+            app = web.Application()
+            app.router.add_post("/v1/chat/completions", backend)
+            async with TestServer(app) as upstream, ClientSession(trust_env=False) as client:
+                base_url = str(upstream.make_url("")).rstrip("/")
+                handles = [None, None]
+                urls = [None, None]
+                ready = [asyncio.Event(), asyncio.Event()]
+                stop = asyncio.Event()
+
+                async def serve_one(index: int):
+                    try:
+                        async with session_actor(base_url, cpu_ray_and_tokenizer, request_timeout=15) as (
+                            actor,
+                            url,
+                        ):
+                            handles[index] = actor
+                            urls[index] = url
+                            ready[index].set()
+                            await stop.wait()
+                    except BaseException:
+                        ready[index].set()
+                        raise
+
+                async def store_ready():
+                    await store.get_matcher_name.remote()
+
+                # 并行拉起 CountingTraceStore 与两台 SessionServerActor，避免 3 次串行冷启叠加。
+                tasks = [asyncio.create_task(serve_one(0)), asyncio.create_task(serve_one(1))]
+                try:
+                    await asyncio.gather(store_ready(), ready[0].wait(), ready[1].wait())
+                    for t in tasks:
+                        if t.done():
+                            t.result()
+
+                    url0, url1 = urls[0], urls[1]
+                    workers = [
+                        LocalModelWorkerHandle(handles[0]),
+                        LocalModelWorkerHandle(handles[1]),
+                    ]
+                    process0 = RolloutServerProcess(0, (0,), (0,))
+                    process1 = RolloutServerProcess(1, (1,), (1,))
+                    topology = RolloutTopology(
+                        (
+                            RolloutEngine((0,), "unused-0", (process0,)),
+                            RolloutEngine((1,), "unused-1", (process1,)),
+                        )
+                    )
+                    registry = RolloutWorkerRegistry(rollout_topology=topology)
+                    registry.register_started_servers(
+                        init_results=[
+                            RolloutWorkerInitResult(0, "external-0", url0),
+                            RolloutWorkerInitResult(1, "external-1", url1),
+                        ],
+                        workers_by_rank=workers,
+                    )
+                    controller = RolloutController.__new__(RolloutController)
+                    controller.registry, controller.proxy_manager = registry, None
+
+                    for turn in (1, 2):
+                        entry = cases[turn]
+                        current["entry"] = entry
+                        sid = entry["sid"]
+                        first_id = None
+                        if turn == 2:
+                            first_resp = await client.post(
+                                url0 + "/v1/chat/completions",
+                                json={
+                                    "model": "test",
+                                    "session_id": sid,
+                                    "messages": [{"role": "user", "content": "hi"}],
+                                    "max_tokens": 8,
+                                },
+                            )
+                            assert first_resp.status == 200, await first_resp.text()
+                            first_id = (await first_resp.json())["id"]
+
+                        in_flight_messages = [{"role": "user", "content": "hi"}]
+                        if turn == 2:
+                            in_flight_messages += [
+                                {"role": "assistant", "content": "ok"},
+                                {"role": "user", "content": "next"},
+                            ]
+                        pending = asyncio.create_task(
+                            client.post(
+                                url0 + "/v1/chat/completions",
+                                json={
+                                    "model": "test",
+                                    "session_id": sid,
+                                    "messages": in_flight_messages,
+                                    "max_tokens": 8,
+                                },
+                            )
+                        )
+                        await asyncio.wait_for(entry["seen"].wait(), 10)
+                        finishing = asyncio.create_task(controller.finish_agent_session(sid, 5.0))
+                        await asyncio.sleep(0.05)
+                        assert not finishing.done()
+
+                        entry["release"].set()
+                        response = await asyncio.wait_for(pending, 10)
+                        assert response.status == 200, await response.text()
+                        in_flight_id = (await response.json())["id"]
+                        await asyncio.wait_for(finishing, 10)
+
+                        expected_ids = [in_flight_id] if turn == 1 else [first_id, in_flight_id]
+                        traces = await store.export_session.remote(sid, expected_ids)
+                        assert isinstance(traces, list), traces
+                        assert len(traces) == 1
+                        assert traces[0]["request_ids"] == expected_ids
+                        assert [token for token in traces[0]["labels"] if token != -100] == (
+                            [11] if turn == 1 else [10, 11]
+                        )
+                        # finalize 恰好由 Controller 在全集群排空后调用 1 次，且当时全部节点均已落盘。
+                        assert await store.get_finalize_log.remote(sid) == [(sid, turn)]
+
+                        for url in (url0, url1):
+                            late = await client.post(
+                                url + "/v1/chat/completions",
+                                json={
+                                    "model": "test",
+                                    "session_id": sid,
+                                    "messages": [{"role": "user", "content": "late"}],
+                                },
+                            )
+                            assert late.status == 410
+                        assert len(entry["calls"]) == turn
+                finally:
+                    for entry in cases.values():
+                        entry["release"].set()
+                    stop.set()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await store.release_all.remote()
+
+        asyncio.run(scenario())
+    finally:
+        # 还原默认命名 Store 与进程句柄缓存，不关闭模块级 Ray 集群，保证任意测试顺序下均无残留。
+        ray.kill(store, no_restart=True)
+        RolloutTraceStore.options(
+            name=trace_store_module._STORE_NAME, namespace=trace_store_module._STORE_NAMESPACE
+        ).remote()
+        trace_store_module._handle_cache = None
+        trace_store_module._matcher_cache = None
+        ray.get(get_store().get_matcher_name.remote())
