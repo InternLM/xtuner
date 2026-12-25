@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
@@ -50,6 +51,8 @@ class TurnCodec:
         self.stop_words = resolve_stop_words(tokenizer_path, tokenizer) if stop_words is None else tuple(stop_words)
         # 按 (last_tok_str, has_tool_calls, has_tools, template_args_json) 缓存模板尾停机符探针结果，
         # 避免每轮 commit 重复渲染百轮全历史；有界 LRU 防动态 chat_template_kwargs 导致缓存无限增长。
+        # 事件循环主线程（同步快路径）与 to_thread 工作线程共享该缓存，复合读写必须持锁防 TOCTOU。
+        self._shared_stop_probe_lock = threading.Lock()
         self._shared_stop_probe_cache: OrderedDict[tuple[str, bool, bool, str], bool] = OrderedDict()
 
     @cached_property
@@ -152,10 +155,11 @@ class TurnCodec:
         has_tool_calls = bool(messages[-1].get("tool_calls"))
         has_tools = bool(tools)
         cache_key = (last_tok_str, has_tool_calls, has_tools, args_key)
-        cached = self._shared_stop_probe_cache.get(cache_key)
-        if cached is not None:
-            self._shared_stop_probe_cache.move_to_end(cache_key)
-            return cached
+        with self._shared_stop_probe_lock:
+            cached = self._shared_stop_probe_cache.get(cache_key)
+            if cached is not None:
+                self._shared_stop_probe_cache.move_to_end(cache_key)
+                return cached
 
         if has_tool_calls:
             probe_assistant: dict[str, Any] = {
@@ -189,10 +193,11 @@ class TurnCodec:
         if not isinstance(rendered, str):
             return None
         ends_with = rendered.endswith(last_tok_str)
-        self._shared_stop_probe_cache[cache_key] = ends_with
-        self._shared_stop_probe_cache.move_to_end(cache_key)
-        while len(self._shared_stop_probe_cache) > _MAX_STOP_PROBE_CACHE:
-            self._shared_stop_probe_cache.popitem(last=False)
+        with self._shared_stop_probe_lock:
+            self._shared_stop_probe_cache[cache_key] = ends_with
+            self._shared_stop_probe_cache.move_to_end(cache_key)
+            while len(self._shared_stop_probe_cache) > _MAX_STOP_PROBE_CACHE:
+                self._shared_stop_probe_cache.popitem(last=False)
         return ends_with
 
     def compute_shared_stop_text(
@@ -236,6 +241,8 @@ class TurnCodec:
         finish_reason: Literal["stop", "length"] | None,
     ) -> str | None:
         """O(1) 同步快路径：无尾随特殊 token 返回 ""，探针命中缓存直接返回结果，未命中返回 None 交由线程渲染。"""
+        if not isinstance(assistant_msg, dict) or assistant_msg.get("role") != "assistant":
+            return None
         last_tok_str = self.trailing_special_token_text(output_ids, finish_reason)
         if not last_tok_str:
             return ""
@@ -244,10 +251,11 @@ class TurnCodec:
         except (TypeError, ValueError):
             return None
         key = (last_tok_str, bool(assistant_msg.get("tool_calls")), bool(tools), args_key)
-        cached = self._shared_stop_probe_cache.get(key)
-        if cached is None:
-            return None
-        self._shared_stop_probe_cache.move_to_end(key)
+        with self._shared_stop_probe_lock:
+            cached = self._shared_stop_probe_cache.get(key)
+            if cached is None:
+                return None
+            self._shared_stop_probe_cache.move_to_end(key)
         return "" if cached else last_tok_str
 
     def render_messages(

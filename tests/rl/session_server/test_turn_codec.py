@@ -17,6 +17,7 @@
   - test_compute_shared_stop_text_renders_only_when_needed
   - test_compute_shared_stop_text_probe_cache_equivalence_and_fallback
   - test_shared_stop_probe_cache_is_bounded_lru
+  - test_shared_stop_probe_cache_concurrent_readers_writer_no_key_error
   - test_cached_shared_stop_text_fast_path_matches_compute
   - test_encode_delta_with_text_dedupes_shared_stop_only_for_stop_finish_reason
   - test_encode_delta_with_text_keeps_truncated_prefix_for_length_and_none
@@ -37,10 +38,14 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
+import time
+from collections import OrderedDict
 
 import pytest
 from jinja2 import TemplateError
 
+from xtuner.v1.rl.rollout import turn_codec as turn_codec_module
 from xtuner.v1.rl.rollout.turn_codec import (
     TurnCodec,
     resolve_stop_words,
@@ -663,6 +668,81 @@ class TestSharedStopTextAndDelta:
             )
         assert tokenizer.template_calls == 257
 
+    def test_shared_stop_probe_cache_concurrent_readers_writer_no_key_error(self, monkeypatch):
+        # 行为：reader 线程并发 cached_shared_stop_text（get 后跨线程让出 GIL）与 writer 线程
+        # compute_shared_stop_text 跨上限高频淘汰并发执行时，零 KeyError 且缓存长度恒不超上限。
+        max_size = 4
+        monkeypatch.setattr(turn_codec_module, "_MAX_STOP_PROBE_CACHE", max_size)
+
+        class _YieldingOrderedDict(OrderedDict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if value is not None:
+                    # 仅注入调度让出窗口，不替换任何项目逻辑；有锁实现下 writer 会被互斥锁挡住无法插入淘汰。
+                    time.sleep(0.0005)
+                return value
+
+        tokenizer = _FakeTokenizer()
+        codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
+        codec._shared_stop_probe_cache = _YieldingOrderedDict()
+        im_end = tokenizer._tokens["<|im_end|>"]
+        messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "ok"}]
+
+        for k in range(max_size):
+            assert (
+                codec.compute_shared_stop_text(
+                    messages=messages,
+                    tools=None,
+                    template_args={"k": k},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                == "<|im_end|>"
+            )
+
+        errors: list[tuple[str, str, str]] = []
+        barrier = threading.Barrier(5)
+
+        def reader() -> None:
+            barrier.wait(timeout=10)
+            try:
+                for step in range(400):
+                    codec.cached_shared_stop_text(
+                        assistant_msg={"role": "assistant", "content": "ok"},
+                        tools=None,
+                        template_args={"k": step % 8},
+                        output_ids=[100, im_end],
+                        finish_reason="stop",
+                    )
+            except Exception as exc:
+                errors.append(("reader", type(exc).__name__, str(exc)))
+
+        def writer() -> None:
+            barrier.wait(timeout=10)
+            try:
+                for k in range(600):
+                    codec.compute_shared_stop_text(
+                        messages=messages,
+                        tools=None,
+                        template_args={"k": k},
+                        output_ids=[100, im_end],
+                        finish_reason="stop",
+                    )
+                    # 单 writer 每次写接口返回后锁已释放且无其他写者，缓存长度必须已收敛到上限内。
+                    assert len(codec._shared_stop_probe_cache) <= max_size
+            except Exception as exc:
+                errors.append(("writer", type(exc).__name__, str(exc)))
+
+        threads = [threading.Thread(target=reader) for _ in range(4)] + [threading.Thread(target=writer)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+
+        assert not any(t.is_alive() for t in threads), "并发压测线程超时未结束"
+        assert errors == [], f"并发读写 LRU 缓存出现错误: {errors}"
+        assert len(codec._shared_stop_probe_cache) <= max_size
+
     def test_cached_shared_stop_text_fast_path_matches_compute(self):
         # 行为：无尾随特殊 token 同步返回 "" 且不渲染模板；缓存命中时与 compute_shared_stop_text 结果一致且不渲染；
         # 未命中或 template_args 不可 JSON 序列化时返回 None 交由线程回退，tool_calls 维度区分缓存键。
@@ -747,6 +827,18 @@ class TestSharedStopTextAndDelta:
             )
             is None
         )
+        # 非 assistant 角色或非 dict 输入不走 assistant 探针缓存快路径，返回 None 交由完整回退处理。
+        for bad_msg in ({"role": "user", "content": "ok"}, "not-a-dict"):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=bad_msg,
+                    tools=None,
+                    template_args={"ends_stop": True},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                is None
+            )
 
     def test_encode_delta_with_text_dedupes_shared_stop_only_for_stop_finish_reason(self):
         # 行为：父节点正常 stop 且共享停机符落在增量开头时，去掉前导换行与共享停机符。

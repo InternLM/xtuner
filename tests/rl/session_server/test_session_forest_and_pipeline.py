@@ -137,6 +137,8 @@ class TestMessageMatcher:
         assert not strict.matches(_assistant_with_call(dict_b_flip), _assistant_with_call(str_a))
         assert not strict.matches(_assistant_with_call(str_a), _assistant_with_call(str_flip))
         assert strict.matches(_assistant_with_call(str_a), _assistant_with_call(dict_a))
+        assert not strict.matches(_assistant_with_call([{"x": 1, "y": 2}]), _assistant_with_call([{"y": 2, "x": 1}]))
+        assert strict.matches(_assistant_with_call([{"x": 1, "y": 2}]), _assistant_with_call([{"x": 1, "y": 2}]))
         assert dict_a == before
 
         assert claude.matches(_assistant_with_call(dict_a), _assistant_with_call(dict_b_flip))
