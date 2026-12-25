@@ -111,7 +111,7 @@ def _item(paths=(), *, blocks_before=(), system=None, answer="Sure !"):
     messages = [] if system is None else [{"role": "system", "content": system}]
     messages.append({"role": "user", "content": blocks})
     messages.append({"role": "assistant", "content": answer})
-    return {"id": 7, "messages": messages}
+    return {"id": 7, "thinking_mode": "chat", "messages": messages}
 
 
 def _discarded(cached):
@@ -265,7 +265,9 @@ class TestRuntimeItem:
             {"role": "user", "content": "Thanks"},
             {"role": "assistant", "content": "Last ."},
         ]
-        item = build(tokenizer, model_path)({"messages": messages}, media_root=str(path.parent))
+        item = build(tokenizer, model_path)(
+            {"messages": messages, "thinking_mode": "chat"}, media_root=str(path.parent)
+        )
         kept = [token for token, label in zip(item["input_ids"], item["labels"]) if label != IGNORE_INDEX]
         assert kept == tokenizer.encode(f"Last .{EOS}", add_special_tokens=False)
         assert item["num_img_tokens"] == [39 * 39]
