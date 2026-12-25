@@ -74,6 +74,38 @@ MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
 
 
+def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
+    """Count visual patches from ``mm_info`` metadata without resolving pixel
+    payloads.
+
+    Sums ``T * H * W`` across ``image_grid_thw`` and ``video_grid_thw`` when any
+    non-empty grid is present, otherwise falls back to ``num_img_tokens``.
+    Negative fallback totals are clamped to zero.
+    """
+    if not mm_info:
+        return 0
+    patches = 0
+    has_grid = False
+    for key in ("image_grid_thw", "video_grid_thw"):
+        grid = mm_info.get(key)
+        if grid is None:
+            continue
+        arr = np.asarray(grid)
+        if arr.shape != (0,) and arr.shape[-1:] != (3,):
+            raise ValueError(f"{key} must have shape (..., 3), got {arr.shape}")
+        if arr.size == 0:
+            continue
+        if arr.dtype.kind not in "iu":
+            raise ValueError(f"{key} must contain integer values, got dtype {arr.dtype}")
+        if np.any(arr < 0):
+            raise ValueError(f"{key} dimensions must be non-negative")
+        has_grid = True
+        patches += sum(t * h * w for t, h, w in arr.reshape(-1, 3).tolist())
+    if has_grid:
+        return patches
+    return max(0, sum(mm_info.get("num_img_tokens") or []))
+
+
 class RolloutFunctionCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
