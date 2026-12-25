@@ -15,16 +15,12 @@
   - test_anthropic_single_assistant_preserves_truncated_tool_arguments_as_raw_str
   - test_anthropic_single_assistant_empty_response_fallback
   - test_extract_assistant_turn_anthropic_uses_single_conversion_and_strip_fn
-  - test_parse_request_anthropic_filters_builtin_tools_and_render_options
-  - test_parse_request_openai_media_and_validation_errors
+  - test_anthropic_request_to_openai_filters_builtin_tools_and_render_options
   - test_build_worker_request_strips_internal_fields_and_preserves_tools
   - test_build_passthrough_request_strips_session_only_fields
 - TestDataCleanerAndStreamParsing —— 响应清洗器与 SSE 流重建：
   - test_build_data_cleaner_strips_stop_words_and_respects_trailing_tool_use
   - test_parse_stream_response_reconstructs_openai_and_anthropic
-- TestFakeSseFraming —— 非流式响应封装为 OpenAI / Anthropic fake SSE：
-  - test_openai_fake_sse_content_reasoning_tool_calls_and_done
-  - test_anthropic_fake_sse_event_sequence_and_blocks
 """
 
 import json
@@ -40,12 +36,16 @@ from xtuner.v1.rl.rollout.protocol_adapter import (
     OPENAI_FINISH_MAP,
     ProtocolAdapter,
     UpstreamResponseError,
+    anthropic_request_to_openai,
     anthropic_single_assistant_to_openai,
     build_data_cleaner,
+    build_passthrough_request,
+    build_worker_request,
     extract_output_logprobs,
     extract_turn_finish_reason,
     is_lmdeploy_pre_generation_rejection,
     parse_stream_response,
+    resolve_render_options,
 )
 
 
@@ -300,16 +300,15 @@ class TestAnthropicSingleAssistantAndRequests:
         }
         assert single == expected
 
-        request = ProtocolAdapter().parse_request(
+        history_messages, _ = anthropic_request_to_openai(
             {
                 "session_id": "s1",
                 "model": "test-model",
                 "max_tokens": 16,
                 "messages": [{"role": "assistant", "content": content}],
             },
-            fmt=FMT_ANTHROPIC,
         )
-        history_message = request.messages[-1]
+        history_message = history_messages[-1]
         assert history_message == expected
 
     def test_anthropic_single_assistant_preserves_truncated_tool_arguments_as_raw_str(self):
@@ -381,8 +380,8 @@ class TestAnthropicSingleAssistantAndRequests:
             ],
         }
 
-    def test_parse_request_anthropic_filters_builtin_tools_and_render_options(self):
-        """Anthropic 请求解析过滤无 input_schema 的内置工具并保留 thinking 渲染选项。"""
+    def test_anthropic_request_to_openai_filters_builtin_tools_and_render_options(self):
+        """Anthropic 请求转换过滤无 input_schema 的内置工具并保留 thinking 渲染选项。"""
         body = {
             "session_id": "s1",
             "model": "test-model",
@@ -396,67 +395,23 @@ class TestAnthropicSingleAssistantAndRequests:
                 {"name": "calc", "description": "calculator", "input_schema": {"type": "object"}},
             ],
         }
-        req = ProtocolAdapter().parse_request(body, fmt=FMT_ANTHROPIC)
-        assert req.session_id == "s1"
-        assert req.fmt == FMT_ANTHROPIC
-        assert req.client_stream is True
-        assert req.messages == [
+        messages, tools = anthropic_request_to_openai(body)
+        assert messages == [
             {"role": "system", "content": "you are helpful"},
             {"role": "user", "content": "hi"},
         ]
-        assert req.tools == [
+        assert tools == [
             {
                 "type": "function",
                 "function": {"name": "calc", "description": "calculator", "parameters": {"type": "object"}},
             }
         ]
-        assert req.template_args == {"enable_thinking": False}
-        assert req.media_keys == ()
-        assert req.media_data == ()
-        assert req.raw_body is body
-
-    def test_parse_request_openai_media_and_validation_errors(self):
-        """OpenAI 请求解析提取内嵌图片，非法 URI/chat_template_kwargs 抛 ValueError 且不注入 reasoning_effort。"""
-        image_uri = "data:image/png;base64,AAAA"
-        body = {
-            "session_id": 7,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "look"},
-                        {"type": "image_url", "image_url": {"url": image_uri}},
-                    ],
-                }
-            ],
-            "chat_template_kwargs": {"enable_thinking": True},
+        assert resolve_render_options(body, FMT_ANTHROPIC) == {"enable_thinking": False}
+        assert resolve_render_options({"chat_template_kwargs": {"enable_thinking": True}}, FMT_OPENAI) == {
+            "enable_thinking": True
         }
-        req = ProtocolAdapter().parse_request(body, fmt=FMT_OPENAI)
-        assert req.session_id == "7"
-        assert req.template_args == {"enable_thinking": True}
-        assert "reasoning_effort" not in req.template_args
-        assert req.media_data == (image_uri,)
-        assert len(req.media_keys) == 1
-        assert isinstance(req.media_keys[0], str) and req.media_keys[0]
-
-        bad_image = {
-            "session_id": "s1",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
-                }
-            ],
-        }
-        with pytest.raises(ValueError, match="embedded"):
-            ProtocolAdapter().parse_request(bad_image, fmt=FMT_OPENAI)
         with pytest.raises(ValueError, match="chat_template_kwargs"):
-            ProtocolAdapter().parse_request(
-                {"session_id": "s1", "messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": []},
-                fmt=FMT_OPENAI,
-            )
-        with pytest.raises(ValueError, match="messages"):
-            ProtocolAdapter().parse_request({"session_id": "s1"}, fmt=FMT_OPENAI)
+            resolve_render_options({"chat_template_kwargs": []}, FMT_OPENAI)
 
     def test_build_worker_request_strips_internal_fields_and_preserves_tools(self):
         """worker 请求剥离 system/output_config/内部字段并保留 tools，支持非流式与 R3 偏移。"""
@@ -479,9 +434,14 @@ class TestAnthropicSingleAssistantAndRequests:
             "image_data": ["old"],
             "temperature": 0.5,
         }
-        adapter = ProtocolAdapter()
-        req = adapter.parse_request(body, fmt=FMT_ANTHROPIC)
-        worker_req = adapter.build_worker_request(req, input_ids=[1, 2, 3], routed_experts_start_len=2)
+        worker_req = build_worker_request(
+            body,
+            fmt=FMT_ANTHROPIC,
+            input_ids=[1, 2, 3],
+            messages=[],
+            force_non_stream=True,
+            routed_experts_start_len=2,
+        )
         assert worker_req["input_ids"] == [1, 2, 3]
         assert worker_req["messages"] == []
         assert worker_req["stream"] is False
@@ -504,17 +464,28 @@ class TestAnthropicSingleAssistantAndRequests:
         ):
             assert key not in worker_req
 
-        streaming_req = adapter.build_worker_request(req, input_ids=[4], force_non_stream=False)
+        streaming_req = build_worker_request(
+            body,
+            fmt=FMT_ANTHROPIC,
+            input_ids=[4],
+            messages=[],
+            force_non_stream=False,
+        )
         assert streaming_req["stream"] is True
         assert "routed_experts_start_len" not in streaming_req
         assert streaming_req["tools"] == tools
-        multimodal_req = adapter.build_worker_request(req, input_ids=[1], image_data=["new-image"])
+        multimodal_req = build_worker_request(
+            body,
+            fmt=FMT_ANTHROPIC,
+            input_ids=[1],
+            messages=[],
+            image_data=["new-image"],
+        )
         assert multimodal_req["image_data"] == ["new-image"]
 
     def test_build_passthrough_request_strips_session_only_fields(self):
         """透传请求剥离 session 内部字段，按引擎配置与 legacy logprobs 规则清理参数。"""
-        adapter = ProtocolAdapter()
-        req = adapter.parse_request(
+        passthrough = build_passthrough_request(
             {
                 "session_id": "s1",
                 "_xt_request_id": "r1",
@@ -523,10 +494,8 @@ class TestAnthropicSingleAssistantAndRequests:
                 "top_logprobs": 3,
                 "routed_experts_start_len": 4,
                 "messages": [{"role": "user", "content": "hi"}],
-            },
-            fmt=FMT_OPENAI,
+            }
         )
-        passthrough = adapter.build_passthrough_request(req)
         assert passthrough["messages"] == [{"role": "user", "content": "hi"}]
         assert passthrough["stream"] is True
         assert passthrough["return_logprob"] is True
@@ -536,188 +505,27 @@ class TestAnthropicSingleAssistantAndRequests:
         for key in ("session_id", "_xt_request_id", "logprobs", "routed_experts_start_len"):
             assert key not in passthrough
 
-        disabled_req = adapter.parse_request(
-            {
-                "session_id": "s1",
-                "return_logprob": False,
-                "top_logprobs": 2,
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-            fmt=FMT_OPENAI,
-        )
-        disabled = adapter.build_passthrough_request(disabled_req)
+        disabled_body = {
+            "session_id": "s1",
+            "return_logprob": False,
+            "top_logprobs": 2,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        disabled = build_passthrough_request(disabled_body)
         assert disabled["return_logprob"] is False
         assert "top_logprobs" not in disabled
 
-        routed_adapter = ProtocolAdapter(enable_return_routed_experts=True)
-        opt_out = routed_adapter.build_passthrough_request(
-            routed_adapter.parse_request(
-                {
-                    "session_id": "s1",
-                    "return_routed_experts": False,
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
-                fmt=FMT_OPENAI,
-            )
+        opt_out = build_passthrough_request(
+            {
+                "session_id": "s1",
+                "return_routed_experts": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            enable_return_routed_experts=True,
         )
         assert opt_out["return_routed_experts"] is False
-        routed_default = routed_adapter.build_passthrough_request(disabled_req)
+        routed_default = build_passthrough_request(disabled_body, enable_return_routed_experts=True)
         assert routed_default["return_routed_experts"] is True
-
-
-class TestFakeSseFraming:
-    """非流式响应封装为 OpenAI / Anthropic fake SSE。"""
-
-    def test_openai_fake_sse_content_reasoning_tool_calls_and_done(self):
-        """OpenAI fake SSE 输出文本/推理/工具调用 delta、终结 finish_reason chunk 与 [DONE]。"""
-        worker_resp = {
-            "id": "chatcmpl-1",
-            "model": "test-model",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "answer",
-                        "reasoning_content": "thought",
-                        "tool_calls": [
-                            {
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "calc", "arguments": '{"x": 1}'},
-                            }
-                        ],
-                    },
-                    "finish_reason": "tool_calls",
-                    "output_ids": [21, 22],
-                    "output_token_logprobs": [[-0.1, 21], [-0.2, 22]],
-                }
-            ],
-        }
-        frames = ProtocolAdapter().wrap_fake_sse(worker_resp, fmt=FMT_OPENAI)
-        assert all(frame.endswith(b"\n\n") for frame in frames)
-        assert frames[-1] == b"data: [DONE]\n\n"
-        events = []
-        for frame in frames[:-1]:
-            lines = [line for line in frame.decode("utf-8").splitlines() if line]
-            assert len(lines) == 1 and lines[0].startswith("data: ")
-            events.append(json.loads(lines[0][len("data: ") :]))
-
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_calls: dict[int, dict[str, str]] = {}
-        roles: list[str | None] = []
-        finish_reasons: list[str] = []
-        output_ids: list[int] = []
-        for event in events:
-            assert event["id"] == "chatcmpl-1"
-            choice = event["choices"][0]
-            delta = choice["delta"]
-            roles.append(delta.get("role"))
-            if delta.get("content"):
-                content_parts.append(delta["content"])
-            if delta.get("reasoning_content"):
-                reasoning_parts.append(delta["reasoning_content"])
-            for tool_delta in delta.get("tool_calls") or []:
-                entry = tool_calls.setdefault(tool_delta["index"], {"id": "", "type": "", "name": "", "arguments": ""})
-                if tool_delta.get("id"):
-                    entry["id"] = tool_delta["id"]
-                if tool_delta.get("type"):
-                    entry["type"] = tool_delta["type"]
-                function = tool_delta.get("function") or {}
-                entry["name"] += function.get("name", "")
-                entry["arguments"] += function.get("arguments", "")
-            if choice.get("finish_reason") is not None:
-                finish_reasons.append(choice["finish_reason"])
-                output_ids.extend(choice.get("output_ids") or [])
-
-        assert "assistant" in roles
-        assert "".join(content_parts) == "answer"
-        assert "".join(reasoning_parts) == "thought"
-        assert tool_calls == {0: {"id": "call_1", "type": "function", "name": "calc", "arguments": '{"x": 1}'}}
-        assert finish_reasons == ["tool_calls"]
-        assert output_ids == [21, 22]
-
-    def test_anthropic_fake_sse_event_sequence_and_blocks(self):
-        """Anthropic fake SSE 输出完整事件序列并保留 thinking/text/tool_use 块与终态。"""
-        worker_resp = {
-            "id": "msg_1",
-            "model": "test-model",
-            "content": [
-                {"type": "thinking", "thinking": "plan", "signature": "sig"},
-                {"type": "text", "text": "answer"},
-                {"type": "tool_use", "id": "call_1", "name": "calc", "input": {"x": 2}},
-            ],
-            "stop_reason": "tool_use",
-            "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-            "output_ids": [31, 32],
-            "output_token_logprobs": [[-0.3, 31], [-0.4, 32]],
-        }
-        frames = ProtocolAdapter().wrap_fake_sse(worker_resp, fmt=FMT_ANTHROPIC)
-        assert all(frame.endswith(b"\n\n") for frame in frames)
-        events = []
-        for frame in frames:
-            lines = [line for line in frame.decode("utf-8").splitlines() if line]
-            assert len(lines) == 2
-            assert lines[0].startswith("event: ")
-            assert lines[1].startswith("data: ")
-            event_name = lines[0][len("event: ") :]
-            payload = json.loads(lines[1][len("data: ") :])
-            assert payload["type"] == event_name
-            events.append((event_name, payload))
-        assert [name for name, _ in events] == [
-            "message_start",
-            "content_block_start",
-            "content_block_delta",
-            "content_block_delta",
-            "content_block_stop",
-            "content_block_start",
-            "content_block_delta",
-            "content_block_stop",
-            "content_block_start",
-            "content_block_delta",
-            "content_block_stop",
-            "message_delta",
-            "message_stop",
-        ]
-        start_message = events[0][1]["message"]
-        assert start_message["id"] == "msg_1"
-        assert start_message["role"] == "assistant"
-        assert start_message["model"] == "test-model"
-
-        blocks: list[dict] = []
-        current: dict | None = None
-        output_ids: list[int] = []
-        logprobs: list = []
-        stop_reason = None
-        for name, payload in events:
-            if name == "content_block_start":
-                current = dict(payload["content_block"])
-            elif name == "content_block_delta":
-                delta = payload["delta"]
-                if delta["type"] == "text_delta":
-                    current["text"] = current.get("text", "") + delta["text"]
-                elif delta["type"] == "thinking_delta":
-                    current["thinking"] = current.get("thinking", "") + delta["thinking"]
-                elif delta["type"] == "signature_delta":
-                    current["signature"] = current.get("signature", "") + delta["signature"]
-                elif delta["type"] == "input_json_delta":
-                    current["_partial_json"] = current.get("_partial_json", "") + delta["partial_json"]
-                output_ids.extend(payload.get("output_ids") or [])
-                logprobs.extend(payload.get("output_token_logprobs") or [])
-            elif name == "content_block_stop":
-                if "_partial_json" in current:
-                    current["input"] = json.loads(current.pop("_partial_json"))
-                blocks.append(current)
-                current = None
-            elif name == "message_delta":
-                stop_reason = payload["delta"]["stop_reason"]
-                assert payload["usage"] == {"output_tokens": 5}
-        assert blocks == worker_resp["content"]
-        assert output_ids == [31, 32]
-        assert [[lp, tid] for lp, tid in logprobs] == worker_resp["output_token_logprobs"]
-        assert stop_reason == "tool_use"
 
 
 class TestDataCleanerAndStreamParsing:

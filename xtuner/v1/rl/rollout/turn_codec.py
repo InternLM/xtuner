@@ -44,6 +44,9 @@ class TurnCodec:
         self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         # 显式传入 stop_words 时完全按调用方配置；否则对齐现网解析 eos_token 与 generation_config。
         self.stop_words = resolve_stop_words(tokenizer_path, tokenizer) if stop_words is None else tuple(stop_words)
+        # 按 (last_tok_str, has_tool_calls, has_tools, template_args_json) 缓存模板尾停机符探针结果，
+        # 避免每轮 commit 重复渲染百轮全历史。
+        self._shared_stop_probe_cache: dict[tuple[str, bool, bool, str], bool] = {}
 
     @cached_property
     def reorders_parallel_tool_results(self) -> bool:
@@ -127,6 +130,63 @@ class TurnCodec:
             return ""
         return last_tok_str
 
+    def _probe_template_ends_with_stop(
+        self,
+        *,
+        last_tok_str: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Any,
+        template_args: dict[str, Any],
+    ) -> bool | None:
+        """用极短 2 条探针消息检测模板是否已渲染该尾停机符，异常或不可缓存时返回 None 走全量回退。"""
+        if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "assistant":
+            return None
+        try:
+            args_key = json.dumps(template_args, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return None
+        has_tool_calls = bool(messages[-1].get("tool_calls"))
+        has_tools = bool(tools)
+        cache_key = (last_tok_str, has_tool_calls, has_tools, args_key)
+        cached = self._shared_stop_probe_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if has_tool_calls:
+            probe_assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "f", "arguments": {}}}],
+            }
+        else:
+            probe_assistant = {"role": "assistant", "content": "__XTUNER_STOP_PROBE__"}
+        probe_messages = [{"role": "user", "content": "__XTUNER_STOP_PROBE__"}, probe_assistant]
+        probe_tools = (
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ]
+            if has_tools
+            else None
+        )
+        try:
+            rendered = self.render_messages(
+                probe_messages, tools=probe_tools, template_args=template_args, add_generation_prompt=False
+            )
+        except Exception:
+            return None
+        if not isinstance(rendered, str):
+            return None
+        ends_with = rendered.endswith(last_tok_str)
+        self._shared_stop_probe_cache[cache_key] = ends_with
+        return ends_with
+
     def compute_shared_stop_text(
         self,
         *,
@@ -137,14 +197,23 @@ class TurnCodec:
         finish_reason: Literal["stop", "length"] | None,
         rendered_prompt: str | None = None,
     ) -> str:
-        """按需渲染历史并判定共享停机符；无尾随特殊 token 时短路不渲染模板。"""
+        """按需判定共享停机符：优先走已渲染文本与缓存 2 消息探针，异常时回退全历史渲染。"""
         last_tok_str = self.trailing_special_token_text(output_ids, finish_reason)
         if not last_tok_str:
             return ""
-        if rendered_prompt is None:
-            rendered_prompt = self.render_messages(
-                list(messages), tools=tools, template_args=template_args, add_generation_prompt=False
-            )
+        if rendered_prompt is not None:
+            return "" if rendered_prompt.endswith(last_tok_str) else last_tok_str
+        ends_with = self._probe_template_ends_with_stop(
+            last_tok_str=last_tok_str,
+            messages=messages,
+            tools=tools,
+            template_args=template_args,
+        )
+        if ends_with is not None:
+            return "" if ends_with else last_tok_str
+        rendered_prompt = self.render_messages(
+            list(messages), tools=tools, template_args=template_args, add_generation_prompt=False
+        )
         if rendered_prompt.endswith(last_tok_str):
             return ""
         return last_tok_str
@@ -423,9 +492,9 @@ def strip_stop_words(content: Any, stop_words: tuple[str, ...]) -> tuple[Any, bo
                 if seen_text:
                     break
                 continue
+            seen_text = True
             if part["text"] == "":
                 continue
-            seen_text = True
             stripped, changed = strip_stop_words(part["text"], stop_words)
             if changed:
                 if new_parts is None:

@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import inspect
 import json
 from typing import Any
@@ -45,6 +47,16 @@ from .harness import (
     create_env,
     make_routed_experts,
 )
+
+
+def _async_test(fn):
+    """不依赖 pytest-asyncio，直接以 asyncio.run 执行异步黑盒测试。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
 TOOLS_PARALLEL = [
@@ -174,7 +186,7 @@ async def _run_two_turn_tool_echo(
 class TestClaudeCodeMatcherHTTP:
     """ClaudeCode 只读宽松匹配器端到端前缀复用与安全分叉边界。"""
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_claude_code_key_order_flip_preserves_branch_and_strict_branches_unknown_raises(self, tmp_path):
         # claude_code 下 Edit JSON 键序翻转命中同枝且不改写原采样 output_ids；strict 分叉 2 叶；未知别名抛 ValueError
         raw_args = '{"file_path":"x.py","old_string":"a","new_string":"b"}'
@@ -211,7 +223,7 @@ class TestClaudeCodeMatcherHTTP:
             ):
                 pass
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_write_key_order_flip_with_rollback_only_drops_truncated_leaf(self, tmp_path):
         # claude_code 下 Write 键序翻转与真实截断回滚并存时，回滚仅撤回截断叶、不误撤键序等价枝
         c_raw = _call("c1", "Write", '{"file_path":"f","content":"x"}')
@@ -257,7 +269,7 @@ class TestClaudeCodeMatcherHTTP:
             assert stats["rollback_dropped_tokens"] == len(out_trunc)
             assert stats["supervised_tokens"] == len(out1) + len(out2) + len(out3) + len(out_rep)
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_claude_code_single_json_decode_unicode_boundary(self, tmp_path):
         # claude_code 严格单层 json.loads：外层 Unicode 转义等价复用同枝；内层双转义字面量必须分叉
         async with create_env(
@@ -287,7 +299,7 @@ class TestClaudeCodeMatcherHTTP:
             assert f2["input_ids"][: len(f1["input_ids"]) + len(out1)] != f1["input_ids"] + out1
             assert len(env.export_session("s_inner")) == 2
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_claude_code_still_branches_on_semantic_or_nonfinite_args(self, tmp_path):
         # claude_code 下 Bash 删 cd、命令空白变化、参数值改写、NaN/Inf 仍必须分叉为 2 叶
         variants = [
@@ -312,7 +324,7 @@ class TestClaudeCodeMatcherHTTP:
                 )
                 assert len(env.export_session(sid)) == 2, (tool_name, raw_args, echo_args)
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_schema_default_and_whitespace_content_boundary(self, tmp_path):
         # claude_code 放行 Edit.replace_all=false 默认值折叠与助手纯空白正文（1 叶）；replace_all=true 分叉 2 叶
         async with create_env(
@@ -346,7 +358,7 @@ class TestClaudeCodeMatcherHTTP:
 class TestTurnCodecHTTP:
     """TurnCodec Anthropic 多文本块跨块停机符剥离与 R3 增量形状诊断黑盒测试。"""
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_anthropic_multiblock_contiguous_trailing_stop_words_stripped(self, tmp_path):
         # Anthropic 多 text block 尾部连续停机符跨块剥空后继续向前剥离，次轮回显命中 1 叶且保留真实 output_ids
         async with create_env(tmp_path, tokenizer_style="glm", leased=True) as env:
@@ -380,7 +392,7 @@ class TestTurnCodecHTTP:
             traces, stats = env.export_session("s1", [b1["id"], b2["id"]], return_stats=True)
             assert len(traces) == 1 and stats["supervised_tokens"] == 4
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_incremental_r3_shape_error_has_dimensions_and_zero_landing(self, tmp_path):
         # 增量 R3 形状失配返 500，异常消息包含 actual/expected/start_len 维度且第 2 轮零落盘
         async with create_env(
@@ -434,7 +446,7 @@ class TestTurnCodecHTTP:
 class TestJ14MatcherAndObservationHTTP:
     """J-14 回归：重复键/NaN 自反性、Anthropic 空白块丢弃、配置穿透与分叉观测字段。"""
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_j14_duplicate_json_keys_reflexivity_and_mutation_rejection(self, tmp_path):
         # J-14.2：重复键/NaN 工具参数逐字原样回传在 strict/claude_code 下均满足自反性保持 1 叶，改写仍分叉 2 叶
         raw_dup = '{"command":"a","command":"b"}'
@@ -503,7 +515,7 @@ class TestJ14MatcherAndObservationHTTP:
                     )[1]["id"]
                     assert len(env.export_session(sid, [r1, r2])) == 2, sid
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_j14_qwen_anthropic_dropped_whitespace_text_block_stays_single_leaf(self, tmp_path):
         # J-14.1：trace_store_matcher="claude_code" 经 SessionServer 穿透后，客户端丢弃纯空白 text 块保持 1 叶
         blocks1 = [
@@ -617,7 +629,7 @@ class TestJ14MatcherAndObservationHTTP:
         finally:
             reset_singleton_cache()
 
-    @pytest.mark.asyncio
+    @_async_test
     async def test_j14_model_request_observation_records_parent_seq_and_mismatch_reason(self, tmp_path):
         # J-14.3：model_request 事件补记 trace_parent_seq 与 trace_mismatch_reason
         u1, u2 = _user("u1"), _user("u2")

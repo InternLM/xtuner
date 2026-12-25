@@ -125,7 +125,7 @@ class RolloutTraceStore:
             return replace(PrefixMatch.empty(), mismatch_reason="new_root")
         if forest.phase is not SessionPhase.ACTIVE:
             return PrefixMatch.empty(rejected_phase=forest.phase)
-        match = forest.match_prefix(
+        return forest.match_prefix(
             messages=messages,
             tools=tools,
             template_args=template_args,
@@ -133,19 +133,6 @@ class RolloutTraceStore:
             matcher=self.matcher,
             require_multimodal_eligible=require_multimodal_eligible,
         )
-        if require_multimodal_eligible and match.parent_seq is not None and match.routed:
-            # 已匹配前缀本身或后代存在模板未渲染的多模态节点时禁用增量 R3 偏移。
-            stack = [match.parent_seq]
-            while stack:
-                seq = stack.pop()
-                node = forest.nodes.get(seq)
-                if node is None:
-                    continue
-                if not node.template_rendered:
-                    match = replace(match, routed=False)
-                    break
-                stack.extend(forest.children.get(seq, ()))
-        return match
 
     def commit_turn(self, session_id: str, node_payload: TurnNode) -> int | None:
         """RPC #2：原子追加一个 TurnNode；已退役/废弃会话静默丢弃（不调 ray.internal.free）。"""
@@ -163,9 +150,17 @@ class RolloutTraceStore:
         return seq
 
     def finalize_session(self, session_id: str) -> None:
-        """结算封口：ACTIVE -> FINALIZED，阻断迟到写入但仍可导出。"""
+        """结算封口：ACTIVE -> FINALIZED，阻断迟到写入（含 0 节点空会话防复活）但仍可导出。"""
+        if self._is_discarded(session_id):
+            return
         forest = self.forests.get(session_id)
-        if forest is not None and forest.phase is SessionPhase.ACTIVE:
+        if forest is None:
+            # 首轮被拒收等 0 节点会话也落 FINALIZED 空壳，防止迟到请求新建 ACTIVE 孤儿森林。
+            forest = SessionForest(session_id=session_id, max_nodes=self.max_nodes_per_session)
+            forest.phase = SessionPhase.FINALIZED
+            self.forests[session_id] = forest
+            return
+        if forest.phase is SessionPhase.ACTIVE:
             forest.phase = SessionPhase.FINALIZED
 
     def export_session(
