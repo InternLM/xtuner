@@ -375,6 +375,10 @@ def _mm_type_vl_sft_collator(
                 "of halting training."
             )
             continue
+        if item_types is not None and tuple(item_types.shape) != (1, len(data["input_ids"])):
+            raise ValueError(
+                f"{model} per-token type shape {tuple(item_types.shape)} != (1, {len(data['input_ids'])})"
+            )
         kept_instance.append(data)
     used_placeholder = not kept_instance
     if used_placeholder:
@@ -415,11 +419,6 @@ def _mm_type_vl_sft_collator(
         if item_types is None:
             # Only text-only items (and the no-loss placeholder) reach here without a type tensor.
             item_types = torch.full((1, len(item["input_ids"])), text_type_value, dtype=torch.long)
-        elif item_types.ndim != 2 or item_types.shape[0] != 1 or item_types.shape[1] < len(item["input_ids"]):
-            raise ValueError(
-                f"{model} per-token type shape {tuple(item_types.shape)} incompatible with "
-                f"item length {len(item['input_ids'])}"
-            )
         types.append(item_types[:, : len(item["input_ids"])])
     type_tensor = torch.cat(types, dim=-1)
     type_tensor = type_tensor[:, :-1]

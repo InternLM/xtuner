@@ -629,10 +629,12 @@ class TrainTeacherManager:
     ) -> torch.Tensor:
         """Gather a local-SP Teacher output and remove sequence padding.
 
-        Teacher forwards consume a sequence-parallel ``SequenceContext`` and therefore return only this rank's sequence
-        shard.  The regrouping scatter is expressed in global sample coordinates, so gather the sequence dimension once
-        here before copying token ranges back to the original packs.  ``narrow`` works for both sampled log-probs ``[B,
-        T]`` and top-k outputs ``[B, T, K]``.
+        Teacher forwards consume a sequence-parallel ``SequenceContext`` and
+        therefore return only this rank's sequence shard.  The regrouping
+        scatter is expressed in global sample coordinates, so gather the
+        sequence dimension once here before copying token ranges back to the
+        original packs.  ``narrow`` works for both sampled log-probs ``[B, T]``
+        and top-k outputs ``[B, T, K]``.
         """
         if sp_mesh is not None and sp_mesh.size() > 1:
             output = sp_gather(output, sp_mesh, dim=1)
@@ -863,10 +865,10 @@ class TrainTeacherManager:
 
         Rollout-only expert-routing metadata must not be reused by the Teacher.
 
-        Composed/VLM Teachers keep visual fields and M-RoPE positions. Plain-text Teachers drop visual tensors and
-        rebuild 2D packed ``position_ids`` so they can still run an FSDP-safe forward on the shared Student
-        ``input_ids`` (image placeholder token ids stay in-vocab; only tokens routed via ``teacher_indices`` are
-        consumed as distillation targets).
+        Composed/VLM Teachers keep visual fields and M-RoPE positions. Plain-text Teachers drop visual
+        tensors and rebuild 2D packed ``position_ids`` so they can still run an FSDP-safe forward on the
+        shared Student ``input_ids`` (image placeholder token ids stay in-vocab; only tokens routed via
+        ``teacher_indices`` are consumed as distillation targets).
         """
         position_ids = seq_ctx.position_ids
         if not is_composed and position_ids is not None and position_ids.ndim == 3:
@@ -883,7 +885,6 @@ class TrainTeacherManager:
                 "pixel_values_videos": None,
                 "video_grid_thw": None,
                 "mm_token_type_ids": None,
-                "token_types": None,
                 "num_img_tokens": None,
             }
         )

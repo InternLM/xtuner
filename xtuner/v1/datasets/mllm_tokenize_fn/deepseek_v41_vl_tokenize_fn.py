@@ -1,10 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DeepSeek-V4.1 chats with images, for the cache and the runtime.
 
-An image block in a user message or tool reply is rendered as a placeholder and expanded into its image span. The span
-length follows from the pixel size of the image alone, so the cache path counts the tokens of a sample from the
-``image_wh`` of its image blocks, without reading the images, and the runtime path reads the images and produces their
-patches. Both paths tokenize the conversation the same way.
+An image block in a user message or tool reply is rendered as a placeholder and expanded into its
+image span. The span length follows from the pixel size of the image alone, so the cache path counts
+the tokens of a sample from the ``image_wh`` of its image blocks, without reading the images, and the
+runtime path reads the images and produces their patches. Both paths tokenize the conversation the
+same way.
 
 Videos are not supported: DeepSeek-V4.1 takes images only.
 """

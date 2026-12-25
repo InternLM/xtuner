@@ -189,9 +189,9 @@ class SequenceContext:
     def shard_start(self) -> int:
         """Global position of this rank's first local token.
 
-        ``split()`` keeps ``cu_seq_lens_q`` in **global** coordinates and records the local shard's offset here, so
-        anything mapping local positions onto document boundaries must add it -- see
-        :meth:`packed_causal_query_ranges`. ``0`` without sequence parallelism.
+        ``split()`` keeps ``cu_seq_lens_q`` in **global** coordinates and records the local
+        shard's offset here, so anything mapping local positions onto document boundaries must
+        add it -- see :meth:`packed_causal_query_ranges`. ``0`` without sequence parallelism.
         """
         return self._shard_start
 
@@ -243,7 +243,8 @@ class SequenceContext:
         """This rank's shard of the row as a new context; the context itself is
         left as it is, so it can be split again.
 
-        A context without ``input_ids`` has nothing to cut: its shard is a copy of it that remembers the mesh.
+        A context without ``input_ids`` has nothing to cut: its shard is a
+        copy of it that remembers the mesh.
         """
         if sequence_parallel_mesh is None:
             sequence_parallel_mesh = self.sequence_parallel_mesh
@@ -349,7 +350,8 @@ class SequenceContext:
                 num_img_tokens=self.num_img_tokens,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
-                **split_type_fields,
+                mm_token_type_ids=split_type_fields["mm_token_type_ids"],
+                token_types=split_type_fields["token_types"],
                 rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 rollout_routed_experts_sp_meta=sp_routed_meta,
@@ -453,7 +455,8 @@ class SequenceContext:
             num_img_tokens=num_img_tokens if num_img_tokens else None,
             pixel_values_videos=pixel_values_videos,  # type: ignore
             video_grid_thw=torch.cat(video_grid_thw, dim=0) if video_grid_thw else None,  # type: ignore
-            **packed_type_fields,  # type: ignore
+            mm_token_type_ids=packed_type_fields["mm_token_type_ids"],
+            token_types=packed_type_fields["token_types"],
             position_ids=torch.cat(position_ids, dim=-1) if position_ids else None,  # type: ignore
             rollout_routed_experts=rollout_routed_experts if len(rollout_routed_experts) > 0 else None,  # type: ignore
             offload_rollout_routed_experts=offload_rollout_routed_experts,
@@ -639,7 +642,8 @@ class SequenceContext:
             num_img_tokens=overrides.get("num_img_tokens", self.num_img_tokens),
             pixel_values_videos=overrides.get("pixel_values_videos", self.pixel_values_videos),
             video_grid_thw=overrides.get("video_grid_thw", self.video_grid_thw),
-            **{spec.attr: overrides.get(spec.attr, getattr(self, spec.attr)) for spec in _TOKEN_TYPE_FIELDS},
+            mm_token_type_ids=overrides.get("mm_token_type_ids", self.mm_token_type_ids),
+            token_types=overrides.get("token_types", self.token_types),
             rollout_routed_experts=overrides.get("rollout_routed_experts", self.rollout_routed_experts),
             offload_rollout_routed_experts=overrides.get(
                 "offload_rollout_routed_experts", self.offload_rollout_routed_experts

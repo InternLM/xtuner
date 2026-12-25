@@ -248,5 +248,22 @@ class TestUnpackedAndTextOnlyItems:
         copied = packed.copy()
         assert copied.token_types is packed.token_types
         assert copied.data["token_types"] is packed.token_types
-        moved = copied.to("cpu")
-        assert moved.token_types is not None and moved.token_types.device.type == "cpu"
+        moved = copied.to("meta")
+        assert moved.token_types is not None and moved.token_types.device.type == "meta"
+
+    @pytest.mark.parametrize("bad_shape", [(5,), (2, 5), (1, 4), (1, 6)])
+    def test_mismatched_token_types_shape_is_rejected(self, bad_shape):
+        # 未截断样本的 token_types 必须与 input_ids 严格等长且形状为 (1, L)，过长/过短/维度错误均拒收。
+        item = _item(text=5)
+        item["token_types"] = torch.full(bad_shape, TEXT, dtype=torch.long)
+        with pytest.raises(ValueError, match="per-token type shape"):
+            _collate([[item]], pack_max_length=16)
+
+    def test_oversized_item_tail_text_truncation_preserves_image_types(self):
+        # 单条超长但仅裁掉尾部纯文本（未切到图像 span）时，token_types 同步裁到 pack_max_length 并保持完整图像类型。
+        item = _item([(3, 3)], text=2, tail=8)  # 2 + 4 + 8 = 14 tokens
+        result = _collate([[item]], pack_max_length=10)
+        seq_ctx = result["seq_ctx"]
+        assert seq_ctx.input_ids.shape == seq_ctx.token_types.shape == (1, 10)
+        span = [IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END]
+        assert seq_ctx.token_types[0].tolist() == [TEXT, TEXT] + span + [TEXT] * 4

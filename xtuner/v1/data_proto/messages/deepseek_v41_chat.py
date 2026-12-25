@@ -296,8 +296,8 @@ def llm_grid(n_vit_h: int, n_vit_w: int, downsample_ratio: int) -> Tuple[int, in
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
-    """Tokens of one image span: the tokens of the grid, one
-    ``[IMAGE_NEW_LINE]`` per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
+    """Tokens of one image span: the tokens of the grid, one ``[IMAGE_NEW_LINE]``
+    per row, ``[IMAGE_START]`` and ``[IMAGE_END]``.
 
     Args:
         n_llm_h (int): Token rows of the image.
