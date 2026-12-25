@@ -63,18 +63,26 @@ def _load_json_strict(raw: str) -> tuple[Literal["ok", "invalid", "forbidden"], 
     return "ok", value
 
 
-def _json_equal(left: Any, right: Any) -> bool:
-    """递归 JSON 值等价：显式区分 bool 与 int（避免 True == 1 / False == 0）。"""
+def _json_equal(left: Any, right: Any, *, preserve_key_order: bool = False) -> bool:
+    """递归 JSON 值等价：显式区分 bool 与 int（避免 True == 1 / False == 0），按需递归保留 dict
+    键序。"""
     if isinstance(left, bool) != isinstance(right, bool):
         return False
     if isinstance(left, dict) or isinstance(right, dict):
-        if not isinstance(left, dict) or not isinstance(right, dict) or left.keys() != right.keys():
+        if not isinstance(left, dict) or not isinstance(right, dict):
             return False
-        return all(_json_equal(left[key], right[key]) for key in left)
+        if preserve_key_order:
+            if list(left.keys()) != list(right.keys()):
+                return False
+        elif left.keys() != right.keys():
+            return False
+        return all(_json_equal(left[key], right[key], preserve_key_order=preserve_key_order) for key in left)
     if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
         if not isinstance(left, (list, tuple)) or not isinstance(right, (list, tuple)):
             return False
-        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+        return len(left) == len(right) and all(
+            _json_equal(a, b, preserve_key_order=preserve_key_order) for a, b in zip(left, right)
+        )
     return left == right
 
 
@@ -82,7 +90,7 @@ def _str_dict_equal(raw: str, mapping: dict[str, Any]) -> bool:
     state, parsed = _load_json_strict(raw)
     if state != "ok" or not isinstance(parsed, dict) or _contains_non_finite(mapping):
         return False
-    return _json_equal(parsed, mapping) and list(parsed.keys()) == list(mapping.keys())
+    return _json_equal(parsed, mapping, preserve_key_order=True)
 
 
 def _call_type(call: dict[str, Any]) -> Any:
@@ -175,7 +183,7 @@ class StrictMessageMatcher:
         if isinstance(raw_a, dict) and isinstance(raw_b, dict):
             if _contains_non_finite(raw_a) or _contains_non_finite(raw_b):
                 return False
-            return _json_equal(raw_a, raw_b) and list(raw_a.keys()) == list(raw_b.keys())
+            return _json_equal(raw_a, raw_b, preserve_key_order=True)
         if isinstance(raw_a, str) and isinstance(raw_b, dict):
             return _str_dict_equal(raw_a, raw_b)
         if isinstance(raw_a, dict) and isinstance(raw_b, str):

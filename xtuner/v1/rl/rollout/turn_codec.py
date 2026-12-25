@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -17,6 +18,9 @@ from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .multimodal import collapse_image_token_spans
+
+
+_MAX_STOP_PROBE_CACHE = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,8 +49,8 @@ class TurnCodec:
         # 显式传入 stop_words 时完全按调用方配置；否则对齐现网解析 eos_token 与 generation_config。
         self.stop_words = resolve_stop_words(tokenizer_path, tokenizer) if stop_words is None else tuple(stop_words)
         # 按 (last_tok_str, has_tool_calls, has_tools, template_args_json) 缓存模板尾停机符探针结果，
-        # 避免每轮 commit 重复渲染百轮全历史。
-        self._shared_stop_probe_cache: dict[tuple[str, bool, bool, str], bool] = {}
+        # 避免每轮 commit 重复渲染百轮全历史；有界 LRU 防动态 chat_template_kwargs 导致缓存无限增长。
+        self._shared_stop_probe_cache: OrderedDict[tuple[str, bool, bool, str], bool] = OrderedDict()
 
     @cached_property
     def reorders_parallel_tool_results(self) -> bool:
@@ -150,6 +154,7 @@ class TurnCodec:
         cache_key = (last_tok_str, has_tool_calls, has_tools, args_key)
         cached = self._shared_stop_probe_cache.get(cache_key)
         if cached is not None:
+            self._shared_stop_probe_cache.move_to_end(cache_key)
             return cached
 
         if has_tool_calls:
@@ -185,6 +190,9 @@ class TurnCodec:
             return None
         ends_with = rendered.endswith(last_tok_str)
         self._shared_stop_probe_cache[cache_key] = ends_with
+        self._shared_stop_probe_cache.move_to_end(cache_key)
+        while len(self._shared_stop_probe_cache) > _MAX_STOP_PROBE_CACHE:
+            self._shared_stop_probe_cache.popitem(last=False)
         return ends_with
 
     def compute_shared_stop_text(
@@ -217,6 +225,30 @@ class TurnCodec:
         if rendered_prompt.endswith(last_tok_str):
             return ""
         return last_tok_str
+
+    def cached_shared_stop_text(
+        self,
+        *,
+        assistant_msg: dict[str, Any],
+        tools: Any,
+        template_args: dict[str, Any],
+        output_ids: Sequence[int],
+        finish_reason: Literal["stop", "length"] | None,
+    ) -> str | None:
+        """O(1) 同步快路径：无尾随特殊 token 返回 ""，探针命中缓存直接返回结果，未命中返回 None 交由线程渲染。"""
+        last_tok_str = self.trailing_special_token_text(output_ids, finish_reason)
+        if not last_tok_str:
+            return ""
+        try:
+            args_key = json.dumps(template_args, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return None
+        key = (last_tok_str, bool(assistant_msg.get("tool_calls")), bool(tools), args_key)
+        cached = self._shared_stop_probe_cache.get(key)
+        if cached is None:
+            return None
+        self._shared_stop_probe_cache.move_to_end(key)
+        return "" if cached else last_tok_str
 
     def render_messages(
         self,
@@ -313,31 +345,6 @@ class TurnCodec:
         )
         return encoded, delta_text
 
-    def encode_delta(
-        self,
-        *,
-        parent_messages: Sequence[dict[str, Any]],
-        parent_finish_reason: Literal["stop", "length"] | None,
-        parent_shared_stop_text: str,
-        delta_messages: list[dict[str, Any]],
-        tools: Any,
-        template_args: dict[str, Any],
-        new_media_keys: tuple[str, ...] = (),
-        new_media_data: tuple[Any, ...] = (),
-    ) -> EncodedDelta:
-        """有父节点时仅编码新增后缀，父节点已采样 token 零重分词（I1）。"""
-        encoded, _ = self.encode_delta_with_text(
-            parent_messages=parent_messages,
-            parent_finish_reason=parent_finish_reason,
-            parent_shared_stop_text=parent_shared_stop_text,
-            delta_messages=delta_messages,
-            tools=tools,
-            template_args=template_args,
-            new_media_keys=new_media_keys,
-            new_media_data=new_media_data,
-        )
-        return encoded
-
     def build_multimodal_tito(
         self,
         *,
@@ -373,33 +380,6 @@ class TurnCodec:
             return None
         return input_ids, delta_text, delta_ids
 
-    def build_multimodal_tito_input_ids(
-        self,
-        *,
-        prefix_ids: Sequence[int],
-        matched_images: int,
-        parent_messages: Sequence[dict[str, Any]],
-        parent_finish_reason: Literal["stop", "length"] | None,
-        parent_shared_stop_text: str,
-        delta_messages: list[dict[str, Any]],
-        tools: Any,
-        template_args: dict[str, Any],
-        total_images: int,
-    ) -> list[int] | None:
-        """只返回多模态 TITO input_ids 的兼容包装。"""
-        built = self.build_multimodal_tito(
-            prefix_ids=prefix_ids,
-            matched_images=matched_images,
-            parent_messages=parent_messages,
-            parent_finish_reason=parent_finish_reason,
-            parent_shared_stop_text=parent_shared_stop_text,
-            delta_messages=delta_messages,
-            tools=tools,
-            template_args=template_args,
-            total_images=total_images,
-        )
-        return built[0] if built is not None else None
-
     def _render_delta_text(
         self,
         parent_messages: Sequence[dict[str, Any]],
@@ -421,7 +401,7 @@ class TurnCodec:
             raise ValueError("Template did not preserve parent rendered prefix")
         delta_text = full_text[len(base_text) :]
         # length 截断或无租约未知终态下，首 token 是合法续写，绝不去重共享停机符。
-        # 与 slice_delta_after_prefix 一致：仅当去前导换行后确实以共享停机符开头时才去重。
+        # 仅当去前导换行后确实以共享停机符开头时才去重。
         if parent_finish_reason == "stop" and parent_shared_stop_text and delta_text:
             stripped = delta_text.lstrip("\n")
             if stripped.startswith(parent_shared_stop_text):

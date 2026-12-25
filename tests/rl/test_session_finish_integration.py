@@ -891,3 +891,213 @@ def test_native_anthropic_context_rejection_is_safely_settled(cpu_ray_and_tokeni
             await get_store().release_sessions.remote(["native-rejected"])
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("turn", [1, 2], ids=["turn1_empty_store", "turn2_existing_node"])
+def test_multi_worker_finish_waits_for_all_workers_before_finalizing_store(tmp_path, turn):
+    # 行为：2 台共享同一 Store 的 Worker 并发 finish_agent_session 时，空闲 Worker 不得提前封口 Store；
+    # 在途 Turn 1（0 节点空会话）与 Turn 2（已有节点）均完整落盘导出、finalize_session 仅 1 次且迟到请求返 410。
+    from xtuner.v1.rl.rollout import trace_store as trace_store_module
+    from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
+
+    base_store_cls = RolloutTraceStore.__ray_metadata__.modified_class
+
+    class CountingTraceStore(base_store_cls):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._finalize_log = []
+
+        def finalize_session(self, session_id: str) -> None:
+            forest = self.forests.get(session_id)
+            self._finalize_log.append((session_id, len(forest.nodes) if forest is not None else 0))
+            super().finalize_session(session_id)
+
+        def get_finalize_log(self, session_id: str) -> list:
+            return [item for item in self._finalize_log if item[0] == session_id]
+
+    @ray.remote(num_cpus=0, num_gpus=0)
+    class ExternalModelWorker:
+        def __init__(self, server):
+            self._server = server
+
+        def get_session_server(self):
+            return self._server
+
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(
+        address="local",
+        num_cpus=4,
+        num_gpus=0,
+        include_dashboard=False,
+        _temp_dir="/tmp/ray-multi-finish-" + uuid4().hex[:8],
+        log_to_driver=False,
+    )
+    trace_store_module._handle_cache = None
+    trace_store_module._matcher_cache = None
+    try:
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "<eos>": 1, "ok": 2}, unk_token="<unk>")),
+            unk_token="<unk>",
+            eos_token="<eos>",
+        )
+        tokenizer.chat_template = (
+            "{% for message in messages %}<{{message['role']}}>{{message['content'] or ''}}{% endfor %}"
+            "{% if add_generation_prompt %}<assistant>{% endif %}"
+        )
+        tokenizer.save_pretrained(tmp_path)
+
+        store_cls = ray.remote(num_cpus=0, num_gpus=0)(CountingTraceStore)
+        store = store_cls.options(
+            name=trace_store_module._STORE_NAME, namespace=trace_store_module._STORE_NAMESPACE
+        ).remote()
+
+        async def scenario():
+            sid = f"multi-worker-turn-{turn}"
+            seen = asyncio.Event()
+            release = asyncio.Event()
+            calls = []
+            in_flight_output = [11]
+            first_output = [10]
+
+            async def backend(request):
+                body = await request.json()
+                calls.append(body)
+                if len(calls) == turn:
+                    # 最后一笔为本轮在途请求：卡住后端直到测试放行，复现跨 Worker 排空窗口。
+                    seen.set()
+                    await release.wait()
+                    output_ids = in_flight_output
+                else:
+                    output_ids = first_output
+                return web.json_response(
+                    {
+                        "id": "backend-id",
+                        "model": "test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                                "output_ids": output_ids,
+                                "output_token_logprobs": [[-0.25, tid] for tid in output_ids],
+                            }
+                        ],
+                    }
+                )
+
+            app = web.Application()
+            app.router.add_post("/v1/chat/completions", backend)
+            async with (
+                TestServer(app) as upstream,
+                session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path), request_timeout=15) as (
+                    actor0,
+                    url0,
+                ),
+                session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path), request_timeout=15) as (
+                    actor1,
+                    url1,
+                ),
+                ClientSession(trust_env=False) as client,
+            ):
+                worker0 = ExternalModelWorker.remote(actor0)
+                worker1 = ExternalModelWorker.remote(actor1)
+                await asyncio.gather(
+                    worker0.get_session_server.remote(),
+                    worker1.get_session_server.remote(),
+                )
+                process0 = RolloutServerProcess(0, (0,), (0,))
+                process1 = RolloutServerProcess(1, (1,), (1,))
+                topology = RolloutTopology(
+                    (
+                        RolloutEngine((0,), "unused-0", (process0,)),
+                        RolloutEngine((1,), "unused-1", (process1,)),
+                    )
+                )
+                registry = RolloutWorkerRegistry(rollout_topology=topology)
+                registry.register_started_servers(
+                    init_results=[
+                        RolloutWorkerInitResult(0, "external-0", url0),
+                        RolloutWorkerInitResult(1, "external-1", url1),
+                    ],
+                    workers_by_rank=[worker0, worker1],
+                )
+                controller = RolloutController.__new__(RolloutController)
+                controller.registry, controller.proxy_manager = registry, None
+
+                first_id = None
+                if turn == 2:
+                    first_resp = await client.post(
+                        url0 + "/v1/chat/completions",
+                        json={
+                            "model": "test",
+                            "session_id": sid,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 8,
+                        },
+                    )
+                    assert first_resp.status == 200, await first_resp.text()
+                    first_id = (await first_resp.json())["id"]
+
+                in_flight_messages = [{"role": "user", "content": "hi"}]
+                if turn == 2:
+                    in_flight_messages += [
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "next"},
+                    ]
+                try:
+                    pending = asyncio.create_task(
+                        client.post(
+                            url0 + "/v1/chat/completions",
+                            json={
+                                "model": "test",
+                                "session_id": sid,
+                                "messages": in_flight_messages,
+                                "max_tokens": 8,
+                            },
+                        )
+                    )
+                    await asyncio.wait_for(seen.wait(), 10)
+                    finishing = asyncio.create_task(controller.finish_agent_session(sid, 5.0))
+                    await asyncio.sleep(0.05)
+                    assert not finishing.done()
+
+                    release.set()
+                    response = await asyncio.wait_for(pending, 10)
+                    assert response.status == 200, await response.text()
+                    in_flight_id = (await response.json())["id"]
+                    await asyncio.wait_for(finishing, 10)
+
+                    expected_ids = [in_flight_id] if turn == 1 else [first_id, in_flight_id]
+                    traces = await store.export_session.remote(sid, expected_ids)
+                    assert isinstance(traces, list), traces
+                    assert len(traces) == 1
+                    assert traces[0]["request_ids"] == expected_ids
+                    assert [token for token in traces[0]["labels"] if token != -100] == (
+                        [11] if turn == 1 else [10, 11]
+                    )
+                    # finalize 恰好由 Controller 在全集群排空后调用 1 次，且当时全部节点均已落盘。
+                    assert await store.get_finalize_log.remote(sid) == [(sid, turn)]
+
+                    for url in (url0, url1):
+                        late = await client.post(
+                            url + "/v1/chat/completions",
+                            json={
+                                "model": "test",
+                                "session_id": sid,
+                                "messages": [{"role": "user", "content": "late"}],
+                            },
+                        )
+                        assert late.status == 410
+                    assert len(calls) == turn
+                finally:
+                    release.set()
+                    await store.release_sessions.remote([sid])
+                    ray.kill(worker0, no_restart=True)
+                    ray.kill(worker1, no_restart=True)
+
+        asyncio.run(scenario())
+    finally:
+        ray.shutdown()
+        trace_store_module._handle_cache = None
+        trace_store_module._matcher_cache = None

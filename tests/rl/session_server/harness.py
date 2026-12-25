@@ -1,4 +1,5 @@
-"""Black-box localhost HTTP harness for ``SessionServer`` and ``RolloutTraceStore``.
+"""Black-box localhost HTTP harness for ``SessionServer`` and
+``RolloutTraceStore``.
 
 Only real production code under test runs here: a real ``SessionServer`` serves
 localhost HTTP and a real ``RolloutTraceStore`` implementation (its Ray remote
@@ -60,7 +61,8 @@ FAKE_BACKEND_RECORD_KEY: web.RequestKey[dict[str, Any]] = web.RequestKey("fake_b
 
 
 def make_png_data_uri(color: str = "red") -> str:
-    """Return an 8x8 solid-color PNG encoded as a ``data:image/png;base64,...`` URI."""
+    """Return an 8x8 solid-color PNG encoded as a ``data:image/png;base64,...``
+    URI."""
     buffer = io.BytesIO()
     Image.new("RGB", (8, 8), color).save(buffer, format="PNG")
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -104,7 +106,8 @@ class FakeObjectRef:
 
 
 class FakeRayBoundary:
-    """Replace Ray object-store calls with in-memory equivalents and record frees."""
+    """Replace Ray object-store calls with in-memory equivalents and record
+    frees."""
 
     def __init__(self) -> None:
         self.put_calls: list[FakeObjectRef] = []
@@ -124,7 +127,7 @@ class FakeRayBoundary:
         self.free_calls.append(refs)
         return None
 
-    def install(self) -> "FakeRayBoundary":
+    def install(self) -> FakeRayBoundary:
         if self._monkeypatch is not None:
             return self
         mp = pytest.MonkeyPatch()
@@ -152,7 +155,7 @@ class FakeRayBoundary:
             return {key: self._resolve(value) for key, value in ref.items()}
         return ref
 
-    def __enter__(self) -> "FakeRayBoundary":
+    def __enter__(self) -> FakeRayBoundary:
         return self.install()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -165,7 +168,8 @@ class FakeRayBoundary:
 
 
 class LocalRayStoreProxy:
-    """Expose a real store implementation through Ray-style ``.remote`` calls."""
+    """Expose a real store implementation through Ray-style ``.remote``
+    calls."""
 
     def __init__(self, store_impl: Any) -> None:
         self.impl = store_impl
@@ -417,7 +421,7 @@ class FakeBackend:
     def url(self) -> str:
         return self.base_url
 
-    async def start(self) -> "FakeBackend":
+    async def start(self) -> FakeBackend:
         if self._server is not None:
             return self
         app = web.Application(client_max_size=64 * 1024**2)
@@ -740,7 +744,8 @@ async def create_env(
     run_id: str | None = None,
     trace_store_matcher: str | None = None,
 ):
-    """Start a real ``SessionServer`` over localhost HTTP and tear it down cleanly."""
+    """Start a real ``SessionServer`` over localhost HTTP and tear it down
+    cleanly."""
     tokenizer_dir = make_tokenizer_dir(tmp_path, style=tokenizer_style)
     backend = FakeBackend()
     await backend.start()

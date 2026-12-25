@@ -544,11 +544,7 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             server.tokenizer.apply_chat_template.side_effect = lambda messages, *args, **kw: (
                 "prefixdelta"
                 if kw.get("add_generation_prompt")
-                else (
-                    "prefixdeltaresponse<eos>"
-                    if messages and messages[-1].get("role") == "assistant"
-                    else "prefix"
-                )
+                else ("prefixdeltaresponse<eos>" if messages and messages[-1].get("role") == "assistant" else "prefix")
             )
             server.tokenizer.encode.return_value = [14, 15]
             store = RolloutTraceStore.__ray_metadata__.modified_class()
@@ -630,11 +626,7 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             server.tokenizer.apply_chat_template.side_effect = lambda messages, *args, **kw: (
                 "prefixdelta"
                 if kw.get("add_generation_prompt")
-                else (
-                    "prefixdelta"
-                    if messages and messages[-1].get("role") == "assistant"
-                    else "prefix"
-                )
+                else ("prefixdelta" if messages and messages[-1].get("role") == "assistant" else "prefix")
             )
             server.tokenizer.encode.return_value = [14]
             store = RolloutTraceStore.__ray_metadata__.modified_class()

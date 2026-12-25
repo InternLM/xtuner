@@ -216,7 +216,9 @@ def _turn_node(*, request_id: str, model_step: int, completion_ids: tuple[int, .
 
 
 def test_repeated_full_text_keeps_sibling_samples_and_rejects_duplicate_request(store):
-    first_seq = ray.get(store.commit_turn.remote("s", _turn_node(request_id="first", model_step=0, completion_ids=(21,))))
+    first_seq = ray.get(
+        store.commit_turn.remote("s", _turn_node(request_id="first", model_step=0, completion_ids=(21,)))
+    )
     second_seq = ray.get(
         store.commit_turn.remote("s", _turn_node(request_id="second", model_step=1, completion_ids=(51,)))
     )
@@ -271,7 +273,13 @@ def test_committed_errors_propagate_instead_of_becoming_incomplete_samples(store
         root = commit(
             store,
             "s",
-            turn(prompt_ids=(11,), completion_ids=(21,), logprobs=(-0.1,), request_id="r0", expert=ray.put(np.array([0]))),
+            turn(
+                prompt_ids=(11,),
+                completion_ids=(21,),
+                logprobs=(-0.1,),
+                request_id="r0",
+                expert=ray.put(np.array([0])),
+            ),
         )
         commit(store, "s", turn(parent_seq=root, completion_ids=(22,), logprobs=(-0.1,), request_id="r1", expert=None))
         with pytest.raises(ValueError, match="routed_experts"):
@@ -376,7 +384,10 @@ def test_rollback_is_opt_in_and_does_not_add_format_masks_to_retained_branches(s
             prompt_ids=(11,),
             completion_ids=(21,),
             logprobs=(-0.1,),
-            messages=(task, {"role": "assistant", "content": "no tool call", "extra": {"interrupt_type": "FormatError"}}),
+            messages=(
+                task,
+                {"role": "assistant", "content": "no tool call", "extra": {"interrupt_type": "FormatError"}},
+            ),
             request_id="bad",
         ),
     )
@@ -717,14 +728,10 @@ def test_legacy_strict_and_partial_exports_share_the_same_forest(store):
             model_step=1,
         ),
     )
-    first = ray.get(
-        store.export_training_trace.remote("s", list(messages), expected_request_ids=["first"])
-    )
+    first = ray.get(store.export_training_trace.remote("s", list(messages), expected_request_ids=["first"]))
     assert first["response_ids"] == [21]
     assert ray.get(store.export_partial_training_trace.remote("s"))["response_ids"] == [51]
-    second = ray.get(
-        store.export_training_trace.remote("s", list(messages), expected_request_ids=["first", "second"])
-    )
+    second = ray.get(store.export_training_trace.remote("s", list(messages), expected_request_ids=["first", "second"]))
     assert second["request_ids"] == ["second"]
     assert second["response_model_steps"] == [1]
     assert len(ray.get(store.export_session.remote("s", ["first", "second"]))) == 2

@@ -5,6 +5,7 @@
 - TestMessageMatcher（消息等价与白名单边界）
   - test_resolve_matcher_aliases_and_validation
   - test_strict_rejects_key_order_defaults_whitespace_duplicates_and_nan
+  - test_strict_recursively_preserves_nested_dict_key_order
   - test_strict_accepts_read_only_normalizations
   - test_claude_code_whitelist_pairs_and_read_only
   - test_claude_code_rejects_semantic_and_second_escape_changes
@@ -25,6 +26,8 @@
   - test_pick_runs_before_claim_and_rejects_invalid_leaf_sets
   - test_rollback_retracts_unique_replacement_only
   - test_rollback_preserves_ambiguous_siblings_and_echoed_actions
+  - test_rollback_preserves_root_sibling_when_other_sibling_continues
+  - test_rollback_preserves_mid_level_sibling_when_other_sibling_continues
   - test_rollback_conservatively_skips_merged_user_and_tail_insert
   - test_clean_leaf_first_tie_break_selection
   - test_account_ledger_conservation
@@ -63,7 +66,10 @@ _PLUGINS_DIR = Path(__file__).resolve().parents[3] / "plugins"
 
 
 def _import_failure():
-    """单测仅传 PYTHONPATH=. 时也能加载仓库内置的 mini_agent 协议包。"""
+    """单测仅传 PYTHONPATH=.
+
+    时也能加载仓库内置的 mini_agent 协议包。
+    """
     if str(_PLUGINS_DIR) not in sys.path:
         sys.path.insert(0, str(_PLUGINS_DIR))
     from mini_agent import Failure
@@ -111,6 +117,31 @@ class TestMessageMatcher:
             {"role": "user", "content": "a", "reasoning": "r1"},
             {"role": "user", "content": "a", "reasoning": "r2"},
         )
+
+    def test_strict_recursively_preserves_nested_dict_key_order(self):
+        # 行为：Strict 在 dict/dict 与 str/dict 比较中递归拒绝嵌套 dict（含列表内 dict）键序翻转，
+        # 同键序不误拒且不改写入参；ClaudeCode 保持宽松允许嵌套键序重排。
+        strict = StrictMessageMatcher()
+        claude = ClaudeCodeMessageMatcher()
+        dict_a = {"outer": {"x": 1, "y": 2}, "items": [{"a": 1, "b": 2}]}
+        dict_b_flip = {"outer": {"y": 2, "x": 1}, "items": [{"a": 1, "b": 2}]}
+        dict_list_flip = {"outer": {"x": 1, "y": 2}, "items": [{"b": 2, "a": 1}]}
+        str_a = '{"outer":{"x":1,"y":2},"items":[{"a":1,"b":2}]}'
+        str_flip = '{"outer":{"y":2,"x":1},"items":[{"a":1,"b":2}]}'
+
+        before = copy.deepcopy(dict_a)
+        assert strict.matches(_assistant_with_call(dict_a), _assistant_with_call(dict_a))
+        assert not strict.matches(_assistant_with_call(dict_a), _assistant_with_call(dict_b_flip))
+        assert not strict.matches(_assistant_with_call(dict_a), _assistant_with_call(dict_list_flip))
+        assert not strict.matches(_assistant_with_call(str_a), _assistant_with_call(dict_b_flip))
+        assert not strict.matches(_assistant_with_call(dict_b_flip), _assistant_with_call(str_a))
+        assert not strict.matches(_assistant_with_call(str_a), _assistant_with_call(str_flip))
+        assert strict.matches(_assistant_with_call(str_a), _assistant_with_call(dict_a))
+        assert dict_a == before
+
+        assert claude.matches(_assistant_with_call(dict_a), _assistant_with_call(dict_b_flip))
+        assert claude.matches(_assistant_with_call(str_a), _assistant_with_call(dict_b_flip))
+        assert claude.matches(_assistant_with_call(str_a), _assistant_with_call(str_flip))
 
     def test_strict_accepts_read_only_normalizations(self):
         # 行为：Strict 仅规范化 None/""、纯文本块列表（cache_control 透明）、assistant reasoning 忽略与 tool_calls None/[]；
@@ -1130,6 +1161,88 @@ class TestExportPipeline:
         echo_traces, _ = _run(echoed, ["old", "new"], enable_last_assistant_rollback=True)
         assert len(echo_traces) == 2
         assert sorted(label for trace in echo_traces for label in trace["labels"] if label != -100) == [21, 22]
+
+    def test_rollback_preserves_root_sibling_when_other_sibling_continues(self):
+        # 行为：根级分叉 r0/r1 中 r0 继续演进为 r2 时，position=1 存在两个候选兄弟属歧义，
+        # 开启回滚也必须保留未回滚的独立兄弟 r1，仅导出 [r0,r2] 与 [r1] 且账本归入监督而非回滚。
+        forest = SessionForest("s")
+        u_q = {"role": "user", "content": "q"}
+        r0 = _append(
+            forest,
+            request_id="r0",
+            completion_ids=(10,),
+            delta_messages=(u_q, {"role": "assistant", "content": "branchA"}),
+        )
+        _append(
+            forest,
+            request_id="r1",
+            completion_ids=(20,),
+            delta_messages=(u_q, {"role": "assistant", "content": "branchB"}),
+        )
+        _append(
+            forest,
+            request_id="r2",
+            parent_seq=r0,
+            completion_ids=(30,),
+            delta_messages=(
+                {"role": "user", "content": "follow"},
+                {"role": "assistant", "content": "doneA"},
+            ),
+        )
+
+        traces, stats = _run(forest, ["r0", "r1", "r2"], enable_last_assistant_rollback=True)
+        assert [t["request_ids"] for t in traces] == [["r0", "r2"], ["r1"]]
+        assert stats["rollback_dropped_request_ids"] == []
+        assert stats["rollback_dropped_tokens"] == 0
+        assert stats["supervised_tokens"] == 3
+
+    def test_rollback_preserves_mid_level_sibling_when_other_sibling_continues(self):
+        # 行为：中间层分叉 root -> left/right 中 left 继续演进为 left2 时，right 仍为未回滚独立兄弟，
+        # 不得因 left 成为非叶祖先而被误判为唯一替换候选撤回。
+        forest = SessionForest("s")
+        u_q = {"role": "user", "content": "q"}
+        root = _append(
+            forest,
+            request_id="root",
+            completion_ids=(10,),
+            delta_messages=(u_q, {"role": "assistant", "content": "root_reply"}),
+        )
+        left = _append(
+            forest,
+            request_id="left",
+            parent_seq=root,
+            completion_ids=(20,),
+            delta_messages=(
+                {"role": "user", "content": "branch"},
+                {"role": "assistant", "content": "left_reply"},
+            ),
+        )
+        _append(
+            forest,
+            request_id="right",
+            parent_seq=root,
+            completion_ids=(30,),
+            delta_messages=(
+                {"role": "user", "content": "branch"},
+                {"role": "assistant", "content": "right_reply"},
+            ),
+        )
+        _append(
+            forest,
+            request_id="left2",
+            parent_seq=left,
+            completion_ids=(40,),
+            delta_messages=(
+                {"role": "user", "content": "follow"},
+                {"role": "assistant", "content": "left_done"},
+            ),
+        )
+
+        traces, stats = _run(forest, ["root", "left", "right", "left2"], enable_last_assistant_rollback=True)
+        assert [t["request_ids"] for t in traces] == [["root", "left", "left2"], ["root", "right"]]
+        assert stats["rollback_dropped_request_ids"] == []
+        assert stats["rollback_dropped_tokens"] == 0
+        assert stats["supervised_tokens"] == 4
 
     def test_rollback_conservatively_skips_merged_user_and_tail_insert(self):
         # 行为：合并既有 user 或在末尾 system 前插入 user 等非精确前缀匹配情形保持保守跳过（J-06）。

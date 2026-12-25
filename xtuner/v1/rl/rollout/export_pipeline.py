@@ -196,9 +196,16 @@ def _drop_rolled_back_leaves(
     leaves: list[LeafTrace], forest: SessionForest, matcher: MessageMatcher
 ) -> list[LeafTrace]:
     """保守末轮助手回滚（J-06）：仅在精确消息前缀唯一替换且动作不再回显时撤回 old。"""
-    ordered = sorted(leaves, key=lambda leaf: leaf.leaf_seq)
-    messages_list = [[m for n in leaf.path for m in n.delta_messages] for leaf in ordered]
-    tools_list = [leaf.path[-1].tools for leaf in ordered]
+    ordered_leaves = sorted(leaves, key=lambda leaf: leaf.leaf_seq)
+    leaf_seqs = {leaf.leaf_seq for leaf in ordered_leaves}
+    # 收集所有已观测路径上的去重节点（含非叶祖先），保持与 #2327 一致的歧义兄弟保守判定。
+    observed_paths: dict[int, tuple[TurnNode, ...]] = {}
+    for leaf in ordered_leaves:
+        for idx, node in enumerate(leaf.path):
+            observed_paths.setdefault(node.seq, leaf.path[: idx + 1])
+    ordered_seqs = sorted(observed_paths)
+    messages_list = [[m for n in observed_paths[seq] for m in n.delta_messages] for seq in ordered_seqs]
+    tools_list = [observed_paths[seq][-1].tools for seq in ordered_seqs]
     terminals: list[dict[str, Any] | None] = []
     terminal_positions: dict[int, list[int]] = {}
     for index, messages in enumerate(messages_list):
@@ -207,25 +214,25 @@ def _drop_rolled_back_leaves(
         if terminal is not None:
             terminal_positions.setdefault(len(messages) - 1, []).append(index)
 
-    removed: set[int] = set()
+    removed_seqs: set[int] = set()
     for new_index, new_messages in enumerate(messages_list):
         if len(new_messages) <= 2:
             continue
         for position in range(1, len(new_messages) - 1):
-            candidates = []
-            for old_index in terminal_positions.get(position, ()):
-                if not matcher.tools_equal(tools_list[old_index], tools_list[new_index]):
-                    continue
-                old_messages = messages_list[old_index]
-                if all(
+            candidates = [
+                old_index
+                for old_index in terminal_positions.get(position, ())
+                if matcher.tools_equal(tools_list[old_index], tools_list[new_index])
+                and all(
                     matcher.matches(stored, incoming)
-                    for stored, incoming in zip(old_messages[:position], new_messages[:position])
-                ):
-                    candidates.append(old_index)
+                    for stored, incoming in zip(messages_list[old_index][:position], new_messages[:position])
+                )
+            ]
             if len(candidates) != 1:
                 continue
             old_index = candidates[0]
-            if old_index >= new_index or old_index in removed:
+            old_seq = ordered_seqs[old_index]
+            if old_index >= new_index or old_seq not in leaf_seqs or old_seq in removed_seqs:
                 continue
             old_terminal = terminals[old_index]
             assert old_terminal is not None
@@ -239,8 +246,8 @@ def _drop_rolled_back_leaves(
                         echoed.update(_trace_tool_signatures(message))
                 if old_actions & echoed:
                     continue
-            removed.add(old_index)
-    return [leaf for index, leaf in enumerate(ordered) if index not in removed]
+            removed_seqs.add(old_seq)
+    return [leaf for leaf in ordered_leaves if leaf.leaf_seq not in removed_seqs]
 
 
 def _sanitize_export_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], tuple[str, ...]]:

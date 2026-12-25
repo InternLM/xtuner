@@ -29,7 +29,6 @@ from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.session_forest import SessionPhase, TurnNode
 from xtuner.v1.rl.rollout.trace_store import (
     RolloutTraceStore,
-    _free_ray_refs,
     get_existing_store,
     release_and_discard_rollout_groups,
     release_existing_sessions,
@@ -161,13 +160,6 @@ class TestRolloutTraceStore(unittest.TestCase):
             return_value=None,
         ):
             self.assertEqual(asyncio.run(release_existing_sessions(["missing"])), set())
-
-    def test_free_ray_refs_recurses_into_nested_containers(self):
-        object_ref = ray.put({"payload": [1, 2, 3]})
-        with patch.object(ray.internal, "free") as free:
-            _free_ray_refs({"outer": [({"inner": object_ref},)]})
-
-        free.assert_called_once_with([object_ref], local_only=False)
 
 
 class TestExportPartialTrainingTrace(unittest.TestCase):

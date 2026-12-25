@@ -1,4 +1,5 @@
-"""Segmented public Loop contracts through real CPU Ray, Store and HTTP Teacher."""
+"""Segmented public Loop contracts through real CPU Ray, Store and HTTP
+Teacher."""
 
 import asyncio
 import sys
@@ -47,7 +48,8 @@ pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer")
 
 
 class ForkRunner(Trial):
-    """A real Runner extension which observes two distinct committed model paths."""
+    """A real Runner extension which observes two distinct committed model
+    paths."""
 
     async def run(self):
         task, ctx = self.ctx.task, self.ctx
@@ -133,7 +135,8 @@ class ForkRunnerConfig(TrialConfig):
 
 
 class RecordingLoop(TrialAgentLoop):
-    """Keep consumer references to public sample results to observe later cleanup."""
+    """Keep consumer references to public sample results to observe later
+    cleanup."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

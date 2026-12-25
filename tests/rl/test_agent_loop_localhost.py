@@ -1,7 +1,7 @@
 """Localhost trace export and terminal route ownership.
 
-Use the real trace store to validate cross-weight-update provenance and token
-versions; the optional lagent Agent itself is outside this loop/store boundary.
+Use the real trace store to validate cross-weight-update provenance and token versions; the optional lagent Agent
+itself is outside this loop/store boundary.
 """
 
 import asyncio
