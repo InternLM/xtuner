@@ -1,7 +1,16 @@
 """RolloutTraceStore 的行为测试。
 
+TestTextPrefix —— search_text 文本查询与原路径的等价性（PR #2484 融合）
+- test_branch_and_routing:
+    存在旁支和缺失路由时，保留当前路径的原始 token、路由完整性与最近一次提交的消息，
+    四种 mode（prepare / prepare_mm / trace / trace_mm）行为精确一致。
+- test_sibling_does_not_change_payload:
+    旁支增长不会通过父节点引用进入跨进程序列化结果（四模式字节完全不变）。
+- test_shared_stop_text_survives_lookup_and_slices_delta:
+    TextPrefix 保留最近一段的 shared_stop_text，并与 slice_delta_after_prefix 联动切分 delta。
 TestRolloutTraceCleanup —— session 释放与 ObjectRef 清理行为
-TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放
+TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放、commit_turn 原子写守卫
+TestShardedTraceStore —— XTUNER_TRACE_STORE_SHARDS 分片句柄、确定性路由与启动期发现
 TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导出行为
 - test_exports_committed_segments_in_order:
     同一 session 的多个 segment 按写入顺序拼接导出,无 MoE 时 routed_experts 为 None。
@@ -20,22 +29,114 @@ TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导
 """
 
 import asyncio
+import json
+import os
+import subprocess
+import sys
 import time
 import unittest
+import uuid
+import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import ray
+from ray import cloudpickle
 
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.trace_store import (
     RolloutTraceStore,
+    ShardedTraceStoreHandle,
+    TextPrefix,
     TokenizedSegment,
     _free_ray_refs,
     get_existing_store,
+    get_store,
     release_and_discard_rollout_groups,
     release_existing_sessions,
+    slice_delta_after_prefix,
+    unpack_token_ids,
 )
+
+
+class TestTextPrefix(unittest.TestCase):
+    """校验 search_text 与原路径的等价性（PR #2484 TextPrefix 融合）。"""
+
+    def test_sibling_does_not_change_payload(self):
+        # 查询路径保持不变，新增旁支不能通过父节点引用进入 Ray 的序列化结果。
+        trie = trace_store_module.Trie()
+        trie.insert("a", TokenizedSegment(text="a", token_ids=[1]))
+        trie.insert("ab", TokenizedSegment(text="b", token_ids=[2]))
+
+        def payloads():
+            return [
+                cloudpickle.dumps(trie.search_text("ab", mode), protocol=5)
+                for mode in ("prepare", "prepare_mm", "trace", "trace_mm")
+            ]
+
+        before = payloads()
+        trie.insert("ac", TokenizedSegment(text="c", token_ids=[3] * 1024))
+        self.assertEqual(payloads(), before)
+
+    def test_branch_and_routing(self):
+        # 存在旁支和缺失路由时，保留当前路径的原始 token 及最近一次消息，跳过旁支。
+        trie = trace_store_module.Trie()
+        messages = [{"role": "assistant", "content": "b"}]
+        for key, ids, ref in [("题", [19, 20], "a"), ("题b", [31], "b"), ("题c", [41], None)]:
+            trie.insert(
+                key,
+                TokenizedSegment(
+                    text=key[-1],
+                    token_ids=ids,
+                    expert_key=ref,
+                    finish_reason="stop",
+                    messages=messages if key == "题b" else None,
+                    multimodal_prefix_eligible=True,
+                ),
+            )
+        for suffix, token, routed in [("b", 31, True), ("c", 41, False)]:
+            query = "题" + suffix + "后续"
+            for mode in ("prepare", "prepare_mm", "trace", "trace_mm"):
+                match = trie.search_text(query, mode)
+                self.assertEqual(
+                    (match.matched_chars, match.segment_count, match.token_count, match.routed),
+                    (2, 2, 3, routed),
+                )
+                self.assertEqual(
+                    unpack_token_ids(match.token_ids_bytes),
+                    [] if mode == "trace" else [19, 20, token],
+                )
+                self.assertEqual(
+                    match.messages,
+                    messages if suffix == "b" and mode in ("prepare_mm", "trace_mm") else None,
+                )
+        trie.release("题")
+        empty = trie.search_text("题新分支", "trace_mm")
+        self.assertIsInstance(empty, TextPrefix)
+        self.assertEqual((empty.matched_chars, empty.segment_count, empty.token_count), (1, 0, 0))
+        self.assertEqual(empty.shared_stop_text, "")
+
+    def test_shared_stop_text_survives_lookup_and_slices_delta(self):
+        # TextPrefix 保留匹配路径最深一段的 shared_stop_text，供四类调用方切分 delta。
+        trie = trace_store_module.Trie()
+        trie.insert(
+            "prompt",
+            TokenizedSegment(text="prompt", token_ids=[1, 2], shared_stop_text="<|user|>"),
+        )
+        trie.insert(
+            "promptreply",
+            TokenizedSegment(text="reply", token_ids=[3], shared_stop_text="<|observation|>"),
+        )
+        prompt = "promptreply\n<|observation|>next"
+        for mode in ("prepare", "prepare_mm", "trace", "trace_mm"):
+            match = trie.search_text(prompt, mode)
+            self.assertEqual(match.matched_chars, len("promptreply"))
+            self.assertEqual(match.shared_stop_text, "<|observation|>")
+            # int matched length (new callers) and str matched prefix (legacy callers) agree.
+            self.assertEqual(slice_delta_after_prefix(prompt, match.matched_chars, match.shared_stop_text), "next")
+            self.assertEqual(slice_delta_after_prefix(prompt, "promptreply", match.shared_stop_text), "next")
+            self.assertEqual(slice_delta_after_prefix(prompt, "promptreply"), "\n<|observation|>next")
 
 
 class TestRolloutTraceCleanup(unittest.TestCase):
@@ -134,6 +235,433 @@ class TestRolloutTraceStore(unittest.TestCase):
             _free_ray_refs({"outer": [({"inner": object_ref},)]})
 
         free.assert_called_once_with([object_ref], local_only=False)
+
+    @staticmethod
+    def _prompt(token_ids, *, request_id=None, expert_key=None):
+        return TokenizedSegment(
+            text="P",
+            token_ids=token_ids,
+            labels=[-100] * len(token_ids),
+            logprobs=[0.0] * len(token_ids),
+            request_id=request_id,
+            expert_key=expert_key,
+        )
+
+    def test_search_text_contract_matches_search(self):
+        store = RolloutTraceStore.remote()
+        sid = "text-prefix-rpc"
+        try:
+            ray.get(store.insert.remote(sid, "hello ", self._prompt([1, 2], expert_key="ref")))
+            ray.get(
+                store.insert.remote(
+                    sid,
+                    "hello world",
+                    TokenizedSegment(text="world", token_ids=[3, 4], shared_stop_text="<|observation|>"),
+                )
+            )
+            match = ray.get(store.search_text.remote(sid, "hello world!", "prepare"))
+            self.assertEqual(
+                (match.matched_chars, match.segment_count, match.token_count, match.routed),
+                (len("hello world"), 2, 4, False),
+            )
+            self.assertEqual(unpack_token_ids(match.token_ids_bytes), [1, 2, 3, 4])
+            self.assertEqual(match.shared_stop_text, "<|observation|>")
+            prefix, nodes = ray.get(store.search.remote(sid, "hello world!", filter_none=True))
+            self.assertEqual(match.matched_chars, len(prefix))
+            self.assertEqual(match.token_count, sum(len(node.value.token_ids) for node in nodes))
+            trace_prefix = ray.get(store.search_text.remote(sid, "hello world!", "trace"))
+            self.assertEqual(trace_prefix.token_ids_bytes, b"")
+            self.assertEqual(trace_prefix.shared_stop_text, "<|observation|>")
+            empty = ray.get(store.search_text.remote("missing", "abc", "prepare"))
+            self.assertEqual(
+                (
+                    empty.matched_chars,
+                    empty.segment_count,
+                    empty.token_count,
+                    empty.routed,
+                    empty.token_ids_bytes,
+                    empty.shared_stop_text,
+                ),
+                (0, 0, 0, False, b"", ""),
+            )
+        finally:
+            ray.kill(store)
+
+    def test_commit_turn_writes_atomically_and_fails_closed(self):
+        store = RolloutTraceStore.remote()
+        sid = "commit-rpc"
+        try:
+            delta = self._prompt([1, 2])
+            response = TokenizedSegment(text="world", token_ids=[3], labels=[3], logprobs=[-0.1], tool_call_count=1)
+            ray.get(store.commit_turn.remote(sid, "hello ", delta, "world", response))
+            trace = ray.get(store.export_partial_training_trace.remote(sid))
+            self.assertEqual(trace["input_ids"], [1, 2, 3])
+            self.assertEqual(trace["response_ids"], [3])
+            with self.assertRaisesRegex(ValueError, "expected matched_len"):
+                ray.get(
+                    store.commit_turn.remote(sid, "hello world", self._prompt([9]), "", None, expected_matched_len=99)
+                )
+            self.assertEqual(set(ray.get(store.keys.remote(sid))), {"hello ", "hello world"})
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(store.commit_turn.remote(sid, "hello ", self._prompt([9], request_id="r1"), "world", None))
+            ray.get(store.insert.remote("commit-r3", "P", self._prompt([1, 2])))
+            with self.assertRaisesRegex(ValueError, "Incremental R3 requires an unchanged"):
+                ray.get(
+                    store.commit_turn.remote(
+                        "commit-r3",
+                        "P",
+                        self._prompt([9]),
+                        "",
+                        None,
+                        expected_prefix_len=2,
+                        require_complete_experts=True,
+                    )
+                )
+            with self.assertRaises(ValueError):
+                unpack_token_ids(b"\x01\x02\x03")
+
+            # Overlapping prefix edge crossing: leased (abc, X), (a, Y), then (ab, cX)
+            # must be rejected before mutating the Trie (no duplicate abcX or orphan ab).
+            sid_overlap = "commit-overlap"
+            ray.get(
+                store.commit_turn.remote(
+                    sid_overlap,
+                    "abc",
+                    self._prompt([1, 2, 3], request_id="r1"),
+                    "X",
+                    TokenizedSegment(text="X", token_ids=[4], labels=[4], logprobs=[-0.1], request_id="r1"),
+                )
+            )
+            ray.get(
+                store.commit_turn.remote(
+                    sid_overlap,
+                    "a",
+                    self._prompt([1], request_id="r2"),
+                    "Y",
+                    TokenizedSegment(text="Y", token_ids=[5], labels=[5], logprobs=[-0.1], request_id="r2"),
+                )
+            )
+            keys_before = set(ray.get(store.keys.remote(sid_overlap)))
+            with self.assertRaisesRegex(ValueError, "Conflicting trace write"):
+                ray.get(
+                    store.commit_turn.remote(
+                        sid_overlap,
+                        "ab",
+                        self._prompt([2], request_id="r3"),
+                        "cX",
+                        TokenizedSegment(
+                            text="cX", token_ids=[3, 4], labels=[3, 4], logprobs=[-0.1, -0.1], request_id="r3"
+                        ),
+                    )
+                )
+            self.assertEqual(set(ray.get(store.keys.remote(sid_overlap))), keys_before)
+
+            # Pre-check cursor reuse: a partial response path over an existing
+            # prefix extends the same node the pre-check located.
+            sid_reuse = "commit-reuse"
+            ray.get(store.insert.remote(sid_reuse, "a", self._prompt([1])))
+            ray.get(
+                store.commit_turn.remote(
+                    sid_reuse,
+                    "abc",
+                    self._prompt([2], request_id="r1"),
+                    "d",
+                    TokenizedSegment(text="d", token_ids=[3], labels=[3], logprobs=[-0.1], request_id="r1"),
+                )
+            )
+            self.assertEqual(set(ray.get(store.keys.remote(sid_reuse))), {"a", "abc", "abcd"})
+            reuse_trace = ray.get(store.export_partial_training_trace.remote(sid_reuse))
+            self.assertEqual(reuse_trace["input_ids"], [1, 2, 3])
+            self.assertEqual(reuse_trace["labels"], [-100, -100, 3])
+        finally:
+            ray.kill(store)
+
+
+class TestShardedTraceStore(unittest.TestCase):
+    """XTUNER_TRACE_STORE_SHARDS 分片句柄、确定性路由与启动期发现。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.started_ray = False
+        try:
+            if not ray.is_initialized():
+                ray.init(address="local", num_cpus=1, include_dashboard=False, ignore_reinit_error=True)
+                cls.started_ray = True
+        except Exception as exc:
+            raise unittest.SkipTest(f"Ray init failed for trace-store tests: {exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.started_ray and ray.is_initialized():
+            ray.shutdown()
+
+    def setUp(self):
+        self.previous_shards = os.environ.get("XTUNER_TRACE_STORE_SHARDS")
+        self.previous_namespace = trace_store_module._STORE_NAMESPACE
+        self.previous_cache = trace_store_module._handle_cache
+        self.namespace = f"test_sharded_{uuid.uuid4().hex[:8]}"
+        trace_store_module._STORE_NAMESPACE = self.namespace
+        trace_store_module._handle_cache = None
+        self._created_shards = []
+
+    def tearDown(self):
+        try:
+            for shard in self._created_shards:
+                try:
+                    ray.kill(shard, no_restart=True)
+                except Exception:
+                    pass
+            # The unique namespace contains only actors created by this test.
+            try:
+                for entry in ray.util.list_named_actors(all_namespaces=True):
+                    if entry.get("namespace") != self.namespace:
+                        continue
+                    try:
+                        shard = ray.get_actor(entry["name"], namespace=self.namespace)
+                        ray.kill(shard, no_restart=True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        finally:
+            trace_store_module._STORE_NAMESPACE = self.previous_namespace
+            trace_store_module._handle_cache = self.previous_cache
+            if self.previous_shards is None:
+                os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+            else:
+                os.environ["XTUNER_TRACE_STORE_SHARDS"] = self.previous_shards
+
+    def _track_store(self, store) -> None:
+        if isinstance(store, ShardedTraceStoreHandle):
+            self._created_shards.extend(store._shards)
+        else:
+            self._created_shards.append(store)
+
+    def _named_actors_in_namespace(self) -> set[str]:
+        return {
+            entry["name"]
+            for entry in ray.util.list_named_actors(all_namespaces=True)
+            if entry.get("namespace") == self.namespace
+        }
+
+    def test_sharded_discovery_requires_complete_set_and_matches_declared_count(self):
+        # Partial bootstrap (only 2 of 4 shards registered) must return None and not cache.
+        shard0 = SimpleNamespace(shard_count=SimpleNamespace(remote=lambda: "count-ref"))
+        shard1 = SimpleNamespace()
+        actors = {"rollout_trace_store": shard0, "rollout_trace_store_shard_1": shard1}
+
+        def fake_get_actor(name, namespace=None):
+            if name in actors:
+                return actors[name]
+            raise ValueError(f"missing {name}")
+
+        with (
+            patch.object(ray, "is_initialized", return_value=True),
+            patch.object(ray, "get_actor", side_effect=fake_get_actor),
+            patch.object(ray, "get", return_value=4),
+        ):
+            os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+            self.assertIsNone(get_existing_store())
+            self.assertIsNone(trace_store_module._handle_cache)
+
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+            self.assertIsNone(get_existing_store())
+            self.assertIsNone(trace_store_module._handle_cache)
+
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = "2"
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_existing_store()
+            self.assertIsNone(trace_store_module._handle_cache)
+
+    def test_single_shard_returns_raw_actor_handle(self):
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "1"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ray.actor.ActorHandle)
+        ray.get(store.release_all.remote())
+
+    def test_multi_shard_routing_search_commit_fanout_and_reconnect(self):
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        self.assertEqual(len(store._shards), 4)
+
+        sids = [f"shard-session-{i:02d}" for i in range(24)]
+        for sid in sids:
+            self.assertIs(store._shard_for(sid), store._shards[zlib.crc32(sid.encode("utf-8")) % 4])
+            ray.get(store.insert.remote(sid, f"root-{sid}", TokenizedSegment(text=sid, token_ids=[1, 2])))
+        counts = [len(ray.get(shard.list_sessions.remote())) for shard in store._shards]
+        self.assertEqual(sum(counts), len(sids))
+        self.assertGreater(sum(count > 0 for count in counts), 1)
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote())), sorted(sids))
+
+        # search_text routes to the owning shard and returns compact text facts.
+        sid = sids[0]
+        root = f"root-{sid}"
+        prefix = ray.get(store.search_text.remote(sid, root + "more", "prepare"))
+        self.assertEqual((prefix.matched_chars, prefix.token_count, prefix.routed), (len(root), 2, False))
+        self.assertEqual(unpack_token_ids(prefix.token_ids_bytes), [1, 2])
+
+        # commit_turn routes atomically to the same shard.
+        ray.get(
+            store.commit_turn.remote(
+                sid,
+                root + "delta",
+                TokenizedSegment(text="delta", token_ids=[3], labels=[-100], logprobs=[0.0]),
+                "resp",
+                TokenizedSegment(
+                    text="resp",
+                    token_ids=[4],
+                    labels=[4],
+                    logprobs=[-0.1],
+                    request_id="req-1",
+                    model_step=0,
+                    tools=[{"function": {"name": "read"}}],
+                    finish_reason="stop",
+                ),
+                expected_matched_len=len(root),
+                expected_prefix_len=2,
+                require_complete_experts=False,
+            )
+        )
+        trace = ray.get(store.export_partial_training_trace.remote(sid))
+        self.assertEqual(trace["input_ids"], [1, 2, 3, 4])
+        # 分片下完整导出和部分导出都只在显式请求时返回工具区间。
+        self.assertNotIn("tool_turns", trace)
+        partial = ray.get(store.export_partial_training_trace.remote(session_id=sid, include_tool_turns=True))
+        full = ray.get(store.export_training_trace.remote(sid, root + "deltaresp", include_tool_turns=True))
+        self.assertEqual(partial["tool_turns"], full["tool_turns"])
+        (turn,) = full["tool_turns"]
+        self.assertEqual((turn.start, turn.end, turn.request_id, turn.declared_tools), (3, 4, "req-1", {"read"}))
+
+        self.assertEqual(ray.get(store.release_sessions.remote(sids[:12])), sids[:12])
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote())), sorted(sids[12:]))
+        self.assertIsNone(ray.get(store.release_all.remote()))
+
+        # Reconnect from a clean cache via env var, via unset env, and via discovery.
+        trace_store_module._handle_cache = None
+        reconnected = get_existing_store()
+        self.assertIsInstance(reconnected, ShardedTraceStoreHandle)
+        self.assertEqual(len(reconnected._shards), 4)
+        self.assertEqual(
+            [shard._actor_id for shard in reconnected._shards], [shard._actor_id for shard in store._shards]
+        )
+        os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+        trace_store_module._handle_cache = None
+        attached = get_store()
+        self.assertIsInstance(attached, ShardedTraceStoreHandle)
+        self.assertEqual([shard._actor_id for shard in attached._shards], [shard._actor_id for shard in store._shards])
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "3"
+        trace_store_module._handle_cache = None
+        with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+            get_existing_store()
+        self.assertIsNone(trace_store_module._handle_cache)
+
+    def test_unset_env_attaches_to_existing_shards_without_orphan_and_explicit_mismatch_fails(self):
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        expected_names = {
+            "rollout_trace_store",
+            *(f"rollout_trace_store_shard_{i}" for i in range(1, 4)),
+        }
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+        # A fresh process with XTUNER_TRACE_STORE_SHARDS unset attaches to the
+        # existing 4-shard deployment instead of creating an orphan singleton.
+        os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+        trace_store_module._handle_cache = None
+        attached = get_store()
+        self.assertIsInstance(attached, ShardedTraceStoreHandle)
+        self.assertEqual(len(attached._shards), 4)
+        self.assertEqual([shard._actor_id for shard in attached._shards], [shard._actor_id for shard in store._shards])
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+        ray.get(attached.insert.remote("p1-1", "root", TokenizedSegment(text="root", token_ids=[1, 2])))
+        self.assertIn("p1-1", ray.get(store.list_sessions.remote()))
+
+        trace_store_module._handle_cache = None
+        existing = get_existing_store()
+        self.assertIsInstance(existing, ShardedTraceStoreHandle)
+        self.assertEqual([shard._actor_id for shard in existing._shards], [shard._actor_id for shard in store._shards])
+
+        for mismatch in ("1", "3"):
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = mismatch
+            trace_store_module._handle_cache = None
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_store()
+            trace_store_module._handle_cache = None
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_existing_store()
+            self.assertIsNone(trace_store_module._handle_cache)
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+    def test_release_sessions_preserves_integer_ids_and_discards_late_commits(self):
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        session_ids = [17, "17", 18, 19]
+        for sid in session_ids:
+            ray.get(store.insert.remote(sid, "root", TokenizedSegment(text=str(sid), token_ids=[1, 2])))
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote()), key=str), sorted(session_ids, key=str))
+
+        released = ray.get(store.release_sessions.remote(session_ids, discard=True))
+        self.assertEqual(released, session_ids)
+        self.assertEqual([type(sid) for sid in released], [type(sid) for sid in session_ids])
+        self.assertEqual(ray.get(store.list_sessions.remote()), [])
+
+        delta = TokenizedSegment(text="delta", token_ids=[3], labels=[-100], logprobs=[0.0])
+        response = TokenizedSegment(
+            text="resp",
+            token_ids=[4],
+            labels=[4],
+            logprobs=[-0.1],
+            request_id="late",
+            model_step=0,
+            finish_reason="stop",
+        )
+        self.assertIsNone(
+            ray.get(
+                store.commit_turn.remote(
+                    17,
+                    "rootdelta",
+                    delta,
+                    "resp",
+                    response,
+                    expected_matched_len=0,
+                    expected_prefix_len=0,
+                )
+            )
+        )
+        self.assertEqual(ray.get(store.list_sessions.remote()), [])
+
+    def test_shard_routing_is_deterministic_across_processes(self):
+        # A fresh interpreter with a different PYTHONHASHSEED must map sessions
+        # to the same shards (crc32 routing, never Python's randomized hash).
+        repo_root = Path(trace_store_module.__file__).resolve().parents[4]
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = "987654321"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONPATH"] = os.pathsep.join([str(repo_root), str(repo_root / "plugins"), env.get("PYTHONPATH", "")])
+        sids = [f"shard-session-{i:02d}" for i in range(24)]
+        script = (
+            "import json, sys; "
+            "from xtuner.v1.rl.rollout.trace_store import _session_shard_index; "
+            "print(json.dumps([_session_shard_index(sid, 4) for sid in json.loads(sys.argv[1])]))"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, json.dumps(sids)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        indices = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertEqual(indices, [zlib.crc32(sid.encode("utf-8")) % 4 for sid in sids])
 
 
 class TestExportPartialTrainingTrace(unittest.TestCase):
