@@ -406,7 +406,7 @@ class TestCachePath:
         fn = build(tokenizer, model_path, min_pixels=1)
         prefix = fn({**row, "messages": first}, media_root=str(tmp_path))
         full = fn(row, media_root=str(tmp_path))
-        types = full["mm_token_type_ids"][0].tolist()
+        types = full["token_types"][0].tolist()
         start = types.index(IMAGE_START, prefix["num_tokens"])
         end = types.index(IMAGE_END, start) + 1
         for limit in (start, start + 1, end, full["num_tokens"] - 1):
@@ -414,7 +414,7 @@ class TestCachePath:
             result = limited(row, media_root=str(tmp_path))
             for key in ("input_ids", "labels", "num_tokens", "num_imgs", "num_img_tokens"):
                 assert result[key] == prefix[key]
-            for key in ("mm_token_type_ids", "pixel_values", "image_grid_thw"):
+            for key in ("token_types", "pixel_values", "image_grid_thw"):
                 assert torch.equal(result[key], prefix[key])
             limited.set_state("cache")
             cached = limited(row)

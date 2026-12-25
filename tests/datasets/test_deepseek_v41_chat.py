@@ -368,7 +368,7 @@ class TestImageBlocks:
         spans = [image_span(1, 2, 99), image_span(2, 1, 99)]
         item = chat.tokenize_with_images(tokenizer, image_spans=spans)
         labels = item["labels"]
-        image_labels = [label for label, kind in zip(labels, item["mm_token_type_ids"], strict=True) if kind != TEXT]
+        image_labels = [label for label, kind in zip(labels, item["token_types"], strict=True) if kind != TEXT]
         assert image_labels == [IGNORE_INDEX] * sum(len(ids) for ids, _ in spans)
         expected = tokenizer.encode(f"Sure world{EOS}", add_special_tokens=False) if loss else []
         assert [label for label in labels if label != IGNORE_INDEX] == expected

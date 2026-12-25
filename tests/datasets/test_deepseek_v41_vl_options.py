@@ -51,7 +51,9 @@ from xtuner._testing.deepseek_v41_vision import tiny_tokenizer, write_checkpoint
 from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     BOS,
     EOS,
+    IMAGE_END,
     IMAGE_PLACEHOLDER,
+    IMAGE_START,
     TEXT,
     THINK_END,
     THINK_START,
@@ -692,8 +694,8 @@ class TestOfficial1214Parity:
             pack_to_max_length=False,
             pad_chunk_size=4,
         )
-        mm_trailing = pack_trailing["seq_ctx"].mm_token_type_ids[0].tolist()
-        assert mm_trailing.count(1) == mm_trailing.count(4) == 0
+        tt_trailing = pack_trailing["seq_ctx"].token_types[0].tolist()
+        assert tt_trailing.count(IMAGE_START) == tt_trailing.count(IMAGE_END) == 0
 
         # Case 2: non-trailing item ending on IMAGE_END followed by a text item keeps its image span intact.
         (pack_middle,) = deepseek_v41_vl_sft_collator(
@@ -705,8 +707,8 @@ class TestOfficial1214Parity:
             pack_to_max_length=False,
             pad_chunk_size=4,
         )
-        mm_middle = pack_middle["seq_ctx"].mm_token_type_ids[0].tolist()
-        assert mm_middle.count(1) == mm_middle.count(4) == 1
+        tt_middle = pack_middle["seq_ctx"].token_types[0].tolist()
+        assert tt_middle.count(IMAGE_START) == tt_middle.count(IMAGE_END) == 1
 
     def test_literal_isolation_padding_truncation_reused_prompt_and_missing_control(self):
         # 对齐官方 test_encoding.py：忽略后端 padding/truncation 且不改调用方配置、旧 prompt 作字面输入、缺失控制符显式报错。

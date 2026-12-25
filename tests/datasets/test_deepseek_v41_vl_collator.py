@@ -183,15 +183,15 @@ class TestDeepseekV41VlSftCollator:
         result = _collate([pack], pack_max_length=12)
         ctx = result["seq_ctx"]
         assert ctx.image_grid_thw is None and ctx.pixel_values is None
-        assert not (ctx.input_ids == IMAGE_TOKEN_ID).any() and not ctx.mm_token_type_ids.any()
+        assert not (ctx.input_ids == IMAGE_TOKEN_ID).any() and (ctx.token_types == TEXT).all()
         assert (result["shifted_labels"] == IGNORE_INDEX).all()
         intact = _collate([pack], pack_max_length=13 if not drop_last else 14)["seq_ctx"]
-        assert (intact.input_ids == IMAGE_TOKEN_ID).sum() == intact.mm_token_type_ids.count_nonzero() == 10
+        assert (intact.input_ids == IMAGE_TOKEN_ID).sum() == (intact.token_types != TEXT).sum() == 10
 
     def test_visual_types_match_ids(self):
         # 图像 ID 数量正确但类型缺位时必须暴露不一致。
         item = _item([(6, 9)])
-        item["mm_token_type_ids"][0, 3] = 0
+        item["token_types"][0, 3] = TEXT
         with pytest.raises(AssertionError, match="after pack truncation"):
             _collate([[item]])
 
