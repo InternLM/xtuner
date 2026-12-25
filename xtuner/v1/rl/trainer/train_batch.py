@@ -14,6 +14,8 @@ import ray
 import torch
 import torch.distributed as dist
 
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import TEXT as DS_TEXT
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import V41ImageMarkersExtra
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -572,6 +574,22 @@ def get_train_seq_ctx(
                     f"training prompt shape (1, {expected_prompt_length}) or full sequence "
                     f"shape (1, {input_ids.size(-1)})"
                 )
+        raw_types = multimodal_train_info.get("token_types")
+        if raw_types is not None:
+            types = torch.as_tensor(raw_types, dtype=torch.long, device="cpu")
+            length = input_ids.size(-1)
+            expected_prompt_length = length if prompt_length is None else prompt_length
+            # Full rows already mark tool-result images; prompt-only rows extend text (-1) over response inputs.
+            if types.shape == (1, expected_prompt_length):
+                types = torch.nn.functional.pad(types, (0, length - expected_prompt_length), value=DS_TEXT)
+            elif types.shape != (1, length):
+                raise ValueError(
+                    f"token_types shape {tuple(types.shape)} does not match "
+                    f"training prompt shape (1, {expected_prompt_length}) or full sequence shape (1, {length})"
+                )
+            seq_ctx.extras["v41_image_markers"] = V41ImageMarkersExtra(markers=types)
+            if seq_ctx.mm_token_type_ids is None:
+                seq_ctx.mm_token_type_ids = (types != DS_TEXT).to(torch.long)
         num_img_tokens = multimodal_train_info.get("num_img_tokens")
         if num_img_tokens is not None:
             seq_ctx.num_img_tokens = [num_img_tokens]

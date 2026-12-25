@@ -67,6 +67,8 @@ class MultimodalInfo(TypedDict):
     pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
     video_grid_thw: NotRequired[np.ndarray | None]
     mm_token_type_ids: NotRequired[np.ndarray | None]
+    # DeepSeek-V4.1 native token types (-1 text, 0..3 image span). Prompt-only or full training row.
+    token_types: NotRequired[np.ndarray | None]
 
 
 # Tensor payload keys that the sampler moves into the Ray object store; SequenceContext mirrors them.

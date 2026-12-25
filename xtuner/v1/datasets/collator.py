@@ -1,13 +1,25 @@
 from typing import Any, Callable, Mapping, Protocol, Sequence, cast
 
 import torch
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
-from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.data_proto import ModalityId, SequenceContext
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
+    TEXT,
+    V41ImageMarkersExtra,
+    llm_grid,
+    num_image_tokens,
+)
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
 from xtuner.v1.utils.pad import pad_to_max_length
 
-from .data_item import DataItem, Glm53VLDataItem, InternS1DataItem, QwenVL3DataItem
+from .data_item import (
+    DataItem,
+    DeepseekV41VLDataItem,
+    Glm53VLDataItem,
+    InternS1DataItem,
+    QwenVL3DataItem,
+)
 
 
 logger = get_logger()
@@ -16,6 +28,7 @@ logger = get_logger()
 class ColateItem(TypedDict):
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
+    global_row_index: NotRequired[int]  # Set by the SFT trainer when building loss contexts.
 
 
 class MediaPackAdapter(Protocol):
@@ -31,7 +44,7 @@ class MediaPackAdapter(Protocol):
         on post-shift candidates covering exactly these ``effective_len`` tokens.
       - Optional hook ``truncate_item(item: Mapping[str, Any], effective_len: int) -> dict[str, Any]``
         (not required by this Protocol; detected via ``getattr``): implement it when the item carries
-        auxiliary per-token tensors beyond ``input_ids``/``labels`` (e.g. ``markers``, ``mm_token_type_ids``)
+        auxiliary per-token tensors beyond ``input_ids``/``labels`` (e.g. ``token_types``, ``mm_token_type_ids``)
         or when ``attach_media`` concatenates per-item sequence fields. It must return a dict with all
         per-token fields and ``num_tokens`` truncated to ``effective_len``. Without it, ``pack_vl_instances``
         slices only ``input_ids`` and ``labels`` to ``effective_len``.
@@ -474,7 +487,7 @@ def _reuse_single_or_cat(tensors: list[torch.Tensor]) -> torch.Tensor | None:
 
 
 def glm53_vl_sft_collator(
-    instances: list[list[Glm53VLDataItem]],
+    instances: list[list[Glm53VLDataItem] | Glm53VLDataItem],
     pack_max_length: int,
     padding_token_idx: int,
     image_token_id: int,
@@ -486,7 +499,8 @@ def glm53_vl_sft_collator(
     """Collate GLM-5.3 packs into text contexts and concatenated media.
 
     Args:
-        instances (list[list[Glm53VLDataItem]]): Tokenized items, one inner list per pack.
+        instances (list[list[Glm53VLDataItem] | Glm53VLDataItem]): Tokenized items, one inner
+            list per pack; a lone item is a pack of one (``pack_level="none"``).
         pack_max_length (int): Maximum packed token length.
         padding_token_idx (int): Padding token id for ``input_ids``.
         image_token_id (int): Image placeholder token id, re-checked against the patch
@@ -504,6 +518,8 @@ def glm53_vl_sft_collator(
     """
     ret: list[ColateItem] = []
     for instance in instances:
+        if isinstance(instance, dict):
+            instance = [instance]
         # 占位符计数与媒体特征不符的样本（纯文本含字面 <|image|>、cache/runtime 计数漂移等）
         # 会在模型 splice 时计数错位崩溃；打包前丢弃并告警，不让单条异常样本中断训练——
         # 线上 256 卡 Step 8 挂掉的直接原因就是此处原来的逐样本 assert。pack 末尾用 padding
@@ -621,3 +637,174 @@ def glm53_vl_sft_collator(
         )
 
     return ret
+
+
+def _deepseek_v41_span_tokens(data: Mapping[str, Any], downsample_ratio: int) -> int:
+    """Tokens the images of one DeepSeek-V4.1 item take in the text."""
+    if "image_grid_thw" not in data or data["image_grid_thw"] is None:
+        return 0
+    return sum(
+        num_image_tokens(*llm_grid(rows, cols, downsample_ratio)) for _, rows, cols in data["image_grid_thw"].tolist()
+    )
+
+
+def _v41_item_markers(item: Mapping[str, Any]) -> torch.Tensor:
+    """Per-item native ``token_types`` (-1..3) as a ``(1, L)`` tensor; missing types mean all text."""
+    types = item.get("token_types")
+    if types is None:
+        return torch.full((1, len(item["input_ids"])), TEXT, dtype=torch.long)
+    if tuple(types.shape) != (1, len(item["input_ids"])):
+        raise ValueError(f"DeepSeek-V4.1 token_types shape {tuple(types.shape)} != (1, {len(item['input_ids'])})")
+    return types
+
+
+class DeepseekV41VLPackAdapter:
+    """``MediaPackAdapter`` for DeepSeek-V4.1 on top of ``pack_vl_instances``.
+
+    Per-item ``token_types`` carry the native -1..3 types of ``deepseek_v41_chat``. On ``seq_ctx`` this
+    adapter keeps them in ``V41ImageMarkersExtra`` under ``extras["v41_image_markers"]`` and derives
+    shared ``ModalityId`` ``mm_token_type_ids`` (0=text, 1=image).
+    """
+
+    def __init__(
+        self,
+        image_token_id: int,
+        downsample_ratio: int,
+        padding_token_idx: int = 0,
+        media_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.image_token_id = image_token_id
+        self.downsample_ratio = downsample_ratio
+        self.padding_token_idx = padding_token_idx
+        self.media_dtype = media_dtype
+
+    def is_valid_item(self, item: dict[str, Any]) -> bool:
+        ids = item["input_ids"]
+        placeholders = ids.count(self.image_token_id)
+        expected = _deepseek_v41_span_tokens(item, self.downsample_ratio)
+        # 打包前（未经 truncate_item）一个占位符都数不到却有图像 span，说明 image_token_id 配错，必须当场报错；
+        # post-shift 截断副本可能恰好把首图整体切到 pack_max_length-1 之外，此时交回 placeholders != expected 丢弃回退。
+        if placeholders == 0 and expected > 0 and not item.get("_post_shift_truncated"):
+            raise ValueError(
+                f"The collator's image_token_id={self.image_token_id} matches no token of an item "
+                f"with {expected} image tokens; check collator_kwargs"
+            )
+        # 先按占位符计数过滤脏行，再查幸存行的 token_types：缺 token_types 的脏行应被过滤而非报错。
+        if placeholders != expected:
+            logger.warning(
+                f"DeepSeek-V4.1 image placeholder count {placeholders} != expected {expected}; "
+                f"discard sample (num_tokens={item.get('num_tokens')}) from this pack instead "
+                "of halting training."
+            )
+            return False
+        item_types = item.get("token_types")
+        if item_types is None and expected > 0:
+            raise ValueError(
+                f"DeepSeek-V4.1 visual item requires its per-token type field (expected {expected} tokens)"
+            )
+        if item_types is not None and tuple(item_types.shape) != (1, len(ids)):
+            raise ValueError(f"DeepSeek-V4.1 per-token type shape {tuple(item_types.shape)} != (1, {len(ids)})")
+        return True
+
+    def truncate_item(self, item: Mapping[str, Any], effective_len: int) -> dict[str, Any]:
+        out = dict(item)
+        out["input_ids"] = item["input_ids"][:effective_len]
+        out["labels"] = item["labels"][:effective_len]
+        out["num_tokens"] = effective_len
+        # 辅助逐 token 字段同步截到 effective_len，image_grid_thw 保持原值以便复查切半图像段。
+        value = out.get("token_types")
+        if value is not None:
+            out["token_types"] = value[..., :effective_len]
+        out["_post_shift_truncated"] = True
+        return out
+
+    def no_loss_placeholder(self) -> dict[str, Any]:
+        return {
+            "input_ids": [self.padding_token_idx] * 2,
+            "labels": [IGNORE_INDEX] * 2,
+            "num_tokens": 2,
+            "num_imgs": [0],
+            "num_img_tokens": [0],
+            "token_types": torch.full((1, 2), TEXT, dtype=torch.long),
+            "pixel_values": None,
+        }
+
+    def attach_media(self, seq_ctx: SequenceContext, items: list[dict[str, Any]]) -> SequenceContext:
+        # pack_vl_instances 传入的 items 已截到 post-shift 的 effective_len，长度之和必须等于未补齐长度，再按 num_padding 补 TEXT(-1)。
+        assert seq_ctx.input_ids is not None
+        target_len = seq_ctx.input_ids.shape[-1]
+        markers = (
+            torch.cat([_v41_item_markers(i) for i in items], dim=-1)
+            if items
+            else torch.full((1, 0), TEXT, dtype=torch.long)
+        )
+        unpadded_len = target_len - seq_ctx.num_padding
+        if markers.shape[-1] != unpadded_len:
+            raise ValueError(
+                f"DeepSeek-V4.1 packed markers length {markers.shape[-1]} != unpadded input_ids length {unpadded_len}"
+            )
+        if seq_ctx.num_padding > 0:
+            markers = torch.nn.functional.pad(markers, (0, seq_ctx.num_padding), value=TEXT)
+
+        mm_token_type_ids = torch.full_like(markers, int(ModalityId.TEXT))
+        mm_token_type_ids[markers != TEXT] = int(ModalityId.IMAGE)
+
+        return seq_ctx.copy(
+            pixel_values=_reuse_single_or_cat(
+                [i["pixel_values"].to(self.media_dtype) for i in items if i.get("pixel_values") is not None]
+            ),
+            image_grid_thw=_reuse_single_or_cat(
+                [i["image_grid_thw"] for i in items if i.get("image_grid_thw") is not None]
+            ),
+            num_img_tokens=[data.get("num_img_tokens", [0]) for data in items],
+            mm_token_type_ids=mm_token_type_ids,
+            extras={**seq_ctx.extras, "v41_image_markers": V41ImageMarkersExtra(markers=markers)},
+        )
+
+
+def deepseek_v41_vl_sft_collator(
+    instances: list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem],
+    pack_max_length: int,
+    padding_token_idx: int,
+    image_token_id: int,
+    downsample_ratio: int,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+    media_dtype: torch.dtype = torch.bfloat16,
+) -> list[ColateItem]:
+    """Collate DeepSeek-V4.1 packs via ``pack_vl_instances`` and attach image patches and markers.
+
+    Args:
+        instances (list[list[DeepseekV41VLDataItem] | DeepseekV41VLDataItem]): Tokenized items, one
+            inner list per pack; a lone item is a pack of one, as ``pack_level="none"`` hands out.
+        pack_max_length (int): Maximum packed token length.
+        padding_token_idx (int): Padding token id for ``input_ids``.
+        image_token_id (int): Image token id, re-checked against the patch grids after pack-level
+            truncation.
+        downsample_ratio (int): Patch square edge the aligner merges into one token; it turns the
+            patch grids into the lengths of the image spans.
+        pack_to_max_length (bool): Pad every pack up to ``pack_max_length``.
+        pad_chunk_size (int): Size of the pieces the padding of a pack is cut into, when
+            ``pack_to_max_length`` is on.
+        media_dtype (torch.dtype): Transport dtype of the image patches, applied before the pack-level
+            concat (worker side, pre-IPC). Keep it equal to the vision tower's parameter dtype
+            (bf16 by default).
+
+    Returns:
+        list[ColateItem]: One ``{"seq_ctx", "shifted_labels"}`` dict per pack.
+    """
+    adapter = DeepseekV41VLPackAdapter(
+        image_token_id=image_token_id,
+        downsample_ratio=downsample_ratio,
+        padding_token_idx=padding_token_idx,
+        media_dtype=media_dtype,
+    )
+    packs = [[instance] if isinstance(instance, dict) else list(instance) for instance in instances]
+    return pack_vl_instances(
+        cast(list[list[dict[str, Any]]], packs),
+        adapter=adapter,
+        pack_max_length=pack_max_length,
+        padding_token_idx=padding_token_idx,
+        pack_to_max_length=pack_to_max_length,
+        pad_chunk_size=pad_chunk_size,
+    )
