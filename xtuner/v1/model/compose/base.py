@@ -439,6 +439,7 @@ class BaseComposeModel(BaseModel):
             if spec.module is None:
                 continue
             file_to_names, weight_map = spec.module._prepare_async_hf_snapshot(
+                hf_dir=tmp_hf_dir,
                 save_dtype=save_dtype,
                 safetensors_prefix=spec.hf_save_prefix,
                 device=DEVICE,

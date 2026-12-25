@@ -57,11 +57,7 @@ from xtuner.v1.model.utils import (
     module_dict_repr,
 )
 from xtuner.v1.module import (
-    GatedDeltaNetConfig,
     GreedyRouterConfig,
-    KDAConfig,
-    MHAConfig,
-    MLAConfig,
     NoAuxRouter,
     NoAuxRouterConfig,
     RMSNorm,
@@ -295,6 +291,7 @@ class MoE(BaseModel):
     expert_tp_mesh: DeviceMesh | None = None
     ep_tp_mesh: DeviceMesh | None = None
     dense_decoder_layer_cls = DenseDecoderLayer
+    replica_reduce_dtype: torch.dtype | None = None
     moe_decoder_layer_cls = MoEDecoderLayer
     mtp_layer_cls = MTPLayer
     mtp_block_cls = MTPBlock
@@ -1427,7 +1424,7 @@ class MoE(BaseModel):
         # 让 layers 是一个 nn.ModuleDict 方便做 pipeline parallel 的参数切分，
         # 这样可以保证部分 layer 被切掉后，idx 保持不变
         layers = nn.ModuleDict()
-        attention_config: GatedDeltaNetConfig | KDAConfig | MLAConfig | MHAConfig | None = None
+        attention_config: Any = None
         for layer_idx in range(config.num_hidden_layers):
             if config.layers_type[layer_idx] in ["full_attention", "sliding_attention"]:
                 attention_config = config.attention
@@ -1512,7 +1509,7 @@ class MoE(BaseModel):
         # Get attention config for MTP layers (use last layer's config)
         last_layer_idx = config.num_hidden_layers - 1
         layers_type_list = config.layers_type
-        attention_config: MLAConfig | MHAConfig | GatedDeltaNetConfig | KDAConfig
+        attention_config: Any
         if layers_type_list[last_layer_idx] in ["full_attention", "sliding_attention"]:
             attention_config = config.attention
         elif layers_type_list[last_layer_idx] == "linear_attention":
@@ -1773,7 +1770,7 @@ class MoE(BaseModel):
                     continue
                 yield name, param
 
-        reduce_replicated_grads(jobs())
+        reduce_replicated_grads(jobs(), accumulation_dtype=self.replica_reduce_dtype)
 
     def cal_grad_norm(self, grads: list[DTensor], dtype=torch.float32):
         # Keep the established reduction order (and therefore FP8 training

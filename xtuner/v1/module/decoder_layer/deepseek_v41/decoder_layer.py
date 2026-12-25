@@ -29,6 +29,7 @@ from xtuner.v1.module import (
     RouterResults,
 )
 from xtuner.v1.module.attention.csa2.config import CSA2Config
+from xtuner.v1.module.attention.csa2.sequence import AlignedRow, ShardAlignedRow
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import MoEActFnConfig, MoEBlock, MoEMLP
 from xtuner.v1.module.decoder_layer.moe_ffn import (
@@ -65,6 +66,7 @@ class DeepseekV41LayerCtx(NamedTuple):
     csa2_state: CSA2State | None = None
     capture_dspark_feature: bool = False
     detach_dspark_feature: bool = True
+    router_layout: AlignedRow | ShardAlignedRow | None = None
 
 
 class DeepseekV41LayerExtra(NamedTuple):
@@ -79,6 +81,20 @@ class _V41LayerState(NamedTuple):
     ffn_state: _SinglePassHCState
     csa2_state: CSA2State
     dspark_feature: torch.Tensor | None
+    router_layout: AlignedRow | ShardAlignedRow | None = None
+
+
+def _restore_router_results(
+    router_results: RouterResults, layout: AlignedRow | ShardAlignedRow | None
+) -> RouterResults:
+    # 仅浅拷贝还原路由三项 token 维布局，topk_weights 等激活内已消费字段保持原引用
+    if layout is None:
+        return router_results
+    restored = router_results.copy()
+    restored["logits"] = layout.restore_tokens(router_results["logits"])
+    restored["router_weights"] = layout.restore_tokens(router_results["router_weights"])
+    restored["topk_ids"] = layout.restore_tokens(router_results["topk_ids"])
+    return restored
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -286,7 +302,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             seq_ctx: Sequence context of the packed row(s).
             position_embeddings: ``(cos, sin)`` of the shared calling convention (unused by CSA² itself).
             layer_ctx: Typed cross-layer input (``pre_mix``, ``csa2_state``, ``capture_dspark_feature``,
-                ``detach_dspark_feature``), or per-micro-batch list. ``pre_mix=None`` selects the first
+                ``detach_dspark_feature``, optional ``router_layout`` mapping router outputs back to the
+                caller's token positions), or per-micro-batch list. ``pre_mix=None`` selects the first
                 stream only at the first layer.
 
         Returns:
@@ -378,7 +395,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         moe_input = self.post_attention_layernorm(ffn_in)
         return PreMLPStep(
             ffn_input=moe_input,
-            state=_V41LayerState(ffn_state, cast(CSA2State, attn_outputs["csa2_state"]), dspark_feature),
+            state=_V41LayerState(
+                ffn_state, cast(CSA2State, attn_outputs["csa2_state"]), dspark_feature, l_ctx.router_layout
+            ),
             router_kwargs={
                 "image_mask": None if csa2_in is None else csa2_in.image_mask,
                 "projection_block_size": projection_rows,
@@ -397,7 +416,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         return LayerForwardOutput(
             hidden_states=out,
-            router_results=router_results,
+            router_results=_restore_router_results(router_results, step.state.router_layout),
             layer_extra=DeepseekV41LayerExtra(
                 pre_mix=st.next_pre,
                 csa2_state=step.state.csa2_state,
