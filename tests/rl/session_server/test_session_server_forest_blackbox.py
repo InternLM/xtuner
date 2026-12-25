@@ -1,4 +1,5 @@
-"""SessionServer 黑盒 HTTP 验收测试：SessionForest、ExportPipeline 与 ProtocolAdapter 边界。
+"""SessionServer 黑盒 HTTP 验收测试：SessionForest、ExportPipeline 与 protocol_adapter
+边界。
 
 全部用例仅通过真实 ``SessionServer``、真实 localhost HTTP、``FakeBackend`` 与公开
 ``RolloutTraceStore`` / ``RequestGate`` / ``observation_dir`` 接口验证可观测行为。
@@ -65,6 +66,7 @@ def _async_test(fn):
         return asyncio.run(fn(*args, **kwargs))
 
     return wrapper
+
 
 USER_MESSAGE = [{"role": "user", "content": "hi"}]
 MULTIMODAL_UNSUPPORTED = "Multimodal input is not supported by this model."
@@ -799,7 +801,7 @@ class TestExportPipelineHTTP:
 
 
 class TestProtocolAndMultimodalRejectionHTTP:
-    """ProtocolAdapter 终态/非有限 logprob 门禁与 J-15 多模态预生成 400 安全边界黑盒测试。"""
+    """protocol_adapter 终态/非有限 logprob 门禁与 J-15 多模态预生成 400 安全边界黑盒测试。"""
 
     @_async_test
     async def test_anthropic_pause_turn_fail_closed_and_gate_released(self, tmp_path):

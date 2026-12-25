@@ -38,12 +38,10 @@ from .multimodal import (
     image_trace_metadata,
 )
 from .protocol_adapter import (
-    ANTHROPIC_COMPLETE_TURN_STOP_REASONS,  # noqa: F401
     FMT_ANTHROPIC,
     FMT_OPENAI,  # noqa: F401
     SESSION_SERVER_ONLY_KEYS,
     BadRequestError,
-    ProtocolAdapter,
     UpstreamResponseError,
     _filter_anthropic_user_tools,
     _maybe_json_loads,
@@ -55,15 +53,13 @@ from .protocol_adapter import (
     count_anthropic_image_blocks,
     detect_format,
     error_payload,
-    extract_output_logprobs,
+    extract_assistant_turn,
     extract_turn_finish_reason,
-    is_complete_turn,
     is_error_payload,
     is_generation_endpoint,
     is_lmdeploy_pre_generation_rejection,
     is_multimodal_request,
     parse_anthropic_stream,
-    parse_openai_stream,
     parse_stream_response,
     request_uses_trace_store,
     resolve_render_options,
@@ -84,29 +80,8 @@ from .session_routing import (
     validate_client_max_size,
 )
 from .trace_store import get_store
-from .turn_codec import (
-    TurnCodec,
-)
-from .turn_codec import (
-    resolve_stop_words as _resolve_stop_words,
-)
-from .turn_codec import (
-    strip_messages_stop_words as _strip_messages_stop_words,  # noqa: F401
-)
-from .turn_codec import (
-    strip_stop_words as _strip_stop_words,  # noqa: F401
-)
+from .turn_codec import TurnCodec, resolve_stop_words
 from .utils import fetch_lmdeploy_routes, routed_expert_row_count
-
-
-# 现有内部调用与 tests/rl 依赖的薄别名；真实逻辑唯一位于 .protocol_adapter。
-_BadRequestError = BadRequestError
-_detect_format = detect_format
-_is_generation_endpoint = is_generation_endpoint
-_anthropic_request_to_openai = anthropic_request_to_openai
-_extract_output_logprobs = extract_output_logprobs
-_extract_turn_finish_reason = extract_turn_finish_reason
-_is_complete_turn = is_complete_turn
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +214,7 @@ class SessionServer:
         if trace_store_matcher is not None:
             get_logger().info(f"SessionServer connected to RolloutTraceStore (matcher={trace_store_matcher!r})")
         self.stop_word = self.tokenizer.eos_token or ""
-        self.stop_words = _resolve_stop_words(tokenizer_path, self.tokenizer)
+        self.stop_words = resolve_stop_words(tokenizer_path, self.tokenizer)
 
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
@@ -271,15 +246,6 @@ class SessionServer:
         self.__dict__["_turn_codec_cache"] = (key, codec)
         return codec
 
-    @property
-    def _protocol_adapter(self) -> ProtocolAdapter:
-        """惰性缓存协议适配器，兼容绕过 __init__ 的单测。"""
-        adapter = self.__dict__.get("_protocol_adapter_cache")
-        if adapter is None:
-            adapter = ProtocolAdapter()
-            self.__dict__["_protocol_adapter_cache"] = adapter
-        return adapter
-
     @cached_property
     def _merge_anthropic_system(self) -> bool:
         from lmdeploy.serve.anthropic.adapter import detect_inline_system_support
@@ -301,11 +267,11 @@ class SessionServer:
         """解析 OpenAI / Anthropic 请求并规范化消息（过滤 stop word、排序并行工具结果、脱敏多模态 URL）。"""
         if fmt == FMT_ANTHROPIC:
             try:
-                openai_messages, openai_tools = _anthropic_request_to_openai(
+                openai_messages, openai_tools = anthropic_request_to_openai(
                     req_body, merge_inline_system=self._merge_anthropic_system
                 )
             except ValueError as exc:
-                raise _BadRequestError(str(exc)) from exc
+                raise BadRequestError(str(exc)) from exc
         else:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
@@ -317,15 +283,15 @@ class SessionServer:
             try:
                 images = collect_image_data(openai_messages)
             except ValueError as exc:
-                raise _BadRequestError(str(exc)) from exc
+                raise BadRequestError(str(exc)) from exc
             if fmt == FMT_ANTHROPIC and count_anthropic_image_blocks(req_body.get("messages")) != len(images):
-                raise _BadRequestError(
+                raise BadRequestError(
                     "Anthropic multimodal training traces require valid non-empty base64 image blocks"
                 )
             if images and (
                 req_body.get("stream") or req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs")
             ):
-                raise _BadRequestError(
+                raise BadRequestError(
                     "Multimodal training traces require non-stream generation with default image processing"
                 )
 
@@ -604,7 +570,7 @@ class SessionServer:
 
     def _extract_response_turn(self, worker_resp: dict, fmt: str, orig_req_body: dict):
         """提取本轮 assistant 消息与采样字段，Anthropic 仅转换本轮单条消息（不重转历史）。"""
-        return self._protocol_adapter.extract_assistant_turn(
+        return extract_assistant_turn(
             worker_resp,
             fmt=fmt,
             strip_fn=self._turn_codec.strip_assistant_response,
@@ -797,15 +763,23 @@ class SessionServer:
                 expert_layout=text_expert_layout,
             )
         )
-        # 仅当尾随特殊停机符存在时判定共享停机符，且将同步模板渲染放入线程避免阻塞事件循环。
-        shared_stop_text = await asyncio.to_thread(
-            self._turn_codec.compute_shared_stop_text,
-            messages=[*messages, assistant_msg],
+        # 无尾随特殊 token 或探针命中缓存时同步快路径返回；仅缓存未命中时才切线程渲染避免阻塞事件循环。
+        shared_stop_text = self._turn_codec.cached_shared_stop_text(
+            assistant_msg=assistant_msg,
             tools=tools,
             template_args=render_options,
             output_ids=output_token_ids,
             finish_reason=turn_finish,
         )
+        if shared_stop_text is None:
+            shared_stop_text = await asyncio.to_thread(
+                self._turn_codec.compute_shared_stop_text,
+                messages=[*messages, assistant_msg],
+                tools=tools,
+                template_args=render_options,
+                output_ids=output_token_ids,
+                finish_reason=turn_finish,
+            )
         expert_ref = ray.put(routes[route_base:]) if routes is not None else None
         node_payload = TurnNode.build_unsequenced(
             request_id=lease.request_id if lease is not None else None,
@@ -846,7 +820,7 @@ class SessionServer:
     ) -> dict:
         """Trace the assistant turn into trace_store with a single commit_turn
         RPC."""
-        turn_finish = _extract_turn_finish_reason(worker_resp, fmt)
+        turn_finish = extract_turn_finish_reason(worker_resp, fmt)
         if turn_finish is None and (lease is not None or worker_resp.get("stop_reason") == "pause_turn"):
             reason = (
                 worker_resp.get("stop_reason")
@@ -1032,9 +1006,9 @@ class SessionServer:
                 bound_body = bind_session_id(await request.json(), path_session)
         except (ValueError, UnicodeDecodeError) as exc:
             return web.json_response({"error": {"message": str(exc)}}, status=400)
-        if self.request_gate is None or not _is_generation_endpoint(request.method, path):
+        if self.request_gate is None or not is_generation_endpoint(request.method, path):
             return await self._forward_request(request, path=path, bound_body=bound_body)
-        fmt = _detect_format(path)
+        fmt = detect_format(path)
         try:
             body = bound_body if bound_body is not None else await request.json()
         except (ValueError, UnicodeDecodeError):
@@ -1138,8 +1112,8 @@ class SessionServer:
         request_start = time.perf_counter()
         prepare_s = forward_s = trace_s = 0.0
 
-        is_generation_endpoint = _is_generation_endpoint(request.method, path)
-        fmt = _detect_format(path)
+        is_gen_endpoint = is_generation_endpoint(request.method, path)
+        fmt = detect_format(path)
 
         # Reject /v1/responses outright — upstream worker doesn't implement it.
         if path.endswith("/responses") or "/v1/responses" in path:
@@ -1160,7 +1134,7 @@ class SessionServer:
         request_state: dict[str, Any] = {}
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
-        if not is_generation_endpoint:
+        if not is_gen_endpoint:
             if bound_body is not None:
                 request_data = (
                     {k: v for k, v in bound_body.items() if k not in SESSION_SERVER_ONLY_KEYS}
@@ -1228,7 +1202,7 @@ class SessionServer:
                         request_body = json.dumps(request_data).encode("utf-8")
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     pass
-                except _BadRequestError as exc:
+                except BadRequestError as exc:
                     message = f"SessionServer invalid request: {exc}"
                     get_logger().warning(message)
                     if lease is not None:
@@ -1250,7 +1224,7 @@ class SessionServer:
                         lease.settlement = SettlementReceipt(backend_ended=True, outcome="not_started")
                     return web.json_response(error_payload(fmt, message), status=500)
 
-        trace_active = is_generation_endpoint and trace_enabled
+        trace_active = is_gen_endpoint and trace_enabled
 
         # Build forwarding headers, dropping original Host / Content-Length.
         forward_headers = dict(request.headers)
@@ -1278,7 +1252,7 @@ class SessionServer:
                 orig_return_token_ids=orig_return_token_ids,
                 orig_return_routed_experts=orig_return_routed_experts,
             )
-            if is_generation_endpoint and request_data is not None
+            if is_gen_endpoint and request_data is not None
             else None
         )
 
@@ -1431,7 +1405,7 @@ class SessionServer:
             # A lease only exists for non-stream traced generation. ``response_data`` is therefore either a parsed
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
-            complete = _extract_turn_finish_reason(response_data, fmt) is not None
+            complete = extract_turn_finish_reason(response_data, fmt) is not None
             # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
             # ambiguous in-flight request.
             rejected_before_generation = (
@@ -1554,10 +1528,6 @@ class SessionServer:
         return parse_stream_response(raw, fmt)
 
     @staticmethod
-    def _parse_openai_stream(events: list[dict], *, saw_done: bool) -> Optional[dict]:
-        return parse_openai_stream(events, saw_done=saw_done)
-
-    @staticmethod
     def _parse_anthropic_stream(events: list[dict]) -> Optional[dict]:
         return parse_anthropic_stream(events)
 
@@ -1635,9 +1605,8 @@ class SessionServerActor:
         return self._gate().snapshot()
 
     async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        # 单机 Actor 仅退休并排空本机 RequestGate；共享 TraceStore 封口由 RolloutController 在全集群排空后统一执行。
         await self._gate().finish_agent_session(session_id, timeout)
-        if self.server is not None:
-            await self.server.store.finalize_session.remote(session_id)
 
     async def seal_requests(self, epoch: int) -> None:
         await self._gate().seal(epoch)

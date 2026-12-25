@@ -747,51 +747,47 @@ class AssistantTurnArtifact:
     raw_routed_experts: Any | None
 
 
-class ProtocolAdapter:
-    """OpenAI / Anthropic 响应提取协议壳（fail-closed 终态与 logprob 校验）。"""
+def extract_assistant_turn(
+    worker_resp: dict[str, Any],
+    *,
+    fmt: str,
+    strip_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    require_complete_finish: bool = True,
+) -> AssistantTurnArtifact:
+    """提取本轮 assistant 消息与采样字段；Anthropic 仅转换单条消息，fail-closed 校验终态与 logprob。"""
+    if fmt == FMT_ANTHROPIC:
+        raw_reason: Any = worker_resp.get("stop_reason")
+        assistant_msg = anthropic_single_assistant_to_openai(worker_resp)
+        output_ids = worker_resp.get("output_ids")
+        raw_lps = worker_resp.get("output_token_logprobs")
+        raw_routes = worker_resp.get("routed_experts")
+    else:
+        choices = worker_resp.get("choices") or []
+        if not choices:
+            raise RuntimeError("Backend OpenAI response has no choices")
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        raw_reason = [c.get("finish_reason") if isinstance(c, dict) else None for c in choices]
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("Backend OpenAI response choice has no message")
+        assistant_msg = message
+        output_ids = choice.get("output_ids")
+        raw_lps = choice.get("output_token_logprobs")
+        raw_routes = choice.get("routed_experts")
 
-    def extract_assistant_turn(
-        self,
-        worker_resp: dict[str, Any],
-        *,
-        fmt: str,
-        strip_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-        require_complete_finish: bool = True,
-    ) -> AssistantTurnArtifact:
-        """提取本轮 assistant 消息与采样字段；Anthropic 仅转换单条消息。"""
-        if fmt == FMT_ANTHROPIC:
-            raw_reason: Any = worker_resp.get("stop_reason")
-            assistant_msg = anthropic_single_assistant_to_openai(worker_resp)
-            output_ids = worker_resp.get("output_ids")
-            raw_lps = worker_resp.get("output_token_logprobs")
-            raw_routes = worker_resp.get("routed_experts")
-        else:
-            choices = worker_resp.get("choices") or []
-            if not choices:
-                raise RuntimeError("Backend OpenAI response has no choices")
-            choice = choices[0] if isinstance(choices[0], dict) else {}
-            raw_reason = [c.get("finish_reason") if isinstance(c, dict) else None for c in choices]
-            message = choice.get("message")
-            if not isinstance(message, dict):
-                raise RuntimeError("Backend OpenAI response choice has no message")
-            assistant_msg = message
-            output_ids = choice.get("output_ids")
-            raw_lps = choice.get("output_token_logprobs")
-            raw_routes = choice.get("routed_experts")
-
-        finish = extract_turn_finish_reason(worker_resp, fmt)
-        if require_complete_finish and finish is None:
-            raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {raw_reason}")
-        if not isinstance(output_ids, list):
-            raise RuntimeError("SessionServer response has no output_ids")
-        output_logprobs = extract_output_logprobs(raw_lps, output_ids)
-        if strip_fn is not None:
-            assistant_msg = strip_fn(assistant_msg)
-        return AssistantTurnArtifact(
-            assistant_message=assistant_msg,
-            output_ids=tuple(output_ids),
-            output_logprobs=output_logprobs,
-            finish_reason=finish,
-            tool_call_count=len(assistant_msg.get("tool_calls") or ()),
-            raw_routed_experts=raw_routes,
-        )
+    finish = extract_turn_finish_reason(worker_resp, fmt)
+    if require_complete_finish and finish is None:
+        raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {raw_reason}")
+    if not isinstance(output_ids, list):
+        raise RuntimeError("SessionServer response has no output_ids")
+    output_logprobs = extract_output_logprobs(raw_lps, output_ids)
+    if strip_fn is not None:
+        assistant_msg = strip_fn(assistant_msg)
+    return AssistantTurnArtifact(
+        assistant_message=assistant_msg,
+        output_ids=tuple(output_ids),
+        output_logprobs=output_logprobs,
+        finish_reason=finish,
+        tool_call_count=len(assistant_msg.get("tool_calls") or ()),
+        raw_routed_experts=raw_routes,
+    )

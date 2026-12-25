@@ -225,9 +225,7 @@ class TestRealTraceExport(unittest.IsolatedAsyncioTestCase):
             return store.commit_turn("123", node)
 
         commit(old, [1], [2, 3], request_id="a", model_step=0)
-        echo_root = commit(
-            (echo[0],), [1], [], request_id=None, model_step=1, generated=False, finish_reason=None
-        )
+        echo_root = commit((echo[0],), [1], [], request_id=None, model_step=1, generated=False, finish_reason=None)
         commit(echo[1:], [4, 5], [6, 7], request_id="b", model_step=1, parent_seq=echo_root)
         before = [
             store.export_training_trace(

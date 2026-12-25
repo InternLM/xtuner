@@ -71,8 +71,9 @@ from xtuner.v1.rl.distillation import (
     TrainTeacherConfig,
 )
 from xtuner.v1.rl.loss import DistillationLossConfig, DistillationLossContext, GRPOLossConfig, GRPOLossContext
+from xtuner.v1.rl.rollout.protocol_adapter import FMT_OPENAI
 from xtuner.v1.rl.rollout.session_forest import TurnNode
-from xtuner.v1.rl.rollout.session_server import FMT_OPENAI, SessionServer
+from xtuner.v1.rl.rollout.session_server import SessionServer
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.trainer.controller import TrainingController
@@ -339,9 +340,7 @@ class TestToolEvidence:
             ToolTurn.from_tools(2, 5, "a", TOOLS, False),
             ToolTurn.from_tools(7, 9, "c", SHELL_TOOLS, True),
         ]
-        plain = store.export_training_trace(
-            "sid", messages, tools=SHELL_TOOLS, expected_request_ids=["a", "b", "c"]
-        )
+        plain = store.export_training_trace("sid", messages, tools=SHELL_TOOLS, expected_request_ids=["a", "b", "c"])
         assert "tool_turns" not in plain
         assert plain["labels"][-2:] == [OPEN, SHELL]
         assert store.export_training_trace(

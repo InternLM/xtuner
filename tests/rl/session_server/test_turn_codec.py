@@ -16,10 +16,12 @@
   - test_trailing_special_token_text_and_compute_shared_stop_text_short_circuit
   - test_compute_shared_stop_text_renders_only_when_needed
   - test_compute_shared_stop_text_probe_cache_equivalence_and_fallback
-  - test_encode_delta_dedupes_shared_stop_only_for_stop_finish_reason
-  - test_encode_delta_keeps_truncated_prefix_for_length_and_none
+  - test_shared_stop_probe_cache_is_bounded_lru
+  - test_cached_shared_stop_text_fast_path_matches_compute
+  - test_encode_delta_with_text_dedupes_shared_stop_only_for_stop_finish_reason
+  - test_encode_delta_with_text_keeps_truncated_prefix_for_length_and_none
   - test_encode_full_renders_canonicalized_prompt_without_special_tokens
-  - test_encode_delta_raises_when_template_breaks_parent_prefix
+  - test_encode_delta_with_text_raises_when_template_breaks_parent_prefix
   - test_render_messages_strips_trailing_whitespace_without_generation_prompt
   - test_try_render_messages_returns_none_on_template_errors
 - TestToolReorderAndMultimodalTito:
@@ -505,9 +507,7 @@ class TestSharedStopTextAndDelta:
         im_end = tokenizer._tokens["<|im_end|>"]
         call_end = tokenizer._tokens["<|call_end|>"]
 
-        long_history = [
-            {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(20)
-        ]
+        long_history = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(20)]
         # 模板自带 <|im_end|> -> 返回 ""，且仅用 2 条探针消息渲染 1 次；重复调用命中缓存 0 次渲染。
         assert (
             codec.compute_shared_stop_text(
@@ -586,14 +586,176 @@ class TestSharedStopTextAndDelta:
         )
         assert fallback_calls == [2, 20]
 
-    def test_encode_delta_dedupes_shared_stop_only_for_stop_finish_reason(self):
+    def test_shared_stop_probe_cache_is_bounded_lru(self):
+        # 行为：共享停机符探针缓存上限 256，命中移至队尾，超限时仅淘汰最久未使用键（同步快路径命中同样刷新 LRU）。
+        tokenizer = _FakeTokenizer()
+        codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
+        im_end = tokenizer._tokens["<|im_end|>"]
+        assistant_msg = {"role": "assistant", "content": "ok"}
+        messages = [{"role": "user", "content": "u"}, assistant_msg]
+
+        for i in range(256):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args={"k": i},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                is None
+            )
+            assert (
+                codec.compute_shared_stop_text(
+                    messages=messages,
+                    tools=None,
+                    template_args={"k": i},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                == "<|im_end|>"
+            )
+        assert len(codec._shared_stop_probe_cache) == 256
+        assert tokenizer.template_calls == 256
+
+        # 命中 k=0 刷新为最新使用（不触发模板渲染），随后插入 k=256 应淘汰最旧的 k=1 而非 k=0。
+        assert (
+            codec.cached_shared_stop_text(
+                assistant_msg=assistant_msg,
+                tools=None,
+                template_args={"k": 0},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            == "<|im_end|>"
+        )
+        assert tokenizer.template_calls == 256
+        codec.compute_shared_stop_text(
+            messages=messages,
+            tools=None,
+            template_args={"k": 256},
+            output_ids=[100, im_end],
+            finish_reason="stop",
+        )
+        assert len(codec._shared_stop_probe_cache) == 256
+        assert tokenizer.template_calls == 257
+
+        assert (
+            codec.cached_shared_stop_text(
+                assistant_msg=assistant_msg,
+                tools=None,
+                template_args={"k": 1},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            is None
+        )
+        for live_key in (0, 2, 256):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args={"k": live_key},
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                == "<|im_end|>"
+            )
+        assert tokenizer.template_calls == 257
+
+    def test_cached_shared_stop_text_fast_path_matches_compute(self):
+        # 行为：无尾随特殊 token 同步返回 "" 且不渲染模板；缓存命中时与 compute_shared_stop_text 结果一致且不渲染；
+        # 未命中或 template_args 不可 JSON 序列化时返回 None 交由线程回退，tool_calls 维度区分缓存键。
+        im_end = DEFAULT_TOKENS["<|im_end|>"]
+
+        def render_by_args(messages, tools, add_generation_prompt, template_args):
+            suffix = "<|im_end|>" if template_args.get("ends_stop") else "tail"
+            return "probe_text" + suffix
+
+        tokenizer = _FakeTokenizer(render_fn=render_by_args)
+        codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
+        assistant_msg = {"role": "assistant", "content": "ok"}
+        messages = [{"role": "user", "content": "hi"}, assistant_msg]
+
+        for ids, finish in (([100, im_end], "length"), ([100, im_end], None), ([100], "stop"), ([], "stop")):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args={},
+                    output_ids=ids,
+                    finish_reason=finish,
+                )
+                == ""
+            )
+        assert tokenizer.template_calls == 0
+
+        for template_args, expected in (({"ends_stop": True}, ""), ({"ends_stop": False}, "<|im_end|>")):
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args=template_args,
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                is None
+            )
+            computed = codec.compute_shared_stop_text(
+                messages=messages,
+                tools=None,
+                template_args=template_args,
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            assert computed == expected
+            before_calls = tokenizer.template_calls
+            assert (
+                codec.cached_shared_stop_text(
+                    assistant_msg=assistant_msg,
+                    tools=None,
+                    template_args=template_args,
+                    output_ids=[100, im_end],
+                    finish_reason="stop",
+                )
+                == computed
+            )
+            assert tokenizer.template_calls == before_calls
+
+        tool_assistant = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": {}}}],
+        }
+        assert (
+            codec.cached_shared_stop_text(
+                assistant_msg=tool_assistant,
+                tools=None,
+                template_args={"ends_stop": True},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            is None
+        )
+        assert (
+            codec.cached_shared_stop_text(
+                assistant_msg=assistant_msg,
+                tools=None,
+                template_args={"bad": object()},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            is None
+        )
+
+    def test_encode_delta_with_text_dedupes_shared_stop_only_for_stop_finish_reason(self):
         # 行为：父节点正常 stop 且共享停机符落在增量开头时，去掉前导换行与共享停机符。
         tokenizer = _FakeTokenizer()
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
         parent_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
         delta_messages = [{"role": "user", "content": "next"}]
 
-        encoded = codec.encode_delta(
+        encoded, delta_text = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason="stop",
             parent_shared_stop_text="<|user|>",
@@ -604,12 +766,13 @@ class TestSharedStopTextAndDelta:
             new_media_data=("d1",),
         )
 
+        assert delta_text == "next\n<|assistant|>"
         assert tokenizer.decode(encoded.token_ids) == "next\n<|assistant|>"
         assert encoded.messages == tuple(delta_messages)
         assert encoded.media_keys == ("k1",)
         assert encoded.media_data == ("d1",)
 
-        no_stop = codec.encode_delta(
+        no_stop, no_stop_text = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason="stop",
             parent_shared_stop_text="",
@@ -617,17 +780,18 @@ class TestSharedStopTextAndDelta:
             tools=None,
             template_args={},
         )
+        assert no_stop_text == "\n<|user|>next\n<|assistant|>"
         assert tokenizer.decode(no_stop.token_ids) == "\n<|user|>next\n<|assistant|>"
 
     @pytest.mark.parametrize("finish_reason", ["length", None])
-    def test_encode_delta_keeps_truncated_prefix_for_length_and_none(self, finish_reason):
+    def test_encode_delta_with_text_keeps_truncated_prefix_for_length_and_none(self, finish_reason):
         # 行为：length 截断或无租约 None 终态下绝不去重共享停机符，保留截断后的首个 token。
         tokenizer = _FakeTokenizer()
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
         parent_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
         delta_messages = [{"role": "user", "content": "next"}]
 
-        encoded = codec.encode_delta(
+        encoded, _ = codec.encode_delta_with_text(
             parent_messages=parent_messages,
             parent_finish_reason=finish_reason,
             parent_shared_stop_text="<|user|>",
@@ -685,15 +849,15 @@ class TestSharedStopTextAndDelta:
         assert messages[0]["content"] is None
         assert messages[1]["tool_calls"][0]["function"]["arguments"] == '{"cmd": "ls"}'
 
-    def test_encode_delta_raises_when_template_breaks_parent_prefix(self):
-        # 行为：模板未保留父渲染前缀时 encode_delta 显式抛 ValueError。
+    def test_encode_delta_with_text_raises_when_template_breaks_parent_prefix(self):
+        # 行为：模板未保留父渲染前缀时 encode_delta_with_text 显式抛 ValueError。
         def broken_render(messages, tools, add_generation_prompt, template_args):
             return "FULL" if add_generation_prompt else "BASE"
 
         codec = TurnCodec(_FakeTokenizer(render_fn=broken_render), stop_words=STOP_WORDS)
 
         with pytest.raises(ValueError, match="prefix"):
-            codec.encode_delta(
+            codec.encode_delta_with_text(
                 parent_messages=[{"role": "user", "content": "hi"}],
                 parent_finish_reason="stop",
                 parent_shared_stop_text="",
@@ -738,7 +902,10 @@ class TestSharedStopTextAndDelta:
         result = ok_codec.try_render_messages(
             [
                 {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [{"type": "text", "text": "ok<|user|>"}, {"type": "text", "text": "<|im_end|>"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok<|user|>"}, {"type": "text", "text": "<|im_end|>"}],
+                },
             ],
             tools=None,
             template_args={},
@@ -795,9 +962,10 @@ class TestToolReorderAndMultimodalTito:
         image_id = tokenizer._tokens["<|image|>"]
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS, multimodal_trace_image_token_id=image_id)
 
-        result = codec.build_multimodal_tito_input_ids(**_tito_kwargs(tokenizer))
+        built = codec.build_multimodal_tito(**_tito_kwargs(tokenizer))
 
-        assert result is not None
+        assert built is not None
+        result = built[0]
         assert result[:3] == [100, image_id, 101]
         assert result.count(image_id) == 2
         assert tokenizer.decode(result[3:]) == "\n<|user|>more<|image|>\n<|assistant|>"
@@ -830,7 +998,7 @@ class TestToolReorderAndMultimodalTito:
             multimodal_trace_image_token_id=tokenizer._tokens["<|image|>"],
         )
 
-        assert codec.build_multimodal_tito_input_ids(**_tito_kwargs(tokenizer)) is None
+        assert codec.build_multimodal_tito(**_tito_kwargs(tokenizer)) is None
 
     def test_build_multimodal_tito_returns_none_when_image_construction_is_unsafe(self):
         # 行为：图像占位总数不符、前缀 span 数不符或未配置图像 token id 时返回 None。
@@ -838,13 +1006,11 @@ class TestToolReorderAndMultimodalTito:
         image_id = tokenizer._tokens["<|image|>"]
         codec = TurnCodec(tokenizer, stop_words=STOP_WORDS, multimodal_trace_image_token_id=image_id)
 
-        assert codec.build_multimodal_tito_input_ids(**_tito_kwargs(tokenizer, total_images=3)) is None
-        assert codec.build_multimodal_tito_input_ids(**_tito_kwargs(tokenizer, matched_images=2)) is None
+        assert codec.build_multimodal_tito(**_tito_kwargs(tokenizer, total_images=3)) is None
+        assert codec.build_multimodal_tito(**_tito_kwargs(tokenizer, matched_images=2)) is None
         assert (
-            codec.build_multimodal_tito_input_ids(
-                **_tito_kwargs(tokenizer, prefix_ids=[100, image_id, 101], matched_images=0)
-            )
+            codec.build_multimodal_tito(**_tito_kwargs(tokenizer, prefix_ids=[100, image_id, 101], matched_images=0))
             is None
         )
         no_image_codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
-        assert no_image_codec.build_multimodal_tito_input_ids(**_tito_kwargs(tokenizer)) is None
+        assert no_image_codec.build_multimodal_tito(**_tito_kwargs(tokenizer)) is None

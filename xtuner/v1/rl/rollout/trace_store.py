@@ -1,6 +1,6 @@
 from collections import OrderedDict
 from dataclasses import replace
-from typing import Any, Dict, List, Literal, Sequence, TypedDict
+from typing import Any, Dict, List, Literal, Sequence
 
 import ray
 
@@ -8,7 +8,7 @@ from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.rl.tool_protocol import ToolTurn  # noqa: F401
 from xtuner.v1.utils import get_logger
 
-from .export_pipeline import ExportPipeline, LeafPicker
+from .export_pipeline import ExportPipeline, LeafPicker, TraceExportStats  # noqa: F401
 from .message_matcher import MessageMatcher, matcher_name, resolve_matcher
 from .session_forest import PrefixMatch, SessionForest, SessionPhase, TurnNode
 
@@ -18,54 +18,6 @@ _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
 # 缓存 (id(handle), matcher_name)，避免对同一单例重复查询 get_matcher_name RPC。
 _matcher_cache: tuple[int, str] | None = None
-
-
-def slice_delta_after_prefix(prompt_text: str, matched_prefix: str, shared_stop_text: str = "") -> str:
-    delta = prompt_text[len(matched_prefix) :]
-    if shared_stop_text and delta:
-        stripped = delta.lstrip("\n")
-        if stripped.startswith(shared_stop_text):
-            return stripped[len(shared_stop_text) :]
-    return delta
-
-
-def _free_ray_refs(obj: Any):
-    """Recursively free ray.ObjectRef instances trapped inside an object.
-
-    Args:
-        obj (Any): The object that may contain ray.ObjectRef references (e.g., dict, list, tuple).
-    """
-    if isinstance(obj, ray.ObjectRef):
-        try:
-            ray.internal.free([obj], local_only=False)
-        except Exception as e:
-            get_logger().error(f"Failed to free Ray ObjectRef {obj}: {e}")
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _free_ray_refs(v)
-    elif isinstance(obj, (list, tuple)):
-        for v in obj:
-            _free_ray_refs(v)
-    elif hasattr(obj, "model_dump"):  # Pydantic v2
-        for v in obj.model_dump().values() if hasattr(obj.model_dump, "__call__") else {}.values():
-            _free_ray_refs(v)
-    elif hasattr(obj, "dict") and callable(getattr(obj, "dict")):  # Pydantic v1
-        for v in obj.dict().values():
-            _free_ray_refs(v)
-    elif hasattr(obj, "__dict__"):
-        for v in vars(obj).values():
-            _free_ray_refs(v)
-
-
-class TraceExportStats(TypedDict):
-    observed_generated_tokens: int
-    supervised_tokens: int
-    dropped_generated_tokens: int
-    rollback_dropped_tokens: int
-    unpromoted_ancestor_tokens: int
-    truncated_masked_tokens: int
-    rollback_dropped_request_ids: list[str]
-    unpromoted_ancestor_request_ids: list[str]
 
 
 @ray.remote(num_cpus=0)
@@ -85,8 +37,6 @@ class RolloutTraceStore:
         self.max_nodes_per_session = max_nodes_per_session
         self.max_discarded_tombstones = max_discarded_tombstones
         self.forests: Dict[str, SessionForest] = {}
-        self.objects: Dict[str, ray.ObjectRef] = {}
-        self.updated_at: Dict[str, float] = {}
         self._discarded_sessions: OrderedDict[str, None] = OrderedDict()
 
     def get_matcher_name(self) -> str:
@@ -227,8 +177,6 @@ class RolloutTraceStore:
         """Release all sessions and free associated resources."""
         self.release_sessions(list(self.forests))
         self._discarded_sessions.clear()
-        self.objects.clear()
-        self.updated_at.clear()
 
     def export_partial_training_trace(self, session_id: str, *, include_tool_turns: bool = False) -> dict:
         """Export the whole session trace without requiring a prompt text."""
@@ -263,17 +211,6 @@ class RolloutTraceStore:
             require_routed_experts=require_routed_experts,
             include_tool_turns=include_tool_turns,
         )
-
-    def get_objects(self, keys: list[str]) -> list[ray.ObjectRef]:
-        """Fetch ray.ObjectRef elements by their keys.
-
-        Args:
-            keys (list[str]): The list of object keys to retrieve.
-
-        Returns:
-            list[ray.ObjectRef]: The mapped ray.ObjectRefs.
-        """
-        return [self.objects[key] for key in keys if key in self.objects]
 
 
 def _verify_store_matcher(handle: Any, expected_name: str) -> None:

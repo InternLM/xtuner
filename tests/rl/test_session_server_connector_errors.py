@@ -1,4 +1,5 @@
-"""Public HTTP receipts for failures before and after a leased POST reaches the model."""
+"""Public HTTP receipts for failures before and after a leased POST reaches the
+model."""
 
 import asyncio
 import json
@@ -80,7 +81,8 @@ def successful_reply():
 
 
 class _BlockingSearch:
-    """Trace-store prepare_turn double that holds on_request() open until released."""
+    """Trace-store prepare_turn double that holds on_request() open until
+    released."""
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
@@ -194,11 +196,11 @@ async def test_connector_failure_settles_without_resending(
                     "object": "error",
                 }
             assert not calls
-            (diagnostic,) = [
+            (diagnostic,) = (
                 json.loads(message.removeprefix("request_connector_error "))
                 for message in logged_warnings
                 if message.startswith("request_connector_error ")
-            ]
+            )
             assert diagnostic["request_id"].startswith("chatcmpl-")
             assert diagnostic["exception_type"] == (
                 "ClientConnectorDNSError" if dns_failure else "ClientConnectorError"

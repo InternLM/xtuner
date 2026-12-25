@@ -112,22 +112,25 @@ from xtuner.v1.rl.rollout.multimodal import (
     image_token_spans,
     image_trace_metadata,
 )
+from xtuner.v1.rl.rollout.protocol_adapter import (
+    FMT_ANTHROPIC,
+    FMT_OPENAI,
+    BadRequestError,
+    anthropic_request_to_openai,
+    resolve_render_options,
+)
 from xtuner.v1.rl.rollout.request_gate import RequestLease
 from xtuner.v1.rl.rollout.session_forest import TurnNode
 from xtuner.v1.rl.rollout.session_server import (
-    FMT_ANTHROPIC,
-    FMT_OPENAI,
     PreparedTurn,
     SessionServer,
     SessionServerActor,
-    _anthropic_request_to_openai,
-    _BadRequestError,
-    _resolve_stop_words,
-    _strip_messages_stop_words,
-    _strip_stop_words,
-    resolve_render_options,
 )
-from xtuner.v1.rl.rollout.trace_store import slice_delta_after_prefix
+from xtuner.v1.rl.rollout.turn_codec import (
+    resolve_stop_words,
+    strip_messages_stop_words,
+    strip_stop_words,
+)
 from xtuner.v1.rl.trace import get_trace_env_vars
 from xtuner.v1.rl.trainer.critic_worker import CriticWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
@@ -625,9 +628,9 @@ class TestNativeMultimodalHTTPTrace:
         asyncio.run(scenario())
 
     def test_resolve_render_options_rejects_non_dict_chat_template_kwargs(self, mm_http_actor):
-        # 行为：非 dict 的 chat_template_kwargs 在 resolve_render_options 中抛出 _BadRequestError，且在纯文本与多模态 HTTP 路径均返回 400。
+        # 行为：非 dict 的 chat_template_kwargs 在 resolve_render_options 中抛出 BadRequestError，且在纯文本与多模态 HTTP 路径均返回 400。
         for bad_kwargs in ("invalid", [1, 2]):
-            with pytest.raises(_BadRequestError, match="chat_template_kwargs must be a JSON object"):
+            with pytest.raises(BadRequestError, match="chat_template_kwargs must be a JSON object"):
                 resolve_render_options({"chat_template_kwargs": bad_kwargs}, FMT_OPENAI)
 
         _actor, url, _backend_url, _obs_dir, handler_box = mm_http_actor
@@ -1679,7 +1682,7 @@ class TestTextTITO:
             }
             prepared_match = await trace_store.prepare_turn.remote(
                 sid,
-                messages=_strip_messages_stop_words(req2["messages"], server._active_stop_words),
+                messages=strip_messages_stop_words(req2["messages"], server._active_stop_words),
                 tools=req2.get("tools"),
                 template_args={},
                 media_keys=(),
@@ -1746,7 +1749,7 @@ class TestTextTITO:
                 encoding="utf-8",
             )
             server = _make_tito_session_server(trace_store, tok)
-            server.stop_words = _resolve_stop_words(str(tmp_path), tok)
+            server.stop_words = resolve_stop_words(str(tmp_path), tok)
             assert server.stop_words == ("<|observation|>", "<|user|>", "<eos>")
 
             sid = f"text-tito-leaked-{mode}-{int(escape_specials)}-{int(client_echoes)}"
@@ -1830,12 +1833,12 @@ class TestTextTITO:
         # 行为：仅剥离 assistant content 末尾停机符，保留 assistant 正文中间与 user/tool/system 末尾的字面停机符。
         stop_words = ("<|observation|>", "<|user|>", "<eos>")
 
-        stripped, changed = _strip_stop_words("mid <|user|> and <|observation|> body<|user|>", stop_words)
+        stripped, changed = strip_stop_words("mid <|user|> and <|observation|> body<|user|>", stop_words)
         assert changed is True
         assert stripped == "mid <|user|> and <|observation|> body"
 
         parts = [{"type": "text", "text": "keep <|user|>"}, {"type": "text", "text": "tail<|observation|>"}]
-        stripped_parts, changed_parts = _strip_stop_words(parts, stop_words)
+        stripped_parts, changed_parts = strip_stop_words(parts, stop_words)
         assert changed_parts is True
         assert stripped_parts == [{"type": "text", "text": "keep <|user|>"}, {"type": "text", "text": "tail"}]
         assert parts[1]["text"] == "tail<|observation|>"
@@ -1846,7 +1849,7 @@ class TestTextTITO:
             {"role": "assistant", "content": "say <|user|> ok<|observation|>"},
             {"role": "tool", "tool_call_id": "c1", "content": "stdout <|observation|>"},
         ]
-        cleaned = _strip_messages_stop_words(msgs, stop_words)
+        cleaned = strip_messages_stop_words(msgs, stop_words)
         assert [m["content"] for m in cleaned] == [
             "sys end<|user|>",
             "quote <|user|>",
@@ -1897,7 +1900,7 @@ class TestMultimodalTITO:
             assert worker_req1["messages"] == req1["messages"]
 
             openai_msgs1, openai_tools = (
-                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req1["messages"], req1.get("tools"))
             )
@@ -1940,11 +1943,11 @@ class TestMultimodalTITO:
             )
 
             openai_msgs2, openai_tools2 = (
-                _anthropic_request_to_openai(req2, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req2, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req2["messages"], req2.get("tools"))
             )
-            cleaned2 = _strip_messages_stop_words(openai_msgs2, server._active_stop_words)
+            cleaned2 = strip_messages_stop_words(openai_msgs2, server._active_stop_words)
             transcript2, img_keys2 = image_trace_metadata(cleaned2)
             match2 = await trace_store.prepare_turn.remote(
                 sid,
@@ -1996,7 +1999,7 @@ class TestMultimodalTITO:
             req1 = _make_tito_turn1_request(fmt, sid, "read", img0)
             await server.on_request(req1, fmt)
             openai_msgs1, openai_tools = (
-                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req1["messages"], req1.get("tools"))
             )
@@ -2263,7 +2266,6 @@ class TestMultimodalTITO:
             boundary_idx = len(turn1_prompt_raw) + len(turn1_output)
             assert worker_req2["input_ids"][boundary_idx - 1] == tok.OBS_TOKEN_ID
             assert worker_req2["input_ids"][boundary_idx:] == tok.encode("<|tool|>observed<|image|><|assistant|>")
-            assert slice_delta_after_prefix("p\n<|tool|>ok", "p", "<|observation|>") == "\n<|tool|>ok"
 
         asyncio.run(scenario())
 
@@ -2376,7 +2378,7 @@ class TestMultimodalTITO:
             transcript1, img_keys1 = image_trace_metadata(req1["messages"])
             match_retry = await trace_store.prepare_turn.remote(
                 sid,
-                messages=_strip_messages_stop_words(transcript1, server._active_stop_words),
+                messages=strip_messages_stop_words(transcript1, server._active_stop_words),
                 tools=req1.get("tools"),
                 template_args={},
                 media_keys=tuple(img_keys1),
@@ -2398,7 +2400,7 @@ class TestMultimodalTITO:
             transcript_cont, _ = image_trace_metadata(req_cont["messages"])
             match_cont = await trace_store.prepare_turn.remote(
                 sid,
-                messages=_strip_messages_stop_words(transcript_cont, server._active_stop_words),
+                messages=strip_messages_stop_words(transcript_cont, server._active_stop_words),
                 tools=req_cont.get("tools"),
                 template_args={},
                 media_keys=tuple(img_keys1),
@@ -2491,7 +2493,7 @@ class TestMultimodalTITO:
             assert "routed_experts_start_len" not in worker_req1
 
             openai_msgs1, openai_tools = (
-                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req1["messages"], req1.get("tools"))
             )
@@ -3212,7 +3214,7 @@ class TestRealModelMultimodalTito:
             req1 = _make_tito_turn1_request(fmt, sid, "read", img0)
             await server.on_request(req1, fmt)
             openai_msgs1, openai_tools = (
-                _anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req1, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req1["messages"], req1.get("tools"))
             )
@@ -3375,7 +3377,7 @@ class TestRealModelMultimodalTito:
 
             await server.on_request(req, fmt)
             openai_msgs, openai_tools = (
-                _anthropic_request_to_openai(req, merge_inline_system=server._merge_anthropic_system)
+                anthropic_request_to_openai(req, merge_inline_system=server._merge_anthropic_system)
                 if fmt == FMT_ANTHROPIC
                 else (req["messages"], req.get("tools"))
             )

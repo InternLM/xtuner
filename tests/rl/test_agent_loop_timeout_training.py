@@ -374,7 +374,7 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTeacherScoring(unittest.IsolatedAsyncioTestCase):
-    """teacher scoring 对超时样本的处理行为。"""
+    """Teacher scoring 对超时样本的处理行为。"""
 
     async def test_group_level_teacher_scoring_includes_timeout_samples(self):
         # 行为:defer 模式的 group 级 teacher scoring 同时收到普通样本和超时样本

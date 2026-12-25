@@ -1,4 +1,4 @@
-"""ProtocolAdapter 协议适配壳公开行为测试。
+"""protocol_adapter 协议转换公开行为测试。
 
 覆盖的行为（一级为 TestClass，二级为 test 函数）：
 
@@ -34,13 +34,13 @@ from xtuner.v1.rl.rollout.protocol_adapter import (
     FMT_ANTHROPIC,
     FMT_OPENAI,
     OPENAI_FINISH_MAP,
-    ProtocolAdapter,
     UpstreamResponseError,
     anthropic_request_to_openai,
     anthropic_single_assistant_to_openai,
     build_data_cleaner,
     build_passthrough_request,
     build_worker_request,
+    extract_assistant_turn,
     extract_output_logprobs,
     extract_turn_finish_reason,
     is_lmdeploy_pre_generation_rejection,
@@ -77,11 +77,10 @@ class TestFinishReasonAndLogprobs:
             "output_token_logprobs": [[-0.1, 7]],
         }
         with pytest.raises(RuntimeError, match="unsuccessful generation terminal"):
-            ProtocolAdapter().extract_assistant_turn(worker_resp, fmt=FMT_ANTHROPIC, require_complete_finish=True)
+            extract_assistant_turn(worker_resp, fmt=FMT_ANTHROPIC, require_complete_finish=True)
 
     def test_unleased_unknown_finish_reason_allows_none(self):
         """无租约 require_complete_finish=False 允许未知终态并返回 finish_reason=None。"""
-        adapter = ProtocolAdapter()
         openai_resp = {
             "choices": [
                 {
@@ -92,17 +91,17 @@ class TestFinishReasonAndLogprobs:
                 }
             ]
         }
-        artifact = adapter.extract_assistant_turn(openai_resp, fmt=FMT_OPENAI, require_complete_finish=False)
+        artifact = extract_assistant_turn(openai_resp, fmt=FMT_OPENAI, require_complete_finish=False)
         assert artifact.finish_reason is None
         assert artifact.assistant_message == {"role": "assistant", "content": "hi"}
         assert artifact.output_ids == (5,)
         assert artifact.output_logprobs == (-0.2,)
         assert artifact.tool_call_count == 0
         with pytest.raises(RuntimeError, match="unsuccessful generation terminal"):
-            adapter.extract_assistant_turn(openai_resp, fmt=FMT_OPENAI, require_complete_finish=True)
+            extract_assistant_turn(openai_resp, fmt=FMT_OPENAI, require_complete_finish=True)
 
         anthropic_resp = {"stop_reason": "pause_turn", "content": [], "output_ids": []}
-        unleased = adapter.extract_assistant_turn(anthropic_resp, fmt=FMT_ANTHROPIC, require_complete_finish=False)
+        unleased = extract_assistant_turn(anthropic_resp, fmt=FMT_ANTHROPIC, require_complete_finish=False)
         assert unleased.finish_reason is None
         assert unleased.assistant_message == {"role": "assistant", "content": ""}
         assert unleased.output_ids == ()
@@ -179,12 +178,12 @@ class TestLmdeployPreGenerationRejection:
     def test_language_model_only_multimodal_rejection_fails_closed_outside_safe_boundary(self):
         """纯文本、500、多行、生成证据键、未知 400 与非法信封一律 fail-closed 返回 False。"""
         message = self._MESSAGE
-        anthropic_500 = json.dumps(
-            {"type": "error", "error": {"type": "api_error", "message": message}}
-        ).encode("utf-8")
-        openai_500 = json.dumps(
-            {"object": "error", "type": "server_error", "code": 500, "message": message}
-        ).encode("utf-8")
+        anthropic_500 = json.dumps({"type": "error", "error": {"type": "api_error", "message": message}}).encode(
+            "utf-8"
+        )
+        openai_500 = json.dumps({"object": "error", "type": "server_error", "code": 500, "message": message}).encode(
+            "utf-8"
+        )
         bad_anthropic_envelope = json.dumps(
             {"type": "message", "error": {"type": "invalid_request_error", "message": message}}
         ).encode("utf-8")
@@ -270,9 +269,7 @@ class TestLmdeployPreGenerationRejection:
             ("openai_400_bad_envelope", 400, FMT_OPENAI, bad_openai_envelope, True),
         ]
         for name, status, fmt, body, is_multimodal in cases:
-            assert (
-                is_lmdeploy_pre_generation_rejection(status, body, fmt, is_multimodal=is_multimodal) is False
-            ), name
+            assert is_lmdeploy_pre_generation_rejection(status, body, fmt, is_multimodal=is_multimodal) is False, name
 
 
 class TestAnthropicSingleAssistantAndRequests:
@@ -361,7 +358,7 @@ class TestAnthropicSingleAssistantAndRequests:
                 return {**message, "content": content.removesuffix("<stop>")}
             return message
 
-        artifact = ProtocolAdapter().extract_assistant_turn(worker_resp, fmt=FMT_ANTHROPIC, strip_fn=strip_tail)
+        artifact = extract_assistant_turn(worker_resp, fmt=FMT_ANTHROPIC, strip_fn=strip_tail)
         assert artifact.finish_reason == "stop"
         assert artifact.output_ids == (21, 22)
         assert artifact.output_logprobs == (-0.1, -0.9)
@@ -414,7 +411,7 @@ class TestAnthropicSingleAssistantAndRequests:
             resolve_render_options({"chat_template_kwargs": []}, FMT_OPENAI)
 
     def test_build_worker_request_strips_internal_fields_and_preserves_tools(self):
-        """worker 请求剥离 system/output_config/内部字段并保留 tools，支持非流式与 R3 偏移。"""
+        """Worker 请求剥离 system/output_config/内部字段并保留 tools，支持非流式与 R3 偏移。"""
         tools = [{"name": "calc", "description": "calculator", "input_schema": {"type": "object"}}]
         body = {
             "session_id": "s1",
@@ -657,7 +654,7 @@ class TestDataCleanerAndStreamParsing:
         assert choice["output_ids"] == [1, 2]
         assert response["usage"] == {"total_tokens": 2}
         with pytest.raises(RuntimeError, match=r"without \[DONE\]"):
-            parse_stream_response(f"data: {json.dumps(openai_events[-1])}\n\n".encode("utf-8"), FMT_OPENAI)
+            parse_stream_response(f"data: {json.dumps(openai_events[-1])}\n\n".encode(), FMT_OPENAI)
 
         anthropic_events = [
             {

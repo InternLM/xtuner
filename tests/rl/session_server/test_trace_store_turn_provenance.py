@@ -168,9 +168,7 @@ class TestTurnProvenanceExport(unittest.TestCase):
             for expected_ids in (["r1"], ["r0"], ["r0", "r2"]):
                 with self.subTest(expected_ids=expected_ids):
                     with self.assertRaisesRegex(ValueError, "do not match this trace path|uncommitted"):
-                        ray.get(
-                            store.export_training_trace.remote("s0", messages, expected_request_ids=expected_ids)
-                        )
+                        ray.get(store.export_training_trace.remote("s0", messages, expected_request_ids=expected_ids))
             # The path is valid but the transcript also references an id that was never committed.
             with self.assertRaisesRegex(ValueError, "uncommitted requests"):
                 ray.get(
@@ -244,6 +242,7 @@ class TestTurnProvenanceExport(unittest.TestCase):
     def test_independent_requests_coexist_as_siblings_and_duplicate_request_id_is_rejected(self):
         store = RolloutTraceStore.remote()
         try:
+
             def node(request_id: str, tokens: tuple[int, ...], step: int) -> TurnNode:
                 return TurnNode.build_unsequenced(
                     request_id=request_id,

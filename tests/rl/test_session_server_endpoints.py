@@ -8,14 +8,14 @@ from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from xtuner.v1.rl.rollout.session_server import (
+from xtuner.v1.rl.rollout.protocol_adapter import (
     FMT_ANTHROPIC,
     FMT_OPENAI,
-    SessionServer,
-    _detect_format,
-    _is_generation_endpoint,
-    _resolve_stop_words,
+    detect_format,
+    is_generation_endpoint,
 )
+from xtuner.v1.rl.rollout.session_server import SessionServer
+from xtuner.v1.rl.rollout.turn_codec import resolve_stop_words
 
 
 class TestEndpointClassification(unittest.TestCase):
@@ -27,7 +27,7 @@ class TestEndpointClassification(unittest.TestCase):
         ]
         for method, path in cases:
             with self.subTest(method=method, path=path):
-                self.assertTrue(_is_generation_endpoint(method, path))
+                self.assertTrue(is_generation_endpoint(method, path))
 
     def test_non_generation_paths_and_wrong_methods_are_not_classified(self):
         cases = [
@@ -43,12 +43,12 @@ class TestEndpointClassification(unittest.TestCase):
         ]
         for method, path in cases:
             with self.subTest(method=method, path=path):
-                self.assertFalse(_is_generation_endpoint(method, path))
+                self.assertFalse(is_generation_endpoint(method, path))
 
     def test_count_tokens_uses_anthropic_format(self):
-        self.assertEqual(_detect_format("v1/messages/count_tokens"), FMT_ANTHROPIC)
-        self.assertEqual(_detect_format("v1/messages/batches"), FMT_ANTHROPIC)
-        self.assertEqual(_detect_format("v1/chat/completions"), FMT_OPENAI)
+        self.assertEqual(detect_format("v1/messages/count_tokens"), FMT_ANTHROPIC)
+        self.assertEqual(detect_format("v1/messages/batches"), FMT_ANTHROPIC)
+        self.assertEqual(detect_format("v1/chat/completions"), FMT_OPENAI)
 
 
 class TestSessionServerEndpointHandling(unittest.IsolatedAsyncioTestCase):
@@ -275,25 +275,25 @@ class TestStopWordCleanerAndCompat(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Missing generation_config.json falls back to tokenizer.eos_token.
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
-            self.assertEqual(_resolve_stop_words("", tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words("", tok), ("<eos>",))
 
             # List eos_token_id merges, filters blank, deduplicates, sorts longest-first.
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": [1, 2, 3, 4, 2]}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<|user|>", "<eos>"))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<|observation|>", "<|user|>", "<eos>"))
 
             # Scalar int eos_token_id is supported.
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": 3}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<|observation|>", "<eos>"))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<|observation|>", "<eos>"))
 
             # Malformed JSON or null eos_token_id safely falls back without raising.
             (root / "generation_config.json").write_text("{not-json")
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
             (root / "generation_config.json").write_text(json.dumps({"eos_token_id": None}))
-            self.assertEqual(_resolve_stop_words(str(root), tok), ("<eos>",))
+            self.assertEqual(resolve_stop_words(str(root), tok), ("<eos>",))
 
         empty_tok = SimpleNamespace(eos_token=None, decode=lambda ids, skip_special_tokens=False: "")
-        self.assertEqual(_resolve_stop_words("", empty_tok), ())
+        self.assertEqual(resolve_stop_words("", empty_tok), ())
 
     def test_new_instance_stop_words_compat(self):
         bare = SessionServer.__new__(SessionServer)
