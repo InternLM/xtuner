@@ -141,7 +141,7 @@ class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
 
     def hash(self) -> str:
         # Renderer changes are not included in the entry-point source hash.
-        return f"{super().hash()}_deepseek_v41_chat_v6_{self.max_length}"
+        return f"{super().hash()}_deepseek_v41_chat_v7_{self.max_length}"
 
 
 # A template whose entry point is a subclass of the OpenAI one.

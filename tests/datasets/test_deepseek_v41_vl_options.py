@@ -71,10 +71,11 @@ class TestImageBudget:
         # 先算长度再生成图片，确认缓存无需读图，且视觉区段包含换行及首尾标记。
         fn = build(**options)
         item = {
+            "thinking_mode": "chat",
             "messages": [
                 {"role": "user", "content": [_image("a.png", 28, 28)]},
                 {"role": "assistant", "content": "Hello"},
-            ]
+            ],
         }
         fn.set_state("cache")
         cached = fn(item)
@@ -150,7 +151,7 @@ class TestReasoningEffort:
             text = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tiny_tokenizer())(item)
             assert text["input_ids"] == actual["input_ids"] and text["labels"] == actual["labels"]
 
-    @pytest.mark.parametrize("conflict", ["thinking_mode", "reasoning_content", "thinking"])
+    @pytest.mark.parametrize("conflict", ["thinking_mode", "reasoning_content"])
     def test_none_rejects_thinking(self, build, conflict):
         # 关闭思考却带有思考内容的样本应报错，不能悄悄丢掉标注。
         item = {"reasoning_effort": "none", "messages": [{"role": "assistant", "content": "Hello"}]}
@@ -164,6 +165,34 @@ class TestReasoningEffort:
         fn.set_state("runtime")
         with pytest.raises(ValueError, match="reasoning_effort"):
             fn(item)
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("thinking", True),
+            ("thinking", False),
+            ("enable_thinking", True),
+            ("enable_thinking", False),
+            ("reasoning_effort", "minimal"),
+            ("reasoning_effort", "medium"),
+            ("reasoning_effort", "xhigh"),
+        ],
+    )
+    def test_reject_jinja_aliases(self, build, key, value):
+        # 顶层别名不得静默生效或被忽略，缓存跳过该样本，直接读取时提示标准字段。
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world"}]
+        item = {key: value, "messages": messages}
+        field = "reasoning_effort" if key == "reasoning_effort" else "thinking_mode"
+        with pytest.raises(ValueError, match=field):
+            DeepseekV41ChatMessages.from_sample(messages, item)
+
+    @pytest.mark.parametrize("value", ["thanks", "", False])
+    def test_reject_message_thinking(self, build, value):
+        # 消息中的 thinking 即使是空串或 False 也应报错。
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "world", "thinking": value}]
+        item = {"messages": messages}
+        with pytest.raises(ValueError, match="thinking.*reasoning_content"):
+            DeepseekV41ChatMessages.from_sample(messages, item)
 
 
 def _with_replies(outputs):
