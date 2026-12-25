@@ -349,11 +349,15 @@ distillation_config = DistillationConfig(
             model_cfg=teacher_model_cfg,
             # 不传 fsdp_cfg 时，XTuner 会创建 requires_grad=False 的默认配置。
             fsdp_cfg=None,
+            # 默认 False（固定 pack_max_length）；BF16 Eager 场景可设为 True 按实际长度动态对齐并缩容空 DP 假包。
+            dynamic_pack_padding=False,
         )
     ],
     data_source_teacher_map={"math": "teacher"},
 )
 ```
+
+`dynamic_pack_padding` 按 Teacher 独立设置，默认为 `False`。若同时开启 Float8、`torch.compile` 或 `flex_attention`，初始化时会抛出 `ValueError`。使用 `dispatcher="agrs"` 时，即使打开开关，包长仍固定，兼容性校验仍生效，Teacher 前向强制使用 eager 模式。在 CUDA 环境中，若缺少 FlashAttention 导致模型回退到 `flex_attention`，请将 Qwen3.5-35B disk 和 Qwen3-VL-2B 训练侧 Teacher 配方中的 `dynamic_pack_padding` 设为 `False`。
 
 `model_cfg` 必须与 Teacher checkpoint 匹配，并建议使用独立于 Student 的配置对象。Teacher 与 Student 可以有不同层数或 hidden size，但需要使用兼容的 token id 语义；当前配置校验要求二者 vocabulary size 相同。
 

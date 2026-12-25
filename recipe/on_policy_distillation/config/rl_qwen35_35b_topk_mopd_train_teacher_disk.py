@@ -345,6 +345,7 @@ distillation_config = DistillationConfig(
             model_cfg=deepcopy(teacher_model_cfg),
             fsdp_cfg=deepcopy(teacher_fsdp_cfg),
             residency="disk",
+            dynamic_pack_padding=True,
         )
         for index in range(8)
     ],

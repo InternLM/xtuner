@@ -12,9 +12,11 @@ Coverage map (one level per TestClass, one level per test):
 - TestDistillationConfigProjection: config-to-worker/manager projection.
   - test_rollout_teacher_scorer_config_is_projected_from_distillation_config
   - test_train_teacher_config_is_not_forwarded_to_agent_loop_manager
-- TestTrainTeacherConfig: TrainTeacherConfig FSDP constraints.
+- TestTrainTeacherConfig: TrainTeacherConfig FSDP normalization and dynamic_pack_padding gates.
   - test_train_teacher_config_normalizes_frozen_fsdp_config
   - test_disk_teacher_ignores_fsdp_cpu_offload
+  - test_dynamic_pack_padding_accepts_eager_bf16_and_isolates_shared_model_cfg
+  - test_dynamic_pack_padding_rejects_float8_flex_attention_and_torch_compile
 - TestFrozenModelFSDPConfig: frozen model builder FSDP normalization.
   - test_build_frozen_model_entrypoints_disable_recompute_and_grad
 - TestTrainTeacherManagerLifecycle: Teacher build/prefetch/onload/drop lifecycle
@@ -34,16 +36,21 @@ Coverage map (one level per TestClass, one level per test):
   - test_get_device_mesh_reuses_same_topology_and_resets_across_dist_reinit
   - test_disk_teacher_lifecycle_reuses_dense_and_moe_device_meshes_across_rebuilds
   - test_xtuner_v1_uses_cached_get_device_mesh
-- TestTeacherOutputRegroupAndScatter: sample regrouping, dynamic padding,
-  SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
+- TestTeacherOutputRegroupAndScatter: sample regrouping, opt-in dynamic padding,
+  force_eager compile isolation, SP dummy/KDA FLA/AGRS guards, Teacher forward and output scattering.
   - test_compute_teacher_outputs_grouped_scatters_sampled_and_topk
   - test_compute_teacher_outputs_grouped_sp_gather_scatter_and_split
   - test_compute_teacher_outputs_grouped_sp_dummy_pack_and_inactive_teacher_skip
   - test_compute_teacher_outputs_for_batch_regroups_samples_by_teacher
-  - test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy
+  - test_compute_teacher_outputs_for_batch_real_train_batch_skips_redundant_refs
+  - test_compute_teacher_outputs_for_batch_lazy_per_chunk_pixel_lifetime
   - test_compute_teacher_outputs_grouped_sp_dummy_lengths
+  - test_compute_teacher_outputs_for_batch_default_and_mixed_dynamic_pack_padding
+  - test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy
+  - test_dynamic_pack_padding_bypasses_same_process_compiled_forward
   - test_kda_fla_sp_floor_runtime_and_guards
   - test_agrs_teacher_falls_back_to_fixed_pack_max_length
+  - test_only_llm_forward_composed_teacher_is_plain_text_and_fails_fast_on_pixels
 - TestDistillationLossMetrics: loss kwargs plumbing and metric finalization.
   - test_distillation_loss_kwargs_carry_teacher_indices
   - test_distillation_loss_kwargs_split_teacher_indices_with_ignore_padding
@@ -81,8 +88,9 @@ from recipe.on_policy_distillation.build_teacher_server_commands import (
 )
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
+from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.loss import LogProbConfig, TopKLogProbConfig
-from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config
+from xtuner.v1.model import Qwen3Dense4BConfig, Qwen3MoE30BA3Config, Qwen3VLDense4BConfig
 from xtuner.v1.model.compose.base import BaseComposeModel
 from xtuner.v1.module.attention import MHAConfig
 from xtuner.v1.rl import model_utils as model_utils_module
@@ -326,8 +334,21 @@ class TestDistillationConfigProjection(unittest.TestCase):
         self.assertIsNone(manager_config.build.call_args.kwargs["rollout_teacher_scorer_config"])
 
 
+# Pin attention so missing FlashAttention cannot silently select flex_attention in these tests.
+def _eager_dense_cfg(**kwargs: Any) -> Qwen3Dense4BConfig:
+    cfg = Qwen3Dense4BConfig(**kwargs)
+    cfg.attention.attn_impl = "eager_attention"
+    return cfg
+
+
+def _eager_vl_cfg(**kwargs: Any) -> Qwen3VLDense4BConfig:
+    cfg = Qwen3VLDense4BConfig(**kwargs)
+    cfg.text_config.attention.attn_impl = cfg.vision_config.attn_impl = "eager_attention"
+    return cfg
+
+
 class TestTrainTeacherConfig(unittest.TestCase):
-    """TrainTeacherConfig 的 FSDP 冻结约束验证。"""
+    """TrainTeacherConfig 的 FSDP 冻结归一化与 dynamic_pack_padding 门禁约束验证。"""
 
     def test_train_teacher_config_normalizes_frozen_fsdp_config(self) -> None:
         # 行为:默认和显式 FSDPConfig 均强制关闭 requires_grad 与文本/视觉 recompute,
@@ -347,6 +368,9 @@ class TestTrainTeacherConfig(unittest.TestCase):
             fsdp_cfg=raw_fsdp_cfg,
         )
 
+        self.assertFalse(default_teacher.dynamic_pack_padding)
+        self.assertIsNone(default_teacher.model_cfg.compile_cfg)
+        self.assertIsNone(explicit_teacher.model_cfg.compile_cfg)
         for cfg, expect_offload in (
             (default_teacher.fsdp_cfg, False),
             (explicit_teacher.fsdp_cfg, True),
@@ -395,6 +419,83 @@ class TestTrainTeacherConfig(unittest.TestCase):
         self.assertEqual(
             build.call_args.kwargs, {"target_device": "cpu", "load_device": "cpu", "precompute_fp8_scales": True}
         )
+
+    def test_dynamic_pack_padding_accepts_eager_bf16_and_isolates_shared_model_cfg(self) -> None:
+        # 验证动态 Teacher 关闭编译，构建后也不改写调用方共享的配置。
+        shared_dense_cfg = _eager_dense_cfg()
+        tiny_shared_vl_cfg = _eager_vl_cfg(compile_cfg=False)
+        tiny_shared_vl_cfg.vision_config.depth = 1
+        tiny_shared_vl_cfg.vision_config.deepstack_visual_indexes = [0]
+        tiny_shared_vl_cfg.projector_config.deepstack_visual_indexes = [0]
+        tiny_shared_vl_cfg.text_config.num_hidden_layers = 1
+        tiny_shared_vl_cfg.text_config.max_window_layers = 1
+        shared_vl_compile_none = tiny_shared_vl_cfg.model_copy(update={"compile_cfg": None}, deep=True)
+
+        fsdp_off = FSDPConfig(torch_compile=False)
+        for name, model, fsdp in (
+            ("dense", _eager_dense_cfg(compile_cfg=False), None),
+            ("fsdp_default", _eager_dense_cfg(compile_cfg=False), FSDPConfig()),
+            ("disabled_float8", _eager_dense_cfg(compile_cfg=False, float8_cfg=Float8Config()), fsdp_off),
+            ("dense_inherit", shared_dense_cfg, fsdp_off),
+            ("vl_inherit", shared_vl_compile_none, fsdp_off),
+            ("vl", tiny_shared_vl_cfg, None),
+        ):
+            with self.subTest(valid=name):
+                teacher = TrainTeacherConfig(
+                    name=name, model_path="/models/teacher", model_cfg=model, fsdp_cfg=fsdp, dynamic_pack_padding=True
+                )
+                self.assertTrue(teacher.dynamic_pack_padding)
+                self.assertIs(teacher.model_cfg.compile_cfg, False)
+                assert teacher.fsdp_cfg is not None
+                self.assertFalse(teacher.fsdp_cfg.torch_compile)
+                if model is tiny_shared_vl_cfg:
+                    # 视觉模型在 meta 构建时仍会创建 CUDA offload stream。
+                    with torch.device("meta"), patch("torch.cuda.Stream", return_value=None):
+                        teacher.model_cfg.build()
+                    assert isinstance(teacher.model_cfg, Qwen3VLDense4BConfig)
+                    self.assertIs(teacher.model_cfg.text_config.compile_cfg, False)
+
+        # Caller's shared configs and sub-configs remain unmutated even after teacher.model_cfg.build().
+        self.assertIsNone(shared_dense_cfg.compile_cfg)
+        self.assertIsNone(shared_vl_compile_none.compile_cfg)
+        self.assertIsNone(shared_vl_compile_none.text_config.compile_cfg)
+        self.assertIsNone(tiny_shared_vl_cfg.text_config.compile_cfg)
+        self.assertIsNone(tiny_shared_vl_cfg.vision_config.compile_cfg)
+        self.assertIsNone(tiny_shared_vl_cfg.projector_config.compile_cfg)
+
+    def test_dynamic_pack_padding_rejects_float8_flex_attention_and_torch_compile(self) -> None:
+        # 验证动态 Teacher 拒绝 Float8、flex_attention 和实际生效的编译配置。
+        fp8 = Float8Config(scaling_granularity_gemm=ScalingGranularity.TILEWISE)
+        fsdp_off = FSDPConfig(torch_compile=False)
+        vl_compile = _eager_vl_cfg()
+        vl_compile.text_config.compile_cfg = True
+        dense_flex = _eager_dense_cfg(compile_cfg=False)
+        dense_flex.attention.attn_impl = "flex_attention"
+        vision_flex = _eager_vl_cfg(compile_cfg=False)
+        vision_flex.vision_config.attn_impl = "flex_attention"
+        custom = {"xtuner.v1.module.rms_norm.RMSNorm.forward": {"fullgraph": True}}
+
+        cases: list[tuple[str, str, Qwen3Dense4BConfig | Qwen3VLDense4BConfig, FSDPConfig | None]] = [
+            ("dense_fp8", "Float8", _eager_dense_cfg(compile_cfg=False, float8_cfg=fp8), None),
+            ("dense_flex", "flex_attention", dense_flex, None),
+            ("vision_flex", "flex_attention", vision_flex, None),
+            ("default_compile", "torch.compile", _eager_dense_cfg(), None),
+            ("model_compile", "torch.compile", _eager_dense_cfg(compile_cfg=True), fsdp_off),
+            ("custom_compile", "torch.compile", _eager_dense_cfg(compile_cfg=custom), fsdp_off),
+            ("sub_default", "torch.compile", _eager_vl_cfg(compile_cfg={}), fsdp_off),
+            ("sub_explicit", "torch.compile", vl_compile, fsdp_off),
+            ("fsdp_compile", "torch.compile", _eager_dense_cfg(compile_cfg=False), FSDPConfig(torch_compile=True)),
+        ]
+        for field in ("text_config", "vision_config", "projector_config"):
+            vl = _eager_vl_cfg(compile_cfg=False)
+            getattr(vl, field).float8_cfg = fp8
+            cases.append((field, "Float8", vl, None))
+
+        for name, backend, model, fsdp in cases:
+            with self.subTest(invalid=name), self.assertRaisesRegex(ValueError, f"does not support {backend}"):
+                TrainTeacherConfig(
+                    name=name, model_path="/models/teacher", model_cfg=model, fsdp_cfg=fsdp, dynamic_pack_padding=True
+                )
 
 
 class TestFrozenModelFSDPConfig(unittest.TestCase):
@@ -930,7 +1031,7 @@ class TestDeviceMeshReuse(unittest.TestCase):
 
 
 class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
-    """样本按 Teacher 重组、动态 padding、SP dummy/KDA FLA/AGRS 守卫与输出 scatter 回原始 pack 的行为(含 SP)。"""
+    """样本按 Teacher 重组、opt-in 动态 padding、force_eager 编译隔离、SP dummy/KDA FLA/AGRS 守卫与输出 scatter 的行为(含 SP)。"""
 
     @staticmethod
     def _make_fake_seq_ctx(input_ids: torch.Tensor, *, split_log: list[Any] | None = None) -> Any:
@@ -974,6 +1075,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         residencies: list[str] | None = None,
         use_real_logprob_config: bool = False,
         model_cfgs: list[Any] | None = None,
+        dynamic_pack_padding: bool = False,
     ) -> TrainTeacherManager:
         manager = TrainTeacherManager.__new__(TrainTeacherManager)
         residencies = residencies or ["cpu"] * len(teachers)
@@ -994,7 +1096,12 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 manager.topk_logprob_config.build.side_effect = lambda data: SimpleNamespace(data=data)
         manager._teacher_configs = [
             SimpleNamespace(
-                name=f"teacher_{i}", residency=residency, model_cfg=cfg, model_path=f"/m/{i}", fsdp_cfg=None
+                name=f"teacher_{i}",
+                residency=residency,
+                model_cfg=cfg,
+                model_path=f"/m/{i}",
+                fsdp_cfg=None,
+                dynamic_pack_padding=dynamic_pack_padding,
             )
             for i, (residency, cfg) in enumerate(zip(residencies, model_cfgs, strict=True))
         ]
@@ -1304,8 +1411,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         self.assertEqual(dummy_split_meshes, [sp_mesh])
 
     def test_compute_teacher_outputs_for_batch_regroups_samples_by_teacher(self) -> None:
-        # 行为:batch 入口扫描原始 pack,校验 Teacher 归属,按 Teacher 生成轻量延迟
-        # pack 构造器并记录 sample -> 原始 pack 区间映射(Step 2 不提前物化)。
+        # 行为:batch 入口扫描原始 pack,校验 Teacher 归属,按 Teacher 生成轻量延迟 pack 构造器并记录 sample -> 原始 pack 区间映射(Step 2 不提前物化)。
         manager = self._make_grouped_manager(teachers=[MagicMock(), MagicMock()], mode="sampled_token")
         captured: dict[str, Any] = {}
 
@@ -1335,13 +1441,10 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             ),
         }
 
-        regrouped_pad_to: dict[tuple[int, ...], int | None] = {}
-
         def _fake_materialize(chunk: tuple[int, ...], pad_to: int | None = None) -> Any:
             key = tuple(chunk)
             if key == (0, 1):
                 return original_pack
-            regrouped_pad_to[key] = pad_to
             return regrouped_by_chunk[key]
 
         batch = MagicMock()
@@ -1372,7 +1475,6 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         materialized_1 = [entry() for entry in captured["teacher_packs"][1]]
         self.assertEqual([p.sample_indices for p in materialized_0], [(1,)])
         self.assertEqual([p.sample_indices for p in materialized_1], [(0,)])
-        self.assertEqual(regrouped_pad_to, {(1,): 3, (0,): 2})
 
     def test_compute_teacher_outputs_for_batch_real_train_batch_skips_redundant_refs(self) -> None:
         # 行为:经由真实 TrainBatch -> iter_cpu_packs -> manager -> SP split/scatter:
@@ -1478,6 +1580,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     teachers=[make_teacher(0), make_teacher(1)],
                     mode=mode,
                     top_k=top_k,
+                    dynamic_pack_padding=True,
                 )
                 manager._teacher_is_composed = [True, False]
 
@@ -1882,21 +1985,24 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         return MagicMock(side_effect=_forward)
 
     def test_compute_teacher_outputs_grouped_sp_dummy_lengths(self) -> None:
-        # 行为:缺包 DP 的 dummy_length 按 SP 缩放并受 pack_max_length 上限约束,
-        # 经真实 LogProbConfig sp_split 后 shifted_labels 与 seq_ctx 分片长度严格一致。
-        for sp_size, pack_max_length, expected_local in (
-            (1, 262144, 128),
-            (16, 262144, 8),
-            (64, 262144, 8),
-            (16, 50, 4),
+        # 行为:缺包 DP 的 dummy_length 在默认 dynamic_pack_padding=False 时保持固定 pack_max_length(无上限时退回 required_length),开启时按 SP 缩放并受 pack_max_length 上限约束。
+        for dynamic_pad, sp_size, pack_max_length, expected_local in (
+            (False, 1, 256, 256),
+            (False, 16, 256, 16),
+            (False, 1, None, 1),
+            (True, 1, 262144, 128),
+            (True, 16, 262144, 8),
+            (True, 64, 262144, 8),
+            (True, 16, 50, 4),
         ):
-            with self.subTest(sp_size=sp_size, pack_max_length=pack_max_length):
+            with self.subTest(dynamic_pack_padding=dynamic_pad, sp_size=sp_size, pack_max_length=pack_max_length):
                 sp_mesh = SimpleNamespace(size=lambda s=sp_size: s, get_local_rank=lambda: 0, get_group=lambda: None)
                 seen: dict[str, list[tuple[int, int]]] = {}
                 manager = self._make_grouped_manager(
                     teachers=[self._make_shard_recorder(seen, "dummy")],
                     mode="sampled_token",
                     use_real_logprob_config=True,
+                    dynamic_pack_padding=dynamic_pad,
                 )
                 with self._patch_cpu_teacher_runtime(manager):
                     manager.compute_teacher_outputs_grouped(
@@ -1907,6 +2013,53 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         pack_max_length=pack_max_length,
                     )
                 self.assertEqual(seen["dummy"], [(expected_local, expected_local)])
+
+    def test_compute_teacher_outputs_for_batch_default_and_mixed_dynamic_pack_padding(self) -> None:
+        # 验证同批默认 Teacher 固定补齐，动态 Teacher 按实际长度切分，结果按原样本顺序回填。
+        mixed_pack_max, mixed_sp_size = 32, 2
+        mixed_sp_mesh = SimpleNamespace(size=lambda: mixed_sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
+        mixed_batch = self._make_distill_batch(
+            [(list(range(100, 107)), "fixed"), (list(range(200, 205)), "dyn")],
+            ["t_fixed", "t_dyn"],
+            {"fixed": "t_fixed", "dyn": "t_dyn"},
+            mixed_pack_max,
+        )
+        seen_mixed: dict[str, list[tuple[int, int]]] = {}
+        cfg = TrainTeacherManagerConfig(
+            teachers=[
+                TrainTeacherConfig(name="t_fixed", model_path="/tmp/fixed", model_cfg=_eager_dense_cfg()),
+                TrainTeacherConfig(
+                    name="t_dyn",
+                    model_path="/tmp/dyn",
+                    model_cfg=_eager_dense_cfg(compile_cfg=False),
+                    dynamic_pack_padding=True,
+                ),
+            ],
+            data_source_teacher_map={"fixed": "t_fixed", "dyn": "t_dyn"},
+            target_config=TeacherTargetConfig(mode="sampled_token"),
+        )
+        recorders = [self._make_shard_recorder(seen_mixed, t.name) for t in cfg.teachers]
+        with patch.object(train_teacher_manager_module, "build_frozen_model", side_effect=recorders):
+            mixed_manager = cfg.build(chunk_size=None)
+        mixed_loss_ctx: dict[tuple[int, ...], Any] = {}
+
+        def mixed_all_gather(t: torch.Tensor, group: Any = None) -> list[torch.Tensor]:
+            return [t, t + 2.0 if t.shape[1] == 2 else torch.zeros_like(t)]
+
+        with self._patch_cpu_teacher_runtime(mixed_manager, global_max_count=[1, 1], all_gather=mixed_all_gather):
+            mixed_manager.compute_teacher_outputs_for_batch(
+                batch=mixed_batch,
+                pack_indices=[[0, 1]],
+                loss_ctx_by_pack=mixed_loss_ctx,
+                build_loss_ctx=lambda _fp: self._make_loss_ctx_stub(mixed_pack_max // mixed_sp_size),
+                sp_mesh=mixed_sp_mesh,
+                pack_max_length=mixed_pack_max,
+            )
+        self.assertEqual(seen_mixed, {"t_fixed": [(16, 16)], "t_dyn": [(2, 2)]})
+        shard_lp = mixed_loss_ctx[(0, 1)].loss_kwargs.teacher_logprobs
+        expected_prefix = torch.tensor([*range(100, 106), *range(200, 204)], dtype=torch.float32)
+        torch.testing.assert_close(shard_lp[0, :10], expected_prefix)
+        self.assertTrue(torch.all(shard_lp[0, 10:] == 0.0))
 
     def test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy(self) -> None:
         # 行为:262K 槽位下真实 TrainBatch 仅按真实长度物化(real_len=19),经真实 SP=16 与 TopKLogProbConfig
@@ -1951,7 +2104,11 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             return [tensor, *(full[:, 2 * r : 2 * (r + 1)] for r in range(1, sp_size))]
 
         manager = self._make_grouped_manager(
-            teachers=[_make_stub("t0"), _make_stub("t1")], mode="topk", top_k=2, use_real_logprob_config=True
+            teachers=[_make_stub("t0"), _make_stub("t1")],
+            mode="topk",
+            top_k=2,
+            use_real_logprob_config=True,
+            dynamic_pack_padding=True,
         )
         loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
         with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 1], all_gather=fake_all_gather):
@@ -1971,6 +2128,70 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         torch.testing.assert_close(shard_lp[0, :19, 0], expected_real)
         torch.testing.assert_close(shard_ids[0, :19, 0], expected_real.long() + 10)
         self.assertTrue(torch.all(shard_lp[0, 19:, :] == 0.0) and torch.all(shard_ids[0, 19:, :] == 0))
+
+    def test_dynamic_pack_padding_bypasses_same_process_compiled_forward(self) -> None:
+        # 行为:同进程内类级方法已被 torch.compile(..., dynamic=False) 装饰(如 Student Actor 编译污染)时,dynamic_pack_padding=True 的 Teacher 前向通过 force_eager 跳过编译图且跨不同包长 0 重编译,退出后外部编译图仍正常生效。
+        compile_count = 0
+
+        def counting_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Any:
+            nonlocal compile_count
+            compile_count += 1
+            return gm.forward
+
+        seen_lengths: list[int] = []
+
+        class _SharedCompiledTeacher(torch.nn.Module):
+            def to_device(self, _device: Any) -> None:
+                return None
+
+            def _score_tokens(self, ids: torch.Tensor) -> torch.Tensor:
+                return ids.to(torch.float32) + 5.0
+
+            def forward(self, *, seq_ctx: Any, loss_ctx: Any) -> Any:
+                seen_lengths.append(int(seq_ctx.input_ids.shape[1]))
+                return SimpleNamespace(loss=self._score_tokens(seq_ctx.input_ids), logits=None)
+
+        # Simulate BaseModel._compile_overwrite patching a shared class method in-process.
+        _SharedCompiledTeacher._score_tokens = torch.compile(  # type: ignore[method-assign]
+            _SharedCompiledTeacher._score_tokens,
+            backend=counting_backend,
+            dynamic=False,
+        )
+        student_actor = _SharedCompiledTeacher()
+        dynamic_teacher = _SharedCompiledTeacher()
+
+        _ = student_actor._score_tokens(torch.ones((1, 32), dtype=torch.long))
+        self.assertEqual(compile_count, 1)
+
+        manager = self._make_grouped_manager(
+            teachers=[dynamic_teacher],
+            mode="sampled_token",
+            use_real_logprob_config=True,
+            dynamic_pack_padding=True,
+        )
+        for tokens in (list(range(10, 18)), list(range(20, 36))):
+            batch = self._make_distill_batch([(tokens, "a")], ["t0"], {"a": "t0"}, pack_max_length=64)
+            loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
+            with self._patch_cpu_teacher_runtime(manager, global_max_count=[1]):
+                manager.compute_teacher_outputs_for_batch(
+                    batch=batch,
+                    pack_indices=[[0]],
+                    loss_ctx_by_pack=loss_ctx_by_pack,
+                    build_loss_ctx=lambda _fp: self._make_loss_ctx_stub(64),
+                    sp_mesh=None,
+                    pack_max_length=64,
+                )
+            real_len = len(tokens) - 1
+            torch.testing.assert_close(
+                loss_ctx_by_pack[(0,)].loss_kwargs.teacher_logprobs[0, :real_len],
+                torch.tensor(tokens[:-1], dtype=torch.float32) + 5.0,
+            )
+
+        self.assertEqual(seen_lengths, [7, 15])
+        self.assertEqual(compile_count, 1)
+
+        _ = student_actor._score_tokens(torch.ones((1, 16), dtype=torch.long))
+        self.assertEqual(compile_count, 2)
 
     def test_kda_fla_sp_floor_runtime_and_guards(self) -> None:
         # 行为:KDA FLA SP 下界按 ceil(pack_max_length/sp_size) >= conv_kernel_size-1 统一判定
@@ -1998,6 +2219,13 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 Glm53TextMoEConfig(linear_attention=kda(4, "ulysses")),
             ],
             use_real_logprob_config=True,
+            dynamic_pack_padding=True,
+        )
+        default_pad_manager = self._make_grouped_manager(
+            teachers=[MagicMock()],
+            model_cfgs=[Glm53TextMoEConfig(linear_attention=kda(4, "fla"))],
+            use_real_logprob_config=True,
+            dynamic_pack_padding=False,
         )
         token_specs = [
             (list(range(100, 107)), "fla"),
@@ -2006,6 +2234,17 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         ]
         t_names = ["fla_k4", "fla_k17_inactive", "ulysses_k4"]
         src_map = {"fla": "fla_k4", "inactive": "fla_k17_inactive", "uly": "ulysses_k4"}
+
+        # min_sp_local_length validation fails fast regardless of dynamic_pack_padding.
+        with self._patch_cpu_teacher_runtime(default_pad_manager, global_max_count=[1], sp_size=sp_size):
+            with self.assertRaisesRegex(ValueError, "requires local SP length >= 3"):
+                default_pad_manager.compute_teacher_outputs_grouped(
+                    teacher_packs={0: []},
+                    loss_ctx_by_pack={},
+                    sample_locations={},
+                    sp_mesh=sp_mesh,
+                    pack_max_length=32,
+                )
 
         with self._patch_cpu_teacher_runtime(manager, global_max_count=[1, 0, 1], sp_size=sp_size):
             with self.assertRaisesRegex(ValueError, "requires local SP length >= 3"):
@@ -2081,6 +2320,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 Glm53TextMoEConfig(dispatcher="agrs"),
             ],
             use_real_logprob_config=True,
+            dynamic_pack_padding=True,
         )
         batch = self._make_distill_batch(
             [(list(range(100, 120)), "a")], ["t0", "t1"], {"a": "t0", "b": "t1"}, pack_max_length
