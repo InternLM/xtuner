@@ -15,6 +15,7 @@
 - TestExportPipelineHTTP
   - test_structured_export_training_trace_with_tool_turns
   - test_structured_export_training_trace_provenance
+  - test_legacy_export_training_trace_multimodal_and_parallel_tool_sort
   - test_rollback_marked_reused_ancestor_billed_once
   - test_rollback_skips_merged_user_trailing_system_and_root_rewrite
   - test_custom_picker_rejects_duplicate_or_unknown_leaf
@@ -30,6 +31,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import time
@@ -55,7 +57,14 @@ from .harness import (
 )
 
 
-pytestmark = pytest.mark.asyncio
+def _async_test(fn):
+    """不依赖 pytest-asyncio，直接以 asyncio.run 执行异步黑盒测试。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 USER_MESSAGE = [{"role": "user", "content": "hi"}]
 MULTIMODAL_UNSUPPORTED = "Multimodal input is not supported by this model."
@@ -153,6 +162,7 @@ def _model_request_data(obs_dir: Path, session_id: str) -> dict:
 class TestSessionForestLifecycleHTTP:
     """SessionForest 2-RPC、兄弟节点、逻辑序 I5、有界墓碑、节点上限与无租约隔离黑盒测试。"""
 
+    @_async_test
     async def test_two_rpc_budget_text_turns_first_arg_session_id(self, tmp_path):
         # 纯文本每轮严格 prepare_turn + commit_turn <=2 次 Store RPC，且首参恒为 session_id
         # 示例: turn1/turn2 清空 rpc_log 后请求 -> set(names)=={"prepare_turn","commit_turn"} 且 args[0]=="s1"
@@ -172,6 +182,7 @@ class TestSessionForestLifecycleHTTP:
                 for name, args, _kwargs in calls:
                     assert args and args[0] == "s1", (name, args[:1])
 
+    @_async_test
     async def test_two_rpc_budget_multimodal_turns_first_arg_session_id(self, tmp_path):
         # 多模态两轮每轮同样严格 <=2 次 Store RPC（prepare_turn + commit_turn），首参恒为 session_id
         # 示例: 带图首轮与续轮每轮清空 rpc_log -> 仅 prepare_turn/commit_turn 且首参 "s1"
@@ -221,6 +232,7 @@ class TestSessionForestLifecycleHTTP:
                 for name, args, _kwargs in calls:
                     assert args and args[0] == "s1", (name, args[:1])
 
+    @_async_test
     async def test_same_full_text_independent_writes_return_200_siblings(self, tmp_path):
         # 同会话两次独立同全文请求（非空与 0-token）均返 200 并成兄弟节点；重复相同 request_id 仍抛 ValueError
         # 示例: 两次 [u1]->"same"/A1（不同 logprobs）-> 导出 2 条兄弟 trace；重放首次 commit_turn -> ValueError
@@ -260,6 +272,7 @@ class TestSessionForestLifecycleHTTP:
             with pytest.raises(ValueError):
                 await env.store.commit_turn.remote(*first_commit_args, **first_commit_kwargs)
 
+    @_async_test
     async def test_wall_clock_rollback_keeps_logical_seq_order(self, tmp_path, monkeypatch):
         # I5 逻辑序取代墙钟：墙钟回拨时 partial 最新链与同深度叶导出排序严格按单调 seq 而非 time.time
         # 示例: r1 在 t=1000 落盘 A1，r2 在 t=500 落盘 A2 -> partial 选 A2，export_session 顺序为 [r1, r2]
@@ -286,6 +299,7 @@ class TestSessionForestLifecycleHTTP:
             assert [trace["request_ids"] for trace in traces] == [[r1], [r2]]
             assert [trace["response_ids"] for trace in traces] == [A1, A2]
 
+    @_async_test
     async def test_late_r3_after_discard_dropped_bounded_tombstones(self, tmp_path):
         # 有界 LRU 墓碑读写双路径拦截：在途 R3 响应迟到静默丢弃不 500 且不调 ray.internal.free；
         # discard/finalize 后新请求 410 不打后端；超限时 LRU 淘汰最旧墓碑允许重建
@@ -391,6 +405,7 @@ class TestSessionForestLifecycleHTTP:
             assert len(reborn) == 1 and reborn[0]["response_ids"] == [25]
             assert env.ray.free_calls == []
 
+    @_async_test
     async def test_max_nodes_per_session_rejects_fourth_turn(self, tmp_path):
         # max_nodes_per_session 默认 4096；显式传 3 时前 3 轮 200，第 4 轮 HTTP 500 拒写且不 free R3
         signature = inspect.signature(RolloutTraceStore.__ray_metadata__.modified_class.__init__)
@@ -444,6 +459,7 @@ class TestSessionForestLifecycleHTTP:
             assert after_stats == before_stats
             assert env.ray.free_calls == []
 
+    @_async_test
     async def test_unleased_nonempty_and_empty_replies_persist_tools_and_finish_reason(self, tmp_path):
         # 无租约模式下非空与 0-token 空回复均落盘 tools/finish_reason，partial 可带出 ToolTurn
         async with create_env(tmp_path, tokenizer_style="glm", leased=False) as env:
@@ -480,6 +496,7 @@ class TestSessionForestLifecycleHTTP:
             assert trace_empty["response_ids"] == [] and trace_empty["tool_turns"] == []
             assert all(lb == IGN for lb in trace_empty["labels"])
 
+    @_async_test
     async def test_export_session_rejects_unleased_nodes_from_cross_weight_export(self, tmp_path):
         # 无租约节点可由 partial 导出，但 export_session 必须拒绝以防混入跨权训练会话
         async with create_env(tmp_path, tokenizer_style="glm", leased=False) as env:
@@ -498,6 +515,7 @@ class TestSessionForestLifecycleHTTP:
 class TestExportPipelineHTTP:
     """结构化旧导出、复用祖先回滚计费、保守回滚与策略位（picker/tie-break）黑盒测试。"""
 
+    @_async_test
     async def test_structured_export_training_trace_with_tool_turns(self, tmp_path):
         # 结构化 export_training_trace(messages=..., tools=...) 不做截断掩码，length 工具轮产出 truncated=True
         async with create_env(tmp_path, leased=True) as env:
@@ -534,6 +552,7 @@ class TestExportPipelineHTTP:
             )
             assert "tool_turns" not in plain
 
+    @_async_test
     async def test_structured_export_training_trace_provenance(self, tmp_path):
         # 结构化 export_training_trace 传 expected_request_ids 精确校验 provenance 并输出 response_model_steps
         async with create_env(tmp_path, leased=True, model_step=6) as env:
@@ -567,6 +586,84 @@ class TestExportPipelineHTTP:
                         expected_request_ids=bad_expected,
                     )
 
+    @_async_test
+    async def test_legacy_export_training_trace_multimodal_and_parallel_tool_sort(self, tmp_path):
+        # 老 Loop 通过真实 HTTP 入库 GLM 并行工具结果 + 多模态图片后，
+        # export_training_trace(messages=raw_messages, ...) 正确对称脱敏并排序匹配，返回完整 image_data。
+        img_u = make_png_data_uri((220, 40, 40))
+        img_a = make_png_data_uri((40, 220, 40))
+        img_b = make_png_data_uri((40, 40, 220))
+        parallel_calls = [
+            {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"a"}'}},
+            {"id": "call_b", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"b"}'}},
+        ]
+        async with create_env(
+            tmp_path,
+            tokenizer_style="glm",
+            leased=True,
+            multimodal_trace_image_token_id=IMG,
+        ) as env:
+            env.backend.enqueue(
+                FakeBackend.openai_reply(
+                    "",
+                    tool_calls=parallel_calls,
+                    output_ids=A1,
+                    logprobs=[-0.1, -0.2],
+                    prompt_token_ids=[11, IMG, IMG, 12],
+                )
+            )
+            turn0_user = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "check two cities"},
+                    {"type": "image_url", "image_url": {"url": img_u}},
+                ],
+            }
+            st1, b1, _ = await env.chat("s-legacy-mm", [turn0_user], tools=TOOLS_WEATHER)
+            assert st1 == 200, b1
+            r1 = b1["id"]
+
+            turn0_assistant = b1["choices"][0]["message"]
+            # 客户端按返回顺序乱序传回并行工具结果（call_b 在 call_a 前），且工具结果携带原始 data:image URL。
+            turn1_req_messages = [
+                turn0_user,
+                turn0_assistant,
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_b",
+                    "content": [{"type": "image_url", "image_url": {"url": img_b}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_a",
+                    "content": [{"type": "image_url", "image_url": {"url": img_a}}],
+                },
+            ]
+            env.backend.enqueue(
+                FakeBackend.openai_reply(
+                    "both checked",
+                    output_ids=A2,
+                    logprobs=[-0.1, -0.2],
+                    prompt_token_ids=[11, IMG, IMG, 12, *A1, 13, IMG, 14, IMG, 15],
+                )
+            )
+            st2, b2, _ = await env.chat("s-legacy-mm", turn1_req_messages, tools=TOOLS_WEATHER)
+            assert st2 == 200, b2
+            r2 = b2["id"]
+
+            raw_full_messages = [*turn1_req_messages, b2["choices"][0]["message"]]
+            trace = env.export_training_trace(
+                "s-legacy-mm",
+                messages=raw_full_messages,
+                tools=TOOLS_WEATHER,
+                expected_request_ids=[r1, r2],
+            )
+            assert trace["request_ids"] == [r1, r2]
+            assert [tok for tok in trace["labels"] if tok != IGN] == [*A1, *A2]
+            assert trace["image_data"] == [img_u, img_a, img_b]
+            assert trace["image_data_in_response"] is True
+
+    @_async_test
     async def test_rollback_marked_reused_ancestor_billed_once(self, tmp_path):
         # 被替换但仍被另一保留叶复用的祖先只计费一次，不计入 rollback_dropped_tokens/request_ids
         # 示例: r1([u1]->a1)；r2([u1,u_alt]->a2)；r3([u1,a1,u_cont]->a3) 复用 r1 -> obs==sup==5, rb==0
@@ -596,6 +693,7 @@ class TestExportPipelineHTTP:
                 "unpromoted_ancestor_request_ids": [],
             }
 
+    @_async_test
     async def test_rollback_skips_merged_user_trailing_system_and_root_rewrite(self, tmp_path):
         # 保守回滚边界：合并既有 user、在末尾 system 前插 user 与首轮根改写均保守跳过不误撤，截断叶由掩码置 IGN
         cases = [
@@ -645,6 +743,7 @@ class TestExportPipelineHTTP:
                 assert stats["rollback_dropped_tokens"] == 0
                 assert stats["rollback_dropped_request_ids"] == []
 
+    @_async_test
     async def test_custom_picker_rejects_duplicate_or_unknown_leaf(self, tmp_path):
         # 自定义 picker 仅允许返回原叶集合的无重复纯子集，重复叶或未知对象显式抛 ValueError
         async with create_env(tmp_path, leased=True) as env:
@@ -660,6 +759,7 @@ class TestExportPipelineHTTP:
             with pytest.raises(ValueError):
                 env.export_session("s-pick", [r1, r2], picker=lambda _leaves, _forest: [object()])
 
+    @_async_test
     async def test_clean_leaf_first_tie_break_orders_same_depth_leaves(self, tmp_path):
         # 同深度 early length 叶与 late stop 叶共享祖先时，默认按 seq 先 Claim，开启 clean_leaf_first_tie_break 优先干净叶
         async with create_env(tmp_path, leased=True) as env:
@@ -701,6 +801,7 @@ class TestExportPipelineHTTP:
 class TestProtocolAndMultimodalRejectionHTTP:
     """ProtocolAdapter 终态/非有限 logprob 门禁与 J-15 多模态预生成 400 安全边界黑盒测试。"""
 
+    @_async_test
     async def test_anthropic_pause_turn_fail_closed_and_gate_released(self, tmp_path):
         # Anthropic stop_reason="pause_turn" 全链路统一 fail-closed 返 500、零落盘且不留空壳会话
         async with create_env(tmp_path / "leased", leased=True) as env:
@@ -732,6 +833,7 @@ class TestProtocolAndMultimodalRejectionHTTP:
             traces = env.export_session("s1", [body["id"]])
             assert len(traces) == 1 and traces[0]["response_ids"] == [22]
 
+    @_async_test
     async def test_nonfinite_output_logprobs_fail_closed(self, tmp_path):
         # 非流式 200 响应 output_token_logprobs 含 NaN/Inf/-Inf 时 HTTP 500 且零落盘
         for name, bad_value in (("nan", float("nan")), ("inf", float("inf")), ("neg_inf", float("-inf"))):
@@ -757,6 +859,7 @@ class TestProtocolAndMultimodalRejectionHTTP:
                 assert status == 500, (name, body)
                 _assert_no_committed_trace(env, f"s-{name}")
 
+    @_async_test
     async def test_j15_anthropic_multimodal_400_rejection_does_not_poison_gate(self, tmp_path):
         # J-15（Anthropic）：多模态请求收到纯文本引擎预生成 400 拒收安全结算、不毒化门控，后续纯文本会话正常 200
         b64_png = make_png_data_uri("red").split(",", 1)[1]
@@ -783,6 +886,7 @@ class TestProtocolAndMultimodalRejectionHTTP:
             assert status2 == 200, body2
             assert len(env.export_session("s2", [body2["id"]])) == 1
 
+    @_async_test
     async def test_j15_openai_multimodal_400_rejection_settles_gate(self, tmp_path):
         # J-15（OpenAI）：带 image_url 的多模态请求收到同文案预生成 400 安全结算且后续会话正常
         obs_dir = tmp_path / "obs"
@@ -805,6 +909,7 @@ class TestProtocolAndMultimodalRejectionHTTP:
             assert status2 == 200, body2
             assert len(env.export_session("s2", [body2["id"]])) == 1
 
+    @_async_test
     async def test_j15_non_multimodal_and_unknown_400_remain_fail_closed(self, tmp_path):
         # J-15 白名单安全边界：纯文本同文案、未知文案、多行 traceback 一律保持 fail-closed 毒化门控
         b64_png = make_png_data_uri("red").split(",", 1)[1]

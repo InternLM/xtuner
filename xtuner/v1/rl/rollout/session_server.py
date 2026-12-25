@@ -276,10 +276,7 @@ class SessionServer:
         """惰性缓存协议适配器，兼容绕过 __init__ 的单测。"""
         adapter = self.__dict__.get("_protocol_adapter_cache")
         if adapter is None:
-            adapter = ProtocolAdapter(
-                enable_return_routed_experts=getattr(self, "enable_return_routed_experts", False),
-                supports_routed_experts_start_len=getattr(self, "supports_routed_experts_start_len", False),
-            )
+            adapter = ProtocolAdapter()
             self.__dict__["_protocol_adapter_cache"] = adapter
         return adapter
 
@@ -541,7 +538,7 @@ class SessionServer:
         if ctx.is_multimodal:
             prepared, worker_req = await self._prepare_multimodal_turn(req_body, fmt, session_id, ctx, match)
         else:
-            prepared, input_ids = self._prepare_text_turn(session_id, ctx, match)
+            prepared, input_ids = await asyncio.to_thread(self._prepare_text_turn, session_id, ctx, match)
             prefix_len = prepared.prefix_token_count if prepared.prefix_routed else 0
             worker_req = self._build_worker_request(
                 req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
@@ -800,8 +797,9 @@ class SessionServer:
                 expert_layout=text_expert_layout,
             )
         )
-        # 仅当尾随特殊停机符存在时才渲染共享停机文本前缀，避免每轮无谓重渲染整段历史。
-        shared_stop_text = self._turn_codec.compute_shared_stop_text(
+        # 仅当尾随特殊停机符存在时判定共享停机符，且将同步模板渲染放入线程避免阻塞事件循环。
+        shared_stop_text = await asyncio.to_thread(
+            self._turn_codec.compute_shared_stop_text,
             messages=[*messages, assistant_msg],
             tools=tools,
             template_args=render_options,
@@ -870,7 +868,7 @@ class SessionServer:
             ):
                 prepared = cached
             else:
-                prepared = self._build_local_prepared_turn(session_id, ctx)
+                prepared = await asyncio.to_thread(self._build_local_prepared_turn, session_id, ctx)
 
         artifact = self._extract_response_turn(worker_resp, fmt, orig_req_body)
         assistant_msg = artifact.assistant_message

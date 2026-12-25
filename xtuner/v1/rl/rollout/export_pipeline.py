@@ -12,8 +12,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TypedDict
 
+from xtuner.v1.data_proto.messages.glm53_chat import sort_tool_messages
+
 from ..tool_protocol import ToolTurn
 from .message_matcher import MessageMatcher
+from .multimodal import _image_block_key
 from .session_forest import SessionForest, TurnNode
 from .trace_selection import _trace_tool_signatures
 
@@ -238,6 +241,71 @@ def _drop_rolled_back_leaves(
                     continue
             removed.add(old_index)
     return [leaf for index, leaf in enumerate(ordered) if index not in removed]
+
+
+def _sanitize_export_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    """对称入库侧的图像脱敏归一化：将原始 image_url 哈希为 sha256:<key>，保留已脱敏占位避免二次哈希。"""
+    transcript: list[dict[str, Any]] = []
+    image_keys: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            transcript.append(message)
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            transcript.append(message)
+            continue
+        blocks: list[Any] = []
+        changed = False
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image_url":
+                image = block.get("image_url")
+                if isinstance(image, dict):
+                    url = image.get("url")
+                    if isinstance(url, str) and url.startswith("sha256:") and len(url) > len("sha256:"):
+                        image_keys.append(url[len("sha256:") :])
+                        blocks.append(block)
+                        continue
+                    key = _image_block_key(block, image)
+                    image_keys.append(key)
+                    blocks.append({**block, "image_url": {**image, "url": f"sha256:{key}"}})
+                    changed = True
+                    continue
+            blocks.append(block)
+        transcript.append({**message, "content": blocks} if changed else message)
+    return transcript, tuple(image_keys)
+
+
+def _match_export_candidate(
+    forest: SessionForest,
+    *,
+    messages: list[dict[str, Any]],
+    media_keys: tuple[str, ...],
+    tools: Any,
+    matcher: MessageMatcher,
+    template_args: dict[str, Any] | None,
+    expected_request_ids: list[str] | None,
+) -> list[TurnNode] | None:
+    if expected_request_ids:
+        term_seq = forest.by_request_id.get(expected_request_ids[-1])
+        if term_seq is not None:
+            candidate = forest.path_to(term_seq)
+            if forest.path_matches_messages(
+                candidate,
+                messages=messages,
+                tools=tools,
+                matcher=matcher,
+                template_args=template_args,
+                media_keys=media_keys,
+            ):
+                return candidate
+    return forest.match_exact_messages(
+        messages=messages,
+        tools=tools,
+        matcher=matcher,
+        template_args=template_args,
+        media_keys=media_keys,
+    )
 
 
 class ExportPipeline:
@@ -483,19 +551,31 @@ class ExportPipeline:
         if forest is None or not forest.nodes:
             raise ValueError(f"Messages do not match any trace key in session {session_id!r}")
 
-        path: list[TurnNode] | None = None
-        if expected_request_ids:
-            term_seq = forest.by_request_id.get(expected_request_ids[-1])
-            if term_seq is not None:
-                candidate = forest.path_to(term_seq)
-                if forest.path_matches_messages(
-                    candidate, messages=messages, tools=tools, matcher=matcher, template_args=template_args
-                ):
-                    path = candidate
+        sanitized, media_keys = _sanitize_export_messages(messages)
+        path = _match_export_candidate(
+            forest,
+            messages=sanitized,
+            media_keys=media_keys,
+            tools=tools,
+            matcher=matcher,
+            template_args=template_args,
+            expected_request_ids=expected_request_ids,
+        )
         if path is None:
-            path = forest.match_exact_messages(
-                messages=messages, tools=tools, matcher=matcher, template_args=template_args
-            )
+            # 与 SessionServer._parse_trace_request 对称：重排并行工具结果模板（如 GLM）入库前先
+            # sort_tool_messages 再脱敏图像，此处在原序未命中时按相同顺序兜底匹配。
+            sorted_raw = sort_tool_messages(messages)
+            if sorted_raw != messages:
+                sorted_sanitized, sorted_media_keys = _sanitize_export_messages(sorted_raw)
+                path = _match_export_candidate(
+                    forest,
+                    messages=sorted_sanitized,
+                    media_keys=sorted_media_keys,
+                    tools=tools,
+                    matcher=matcher,
+                    template_args=template_args,
+                    expected_request_ids=expected_request_ids,
+                )
         if not path:
             raise ValueError(f"Messages do not match any trace key in session {session_id!r}")
 

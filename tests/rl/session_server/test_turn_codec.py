@@ -6,6 +6,7 @@
   - test_strips_across_trailing_text_blocks_without_mutating_input
   - test_strip_stop_words_handles_deviation_b_adjacent_text_blocks
   - test_strip_stop_words_stops_at_non_text_block
+  - test_strip_stop_words_multiblock_is_idempotent
   - test_strip_words_helpers_are_read_only_and_assistant_scoped
   - test_preserves_mid_text_and_non_assistant_stop_words
   - test_resolves_stop_words_from_eos_and_generation_config
@@ -13,7 +14,8 @@
   - test_shared_stop_text_returns_only_unrendered_special_stop_for_stop
   - test_shared_stop_text_never_treats_image_token_as_stop
   - test_trailing_special_token_text_and_compute_shared_stop_text_short_circuit
-  - test_compute_shared_stop_text_renders_only_when_special_token_exists
+  - test_compute_shared_stop_text_renders_only_when_needed
+  - test_compute_shared_stop_text_probe_cache_equivalence_and_fallback
   - test_encode_delta_dedupes_shared_stop_only_for_stop_finish_reason
   - test_encode_delta_keeps_truncated_prefix_for_length_and_none
   - test_encode_full_renders_canonicalized_prompt_without_special_tokens
@@ -290,6 +292,37 @@ class TestStopWordStripping:
         assert changed_image is True
         assert stripped_image == [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {}}]
 
+    def test_strip_stop_words_multiblock_is_idempotent(self):
+        # 行为：多块列表经一次剥离后再次调用完全幂等（空文本块已标记 seen_text，不会二次跨过中间非文本块）。
+        stop_words = ("<|observation|>", "<|user|>")
+        content = [
+            {"type": "text", "text": "a<|observation|>"},
+            {"type": "tool_use", "id": "c1", "name": "Edit", "input": {}},
+            {"type": "text", "text": "<|user|>"},
+        ]
+        once, changed_once = strip_stop_words(content, stop_words)
+        assert changed_once is True
+        assert once == [
+            {"type": "text", "text": "a<|observation|>"},
+            {"type": "tool_use", "id": "c1", "name": "Edit", "input": {}},
+            {"type": "text", "text": ""},
+        ]
+        twice, changed_twice = strip_stop_words(once, stop_words)
+        assert changed_twice is False
+        assert twice == once
+
+        # 相邻双文本块（Deviation B）连续剥离后二次调用同样保持幂等。
+        adjacent = [
+            {"type": "text", "text": "a<|observation|>"},
+            {"type": "text", "text": "<|user|>"},
+        ]
+        adj_once, adj_changed_once = strip_stop_words(adjacent, stop_words)
+        assert adj_changed_once is True
+        assert adj_once == [{"type": "text", "text": "a"}, {"type": "text", "text": ""}]
+        adj_twice, adj_changed_twice = strip_stop_words(adj_once, stop_words)
+        assert adj_changed_twice is False
+        assert adj_twice == adj_once
+
     def test_strip_words_helpers_are_read_only_and_assistant_scoped(self):
         # 行为：模块级 strip_stop_words / strip_messages_stop_words / resolve_stop_words 只读且仅清洗 assistant 尾停机符。
         content = "tail<|user|><|observation|>"
@@ -452,6 +485,106 @@ class TestSharedStopTextAndDelta:
             == "<|im_end|>"
         )
         assert tokenizer.template_calls == calls_before
+
+    def test_compute_shared_stop_text_probe_cache_equivalence_and_fallback(self):
+        # 行为：compute_shared_stop_text 用缓存 2 消息探针替代百轮全历史渲染，并与全量渲染等价；
+        # 探针抛异常或参数不可序列化时安全回退全量渲染。
+        rendered_lengths: list[int] = []
+
+        def render_with_end_token(messages, tools, add_generation_prompt, template_args):
+            rendered_lengths.append(len(messages))
+            suffix = "<|im_end|>" if not messages[-1].get("tool_calls") else "<|call_end|>"
+            return f"rendered:{len(messages)}:{bool(tools)}:{template_args.get('enable_thinking', True)}{suffix}"
+
+        tokenizer = _FakeTokenizer(
+            tokens={"<|call_end|>": 8},
+            render_fn=render_with_end_token,
+        )
+        tokenizer.all_special_ids = sorted({*tokenizer.all_special_ids, 8})
+        codec = TurnCodec(tokenizer, stop_words=STOP_WORDS)
+        im_end = tokenizer._tokens["<|im_end|>"]
+        call_end = tokenizer._tokens["<|call_end|>"]
+
+        long_history = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(20)
+        ]
+        # 模板自带 <|im_end|> -> 返回 ""，且仅用 2 条探针消息渲染 1 次；重复调用命中缓存 0 次渲染。
+        assert (
+            codec.compute_shared_stop_text(
+                messages=long_history,
+                tools=None,
+                template_args={"enable_thinking": True},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            == ""
+        )
+        assert rendered_lengths == [2]
+        assert (
+            codec.compute_shared_stop_text(
+                messages=long_history,
+                tools=None,
+                template_args={"enable_thinking": True},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            == ""
+        )
+        assert rendered_lengths == [2]
+
+        # 带 tool_calls 的 assistant 结尾为 <|call_end|>（非 <|im_end|>），探针区分 has_tool_calls 维度。
+        tool_history = [
+            *long_history[:-1],
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": {}}}],
+            },
+        ]
+        assert (
+            codec.compute_shared_stop_text(
+                messages=tool_history,
+                tools=[{"type": "function", "function": {"name": "f"}}],
+                template_args={"enable_thinking": True},
+                output_ids=[100, im_end],
+                finish_reason="stop",
+            )
+            == "<|im_end|>"
+        )
+        assert (
+            codec.compute_shared_stop_text(
+                messages=tool_history,
+                tools=[{"type": "function", "function": {"name": "f"}}],
+                template_args={"enable_thinking": True},
+                output_ids=[100, call_end],
+                finish_reason="stop",
+            )
+            == ""
+        )
+        assert rendered_lengths == [2, 2, 2]
+
+        # 探针渲染抛异常时安全回退全量渲染。
+        fallback_calls: list[int] = []
+
+        def fail_on_probe(messages, tools, add_generation_prompt, template_args):
+            fallback_calls.append(len(messages))
+            if any(m.get("content") == "__XTUNER_STOP_PROBE__" for m in messages):
+                raise ValueError("probe rejected")
+            return "full-history<|im_end|>"
+
+        fallback_tok = _FakeTokenizer(render_fn=fail_on_probe)
+        fallback_codec = TurnCodec(fallback_tok, stop_words=STOP_WORDS)
+        assert (
+            fallback_codec.compute_shared_stop_text(
+                messages=long_history,
+                tools=None,
+                template_args={},
+                output_ids=[100, fallback_tok._tokens["<|im_end|>"]],
+                finish_reason="stop",
+            )
+            == ""
+        )
+        assert fallback_calls == [2, 20]
 
     def test_encode_delta_dedupes_shared_stop_only_for_stop_finish_reason(self):
         # 行为：父节点正常 stop 且共享停机符落在增量开头时，去掉前导换行与共享停机符。

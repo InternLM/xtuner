@@ -196,7 +196,13 @@ class SessionForest:
 
         seq = self._next_seq
         self._next_seq += 1
-        node = replace(payload, seq=seq)
+        tools = payload.tools
+        if payload.parent_seq is not None:
+            parent_tools = self.nodes[payload.parent_seq].tools
+            # 链上 tools 不变时复用父节点引用，配合 match_prefix 按对象身份缓存避免百轮重复深比。
+            if tools is not parent_tools and tools == parent_tools:
+                tools = parent_tools
+        node = replace(payload, seq=seq, tools=tools)
         self.nodes[seq] = node
         self.children.setdefault(node.parent_seq, []).append(seq)
         self.children[seq] = []
@@ -232,6 +238,7 @@ class SessionForest:
         media_keys = tuple(media_keys)
         # score=(matched_messages, matched_media) -> unique path or None when ambiguous
         matches: dict[tuple[int, int], list[TurnNode] | None] = {}
+        tools_cache: dict[int, bool] = {}
 
         stack: list[tuple[TurnNode, list[TurnNode], int, int]] = [
             (self.nodes[seq], [], 0, 0) for seq in reversed(self.children.get(None, ()))
@@ -243,7 +250,14 @@ class SessionForest:
                 continue
             if require_multimodal_eligible and not node.multimodal_prefix_eligible:
                 continue
-            if node.template_args != template_args or not matcher.tools_equal(node.tools, tools):
+            if node.template_args != template_args:
+                continue
+            tools_id = id(node.tools)
+            tools_ok = tools_cache.get(tools_id)
+            if tools_ok is None:
+                tools_ok = matcher.tools_equal(node.tools, tools)
+                tools_cache[tools_id] = tools_ok
+            if not tools_ok:
                 continue
             if node.media_keys != media_keys[med_off : med_off + n_med]:
                 continue
@@ -297,12 +311,16 @@ class SessionForest:
                 )
         chunks = [c for n in best_path for c in (n.prompt_delta_ids, n.completion_ids) if c]
         full_msgs = tuple(m for n in best_path for m in n.delta_messages)
+        routed = all(n.expert_ref is not None for n in best_path)
+        if require_multimodal_eligible and routed and not all(n.template_rendered for n in best_path):
+            # 祖先链存在模板未渲染的多模态节点时禁用增量 R3 偏移，不受无关旁支/失败子节点干扰。
+            routed = False
         return PrefixMatch(
             parent_seq=best_path[-1].seq,
             matched_message_count=msg_cnt,
             matched_media_count=med_cnt,
             token_count=sum(n.total_tokens for n in best_path),
-            routed=all(n.expert_ref is not None for n in best_path),
+            routed=routed,
             expert_layout=best_path[-1].expert_layout,
             multimodal_prefix_eligible=all(n.multimodal_prefix_eligible for n in best_path),
             shared_stop_text=best_path[-1].shared_stop_text,
@@ -326,6 +344,7 @@ class SessionForest:
         if not messages:
             return None
         media_total = tuple(media_keys) if media_keys is not None else None
+        tools_cache: dict[int, bool] = {}
 
         stack: list[tuple[TurnNode, list[TurnNode], int, int]] = [
             (self.nodes[seq], [], 0, 0) for seq in reversed(self.children.get(None, ()))
@@ -340,7 +359,12 @@ class SessionForest:
             if media_total is not None:
                 if med_off + n_med > len(media_total) or node.media_keys != media_total[med_off : med_off + n_med]:
                     continue
-            if not matcher.tools_equal(node.tools, tools):
+            tools_id = id(node.tools)
+            tools_ok = tools_cache.get(tools_id)
+            if tools_ok is None:
+                tools_ok = matcher.tools_equal(node.tools, tools)
+                tools_cache[tools_id] = tools_ok
+            if not tools_ok:
                 continue
             if not all(matcher.matches(stored, messages[msg_off + i]) for i, stored in enumerate(node.delta_messages)):
                 continue
@@ -361,8 +385,9 @@ class SessionForest:
         tools: Any,
         matcher: MessageMatcher,
         template_args: dict[str, Any] | None = None,
+        media_keys: tuple[str, ...] | None = None,
     ) -> bool:
-        """校验一条已知路径与目标 messages/tools 是否一致。"""
+        """校验一条已知路径与目标 messages/tools/media_keys 是否一致。"""
         if not path:
             return False
         full_msgs = [m for n in path for m in n.delta_messages]
@@ -372,6 +397,10 @@ class SessionForest:
             return False
         if template_args is not None and path[-1].template_args != template_args:
             return False
+        if media_keys is not None:
+            path_media = tuple(k for n in path for k in n.media_keys)
+            if path_media != tuple(media_keys):
+                return False
         return all(matcher.matches(stored, incoming) for stored, incoming in zip(full_msgs, messages))
 
     def get_turn_tokens(self, request_id: str) -> dict[str, Any]:

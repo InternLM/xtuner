@@ -16,6 +16,8 @@
   - test_template_rendered_defaults_true_and_keeps_false
   - test_match_prefix_plain_multimodal_and_int32_pack
   - test_match_prefix_mismatch_reason_classification
+  - test_match_prefix_multimodal_template_rendered_checks_ancestors_only
+  - test_append_node_interns_tools_and_match_prefix_caches_tools_equal
   - test_match_exact_messages_template_args_and_min_seq
   - test_get_turn_tokens_tail_and_unleased_rejection
 - TestExportPipeline（四阶段导出、保守回滚、账本与统一 ToolTurn）
@@ -28,6 +30,7 @@
   - test_account_ledger_conservation
   - test_tool_turns_and_mask_difference_between_new_and_legacy_exports
   - test_materialize_image_data_and_response_flag
+  - test_export_by_messages_legacy_parallel_tool_sort_and_multimodal_images
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ from xtuner.v1.rl.rollout.message_matcher import (
     StrictMessageMatcher,
     resolve_matcher,
 )
+from xtuner.v1.rl.rollout.multimodal import image_trace_metadata
 from xtuner.v1.rl.rollout.session_forest import (
     PrefixMatch,
     SessionForest,
@@ -625,6 +629,186 @@ class TestSessionForest:
         )
         assert ambiguous_match.parent_seq is None
         assert ambiguous_match.mismatch_reason == "ambiguous_sibling"
+
+    def test_match_prefix_multimodal_template_rendered_checks_ancestors_only(self):
+        # 行为：require_multimodal_eligible=True 时，仅祖先链存在 template_rendered=False 才关闭 routed；
+        # 挂载在父节点下的无关失败旁支/子节点 template_rendered=False 不得误伤主线 routed。
+        matcher = resolve_matcher("strict")
+        forest = SessionForest("mm-ancestors")
+        root = _append(
+            forest,
+            request_id="r0",
+            expert_ref="ref0",
+            multimodal_prefix_eligible=True,
+            template_rendered=True,
+            delta_messages=(
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+            ),
+        )
+        # 在 root 下挂载一条模板未渲染的失败旁支（children）
+        _append(
+            forest,
+            request_id="r-failed-side",
+            parent_seq=root,
+            expert_ref="ref-side",
+            multimodal_prefix_eligible=True,
+            template_rendered=False,
+            delta_messages=(
+                {"role": "user", "content": "side-u"},
+                {"role": "assistant", "content": "side-a"},
+            ),
+        )
+        # 匹配 root 时，仅看祖先链 [root]，不受旁支 children 影响，routed 保持 True。
+        root_match = forest.match_prefix(
+            messages=[
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "u1"},
+            ],
+            tools=None,
+            template_args={},
+            media_keys=(),
+            matcher=matcher,
+            require_multimodal_eligible=True,
+        )
+        assert root_match.parent_seq == root
+        assert root_match.routed is True
+
+        # 若祖先本身 template_rendered=False，即使子孙 template_rendered=True，多模态增量路由也必须关闭。
+        bad_forest = SessionForest("mm-bad-ancestor")
+        bad_root = _append(
+            bad_forest,
+            request_id="b0",
+            expert_ref="ref-b0",
+            multimodal_prefix_eligible=True,
+            template_rendered=False,
+            delta_messages=(
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+            ),
+        )
+        bad_child = _append(
+            bad_forest,
+            request_id="b1",
+            parent_seq=bad_root,
+            expert_ref="ref-b1",
+            multimodal_prefix_eligible=True,
+            template_rendered=True,
+            delta_messages=(
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ),
+        )
+        mm_match = bad_forest.match_prefix(
+            messages=[
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "u2"},
+            ],
+            tools=None,
+            template_args={},
+            media_keys=(),
+            matcher=matcher,
+            require_multimodal_eligible=True,
+        )
+        assert mm_match.parent_seq == bad_child
+        assert mm_match.routed is False
+
+        # 纯文本请求（require_multimodal_eligible=False）仍保留 routed=True。
+        text_match = bad_forest.match_prefix(
+            messages=[
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "u2"},
+            ],
+            tools=None,
+            template_args={},
+            media_keys=(),
+            matcher=matcher,
+            require_multimodal_eligible=False,
+        )
+        assert text_match.parent_seq == bad_child
+        assert text_match.routed is True
+
+    def test_append_node_interns_tools_and_match_prefix_caches_tools_equal(self):
+        # 行为：链上相同 tools 在 append_node 时复用父节点引用；25 轮深链 match_prefix 与
+        # match_exact_messages 仅调用自定义 MessageMatcher.tools_equal 1 次，不同 tools 仍正确判不等。
+        class CountingMatcher(StrictMessageMatcher):
+            def __init__(self) -> None:
+                self.tools_equal_calls = 0
+
+            def tools_equal(self, stored_tools, incoming_tools) -> bool:
+                self.tools_equal_calls += 1
+                return super().tools_equal(stored_tools, incoming_tools)
+
+        base_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"tool_{i}",
+                    "description": "schema payload",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                },
+            }
+            for i in range(8)
+        ]
+        forest = SessionForest("deep-tools")
+        parent_seq: int | None = None
+        full_messages: list[dict] = []
+        for turn in range(25):
+            delta = (
+                {"role": "user", "content": f"u{turn}"},
+                {"role": "assistant", "content": f"a{turn}"},
+            )
+            full_messages.extend(delta)
+            parent_seq = _append(
+                forest,
+                request_id=f"r{turn}",
+                parent_seq=parent_seq,
+                tools=copy.deepcopy(base_tools),
+                delta_messages=delta,
+            )
+
+        root_tools = forest.nodes[0].tools
+        assert all(node.tools is root_tools for node in forest.nodes.values())
+
+        matcher = CountingMatcher()
+        match = forest.match_prefix(
+            messages=[*full_messages, {"role": "user", "content": "next"}],
+            tools=copy.deepcopy(base_tools),
+            template_args={},
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert match.parent_seq == 24
+        assert matcher.tools_equal_calls == 1
+
+        matcher.tools_equal_calls = 0
+        exact = forest.match_exact_messages(
+            messages=full_messages,
+            tools=copy.deepcopy(base_tools),
+            matcher=matcher,
+        )
+        assert exact is not None and len(exact) == 25
+        assert matcher.tools_equal_calls == 1
+
+        matcher.tools_equal_calls = 0
+        other_tools = [*copy.deepcopy(base_tools), {"type": "function", "function": {"name": "extra"}}]
+        diff_match = forest.match_prefix(
+            messages=[*full_messages, {"role": "user", "content": "next"}],
+            tools=other_tools,
+            template_args={},
+            media_keys=(),
+            matcher=matcher,
+        )
+        assert diff_match.parent_seq is None
+        assert diff_match.mismatch_reason == "tools_diff"
+        assert matcher.tools_equal_calls >= 1
 
     def test_match_exact_messages_template_args_and_min_seq(self):
         # 行为：match_exact_messages 精确匹配终态路径，同内容兄弟取最小 seq，template_args=None 跳过模板参数检查。
@@ -1322,3 +1506,119 @@ class TestExportPipeline:
         child_trace = ExportPipeline.export_latest_chain(forest, session_id="s")
         assert child_trace["image_data"] == ["IMG0", "IMG1"]
         assert child_trace["image_data_in_response"] is True
+
+    def test_export_by_messages_legacy_parallel_tool_sort_and_multimodal_images(self):
+        # 行为：老 Loop 的 export_by_messages 与入库侧对称，支持原始 data:image/... 脱敏、
+        # 已脱敏 sha256:... 幂等匹配，以及重排并行工具结果（含工具结果携带图片）的兜底排序匹配。
+        matcher = resolve_matcher("strict")
+        img_u0 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+        img_t_a = "data:image/png;base64,AAAA"
+        img_t_b = "data:image/png;base64,BBBB"
+
+        raw_turn0 = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect"},
+                    {"type": "image_url", "image_url": {"url": img_u0}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "view", "arguments": '{"k": "a"}'}},
+                    {"id": "call_b", "type": "function", "function": {"name": "view", "arguments": '{"k": "b"}'}},
+                ],
+            },
+        ]
+        # 模拟 GLM 模板在 SessionServer._parse_trace_request 侧先 sort_tool_messages 再 image_trace_metadata 入库
+        sorted_tool_delta = [
+            {
+                "role": "tool",
+                "tool_call_id": "call_a",
+                "content": [{"type": "image_url", "image_url": {"url": img_t_a}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_b",
+                "content": [{"type": "image_url", "image_url": {"url": img_t_b}}],
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+        stored_turn0, keys_turn0 = image_trace_metadata(raw_turn0)
+        stored_turn1, keys_turn1 = image_trace_metadata(sorted_tool_delta)
+
+        forest = SessionForest("legacy-compat")
+        root = _append(
+            forest,
+            request_id="r0",
+            model_step=0,
+            prompt_delta_ids=(10, 11),
+            completion_ids=(20,),
+            media_keys=tuple(keys_turn0),
+            media_data=(img_u0,),
+            delta_messages=tuple(stored_turn0),
+        )
+        _append(
+            forest,
+            request_id="r1",
+            parent_seq=root,
+            model_step=1,
+            prompt_delta_ids=(12, 13),
+            completion_ids=(21,),
+            media_keys=tuple(keys_turn1),
+            media_data=(img_t_a, img_t_b),
+            delta_messages=tuple(stored_turn1),
+        )
+
+        # 老 Loop 传入未重排并行 tool 结果（call_b 在 call_a 前）且携带原始 data:image/... URL
+        client_raw_messages = [
+            *raw_turn0,
+            {
+                "role": "tool",
+                "tool_call_id": "call_b",
+                "content": [{"type": "image_url", "image_url": {"url": img_t_b}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_a",
+                "content": [{"type": "image_url", "image_url": {"url": img_t_a}}],
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+        exported = ExportPipeline.export_by_messages(
+            forest,
+            session_id="legacy-compat",
+            messages=client_raw_messages,
+            tools=None,
+            matcher=matcher,
+            expected_request_ids=["r0", "r1"],
+        )
+        assert exported["input_ids"] == [10, 11, 20, 12, 13, 21]
+        assert exported["image_data"] == [img_u0, img_t_a, img_t_b]
+        assert exported["image_data_in_response"] is True
+        assert exported["request_ids"] == ["r0", "r1"]
+
+        # 不传 expected_request_ids（走 match_exact_messages）也命中同一路径。
+        exported_no_ids = ExportPipeline.export_by_messages(
+            forest,
+            session_id="legacy-compat",
+            messages=client_raw_messages,
+            tools=None,
+            matcher=matcher,
+        )
+        assert exported_no_ids["input_ids"] == [10, 11, 20, 12, 13, 21]
+        assert exported_no_ids["image_data"] == [img_u0, img_t_a, img_t_b]
+
+        # 已脱敏（sha256:...）消息直接导出不会二次哈希。
+        exported_sanitized = ExportPipeline.export_by_messages(
+            forest,
+            session_id="legacy-compat",
+            messages=[*stored_turn0, *stored_turn1],
+            tools=None,
+            matcher=matcher,
+            expected_request_ids=["r0", "r1"],
+        )
+        assert exported_sanitized["input_ids"] == [10, 11, 20, 12, 13, 21]
+        assert exported_sanitized["image_data"] == [img_u0, img_t_a, img_t_b]

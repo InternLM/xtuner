@@ -424,3 +424,87 @@ class TestExportPartialTrainingTrace(unittest.TestCase):
             store.export_training_trace("s", "<user>hi<assistant>ok")
         with self.assertRaisesRegex(ValueError, "requires structured messages"):
             store.export_training_trace("s", messages=None)
+
+    def test_finalize_empty_session_blocks_late_writes_and_keeps_discarded_aborted(self):
+        # 行为:0 节点空会话 finalize_session 后落 FINALIZED 空壳，阻断迟到读写防复活为 ACTIVE；
+        # 已 discard 的会话再调用 finalize_session 保持 ABORTED 不被复活为 FINALIZED。
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        store.finalize_session("empty-s")
+        match = store.prepare_turn("empty-s", messages=[], tools=None, template_args={}, media_keys=())
+        self.assertIs(match.rejected_phase, SessionPhase.FINALIZED)
+        self.assertIsNone(store.commit_turn("empty-s", _turn(request_id="late-0")))
+
+        store.release_sessions(["aborted-s"], discard=True)
+        store.finalize_session("aborted-s")
+        aborted_match = store.prepare_turn("aborted-s", messages=[], tools=None, template_args={}, media_keys=())
+        self.assertIs(aborted_match.rejected_phase, SessionPhase.ABORTED)
+        self.assertIsNone(store.commit_turn("aborted-s", _turn(request_id="late-aborted")))
+
+    def test_prepare_turn_multimodal_template_rendered_ignores_unrelated_failed_child(self):
+        # 行为:RolloutTraceStore.prepare_turn 多模态 template_rendered 检查只沿匹配祖先链聚合，
+        # 不受挂在父节点下的无关失败子节点干扰。
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
+        root = store.commit_turn(
+            "mm-s",
+            TurnNode.build_unsequenced(
+                request_id="r0",
+                parent_seq=None,
+                model_step=0,
+                prompt_delta_ids=(1,),
+                completion_ids=(2,),
+                completion_logprobs=(-0.1,),
+                expert_ref="ref-0",
+                expert_layout=(1, 1, "<i4"),
+                routed_experts_shared=True,
+                delta_messages=({"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}),
+                tools=None,
+                template_args={},
+                media_keys=(),
+                media_data=(),
+                finish_reason="stop",
+                tool_call_count=0,
+                shared_stop_text="",
+                committed_at=1.0,
+                multimodal_prefix_eligible=True,
+                template_rendered=True,
+            ),
+        )
+        store.commit_turn(
+            "mm-s",
+            TurnNode.build_unsequenced(
+                request_id="r-bad-child",
+                parent_seq=root,
+                model_step=0,
+                prompt_delta_ids=(3,),
+                completion_ids=(4,),
+                completion_logprobs=(-0.2,),
+                expert_ref="ref-bad",
+                expert_layout=(1, 1, "<i4"),
+                routed_experts_shared=True,
+                delta_messages=({"role": "user", "content": "other"}, {"role": "assistant", "content": "bad"}),
+                tools=None,
+                template_args={},
+                media_keys=(),
+                media_data=(),
+                finish_reason="stop",
+                tool_call_count=0,
+                shared_stop_text="",
+                committed_at=2.0,
+                multimodal_prefix_eligible=True,
+                template_rendered=False,
+            ),
+        )
+        match = store.prepare_turn(
+            "mm-s",
+            messages=[
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "good-next"},
+            ],
+            tools=None,
+            template_args={},
+            media_keys=(),
+            require_multimodal_eligible=True,
+        )
+        self.assertEqual(match.parent_seq, root)
+        self.assertTrue(match.routed)
