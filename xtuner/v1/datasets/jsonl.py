@@ -628,7 +628,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
 
         return offsets
 
-    def cache_row_callable(self) -> Callable[[dict], CacheItem | BaseModel]:
+    def cache_row_callable(self) -> Callable[[dict], Any]:
         """Bind dataset context once, keeping metadata hooks on the original tokenizer."""
         assert self.tokenize_fn is not None
         return self.tokenize_fn
@@ -636,7 +636,7 @@ class JsonlDataset(torch.utils.data.Dataset[T | CacheItem]):
     @staticmethod
     def _tokenize_by_offset(
         data: bytes,
-        tokenize_fn: Callable[[dict], CacheItem | BaseModel],
+        tokenize_fn: Callable[[dict], Any],
         cache_extra_item: Callable = _empty_cache_extras,
     ) -> dict:
         item = json.loads(data.decode())
