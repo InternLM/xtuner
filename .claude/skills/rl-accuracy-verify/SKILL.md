@@ -1,13 +1,15 @@
 ---
 name: rl-accuracy-verify
-description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher MOPD), disaggregated PPO (Qwen3.5-35B-A3B), and colocated PPO (Qwen3-30B-A3B gsm8k) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/PPO accuracy checks, or do an RL e2e regression before merging.
+description: Verify that a new change to XTuner does not regress RL training accuracy, by running the GRPO (Qwen3-8B gsm8k), OPD (Qwen3-VL-2B multi-teacher rollout MOPD), disaggregated PPO (Qwen3.5-35B-A3B), colocated PPO (Qwen3-30B-A3B gsm8k), and disk-resident Train-Teacher MOPD (Qwen3.5-9B + 27B/35B-A3B, SP=4) end-to-end trainings and comparing their tracker metrics against fixed baselines. Use when the user asks to validate RL precision/accuracy of a modification, run GRPO/OPD/MOPD/PPO accuracy checks, or do an RL e2e regression before merging.
 ---
 
-# RL Accuracy Verification (GRPO + OPD + PPO)
+# RL Accuracy Verification (GRPO + OPD + PPO + Train-Teacher MOPD)
 
-Verify a code change keeps GRPO, OPD, and PPO (disaggregated / colocated) training accuracy aligned with baselines.
-GRPO/OPD need a single 8-GPU node and take ~40 min (GRPO) / up to a few hours (OPD, 50 steps);
-disaggregated PPO (4 train + 4 rollout) takes ~2 h (32 steps), and colocated PPO takes ~35 min (16 steps).
+Verify a code change keeps GRPO, OPD (rollout-teacher & disk-resident train-teacher MOPD), and PPO
+(disaggregated / colocated) training accuracy aligned with baselines.
+All runs need a single 8-GPU node: GRPO takes ~40 min (45 steps), rollout-teacher OPD takes ~15 min
+(25 steps) up to a few hours (50 steps), disaggregated PPO (4 train + 4 rollout) takes ~2 h (32 steps),
+colocated PPO takes ~35 min (16 steps), and disk-resident Train-Teacher MOPD (SP=4) takes ~55 min (32 steps).
 
 Before launching anything, present an experiment card (目标 / 判读标准 / 最小规模 / 前置条件)
 per the collaboration workflow and wait for confirmation.
@@ -26,6 +28,9 @@ per the collaboration workflow and wait for confirmation.
      teachers `${CI_SHARE_MODEL}/Qwen3-4B-Instruct-2507` and
      `${CI_SHARE_MODEL}/Qwen3-VL-4B-Instruct`,
      data `${CI_SHARE_DATA}/on_policy_distillation/gsm8k_geo3k_{train,eval}.json`
+   - Train-Teacher disk MOPD (SP=4): Student `${CI_SHARE_MODEL}/Qwen3.5-9B`,
+     teachers `${CI_SHARE_MODEL}/Qwen3.5-27B` and `${CI_SHARE_MODEL}/Qwen3.5-35B-A3B`,
+     data `${CI_SHARE_DATA}/on_policy_distillation/gsm8k_geo3k_train.json`
 
 ## 1. GRPO accuracy run
 
@@ -293,7 +298,98 @@ before comparing). Key golden values:
 | `response/critic/value_loss` | absolute, aggregate p80 | < 0.03 |
 | `time/step` | relative, aggregate p80 | < 30% (machine-dependent, reference only) |
 
-## 5. Interpreting results
+## 5. Train-Teacher disk-resident MOPD accuracy run (Qwen3.5-9B + 27B/35B-A3B, SP=4, 8 GPUs)
+
+Config: `autotest/config/rl_qwen35_9b_mopd_disk_sp4.py` (CI job `qwen3-5-rl-lmdeploy-mopd-disk-sp4` in
+`autotest/config.yaml`). Single 8-GPU node with colocated Student training (`Qwen3.5-9B` Dense BF16,
+`sp_size = 4`, `ep_size = 1`, `swap_optimizer = True`), LMDeploy rollout (`tp = 2`), and two
+heterogeneous `residency="disk"` training-engine Teachers (`Qwen3.5-27B` Dense `ep_size = 1` for
+`openai/gsm8k` + `Qwen3.5-35B-A3B` MoE `ep_size = 8` for `hiyouga/geometry3k`) with single-flight
+`train_teacher_prefetch = True`. Data is GSM8K + Geometry3K (`gsm8k_geo3k_train.json`),
+`total_train_steps = 32`, `train_batch_size = 16`, `prompt_repeat_k = 2`, `top_k = 8`,
+`pack_max_length = 4096` (~55 min on 8xH200). Exercises disk-teacher rebuild across steps (`DeviceMesh`
+caching / PG reuse), SP=4 across dense + MoE hybrid linear-attention models, multimodal `mm_info`
+ref sharing (`prompt_repeat_k = 2`), and Top-K reverse-KL distillation.
+
+```bash
+export WORK_DIR=<work dir for this run>
+export MODEL_PATH=${CI_SHARE_MODEL}/Qwen3.5-9B
+export TEACHER_27B_MODEL_PATH=${CI_SHARE_MODEL}/Qwen3.5-27B
+export TEACHER_35B_MODEL_PATH=${CI_SHARE_MODEL}/Qwen3.5-35B-A3B
+export DATA_PATH=${CI_SHARE_DATA}/on_policy_distillation/gsm8k_geo3k_train.json
+export EVAL_DATA_PATH=""
+export XTUNER_USE_LMDEPLOY=1 XTUNER_USE_FA3=1
+export LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1
+export NCCL_CUMEM_ENABLE=0 GRPC_ENABLE_HTTP_PROXY=0 NVSHMEM_INFO=0
+export TRAIN_SP_SIZE=4 TOTAL_TRAIN_STEPS=32 TEACHER_PREFETCH=1 SWAP_OPTIMIZER=1
+
+# Do not enable set -o pipefail around run_rl.sh (Ray readiness retry loop handles non-zero exits)
+bash examples/v1/scripts/run_rl.sh \
+    autotest/config/rl_qwen35_9b_mopd_disk_sp4.py \
+    lmdeploy \
+    "${MODEL_PATH}" \
+    "${DATA_PATH}" \
+    "${EVAL_DATA_PATH}"
+```
+
+Tracker: `$WORK_DIR/<timestamp>/logs/exp_tracking/tracker.jsonl` (`exp_tracker="jsonl"`).
+
+**Baseline** (32-step run 2026-12-25 on `upstream/main` commit `17fcdf7e`, 8xH200, LMDeploy 0.18.0,
+`main_17fcdf7e_verify_qwen35_mopd_sp4_32s_jsonl_20261225_053550`; copy its `tracker.jsonl` into the e2e
+baseline store as `qwen3-5-rl-lmdeploy-mopd-disk-sp4/tracker.jsonl` before comparing). Key golden values:
+
+| metric | value |
+|---|---|
+| `distillation/reduced_topk_opd_kl` step 1 / mean / step 32 | 0.0698 / 0.0649 / 0.0714 |
+| `distillation/reduced_topk_opd_overlap_fraction` step 1 / mean / step 32 | 0.7384 / 0.7475 / 0.7541 |
+| `distillation/reduced_topk_opd_student_selected_mass` (mean / min) | 0.9949 / 0.9921 |
+| `distillation/reduced_topk_opd_teacher_selected_mass` (mean / min) | 0.9966 / 0.9946 |
+| `mismatch/mismatch_k3_kl` (mean / max) | 0.00030 / 0.00038 |
+| `response/rewards/mean` (mean over steps) | 0.3587 |
+| `response/response_len/mean` (mean over steps) | 1644.0 |
+| `train_metrics/worker_0/step_avg_max_memory` (steps 2–32) | 19.12 GB (drift < 0.02 GB) |
+| `time/step` (median, steps 2–32) | ~98.6 s |
+
+**Thresholds** (calibrated from 2 same-config `main` runs on the same 8xH200 node x safety margin):
+
+| metric | method | threshold | measured run-to-run dev |
+|---|---|---|---|
+| `distillation/reduced_topk_opd_kl` | absolute, aggregate p80 | < 0.01 | 0.0026 (max 0.0047) |
+| `distillation/reduced_topk_opd_overlap_fraction` | absolute, aggregate p80 | < 0.02 | 0.0035 (max 0.0069) |
+| `distillation/reduced_topk_opd_student_selected_mass` | absolute, stepwise | < 0.01 | 0.0017 |
+| `distillation/reduced_topk_opd_teacher_selected_mass` | absolute, stepwise | < 0.01 | 0.0015 |
+| `mismatch/mismatch_k3_kl` | absolute, stepwise | < 0.001 | 0.00003 |
+| `response/rewards/mean` | absolute (default p80) | < 0.15 | 0.0869 (BS=16 variance) |
+| `response/response_len/mean` | relative (default p80) | < 15% | 4.2% |
+| `time/step` | relative, aggregate p80 | < 30% (reference only) | 5.9% |
+
+**Compare** using the standard `check_rl_result` checker with the `assert_info` from
+`autotest/config.yaml` (`qwen3-5-rl-lmdeploy-mopd-disk-sp4`):
+
+```python
+import sys, yaml
+sys.path.insert(0, "autotest")
+from utils.check_metric import check_rl_result
+
+cfg = yaml.safe_load(open("autotest/config.yaml"))
+assert_info = cfg["case"]["qwen3-5-rl-lmdeploy-mopd-disk-sp4"][0]["assert_info"]
+ok, msg = check_rl_result("qwen3-5-rl-lmdeploy-mopd-disk-sp4", BASE_TRACKER, CUR_TRACKER, assert_info)
+```
+
+Notes:
+- Keep `LMDEPLOY_FP32_MAMBA_SSM_DTYPE=1` set for Qwen3.5 GatedDeltaNet / SSM parity; omitting it
+  inflates `mismatch/mismatch_k3_kl`.
+- In `loss_mode="reverse"`, `distillation/reduced_topk_opd_loss` == `distillation/reduced_topk_opd_kl`
+  (numerically identical) — check `reduced_topk_opd_kl` only.
+- Also inspect `logs/rank_0.log` after the run for hard residency invariants: zero `Could not resolve
+  the process group` errors on Step 2+ disk Teacher rebuilds, zero `invalid_train_groups/samples`,
+  residual GPU `allocated < 0.2 GB` after each disk Teacher release, and flat Student GPU peak
+  (`step_avg_max_memory` Step 2→32 drift `< 0.5 GB`) and Driver RSS (`~1.45–1.50 GiB`).
+- Optional feature toggles on the same config (for targeted PR verification beyond the default
+  baseline): `SKIP_UNUSED_OLD_LOGPROBS=1` (pure Top-K zero-forward Stage 1 fast path, when supported
+  by the branch) and `ENABLE_MOE_FP8=1` (MoE-only tilewise FP8 on the 35B-A3B Teacher).
+
+## 6. Interpreting results
 
 - A metric drifting past threshold at **step 1 / first eval** points to initialization or config
   differences (weight mapping, seed, data order), not the training loop.
@@ -302,15 +398,19 @@ before comparing). Key golden values:
   rollout backend) — check that first for GRPO failures.
 - OPD `distill_kl` breach with healthy rewards points at the teacher path (teacher endpoints, sampled
   tokens, distillation loss); rewards-only drift points at rollout/judger, not distillation.
+- For disk-resident Train-Teacher MOPD: a Step 2 crash with `Could not resolve the process group`
+  means disk Teacher release destroyed cached `DeviceMesh` process groups; a `selected_mass` drop
+  points at Teacher `PackSpec` / `position_layout` / `CompactTeacherTargets` masking bugs; monotonic
+  GPU peak or Driver RSS growth from Step 2+ indicates a leaked model reference outside `with_model()`.
 
-## 5. Report
+## 7. Report
 
 Report per run: PASS/FAIL -> metric table (baseline vs current vs error vs threshold) -> tracker and log
 paths -> commit under test -> suggested next step. Every number must point to a concrete tracker file;
 mark inference vs measurement explicitly. If anything failed or looks abnormal, report immediately
 rather than waiting to be asked.
 
-## 6. Cleanup
+## 8. Cleanup
 
 `ray stop --force`
 if a run died mid-flight, and keep the copied trackers/logs under the project directory for the record.
