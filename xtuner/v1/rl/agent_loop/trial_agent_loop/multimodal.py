@@ -9,9 +9,10 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import numpy as np
+import ray
 import torch
 from PIL.ImageOps import exif_transpose
 
@@ -19,26 +20,28 @@ from xtuner.v1.data_proto.rl_data import MultimodalInfo, RolloutState
 from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import load_image_data_uri
 from xtuner.v1.datasets.mllm_tokenize_fn.qwenvl_rope2d import get_rope_index_3
 from xtuner.v1.rl.rollout.multimodal import image_token_spans
-from xtuner.v1.rl.utils.ray_utils import put_to_ray
+from xtuner.v1.rl.utils.ray_utils import convert_media_payload, put_to_ray
 
 
 _IMAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024
 _IMAGE_CACHE_MAX_ENTRIES = 128
 
 _ImageResult = tuple[np.ndarray, np.ndarray]
-_CacheKey = tuple[int, bytes]
+_ImageRefResult = tuple[ray.ObjectRef, np.ndarray, int]
+_CacheValue = TypeVar("_CacheValue", _ImageResult, _ImageRefResult)
+_CacheKey = tuple[Any, ...]
 
 
-class _InFlight:
+class _InFlight(Generic[_CacheValue]):
     __slots__ = ("event", "result", "error")
 
     def __init__(self) -> None:
         self.event = threading.Event()
-        self.result: _ImageResult | None = None
+        self.result: _CacheValue | None = None
         self.error: BaseException | None = None
 
 
-class _SingleImageCache:
+class _SingleImageCache(Generic[_CacheValue]):
     """Thread-safe, byte-budgeted LRU cache with per-key single-flight."""
 
     def __init__(
@@ -47,9 +50,9 @@ class _SingleImageCache:
         self.max_bytes = max_bytes
         self.max_entries = max_entries
         self._lock = threading.Lock()
-        self._entries: OrderedDict[_CacheKey, tuple[_ImageResult, int]] = OrderedDict()
+        self._entries: OrderedDict[_CacheKey, tuple[_CacheValue, int]] = OrderedDict()
         self._current_bytes = 0
-        self._inflight: dict[_CacheKey, _InFlight] = {}
+        self._inflight: dict[_CacheKey, _InFlight[_CacheValue]] = {}
         self._finalizers: dict[int, weakref.finalize] = {}
         self._dead_procs: deque[int] = deque()
 
@@ -61,13 +64,20 @@ class _SingleImageCache:
                 _, evicted_bytes = self._entries.pop(key)
                 self._current_bytes -= evicted_bytes
 
-    def get_or_compute(self, image_processor: Any, uri: str, compute: Callable[[], _ImageResult]) -> _ImageResult:
+    def get_or_compute(
+        self,
+        image_processor: Any,
+        uri: str,
+        compute: Callable[[], _CacheValue],
+        *,
+        scope: tuple[Any, ...] = (),
+    ) -> _CacheValue:
         try:
             weakref.ref(image_processor)
         except TypeError:
             return compute()
         proc_id = id(image_processor)
-        key: _CacheKey = (proc_id, hashlib.blake2b(uri.encode("utf-8"), digest_size=16).digest())
+        key: _CacheKey = (proc_id, *scope, hashlib.blake2b(uri.encode("utf-8"), digest_size=16).digest())
         with self._lock:
             self._drain_dead_locked()
             cached = self._entries.get(key)
@@ -91,6 +101,8 @@ class _SingleImageCache:
 
         try:
             result = compute()
+            payload_bytes = result[2] if len(result) == 3 else result[0].nbytes
+            nbytes = int(payload_bytes + result[1].nbytes)
         except BaseException as exc:
             flight.error = exc
             with self._lock:
@@ -99,7 +111,6 @@ class _SingleImageCache:
             flight.event.set()
             raise
 
-        nbytes = int(result[0].nbytes + result[1].nbytes)
         flight.result = result
         with self._lock:
             self._drain_dead_locked()
@@ -110,7 +121,7 @@ class _SingleImageCache:
         return result
 
     def _put_locked(
-        self, image_processor: Any, proc_id: int, key: _CacheKey, result: _ImageResult, nbytes: int
+        self, image_processor: Any, proc_id: int, key: _CacheKey, result: _CacheValue, nbytes: int
     ) -> None:
         old = self._entries.pop(key, None)
         if old is not None:
@@ -133,19 +144,44 @@ class _SingleImageCache:
             self._dead_procs.clear()
 
 
-_IMAGE_CACHE = _SingleImageCache()
+_IMAGE_CACHE: _SingleImageCache[_ImageResult] = _SingleImageCache()
+_OBJECT_REF_CACHE: _SingleImageCache[_ImageRefResult] = _SingleImageCache()
+
+
+def _process_single_image_uncached(image_processor: Any, uri: str) -> _ImageResult:
+    with closing(load_image_data_uri(uri)) as source, closing(exif_transpose(source)) as image:
+        media = image_processor(images=[image], return_tensors="pt")
+    return media["pixel_values"].detach().cpu().numpy(), media["image_grid_thw"].detach().cpu().numpy()
 
 
 def _process_single_image_cached(image_processor: Any, uri: str) -> _ImageResult:
-    def _compute() -> _ImageResult:
-        with closing(load_image_data_uri(uri)) as source, closing(exif_transpose(source)) as image:
-            media = image_processor(images=[image], return_tensors="pt")
-        return media["pixel_values"].detach().cpu().numpy(), media["image_grid_thw"].detach().cpu().numpy()
-
-    return _IMAGE_CACHE.get_or_compute(image_processor, uri, _compute)
+    return _IMAGE_CACHE.get_or_compute(
+        image_processor, uri, lambda: _process_single_image_uncached(image_processor, uri)
+    )
 
 
-_process_single_image_cached.cache_clear = _IMAGE_CACHE.clear  # type: ignore[attr-defined]
+def _clear_image_caches() -> None:
+    _IMAGE_CACHE.clear()
+    _OBJECT_REF_CACHE.clear()
+
+
+_process_single_image_cached.cache_clear = _clear_image_caches  # type: ignore[attr-defined]
+
+
+def _ray_session_key() -> tuple[str, str]:
+    ctx = ray.get_runtime_context()
+    return ctx.get_session_name(), ctx.get_job_id()
+
+
+def _single_image_ray_ref_cached(
+    image_processor: Any, uri: str, *, session_key: tuple[str, str], media_dtype: torch.dtype | None
+) -> _ImageRefResult:
+    def _compute() -> _ImageRefResult:
+        pixel_values, grid = _process_single_image_uncached(image_processor, uri)
+        payload = convert_media_payload(pixel_values, media_dtype)
+        return ray.put(payload), grid, int(payload.nbytes)
+
+    return _OBJECT_REF_CACHE.get_or_compute(image_processor, uri, _compute, scope=(session_key, media_dtype))
 
 
 def _process_images_cached(image_processor: Any, images: list[str]) -> _ImageResult:
@@ -159,17 +195,34 @@ def _process_images_cached(image_processor: Any, images: list[str]) -> _ImageRes
 
 
 def image_training_info(
-    processor: Any, images: list[str], input_ids: list[int]
+    processor: Any,
+    images: list[str],
+    input_ids: list[int],
+    *,
+    session_key: tuple[str, str] | None = None,
+    media_dtype: torch.dtype | None = torch.bfloat16,
 ) -> tuple[MultimodalInfo, np.ndarray | None]:
     """Build image inputs and optional MRoPE positions without retokenizing
     generated text.
 
     Requires an HF processor exposing ``image_token_id`` and ``image_processor`` (with ``merge_size``), and
-    ``video_token_id`` whenever ``vision_start_token_id`` is set.
+    ``video_token_id`` whenever ``vision_start_token_id`` is set. When ``session_key`` is provided, images are cached
+    individually as Ray ``ObjectRef`` values in ``media_dtype`` instead of concatenated NumPy arrays.
     """
     if processor is None:
         raise ValueError("Image training traces require a multimodal HF processor")
-    pixel_values, grid = _process_images_cached(processor.image_processor, images)
+    pixel_values: np.ndarray | list[ray.ObjectRef]
+    if session_key is None:
+        pixel_values, grid = _process_images_cached(processor.image_processor, images)
+    else:
+        entries = [
+            _single_image_ray_ref_cached(
+                processor.image_processor, uri, session_key=session_key, media_dtype=media_dtype
+            )
+            for uri in images
+        ]
+        pixel_values = [ref for ref, _, _ in entries]
+        grid = np.concatenate([g for _, g, _ in entries], axis=0)
     patches = grid.prod(axis=-1)
     merge = processor.image_processor.merge_size**2
     expected = int((patches // merge).sum())
@@ -221,6 +274,7 @@ def attach_trace_multimodal_inputs(
     """Clear source prompt media metadata and rebuild training media inputs
     from a settled trace."""
     part.mm_info = None
+    part.mm_info_shared = False
     part.position_ids = None
     part.extra_fields.pop("image_data", None)
     part.extra_fields.pop("image_processor_kwargs", None)
@@ -233,6 +287,11 @@ def attach_trace_multimodal_inputs(
     part.extra_fields["train_prompt_ids"] = list(item["prompt_ids"])
     # 轨迹标记了后缀图片区间，按 TrainBatch 移位后的输入重建图片与位置。
     image_input_ids = item["input_ids"][:-1] if item.get("image_data_in_response") else item["prompt_ids"]
-    part.mm_info, part.position_ids = image_training_info(processor, images, image_input_ids)
+    session_key = _ray_session_key() if ray.is_initialized() else None
+    part.mm_info, part.position_ids = image_training_info(
+        processor, images, image_input_ids, session_key=session_key, media_dtype=media_dtype
+    )
+    part.mm_info_shared = session_key is not None
     part.extra_fields["image_token_id"] = processor.image_token_id
-    put_to_ray(part, media_dtype=media_dtype)
+    if session_key is None:
+        put_to_ray(part, media_dtype=media_dtype)

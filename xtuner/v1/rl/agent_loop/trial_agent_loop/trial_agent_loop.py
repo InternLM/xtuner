@@ -761,6 +761,7 @@ def materialize_training_segments(
         for index, item in enumerate(exported):
             part = source.model_copy(deep=False)
             part.mm_info = None
+            part.mm_info_shared = False
             part.position_ids = None
             part.routed_experts = None
             part.routed_experts_shared = False
