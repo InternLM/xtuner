@@ -1440,32 +1440,39 @@ class BaseRLTrainer:
 
     def _save_trajectories(self, data_groups: list[list[RolloutState]], save_path: Path) -> None:
         rewards = []
+        session_rewards: list[float] = []
         response_len_list = []
         valid_groups = []
 
         for group in data_groups:
             valid_groups.append(group)
+            rewards_by_session: dict[Any, float] = {}
             for data in group:
                 reward = data.reward.get("score") if data.reward is not None else None
                 if reward is not None:
                     rewards.append(reward)
+                    session_key = data.session_id if data.session_id is not None else data.rollout_id
+                    rewards_by_session.setdefault(session_key, float(reward))
                 response_ids = self._get_trajectory_response_ids(data)
                 response_len_list.append(len(response_ids))
+            session_rewards.extend(rewards_by_session.values())
 
         rewards_tensor = torch.tensor(rewards).float() if rewards else torch.tensor([0.0]).float()
+        session_rewards_tensor = torch.tensor(session_rewards or [0.0]).float()
         response_lens = torch.tensor(response_len_list).float() if response_len_list else torch.tensor([0.0]).float()
 
         with open(save_path, "w", encoding="utf-8") as f:
             summary = {
                 "reward_mean": rewards_tensor.mean().item(),
-                "reward_std": rewards_tensor.std().item(),
+                "reward_std": rewards_tensor.std(unbiased=False).item(),
                 "reward_max": rewards_tensor.max().item(),
                 "reward_min": rewards_tensor.min().item(),
+                "session_reward_mean": session_rewards_tensor.mean().item(),
                 "response_len_mean": response_lens.mean().item(),
-                "response_len_std": response_lens.std().item(),
+                "response_len_std": response_lens.std(unbiased=False).item(),
                 "response_len_max": response_lens.max().item(),
                 "response_len_min": response_lens.min().item(),
-                "total_len": len(rewards),
+                "total_len": len(response_len_list),
             }
             json.dump(summary, f, ensure_ascii=False, separators=(",", ":"))
             f.write("\n")
@@ -1503,6 +1510,7 @@ class BaseRLTrainer:
                             "name": data.extra_fields.get("agent_name"),
                             "selected": data.extra_fields.get("agent_selected"),
                             "status": data.extra_fields.get("agent_status", None),
+                            "terminal": data.extra_fields.get("agent_terminal", None),
                             "judgers": data.extra_fields.get("agent_judgers", None),
                             "finish_info": data.extra_fields.get("agent_finish_info", None),
                             "tool_calls": data.extra_fields.get("agent_tool_calls", None),
@@ -1581,6 +1589,7 @@ class BaseRLTrainer:
                             "name": data.extra_fields.get("agent_name"),
                             "selected": data.extra_fields.get("agent_selected"),
                             "status": data.extra_fields.get("agent_status", None),
+                            "terminal": data.extra_fields.get("agent_terminal", None),
                             "judgers": data.extra_fields.get("agent_judgers", None),
                             "finish_info": data.extra_fields.get("agent_finish_info", None),
                             "tool_calls": data.extra_fields.get("agent_tool_calls", None),

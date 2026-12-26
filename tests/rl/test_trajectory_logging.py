@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -397,6 +398,51 @@ class TestTrajectoryLogging(unittest.TestCase):
         self.assertIsNone(row["agent"]["segment_index"])
         self.assertIsNone(row["agent"]["segment_count"])
         self.assertIsNone(row["agent"]["artifacts"])
+        self.assertIsNone(row["agent"]["terminal"])
+
+    def test_train_summary_session_reward_total_len_and_agent_terminal(self):
+        def _state(rollout_id: int, session_id: int | None, score: float | None, terminal: str | None) -> RolloutState:
+            return RolloutState(
+                group_id=1,
+                rollout_id=rollout_id,
+                session_id=session_id,
+                message=[{"role": "user", "content": "task"}],
+                num_tokens=1,
+                response="resp",
+                response_ids=[10, 11],
+                reward={"score": score} if score is not None else None,
+                status=Status.COMPLETED,
+                extra_fields={"agent_terminal": terminal} if terminal is not None else {},
+            )
+
+        data_groups = [
+            [_state(1, 1001, 1.0, "Complete"), _state(1, 1001, 1.0, "Complete"), _state(2, 1002, 0.0, "MaxTurns")],
+            [_state(3, None, None, None)],
+        ]
+        train_path = self.output_dir / "train_rollout_mixed.jsonl"
+        self.trainer._save_trajectories(data_groups, train_path)
+
+        summary, *rows = self._load_jsonl(train_path)
+        self.assertEqual(summary["total_len"], 4)
+        self.assertAlmostEqual(summary["reward_mean"], 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(summary["reward_std"], math.sqrt(2.0 / 9.0), places=6)
+        self.assertAlmostEqual(summary["session_reward_mean"], 0.5, places=6)
+        self.assertEqual([row["agent"]["terminal"] for row in rows], ["Complete", "Complete", "MaxTurns", None])
+
+        opd_path = self.output_dir / "train_rollout_opd.jsonl"
+        self.trainer._save_trajectories([[_state(4, None, None, None)]], opd_path)
+        opd_raw = opd_path.read_text(encoding="utf-8").splitlines()[0]
+        self.assertNotIn("NaN", opd_raw)
+        opd_summary = json.loads(opd_raw)
+        self.assertEqual(opd_summary["total_len"], 1)
+        self.assertEqual(opd_summary["reward_std"], 0.0)
+        self.assertEqual(opd_summary["response_len_std"], 0.0)
+        self.assertEqual(opd_summary["session_reward_mean"], 0.0)
+
+        eval_path = self.output_dir / "eval_rollout_terminal.jsonl"
+        self.trainer._save_eval_trajectories([[_state(5, 2001, 1.0, "Complete")]], eval_path)
+        _, eval_row = self._load_jsonl(eval_path)
+        self.assertEqual(eval_row["agent"]["terminal"], "Complete")
 
     def test_invalid_train_group_is_filtered_before_saving(self):
         # 行为：非法组在进入轨迹保存前由 _prepare_train_batch 过滤——
