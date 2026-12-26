@@ -89,6 +89,7 @@ class RolloutImportanceSampling(BaseModel):
         num_tokens: torch.Tensor,
         response_mask: torch.Tensor,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor, dict[str, Any], dict[str, Any]]:
+        self.record_ratio(old_log_prob=old_log_prob, rollout_log_prob=rollout_log_prob, response_mask=response_mask)
         mismatch_metrics = compute_mismatch_metrics(
             old_log_prob=old_log_prob, rollout_log_prob=rollout_log_prob, response_mask=response_mask
         )
@@ -111,6 +112,26 @@ class RolloutImportanceSampling(BaseModel):
             rollout_is_veto_threshold=self.rollout_is_veto_threshold,
         )
         return rollout_is_weights, modified_response_mask, mismatch_metrics_scalar, metrics_scalar
+
+    def record_ratio(
+        self,
+        old_log_prob: torch.Tensor,
+        rollout_log_prob: torch.Tensor,
+        response_mask: torch.Tensor,
+    ) -> None:
+        """Record the training/sampler log-probability ratio of the valid
+        tokens.
+
+        ``compute_rollout_importance_weights_and_metrics`` calls it once per pack, and a loss that measures the ratio
+        itself when ``skip_unused_old_logprobs`` leaves ``old_logprobs`` unset calls it for its chunks and
+        sequence-parallel shards. Implementations accumulate and return nothing; the base class records nothing.
+
+        Args:
+            old_log_prob (torch.Tensor): Log probability of the sampled token under the training policy, ``[1, T]``.
+            rollout_log_prob (torch.Tensor): Log probability of the sampled token under the sampler, ``[1, T]``.
+            response_mask (torch.Tensor): Mask of the tokens to record, ``[1, T]``.
+        """
+        del old_log_prob, rollout_log_prob, response_mask
 
 
 def compute_rollout_importance_weights(
