@@ -342,14 +342,15 @@ def judge_symbolic(
     tolerance = None
     if error:
         try:
-            tolerance = abs(float(error))
-        except ValueError:
+            tolerance = abs(Fraction(error))
+        except (ValueError, ZeroDivisionError):
             tolerance = None
 
     if tolerance is not None:
         gold_frac, got_frac = _to_fraction(ground_truth), _to_fraction(raw)
         if gold_frac is not None and got_frac is not None:
-            return JudgeResult(abs(float(gold_frac) - float(got_frac)) <= tolerance, STATUS_OK, raw, "tolerance")
+            # Stay in Fraction: a long integer does not fit in a float and would raise OverflowError.
+            return JudgeResult(abs(gold_frac - got_frac) <= tolerance, STATUS_OK, raw, "tolerance")
 
     if is_multiple_answer:
         gold_parts, got_parts = _split_multi_answer(ground_truth), _split_multi_answer(raw)
