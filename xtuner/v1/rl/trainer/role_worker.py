@@ -323,6 +323,8 @@ class RoleWorker(ABC):
         DEVICE_MODULE.reset_peak_memory_stats()
         with self._maybe_profiling(global_train_step):
             train_step_info = self.engine.train_step(data_batches=items)
+        # Role metrics may read the gradients; the optimizer step below clears them.
+        extra_step_metrics = self._extra_step_metrics()
         grad_norm = self.engine.clip_grad_norm()
         applied = self.engine.step_optimizer(grad_norm)
         if applied and self.lr_scheduler is not None:
@@ -342,7 +344,7 @@ class RoleWorker(ABC):
         }
         if self.loss_cfg is not None:
             extra_info_dict = self.loss_cfg.finalize_metrics(extra_info_dict, DEVICE)
-        extra_info_dict.update(self._extra_step_metrics())
+        extra_info_dict.update(extra_step_metrics)
         mem_stats = cast(dict[str, float], get_device_memory_stats(peak=True, unit="GB"))
         max_memory = mem_stats.get("torch_max_allocated", 0.0)
         reserved_memory = mem_stats.get("torch_max_reserved", 0.0)
