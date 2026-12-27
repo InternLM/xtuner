@@ -506,7 +506,8 @@ class TrainingWorker(SingleAcceleratorWorker):
         save_dtype: torch.dtype = torch.bfloat16,
         bucket_size: int | None = None,
     ) -> Iterator[tuple[list[str], Iterator[tuple[str, torch.Tensor]]]]:
-        """Stream ``role``'s model in Hugging Face layout inside this process, writing nothing.
+        """Stream ``role``'s model in Hugging Face layout inside this process,
+        writing nothing.
 
         For in-process consumers such as a subclass's RPC. Like :meth:`save_hf`, the role's
         model is resident without any optimizer on the device while the context is open, and the

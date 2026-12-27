@@ -1124,8 +1124,8 @@ class BaseModel(nn.Module):
             self._save_hf(hf_dir=hf_dir, save_dtype=save_dtype, safetensors_prefix=safetensors_prefix)
 
     def hf_keys(self) -> list[str]:
-        """Every HF key of the model, once each, in the order :meth:`iter_hf_tensors` yields
-        them in bfloat16.
+        """Every HF key of the model, once each, in the order
+        :meth:`iter_hf_tensors` yields them in bfloat16.
 
         Refreshes the load specs from the current runtime layout, as :meth:`save_hf` does. Float8
         output adds scale tensors that are not listed here.
@@ -1144,7 +1144,8 @@ class BaseModel(nn.Module):
         device: torch.device | str = DEVICE,
         bucket_size: int | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Yield every HF tensor of the model as ``(hf_key, tensor)``, writing nothing.
+        """Yield every HF tensor of the model as ``(hf_key, tensor)``, writing
+        nothing.
 
         The tensors are reconstructed bucket by bucket exactly as :meth:`save_hf` reconstructs
         them, except that every rank receives every tensor: there is no save-rank split. Each

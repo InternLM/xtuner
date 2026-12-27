@@ -212,8 +212,8 @@ class BaseComposeModel(BaseModel):
 
     @override
     def hf_keys(self) -> list[str]:
-        """Every HF key of the submodules, in :meth:`iter_hf_tensors` order (see
-        :meth:`BaseModel.hf_keys`)."""
+        """Every HF key of the submodules, in :meth:`iter_hf_tensors` order
+        (see :meth:`BaseModel.hf_keys`)."""
         return [key for module in self._hf_modules() for key in module.hf_keys()]
 
     @override
@@ -223,8 +223,8 @@ class BaseComposeModel(BaseModel):
         device: torch.device | str = DEVICE,
         bucket_size: int | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """The submodules' HF tensors in the order :meth:`save_hf` writes them (see
-        :meth:`BaseModel.iter_hf_tensors`)."""
+        """The submodules' HF tensors in the order :meth:`save_hf` writes them
+        (see :meth:`BaseModel.iter_hf_tensors`)."""
         for module in self._hf_modules():
             yield from module.iter_hf_tensors(dtype=dtype, device=device, bucket_size=bucket_size)
 
