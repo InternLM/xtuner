@@ -332,7 +332,8 @@ class OffloadManager(metaclass=SingletonMeta):
         dtype: torch.dtype,
         group: str | None = None,
     ) -> torch.Tensor:
-        """Return a cached pinned view for ``key``, packing compatible groups into slabs.
+        """Return a cached pinned view for ``key``, packing compatible groups
+        into slabs.
 
         Args:
             key (str): Full offload key ("{group}_{block}_{tensor_idx}").
