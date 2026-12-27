@@ -253,7 +253,8 @@ class MTPBlock(nn.Module):
         # Per-microbatch outputs accumulated across MTP depths; final outer/inner layout is
         # outputs_per_mb[mb_idx][depth_idx] to match the single-microbatch API shape.
         outputs_per_mb: list[list[MTPDepthOutput]] = [[] for _ in range(n)]
-        current_hidden_states_list = list(hidden_states_list)
+        detach = self.mtp_config.detach_mtp_inputs
+        current_hidden_states_list = [h.detach() for h in hidden_states_list] if detach else list(hidden_states_list)
         current_seq_ctx_list = list(seq_ctx_list)
         raw_inputs_embeds_list = [self._gather_future_embeddings(ctx) for ctx in seq_ctx_list]
         previous_layer_results: MTPInternalOutput | None = None
@@ -267,7 +268,7 @@ class MTPBlock(nn.Module):
                 for ctx, raw in zip(current_seq_ctx_list, raw_inputs_embeds_list)
             ]
             current_seq_ctx_list = [ctx for ctx, _ in future_inputs]
-            future_embeddings_list = [embeds for _, embeds in future_inputs]
+            future_embeddings_list = [embeds.detach() if detach else embeds for _, embeds in future_inputs]
 
             layer_results = cast(
                 MoEDecoderLayerMicroBatchOutput,
