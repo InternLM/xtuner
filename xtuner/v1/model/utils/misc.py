@@ -79,10 +79,14 @@ class ModelForwardExtraLogInfo(dict):
             if tensor.dim() == 0:
                 tensor = tensor.unsqueeze(0)
             tensor = tensor.unsqueeze(0)
-            if key in self:
+            if key not in self:
+                self[key] = tensor
+            elif self[key].shape[1:] == tensor.shape[1:]:
                 self[key] = torch.cat([self[key], tensor], dim=0)
             else:
-                self[key] = tensor
+                # Chunked losses give one row per chunk, so micro batches of different lengths give
+                # different chunk counts. get() reduces over every element, so the rows may be flattened.
+                self[key] = torch.cat([self[key].reshape(-1), tensor.reshape(-1)]).unsqueeze(0)
 
     @staticmethod
     def _reduce_tensor(value: torch.Tensor, op: str) -> torch.Tensor:

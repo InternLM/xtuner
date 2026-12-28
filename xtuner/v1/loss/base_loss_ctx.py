@@ -73,6 +73,33 @@ class BaseLossKwargs(BaseModel):
             chunks.append(type(self)(**chunk_dict))
         return chunks
 
+    def select_tokens(self, indices: torch.Tensor | slice) -> "BaseLossKwargs":
+        """Keep only the given positions along the sequence dimension
+        (``dim=1``).
+
+        Every tensor field with ``dim() > 0`` is sliced or indexed along ``dim=1`` so per-token
+        labels, weights, and teacher targets stay aligned with a compacted ``hidden_states``
+        tensor; scalar or non-tensor fields (such as a global token denominator) are preserved
+        unchanged.
+
+        Args:
+            indices (torch.Tensor | slice): 1-D long tensor of positions or ``slice`` along
+                ``dim=1`` to keep.
+
+        Returns:
+            BaseLossKwargs: A new kwargs instance holding the selected positions.
+        """
+        selected: dict[str, Any] = {}
+        for field_name, field_value in self.__dict__.items():
+            if isinstance(field_value, torch.Tensor) and field_value.dim() > 0:
+                if isinstance(indices, slice):
+                    selected[field_name] = field_value[:, indices]
+                else:
+                    selected[field_name] = field_value.index_select(1, indices.to(field_value.device))
+            else:  # scalar, None, or 0-dim tensor such as global_grad_tokens
+                selected[field_name] = field_value
+        return type(self)(**selected)
+
     @classmethod
     def cat(cls, chunks: list["BaseLossKwargs"]) -> "BaseLossKwargs":
         assert len(chunks) > 0, "chunks must not be empty."
