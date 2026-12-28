@@ -75,12 +75,13 @@ ThinkingMode = Literal["chat", "thinking"]
 
 
 class V41ImageMarkersExtra:
-    """DeepSeek-V4.1 image span markers carried in ``SequenceContext.extras["v41_image_markers"]``.
+    """DeepSeek-V4.1 image span markers carried in
+    ``SequenceContext.extras["v41_image_markers"]``.
 
-    Plain ``__slots__`` class (never ``@dataclass``) implementing ``ContextExtra`` so FSDP2 and
-    ``sp_batch_broadcast`` handle it without ``dataclasses.replace`` or pickling tensors.
-    After ``split_sp``, ``raw_markers`` retains the full padded row (with SP ``TEXT`` padding, matching
-    ``raw_input_ids``) so vision SP merging can read ``unsharded_markers`` without an SP ``all_gather``.
+    Plain ``__slots__`` class (never ``@dataclass``) implementing ``ContextExtra`` so FSDP2 and ``sp_batch_broadcast``
+    handle it without ``dataclasses.replace`` or pickling tensors. After ``split_sp``, ``raw_markers`` retains the full
+    padded row (with SP ``TEXT`` padding, matching ``raw_input_ids``) so vision SP merging can read
+    ``unsharded_markers`` without an SP ``all_gather``.
     """
 
     __slots__ = ("markers", "raw_markers")
@@ -92,7 +93,8 @@ class V41ImageMarkersExtra:
 
     @property
     def unsharded_markers(self) -> torch.Tensor:
-        """Global markers before SP sharding (``raw_markers`` when present, else ``markers``)."""
+        """Global markers before SP sharding (``raw_markers`` when present,
+        else ``markers``)."""
         return self.raw_markers if self.raw_markers is not None else self.markers
 
     def to(self, device: torch.device | str) -> Self:
@@ -110,7 +112,8 @@ class V41ImageMarkersExtra:
 
     @classmethod
     def fill_missing(cls, seq_ctx: SequenceContext, reference: Self) -> Self:
-        """Fill TEXT (-1) for a text/padding segment missing this extra; reject visual segments."""
+        """Fill TEXT (-1) for a text/padding segment missing this extra; reject
+        visual segments."""
         if seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None:
             raise ValueError("Cannot pack a visual sequence without v41_image_markers")
         if seq_ctx.input_ids is not None:
