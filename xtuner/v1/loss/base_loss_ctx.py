@@ -1,12 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from abc import ABC, abstractmethod
-from typing import Annotated, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 import torch
 import torch.nn as nn
 from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict
 from torch.distributed.device_mesh import DeviceMesh
+
+
+if TYPE_CHECKING:
+    from xtuner.v1.data_proto.sequence_context import SequenceContext
 
 
 # Do loss calibration among dp, sp and grad accumulation:
@@ -118,6 +122,8 @@ class BaseLossConfig(BaseModel):
         data: dict,
         sp_mesh: "DeviceMesh | None" = None,
         device: torch.device | str | None = None,
+        *,
+        like: "SequenceContext | None" = None,
     ) -> "BaseLossContext | None":
         """Build a local loss context from complete, unsplit data.
 
@@ -131,11 +137,41 @@ class BaseLossConfig(BaseModel):
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
             device (torch.device | str | None): Target device for tensor loss
                 kwargs. ``None`` resolves the implementation's current default device.
+            like (SequenceContext | None): Already split context of the pack being
+                trained. When given it supplies ``sp_mesh``, ``device`` and, where a
+                loss needs packed boundaries, the ``seq_ctx`` itself. The split is
+                always done on CPU before the local slice moves to ``device``.
 
         Returns:
             BaseLossContext: The local loss context for this rank.
         """
         ...
+
+    @staticmethod
+    def _resolve_build_target(
+        sp_mesh: "DeviceMesh | None",
+        device: torch.device | str | None,
+        like: "SequenceContext | None",
+        default_device: torch.device | str,
+    ) -> tuple["DeviceMesh | None", torch.device | str]:
+        """Resolve the mesh and device a loss context is built for.
+
+        Args:
+            sp_mesh (DeviceMesh | None): Explicit sequence-parallel mesh.
+            device (torch.device | str | None): Explicit target device.
+            like (SequenceContext | None): Already split pack context.
+            default_device (torch.device | str): Fallback device when none is given.
+
+        Returns:
+            tuple[DeviceMesh | None, torch.device | str]: The resolved mesh and device.
+        """
+        if like is not None:
+            if sp_mesh is not None and sp_mesh is not like.sequence_parallel_mesh:
+                raise ValueError("Conflicting sp_mesh and like.sequence_parallel_mesh passed to LossConfig.build")
+            sp_mesh = like.sequence_parallel_mesh
+            if device is None:
+                device = like.device
+        return sp_mesh, default_device if device is None else device
 
 
 # NOTE: Self type for BaseLossContext subclasses (F-bounded polymorphism)
