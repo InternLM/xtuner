@@ -135,7 +135,7 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
             f"{sizing.patch_size}_{sizing.downsample_ratio}_{sizing.min_pixels}_{sizing.max_pixels}_"
             f"max_image_tokens:{sizing.max_image_tokens}_literal_special_tokens:{literal_special_tokens}_"
             f"image_token_id:{self.image_token_id}_max_length:{max_length}_"
-            f"system_message:{system_message}_deepseek_v41_chat_v6"
+            f"system_message:{system_message}_deepseek_v41_chat_v7"
         )
         super().__init__(
             tokenizer,
