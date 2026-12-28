@@ -17,7 +17,7 @@ from xtuner.v1.rl.loss import GRPOLossConfig, GRPOLossContext
 from xtuner.v1.rl.rollout_is import RolloutImportanceSampling
 from xtuner.v1.rl.trainer.actor_worker import ActorSnapshot
 from xtuner.v1.rl.trainer.controller import TrainingController
-from xtuner.v1.rl.trainer.train_batch import TrainBatch
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
 
 
 POLICY = dict(loss_type="vanilla", cliprange_low=0.2, cliprange_high=0.2)
@@ -165,7 +165,10 @@ def test_controller_trial_packing_and_step_boundary():
     groups = [[_state(1, 0, 3), _state(2, 0, 4), _state(2, rollout=0), _state(2, rollout=0)]]
     batches = _fit(groups)
     assert batches[0].attrs["trial_supervised_tokens"] == [3, 3, 4, 4]
-    pack = batches[0].materialize(batches[0].plan.steps[0][0]).full_data
-    assert pack["trial_grad_tokens"].dtype == torch.int32
+    pack = batches[0].pack(
+        batches[0].plan.steps[0][0],
+        PackSpec(need_visual=False, need_routed_experts=False, loss_keys=None, device="cpu"),
+    )
+    assert pack.loss_fields["trial_grad_tokens"].dtype == torch.int32
     with pytest.raises(ValueError, match="same optimizer step"):
         _fit([[_state(1, 0) for _ in range(4)]], steps=2)

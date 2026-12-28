@@ -234,21 +234,24 @@ class vLLMWorker(RolloutWorker):
         if "image_data" in rollout_state.extra_fields:
             image_data = rollout_state.extra_fields["image_data"]
             assert isinstance(payload["messages"], list), "image_data requires messages to be a list"
+            # message 在 Attempt 与源模板间只读共享；请求改写必须落在新的列表和字典上。
+            messages = []
             image_index = 0
             for message in payload["messages"]:
                 if not isinstance(message, dict) or message.get("role") != "user":
+                    messages.append(message)
                     continue
                 new_content = []
                 for content_part in message.get("content", []):
-                    if not isinstance(content_part, dict):
-                        new_content.append(content_part)
-                        continue
-                    if content_part.get("type") == "image_url":
-                        content_part["image_url"]["url"] = f"file://{image_data[image_index]}"
-                        content_part["image_url"].pop("image_wh", None)
+                    if isinstance(content_part, dict) and content_part.get("type") == "image_url":
+                        image_url = dict(content_part["image_url"])
+                        image_url["url"] = f"file://{image_data[image_index]}"
+                        image_url.pop("image_wh", None)
+                        content_part = {**content_part, "image_url": image_url}
                         image_index += 1
                     new_content.append(content_part)
-                message["content"] = new_content
+                messages.append({**message, "content": new_content})
+            payload["messages"] = messages
             assert image_index == len(image_data), f"Expected {len(image_data)} images, but processed {image_index}."
 
         vllm_sample_params = self._transform_sample_params(sample_params.model_dump())

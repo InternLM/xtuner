@@ -470,10 +470,13 @@ class TestNativeMultimodalHTTPTrace:
                         model_cfg=model_cfg,
                         pack_loss_keys=["rollout_logprobs"],
                     )
-                    pack = batch.materialize((0,)).full_data
-                    assert pack["seq_ctx"].input_ids.tolist() == [part["input_ids"][:-1]]
-                    assert pack["shifted_labels"].tolist() == [part["labels"][1:]]
-                    assert pack["rollout_logprobs"].tolist() == [part["logprobs"][1:]]
+                    pack = batch.pack(
+                        (0,),
+                        PackSpec(need_visual=True, need_routed_experts=False, loss_keys=None, device="cpu"),
+                    )
+                    assert pack.seq_ctx.input_ids.tolist() == [part["input_ids"][:-1]]
+                    assert pack.loss_fields["shifted_labels"].tolist() == [part["labels"][1:]]
+                    assert pack.loss_fields["rollout_logprobs"].tolist() == [part["logprobs"][1:]]
                     resolved = next(
                         batch.iter_packs(
                             [(0,)],
@@ -4483,7 +4486,7 @@ class TestMultimodalTrainingEndToEnd:
 
     @pytest.mark.parametrize("use_3d", [False, True])
     def test_materialize_train_batch_and_pack_spec_preserve_refs_and_positions(self, use_3d: bool, monkeypatch):
-        # 行为：materialize_training_segments 到 TrainBatch.materialize 与 PackSpec 物化保持源 ref 不变，并正确拼接像素、模态标记、3D 位置与路由专家（含尾 padding）。
+        # 行为：materialize_training_segments 到 TrainBatch.pack 与 PackSpec 物化保持源 ref 不变，并正确拼接像素、模态标记、3D 位置与路由专家（含尾 padding）。
         store = _fake_ray_object_store(monkeypatch)
         proc = _make_mm_processor(use_3d=use_3d)
         routes = np.arange(6, dtype=np.uint16).reshape(-1, 1, 1)
@@ -4514,21 +4517,19 @@ class TestMultimodalTrainingEndToEnd:
         )
 
         for _ in range(2):
-            packed = batch.materialize((0, 1))
-            seq_ctx = packed.full_data["seq_ctx"]
-            assert seq_ctx.pixel_values == [pixel_ref, pixel_ref]
-            if use_3d:
-                assert seq_ctx.mm_token_type_ids is None
-            else:
-                assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
             spec = PackSpec(
                 need_visual=True,
                 need_routed_experts=True,
                 position_layout="mrope_3d" if use_3d else "2d",
                 device="cpu",
             )
-            resolved = next(batch.iter_packs([(0, 1)], spec)).seq_ctx
-            # #2463: 像素以 bf16 存入 Ray，SP0 广播后仍是 bf16。
+            resolved = batch.pack((0, 1), spec).seq_ctx
+            assert parts[0].mm_info["pixel_values"] is pixel_ref
+            if use_3d:
+                assert resolved.mm_token_type_ids is None
+            else:
+                assert resolved.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
+            # 像素以 bf16 存入 Ray，SP0 广播后仍是 bf16。
             assert isinstance(store[pixel_ref], torch.Tensor) and store[pixel_ref].dtype == torch.bfloat16
             torch.testing.assert_close(resolved.pixel_values, torch.as_tensor(store[pixel_ref]).repeat(2, 1))
             assert resolved.rollout_routed_experts.shape == (12, 1, 1)

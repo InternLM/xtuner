@@ -12,6 +12,7 @@
   - test_legacy_pickle_without_mm_info_shared_defaults_false
 - TestSharedMmInfoRefOwnership —— 共享像素 Ray Ref 的单份释放护栏：
   - test_single_discard_keeps_sibling_pixel_ref_and_private_sample_releases_its_own
+  - test_k1_reused_source_discard_preserves_template_pixels
   - test_discarding_source_template_keeps_sibling_pixels
   - test_trace_segment_rebuild_replaces_shared_media_with_release_owned_pixels
 """
@@ -145,8 +146,8 @@ class TestSamplerAttemptIdentity:
                 assert state.message is source.message
                 assert state.prompt_ids is source.prompt_ids
                 assert state.mm_info is source.mm_info
-                # 仅 K > 1 时进入共享所有权态；k=1 独占样本为私有，discard 可直接释放。
-                assert state.mm_info_shared is (prompt_repeat_k > 1)
+                # 源模板与 Attempt 同指一份 mm_info，因此任意 K 都必须保护源模板仍在用的 Ref。
+                assert state.mm_info_shared is True
                 assert state.extra_fields["train_prompt_ids"] is source.extra_fields["train_prompt_ids"]
                 assert state.extra_fields["meta"] is source.extra_fields["meta"]
                 # 身份与可变外层容器每份独立。
@@ -156,10 +157,10 @@ class TestSamplerAttemptIdentity:
                 state.extra_fields[f"attempt_{idx}"] = idx
                 state.sample_params.temperature = 0.5 + idx
 
-            # 源样本身份未被克隆改写，运行时元数据也不回流；K > 1 共享 mm_info 使模板同样进入共享所有权态。
+            # 源样本身份未被克隆改写，运行时元数据不回流；源模板与 Attempt 同步进入共享所有权态。
             assert source.group_id is None
             assert source.rollout_id is None
-            assert source.mm_info_shared is (prompt_repeat_k > 1)
+            assert source.mm_info_shared is True
             assert source.extra_fields == {"train_prompt_ids": [1, 2, 3, 4], "meta": {"turn": 0}}
             assert source.sample_params.temperature == 1.0
 
@@ -455,18 +456,45 @@ class TestSharedMmInfoRefOwnership:
             discard_rollout_state(private)
             assert freed == [private_ref]
 
-            # k=1 没有 sibling，采样结果不进入共享所有权态，discard 立即显式释放自己的像素 Ref（Nit #9）。
-            sampler_k1 = sampler_module.Sampler(
-                dataloader=_OneShotDataLoader(),
+        asyncio.run(scenario())
+
+    def test_k1_reused_source_discard_preserves_template_pixels(self, monkeypatch):
+        # K=1 且 dataloader 复用源模板时，丢弃 Attempt 不得释放源模板下一次采样仍要使用的像素 Ref。
+        import numpy as np
+        import ray
+
+        freed: list[ray.ObjectRef] = []
+        monkeypatch.setattr(ray, "put", lambda value: ray.ObjectRef.from_random())
+        monkeypatch.setattr(ray._private.internal_api, "free", lambda refs, local_only=False: freed.extend(refs))
+        source = RolloutState(message=[], mm_info={"pixel_values": np.ones((2, 4), dtype=np.float32)})
+
+        class _ReusingDataLoader:
+            def __len__(self):
+                return 2
+
+            def __iter__(self):
+                return iter([[source], [source]])
+
+            def set_epoch(self, epoch):
+                pass
+
+        async def scenario():
+            sampler = sampler_module.Sampler(
+                dataloader=_ReusingDataLoader(),
                 prompt_repeat_k=1,
                 replay_buffer=SyncReplayBufferConfig().build(),
             )
-            [single] = await sampler_k1.sample("mm_task")
-            assert single.mm_info_shared is False
-            single_ref = single.mm_info["pixel_values"]
-            freed.clear()
-            discard_rollout_state(single)
-            assert freed == [single_ref]
+            [first] = await sampler.sample("mm_task")
+            pixel_ref = first.mm_info["pixel_values"]
+            assert first.mm_info_shared is True and source.mm_info_shared is True
+
+            discard_rollout_state(first)
+
+            assert freed == []
+            assert source.mm_info["pixel_values"] is pixel_ref
+            [second] = await sampler.sample("mm_task")
+            assert second.mm_info["pixel_values"] is pixel_ref
+            assert second.mm_info_shared is True
 
         asyncio.run(scenario())
 

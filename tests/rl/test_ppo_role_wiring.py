@@ -55,10 +55,17 @@ from xtuner.v1.rl.trainer.critic_worker import CriticWorker, CriticWorkerConfig
 from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan, TokenBatchProto
 from xtuner.v1.rl.trainer.role_worker import RoleContext, RoleWorker
 from xtuner.v1.rl.trainer.schedule import build_lr_scheduler, partition_indices, pass_order
-from xtuner.v1.rl.trainer.train_batch import TrainBatch
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
 from xtuner.v1.rl.trainer.worker import TrainingWorker
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils.test_utils import init_data_mesh
+
+
+def _pack(batch, indices):
+    return batch.pack(
+        indices,
+        PackSpec(need_visual=False, need_routed_experts=False, loss_keys=None, device="cpu"),
+    )
 
 
 def _state(**overrides) -> RolloutState:
@@ -609,9 +616,11 @@ class TestCriticSegmentTargets(unittest.TestCase):
         )
 
         batch.require_targets("critic")
-        pack = batch.materialize((0,))
-        torch.testing.assert_close(pack.full_data["advantages"], torch.tensor([[0.0, 0.9, 0.7]], dtype=torch.float32))
-        torch.testing.assert_close(pack.full_data["returns"], torch.tensor([[0.0, 1.0, 1.0]], dtype=torch.float32))
+        pack = _pack(batch, (0,))
+        torch.testing.assert_close(
+            pack.loss_fields["advantages"], torch.tensor([[0.0, 0.9, 0.7]], dtype=torch.float32)
+        )
+        torch.testing.assert_close(pack.loss_fields["returns"], torch.tensor([[0.0, 1.0, 1.0]], dtype=torch.float32))
         self.assertEqual(stats.count, 2)
         self.assertAlmostEqual(stats.sum, 1.6, places=5)
         self.assertAlmostEqual(stats.min, 0.7, places=5)
@@ -636,10 +645,10 @@ class TestCriticSegmentTargets(unittest.TestCase):
             contribute=True,
         )
 
-        pack = batch.materialize((0,))
-        for actual, expected in zip(pack.full_data["advantages"][0, 1:].tolist(), [1.0, -1.0]):
+        pack = _pack(batch, (0,))
+        for actual, expected in zip(pack.loss_fields["advantages"][0, 1:].tolist(), [1.0, -1.0]):
             self.assertAlmostEqual(actual, expected, places=5)
-        torch.testing.assert_close(pack.full_data["returns"], torch.tensor([[0.0, 1.0, 1.0]], dtype=torch.float32))
+        torch.testing.assert_close(pack.loss_fields["returns"], torch.tensor([[0.0, 1.0, 1.0]], dtype=torch.float32))
         self.assertAlmostEqual(stats.sum, 0.0, places=5)
 
     def test_non_contributing_replica_sets_targets_without_stats(self):
@@ -1302,15 +1311,15 @@ class TestCriticSPAndSessionTargets(DistributedTestBase):
             )
             batch.require_targets("critic")
 
-            full_pack = batch.materialize(batch.plan.steps[0][0])
+            full_pack = _pack(batch, batch.plan.steps[0][0])
             if not rank_plan.global_indices:
-                torch.testing.assert_close(full_pack.full_data["old_values"], torch.zeros(1, 9))
-                torch.testing.assert_close(full_pack.full_data["returns"], torch.zeros(1, 9))
+                torch.testing.assert_close(full_pack.loss_fields["old_values"], torch.zeros(1, 9))
+                torch.testing.assert_close(full_pack.loss_fields["returns"], torch.zeros(1, 9))
             for field, expected_rows in (
                 ("advantages", expected_advantages),
                 ("returns", expected_returns),
             ):
-                for local_index, row in batch.unpack_rows(full_pack, full_pack.full_data[field]):
+                for local_index, row in batch.unpack_rows(full_pack, full_pack.loss_fields[field]):
                     global_index = rank_plan.global_indices[local_index]
                     torch.testing.assert_close(row.flatten(), expected_rows[global_index])
         finally:

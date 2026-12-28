@@ -21,7 +21,6 @@ from .config import TrainTeacherManagerConfig
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
 
-    from xtuner.v1.data_proto.sequence_context import SequenceContext
     from xtuner.v1.rl.model_utils import FrozenModel
     from xtuner.v1.rl.trainer.train_batch import ReadyPack, TrainBatch
 
@@ -44,6 +43,24 @@ DEVICE = get_device()
 
 _MIN_DUMMY_LENGTH = 128
 _DUMMY_TOKENS_PER_SP_RANK = 8
+
+
+def _has_torch_compile_enabled(model_cfg: object) -> bool:
+    """Return whether any model component enables ``torch.compile``."""
+    if hasattr(model_cfg, "compile_cfg") and model_cfg.compile_cfg is False:
+        return False
+    sub_cfgs = [model_cfg]
+    for name in ("text_config", "vision_config", "projector_config"):
+        sub_cfg = getattr(model_cfg, name, None)
+        if sub_cfg is not None:
+            sub_cfgs.append(sub_cfg)
+    for cfg in sub_cfgs:
+        if not hasattr(cfg, "compile_cfg"):
+            continue
+        compile_cfg = cfg.compile_cfg
+        if compile_cfg is None or compile_cfg is True or (isinstance(compile_cfg, dict) and compile_cfg):
+            return True
+    return False
 
 
 def _has_float8_enabled(model_cfg: object) -> bool:
@@ -81,8 +98,8 @@ class TrainTeacherManager:
           zero hits, still activates the Teacher and runs architecture-matched dummy packs so FSDP / MoE EP / SP
           collectives never deadlock.
         - Every chunk's length comes from ``_resolve_teacher_pack_length``: real chunks pad to their own token count
-          and dummy packs shrink to ``_MIN_DUMMY_LENGTH`` instead of the full pack capacity; Float8 and AGRS
-          Teachers fall back to the fixed ``pack_max_length`` for both real and dummy chunks.
+          and dummy packs shrink to ``_MIN_DUMMY_LENGTH`` instead of the full pack capacity; Float8,
+          torch.compile and AGRS Teachers fall back to fixed ``pack_max_length`` for both chunk kinds.
         - Every chunk's output is gathered through ``pack.seq_ctx.gather_sequence`` and written back immediately;
           no full-step GPU output buffers are kept.
 
@@ -162,10 +179,12 @@ class TrainTeacherManager:
                     f"{math.ceil(pack_max_length / sp_size)}."
                 )
             required_length = sp_size * min_local_len
-        if _has_float8_enabled(model_cfg) or getattr(text_cfg, "dispatcher", None) == "agrs":
-            # Float8（Tensor-wise cuBLASLt 16 对齐 / Tile-wise Triton per-shape 重编译）与
-            # AGRS 的等长通信都要求固定 pack_max_length；动态 pad 的 opt-in 开关与
-            # force_eager 由 #2535 统一承接。
+        if (
+            _has_float8_enabled(model_cfg)
+            or _has_torch_compile_enabled(model_cfg)
+            or getattr(text_cfg, "dispatcher", None) == "agrs"
+        ):
+            # Float8、torch.compile 的 per-shape 重编译与 AGRS 等长通信都要求固定 pack_max_length。
             return None if real_len is not None else (pack_max_length or required_length)
         base_length = (
             max(real_len, required_length)
@@ -222,8 +241,7 @@ class TrainTeacherManager:
             if global_chunks > 0:
                 active_teachers.append((teacher_index, local_chunks, global_chunks))
 
-        # #2457: 先对所有 active Teacher 解析 dummy 长度，顺带触发 KDA FLA 的
-        # min_sp_local_length 预检；即使本 rank 0 命中，也要与全局报错保持一致。
+        # 先对所有 active Teacher 解析 dummy 长度并预检 SP 下界；0 命中 rank 也与全局同步报错。
         active_dummy_lengths: dict[int, int] = {}
         for teacher_index, _, _ in active_teachers:
             dummy_length = self._resolve_teacher_pack_length(
@@ -249,7 +267,7 @@ class TrainTeacherManager:
                     sp_mesh=sp_mesh,
                     device=compute_device,
                 )
-                # #2457: 非空 chunk 只按真实 token 数 pad（AGRS 回退固定 pack_max_length）。
+                # 非空 chunk 默认按真实 token 数 pad；需要等长形状的模型回退固定 pack_max_length。
                 chunk_pad_lengths = [
                     self._resolve_teacher_pack_length(
                         teacher_index,
@@ -311,10 +329,10 @@ class TrainTeacherManager:
             # SP all-gather is needed.
             return
         # Teacher outputs are SP-local; gather_sequence trims the added SP padding.
-        gathered_logprobs = pack.seq_ctx.gather_sequence(cast(torch.Tensor, output["loss"]), dim=1)
+        gathered_logprobs = pack.seq_ctx.gather_sequence(cast(torch.Tensor, output.loss), dim=1)
         gathered_ids = None
         if self.topk_logprob_config is not None:
-            gathered_ids = pack.seq_ctx.gather_sequence(cast(torch.Tensor, output["logits"]), dim=1)
+            gathered_ids = pack.seq_ctx.gather_sequence(cast(torch.Tensor, output.logits), dim=1)
         id_rows = dict(batch.unpack_rows(pack, gathered_ids)) if gathered_ids is not None else {}
         for sample_index, row in batch.unpack_rows(pack, gathered_logprobs):
             batch.set_teacher_targets(sample_index, logprobs=row, token_ids=id_rows.get(sample_index))
@@ -322,50 +340,6 @@ class TrainTeacherManager:
     def offload_all_to_cpu(self) -> None:
         """Move every resident Teacher back to CPU."""
         self._pool.offload_all_to_cpu()
-
-    @staticmethod
-    def construct_teacher_seq_ctx(seq_ctx: SequenceContext, *, is_composed: bool) -> SequenceContext:
-        """Construct a Teacher context from the Student rollout context.
-
-        Kept as the standalone reconstruction utility used by multimodal input
-        tests; Stage 3 itself derives the same shape through ``PackSpec``.
-        Rollout-only expert-routing metadata must not be reused by the Teacher.
-
-        Args:
-            seq_ctx (SequenceContext): Packed Student context.
-            is_composed (bool): Whether the Teacher runs its vision tower.
-
-        Returns:
-            SequenceContext: A copy that drops visual fields for plain-text Teachers and always drops rollout routing.
-        """
-        position_ids = seq_ctx.position_ids
-        if not is_composed and position_ids is not None and position_ids.ndim == 3:
-            # SequenceContext regenerates standard 2D packed positions when position_ids is None.
-            position_ids = None
-
-        # 复用公共复制契约，保留视觉输入、CPU offsets 和 SP 元数据，只清除 teacher 不该继承的状态。
-        drop_visual = (
-            {}
-            if is_composed
-            else {
-                "pixel_values": None,
-                "image_grid_thw": None,
-                "pixel_values_videos": None,
-                "video_grid_thw": None,
-                "mm_token_type_ids": None,
-                "num_img_tokens": None,
-            }
-        )
-        return seq_ctx.copy(
-            position_ids=position_ids,
-            deepstack_visual_embeds=None,
-            visual_pos_masks=None,
-            inputs_embeds=None,
-            rollout_routed_experts=None,
-            offload_rollout_routed_experts=False,
-            raw_inputs_embeds=None,
-            **drop_visual,
-        )
 
     @staticmethod
     def _global_max_count(local_count: int, device: torch.device | str) -> int:

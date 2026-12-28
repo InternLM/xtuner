@@ -3,8 +3,9 @@
 Covered behavior:
 - TestDistillationLossWithoutOldLogprobs: 纯 Top-K OPD 跳过 old_logprobs 分支的 loss/梯度等价、step-0 捕获与指标收口。
   - test_loss_and_gradients_are_bit_identical: 跳过 old_logprobs 后 loss 与参数梯度逐比特一致
+  - test_direct_gkd_default_skip_false_without_cliprange_matches_fast_path: 默认路径无 cliprange 也不调用策略项且复用 log_z
   - test_consumed_logprobs_match_the_forward_logprobs: 捕获的 start logprobs 复用 top-k log-partition 且与单独 gather 一致
-  - test_steps_without_capture_keep_no_chunks: 未开启捕获时不挂留 start logprobs chunk
+  - test_steps_without_capture_reject_consumption: 未开启捕获时公开消费接口直接报错
   - test_build_batches_requires_old_logprobs_when_task_term_is_live: task 项存活时禁止省略 old_logprobs
   - test_finalize_metrics_is_clean_without_policy_ratio_keys: 无 policy ratio 键时指标收口仍正确
   - test_audit_mode_runs_without_old_logprobs: tool_protocol_mode="audit" 与 old_logprobs=None 组合可用
@@ -70,9 +71,9 @@ def _run(config: DistillationLossConfig, data: dict, *, with_old_logprobs: bool,
     assert ctx is not None
     ctx.capture_start_logprobs = capture
     [ctx] = config.loss_ctx_cls.build_batches([ctx])
-    loss, _ = ctx.forward(emb(data["input_ids"]), head.weight)
+    loss, (_, extra_info) = ctx.forward(emb(data["input_ids"]), head.weight)
     loss.backward()
-    return ctx, loss.detach().clone(), emb.weight.grad.detach().clone(), head.weight.grad.detach().clone()
+    return ctx, loss.detach().clone(), emb.weight.grad.detach().clone(), head.weight.grad.detach().clone(), extra_info
 
 
 class TestDistillationLossWithoutOldLogprobs(unittest.TestCase):
@@ -85,12 +86,28 @@ class TestDistillationLossWithoutOldLogprobs(unittest.TestCase):
         for mode_overrides in ({"mode": "eager"}, {"mode": "chunk", "chunk_size": 3}):
             config = _config(**mode_overrides)
             with self.subTest(**mode_overrides):
-                _, loss_with, emb_grad_with, head_grad_with = _run(config, data, with_old_logprobs=True)
-                _, loss_without, emb_grad_without, head_grad_without = _run(config, data, with_old_logprobs=False)
+                _, loss_with, emb_grad_with, head_grad_with, _ = _run(config, data, with_old_logprobs=True)
+                _, loss_without, emb_grad_without, head_grad_without, _ = _run(config, data, with_old_logprobs=False)
                 torch.testing.assert_close(loss_without, loss_with, atol=0, rtol=0)
                 torch.testing.assert_close(emb_grad_without, emb_grad_with, atol=0, rtol=0)
                 torch.testing.assert_close(head_grad_without, head_grad_with, atol=0, rtol=0)
                 self.assertGreater(loss_with.abs().item(), 0.0)
+
+    def test_direct_gkd_default_skip_false_without_cliprange_matches_fast_path(self) -> None:
+        # 默认 skip=False 且 vanilla 未配置 cliprange 时，纯 Direct GKD 不调用策略项；
+        # 携带 old_logprobs 只增加 ratio 指标，loss 与梯度应与快路径逐比特一致。
+        data = _data()
+        policy_loss_cfg = {"loss_type": "vanilla"}
+        default_config = _config(skip_unused_old_logprobs=False, policy_loss_cfg=policy_loss_cfg)
+        fast_config = _config(skip_unused_old_logprobs=True, policy_loss_cfg=policy_loss_cfg)
+
+        _, loss_default, emb_default, head_default, info_default = _run(default_config, data, with_old_logprobs=True)
+        _, loss_fast, emb_fast, head_fast, _ = _run(fast_config, data, with_old_logprobs=False)
+
+        torch.testing.assert_close(loss_default, loss_fast, atol=0, rtol=0)
+        torch.testing.assert_close(emb_default, emb_fast, atol=0, rtol=0)
+        torch.testing.assert_close(head_default, head_fast, atol=0, rtol=0)
+        self.assertIn("max_ratio", info_default)
 
     def test_consumed_logprobs_match_the_forward_logprobs(self) -> None:
         # 行为:step 0 捕获的 start logprobs 复用 top-k 的 logsumexp,与单独
@@ -105,13 +122,15 @@ class TestDistillationLossWithoutOldLogprobs(unittest.TestCase):
                 with torch.no_grad():
                     expected = gather_logprobs(head(emb(data["input_ids"])).float(), data["shifted_labels"])
                 torch.testing.assert_close(rebuilt, expected, atol=1e-6, rtol=1e-6)
-                self.assertEqual(ctx._start_logprobs_chunks, [])
+                with self.assertRaises(AssertionError):
+                    ctx.consume_captured_logprobs()
 
-    def test_steps_without_capture_keep_no_chunks(self) -> None:
-        # 行为:未开启捕获(step>0)时不挂留任何 start logprobs chunk。
+    def test_steps_without_capture_reject_consumption(self) -> None:
+        # 未开启捕获(step>0)时，公开消费接口直接报错，不依赖私有 chunk 列表断言。
         data = _data()
         ctx, *_ = _run(_config(mode="chunk", chunk_size=3), data, with_old_logprobs=False, capture=False)
-        self.assertEqual(ctx._start_logprobs_chunks, [])
+        with self.assertRaises(AssertionError):
+            ctx.consume_captured_logprobs()
 
     def test_build_batches_requires_old_logprobs_when_task_term_is_live(self) -> None:
         # 行为:task_adv_weight > 0 时禁止省略 old_logprobs,避免静默丢掉策略项。

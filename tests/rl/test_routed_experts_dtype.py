@@ -7,6 +7,7 @@ Covered behavior:
     - test_overflow_above_uint16_capacity_falls_back_to_long: 超容量回退 long 且数值原样保留
     - test_uint16_layer_slice_converts_to_router_index_dtype: 单层切片转为 router 索引 dtype
 - TestRoutedExpertsSPPreSharding
+    - test_sequence_context_split_does_not_mutate_full_length_fields: SP 切分不覆写原全长路由、位置与模态标记
     - test_mixed_pack_sp_shard_bit_exact_parity: 混合 pack（含 0/1 行首 chunk 的 drop=1）逐比特一致
     - test_empty_pack_and_dummy_pack_sp_shard_parity: 空 pack / dummy pack 含 torch.roll 非零相位与尾零
     - test_int32_routes_match_reference_across_sp_ranks: SGLang int32 路由表在 SP>1 下逐比特一致
@@ -33,13 +34,13 @@ import torch
 
 from xtuner.v1.data_proto import sequence_context as sequence_context_module
 from xtuner.v1.data_proto.rl_data import RolloutState
+from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.module.decoder_layer.moe_decoder_layer import _prepare_rollout_routed_experts_for_router
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
 from xtuner.v1.rl.trainer.pack import RankPlan
 from xtuner.v1.rl.trainer.train_batch import (
     PackSpec,
     TrainBatch,
-    _build_routed_experts_shard,
     _rollout_routed_experts_storage_dtype,
 )
 
@@ -183,7 +184,7 @@ def _reference_split(
     dtype: torch.dtype = torch.uint16,
 ):
     # 参考实现: 全长 SequenceContext 加载完整路由表后走真实的 split(sp_mesh)。
-    full_ctx = batch.materialize(indices).full_data["seq_ctx"]
+    full_ctx = batch.pack(indices, _spec(need=False)).seq_ctx
     return full_ctx.copy(rollout_routed_experts=torch.as_tensor(expected_routes, dtype=dtype)).split(mesh)
 
 
@@ -263,6 +264,33 @@ class TestRoutedExpertsStorageDtype:
 class TestRoutedExpertsSPPreSharding:
     """split(sp_mesh) 之后按本地 SP 区间流式预分片的正确性与对称防死锁。"""
 
+    def test_sequence_context_split_does_not_mutate_full_length_fields(self):
+        # 全长 T=4 的路由、位置和模态标记切给两个 SP rank 后，原对象仍持有同一张全长张量。
+        full_ids = torch.arange(4, dtype=torch.long).view(1, 4)
+        full_routes = torch.arange(16, dtype=torch.int64).to(torch.uint16).view(4, 2, 2)
+        full_position_ids = torch.arange(4, dtype=torch.long).view(1, 4)
+        full_mm_token_type_ids = torch.tensor([[0, 1, 0, 1]])
+        full_ctx = SequenceContext.from_input_ids((full_ids,), device="cpu")
+        full_ctx.rollout_routed_experts = full_routes
+        full_ctx.position_ids = full_position_ids
+        full_ctx.mm_token_type_ids = full_mm_token_type_ids
+
+        rank0_shard = full_ctx.split(_FakeSPMesh(size=2, rank=0))
+        assert full_ctx.rollout_routed_experts is full_routes
+        assert full_ctx.position_ids is full_position_ids
+        assert full_ctx.mm_token_type_ids is full_mm_token_type_ids
+        assert full_ctx.rollout_routed_experts.shape == (4, 2, 2)
+        assert full_ctx.position_ids.shape == (1, 4)
+        assert full_ctx.mm_token_type_ids.shape == (1, 4)
+        assert torch.equal(rank0_shard.rollout_routed_experts, full_routes[:2])
+        assert torch.equal(rank0_shard.position_ids, full_position_ids[:, :2])
+        assert torch.equal(rank0_shard.mm_token_type_ids, full_mm_token_type_ids[:, :2])
+
+        rank1_shard = full_ctx.split(_FakeSPMesh(size=2, rank=1))
+        assert torch.equal(rank1_shard.rollout_routed_experts, full_routes[2:])
+        assert torch.equal(rank1_shard.position_ids, full_position_ids[:, 2:])
+        assert torch.equal(rank1_shard.mm_token_type_ids, full_mm_token_type_ids[:, 2:])
+
     @pytest.mark.parametrize("sp_size", [1, 4, 5])
     @pytest.mark.parametrize("offload", [False, True])
     def test_mixed_pack_sp_shard_bit_exact_parity(self, sp_size, offload, monkeypatch):
@@ -315,14 +343,10 @@ class TestRoutedExpertsSPPreSharding:
     @pytest.mark.parametrize("sp_size", [1, 4, 5])
     def test_empty_pack_and_dummy_pack_sp_shard_parity(self, sp_size, length):
         # 行为：空调度 pack () 与 make_dummy_pack 在非整除长度下与全长 split 逐比特一致,
-        # length=25 覆盖周期 tile 的 torch.roll 非零相位与 SP 对齐尾零, 且遗留 materialize(()) 仍合法。
+        # length=25 覆盖周期 tile 的 torch.roll 非零相位与 SP 对齐尾零。
         model_cfg = _language_cfg(n_routed_experts=8)
         batch = _batch([], model_cfg=model_cfg, pack_max_length=length)
         expected = _expected_padding_routes(length, global_start=0, num_layers=2, num_experts=2, n_routed_experts=8)
-        full_pack = batch.materialize(()).full_data
-        assert full_pack["shifted_labels"].shape == (1, length)
-        assert isinstance(full_pack["seq_ctx"].rollout_routed_experts, list)
-        assert len(full_pack["seq_ctx"].rollout_routed_experts) == 1
         shard_size = math.ceil(length / sp_size)
 
         for rank in range(sp_size):
@@ -396,15 +420,15 @@ class TestRoutedExpertsSPPreSharding:
             list(batch.iter_packs([(0, 1)], _spec(sp_mesh=mesh)))
 
     def test_bare_tensor_input_is_rejected(self):
-        # 行为：已物化的裸张量不再被静默当成 padding 覆盖真实数据, 直接 ValueError 暴露非法入参。
+        # 样本路由列表内误放裸张量时，公开 pack 入口直接 ValueError，不把它当 padding 覆写。
+        batch = _batch(
+            [_state([10, 11, 20], routed_experts=torch.zeros((2, 2, 2), dtype=torch.uint16))],
+            model_cfg=_language_cfg(n_routed_experts=8),
+            pack_max_length=2,
+        )
+
         with pytest.raises(ValueError, match="Invalid rollout_routed_expert_refs type"):
-            _build_routed_experts_shard(
-                torch.zeros((4, 2, 2), dtype=torch.uint16),
-                total_len=10,
-                shard_start=0,
-                shard_size=10,
-                model_cfg=_language_cfg(n_routed_experts=8),
-            )
+            list(batch.iter_packs([(0,)], _spec()))
 
     def test_non_ref_element_in_multiturn_list_is_rejected(self, monkeypatch):
         # 行为：多轮 list[ObjectRef] 中混入非 ObjectRef 元素时立即报错, 不再静默拼装。
@@ -509,7 +533,7 @@ class TestRoutedExpertsPaddingAndMemoryInvariants:
 
     def test_multistage_reuse_preserves_pristine_sample_refs(self, monkeypatch):
         # 行为：同一 TrainBatch 依次跑 Stage 1/2/3/4, 需要路由的阶段输出完全一致,
-        # Stage 3 不解析, 且 materialize 仍能看到未被改动/释放的原 Ref。
+        # Stage 3 不解析, 后续重复物化仍读到未被改动/释放的原 Ref。
         store = _RouteStore()
         ray_get = MagicMock(side_effect=store.get)
         monkeypatch.setattr("xtuner.v1.rl.trainer.train_batch.ray.get", ray_get)
@@ -536,9 +560,8 @@ class TestRoutedExpertsPaddingAndMemoryInvariants:
         assert torch.equal(stage1.seq_ctx.rollout_routed_experts, stage2.seq_ctx.rollout_routed_experts)
         assert torch.equal(stage1.seq_ctx.rollout_routed_experts, stage4.seq_ctx.rollout_routed_experts)
         assert ray_get.call_count == 3
-        raw = batch.materialize((0, 1)).full_data["seq_ctx"].rollout_routed_experts
-        assert raw[0] is ref0
-        assert raw[1] is multi_turn_refs
+        (repeated,) = list(batch.iter_packs([(0, 1)], _spec(sp_mesh=mesh)))
+        assert torch.equal(stage1.seq_ctx.rollout_routed_experts, repeated.seq_ctx.rollout_routed_experts)
 
     def test_large_256k_sp16_dummy_pack_peak_allocation_bounded(self):
         # 行为：256K × 45 层 × top-8 的 dummy pack 经 torch.empty/zeros/randint/cat 申请的

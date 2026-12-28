@@ -6,9 +6,8 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Collection, Final, Iterator, Literal, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Collection, Final, Iterator, Literal, Sequence, cast
 
 import numpy as np
 import ray
@@ -21,7 +20,16 @@ from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
+from .compact_teacher_targets import CompactTeacherTargets
 from .pack import RankPlan, TokenBatchProto
+from .routed_experts import (
+    _build_routed_experts_shard,
+    _RoutedExpertsPadding,
+)
+from .routed_experts import (
+    _rollout_routed_experts_storage_dtype as _rollout_routed_experts_storage_dtype,
+)
+from .train_sample import TrainSample, get_train_seq_ctx
 
 
 if TYPE_CHECKING:
@@ -32,13 +40,9 @@ if TYPE_CHECKING:
     from .worker import TrainBatchAttr
 
 
-_UINT16_CAPACITY = 1 << 16
 # One padded attention sequence per chunk: long all-padding packs must not become one
 # 256K-512K FlashAttention call whose O(L^2) cost is pure waste.
 PADDING_CHUNK_SIZE: Final = 1024
-# Teacher targets wider than this are full-vocabulary logits in disguise (a single
-# 256K-token pack reaches 121 GiB), so they must never reach Host CPU caching.
-MAX_CACHED_TEACHER_TOP_K: Final = 256
 PositionLayout = Literal["2d", "mrope_3d"]
 # Keys that always appear in a pack's loss-field dict (the value may be None). Empty
 # scheduling packs mirror this set so every DP rank takes identical collective branches.
@@ -51,153 +55,17 @@ _BATCH_GATED_LOSS_KEYS: Final = frozenset(
 )
 # Critic target rows exist only when the batch collects them or a consumer asks for them.
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
-
-
-@dataclass(frozen=True)
-class CompactTeacherTargets:
-    """Teacher targets stored only at supervised positions of one sample.
-
-    Prompt and padding positions carry no distillation signal, so keeping their
-    ``-100`` rows is pure Host RAM: agent-style prompts mask 70%-95% of a long
-    sequence. Only ``shifted_labels != -100`` positions are stored and the dense
-    ``[1, T]`` / ``[1, T, K]`` view is rebuilt on CPU for one pack at a time.
-
-    Args:
-        logprobs (torch.Tensor): float32 CPU tensor of shape ``[N_valid]`` for
-            sampled-token targets or ``[N_valid, K]`` for Top-K targets.
-        token_ids (torch.Tensor | None): int32 CPU ``[N_valid, K]`` Top-K token
-            ids; ``None`` for sampled-token targets. int32 halves the Host RAM
-            and D2H/H2D traffic and safely covers vocabularies below ``2**31``.
-    """
-
-    logprobs: torch.Tensor
-    token_ids: torch.Tensor | None = None
-
-    @classmethod
-    def from_dense(
-        cls,
-        shifted_labels: torch.Tensor,
-        logprobs: torch.Tensor,
-        token_ids: torch.Tensor | None = None,
-        *,
-        ignore_idx: int = -100,
-    ) -> CompactTeacherTargets:
-        """Compact one full-length sample row into its supervised positions.
-
-        Args:
-            shifted_labels (torch.Tensor): Full-length ``[1, T]`` labels of the sample.
-            logprobs (torch.Tensor): Full-length ``[1, T]`` or ``[1, T, K]`` Teacher logprobs.
-            token_ids (torch.Tensor | None): Full-length Top-K token ids, matching ``logprobs``.
-            ignore_idx (int): Label value of unsupervised positions.
-
-        Returns:
-            CompactTeacherTargets: The supervised-position-only targets.
-        """
-        labels = shifted_labels.reshape(-1)
-        seq_len = labels.numel()
-        # All shape / width / dtype guards run before any D2H copy: a mistakenly
-        # passed GPU full-vocab tensor must fail here instead of OOMing Host RAM.
-        if logprobs.ndim not in (2, 3) or tuple(logprobs.shape[:2]) != (1, seq_len):
-            raise ValueError(
-                f"Teacher logprobs shape {tuple(logprobs.shape)} must be (1, {seq_len}) or (1, {seq_len}, K)"
-            )
-        if logprobs.ndim == 3 and logprobs.shape[-1] > MAX_CACHED_TEACHER_TOP_K:
-            raise ValueError(
-                f"Teacher target width K={logprobs.shape[-1]} exceeds the CPU cache guard "
-                f"({MAX_CACHED_TEACHER_TOP_K}); full-vocab distillation must stream on GPU without CPU writeback"
-            )
-        if token_ids is not None:
-            if logprobs.ndim != 3:
-                raise ValueError("Teacher token ids are only valid for 3D Top-K logprobs")
-            if tuple(token_ids.shape) != tuple(logprobs.shape):
-                raise ValueError(
-                    f"Teacher token ids shape {tuple(token_ids.shape)} must match logprobs {tuple(logprobs.shape)}"
-                )
-            if token_ids.is_floating_point() or token_ids.is_complex() or token_ids.dtype == torch.bool:
-                raise ValueError(f"Teacher token ids must be integer tensors, got {token_ids.dtype}")
-
-        # Slice the supervised positions on the source device first, then move only
-        # the compact slice to CPU.
-        mask = labels != ignore_idx
-        mask_logprobs = mask.to(device=logprobs.device)
-        compact_logprobs = logprobs.detach().reshape(seq_len, *logprobs.shape[2:])[mask_logprobs]
-        compact_logprobs = compact_logprobs.to(device="cpu", dtype=torch.float32)
-        compact_ids = None
-        if token_ids is not None:
-            mask_ids = mask.to(device=token_ids.device)
-            selected_ids = token_ids.detach().reshape(seq_len, *token_ids.shape[2:])[mask_ids].to(device="cpu")
-            if selected_ids.numel() and (
-                int(selected_ids.min()) < 0 or int(selected_ids.max()) > torch.iinfo(torch.int32).max
-            ):
-                raise ValueError("Teacher token ids must fit int32")
-            compact_ids = selected_ids.to(dtype=torch.int32).contiguous()
-        return cls(logprobs=compact_logprobs.contiguous(), token_ids=compact_ids)
-
-    def expand_fields(self, shifted_labels: torch.Tensor, *, ignore_idx: int = -100) -> dict[str, torch.Tensor]:
-        """Rebuild one sample's dense CPU target fields for pack
-        materialization.
-
-        ``teacher_logprobs`` stays float32; ``target_token_ids`` widens to int64
-        because downstream loss gathers index with long tensors.
-
-        Args:
-            shifted_labels (torch.Tensor): Full-length ``[1, T]`` labels of the sample.
-            ignore_idx (int): Label value of unsupervised positions.
-
-        Returns:
-            dict[str, torch.Tensor]: Dense ``[1, T]`` / ``[1, T, K]`` target fields, zero on ignored positions.
-        """
-        mask = shifted_labels.reshape(-1) != ignore_idx
-        if int(mask.sum()) != self.logprobs.shape[0]:
-            raise ValueError(
-                f"Compact Teacher targets hold {self.logprobs.shape[0]} supervised rows but the sample has "
-                f"{int(mask.sum())}; the targets belong to a different label layout"
-            )
-        dense_shape = (1, mask.numel(), *self.logprobs.shape[1:])
-        dense_logprobs = torch.zeros(dense_shape, dtype=torch.float32)
-        dense_logprobs[0, mask] = self.logprobs
-        fields = {"teacher_logprobs": dense_logprobs}
-        if self.token_ids is not None:
-            dense_ids = torch.zeros(dense_shape, dtype=torch.long)
-            dense_ids[0, mask] = self.token_ids.long()
-            fields["target_token_ids"] = dense_ids
-        return fields
-
-
-@dataclass
-class TrainSample:
-    """CPU training tensors of one rollout sample.
-
-    ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by later stages. The source ``seq_ctx``
-    keeps object refs unresolved; each pack resolves them again from the pristine cache. ``teacher_targets`` is the
-    single Teacher slot: the Rollout Teacher adapter fills a field dict at construction, while the Train Teacher stage
-    overwrites it with :class:`CompactTeacherTargets`. ``tool_protocol`` lives outside that slot so Stage 3 never drops
-    the tool-call protocol audit rows.
-    """
-
-    seq_ctx: SequenceContext
-    shifted_labels: torch.Tensor
-    rollout_logprobs: torch.Tensor | None
-    teacher_index: int | None
-    teacher_targets: dict[str, torch.Tensor] | CompactTeacherTargets
-    tool_protocol: torch.Tensor | None = None
-    reward_score: float | None = None
-    values: torch.Tensor | None = None
-    returns: torch.Tensor | None = None
-    advantages: torch.Tensor | None = None
+_VALID_LOSS_KEYS: Final = frozenset((*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens"))
 
 
 @dataclass(frozen=True)
 class FullPack:
-    """One packed CPU training unit.
-
-    ``indices`` address ``TrainBatch`` samples, ``lengths`` are their real (unpadded) token counts and ``full_data``
-    holds the complete packed ``seq_ctx`` plus the aligned loss fields.
-    """
+    """One internal CPU pack with unresolved refs kept off the public API."""
 
     indices: tuple[int, ...]
     lengths: tuple[int, ...]
-    full_data: dict
+    seq_ctx: SequenceContext
+    loss_fields: dict[str, torch.Tensor | None]
 
 
 @dataclass(frozen=True)
@@ -208,8 +76,8 @@ class PackSpec:
     tensors itself, so ``TrainBatch`` stays the single pack-materialization exit.
 
     Args:
-        need_visual (bool): Resolve multimodal pixels and grids. False strips every
-            visual field, which is required when the model runs ``only_llm_forward``.
+        need_visual (bool): Resolve multimodal pixels and grids. False rejects samples
+            carrying pixels and strips redundant modality metadata from pure-text samples.
         need_routed_experts (bool): Resolve MoE rollout routed experts. False drops them
             (critic and Teacher forwards route on their own).
         offload_rollout_routed_experts (bool): Keep the local routed-expert shard on CPU
@@ -232,6 +100,12 @@ class PackSpec:
     sp_mesh: DeviceMesh | None = None
     device: torch.device | str = "cuda"
 
+    def __post_init__(self) -> None:
+        if self.loss_keys is not None:
+            unknown = set(self.loss_keys) - _VALID_LOSS_KEYS
+            if unknown:
+                raise ValueError(f"Unknown pack loss input keys: {sorted(unknown)}")
+
     @classmethod
     def from_model_cfg(
         cls,
@@ -247,25 +121,8 @@ class PackSpec:
     ) -> PackSpec:
         """Derive a pack spec from a role's model config.
 
-        ``need_visual`` is true only for a composed vision-language model that actually
-        runs its vision tower. ``position_layout`` is forced to ``"2d"`` whenever the
-        consumer does not run vision; otherwise the caller's layout is kept so real packs
-        and dummy packs share one ``torch.compile`` shape.
-
-        Args:
-            model_cfg (TransformerConfig | BaseComposeConfig): Model config of the consumer.
-            need_routed_experts (bool): Whether the consumer reads MoE routed experts.
-            offload_rollout_routed_experts (bool): Keep routed experts on CPU.
-            position_layout (Literal["2d", "mrope_3d"]): Position-id layout of real and
-                dummy packs.
-            loss_keys (tuple[str, ...] | None): Extra loss fields every pack must carry;
-                ``()`` materializes only ``shifted_labels`` and ``None`` requests all fields.
-            require_teacher_targets (bool): Fail fast on samples without Teacher targets.
-            sp_mesh (DeviceMesh | None): Sequence-parallel mesh.
-            device (torch.device | str): Device the ready pack is moved to.
-
-        Returns:
-            PackSpec: The consumer's exact pack requirements.
+        Composed models enable vision unless ``only_llm_forward`` is set. Consumers
+        without vision always use 2D positions; other arguments pass through unchanged.
         """
         if isinstance(model_cfg, BaseComposeConfig):
             need_visual = not getattr(model_cfg, "only_llm_forward", False)
@@ -307,20 +164,8 @@ class ReadyPack:
 
 
 class TrainBatch:
-    """Validate, materialize and round-trip one local training batch.
-
-    Args:
-        states (list[RolloutState]): This DP rank's rollout states, in plan order.
-        rank_plan (RankPlan): Local pack indices addressing ``states``.
-        attrs (TrainBatchAttr): Batch-level attributes shared by all workers.
-        teacher_adapter (DistillationTrainerAdapter): Rollout teacher target adapter.
-        pack_max_length (int): Token capacity of one pack.
-        model_cfg (TransformerConfig | BaseComposeConfig): Model config used for
-            routed-expert padding.
-        teacher_loss_keys (list[str]): Extra loss fields required on every pack.
-        distillation_config (DistillationConfig | None): Distillation config used to
-            size teacher padding fields.
-    """
+    """Own one local batch and expose only fully materialized ``ReadyPack``
+    objects."""
 
     def __init__(
         self,
@@ -340,6 +185,9 @@ class TrainBatch:
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
+        loss_config = None if distillation_config is None else distillation_config.loss_config
+        self._teacher_ignore_idx = -100 if loss_config is None else loss_config.ignore_idx
+        self._teacher_top_k = None if loss_config is None else loss_config.top_k
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
@@ -353,7 +201,17 @@ class TrainBatch:
                 if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
                     raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
 
-    def materialize(
+    def _validate_pad_to(self, *, total_tokens: int, pad_to: int | None, is_empty: bool) -> int:
+        target_length = self.pack_max_length if pad_to is None else pad_to
+        if type(target_length) is not int:
+            raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
+        if target_length < total_tokens or target_length > self.pack_max_length:
+            raise ValueError(f"pad_to ({target_length}) must be in [{total_tokens}, {self.pack_max_length}]")
+        if is_empty and target_length == 0:
+            return 1
+        return target_length
+
+    def _materialize_cpu(
         self,
         indices: tuple[int, ...],
         *,
@@ -381,13 +239,7 @@ class TrainBatch:
         total_tokens = sum(lengths)
         if total_tokens > self.pack_max_length:
             raise ValueError(f"Pack tokens {total_tokens} exceed pack_max_length {self.pack_max_length}")
-        target_length = self.pack_max_length if pad_to is None else pad_to
-        if type(target_length) is not int:
-            raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
-        if target_length < total_tokens or target_length > self.pack_max_length:
-            raise ValueError(f"pad_to ({target_length}) must be in [{total_tokens}, {self.pack_max_length}]")
-        if not samples and target_length == 0:
-            target_length = 1
+        target_length = self._validate_pad_to(total_tokens=total_tokens, pad_to=pad_to, is_empty=not samples)
         padding_len = target_length - total_tokens
 
         def _wanted(key: str) -> bool:
@@ -456,7 +308,7 @@ class TrainBatch:
             }
 
         if "trial_supervised_tokens" in self.attrs and _wanted("trial_grad_tokens"):
-            # #2444: 每条 Trial 的监督 token 总数,用于 sample 级归约;未监督位置清零。
+            # 每条 Trial 的监督 token 总数用于 sample 级归约，未监督位置清零。
             # 只有显式请求或默认全字段模式才生成,与空 pack 的 allowed_keys 判定保持一致。
             totals = self.attrs["trial_supervised_tokens"]
             counts = torch.zeros((1, target_length), dtype=torch.int32)
@@ -478,7 +330,11 @@ class TrainBatch:
             if value is None:
                 continue
             assert value.shape[1] == seq_len, f"{key}: {value.shape[1]} vs {seq_len}"
-        return FullPack(indices, lengths, {"seq_ctx": seq_ctx, **fields})
+        return FullPack(indices=indices, lengths=lengths, seq_ctx=seq_ctx, loss_fields=fields)
+
+    def pack(self, indices: Sequence[int], spec: PackSpec, *, pad_to: int | None = None) -> ReadyPack:
+        """Materialize one fully resolved, device-placed and SP-split pack."""
+        return self._materialize_pack(tuple(indices), spec, pad_to=pad_to)
 
     def iter_packs(
         self,
@@ -505,7 +361,7 @@ class TrainBatch:
             raise ValueError(f"pad_to has {len(pad_to)} entries but there are {len(pack_indices)} packs")
         for position, indices in enumerate(pack_indices):
             target_length = None if pad_to is None else pad_to[position]
-            yield self._materialize_pack(tuple(indices), spec, pad_to=target_length)
+            yield self.pack(indices, spec, pad_to=target_length)
 
     def make_dummy_pack(self, spec: PackSpec, *, length: int | None = None) -> ReadyPack:
         """Build an architecture-matched all-padding pack.
@@ -532,7 +388,7 @@ class TrainBatch:
         # Routed experts are attached after the SP split so a 256K dummy never builds
         # a full-length route table; the length tick is filled as pack-level padding.
         ready_seq = seq_ctx.to(spec.device).split(spec.sp_mesh)
-        self._attach_routed_experts_shard(ready_seq, (dummy_len,), spec=spec)
+        self._attach_routed_experts_shard(ready_seq, (_RoutedExpertsPadding(dummy_len),), spec=spec)
         loss_fields: dict[str, torch.Tensor | None] = {
             "shifted_labels": torch.full((1, dummy_len), -100, dtype=torch.long)
         }
@@ -571,7 +427,7 @@ class TrainBatch:
         slot.
 
         The Teacher output covers the sample's full token row; only supervised
-        positions (``shifted_labels != -100``) are kept, so prompt and padding
+        positions (``shifted_labels != ignore_idx``) are kept, so prompt and padding
         rows never reach Host RAM.
 
         Args:
@@ -586,7 +442,13 @@ class TrainBatch:
         # ``from_dense`` owns the shape / dtype / width validation; add only the
         # sample context here so the same failure is traceable to one sample.
         try:
-            sample.teacher_targets = CompactTeacherTargets.from_dense(sample.shifted_labels, logprobs, token_ids)
+            sample.teacher_targets = CompactTeacherTargets.from_dense(
+                sample.shifted_labels,
+                logprobs,
+                token_ids,
+                ignore_idx=self._teacher_ignore_idx,
+                expected_top_k=self._teacher_top_k,
+            )
         except ValueError as exc:
             raise ValueError(f"Sample {sample_idx}: {exc}") from exc
 
@@ -784,23 +646,21 @@ class TrainBatch:
             required: tuple[str, ...] = ("teacher_logprobs",)
             if self.distillation_config is not None and self.distillation_config.loss_config.uses_topk_targets:
                 required = ("teacher_logprobs", "target_token_ids")
-            # ``teacher_indices`` only routes samples, so it never satisfies a
-            # target check on its own. Both target sources count: the Rollout
-            # Teacher field dict and CompactTeacherTargets.
+            # ``teacher_indices`` 只负责路由，不能替代真实 Teacher 目标。
             for index in indices:
                 targets = self._samples[index].teacher_targets
-                available: Mapping[str, torch.Tensor | None]
-                if isinstance(targets, CompactTeacherTargets):
-                    available = {"teacher_logprobs": targets.logprobs, "target_token_ids": targets.token_ids}
-                else:
-                    available = targets
+                available = (
+                    {}
+                    if targets is None
+                    else {"teacher_logprobs": targets.logprobs, "target_token_ids": targets.token_ids}
+                )
                 missing = [key for key in required if available.get(key) is None]
                 if missing:
                     raise ValueError(f"Sample {index} is missing Teacher targets {missing} before this stage")
         # ``loss_keys=()`` means "only shifted_labels"; ``None`` requests the full set.
         allowed_keys = None if spec.loss_keys is None else {"shifted_labels", *spec.loss_keys}
-        full_pack = self.materialize(indices, requested_keys=allowed_keys, pad_to=pad_to)
-        seq_ctx = full_pack.full_data["seq_ctx"]
+        full_pack = self._materialize_cpu(indices, requested_keys=allowed_keys, pad_to=pad_to)
+        seq_ctx = full_pack.seq_ctx
         # 先暂存 raw refs 并置空：全长路由表不参与 to(device)/split(sp_mesh),
         # 避免 SequenceContext 出现「input_ids 未切、routed_experts 已切」的半切分态。
         # full_pack 是每次物化的新外层对象,TrainSample 缓存的原 Ref 不会被改动。
@@ -816,20 +676,17 @@ class TrainBatch:
         ready_seq_ctx = seq_ctx.copy(position_ids=None) if drop_3d_position_ids else seq_ctx.copy()
         ready_seq_ctx = ready_seq_ctx.to(spec.device).split(spec.sp_mesh)
         self._attach_routed_experts_shard(ready_seq_ctx, raw_routed_experts, spec=spec)
-        loss_fields = {key: value for key, value in full_pack.full_data.items() if key != "seq_ctx"}
         return ReadyPack(
             indices=full_pack.indices,
             seq_ctx=ready_seq_ctx,
-            loss_fields=loss_fields,
+            loss_fields=full_pack.loss_fields,
             lengths=full_pack.lengths,
         )
 
     def _make_all_padding_pack(self, spec: PackSpec, *, length: int | None = None) -> ReadyPack:
         # RLDataPacker emits () for DP ranks with fewer packs; those slots still have to
         # run a forward on every rank, so materialize them as a real padding pack.
-        target_len = self.pack_max_length if length is None else length
-        if target_len == 0:
-            target_len = 1
+        target_len = self._validate_pad_to(total_tokens=0, pad_to=length, is_empty=True)
         pack = self.make_dummy_pack(spec, length=target_len)
         allowed_keys = None if spec.loss_keys is None else {"shifted_labels", *spec.loss_keys}
         loss_fields: dict[str, torch.Tensor | None] = dict(pack.loss_fields)
@@ -856,7 +713,7 @@ class TrainBatch:
     ) -> dict[str, torch.Tensor | None]:
         """Build the loss fields of an all-padding pack.
 
-        One key set serves both ``materialize(())`` and empty scheduling slots: every
+        One key set serves both ``_materialize_cpu(())`` and empty scheduling slots: every
         always-present key stays in the dict (``None`` when not requested or disabled),
         while batch-gated Teacher keys appear only when this batch enables and the
         consumer requests them.
@@ -865,7 +722,7 @@ class TrainBatch:
         fields: dict[str, torch.Tensor | None] = {}
         for key in dict.fromkeys((*_ALWAYS_PRESENT_LOSS_KEYS, *batch_keys, *explicit_keys)):
             if key == "trial_grad_tokens":
-                # 只由下方 attr 单点条件生成，避免无 trial_supervised_tokens 时空/真实 pack 分叉（P2-1）。
+                # 仅由下方 attr 单点条件生成，保证空调度 pack 与真实 pack 的字段集合一致。
                 continue
             if requested_keys is not None and key not in requested_keys:
                 if key in _ALWAYS_PRESENT_LOSS_KEYS:
@@ -891,9 +748,11 @@ class TrainBatch:
         if spec.need_visual:
             resolve_mm_inputs(seq_ctx, sp_mesh=spec.sp_mesh)
         else:
-            # only_llm_forward models assert that no visual payload reaches them.
-            seq_ctx.pixel_values = None
-            seq_ctx.pixel_values_videos = None
+            visual_fields = [name for name in MM_PIXEL_FIELDS if getattr(seq_ctx, name, None) is not None]
+            if visual_fields:
+                # 非视觉 consumer 收到真实像素属于配置错误；必须在 ray.get 之前对称 fail-fast。
+                raise ValueError(f"A plain-text or only_llm_forward consumer cannot accept {visual_fields}")
+            # 混合 VLM batch 的纯文本样本只清理冗余元数据，并在外层重建 2D 位置。
             seq_ctx.image_grid_thw = None
             seq_ctx.video_grid_thw = None
             seq_ctx.mm_token_type_ids = None
@@ -981,12 +840,21 @@ class TrainBatch:
             teacher_index = int(flat_indices[0])
             if teacher_index < 0:
                 teacher_index = None
+        compact_targets = None
+        if "teacher_logprobs" in teacher_targets:
+            compact_targets = CompactTeacherTargets.from_dense(
+                shifted_labels_t,
+                teacher_targets["teacher_logprobs"],
+                teacher_targets.get("target_token_ids"),
+                ignore_idx=self._teacher_ignore_idx,
+                expected_top_k=self._teacher_top_k,
+            )
         return TrainSample(
             seq_ctx=seq_ctx,
             shifted_labels=shifted_labels_t,
             rollout_logprobs=rollout_logprobs,
             teacher_index=teacher_index,
-            teacher_targets=teacher_targets,
+            teacher_targets=compact_targets,
             tool_protocol=tool_protocol,
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
@@ -1007,11 +875,8 @@ class TrainBatch:
         """
         targets = sample.teacher_targets
         fields: dict[str, torch.Tensor] = {}
-        if "teacher_logprobs" in keys or "target_token_ids" in keys:
-            if isinstance(targets, CompactTeacherTargets):
-                fields.update(targets.expand_fields(sample.shifted_labels))
-            else:
-                fields.update(targets)
+        if targets is not None and ("teacher_logprobs" in keys or "target_token_ids" in keys):
+            fields.update(targets.expand_fields(sample.shifted_labels, ignore_idx=self._teacher_ignore_idx))
         if "tool_protocol" in keys and sample.tool_protocol is not None:
             fields["tool_protocol"] = sample.tool_protocol
         if "teacher_indices" in keys and sample.teacher_index is not None:
@@ -1047,82 +912,9 @@ class TrainBatch:
             position_layout="mrope_3d" if self.attrs["use_3d_position_ids"] else "2d",
         )
         if self.attrs["has_routed_experts"]:
-            # 占位张量只携带 padding 行数;真实路由值在 SP 切分后按全局位置确定性填充,
-            # 这里绝不能调用 randint: 否则 materialize() 就会扰动全局 CPU RNG。
-            pad_seq_ctx.rollout_routed_experts = torch.zeros((padding_len, 1, 1), dtype=torch.long)
+            # 显式哨兵只携带行数；SP 切分后按全局位置确定性填充，且不分配假路由张量。
+            pad_seq_ctx.rollout_routed_experts = _RoutedExpertsPadding(padding_len)  # type: ignore[assignment]
         return pad_seq_ctx
-
-
-def get_train_seq_ctx(
-    input_ids: torch.LongTensor,
-    position_ids: np.ndarray | None = None,
-    multimodal_train_info: dict | None = None,
-    *,
-    prompt_length: int | None = None,
-) -> SequenceContext:
-    """Build a CPU ``SequenceContext`` for one training sample.
-
-    Args:
-        input_ids (torch.LongTensor): Model input tokens with shape ``(1, seq_len)``.
-        position_ids (np.ndarray | None): Optional position ids. A 3D array triggers
-            the VLM MRoPE layout; a prompt-only position segment is extended to cover
-            the whole input.
-        multimodal_train_info (dict | None): Optional multimodal payload with
-            image/video pixels, grids and prompt modality IDs.
-        prompt_length (int | None): Expanded prompt length before response tokens.
-            Defaults to the whole input for prompt-only callers.
-
-    Returns:
-        SequenceContext: The CPU sequence context of the sample.
-    """
-    if prompt_length is not None and not 0 <= prompt_length <= input_ids.size(-1):
-        raise ValueError(f"prompt_length {prompt_length} is outside training sequence length {input_ids.size(-1)}")
-    seq_ctx = SequenceContext.from_input_ids((input_ids,), device="cpu")
-    position_ids_t = _to_cpu_tensor(position_ids, dtype=torch.long)
-    if position_ids_t is not None and len(position_ids_t.shape) == 3:
-        # Match get_rope_index_3: response text continues from a single global
-        # max(T, H, W), not per-axis maxima.
-        num_extend = input_ids.size(-1) - position_ids_t.size(-1)
-        if num_extend > 0:
-            max_value = position_ids_t.amax()
-            response_position_ids = (
-                torch.arange(1, num_extend + 1, device=position_ids_t.device, dtype=position_ids_t.dtype)
-                .view(1, 1, -1)
-                .expand(3, 1, -1)
-                + max_value
-            )
-            position_ids_t = torch.cat([position_ids_t, response_position_ids], dim=-1)
-        seq_ctx.position_ids = position_ids_t  # type: ignore[assignment]
-        assert position_ids_t.size(-1) == input_ids.size(-1)
-
-    if multimodal_train_info:
-        seq_ctx.pixel_values = multimodal_train_info.get("pixel_values")
-        seq_ctx.image_grid_thw = _to_cpu_tensor(multimodal_train_info.get("image_grid_thw"), dtype=torch.long)
-        seq_ctx.pixel_values_videos = multimodal_train_info.get("pixel_values_videos")
-        seq_ctx.video_grid_thw = _to_cpu_tensor(multimodal_train_info.get("video_grid_thw"), dtype=torch.long)
-        mm_token_type_ids = _to_cpu_tensor(multimodal_train_info.get("mm_token_type_ids"), dtype=torch.long)
-        if mm_token_type_ids is not None:
-            expected_prompt_length = input_ids.size(-1) if prompt_length is None else prompt_length
-            if mm_token_type_ids.shape == (1, expected_prompt_length):
-                # Prompt-only coverage: TrainBatch has already dropped the last input
-                # token; response inputs are text, so the response region stays 0.
-                seq_ctx.mm_token_type_ids = torch.nn.functional.pad(
-                    mm_token_type_ids, (0, input_ids.size(-1) - expected_prompt_length), value=0
-                )
-            elif mm_token_type_ids.shape == (1, input_ids.size(-1)):
-                # Full-sequence coverage: the producer (e.g. an agentic loop whose tool
-                # results carry images) already marked visual tokens in the response region.
-                seq_ctx.mm_token_type_ids = mm_token_type_ids
-            else:
-                raise ValueError(
-                    f"mm_token_type_ids shape {tuple(mm_token_type_ids.shape)} does not match "
-                    f"training prompt shape (1, {expected_prompt_length}) or full sequence "
-                    f"shape (1, {input_ids.size(-1)})"
-                )
-        num_img_tokens = multimodal_train_info.get("num_img_tokens")
-        if num_img_tokens is not None:
-            seq_ctx.num_img_tokens = [num_img_tokens]
-    return seq_ctx
 
 
 def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
@@ -1147,20 +939,10 @@ def _fetch_unique_mm_refs(refs: list[ray.ObjectRef]) -> tuple[list[torch.Tensor]
 
 
 def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
-    """Materialize multimodal pixel-value object refs into one CPU tensor.
+    """Resolve and deduplicate multimodal pixel refs into one CPU tensor.
 
-    Repeated refs in one field are fetched once and expanded back in original
-    order. Under SP (NCCL or Gloo), only ``sp_rank == 0`` calls ``ray.get`` and
-    broadcasts one contiguous tensor (plus ``(row_counts, order)`` when refs
-    repeat) via :func:`broadcast_batch`; unsupported backends fall back to
-    per-rank ``ray.get``.
-
-    Args:
-        seq_ctx (SequenceContext): Packed CPU context whose pixel refs are resolved.
-        sp_mesh (DeviceMesh | None): Optional sequence-parallel mesh.
-
-    Returns:
-        None
+    Under supported SP backends, rank 0 fetches and broadcasts one contiguous tensor plus restoration metadata; other
+    backends fetch locally on every rank.
     """
     sp_group = _get_sp_process_group(sp_mesh)
     for name in MM_PIXEL_FIELDS:
@@ -1215,181 +997,3 @@ def _chunked_padding_seq_ctx(length: int, *, position_layout: PositionLayout) ->
             dim=-1,
         )  # type: ignore[assignment]
     return seq_ctx
-
-
-def _build_routed_experts_shard(
-    raw_routed_experts: object,
-    *,
-    total_len: int,
-    shard_start: int,
-    shard_size: int,
-    model_cfg: TransformerConfig | BaseComposeConfig,
-) -> torch.Tensor | None:
-    """Resolve the pack refs and stream-copy only this SP rank's route rows.
-
-    Every rank fetches and validates the whole pack before clipping to
-    ``[shard_start, shard_start + shard_size)``, so an out-of-range expert id or a
-    row-count mismatch fails symmetrically on all SP ranks before any collective runs.
-    A single ``1/sp_size`` output is allocated; the full-length table never exists.
-
-    Args:
-        raw_routed_experts (object): Raw per-sample refs (``ray.ObjectRef`` or
-            ``list[ray.ObjectRef]``) or a padding placeholder.
-        total_len (int): Un-padded global token count of the pack.
-        shard_start (int): Global offset of this SP rank's first local token.
-        shard_size (int): Local token count of this SP rank.
-        model_cfg (TransformerConfig | BaseComposeConfig): Model config carrying the MoE sizes.
-
-    Returns:
-        torch.Tensor | None: Local routed-expert shard, or None for dense models.
-    """
-    language_cfg = _language_cfg(model_cfg)
-    n_routed_experts = getattr(language_cfg, "n_routed_experts", 0)
-    if not n_routed_experts:
-        return None
-    num_layers = language_cfg.num_hidden_layers
-    num_experts = language_cfg.num_experts_per_tok
-    storage_dtype = _rollout_routed_experts_storage_dtype(n_routed_experts)
-
-    if not isinstance(raw_routed_experts, (list, tuple)):
-        raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(raw_routed_experts)}")
-    entries: Sequence[object] = raw_routed_experts
-
-    # 先把 pack 内所有 Ref 收齐并一次性 ray.get: 各 SP rank 拉取的条目集合完全一致,
-    # 后续校验才能在进入任何集体通信前对称报错。
-    pending_refs: list[ray.ObjectRef] = []
-    for entry in entries:
-        if isinstance(entry, ray.ObjectRef):
-            pending_refs.append(entry)
-        elif isinstance(entry, list):
-            for ref in entry:
-                if not isinstance(ref, ray.ObjectRef):
-                    raise ValueError(f"Invalid rollout_routed_expert_refs element type: {type(ref)}")
-                pending_refs.append(ref)
-        elif isinstance(entry, bool) or not isinstance(entry, (int, torch.Tensor)):
-            raise ValueError(f"Invalid rollout_routed_expert_refs type: {type(entry)}")
-
-    resolved_refs = ray.get(pending_refs) if pending_refs else []
-    shard_end = shard_start + shard_size
-    out = torch.empty((shard_size, num_layers, num_experts), dtype=storage_dtype)
-
-    pos = 0
-    ref_idx = 0
-    for entry in entries:
-        step: int | None = None
-        if isinstance(entry, int):
-            step = entry
-        elif isinstance(entry, torch.Tensor):
-            step = entry.size(0)
-        if step is not None:
-            # Pack 内 padding 槽位: 用全局位置确定性路由填充, 保证 MoE EP 均衡。
-            ov_start, ov_end = max(pos, shard_start), min(pos + step, shard_end)
-            if ov_start < ov_end:
-                _fill_padding_routed_experts(
-                    out[ov_start - shard_start : ov_end - shard_start],
-                    global_start=ov_start,
-                    n_routed_experts=n_routed_experts,
-                )
-            pos += step
-            continue
-        # 多轮轨迹首行是 SessionServer 首轮前置的全零对齐行（见 session_server.py），打包前统一丢弃 1 行。
-        if isinstance(entry, list):
-            n_chunks, drop = len(entry), 1
-        else:
-            n_chunks, drop = 1, 0
-        for chunk in resolved_refs[ref_idx : ref_idx + n_chunks]:
-            arr: np.ndarray = np.asarray(chunk).reshape(-1, num_layers, num_experts)
-            if drop:
-                n_drop = min(drop, arr.shape[0])
-                arr, drop = arr[n_drop:], drop - n_drop
-            if arr.shape[0] == 0:
-                continue
-            # 越界校验先于区间裁剪: 坏样本即使落在别的 rank 分片内, 本 rank 也对称报错。
-            if storage_dtype == torch.uint16:
-                _validate_routed_experts_uint16_range(arr)
-            ov_start, ov_end = max(pos, shard_start), min(pos + arr.shape[0], shard_end)
-            if ov_start < ov_end:
-                out[ov_start - shard_start : ov_end - shard_start].numpy()[:] = arr[ov_start - pos : ov_end - pos]
-            pos += arr.shape[0]
-        ref_idx += n_chunks
-
-    del resolved_refs
-    assert pos == total_len, f"rollout_routed_experts.size(0) {pos} != input_ids.size(1) {total_len}"
-    if shard_end > total_len:
-        # 非整除 SP 对齐尾与 SequenceContext.split() 的补零逐比特一致。
-        out[max(0, total_len - shard_start) :].zero_()
-    return out
-
-
-def _fill_padding_routed_experts(dst: torch.Tensor, *, global_start: int, n_routed_experts: int) -> None:
-    """Fill padding routes deterministically and evenly across experts.
-
-    ``expert_id(g, l, k) = (g * num_experts_per_tok + l + k) % n_routed_experts`` is a
-    pure function of the global token position, so every SP rank derives bit-identical
-    padding rows without touching PyTorch's global CPU RNG, and DeepEP fans each padding
-    token out across experts evenly instead of piling every row onto expert 0.
-
-    Args:
-        dst (torch.Tensor): Local ``(n_tokens, num_layers, num_experts)`` slice to fill.
-        global_start (int): Global position of ``dst[0]``.
-        n_routed_experts (int): Number of routed experts.
-    """
-    n_tokens, num_layers, num_experts = dst.shape
-    if n_tokens == 0:
-        return
-    period = n_routed_experts // math.gcd(n_routed_experts, num_experts)
-    layer_slot = torch.arange(num_layers, dtype=torch.int64).view(1, num_layers, 1) + torch.arange(
-        num_experts, dtype=torch.int64
-    ).view(1, 1, num_experts)
-    if period <= 1024 and n_tokens > period:
-        # 周期 tile 只有 (P, L, K), 大 pack padding 也能按 L1 缓存级小块平铺。
-        offsets = (torch.arange(period, dtype=torch.int64) * num_experts).view(period, 1, 1)
-        tile = ((offsets + layer_slot) % n_routed_experts).to(dst.dtype)
-        phase = global_start % period
-        if phase:
-            tile = torch.roll(tile, shifts=-phase, dims=0)
-        for start in range(0, n_tokens, period):
-            end = min(start + period, n_tokens)
-            dst[start:end].copy_(tile[: end - start])
-        return
-    for start in range(0, n_tokens, 256):
-        end = min(start + 256, n_tokens)
-        positions = (torch.arange(global_start + start, global_start + end, dtype=torch.int64) * num_experts).view(
-            -1, 1, 1
-        )
-        dst[start:end].copy_(((positions + layer_slot) % n_routed_experts).to(dst.dtype))
-
-
-def _validate_routed_experts_uint16_range(rollout_routed_experts: np.ndarray) -> None:
-    """Verify non-compact routed-expert IDs fit uint16 before narrowing copy.
-
-    Args:
-        rollout_routed_experts (np.ndarray): One resolved chunk of expert ids.
-    """
-    if rollout_routed_experts.size == 0 or rollout_routed_experts.dtype in (np.uint8, np.uint16):
-        # uint8/uint16 必然可表示, 跳过全表 min/max 扫描 (LMDeploy uint16 零开销)。
-        return
-    min_expert_id = rollout_routed_experts.min()
-    max_expert_id = rollout_routed_experts.max()
-    if min_expert_id < 0 or max_expert_id >= _UINT16_CAPACITY:
-        raise ValueError(
-            f"Routed-expert IDs cannot be represented as uint16: min={min_expert_id}, max={max_expert_id}"
-        )
-
-
-def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig):
-    return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
-
-
-def _to_cpu_tensor(value: np.ndarray | None, *, dtype: torch.dtype | None = None) -> torch.Tensor | None:
-    if value is None:
-        return None
-    assert isinstance(value, np.ndarray), f"Expected np.ndarray, got {type(value)}"
-    return torch.as_tensor(value, dtype=dtype, device="cpu")
-
-
-def _rollout_routed_experts_storage_dtype(n_routed_experts: int) -> torch.dtype:
-    """Choose a compact lossless dtype for stored routed-expert IDs."""
-    if n_routed_experts <= _UINT16_CAPACITY:
-        return torch.uint16
-    return torch.long

@@ -81,7 +81,14 @@ from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan
-from xtuner.v1.rl.trainer.train_batch import TrainBatch
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
+
+
+def _pack(batch, indices):
+    return batch.pack(
+        indices,
+        PackSpec(need_visual=False, need_routed_experts=False, loss_keys=None, device="cpu"),
+    )
 
 
 OPEN, CLOSE, KEY, END_KEY, VALUE, END_VALUE, THINK, END_THINK = range(8)
@@ -771,7 +778,7 @@ class TestCommonLayerToolMasking:
         }
         part.validate_training()
 
-        # 经 TrainBatch.materialize 验证 shifted_labels 坐标对齐：[3, 6) 映射为 shifted [2, 5)。
+        # 经 TrainBatch.pack 验证 shifted_labels 坐标对齐：[3, 6) 映射为 shifted [2, 5)。
         model = Qwen3Dense4BConfig()
         batch = TrainBatch(
             [part],
@@ -784,7 +791,7 @@ class TestCommonLayerToolMasking:
             distillation_config=None,
         )
         batch.set_advantages([1.0])
-        materialized = batch.materialize((0,)).full_data
+        materialized = _pack(batch, (0,)).loss_fields
         assert materialized["shifted_labels"].tolist() == [
             [-100, TEXT, -100, -100, -100, OPEN, FREE, CLOSE, -100, -100]
         ]
@@ -1291,7 +1298,7 @@ class TestGRPOToolMasking:
             distillation_config=None,
         )
         batch.set_advantages([1.0])
-        data = batch.materialize((0,)).full_data
+        data = _pack(batch, (0,)).loss_fields
         assert data["shifted_labels"].tolist() == [[TEXT, -100, -100, -100, FREE]]
         assert data["trial_grad_tokens"].tolist() == [[2, 0, 0, 0, 2]]
 
@@ -1386,7 +1393,7 @@ class TestGRPOToolMasking:
             distillation_config=None,
         )
         batch.set_advantages([1.0, 1.0])
-        data = batch.materialize((0, 1)).full_data
+        data = _pack(batch, (0, 1)).loss_fields
         data["old_logprobs"] = torch.zeros(1, 9)
         cfg = GRPOLossConfig(policy_loss_cfg={"loss_type": "vanilla"}, loss_reduction="sample")
         ctx = cfg.build(data, device="cpu")
@@ -1444,7 +1451,7 @@ class TestDistillationToolProtocol:
                 distillation_config=cfg,
             )
             batch.set_advantages([0.0])
-            data = batch.materialize((0,)).full_data
+            data = _pack(batch, (0,)).loss_fields
             if start:
                 data = {key: data[key][:, start:] for key in ("shifted_labels", "advantages", *keys)}
             data["teacher_logprobs"] = teacher_lp[:, start:]
@@ -1494,11 +1501,11 @@ class TestDistillationToolProtocol:
                 distillation_config=mixed_cfg,
             )
             mixed_batch.set_advantages([0.0, 0.0])
-            mixed_data = mixed_batch.materialize((1, 0)).full_data
+            mixed_data = _pack(mixed_batch, (1, 0)).loss_fields
             assert mixed_data["tool_protocol"][:, :seq_len].eq(-1).all()
             assert mixed_data["tool_protocol"][:, seq_len : seq_len + 3, 0].eq(1).all()
             assert mixed_data["tool_protocol"][:, seq_len * 2 :].eq(-1).all()
-            assert mixed_batch.materialize(()).full_data["tool_protocol"].eq(-1).all()
+            assert _pack(mixed_batch, ()).loss_fields["tool_protocol"].eq(-1).all()
 
     @pytest.mark.parametrize("chunk", [False, True])
     def test_opd_audit_only_preserves_loss_and_grad(self, chunk):

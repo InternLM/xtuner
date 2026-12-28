@@ -219,7 +219,7 @@ class ActorWorker(RoleWorker):
         if "rollout_logprobs" in batch.attrs["pack_loss_keys"]:
             keys.append("rollout_logprobs")
         if "trial_supervised_tokens" in batch.attrs:
-            # #2444: sample 级归约的 pack 必须带 trial_grad_tokens，空调度 pack 也要全零补齐。
+            # sample 级归约的 pack 必须带 trial_grad_tokens，空调度 pack 也要全零补齐。
             keys.append("trial_grad_tokens")
         if include_teacher_keys:
             keys.extend(self.teacher_loss_keys())
@@ -566,7 +566,7 @@ class ActorWorker(RoleWorker):
             loss_ctx = item["loss_ctx"]
             assert loss_ctx is not None, "step 0 items must carry loss contexts"
             ctx = cast(BaseRLLossContext, loss_ctx["lm"])
-            # consume_* 会把捕获的 start logprobs 写回 ctx.loss_kwargs.old_logprobs（Nit #1/#2）。
+            # consume_* 只消费一次捕获并写回 old_logprobs，同时复位开关防止后续 step 累积。
             ctx.consume_captured_logprobs()
             self._accumulate_policy_stats(stats, ctx, item["seq_ctx"].seq_lens_q)
         self._finalize_old_policy_metrics(

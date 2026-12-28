@@ -220,27 +220,29 @@ def _make_worker(config: DistillationLossConfig, engine: _FakeEngine) -> ActorWo
         pack_max_length=PACK_MAX_LENGTH,
         distillation_config=teacher_config,
     )
-    worker.loss_cfg = config
-    worker.device = "cpu"
-    worker.rank = 0
-    worker.logger = logging.getLogger("test_actor_worker_fast_path")
-    worker.sp_mesh = _FakeSpMesh()
-    worker.engine = engine
-    worker.logprob_cfg = LogProbConfig(chunk_size=None, mode="eager")
-    worker.lr_scheduler = None
-    worker._has_ref = False
-    worker._train_teacher_manager = None
-    worker.mtp_cfgs = []
-    worker._mtp_trainable_parameters = []
-    worker._sft_dataloader = None
-    worker._rollout_steps_per_sft = 1000
-    worker._rollout_step = 0
-    worker._global_train_step = 0
-    worker._global_grad_tokens = None
-    worker._profile_step = set()
-    worker._profile_time = False
-    worker._profile_memory = False
-    worker.log_dir = None
+    worker.__dict__.update(
+        loss_cfg=config,
+        device="cpu",
+        rank=0,
+        logger=logging.getLogger("test_actor_worker_fast_path"),
+        sp_mesh=_FakeSpMesh(),
+        engine=engine,
+        logprob_cfg=LogProbConfig(chunk_size=None, mode="eager"),
+        lr_scheduler=None,
+        _has_ref=False,
+        _train_teacher_manager=None,
+        mtp_cfgs=[],
+        _mtp_trainable_parameters=[],
+        _sft_dataloader=None,
+        _rollout_steps_per_sft=1000,
+        _rollout_step=0,
+        _global_train_step=0,
+        _global_grad_tokens=None,
+        _profile_step=set(),
+        _profile_time=False,
+        _profile_memory=False,
+        log_dir=None,
+    )
     return worker
 
 
@@ -279,15 +281,16 @@ class TestActorWorkerFastPath(unittest.TestCase):
         # nor retained any chunk.
         step0_ctxs, step1_ctxs = fast_engine.step_contexts
         self.assertEqual(len(step0_ctxs), 2)
-        self.assertTrue(all(ctx._start_logprobs_chunks == [] for ctx in step0_ctxs))
         self.assertTrue(all(ctx.loss_kwargs.old_logprobs is not None for ctx in step0_ctxs))
-        # 消费后开关自动复位，后续 step 不再累积（Nit #2）。
+        # 消费后开关自动复位，公开消费接口不能重复读取；后续 step 未捕获时同样报错。
         self.assertTrue(all(not ctx.capture_start_logprobs for ctx in step0_ctxs))
-        # 快路径不跑任何 CPU iter_packs 快照物化（Nit #3）。
+        # 快路径不跑任何 CPU iter_packs 快照物化。
         self.assertEqual(fast_result["packing_pack_time_s"], 0.0)
         self.assertEqual(len(step1_ctxs), 1)
-        self.assertTrue(all(ctx._start_logprobs_chunks == [] for ctx in step1_ctxs))
         self.assertFalse(step1_ctxs[0].capture_start_logprobs)
+        for ctx in (*step0_ctxs, *step1_ctxs):
+            with self.assertRaises(AssertionError):
+                ctx.consume_captured_logprobs()
 
         # The normal path scores the same step-0 packs for comparison.
         normal_engine = _FakeEngine()
@@ -331,7 +334,9 @@ class TestActorWorkerFastPath(unittest.TestCase):
         self.assertEqual(engine.train_step_calls, 2)
         # Step 0 materializes the real pack plus the empty scheduling pack on every rank.
         self.assertEqual(len(engine.step_contexts[0]), 2)
-        self.assertTrue(all(ctx._start_logprobs_chunks == [] for ctx in engine.step_contexts[0]))
+        for ctx in engine.step_contexts[0]:
+            with self.assertRaises(AssertionError):
+                ctx.consume_captured_logprobs()
 
     def test_fast_path_reads_teacher_targets_from_train_batch(self) -> None:
         # 行为:Stage 4 的 loss ctx 从 TrainBatch 紧凑槽位展开 Teacher 目标,

@@ -150,8 +150,6 @@ class RolloutState(BaseModel):
     proxy_attn_flops: float | None = None
     data_source: dict[str, Any] | str | None = None
     mm_info: MultimodalInfo | None = None
-    # 与 routed_experts_shared 对称：Sampler 跨 K 份 sibling 共享像素 Ray Ref 时置 True。
-    mm_info_shared: bool = False
     reward_model: dict[str, Any] | None = None
 
     # --- InferEngine 输入 ---
@@ -211,12 +209,11 @@ class RolloutState(BaseModel):
         else:
             self.uid = self.rollout_id
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
+    def __setstate__(self, state: Any) -> None:
         super().__setstate__(state)
-        # 兼容 PR 5 之前由 torch.save/pickle 落盘的历史 replay_buffer.pth：Pydantic v2 的
-        # __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
-        if "mm_info_shared" not in self.__dict__:
-            object.__setattr__(self, "mm_info_shared", False)
+        # 兼容早于 mm_info_shared 字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
+        # Pydantic v2 的 __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
+        self.__dict__.setdefault("mm_info_shared", False)
 
     def clone_for_attempt(
         self,

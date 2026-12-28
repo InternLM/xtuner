@@ -2,9 +2,9 @@
 
 Covered behavior:
 - TestRLGlm53VLTokenize: real GLM-5.3 processor/tokenizer end-to-end (requires ``GLM_5_3_FLASH_PATH``).
-- TestGlm53CodecCpuContract: 无权重 CPU 契约——``include_raw_prompt_ids`` 的字面特殊 token 保真（R5）、
-  ``Glm53VLCodec.inspect()`` 的非零 token 计数（防 4 元组解包回归）、``include_raw_prompt_ids`` 与
-  ``max_length`` 互斥（S9）以及 ``_rollout_state`` 对 ``extra_info`` / ``data_judger_mapping`` 的失败口径（MF #3）。
+- TestGlm53CodecCpuContract: 无权重 CPU 契约——``include_raw_prompt_ids`` 的字面特殊 token 保真、
+  ``Glm53VLCodec.inspect()`` 的非零 token 计数、``include_raw_prompt_ids`` 与 ``max_length`` 互斥，
+  以及 ``_rollout_state`` 对 ``extra_info`` / ``data_judger_mapping`` 的失败口径。
   - test_include_raw_prompt_ids_preserves_literal_special_tokens_under_expansion
   - test_inspect_counts_tokens_for_text_and_image
   - test_render_rejects_raw_prompt_ids_with_max_length
@@ -22,12 +22,16 @@ import numpy as np
 import pytest
 import ray
 import torch
+from glm53_stub_utils import (
+    _IMAGE_CTRL,
+    _THINK_CTRL,
+    _USER_CTRL,
+    _FakeFastTokenizer,
+    _StubGlm53Processor,
+)
 from PIL import Image
-from tokenizers import Tokenizer as HFTokenizer
-from tokenizers import models as hf_models
-from tokenizers import pre_tokenizers as hf_pre_tokenizers
 
-from transformers import AddedToken, AutoTokenizer
+from transformers import AutoTokenizer
 from xtuner.v1.data_proto.messages.glm53_chat import render_glm53_chat
 from xtuner.v1.data_proto.rl_data import Status
 from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_codec as glm53_vl_codec_module
@@ -39,11 +43,10 @@ from xtuner.v1.model.compose.glm53 import Glm53BaseConfig
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoop
 from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter, TrainTeacherConfig
-from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager
 from xtuner.v1.rl.loss import DistillationLossConfig
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_mm_inputs
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch
 
 
 @pytest.fixture(scope="module")
@@ -137,22 +140,25 @@ class TestRLGlm53VLTokenize:
             teacher_loss_keys=["teacher_indices"],
             distillation_config=None,
         )
-        packed_batch = batch.materialize((0,)).full_data
-        packed = packed_batch["seq_ctx"]
-        assert packed.input_ids.tolist() == [prompt + [10, 11, 0, 0, 0]]
-        resolve_mm_inputs(packed)
+        spec = PackSpec(
+            need_visual=True,
+            need_routed_experts=False,
+            position_layout="mrope_3d" if prepared["batch_attr"]["use_3d_position_ids"] else "2d",
+            loss_keys=("teacher_indices",),
+            device="cpu",
+        )
+        packed = batch.pack((0,), spec)
+        assert packed.seq_ctx.input_ids.tolist() == [prompt + [10, 11, 0, 0, 0]]
         # Each worker stage must be able to re-materialize the same pristine source refs.
-        repeated = batch.materialize((0,)).full_data["seq_ctx"]
-        resolve_mm_inputs(repeated)
+        repeated = batch.pack((0,), spec).seq_ctx
         for field in ("pixel_values", "pixel_values_videos"):
-            values = getattr(packed, field)
+            values = getattr(packed.seq_ctx, field)
             if values is not None:
                 assert getattr(repeated, field).equal(values)
-        assert packed_batch["teacher_indices"][0, -3:].tolist() == [-1] * 3
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(packed, is_composed=True)
-        assert teacher.mm_token_type_ids.shape == teacher.input_ids.shape
-        np.testing.assert_array_equal(teacher.mm_token_type_ids[0, : len(prompt)], mm_ids[0])
-        assert teacher.mm_token_type_ids[0, -5:].tolist() == [0] * 5
+        assert packed.loss_fields["teacher_indices"][0, -3:].tolist() == [-1] * 3
+        assert packed.seq_ctx.mm_token_type_ids.shape == packed.seq_ctx.input_ids.shape
+        np.testing.assert_array_equal(packed.seq_ctx.mm_token_type_ids[0, : len(prompt)], mm_ids[0])
+        assert packed.seq_ctx.mm_token_type_ids[0, -5:].tolist() == [0] * 5
         if media == "image":
             assert state.prompt_ids.count(fn.processor.image_token_id) == 1
             assert state.extra_fields["image_data"] == [str(image_path)]
@@ -480,91 +486,8 @@ class TestRLGlm53VLTokenize:
                 fn(item)
 
 
-# ---- 无权重 CPU 契约用的受控 tokenizer / processor 桩 ----
-
-_CONTENT_VOCAB = ["<unk>", "user", "hello", "literal", "keep", "tail", "between", "padpad"]
-_SPECIAL_TOKENS = [" thinking", "</think>", "<|user|>", "<|image|>"]
-_IMAGE_CTRL = 1000 + _SPECIAL_TOKENS.index("<|image|>")
-_THINK_CTRL = 1000 + _SPECIAL_TOKENS.index(" thinking")
-_USER_CTRL = 1000 + _SPECIAL_TOKENS.index("<|user|>")
-
-
-class _FakeFastTokenizer:
-    """把 added/special 拼写当控制 token 编码，其余词走 word-level backend。
-
-    这样既能在主 tokenizer 上复现 ``encode_special_tokens`` 行为，又能让
-    ``_content_tokenizer`` 对字面拼写做普通文本编码。
-    """
-
-    def __init__(self) -> None:
-        backend = HFTokenizer(
-            hf_models.WordLevel(vocab={word: index for index, word in enumerate(_CONTENT_VOCAB)}, unk_token="<unk>")
-        )
-        backend.pre_tokenizer = hf_pre_tokenizers.Whitespace()
-        self._backend = backend
-        self._specials = {text: 1000 + index for index, text in enumerate(_SPECIAL_TOKENS)}
-        self.added_tokens_decoder = {
-            token_id: AddedToken(text, special=True) for text, token_id in self._specials.items()
-        }
-
-    @property
-    def backend_tokenizer(self):
-        return self._backend
-
-    def get_added_vocab(self):
-        return dict(self._specials)
-
-    def __call__(self, text, return_offsets_mapping=True, add_special_tokens=False):
-        del return_offsets_mapping, add_special_tokens
-        ids, offsets, cursor = [], [], 0
-        spellings = sorted(self._specials, key=len, reverse=True)
-        while cursor < len(text):
-            hit = next((piece for piece in spellings if text.startswith(piece, cursor)), None)
-            if hit is not None:
-                ids.append(self._specials[hit])
-                offsets.append((cursor, cursor + len(hit)))
-                cursor += len(hit)
-                continue
-            upcoming = [text.find(piece, cursor + 1) for piece in spellings]
-            stop = min((pos for pos in upcoming if pos != -1), default=len(text))
-            encoded = self._backend.encode(text[cursor:stop], add_special_tokens=False)
-            ids.extend(encoded.ids)
-            offsets.extend((cursor + start, cursor + end) for start, end in encoded.offsets)
-            cursor = stop
-        return {"input_ids": ids, "offset_mapping": offsets}
-
-
-class _StubImageProcessor:
-    merge_size = 2
-
-    def __call__(self, images, return_tensors="pt"):
-        del images, return_tensors
-        return {"pixel_values": torch.zeros(4, 6), "image_grid_thw": torch.tensor([[1, 2, 2]])}
-
-
-class _StubGlm53Processor:
-    """最小处理器桩：只提供 codec 用到的 merge_size / 占位符展开入口。"""
-
-    image_token_id = _IMAGE_CTRL
-    video_token_id = 1002
-    vision_start_token_id = None
-
-    def __init__(self) -> None:
-        self.image_processor = _StubImageProcessor()
-        self.video_processor = SimpleNamespace(merge_size=2)
-
-    def create_mm_token_type_ids(self, ids):
-        return [[0] * len(ids[0])]
-
-    def replace_image_token(self, inputs, index):
-        del inputs, index
-        # 占位符仍为 1 个（4 patches // merge_unit 4），但展开长度 19 > marker 9，
-        # 让其后 literal_spans 必须右移——错误地在展开后再快照就会把字面特殊 token 编成控制 id。
-        return f"{glm53_vl_codec_module._IMAGE_MARKER} padpad padpad"
-
-
 class TestGlm53CodecCpuContract:
-    """无权重 CPU 回归：R5 字面特殊 token 保真、inspect() 计数与输入选项互斥契约。"""
+    """无权重 CPU 回归：字面特殊 token 保真、inspect() 计数与输入选项互斥契约。"""
 
     @staticmethod
     def _codec() -> Glm53VLCodec:
@@ -579,7 +502,7 @@ class TestGlm53CodecCpuContract:
 
     def test_include_raw_prompt_ids_preserves_literal_special_tokens_under_expansion(self) -> None:
         # 行为：include_raw_prompt_ids=True 时，媒体 marker 展开（长度变化使 literal_spans 右移）后，
-        # raw_prompt_ids 保留未展开文本且字面  thinking / <|user|> 仍是普通文本而非控制 token（R5）。
+        # raw_prompt_ids 保留未展开文本且字面  thinking / <|user|> 仍是普通文本而非控制 token。
         codec = self._codec()
         media = Glm53VLMedia(image_paths=["a.png"], image_wh=[[56, 84]])
 
@@ -641,7 +564,7 @@ class TestGlm53CodecCpuContract:
 
     def test_render_rejects_raw_prompt_ids_with_max_length(self) -> None:
         # 行为：render() 同时要求 rollout prompt ids 与 max_length 截断时立即 ValueError，
-        # 避免纯文本分支复用截断后的 input_ids、多模态分支重分词未截断文本的契约分裂（S9）。
+        # 避免纯文本分支复用截断后的 input_ids、多模态分支重分词未截断文本的契约分裂。
         codec = self._codec()
         with pytest.raises(ValueError, match="include_raw_prompt_ids=True cannot be combined"):
             codec.render(
@@ -655,7 +578,7 @@ class TestGlm53CodecCpuContract:
 
     def test_rollout_state_handles_null_extra_info_and_rejects_missing_judger_mapping(self) -> None:
         # 行为：extra_info 为 null 时不崩溃且保留 origin_data_source，非 dict 立即 TypeError；
-        # data_judger_mapping 漏配 data_source 立即 KeyError，不再静默返回 None（MF #3）。
+        # data_judger_mapping 漏配 data_source 立即 KeyError，不再静默返回 None。
         fn = self._rl_fn()
         prompt = [{"role": "user", "content": "hello"}]
         state = fn({"prompt": prompt, "data_source": "math", "extra_info": None, "reward_model": None})

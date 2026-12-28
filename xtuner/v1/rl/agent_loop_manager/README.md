@@ -18,10 +18,10 @@
 
 ## 常见踩坑
 
-- **共享 Ray Ref 不可单份释放**：`clone_for_attempt(..., share_mm_info=True)` 派生的 `K` 份 sibling
-  共享同一份 `mm_info` Ray `ObjectRef`；单份 `discard_rollout_state()` 走 `mm_info_shared` 护栏，
-  仅解绑本份引用、绝不调用 `ray.internal.free`，避免误杀同组存活 sibling（与
-  `routed_experts_shared` 语义一致）。
+- **共享 Ray Ref 不可单份释放**：Sampler 派生的 Attempt 与源模板同指一份 `mm_info`，因此任意
+  `prompt_repeat_k`（包括 `K=1` 且 dataloader 复用源模板）都标记 `mm_info_shared=True`。单份
+  `discard_rollout_state()` 仅解绑本份引用、绝不调用 `ray.internal.free`，避免误杀模板或 sibling
+  仍在使用的像素（与 `routed_experts_shared` 语义一致）。
 - **私有 `mm_info_shared=False` 正常释放**：独占像素 Ref 的样本（如 `TrialAgentLoop` 段级重算的
   `mm_info`）仍按普通所有权释放；`attach_trace_multimodal_inputs()` 覆写段级媒体后显式复位
   `mm_info_shared=False`，防止泄漏。

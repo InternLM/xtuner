@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import ray
 import torch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets
@@ -23,7 +24,7 @@ from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAda
 from xtuner.v1.rl.loss import CriticLossConfig, DistillationLossConfig, GRPOLossConfig
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.rl.trainer.pack import RankPlan, RLDataPacker, TokenBatchProto
-from xtuner.v1.rl.trainer.train_batch import TrainBatch, get_train_seq_ctx
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch, get_train_seq_ctx
 
 
 def _rollout_distillation_config(loss_config: DistillationLossConfig) -> DistillationConfig:
@@ -103,6 +104,20 @@ def _make_batch(
     return batch
 
 
+def _pack(batch, indices, *, pad_to=None, need_routed_experts=False):
+    return batch.pack(
+        indices,
+        PackSpec(
+            need_visual=True,
+            need_routed_experts=need_routed_experts,
+            position_layout="mrope_3d" if batch.attrs["use_3d_position_ids"] else "2d",
+            loss_keys=None,
+            device="cpu",
+        ),
+        pad_to=pad_to,
+    )
+
+
 def _make_state(
     *,
     uid: int = 1,
@@ -164,56 +179,63 @@ def _make_state(
 
 class TestTrainBatchMaterialize(unittest.TestCase):
     def test_text_path_shifts_and_aligns_loss_inputs(self):
+        routed_experts = np.arange(5).reshape(5, 1, 1)
+        route_ref = ray.ObjectRef.from_random()
         state = _make_state(
             response_ids=[20, 21, 22],
             logprobs=[0.1, 0.2, 0.3],
             supervised_mask=[1, 0, 1],
-            routed_experts=np.array([[1, 2], [3, 4]]),
+            routed_experts=route_ref,
         )
         batch = _make_batch([state], [1.5], pack_loss_keys=["rollout_logprobs"])
 
-        pack = batch.materialize((0,))
+        with patch("ray.get", return_value=[routed_experts]):
+            pack = _pack(batch, (0,), need_routed_experts=True)
 
-        seq_ctx = pack.full_data["seq_ctx"]
+        seq_ctx = pack.seq_ctx
         self.assertEqual(seq_ctx.input_ids.tolist(), [[10, 11, 12, 20, 21]])
-        self.assertEqual(pack.full_data["shifted_labels"].tolist(), [[-100, -100, 20, -100, 22]])
+        self.assertEqual(pack.loss_fields["shifted_labels"].tolist(), [[-100, -100, 20, -100, 22]])
         torch.testing.assert_close(
-            pack.full_data["advantages"], torch.tensor([[0.0, 0.0, 1.5, 0.0, 1.5]], dtype=torch.float32)
+            pack.loss_fields["advantages"], torch.tensor([[0.0, 0.0, 1.5, 0.0, 1.5]], dtype=torch.float32)
         )
         torch.testing.assert_close(
-            pack.full_data["rollout_logprobs"], torch.tensor([[0.0, 0.0, 0.1, 0.2, 0.3]], dtype=torch.float32)
+            pack.loss_fields["rollout_logprobs"], torch.tensor([[0.0, 0.0, 0.1, 0.2, 0.3]], dtype=torch.float32)
         )
-        self.assertEqual(pack.full_data["shifted_labels"].device.type, "cpu")
-        np.testing.assert_array_equal(seq_ctx.rollout_routed_experts[0], state.routed_experts)
+        self.assertEqual(pack.loss_fields["shifted_labels"].device.type, "cpu")
+        np.testing.assert_array_equal(seq_ctx.rollout_routed_experts.numpy(), routed_experts)
+        self.assertIs(state.routed_experts, route_ref)
 
     def test_mixed_batch_extends_text_positions_to_3d(self):
         state = _make_state(response_ids=[20, 21])
         batch = _make_batch([state], [0.0], use_3d=True)
 
-        position_ids = batch.materialize((0,)).full_data["seq_ctx"].position_ids
+        position_ids = _pack(batch, (0,)).seq_ctx.position_ids
 
         self.assertEqual(tuple(position_ids.shape), (3, 1, 4))
         torch.testing.assert_close(position_ids, torch.arange(4, dtype=torch.long).reshape(1, 1, -1).expand(3, -1, -1))
 
     def test_vlm_keeps_mm_fields_and_3d_positions(self):
-        pixel_values = np.ones((1, 2, 3), dtype=np.float32)
+        pixel_values = torch.ones(1, 2, 3)
         image_grid_thw = np.array([[1, 2, 3]], dtype=np.int32)
-        routed_experts = np.array([[1, 2], [3, 4]])
+        routed_experts = np.arange(3).reshape(3, 1, 1)
+        route_ref = ray.ObjectRef.from_random()
         state = _make_state(
             prompt_ids=[100, 101],
             response_ids=[102, 103],
             position_ids=np.array([[[0, 1]], [[0, 1]], [[0, 1]]], dtype=np.int64),
             mm_info={"pixel_values": pixel_values, "image_grid_thw": image_grid_thw},
-            routed_experts=routed_experts,
+            routed_experts=route_ref,
         )
         batch = _make_batch([state], [0.25], use_3d=True)
 
-        seq_ctx = batch.materialize((0,)).full_data["seq_ctx"]
+        with patch("ray.get", return_value=[routed_experts]):
+            seq_ctx = _pack(batch, (0,), need_routed_experts=True).seq_ctx
         self.assertEqual(seq_ctx.input_ids.tolist(), [[100, 101, 102]])
         self.assertEqual(tuple(seq_ctx.position_ids.shape), (3, 1, 3))
-        np.testing.assert_array_equal(seq_ctx.pixel_values[0], pixel_values)
+        torch.testing.assert_close(seq_ctx.pixel_values, pixel_values)
         self.assertEqual(seq_ctx.image_grid_thw.tolist(), [[1, 2, 3]])
-        np.testing.assert_array_equal(seq_ctx.rollout_routed_experts[0], routed_experts)
+        np.testing.assert_array_equal(seq_ctx.rollout_routed_experts.numpy(), routed_experts)
+        self.assertIs(state.routed_experts, route_ref)
 
     def test_get_train_seq_ctx_mrope_continues_from_global_amax(self):
         input_ids = torch.tensor([[10, 11, 12, 20, 21, 22]])
@@ -242,17 +264,17 @@ class TestTrainBatchMaterialize(unittest.TestCase):
         )
         batch = _make_batch([state], [0.0], distillation_config=config)
 
-        pack = batch.materialize((0,))
+        pack = _pack(batch, (0,))
 
-        self.assertEqual(pack.full_data["shifted_labels"].tolist(), [[-100, 20, -100, 22]])
-        self.assertEqual(pack.full_data["target_token_ids"].tolist(), [[[0, 0], [100, 101], [102, 103], [104, 105]]])
+        self.assertEqual(pack.loss_fields["shifted_labels"].tolist(), [[-100, 20, -100, 22]])
+        self.assertEqual(pack.loss_fields["target_token_ids"].tolist(), [[[0, 0], [100, 101], [0, 0], [104, 105]]])
         torch.testing.assert_close(
-            pack.full_data["teacher_logprobs"],
-            torch.tensor([[[0.0, 0.0], [-0.5, -0.6], [-0.7, -0.8], [-0.9, -1.0]]], dtype=torch.float32),
+            pack.loss_fields["teacher_logprobs"],
+            torch.tensor([[[0.0, 0.0], [-0.5, -0.6], [0.0, 0.0], [-0.9, -1.0]]], dtype=torch.float32),
         )
 
-    def test_topk_targets_include_masked_response_rows(self):
-        # labels=-100 的 response 行也保留 teacher 行（loss 侧自行忽略），只在前面补零行。
+    def test_topk_targets_ignore_unsupervised_response_rows(self):
+        # labels=-100 的 response 行不存 Teacher 目标，展开时与 prompt 一样补零。
         config = _rollout_distillation_config(
             DistillationLossConfig(
                 policy_loss_cfg={"loss_type": "vanilla"},
@@ -269,14 +291,14 @@ class TestTrainBatchMaterialize(unittest.TestCase):
         )
         batch = _make_batch([state], [0.0], distillation_config=config)
 
-        pack = batch.materialize((0,))
-        self.assertEqual(pack.full_data["shifted_labels"].tolist(), [[-100, -100, -100, 21, 22]])
+        pack = _pack(batch, (0,))
+        self.assertEqual(pack.loss_fields["shifted_labels"].tolist(), [[-100, -100, -100, 21, 22]])
         self.assertEqual(
-            pack.full_data["target_token_ids"].tolist(),
+            pack.loss_fields["target_token_ids"].tolist(),
             [[[0, 0], [0, 0], [0, 0], [102, 103], [104, 105]]],
         )
         torch.testing.assert_close(
-            pack.full_data["teacher_logprobs"],
+            pack.loss_fields["teacher_logprobs"],
             torch.tensor([[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [-0.7, -0.8], [-0.9, -1.0]]], dtype=torch.float32),
         )
 
@@ -293,10 +315,10 @@ class TestTrainBatchMaterialize(unittest.TestCase):
         )
         batch = _make_batch([state], [0.0], distillation_config=config)
 
-        pack = batch.materialize((0,))
-        self.assertNotIn("target_token_ids", pack.full_data)
+        pack = _pack(batch, (0,))
+        self.assertNotIn("target_token_ids", pack.loss_fields)
         torch.testing.assert_close(
-            pack.full_data["teacher_logprobs"], torch.tensor([[0.0, 0.0, -0.7, -0.9]], dtype=torch.float32)
+            pack.loss_fields["teacher_logprobs"], torch.tensor([[0.0, 0.0, -0.7, -0.9]], dtype=torch.float32)
         )
 
 
@@ -306,16 +328,16 @@ class TestTrainBatchPack(unittest.TestCase):
         second = _make_state(uid=2, prompt_ids=[30, 31], response_ids=[40], logprobs=[-0.3])
         batch = _make_batch([first, second], [1.0, 2.0], pack_max_length=16)
 
-        pack = batch.materialize((0, 1))
+        pack = _pack(batch, (0, 1))
 
-        seq_ctx = pack.full_data["seq_ctx"]
+        seq_ctx = pack.seq_ctx
         self.assertEqual(seq_ctx.input_ids.shape[1], 16)
         self.assertEqual(seq_ctx.num_padding, 16 - 6)
-        self.assertEqual(pack.full_data["shifted_labels"][0, :4].tolist(), [-100, -100, 20, 21])
-        self.assertEqual(pack.full_data["shifted_labels"][0, 4:6].tolist(), [-100, 40])
-        torch.testing.assert_close(pack.full_data["advantages"][0, :6], torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 2.0]))
-        self.assertTrue(torch.all(pack.full_data["shifted_labels"][0, 6:] == -100))
-        self.assertTrue(torch.all(pack.full_data["advantages"][0, 6:] == 0))
+        self.assertEqual(pack.loss_fields["shifted_labels"][0, :4].tolist(), [-100, -100, 20, 21])
+        self.assertEqual(pack.loss_fields["shifted_labels"][0, 4:6].tolist(), [-100, 40])
+        torch.testing.assert_close(pack.loss_fields["advantages"][0, :6], torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 2.0]))
+        self.assertTrue(torch.all(pack.loss_fields["shifted_labels"][0, 6:] == -100))
+        self.assertTrue(torch.all(pack.loss_fields["advantages"][0, 6:] == 0))
 
     def test_pack_fields_round_trip_to_original_samples(self):
         config = _rollout_distillation_config(
@@ -347,11 +369,11 @@ class TestTrainBatchPack(unittest.TestCase):
             single = _make_batch(
                 [state], [float(index + 1)], distillation_config=config, pack_max_length=lengths[index]
             )
-            pack = single.materialize((0,))
+            pack = _pack(single, (0,))
             originals[index] = {
-                "shifted_labels": pack.full_data["shifted_labels"].clone(),
-                "advantages": pack.full_data["advantages"].clone(),
-                "teacher_logprobs": pack.full_data["teacher_logprobs"].clone(),
+                "shifted_labels": pack.loss_fields["shifted_labels"].clone(),
+                "advantages": pack.loss_fields["advantages"].clone(),
+                "teacher_logprobs": pack.loss_fields["teacher_logprobs"].clone(),
             }
         for strategy in ("legacy", "greedy", "balance", "native"):
             with self.subTest(strategy=strategy):
@@ -370,9 +392,9 @@ class TestTrainBatchPack(unittest.TestCase):
                                 distillation_config=config,
                                 pack_max_length=10,
                             )
-                            pack = batch.materialize(tuple(range(len(local_states))))
+                            pack = _pack(batch, tuple(range(len(local_states))))
                             for offset, (index, row) in enumerate(
-                                batch.unpack_rows(pack, pack.full_data["shifted_labels"])
+                                batch.unpack_rows(pack, pack.loss_fields["shifted_labels"])
                             ):
                                 restored[pack_indices[offset]] = row.clone()
                 self.assertEqual(sorted(restored), list(range(len(states))))
@@ -385,28 +407,28 @@ class TestTrainBatchPack(unittest.TestCase):
             response_ids=[20],
         )
         batch = _make_batch([state], [1.0], pack_max_length=16)
-        pack = batch.materialize((0,))
+        pack = _pack(batch, (0,))
 
-        self.assertEqual(pack.full_data["seq_ctx"].num_padding, 0)
-        self.assertEqual(pack.full_data["shifted_labels"].shape[1], 16)
+        self.assertEqual(pack.seq_ctx.num_padding, 0)
+        self.assertEqual(pack.loss_fields["shifted_labels"].shape[1], 16)
 
     def test_empty_pack_materializes_all_padding(self):
         batch = _make_batch([], pack_max_length=16)
-        pack = batch.materialize(())
+        pack = _pack(batch, ())
 
-        seq_ctx = pack.full_data["seq_ctx"]
+        seq_ctx = pack.seq_ctx
         self.assertEqual(seq_ctx.input_ids.shape[1], 16)
         self.assertEqual(seq_ctx.num_padding, 16)
         self.assertTrue(torch.all(seq_ctx.input_ids == 0))
-        self.assertTrue(torch.all(pack.full_data["shifted_labels"] == -100))
-        self.assertTrue(torch.all(pack.full_data["advantages"] == 0))
+        self.assertTrue(torch.all(pack.loss_fields["shifted_labels"] == -100))
+        self.assertTrue(torch.all(pack.loss_fields["advantages"] == 0))
 
     def test_empty_pack_skips_unused_critic_targets(self):
         batch = _make_batch([], pack_max_length=16)
-        pack = batch.materialize(())
+        pack = _pack(batch, ())
 
-        self.assertIsNone(pack.full_data["returns"])
-        self.assertIsNone(pack.full_data["old_values"])
+        self.assertIsNone(pack.loss_fields["returns"])
+        self.assertIsNone(pack.loss_fields["old_values"])
 
     def test_empty_pack_builds_critic_loss_with_required_targets(self):
         batch = _make_batch(
@@ -414,20 +436,20 @@ class TestTrainBatchPack(unittest.TestCase):
             pack_max_length=16,
             pack_loss_keys=["returns", "old_values"],
         )
-        pack = batch.materialize(())
+        pack = _pack(batch, ())
 
-        ctx = CriticLossConfig().build(pack.full_data, device="cpu")
+        ctx = CriticLossConfig().build(pack.loss_fields, device="cpu")
 
         self.assertIsNotNone(ctx)
-        torch.testing.assert_close(pack.full_data["returns"], torch.zeros(1, 16))
-        torch.testing.assert_close(pack.full_data["old_values"], torch.zeros(1, 16))
+        torch.testing.assert_close(pack.loss_fields["returns"], torch.zeros(1, 16))
+        torch.testing.assert_close(pack.loss_fields["old_values"], torch.zeros(1, 16))
         self.assertEqual(int(ctx.loss_kwargs.loss_weight.sum()), 0)
 
     def test_rollout_logprobs_template_key_on_empty_pack(self):
         batch = _make_batch([], pack_max_length=16, pack_loss_keys=["rollout_logprobs"])
-        pack = batch.materialize(())
+        pack = _pack(batch, ())
 
-        torch.testing.assert_close(pack.full_data["rollout_logprobs"], torch.zeros(1, 16, dtype=torch.float32))
+        torch.testing.assert_close(pack.loss_fields["rollout_logprobs"], torch.zeros(1, 16, dtype=torch.float32))
 
     def test_teacher_template_keys_padded_on_empty_pack(self):
         config = _rollout_distillation_config(
@@ -439,10 +461,10 @@ class TestTrainBatchPack(unittest.TestCase):
             )
         )
         batch = _make_batch([], pack_max_length=16, distillation_config=config)
-        pack = batch.materialize(())
+        pack = _pack(batch, ())
 
-        torch.testing.assert_close(pack.full_data["teacher_logprobs"], torch.zeros(1, 16, 2, dtype=torch.float32))
-        torch.testing.assert_close(pack.full_data["target_token_ids"], torch.zeros(1, 16, 2, dtype=torch.long))
+        torch.testing.assert_close(pack.loss_fields["teacher_logprobs"], torch.zeros(1, 16, 2, dtype=torch.float32))
+        torch.testing.assert_close(pack.loss_fields["target_token_ids"], torch.zeros(1, 16, 2, dtype=torch.long))
 
     def test_mixed_presence_within_pack_raises(self):
         first = _make_state(uid=1, logprobs=[0.1, 0.2, 0.3])
@@ -451,7 +473,7 @@ class TestTrainBatchPack(unittest.TestCase):
         batch = _make_batch([first, second], [1.0, 2.0], pack_loss_keys=["rollout_logprobs"])
 
         with self.assertRaisesRegex(ValueError, "rollout_logprobs"):
-            batch.materialize((0, 1))
+            _pack(batch, (0, 1))
 
     def test_oversize_pack_raises(self):
         long_ids = list(range(100, 120))
@@ -459,22 +481,22 @@ class TestTrainBatchPack(unittest.TestCase):
         batch = _make_batch([state], [1.0], pack_max_length=16)
 
         with self.assertRaisesRegex(ValueError, "exceed pack_max_length"):
-            batch.materialize((0,))
+            _pack(batch, (0,))
 
     def test_padding_seq_ctx_uses_3d_positions_when_configured(self):
         batch = _make_batch([], pack_max_length=16, use_3d=True)
-        position_ids = batch.materialize(()).full_data["seq_ctx"].position_ids
+        position_ids = _pack(batch, ()).seq_ctx.position_ids
 
         self.assertEqual(tuple(position_ids.shape), (3, 1, 16))
         torch.testing.assert_close(position_ids[0, 0], torch.arange(16))
 
     def test_padding_seq_ctx_gets_dummy_routed_experts(self):
         batch = _make_batch([], pack_max_length=8, has_routed_experts=True)
-        seq_ctx = batch.materialize(()).full_data["seq_ctx"]
+        seq_ctx = _pack(batch, (), need_routed_experts=True).seq_ctx
 
-        padding_experts = seq_ctx.rollout_routed_experts[0]
+        padding_experts = seq_ctx.rollout_routed_experts
         self.assertEqual(tuple(padding_experts.shape), (8, 1, 1))
-        self.assertTrue(torch.all(padding_experts < 8))
+        self.assertTrue(torch.all(padding_experts.long() < 8))
 
     def test_short_pack_pads_training_teacher_indices(self):
         batch = TrainBatch(
@@ -487,7 +509,7 @@ class TestTrainBatchPack(unittest.TestCase):
             teacher_loss_keys=["teacher_indices"],
             distillation_config=None,
         )
-        teacher_indices = batch.materialize(()).full_data["teacher_indices"]
+        teacher_indices = _pack(batch, ()).loss_fields["teacher_indices"]
 
         self.assertEqual(tuple(teacher_indices.shape), (1, 16))
         self.assertTrue(torch.all(teacher_indices == -1))
@@ -496,7 +518,7 @@ class TestTrainBatchPack(unittest.TestCase):
         first = _make_state(uid=1, response_ids=[20, 21])
         second = _make_state(uid=2, response_ids=[30, 31, 32])
         batch = _make_batch([first, second], [1.0, 2.0], pack_max_length=9)
-        pack = batch.materialize((0, 1))
+        pack = _pack(batch, (0, 1))
 
         rows = batch.unpack_rows(pack, torch.tensor([[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]]))
 
@@ -505,7 +527,7 @@ class TestTrainBatchPack(unittest.TestCase):
         torch.testing.assert_close(rows[1][1], torch.tensor([[4.0, 5.0, 6.0, 7.0, 8.0]]))
 
     def test_materialize_pad_to_targets_validation_and_empty_pack(self):
-        # 行为:验证 TrainBatch.materialize 的 pad_to 目标长度、trial_grad_tokens 对齐、
+        # 行为:验证 TrainBatch.pack 的 pad_to 目标长度、trial_grad_tokens 对齐、
         # 非法值 fail-fast 及空 pack(pad_to=0 钳制为 1 / 正数 pad_to)行为。
         batch = _make_batch(
             [
@@ -518,11 +540,11 @@ class TestTrainBatchPack(unittest.TestCase):
         expected_prefix = torch.tensor([[0, 5, 5, 0, 0, 0, 7]], dtype=torch.int32)
         for pad_to, expected_len, expected_padding in ((None, 16, 9), (7, 7, 0), (8, 8, 1), (16, 16, 9)):
             with self.subTest(pad_to=pad_to):
-                pack = batch.materialize((0, 1), pad_to=pad_to)
-                self.assertEqual(pack.full_data["seq_ctx"].input_ids.shape[1], expected_len)
-                self.assertEqual(pack.full_data["seq_ctx"].num_padding, expected_padding)
-                self.assertEqual(pack.full_data["shifted_labels"].shape, (1, expected_len))
-                counts = pack.full_data["trial_grad_tokens"]
+                pack = _pack(batch, (0, 1), pad_to=pad_to)
+                self.assertEqual(pack.seq_ctx.input_ids.shape[1], expected_len)
+                self.assertEqual(pack.seq_ctx.num_padding, expected_padding)
+                self.assertEqual(pack.loss_fields["shifted_labels"].shape, (1, expected_len))
+                counts = pack.loss_fields["trial_grad_tokens"]
                 self.assertEqual(counts.shape, (1, expected_len))
                 torch.testing.assert_close(counts[:, :7], expected_prefix)
                 self.assertTrue(torch.all(counts[:, 7:] == 0))
@@ -530,18 +552,18 @@ class TestTrainBatchPack(unittest.TestCase):
         for invalid_pad_to in (6, 17, True, False, 8.0, float("nan")):
             with self.subTest(invalid_pad_to=invalid_pad_to):
                 with self.assertRaisesRegex(ValueError, "pad_to"):
-                    batch.materialize((0, 1), pad_to=invalid_pad_to)  # type: ignore[arg-type]
+                    _pack(batch, (0, 1), pad_to=invalid_pad_to)  # type: ignore[arg-type]
 
-        empty_zero = batch.materialize((), pad_to=0)
-        self.assertEqual(empty_zero.full_data["seq_ctx"].input_ids.shape[1], 1)
-        self.assertEqual(empty_zero.full_data["seq_ctx"].num_padding, 1)
-        self.assertEqual(empty_zero.full_data["trial_grad_tokens"].shape, (1, 1))
+        empty_zero = _pack(batch, (), pad_to=0)
+        self.assertEqual(empty_zero.seq_ctx.input_ids.shape[1], 1)
+        self.assertEqual(empty_zero.seq_ctx.num_padding, 1)
+        self.assertEqual(empty_zero.loss_fields["trial_grad_tokens"].shape, (1, 1))
 
-        empty_pos = batch.materialize((), pad_to=4)
-        self.assertEqual(empty_pos.full_data["seq_ctx"].input_ids.shape[1], 4)
-        self.assertEqual(empty_pos.full_data["seq_ctx"].num_padding, 4)
-        self.assertEqual(empty_pos.full_data["shifted_labels"].shape, (1, 4))
-        self.assertEqual(empty_pos.full_data["trial_grad_tokens"].shape, (1, 4))
+        empty_pos = _pack(batch, (), pad_to=4)
+        self.assertEqual(empty_pos.seq_ctx.input_ids.shape[1], 4)
+        self.assertEqual(empty_pos.seq_ctx.num_padding, 4)
+        self.assertEqual(empty_pos.loss_fields["shifted_labels"].shape, (1, 4))
+        self.assertEqual(empty_pos.loss_fields["trial_grad_tokens"].shape, (1, 4))
 
 
 class TestConfiguredTeacherLossKeys(unittest.TestCase):
@@ -598,11 +620,11 @@ class TestTrainBatchTargets(unittest.TestCase):
         )
         batch.require_targets("critic")
 
-        pack = batch.materialize((0,))
-        torch.testing.assert_close(pack.full_data["old_values"], torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
+        pack = _pack(batch, (0,))
+        torch.testing.assert_close(pack.loss_fields["old_values"], torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
         # advantages are zeroed at ignored positions; returns are installed verbatim.
-        torch.testing.assert_close(pack.full_data["advantages"], torch.tensor([[0.0, 0.0, 3.0, 0.0]]))
-        torch.testing.assert_close(pack.full_data["returns"], torch.tensor([[5.0, 6.0, 7.0, 8.0]]))
+        torch.testing.assert_close(pack.loss_fields["advantages"], torch.tensor([[0.0, 0.0, 3.0, 0.0]]))
+        torch.testing.assert_close(pack.loss_fields["returns"], torch.tensor([[5.0, 6.0, 7.0, 8.0]]))
 
     def test_require_targets_rejects_incomplete_critic_targets(self):
         batch = self._batch()

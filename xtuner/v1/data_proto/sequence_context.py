@@ -341,32 +341,33 @@ class SequenceContext:
             sp_num_padding = max(0, min(sp_input_ids.shape[1], end - num_non_padding))
             shard_size = sp_input_ids.shape[1]
 
-            if self.position_ids is not None:
-                pad_position_ids = pad_to_multiple_of(self.position_ids, 0, multiple_of, -1)
-                position_ids = cast(
+            sp_position_ids = self.position_ids
+            if sp_position_ids is not None:
+                pad_position_ids = pad_to_multiple_of(sp_position_ids, 0, multiple_of, -1)
+                sp_position_ids = cast(
                     torch.LongTensor,
                     split_for_sequence_parallel(pad_position_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
-                self.position_ids = position_ids
 
-            if self.mm_token_type_ids is not None:
+            sp_mm_token_type_ids = self.mm_token_type_ids
+            if sp_mm_token_type_ids is not None:
                 # Must use the same pad/split as input_ids (§8.3): modality can't be re-derived
                 # from a local shard's begin/end tokens alone.
-                pad_mm_token_type_ids = pad_to_multiple_of(self.mm_token_type_ids, 0, multiple_of, -1)
-                self.mm_token_type_ids = cast(
+                pad_mm_token_type_ids = pad_to_multiple_of(sp_mm_token_type_ids, 0, multiple_of, -1)
+                sp_mm_token_type_ids = cast(
                     torch.Tensor,
                     split_for_sequence_parallel(pad_mm_token_type_ids, dim=-1, sp_mesh=sequence_parallel_mesh),
                 )
 
-            if self.rollout_routed_experts is not None:
-                assert isinstance(self.rollout_routed_experts, torch.Tensor), (
-                    f"rollout_routed_experts must be a tensor, but got {type(self.rollout_routed_experts)}"
+            sp_rollout_routed_experts = self.rollout_routed_experts
+            if sp_rollout_routed_experts is not None:
+                assert isinstance(sp_rollout_routed_experts, torch.Tensor), (
+                    f"rollout_routed_experts must be a tensor, but got {type(sp_rollout_routed_experts)}"
                 )
-                pad_rollout_routed_experts = pad_to_multiple_of(self.rollout_routed_experts, 0, multiple_of, 0)
-                rollout_routed_experts = split_for_sequence_parallel(
+                pad_rollout_routed_experts = pad_to_multiple_of(sp_rollout_routed_experts, 0, multiple_of, 0)
+                sp_rollout_routed_experts = split_for_sequence_parallel(
                     pad_rollout_routed_experts, dim=0, sp_mesh=sequence_parallel_mesh
                 )
-                self.rollout_routed_experts = rollout_routed_experts
 
             sp_seq_ctx = self.__class__(
                 input_ids=sp_input_ids,
@@ -376,7 +377,7 @@ class SequenceContext:
                 max_length_q=new_max_length,
                 max_length_k=new_max_length,
                 num_padding=sp_num_padding,
-                position_ids=self.position_ids,
+                position_ids=sp_position_ids,
                 block_table=self.block_table,
                 device=sp_input_ids.device,
                 sequence_parallel_mesh=sequence_parallel_mesh,
@@ -387,8 +388,8 @@ class SequenceContext:
                 num_img_tokens=self.num_img_tokens,
                 pixel_values_videos=self.pixel_values_videos,
                 video_grid_thw=self.video_grid_thw,
-                mm_token_type_ids=self.mm_token_type_ids,
-                rollout_routed_experts=self.rollout_routed_experts,
+                mm_token_type_ids=sp_mm_token_type_ids,
+                rollout_routed_experts=sp_rollout_routed_experts,
                 offload_rollout_routed_experts=self.offload_rollout_routed_experts,
                 raw_input_ids=cast(torch.LongTensor, pad_input_ids),
                 shard_start=start,

@@ -3,14 +3,16 @@
 import asyncio
 import json
 import os
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from glm53_stub_utils import _FakeFastTokenizer, _StubGlm53Processor
 from PIL import Image, UnidentifiedImageError
 from torch.utils.data import DataLoader
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.rl_data import Status
+from xtuner.v1.datasets.mllm_tokenize_fn import glm53_vl_codec as glm53_vl_codec_module
 from xtuner.v1.datasets.mllm_tokenize_fn.qwen3_vl_tokenize_fn import Qwen3VLTokenizeFunction
 from xtuner.v1.datasets.rl_tokenize_fn.glm53_vl_tokenize_fn import RLGlm53VLTokenizeFnConfig
 from xtuner.v1.datasets.rl_tokenize_fn.qwen3_vl_tokenize_fn import RLQwen3VLTokenizeFunction
@@ -144,6 +146,16 @@ def test_invalid_annotation_is_not_a_failed_media_sample(monkeypatch, cls, paren
         adapter_stub(cls)(item)
 
 
+@pytest.fixture
+def stub_glm_tokenizer():
+    with patch.object(glm53_vl_codec_module.AutoProcessor, "from_pretrained", return_value=_StubGlm53Processor()):
+        return RLGlm53VLTokenizeFnConfig(
+            processor_path="stub-processor",
+            ignore_multimodal_info=True,
+            data_judger_mapping={"vl": {"judge": 0.5}},
+        ).build(_FakeFastTokenizer())
+
+
 @pytest.fixture(scope="module")
 def real_glm_tokenizer():
     path = os.environ.get("GLM_5_3_FLASH_PATH")
@@ -158,14 +170,14 @@ def real_glm_tokenizer():
 
 
 @pytest.mark.parametrize("damage", ["missing", "unidentified"])
-def test_glm_adapter_converts_image_errors_to_failed_rollout(tmp_path, real_glm_tokenizer, damage):
+def test_glm_adapter_converts_image_errors_to_failed_rollout(tmp_path, stub_glm_tokenizer, damage):
     # 真实 GLM 适配层：缺图 / 非图片文件都在 runtime 精准转成 FAILED，且不伪造 prompt。
     path = tmp_path / "bad.png"
     if damage == "unidentified":
         path.write_bytes(b"not an image")
     item = image_item(path.name)
-    real_glm_tokenizer.set_state("runtime")
-    state = real_glm_tokenizer(item, media_root=str(tmp_path))
+    stub_glm_tokenizer.set_state("runtime")
+    state = stub_glm_tokenizer(item, media_root=str(tmp_path))
     assert state.status == Status.FAILED
     assert state.message == item["prompt"]
     assert state.data_source == {"judge": 0.5}
@@ -174,9 +186,9 @@ def test_glm_adapter_converts_image_errors_to_failed_rollout(tmp_path, real_glm_
     assert state.extra_fields == {}
 
 
-def test_glm_adapter_converts_malformed_data_uri_to_failed_rollout(real_glm_tokenizer):
-    real_glm_tokenizer.set_state("runtime")
-    state = real_glm_tokenizer(image_item("data:image/png;base64,not_valid_base64!!!"))
+def test_glm_adapter_converts_malformed_data_uri_to_failed_rollout(stub_glm_tokenizer):
+    stub_glm_tokenizer.set_state("runtime")
+    state = stub_glm_tokenizer(image_item("data:image/png;base64,not_valid_base64!!!"))
     assert state.status == Status.FAILED
     assert "Invalid image data URI:" in state.error_msg
 
@@ -191,38 +203,38 @@ def test_glm_adapter_converts_malformed_data_uri_to_failed_rollout(real_glm_toke
         RuntimeError("programming error"),
     ],
 )
-def test_glm_adapter_does_not_swallow_unrelated_errors(monkeypatch, real_glm_tokenizer, error):
+def test_glm_adapter_does_not_swallow_unrelated_errors(monkeypatch, stub_glm_tokenizer, error):
     # 只有归属本样本图片路径的损坏才转为 FAILED；其它错误原样上抛（含原异常对象）。
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(real_glm_tokenizer.codec, "render", fail)
-    real_glm_tokenizer.set_state("runtime")
+    monkeypatch.setattr(stub_glm_tokenizer.codec, "render", fail)
+    stub_glm_tokenizer.set_state("runtime")
     with pytest.raises(type(error)) as caught:
-        real_glm_tokenizer(image_item("sample.png"))
+        stub_glm_tokenizer(image_item("sample.png"))
     assert caught.value is error
 
 
-def test_glm_cache_does_not_return_rollout_failure(monkeypatch, real_glm_tokenizer):
+def test_glm_cache_does_not_return_rollout_failure(monkeypatch, stub_glm_tokenizer):
     error = FileNotFoundError(2, "missing", "/missing.png")
 
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(real_glm_tokenizer.codec, "inspect", fail)
-    real_glm_tokenizer.set_state("cache")
+    monkeypatch.setattr(stub_glm_tokenizer.codec, "inspect", fail)
+    stub_glm_tokenizer.set_state("cache")
     with pytest.raises(FileNotFoundError) as caught:
-        real_glm_tokenizer(image_item("/missing.png"))
+        stub_glm_tokenizer(image_item("/missing.png"))
     assert caught.value is error
 
 
 @pytest.mark.parametrize("missing_key", ["prompt", "data_source"])
-def test_glm_invalid_annotation_is_not_a_failed_media_sample(real_glm_tokenizer, missing_key):
+def test_glm_invalid_annotation_is_not_a_failed_media_sample(stub_glm_tokenizer, missing_key):
     item = image_item("missing.png")
     del item[missing_key]
-    real_glm_tokenizer.set_state("runtime")
+    stub_glm_tokenizer.set_state("runtime")
     with pytest.raises((KeyError, AssertionError)):
-        real_glm_tokenizer(item)
+        stub_glm_tokenizer(item)
 
 
 @pytest.mark.parametrize("config", [SyncProduceStrategyConfig(), AsyncProduceStrategyConfig()])

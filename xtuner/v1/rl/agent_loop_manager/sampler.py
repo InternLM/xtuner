@@ -108,8 +108,8 @@ class _DatasetSampler:
         group_id = self._consumed_samples
         rollout_id_base = self._consumed_samples * self.prompt_repeat_k
 
-        # 仅当同组 K > 1（或源模板已共享）时标记共享；k=1 独占样本 discard 时可直接显式 ray.free。
-        share_mm_info = data.mm_info is not None and (self.prompt_repeat_k > 1 or data.mm_info_shared)
+        # 克隆体与源模板始终同指一份 mm_info；即使 K=1 也不能在丢弃克隆体时释放模板仍在用的 Ref。
+        share_mm_info = data.mm_info is not None
         group_data = []
         for item_idx in range(self.prompt_repeat_k):
             rollout_id = rollout_id_base + item_idx

@@ -3,7 +3,9 @@
 Covered behavior:
 - TestPackSpecMaterialization
     - test_from_model_cfg_covers_only_llm_forward: only_llm_forward / 纯文本 / 测试桩的 need_visual 与 position_layout
-    - test_only_llm_forward_pack_strips_visual_payloads: 无视觉模型不解析像素/模态标记
+    - test_only_llm_forward_pack_rejects_visual_payloads: 无视觉模型收到像素时在解析前报错
+    - test_unknown_loss_keys_fail_for_real_and_empty_packs: 非法 loss_keys 在真实/空 pack 前一致立即报错
+    - test_empty_pack_validates_pad_to_like_real_pack: 空 pack 与非空 pack 共用 pad_to 类型、边界与 0 钳位契约
     - test_empty_schedule_pack_materializes_chunked_padding: 空调度 pack () 满长分块物化
     - test_dummy_pack_matches_position_layout_and_chunking: dummy pack 1024 分块与 2D/3D 布局，且不注入模态标记
     - test_mixed_multimodal_and_text_pack_keeps_zero_modality_ids: 混合 pack 纯文本补 0
@@ -17,7 +19,9 @@ Covered behavior:
     - test_from_dense_keeps_only_supervised_positions: 只存监督位且 token id 为 int32
     - test_set_teacher_targets_materializes_dense_pack_fields: 写回后经 iter_packs 展开为稠密 loss 字段
     - test_compact_targets_satisfy_require_teacher_targets: 紧凑目标满足 Stage 4 目标校验
-    - test_full_vocab_width_is_rejected: K 超过 MAX_CACHED_TEACHER_TOP_K 时立即报错
+    - test_mismatched_topk_width_is_rejected: 目标宽度与配置 expected_top_k 不一致时立即报错
+    - test_topk_config_rejects_2d_targets: 配置 expected_top_k 时拒绝 2D sampled-token 目标
+    - test_topk_257_is_preserved: 合法 top_k=257 目标可压缩并展开
     - test_out_of_int32_token_ids_are_rejected: 超出 int32 的 token id 立即报错
     - test_shape_mismatch_is_rejected: 与样本长度不一致的目标立即报错并带 sample 上下文
     - test_zero_supervision_roundtrip: 全 -100 样本存成 0 行并展开为全零
@@ -50,12 +54,7 @@ from xtuner.v1.rl.loss import DistillationLossConfig
 from xtuner.v1.rl.replay_buffer import SyncReplayBufferConfig
 from xtuner.v1.rl.trainer.controller import TrainingController
 from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import (
-    MAX_CACHED_TEACHER_TOP_K,
-    CompactTeacherTargets,
-    PackSpec,
-    TrainBatch,
-)
+from xtuner.v1.rl.trainer.train_batch import CompactTeacherTargets, PackSpec, TrainBatch
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
 
 
@@ -471,6 +470,8 @@ class TestPackSpecMaterialization(unittest.TestCase):
         model_cfg: SimpleNamespace | None = None,
         pack_loss_keys: tuple[str, ...] = (),
         has_routed_experts: bool = False,
+        teacher_loss_keys: tuple[str, ...] = (),
+        distillation_config: SimpleNamespace | None = None,
     ) -> TrainBatch:
         return TrainBatch(
             states,
@@ -484,8 +485,8 @@ class TestPackSpecMaterialization(unittest.TestCase):
             DistillationTrainerAdapter(None),
             pack_max_length=pack_max_length,
             model_cfg=model_cfg or SimpleNamespace(n_routed_experts=0),  # type: ignore[arg-type]
-            teacher_loss_keys=[],
-            distillation_config=None,
+            teacher_loss_keys=list(teacher_loss_keys),
+            distillation_config=distillation_config,  # type: ignore[arg-type]
         )
 
     def test_from_model_cfg_covers_only_llm_forward(self):
@@ -510,21 +511,18 @@ class TestPackSpecMaterialization(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "from_model_cfg expects"):
                 PackSpec.from_model_cfg(invalid)  # type: ignore[arg-type]
 
-    def test_only_llm_forward_pack_strips_visual_payloads(self):
-        # 行为：need_visual=False 的 pack 不解析像素并清空模态标记，避免 only_llm_forward 模型断言。
+    def test_only_llm_forward_pack_rejects_visual_payloads(self):
+        # 非视觉 consumer 收到像素立即报错且不 ray.get；源样本随后仍可被视觉 consumer 正常物化。
         pixels = torch.ones(2, 3)
         state = self._state(mm_info={"pixel_values": pixels, "mm_token_type_ids": np.array([[0, 1]])})
         batch = self._batch([state], pack_max_length=6)
         composed_only_llm = Qwen3VLDense4BConfig(only_llm_forward=True)
-        stripped = next(
-            batch.iter_packs(
-                [(0,)],
-                PackSpec.from_model_cfg(composed_only_llm, device="cpu"),
-            )
-        )
-
-        self.assertIsNone(stripped.seq_ctx.pixel_values)
-        self.assertIsNone(stripped.seq_ctx.mm_token_type_ids)
+        with (
+            patch("xtuner.v1.rl.trainer.train_batch.ray.get") as ray_get,
+            self.assertRaisesRegex(ValueError, "plain-text or only_llm_forward"),
+        ):
+            next(batch.iter_packs([(0,)], PackSpec.from_model_cfg(composed_only_llm, device="cpu")))
+        ray_get.assert_not_called()
 
         visual = next(
             batch.iter_packs(
@@ -535,6 +533,32 @@ class TestPackSpecMaterialization(unittest.TestCase):
         torch.testing.assert_close(visual.seq_ctx.pixel_values, pixels)
         # Prompt-only modality flags are extended with text/padding zeros.
         self.assertEqual(visual.seq_ctx.mm_token_type_ids.tolist(), [[0, 1, 0, 0, 0, 0]])
+
+    def test_unknown_loss_keys_fail_for_real_and_empty_packs(self):
+        # 拼错的 loss key 不依赖 pack 是否为空，都在 PackSpec 构造时立即失败。
+        batch = self._batch([self._state()], pack_max_length=6)
+        for indices in ((0,), ()):
+            with self.subTest(indices=indices):
+                with self.assertRaisesRegex(ValueError, "Unknown pack loss input keys.*teacher_logprobs_typo"):
+                    spec = PackSpec(
+                        need_visual=False,
+                        need_routed_experts=False,
+                        loss_keys=("teacher_logprobs_typo",),
+                        device="cpu",
+                    )
+                    batch.pack(indices, spec)
+
+    def test_empty_pack_validates_pad_to_like_real_pack(self):
+        # 空 pack 与非空 pack 共用 pad_to 契约：拒绝 bool/float/超上界，0 仍钳位为 1。
+        # 示例：pack_max_length=6 时 True、4.0、7 均抛 ValueError，pad_to=0 返回长度 1。
+        batch = self._batch([self._state()], pack_max_length=6)
+        spec = PackSpec(need_visual=False, need_routed_experts=False, device="cpu")
+        for pad_to in (True, 4.0, 7):
+            with self.subTest(pad_to=pad_to):
+                with self.assertRaisesRegex(ValueError, "pad_to"):
+                    batch.pack((), spec, pad_to=pad_to)
+
+        self.assertEqual(batch.pack((), spec, pad_to=0).seq_ctx.input_ids.shape, (1, 1))
 
     def test_empty_schedule_pack_materializes_chunked_padding(self):
         # 行为：RLDataPacker 的空调度 pack () 物化为满长、1024 分块的全 padding pack。
@@ -584,12 +608,19 @@ class TestPackSpecMaterialization(unittest.TestCase):
         self.assertEqual(pack.seq_ctx.mm_token_type_ids.tolist(), [[0, 1, 0, 0, 0, 0, 0, 0]])
 
     def test_require_teacher_targets_fails_fast(self):
-        # 行为：仅有 teacher_indices 而无实际 Teacher 目标键时，物化前直接报错。
-        batch = self._batch([self._state()], pack_max_length=6)
-        batch._samples[0].teacher_targets = {"teacher_indices": torch.zeros(1, 4, dtype=torch.long)}
+        # teacher_targets=None 时物化前报错；经公开 set_teacher_targets 写入紧凑目标后正常出包。
+        batch = self._batch(
+            [self._state()],
+            pack_max_length=6,
+            teacher_loss_keys=("teacher_logprobs",),
+            distillation_config=SimpleNamespace(
+                loss_config=DistillationLossConfig(policy_loss_cfg={"loss_type": "vanilla"})
+            ),
+        )
         spec = PackSpec(
             need_visual=False,
             need_routed_experts=False,
+            loss_keys=("teacher_logprobs",),
             require_teacher_targets=True,
             device="cpu",
         )
@@ -597,7 +628,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing Teacher targets"):
             list(batch.iter_packs([(0,)], spec))
 
-        batch._samples[0].teacher_targets["teacher_logprobs"] = torch.zeros(1, 4)
+        batch.set_teacher_targets(0, logprobs=torch.zeros(1, 4))
         (pack,) = list(batch.iter_packs([(0,)], spec))
         self.assertEqual(pack.indices, (0,))
 
@@ -651,7 +682,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
     def test_empty_pack_carries_zero_trial_grad_tokens_for_sample_reduction(self):
         # 行为：sample 归约的 trial_grad_tokens 在真实 pack 与空调度 pack () 上对称生成——
         # loss_keys=() 默认全字段时两者都带（空 pack 全零 int32），显式只请求 shifted_labels 时两者都不带；
-        # 且只有空 pack 的 DP rank 也能构建 GRPO loss 上下文（R2 + P1-1 回归）。
+        # 且只有空 pack 的 DP rank 也能构建 GRPO loss 上下文。
         from xtuner.v1.rl.loss import GRPOLossConfig
 
         state = self._state()
@@ -707,7 +738,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
         self.assertIn("trial_grad_tokens", empty_all.loss_fields)
 
         # 无 trial_supervised_tokens 的 batch 即使显式请求 trial_grad_tokens，真实与空 pack 都不分配该字段
-        # （只由 attr 单点条件生成，P2-1）。
+        # 只由 attr 单点条件生成，保证真实与空 pack 一致。
         no_trial_batch = TrainBatch(
             [self._state()],
             RankPlan(global_indices=(0,), steps=(((0,),),)),
@@ -730,7 +761,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
 
     def test_default_empty_loss_keys_skips_extra_loss_fields_for_critic(self):
         # 行为：CriticWorker.collect_values() 的默认 loss_keys=() 在真实与空 pack 上都只产 shifted_labels，
-        # 不合成 rollout_logprobs / trial_grad_tokens / Teacher 张量（MF #2 回归）。
+        # 不合成 rollout_logprobs / trial_grad_tokens / Teacher 张量。
         state = self._state(logprobs=[-0.1, -0.2, -0.3])
         batch = TrainBatch(
             [state],
@@ -765,7 +796,8 @@ class TestPackSpecMaterialization(unittest.TestCase):
         # offload 标记透传，且 SequenceContext 全程不带任何半切分标志。
         routes = np.arange(16, dtype=np.uint16).reshape(4, 2, 2)
         state = self._state()
-        state.routed_experts = ray.ObjectRef.from_random()
+        route_ref = ray.ObjectRef.from_random()
+        state.routed_experts = route_ref
         batch = self._batch(
             [state],
             pack_max_length=8,
@@ -799,8 +831,7 @@ class TestPackSpecMaterialization(unittest.TestCase):
                 self.assertFalse(hasattr(pack.seq_ctx, "_rollout_routed_experts_sharded"))
 
         self.assertFalse(hasattr(SequenceContext, "_rollout_routed_experts_sharded"))
-        raw = batch.materialize((0,)).full_data["seq_ctx"].rollout_routed_experts
-        self.assertIs(raw[0], state.routed_experts)
+        self.assertIs(state.routed_experts, route_ref)
 
 
 class TestCompactTeacherTargets(unittest.TestCase):
@@ -843,7 +874,7 @@ class TestCompactTeacherTargets(unittest.TestCase):
         dense_logprobs = torch.arange(200, dtype=torch.float32).reshape(1, 100, 2)
         dense_ids = torch.arange(200, dtype=torch.long).reshape(1, 100, 2)
 
-        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids, expected_top_k=2)
 
         self.assertEqual(tuple(targets.logprobs.shape), (10, 2))
         self.assertEqual(targets.token_ids.dtype, torch.int32)
@@ -910,13 +941,33 @@ class TestCompactTeacherTargets(unittest.TestCase):
 
         self.assertIsNotNone(pack.loss_fields["teacher_logprobs"])
 
-    def test_full_vocab_width_is_rejected(self):
-        # 行为：K 超过 MAX_CACHED_TEACHER_TOP_K 时 fail-fast，禁止 full-vocab 目标写回 CPU。
+    def test_mismatched_topk_width_is_rejected(self):
+        # 目标宽度必须等于配置 top_k，防止把 full-vocab logits 误写回 CPU。
         labels = torch.zeros((1, 3), dtype=torch.long)
-        too_wide = torch.zeros((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), dtype=torch.float32)
+        mismatched = torch.zeros((1, 3, 257), dtype=torch.float32)
 
-        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
-            CompactTeacherTargets.from_dense(labels, too_wide)
+        with self.assertRaisesRegex(ValueError, "does not match configured top_k=2"):
+            CompactTeacherTargets.from_dense(labels, mismatched, expected_top_k=2)
+
+    def test_topk_config_rejects_2d_targets(self):
+        # 配置 expected_top_k 时只接受 3D Top-K 目标，2D sampled-token 输出立即报错。
+        labels = torch.zeros((1, 3), dtype=torch.long)
+        with self.assertRaisesRegex(ValueError, "expected_top_k=2.*3D"):
+            CompactTeacherTargets.from_dense(labels, torch.zeros(1, 3), expected_top_k=2)
+
+    def test_topk_257_is_preserved(self):
+        # 配置 top_k=257 时全部监督位和列都保留，不再套用 256 硬上限。
+        labels = torch.ones((1, 2), dtype=torch.long)
+        logprobs = torch.arange(514, dtype=torch.float32).reshape(1, 2, 257)
+        token_ids = torch.arange(514, dtype=torch.long).reshape(1, 2, 257)
+
+        targets = CompactTeacherTargets.from_dense(labels, logprobs, token_ids, expected_top_k=257)
+        fields = targets.expand_fields(labels)
+
+        self.assertEqual(tuple(targets.logprobs.shape), (2, 257))
+        self.assertEqual(targets.token_ids.dtype, torch.int32)
+        torch.testing.assert_close(fields["teacher_logprobs"], logprobs)
+        torch.testing.assert_close(fields["target_token_ids"], token_ids)
 
     def test_out_of_int32_token_ids_are_rejected(self):
         # 行为：token id 超出 int32 表示范围时立即报错，避免静默截断。
@@ -926,7 +977,7 @@ class TestCompactTeacherTargets(unittest.TestCase):
         token_ids[0, 0, 0] = 2**31
 
         with self.assertRaisesRegex(ValueError, "fit int32"):
-            CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+            CompactTeacherTargets.from_dense(labels, logprobs, token_ids, expected_top_k=2)
 
     def test_shape_mismatch_is_rejected(self):
         # 行为：Teacher 输出长度与样本 shifted labels 不一致时立即报错，错误带 sample 上下文。
@@ -941,7 +992,7 @@ class TestCompactTeacherTargets(unittest.TestCase):
         dense_logprobs = torch.randn(1, 9, 4)
         dense_ids = torch.randint(0, 100, (1, 9, 4), dtype=torch.long)
 
-        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids)
+        targets = CompactTeacherTargets.from_dense(labels, dense_logprobs, dense_ids, expected_top_k=4)
 
         self.assertEqual(tuple(targets.logprobs.shape), (0, 4))
         self.assertEqual(tuple(targets.token_ids.shape), (0, 4))
@@ -959,7 +1010,7 @@ class TestCompactTeacherTargets(unittest.TestCase):
             with self.subTest(dtype=dtype):
                 token_ids = torch.zeros((1, 2, 2), dtype=dtype)
                 with self.assertRaisesRegex(ValueError, "integer tensors"):
-                    CompactTeacherTargets.from_dense(labels, logprobs, token_ids)
+                    CompactTeacherTargets.from_dense(labels, logprobs, token_ids, expected_top_k=2)
 
         with self.assertRaisesRegex(ValueError, "only valid for 3D"):
             CompactTeacherTargets.from_dense(labels, torch.zeros((1, 2)), torch.zeros((1, 2), dtype=torch.long))
@@ -968,18 +1019,18 @@ class TestCompactTeacherTargets(unittest.TestCase):
         # 行为：宽度与 dtype 护栏先于任何 D2H 拷贝；meta 张量无法被拷贝，
         # 仍能拿到 ValueError 即证明校验发生在 .to("cpu") 之前。
         labels = torch.zeros((1, 3), dtype=torch.long)
-        meta_wide = torch.empty((1, 3, MAX_CACHED_TEACHER_TOP_K + 1), device="meta")
-        with self.assertRaisesRegex(ValueError, "CPU cache guard"):
-            CompactTeacherTargets.from_dense(labels, meta_wide)
+        meta_wide = torch.empty((1, 3, 257), device="meta")
+        with self.assertRaisesRegex(ValueError, "does not match configured top_k=2"):
+            CompactTeacherTargets.from_dense(labels, meta_wide, expected_top_k=2)
 
         meta_logprobs = torch.empty((1, 3, 2), device="meta")
         meta_bool_ids = torch.empty((1, 3, 2), dtype=torch.bool, device="meta")
         with self.assertRaisesRegex(ValueError, "integer tensors"):
-            CompactTeacherTargets.from_dense(labels, meta_logprobs, meta_bool_ids)
+            CompactTeacherTargets.from_dense(labels, meta_logprobs, meta_bool_ids, expected_top_k=2)
 
     def test_teacher_fields_only_build_requested_slots(self):
         # 行为：只请求 tool_protocol 时不展开 CompactTeacherTargets、也不分配 teacher_indices；
-        # 只请求 teacher_indices 时才分配全长 int64 路由张量（Nit #6）。
+        # 只请求 teacher_indices 时才分配全长 int64 路由张量。
         batch = self._batch(
             teacher_loss_keys=("teacher_logprobs", "target_token_ids", "tool_protocol", "teacher_indices")
         )
@@ -1050,7 +1101,7 @@ class TestCompactTeacherTargets(unittest.TestCase):
 
     def test_set_teacher_targets_preserves_tool_protocol(self):
         # 行为：Stage 3 用 CompactTeacherTargets 覆写 teacher_targets 后，
-        # TrainSample.tool_protocol 独立槽位仍完好，pack 继续携带原 tool_protocol 字段（R1 回归）。
+        # TrainSample.tool_protocol 独立槽位仍完好，pack 继续携带原 tool_protocol 字段。
         loss_config = DistillationLossConfig(
             policy_loss_cfg={"loss_type": "vanilla"},
             loss_mode="reverse",

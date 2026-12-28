@@ -14,13 +14,19 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.data_proto.rl_data import RolloutState
 from xtuner.v1.rl.agent_loop_manager.sampler import put_to_ray
 from xtuner.v1.rl.distillation.rollout_teacher_manager import RolloutTeacherClient
-from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager
 from xtuner.v1.rl.distillation.trainer_adapter import DistillationTrainerAdapter
 from xtuner.v1.rl.rollout.worker import RolloutWorker
 from xtuner.v1.rl.trainer.pack import RankPlan
-from xtuner.v1.rl.trainer.train_batch import TrainBatch, get_train_seq_ctx, resolve_mm_inputs
+from xtuner.v1.rl.trainer.train_batch import PackSpec, TrainBatch, get_train_seq_ctx, resolve_mm_inputs
 from xtuner.v1.rl.utils.misc import validate_image_only_rollout
 from xtuner.v1.train.rl_trainer import BaseRLTrainer
+
+
+def _pack(batch, indices):
+    return batch.pack(
+        indices,
+        PackSpec(need_visual=True, need_routed_experts=False, loss_keys=None, device="cpu"),
+    )
 
 
 class TestMultimodalTrainingInputs:
@@ -50,24 +56,44 @@ class TestMultimodalTrainingInputs:
             distillation_config=None,
         )
         batch.set_advantages([1.0])
-        packed = batch.materialize((0,)).full_data
-        assert packed["seq_ctx"].mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 0, 0, 0, 0]]
-        assert packed["shifted_labels"][0, : len(labels) - 1].tolist() == labels[1:]
-        assert packed["advantages"][0, len(labels) - 1 :].eq(0).all()
+        packed = _pack(batch, (0,))
+        assert packed.seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 0, 0, 0, 0]]
+        assert packed.loss_fields["shifted_labels"][0, : len(labels) - 1].tolist() == labels[1:]
+        assert packed.loss_fields["advantages"][0, len(labels) - 1 :].eq(0).all()
 
     @pytest.mark.parametrize("response_length", [0, 1, 3])
     def test_response_and_pack_padding_are_text(self, response_length: int) -> None:
         info = {"mm_token_type_ids": np.array([[0, 1, 2, 0]])}
-        ctx = get_train_seq_ctx(
-            torch.arange(4 + response_length).view(1, -1), multimodal_train_info=info, prompt_length=4
+        response = [20, 21, 22][:response_length]
+        # 末尾哨兵只用于 next-token shift，不会进入训练 pack；response_length=0 也走同一公开入口。
+        state = RolloutState(
+            message=[],
+            prompt_ids=[10, 99, 11],
+            response_ids=[*response, 999],
+            extra_fields={"train_prompt_ids": [10, 99, 99, 11]},
+            mm_info=info,
         )
-        pad = SequenceContext.from_input_ids((torch.zeros(1, 2, dtype=torch.long),), device="cpu")
-        pad.num_padding = 2
-        packed = SequenceContext.cat([ctx, pad])
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(packed, is_composed=True)
+        state.set_training_fields(
+            input_ids=[10, 99, 99, 11, *response, 999],
+            labels=[-100] * (4 + response_length + 1),
+            logprobs=None,
+        )
+        batch = TrainBatch(
+            [state],
+            RankPlan(global_indices=(0,), steps=(((0,),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(None),
+            pack_max_length=6 + response_length,
+            model_cfg=SimpleNamespace(),
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+
+        teacher = _pack(batch, (0,)).seq_ctx
+
         assert teacher.mm_token_type_ids.tolist() == [[0, 1, 2, 0] + [0] * (response_length + 2)]
         assert teacher.mm_token_type_ids.shape == teacher.input_ids.shape
-        assert teacher.cu_seq_lens_q_cpu is packed.cu_seq_lens_q_cpu
+        assert teacher.cu_seq_lens_q_cpu.tolist() == [0, 4 + response_length, 6 + response_length]
         np.testing.assert_array_equal(info["mm_token_type_ids"], [[0, 1, 2, 0]])
 
     @pytest.mark.parametrize("shape", [(4,), (1, 3), (1, 5), (2, 4)])
@@ -117,9 +143,9 @@ class TestMultimodalTrainingInputs:
         labels = [-100] * len(prompt) + response
         mm_state.set_training_fields(input_ids=prompt + response, labels=labels, logprobs=None)
 
-        padded_pack = make_batch([mm_state], pack_max_length=9).materialize((0,)).full_data
-        assert padded_pack["seq_ctx"].mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0]]
-        assert padded_pack["shifted_labels"][0].tolist() == [*labels[1:], -100, -100]
+        padded_pack = _pack(make_batch([mm_state], pack_max_length=9), (0,))
+        assert padded_pack.seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0]]
+        assert padded_pack.loss_fields["shifted_labels"][0].tolist() == [*labels[1:], -100, -100]
 
         text_prompt = [30, 31]
         text_response = [40]
@@ -127,9 +153,9 @@ class TestMultimodalTrainingInputs:
         text_state = RolloutState(message=[], prompt_ids=text_prompt, response_ids=text_response)
         text_state.set_training_fields(input_ids=text_prompt + text_response, labels=text_labels, logprobs=None)
 
-        mixed_pack = make_batch([mm_state, text_state], pack_max_length=11).materialize((0, 1)).full_data
-        assert mixed_pack["seq_ctx"].mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0]]
-        assert mixed_pack["shifted_labels"][0].tolist() == [*labels[1:], *text_labels[1:], -100, -100]
+        mixed_pack = _pack(make_batch([mm_state, text_state], pack_max_length=11), (0, 1))
+        assert mixed_pack.seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0]]
+        assert mixed_pack.loss_fields["shifted_labels"][0].tolist() == [*labels[1:], *text_labels[1:], -100, -100]
 
     @pytest.mark.parametrize("with_mm_info", [False, True])
     @pytest.mark.parametrize("prompt_length", [10, -1])
@@ -179,11 +205,19 @@ class TestMultimodalTrainingInputs:
         assert all(isinstance(store[ref], torch.Tensor) and store[ref].dtype == torch.bfloat16 for ref in refs)
         put_to_ray(state)
         assert len(store) == 2  # No nested ObjectRefs if the sampler is called twice.
-        ctx = get_train_seq_ctx(torch.arange(4).view(1, -1), multimodal_train_info=state.mm_info)
-        packed = SequenceContext.cat([ctx, ctx])
-        worker_ctx = packed.copy()
-        resolve_mm_inputs(worker_ctx)
-        teacher = TrainTeacherManager.construct_teacher_seq_ctx(worker_ctx, is_composed=True)
+        state.set_training_fields(input_ids=[10, 99, 99, 11, 20], labels=[-100] * 5, logprobs=None)
+        state.extra_fields["train_prompt_ids"] = [10, 99, 99, 11]
+        batch = TrainBatch(
+            [state, state],
+            RankPlan(global_indices=(0, 1), steps=(((0, 1),),)),
+            {"rollout_idx": 0, "use_3d_position_ids": False, "pack_loss_keys": [], "has_routed_experts": False},
+            DistillationTrainerAdapter(None),
+            pack_max_length=8,
+            model_cfg=SimpleNamespace(),
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        teacher = _pack(batch, (0, 1)).seq_ctx
         torch.testing.assert_close(
             teacher.pixel_values, torch.from_numpy(np.concatenate([image, image])).to(torch.bfloat16)
         )
@@ -198,7 +232,8 @@ class TestMultimodalTrainingInputs:
             )
         assert set(free.call_args.args[0]) == set(refs)
         assert len(free.call_args.args[0]) == 2
-        assert packed.pixel_values == [refs[0], refs[0]]
+        assert state.mm_info["pixel_values"] is refs[0]
+        assert state.mm_info["pixel_values_videos"] is refs[1]
 
     def test_resolve_skips_resolved_tensors_and_resolves_remaining_refs(self, monkeypatch) -> None:
         # 已解析为 torch.Tensor 的字段直接跳过，仅解析仍为 list[ObjectRef] 的字段。

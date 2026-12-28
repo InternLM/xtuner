@@ -45,11 +45,13 @@ Coverage map (one level per TestClass, one level per test):
   - test_xtuner_v1_uses_cached_get_device_mesh
 - TestCollectTargets: Teacher grouping, chunked forwards and compact targets written
   into TrainBatch (sampled/top-k, SP gather, dummy packs, lazy visual refs),
-  including #2457 dynamic pad / shrunk dummy / KDA FLA / AGRS guards.
+  including dynamic pad / shrunk dummy / KDA FLA / torch.compile / AGRS guards.
   - test_collect_targets_writes_compact_targets_for_sampled_and_topk
   - test_collect_targets_gathers_sp_shards_and_trims_padding
   - test_collect_targets_runs_dummy_pack_for_zero_hit_rank
+  - test_only_llm_forward_composed_teacher_is_plain_text_and_fails_fast_on_pixels
   - test_collect_targets_resolves_visuals_lazily_per_chunk
+  - test_collect_targets_topk_257_allows_zero_hit_and_hit_ranks
   - test_collect_targets_device_conflicts_fail_fast
   - test_devices_match_handles_cuda_current_device_alias
   - test_collect_targets_skips_all_when_no_rank_hits_any_teacher
@@ -58,6 +60,8 @@ Coverage map (one level per TestClass, one level per test):
   - test_collect_targets_dynamic_pad_262k_sp_and_dummy
   - test_kda_fla_sp_floor_runtime_and_guards
   - test_float8_teacher_falls_back_to_fixed_pack_max_length
+  - test_torch_compile_teacher_fixed_length_fallback_semantics
+  - test_compose_without_outer_compile_cfg_checks_text_config
   - test_agrs_teacher_falls_back_to_fixed_pack_max_length
 - TestDistillationLossMetrics: loss kwargs plumbing and metric finalization.
   - test_distillation_loss_kwargs_carry_teacher_indices
@@ -1237,7 +1241,15 @@ class TestCollectTargets(unittest.TestCase):
             target_config=TeacherTargetConfig(mode=mode, top_k=top_k),
             prefetch=False,
         )
-        teachers_by_path = {f"/m/{index}": teacher for index, teacher in enumerate(teachers)}
+
+        def _with_attribute_outputs(teacher):
+            def _forward(*args, **kwargs):
+                output = teacher(*args, **kwargs)
+                return SimpleNamespace(**output) if isinstance(output, dict) else output
+
+            return MagicMock(side_effect=_forward)
+
+        teachers_by_path = {f"/m/{index}": _with_attribute_outputs(teacher) for index, teacher in enumerate(teachers)}
         with patch(
             "xtuner.v1.rl.model_utils.build_frozen_model",
             side_effect=lambda model_cfg, load_from, fsdp_cfg, **kwargs: teachers_by_path[str(load_from)],
@@ -1412,7 +1424,7 @@ class TestCollectTargets(unittest.TestCase):
         distill_cfg = self._distill_config(
             loss_config,
             teacher_names=["teacher_0", "teacher_1", "teacher_2"],
-            model_cfgs=[Qwen3Dense4BConfig(), Qwen3Dense4BConfig(), Qwen3Dense4BConfig()],
+            model_cfgs=[Qwen3Dense4BConfig(compile_cfg=False)] * 3,
             data_source_teacher_map=data_source_teacher_map,
         )
         states = [self._state(1, prompt=[10, 11], response=[20, 21], data_source="src")]
@@ -1424,7 +1436,7 @@ class TestCollectTargets(unittest.TestCase):
         )
         manager = self._make_manager(
             ["teacher_0", "teacher_1", "teacher_2"],
-            [Qwen3Dense4BConfig()] * 3,
+            [Qwen3Dense4BConfig(compile_cfg=False)] * 3,
             [make_teacher(0), make_teacher(1), make_teacher(2)],
             data_source_teacher_map=data_source_teacher_map,
         )
@@ -1435,7 +1447,7 @@ class TestCollectTargets(unittest.TestCase):
         self.assertEqual(called, [0, 2])
         self.assertEqual(len(dummy_seen), 1)
         dummy = dummy_seen[0]
-        # #2457: 0 命中 Teacher 的 dummy 收缩到 128（单段），不再跑满 2048。
+        # 0 命中 Teacher 的 dummy 收缩到 128（单段），不再跑满 2048。
         self.assertEqual(dummy.input_ids.shape, (1, 128))
         self.assertEqual(dummy.cu_seq_lens_q.tolist(), [0, 128])
         self.assertTrue(dummy.input_ids.eq(0).all())
@@ -1454,6 +1466,43 @@ class TestCollectTargets(unittest.TestCase):
         )
         # Only teacher_2's values are written: sample ids [10, 11, 20] + 30, supervised at position 1..2.
         self.assertEqual(pack.loss_fields["teacher_logprobs"][0, 1:3].tolist(), [41.0, 50.0])
+
+    def test_only_llm_forward_composed_teacher_is_plain_text_and_fails_fast_on_pixels(self) -> None:
+        # only_llm_forward 组合 Teacher 收到像素 Ref 时，在像素解析和 Teacher 前向前直接报错。
+        import ray
+
+        teacher_cfg = Qwen3VLDense4BConfig(only_llm_forward=True)
+        data_source_teacher_map = {"src": "teacher"}
+        distill_cfg = self._distill_config(
+            _make_loss_config(),
+            teacher_names=["teacher"],
+            model_cfgs=[teacher_cfg],
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        pixel_ref = ray.ObjectRef.from_random()
+        batch = self._train_batch(
+            [
+                self._state(
+                    1, prompt=[10, 11], response=[20, 21], data_source="src", mm_info={"pixel_values": pixel_ref}
+                )
+            ],
+            distill_cfg,
+            pack_max_length=4,
+            teacher_loss_keys=["teacher_indices", "teacher_logprobs"],
+        )
+        teacher = MagicMock()
+        manager = self._make_manager(
+            ["teacher"], [teacher_cfg], [teacher], data_source_teacher_map=data_source_teacher_map
+        )
+
+        with (
+            patch.object(ray, "get") as ray_get,
+            self.assertRaisesRegex(ValueError, "plain-text or only_llm_forward"),
+        ):
+            manager.collect_targets(batch, device="cpu")
+
+        ray_get.assert_not_called()
+        teacher.assert_not_called()
 
     def test_collect_targets_resolves_visuals_lazily_per_chunk(self) -> None:
         # 行为:多模态 Teacher 每个 chunk 只解析一次 pixel_values;纯文本 Teacher 与
@@ -1539,10 +1588,10 @@ class TestCollectTargets(unittest.TestCase):
 
         # Student re-materialization still sees pristine source refs and can resolve them itself.
         resolved_refs.clear()
+        self.assertIs(states[0].routed_experts, exp_ref_0)
+        self.assertIs(states[1].routed_experts, exp_ref_1)
+        self.assertIs(states[1].mm_info["pixel_values"], px_ref_1)
         with patch.object(ray, "get", side_effect=fake_ray_get):
-            raw = batch.materialize((0, 1)).full_data["seq_ctx"]
-            self.assertEqual(raw.pixel_values, [px_ref_1])
-            self.assertEqual(raw.rollout_routed_experts[:2], [exp_ref_0, exp_ref_1])
             (student_pack,) = list(
                 batch.iter_packs(
                     [(0, 1)],
@@ -1553,6 +1602,66 @@ class TestCollectTargets(unittest.TestCase):
         self.assertEqual(student_pack.seq_ctx.rollout_routed_experts.shape, (8, 2, 2))
         self.assertEqual(student_pack.seq_ctx.rollout_routed_experts[:3, 0, 0].tolist(), [0, 4, 8])
         self.assertEqual(student_pack.seq_ctx.rollout_routed_experts[3:6, 0, 0].tolist(), [1, 5, 9])
+
+    def test_collect_targets_topk_257_allows_zero_hit_and_hit_ranks(self) -> None:
+        # 多 Teacher top_k=257：0 命中 Teacher 跑 dummy，命中 Teacher 正常写回，不再出现跨 rank 非对称失败。
+        top_k = 257
+        data_source_teacher_map = {"hit": "teacher_1"}
+        model_cfgs = [Qwen3Dense4BConfig(compile_cfg=False), Qwen3Dense4BConfig(compile_cfg=False)]
+        distill_cfg = self._distill_config(
+            _make_loss_config(loss_mode="reverse", use_policy_gradient=False, top_k=top_k),
+            teacher_names=["teacher_0", "teacher_1"],
+            model_cfgs=model_cfgs,
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        batch = self._train_batch(
+            [self._state(1, prompt=[10, 11], response=[20, 21], data_source="hit")],
+            distill_cfg,
+            pack_max_length=4,
+            teacher_loss_keys=["teacher_indices", "teacher_logprobs", "target_token_ids"],
+        )
+        called: list[int] = []
+
+        def make_teacher(index: int):
+            def forward(seq_ctx: Any, loss_ctx: Any) -> SimpleNamespace:
+                called.append(index)
+                base = seq_ctx.input_ids.float() + (index + 1) * 10.0
+                ids = seq_ctx.input_ids.long()
+                return SimpleNamespace(
+                    loss=base.unsqueeze(-1).expand(*base.shape, top_k),
+                    logits=ids.unsqueeze(-1).expand(*ids.shape, top_k),
+                )
+
+            return MagicMock(side_effect=forward)
+
+        manager = self._make_manager(
+            ["teacher_0", "teacher_1"],
+            model_cfgs,
+            [make_teacher(0), make_teacher(1)],
+            data_source_teacher_map=data_source_teacher_map,
+            mode="topk",
+            top_k=top_k,
+        )
+        with patch.object(manager, "_global_max_count", side_effect=[1, 1]):
+            manager.collect_targets(batch, device="cpu")
+
+        self.assertEqual(called, [0, 1])
+        (pack,) = list(
+            batch.iter_packs(
+                [(0,)],
+                PackSpec(
+                    need_visual=False,
+                    need_routed_experts=False,
+                    loss_keys=("teacher_logprobs", "target_token_ids"),
+                    require_teacher_targets=True,
+                    device="cpu",
+                ),
+            )
+        )
+        self.assertEqual(pack.loss_fields["teacher_logprobs"].shape, (1, 4, top_k))
+        self.assertEqual(pack.loss_fields["target_token_ids"].shape, (1, 4, top_k))
+        self.assertEqual(pack.loss_fields["teacher_logprobs"][0, 1, 0].item(), 31.0)
+        self.assertEqual(pack.loss_fields["target_token_ids"][0, 2, 0].item(), 20)
 
     def test_collect_targets_device_conflicts_fail_fast(self) -> None:
         # 行为:manager 驻留设备与显式 collect_targets 设备冲突时立即 ValueError;
@@ -1711,7 +1820,7 @@ class TestCollectTargets(unittest.TestCase):
         torch.testing.assert_close(dense_ids, expected_ids)
 
     def test_collect_targets_sp_dummy_lengths(self) -> None:
-        # 行为:#2457 dummy pack 长度按 SP 缩放并受 pack_max_length 上限约束,
+        # 行为：dummy pack 长度按 SP 缩放并受 pack_max_length 上限约束,
         # 经真实 LogProbConfig sp_split 后 shifted_labels 与 seq_ctx 分片长度严格一致。
         for sp_size, pack_max_length, expected_local in (
             (1, 262144, 128),
@@ -1738,7 +1847,7 @@ class TestCollectTargets(unittest.TestCase):
                 distill_cfg = self._distill_config(
                     loss_config,
                     teacher_names=["teacher_0", "teacher_1"],
-                    model_cfgs=[Qwen3Dense4BConfig(), Qwen3Dense4BConfig()],
+                    model_cfgs=[Qwen3Dense4BConfig(compile_cfg=False)] * 2,
                     data_source_teacher_map=data_source_teacher_map,
                 )
                 states = [self._state(1, prompt=[10, 11], response=[20, 21], data_source="src")]
@@ -1750,7 +1859,7 @@ class TestCollectTargets(unittest.TestCase):
                 )
                 manager = self._make_manager(
                     ["teacher_0", "teacher_1"],
-                    [Qwen3Dense4BConfig(), Qwen3Dense4BConfig()],
+                    [Qwen3Dense4BConfig(compile_cfg=False)] * 2,
                     [MagicMock(side_effect=record), MagicMock(side_effect=self._teacher_outputs(10.0, topk=False))],
                     data_source_teacher_map=data_source_teacher_map,
                 )
@@ -1771,7 +1880,7 @@ class TestCollectTargets(unittest.TestCase):
                 self.assertEqual(seen, [(expected_local, expected_local)])
 
     def test_collect_targets_dynamic_pad_262k_sp_and_dummy(self) -> None:
-        # 行为:#2457 262K 槽位下真实 chunk 只按真实长度（19 token）物化并经 SP=16 切成 2；
+        # 行为：262K 槽位下真实 chunk 只按真实长度（19 token）物化并经 SP=16 切成 2；
         # 0 命中 Teacher 走缩小 dummy=128（分片 8），紧凑写回覆盖两个样本的全部监督位。
         pack_max_length, sp_size = 262144, 16
         sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
@@ -1803,7 +1912,7 @@ class TestCollectTargets(unittest.TestCase):
         distill_cfg = self._distill_config(
             loss_config,
             teacher_names=["t0", "t1"],
-            model_cfgs=[Qwen3Dense4BConfig(), Qwen3Dense4BConfig()],
+            model_cfgs=[Qwen3Dense4BConfig(compile_cfg=False)] * 2,
             data_source_teacher_map=data_source_teacher_map,
         )
         states = [
@@ -1818,7 +1927,7 @@ class TestCollectTargets(unittest.TestCase):
         )
         manager = self._make_manager(
             ["t0", "t1"],
-            [Qwen3Dense4BConfig(), Qwen3Dense4BConfig()],
+            [Qwen3Dense4BConfig(compile_cfg=False)] * 2,
             [MagicMock(side_effect=record("t0")), MagicMock(side_effect=record("t1"))],
             data_source_teacher_map=data_source_teacher_map,
             mode="topk",
@@ -1853,7 +1962,7 @@ class TestCollectTargets(unittest.TestCase):
         self.assertEqual(pack.loss_fields["target_token_ids"].shape, (1, pack_max_length, 2))
 
     def test_kda_fla_sp_floor_runtime_and_guards(self) -> None:
-        # 行为:#2457 KDA FLA SP 下界按 ceil(pack_max_length/sp_size) >= conv_kernel_size-1 统一判定
+        # 行为：KDA FLA SP 下界按 ceil(pack_max_length/sp_size) >= conv_kernel_size-1 统一判定
         # (SP=16,k=4 时 32 拒/47 过),inactive Teacher 不拦截当前 batch,
         # 且本地 0 包但全局 active 的 Teacher 在模型激活前同步 fail-fast。
         from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
@@ -1879,9 +1988,9 @@ class TestCollectTargets(unittest.TestCase):
             return _forward
 
         model_cfgs = [
-            Glm53BaseConfig(text_config=Glm53TextMoEConfig(linear_attention=kda(4, "fla"))),
-            Glm53TextMoEConfig(linear_attention=kda(17, "fla")),
-            Glm53TextMoEConfig(linear_attention=kda(4, "ulysses")),
+            Glm53BaseConfig(compile_cfg=False, text_config=Glm53TextMoEConfig(linear_attention=kda(4, "fla"))),
+            Glm53TextMoEConfig(compile_cfg=False, linear_attention=kda(17, "fla")),
+            Glm53TextMoEConfig(compile_cfg=False, linear_attention=kda(4, "ulysses")),
         ]
         teacher_names = ["fla_k4", "fla_k17_inactive", "ulysses_k4"]
         data_source_teacher_map = {"fla": "fla_k4", "inactive": "fla_k17_inactive", "uly": "ulysses_k4"}
@@ -1944,10 +2053,86 @@ class TestCollectTargets(unittest.TestCase):
                 manager.collect_targets(empty_batch, sp_mesh=sp_mesh, device="cpu")
         mock_with_model.assert_not_called()
 
+    def test_torch_compile_teacher_fixed_length_fallback_semantics(self) -> None:
+        # BF16 Teacher：compile_cfg=None/True/非空 dict 回退固定长度；False/{} 保留动态 pad。
+        pack_max_length = 256
+        for compile_cfg, expected_length in (
+            (None, pack_max_length),
+            (True, pack_max_length),
+            ({"model.forward": {"fullgraph": True}}, pack_max_length),
+            (False, 2),
+            ({}, 2),
+        ):
+            with self.subTest(compile_cfg=compile_cfg):
+                model_cfg = Qwen3Dense4BConfig(compile_cfg=compile_cfg)
+                data_source_teacher_map = {"src": "teacher"}
+                distill_cfg = self._distill_config(
+                    _make_loss_config(),
+                    teacher_names=["teacher"],
+                    model_cfgs=[model_cfg],
+                    data_source_teacher_map=data_source_teacher_map,
+                )
+                batch = self._train_batch(
+                    [self._state(1, prompt=[10, 11], response=[20], data_source="src")],
+                    distill_cfg,
+                    pack_max_length=pack_max_length,
+                    teacher_loss_keys=["teacher_indices", "teacher_logprobs"],
+                )
+                seen: list[int] = []
+
+                def forward(seq_ctx: Any, loss_ctx: Any) -> SimpleNamespace:
+                    seen.append(int(seq_ctx.input_ids.shape[1]))
+                    return SimpleNamespace(loss=seq_ctx.input_ids.float(), logits=None)
+
+                manager = self._make_manager(
+                    ["teacher"],
+                    [model_cfg],
+                    [MagicMock(side_effect=forward)],
+                    data_source_teacher_map=data_source_teacher_map,
+                )
+                manager.collect_targets(batch, device="cpu")
+
+                self.assertEqual(seen, [expected_length])
+
+    def test_compose_without_outer_compile_cfg_checks_text_config(self) -> None:
+        # 外层缺少 compile_cfg 的组合配置仍根据 text_config 决定是否回退固定长度。
+        # 示例：text_config.compile_cfg=None 时真实长度为 2，Teacher 前向应收 pack_max_length=256。
+        model_cfg = Qwen3VLDense4BConfig(only_llm_forward=True)
+        model_cfg.text_config.compile_cfg = None
+        del model_cfg.compile_cfg
+        data_source_teacher_map = {"src": "teacher"}
+        distill_cfg = self._distill_config(
+            _make_loss_config(),
+            teacher_names=["teacher"],
+            model_cfgs=[model_cfg],
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        batch = self._train_batch(
+            [self._state(1, prompt=[10, 11], response=[20], data_source="src")],
+            distill_cfg,
+            pack_max_length=256,
+            teacher_loss_keys=["teacher_indices", "teacher_logprobs"],
+        )
+        seen: list[int] = []
+
+        def forward(seq_ctx: Any, loss_ctx: Any) -> SimpleNamespace:
+            seen.append(int(seq_ctx.input_ids.shape[1]))
+            return SimpleNamespace(loss=seq_ctx.input_ids.float(), logits=None)
+
+        manager = self._make_manager(
+            ["teacher"],
+            [model_cfg],
+            [MagicMock(side_effect=forward)],
+            data_source_teacher_map=data_source_teacher_map,
+        )
+        manager.collect_targets(batch, device="cpu")
+
+        self.assertEqual(seen, [256])
+
     def test_float8_teacher_falls_back_to_fixed_pack_max_length(self) -> None:
         # 行为：Tensor-wise GEMM、Tile-wise Grouped GEMM 与 Compose 包装三种 Float8 Teacher 的
         # 真实 chunk 与 dummy 都回退固定 pack_max_length（避免 cuBLASLt 16 对齐与 Triton per-shape
-        # 重编译），而 BF16 Teacher 仍按真实长度动态 pad（MF #1 方案 A-lite）。
+        # 重编译），显式关闭 torch.compile 的 BF16 Teacher 仍按真实长度动态 pad。
         from xtuner.v1.float8.config import Float8Config, ScalingGranularity
         from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
         from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
@@ -1977,7 +2162,7 @@ class TestCollectTargets(unittest.TestCase):
 
                     return _forward
 
-                model_cfgs = [float8_cfg, Qwen3Dense4BConfig()]
+                model_cfgs = [float8_cfg, Qwen3Dense4BConfig(compile_cfg=False)]
                 distill_cfg = self._distill_config(
                     _make_loss_config(),
                     teacher_names=["f8", "bf16"],
@@ -2016,7 +2201,7 @@ class TestCollectTargets(unittest.TestCase):
                 self.assertEqual(seen["bf16"], [(2, 2, 2)])
 
     def test_agrs_teacher_falls_back_to_fixed_pack_max_length(self) -> None:
-        # 行为:#2457 使用 AGRS dispatcher 的 Teacher(含 compose 包装)自动回退固定 pack_max_length,
+        # 行为：使用 AGRS dispatcher 的 Teacher(含 compose 包装)自动回退固定 pack_max_length,
         # 真实包与 dummy 包均保持等长通信,避免跨 EP rank all_gather/all_to_all 报错或挂死。
         from xtuner.v1.model.compose.glm53.glm53_config import Glm53BaseConfig
         from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig

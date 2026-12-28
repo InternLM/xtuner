@@ -3,9 +3,9 @@
 Covered behavior:
 - TestTrainTeacherContext
     - test_composed_teacher_keeps_visuals_and_mrope_positions: 组合 Teacher 保留像素、模态标记与 3D MRoPE 位置
-    - test_plain_text_teacher_drops_visuals_and_rebuilds_2d_positions: 纯文本 / only_llm_forward Teacher 丢弃视觉并重建 2D 位置
+    - test_plain_text_teacher_rebuilds_2d_positions_for_text_samples: 纯文本样本清理冗余元数据并重建 2D 位置
     - test_teachers_never_inherit_rollout_routing: Teacher pack 永不继承 rollout routed experts
-    - test_plain_text_teacher_accepts_multimodal_student_batch: 纯文本 Teacher 消费 VLM Student batch 时不解析像素
+    - test_plain_text_teacher_rejects_multimodal_student_batch_without_ray_get: 非视觉 Teacher 在解析前拒绝像素
 """
 
 from __future__ import annotations
@@ -95,10 +95,9 @@ class TestTrainTeacherContext:
         assert seq_ctx.position_ids.shape == (3, 1, len(PROMPT) + len(RESPONSE) - 1)
 
     @pytest.mark.parametrize("teacher_cfg", [Qwen3Dense4BConfig(), Qwen3VLDense4BConfig(only_llm_forward=True)])
-    def test_plain_text_teacher_drops_visuals_and_rebuilds_2d_positions(self, teacher_cfg) -> None:
-        # 行为:纯文本(含 only_llm_forward) Teacher 收到 3D 多模态 Student batch 时
-        # 不携带任何视觉载荷,并重建标准 2D packed position ids。
-        batch = _batch([_state(_mm_info(), use_3d=True)], use_3d=True)
+    def test_plain_text_teacher_rebuilds_2d_positions_for_text_samples(self, teacher_cfg) -> None:
+        # 混合 VLM Student batch 的纯文本样本没有像素；非视觉 Teacher 仅清理冗余元数据并重建 2D 位置。
+        batch = _batch([_state(use_3d=True)], use_3d=True)
         spec = PackSpec.from_model_cfg(teacher_cfg, position_layout="mrope_3d", device="cpu")
         assert not spec.need_visual
         assert spec.position_layout == "2d"
@@ -130,24 +129,21 @@ class TestTrainTeacherContext:
 
         assert pack.seq_ctx.rollout_routed_experts is None
 
-    def test_plain_text_teacher_accepts_multimodal_student_batch(self) -> None:
-        # 行为:纯文本 Teacher 消费含像素 Ray Ref 的 Student batch 时不触发任何解析。
+    def test_plain_text_teacher_rejects_multimodal_student_batch_without_ray_get(self) -> None:
+        # 非视觉 Teacher 收到真实像素是配置错误；必须在任何 ray.get 之前 fail-fast。
         from unittest.mock import patch
 
         import ray
 
         ref = ray.ObjectRef.from_random()
         state = _state({"pixel_values": [ref]})
-        state.set_training_fields(
-            input_ids=PROMPT + RESPONSE,
-            labels=[-100] * len(PROMPT) + RESPONSE,
-            logprobs=None,
-        )
         batch = _batch([state])
         spec = PackSpec.from_model_cfg(Qwen3Dense4BConfig(), device="cpu")
 
-        with patch("xtuner.v1.rl.trainer.train_batch.ray.get") as mock_ray_get:
-            (pack,) = list(batch.iter_packs([(0,)], spec))
+        with (
+            patch("xtuner.v1.rl.trainer.train_batch.ray.get") as mock_ray_get,
+            pytest.raises(ValueError, match="plain-text or only_llm_forward"),
+        ):
+            list(batch.iter_packs([(0,)], spec))
 
         mock_ray_get.assert_not_called()
-        assert pack.seq_ctx.pixel_values is None

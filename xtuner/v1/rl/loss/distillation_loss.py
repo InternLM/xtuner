@@ -244,7 +244,7 @@ class DistillationLossContext(BaseRLLossContext):
         assert self._start_logprobs_chunks, "step 0 forward must populate start logprobs"
         logprobs = torch.cat(self._start_logprobs_chunks, dim=1)
         self._start_logprobs_chunks.clear()
-        # 捕获只在 step 0 消费一次；复位开关避免后续 step 继续累积（Nit #2）。
+        # 捕获只在 step 0 消费一次；复位开关避免后续 step 继续累积。
         self.capture_start_logprobs = False
         self.loss_kwargs.old_logprobs = logprobs
         return logprobs
@@ -412,12 +412,21 @@ class DistillationLossContext(BaseRLLossContext):
                 "reduced_topk_opd_teacher_selected_mass_sum": teacher_selected_mass.detach(),
                 "reduced_topk_opd_overlap_fraction_sum": overlap_fraction.detach(),
             }
-            if old_logprobs is not None:
-                current_logprobs = gather_logprobs(logits, shifted_labels)
-            elif self.capture_start_logprobs:
+            need_current_logprobs_grad = (
+                self.loss_cfg.use_policy_gradient or self.loss_cfg.task_adv_weight > 0.0 or self.loss_cfg.use_kl_loss
+            )
+            if need_current_logprobs_grad:
+                gathered = torch.gather(logits, -1, shifted_labels.clip(min=0).unsqueeze(-1)).squeeze(-1)
+                current_logprobs = gathered - log_z.squeeze(-1)
+            elif old_logprobs is not None or self.capture_start_logprobs:
+                # Top-K 已给出 log-partition；仅指标或 step-0 捕获时复用它，避免额外全词表 softmax 反向图。
                 with torch.no_grad():
                     gathered = torch.gather(logits.detach(), -1, shifted_labels.clip(min=0).unsqueeze(-1))
-                    self._start_logprobs_chunks.append(gathered.squeeze(-1) - log_z.detach().squeeze(-1))
+                    detached_logprobs = gathered.squeeze(-1) - log_z.detach().squeeze(-1)
+                if old_logprobs is not None:
+                    current_logprobs = detached_logprobs
+                if self.capture_start_logprobs:
+                    self._start_logprobs_chunks.append(detached_logprobs)
 
         if self.loss_cfg.use_policy_gradient:
             assert current_logprobs is not None and old_logprobs is not None
@@ -435,20 +444,20 @@ class DistillationLossContext(BaseRLLossContext):
         else:
             distillation_loss_weight = cast(torch.Tensor, loss_kwargs.distillation_loss_weight)
             distillation_loss = (per_token_distillation_loss * distillation_loss_weight).sum()
-            if old_logprobs is None:
-                # task_adv_weight == 0 makes the policy term a zero constant:
-                # dropping it leaves loss and gradients bit-identical.
-                loss = distillation_loss
-            else:
+            if self.loss_cfg.task_adv_weight > 0.0:
+                assert current_logprobs is not None and old_logprobs is not None
                 task_advantages = self.loss_cfg.task_adv_weight * loss_kwargs.advantages
                 task_loss = self.policy_loss_fn(
-                    cast(torch.Tensor, current_logprobs),
+                    current_logprobs,
                     old_logprobs,
                     task_advantages,
                     policy_loss_weight,
                     self.loss_cfg.policy_loss_cfg,
                 )
                 loss = task_loss + distillation_loss
+            else:
+                # task_adv_weight == 0 时策略项是零常数；old_logprobs 只用于 ratio 指标。
+                loss = distillation_loss
             if self.loss_cfg.uses_topk_targets:
                 topk_metrics["reduced_topk_opd_loss_sum"] = distillation_loss.detach()
 
