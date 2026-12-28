@@ -530,10 +530,11 @@ class RLDataPacker:
     ) -> PackedDataIndices:
         min_per_dp = max(self.optimizer_steps, math.ceil(sum(data_lengths) / (self.pack_max_length * self.dp_size)))
         has_aux_loads = bool(aux_loads and any(aux_loads))
-        loads = aux_loads if aux_loads is not None else [0] * len(data_lengths)
+        active_aux = aux_loads if has_aux_loads else None
 
         def pack_load_key(pack: PackIndices) -> tuple[int, int]:
-            return (sum(loads[index] for index in pack), sum(data_lengths[index] for index in pack))
+            aux_sum = sum(active_aux[index] for index in pack) if active_aux is not None else 0
+            return (aux_sum, sum(data_lengths[index] for index in pack))
 
         def run_global_lpt() -> list[PackIndices]:
             return get_lpt_pack_infos(
@@ -545,7 +546,7 @@ class RLDataPacker:
         global_packs: list[PackIndices] | None = None
         if self.dp_size > 1 and group_ids is not None and len(set(group_ids)) > 1:
             per_dp: list[list[PackIndices]] = []
-            for samples in self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, loads):
+            for samples in self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, active_aux):
                 s_lens = [data_lengths[index] for index in samples]
                 init_bins = max(self.optimizer_steps, math.ceil(sum(s_lens) / self.pack_max_length))
                 per_dp.append(get_lpt_pack_infos(samples, s_lens, self.pack_max_length, init_bins, dp_size=1))
@@ -554,13 +555,11 @@ class RLDataPacker:
                 global_packs = run_global_lpt()
             if global_packs is None or target_packs <= len(global_packs) // self.dp_size:
                 for dp_rank, packs in enumerate(per_dp):
-                    packs.sort(key=pack_load_key, reverse=True)
+                    non_empty = sorted((p for p in packs if p), key=pack_load_key, reverse=True)
                     ordered: list[PackIndices] = []
-                    for (non_empty, _), run_iter in itertools.groupby(
-                        packs, key=lambda p: (bool(p), pack_load_key(p))
-                    ):
+                    for _, run_iter in itertools.groupby(non_empty, key=pack_load_key):
                         run = list(run_iter)
-                        if non_empty and len(run) > 1:
+                        if len(run) > 1:
                             if XTUNER_DETERMINISTIC:
                                 shift = dp_rank % len(run)
                                 run = run[shift:] + run[:shift]
@@ -597,7 +596,7 @@ class RLDataPacker:
         data_indices: list[int],
         data_lengths: Sequence[int],
         group_ids: Sequence[int],
-        aux_loads: Sequence[int],
+        aux_loads: Sequence[int] | None,
     ) -> list[list[int]]:
         grouped: dict[int, list[int]] = {}
         for index in data_indices:
@@ -612,7 +611,10 @@ class RLDataPacker:
         dp_total_aux = [0] * self.dp_size
 
         for _, group_indices in ordered_groups:
-            group_indices.sort(key=lambda index: (data_lengths[index], aux_loads[index]), reverse=True)
+            group_indices.sort(
+                key=lambda index: (data_lengths[index], aux_loads[index] if aux_loads is not None else 0),
+                reverse=True,
+            )
             # Each DP keeps a min-heap of per-group bin token loads so checking whether a sample
             # fits into the least-loaded bin is O(1) and updating it is O(log B).
             group_bins: list[list[int]] = [[] for _ in range(self.dp_size)]
@@ -621,7 +623,7 @@ class RLDataPacker:
 
             for index in group_indices:
                 length = data_lengths[index]
-                aux = aux_loads[index]
+                aux = aux_loads[index] if aux_loads is not None else 0
                 best_dp = min(
                     range(self.dp_size),
                     key=lambda dp: (
@@ -664,44 +666,13 @@ class RLDataPacker:
                 random.shuffle(row)
         partitioned: PackedDataIndices = [[[packs[i] for i in row] for row in slots] for packs in per_dp]
 
-        # When sparse batches produce globally empty steps, rebalance real packs across steps
-        # within the fixed per-DP slot matrix and drop any remaining globally empty steps.
-        step_non_empty = [
-            [(dp, slot) for dp, rank in enumerate(partitioned) for slot, pack in enumerate(rank[step]) if pack]
-            for step in range(num_steps)
-        ]
-        if any(not entries for entries in step_non_empty):
-            while True:
-                order = sorted(range(num_steps), key=lambda step: len(step_non_empty[step]))
-                move = None
-                for target in order:
-                    target_empty = {
-                        dp: slot
-                        for dp, rank in enumerate(partitioned)
-                        for slot, pk in enumerate(rank[target])
-                        if not pk
-                    }
-                    move = next(
-                        (
-                            (donor, idx, target, target_empty[dp])
-                            for donor in reversed(order)
-                            if len(step_non_empty[donor]) > len(step_non_empty[target]) + 1
-                            for idx in range(len(step_non_empty[donor]) - 1, -1, -1)
-                            if (dp := step_non_empty[donor][idx][0]) in target_empty
-                        ),
-                        None,
-                    )
-                    if move is not None:
-                        break
-                if move is None:
-                    break
-                donor, idx, target, target_slot = move
-                dp, donor_slot = step_non_empty[donor].pop(idx)
-                partitioned[dp][target][target_slot] = partitioned[dp][donor][donor_slot]
-                partitioned[dp][donor][donor_slot] = []
-                step_non_empty[target].append((dp, target_slot))
-        valid_steps = [step for step, entries in enumerate(step_non_empty) if entries]
-        return [[rank[step] for step in valid_steps] for rank in partitioned]
+        # Drop globally empty steps synchronously across all DP ranks to prevent zero-gradient optimizer steps.
+        valid_steps = [step for step in range(num_steps) if any(pack for rank in partitioned for pack in rank[step])]
+        return (
+            partitioned
+            if len(valid_steps) == num_steps
+            else [[rank[step] for step in valid_steps] for rank in partitioned]
+        )
 
     def _pack_indices(self, data_indices: Sequence[int], data_lengths: Sequence[int]) -> OptimizerStepPackIndices:
         scheduled_lengths = [self._get_scheduled_length(data_index, data_lengths) for data_index in data_indices]

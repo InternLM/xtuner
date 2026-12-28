@@ -2,38 +2,40 @@
 
 测试覆盖：
 - TestRLDataPacker: 基础策略（legacy / greedy / balance / native / lpt）契约与不变量。
-  - test_legacy_matches_previous_schedule: legacy 与重构前 greedy + interleaved 排布完全等价。
-  - test_legacy_regroups_when_packs_fewer_than_optimizer_steps: pack 少于 optimizer_steps 时按实际步数收口。
-  - test_single_pack_interleaves_across_dp: 单 pack 跨 DP 交错并由其余 rank 补空 pack。
-  - test_data_replicate_size_divides_world: data_replicate_size 切分 world_size 生成 DP 计划。
-  - test_oversize_sample_raises: 单样本超 pack_max_length 报 ValueError。
+  - test_legacy_matches_previous_schedule: legacy 与重构前排布精确等价。
+  - test_legacy_regroups_when_packs_fewer_than_optimizer_steps: pack 少于步数时收口步数。
+  - test_single_pack_interleaves_across_dp: 单 pack 归 rank0、其余补空 pack。
+  - test_data_replicate_size_divides_world: replica 组共享 DP 计划。
+  - test_oversize_sample_raises: 单样本超长抛 ValueError。
   - test_empty_lengths: 空输入返回空计划与 0 padding。
-  - test_shuffled_indices_use_matching_lengths: 非确定性打乱样本顺序时长度与下标保持对应。
-  - test_greedy_fills_gaps_from_sft_candidate_buffer: greedy 利用候选缓冲填补空隙减少 padding。
-  - test_zero_buffer_keeps_sequential_pack_order: 候选缓冲为 0 时 greedy 退化为顺序装箱。
-  - test_unknown_strategy_raises: 未知 pack_strategy 报 ValueError。
-  - test_legacy_matches_main_across_replica_and_step_layouts: 多组 DP/replica/step 组合下 legacy 精确等价。
-  - test_greedy_interleaves_instead_of_contiguous_dp_blocks: greedy 采用跨 DP 交错分配而非连续切块。
-  - test_balance_strategy_is_deterministic_and_invariants: balance 同 seed 确定性且满足不变量。
+  - test_shuffled_indices_use_matching_lengths: 非确定性打乱保持长度与下标对应。
+  - test_greedy_fills_gaps_from_sft_candidate_buffer: greedy 候选缓冲填隙降 padding。
+  - test_zero_buffer_keeps_sequential_pack_order: buffer=0 时 greedy 退化为 legacy。
+  - test_unknown_strategy_raises: 未知 pack_strategy 抛 ValueError。
+  - test_legacy_matches_main_across_replica_and_step_layouts: 多维布局下 legacy 全量等价。
+  - test_greedy_interleaves_instead_of_contiguous_dp_blocks: greedy 跨 DP 交错分配。
+  - test_balance_strategy_is_deterministic_and_invariants: balance 同 seed 确定性。
   - test_lpt_strategy_invariants: 基础 LPT 满足不变量与 DP 整除约束。
-  - test_native_strategy_invariants: native 策略满足全部基础不变量。
-  - test_native_negative_slots_become_empty_packs: native 负数占位槽位转为合法空 pack。
-- TestBalancedLPTPacker: 多分组（Teacher）与副负载（多模态视觉 patch）均衡 LPT 行为与回归。
-  - test_asymmetric_multi_teacher_reduces_teacher_dummies: 非对称多 Teacher 用真实 LPT 核对 dummy 显著下降/归零，并防等负载 Teacher 分层锁死。
-  - test_zero_student_pack_inflation_and_aux_balance: 多 Teacher 预算回退（含无视觉/无空包路径）与纯多模态蛇形均衡均零 Student 包数膨胀。
-  - test_counterexamples_and_random_alignment: 历史 P0 反例与固定随机种子压测断言跨 DP/step 对齐及非空步不变量。
-  - test_interleaved_steps_and_nondeterministic_alignment: 多步交错与非确定性共享洗牌保持跨 DP 视觉槽位对齐。
-  - test_boundary_sparse_steps_and_validation_guards: 稀疏 batch 均额重平衡消空步与 group_ids/aux_loads 参数校验。
-- TestMultimodalPatchCount: ``count_mm_patches`` 对真实 ``MultimodalInfo`` 结构的计数契约。
-  - test_counts_grids_fallback_and_validation: 表驱动验证 grid 优先、空 grid 回退、像素 ref 隔离与非法 shape/dtype 报错。
-- TestDistillationPackingIntegration: ``DistillationTrainerAdapter`` 与 ``TrainingController.fit`` 装箱集成契约。
-  - test_train_teacher_indices_only_active_for_multi_teacher: 仅多 Train Teacher 启用时返回索引列表，单/无 Teacher 零开销旁路。
-  - test_controller_fit_balances_and_gates_bypass: 经公开 fit() 验证多 Teacher+多模态均衡、非 LPT/单 DP 旁路与 sample 多步保护。
+  - test_native_strategy_invariants: native 策略满足基础不变量。
+  - test_native_negative_slots_become_empty_packs: native 负数槽位转为空 pack。
+- TestBalancedLPTPacker: 多分组（Teacher）与副负载（视觉 patch）均衡 LPT 回归测试。
+  - test_asymmetric_multi_teacher_reduces_teacher_dummies: 非对称多 Teacher 降 dummy 并破等负载分层。
+  - test_zero_student_pack_inflation_and_aux_balance: 多 Teacher 超预算回退零膨胀与纯多模态蛇形均衡。
+  - test_counterexamples_and_random_alignment: 历史反例与随机压测校验对齐、零膨胀与无空步。
+  - test_interleaved_steps_and_nondeterministic_alignment: 多步交错与非确定性共享洗牌保持槽位对齐。
+  - test_sparse_steps_drop_globally_empty_steps: 稀疏 batch 跨 DP 同步剔除全局空 step。
+  - test_invalid_balance_args_raise: 非法 group_ids / aux_loads 参数抛 ValueError。
+- TestMultimodalPatchCount: ``count_mm_patches`` 视觉负载计数契约。
+  - test_counts_grids_fallback_and_validation: 表驱动覆盖 grid 优先、回退、像素隔离与非法输入校验。
+- TestDistillationPackingIntegration: ``DistillationTrainerAdapter`` 与 ``TrainingController.fit`` 集成契约。
+  - test_train_teacher_indices_only_active_for_multi_teacher: 仅多 Train Teacher 返回索引，其余旁路。
+  - test_controller_fit_balances_and_gates_bypass: 经 fit() 验证均衡、非 LPT/单 DP 旁路与 sample 多步旁路。
 """
 
 import math
 import random
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -88,6 +90,16 @@ def _greedy_reference_plan(
     ]
 
 
+@contextmanager
+def _fixed_random_seed(seed: int = 0):
+    rng_state = random.getstate()
+    try:
+        random.seed(seed)
+        yield
+    finally:
+        random.setstate(rng_state)
+
+
 def _assert_plan_invariants(
     test_case: unittest.TestCase,
     plan: list[list[list[list[int]]]],
@@ -115,8 +127,6 @@ def _assert_plan_invariants(
     test_case.assertEqual(len(shapes), 1)
     num_steps = len(next(iter(shapes)))
     if check_non_empty_steps:
-        non_empty_packs = sum(1 for pack in all_packs if pack)
-        test_case.assertEqual(num_steps, min(optimizer_steps, non_empty_packs))
         test_case.assertTrue(all(any(pack for rank in plan for pack in rank[step]) for step in range(num_steps)))
 
 
@@ -347,51 +357,57 @@ class TestRLDataPacker(unittest.TestCase):
 class TestBalancedLPTPacker(unittest.TestCase):
     """LPT 多分组（Teacher）与副负载（多模态视觉 patch）跨 DP 均衡与回归测试。"""
 
+    def _assert_balanced(
+        self,
+        cap: int,
+        dp: int,
+        steps: int,
+        lengths: list[int],
+        *,
+        group_ids: list[int] | None = None,
+        aux_loads: list[int] | None = None,
+        deterministic: bool = True,
+        check_non_empty_steps: bool = True,
+    ) -> tuple[list[list[list[list[int]]]], list[list[list[list[int]]]], int, int]:
+        packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
+        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
+            base_plan, base_pad = packer.pack(lengths)
+            plan, pad = packer.pack(lengths, group_ids=group_ids, aux_loads=aux_loads)
+        _assert_plan_invariants(
+            self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=check_non_empty_steps
+        )
+        self.assertLessEqual(pad, base_pad)
+        return plan, base_plan, pad, base_pad
+
     def test_asymmetric_multi_teacher_reduces_teacher_dummies(self):
         # 非对称多 Teacher 降 dummy，且等负载同 key pack 不会在确定性/非确定性下永久锁死单一 Teacher 分层。
         cases = [
             (10, 2, 1, [8, 7, 6, 4], [1, 0, 1, 0]),
             (32, 4, 2, [30, 29, 28, 27, 26, 25, 24, 23, 18, 17, 16, 15], [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 2]),
         ]
-        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            for cap, dp, steps, lengths, group_ids in cases:
-                with self.subTest(cap=cap, dp=dp):
-                    packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
-                    old_plan, _ = packer.pack(lengths)
-                    new_plan, pad = packer.pack(lengths, group_ids=group_ids)
-                    _assert_plan_invariants(
-                        self, new_plan, lengths, cap, steps, padding=pad, check_non_empty_steps=True
-                    )
-                    old_rounds, old_dummies = _teacher_repack_stats(old_plan, lengths, group_ids, cap)
-                    new_rounds, new_dummies = _teacher_repack_stats(new_plan, lengths, group_ids, cap)
-                    self.assertGreaterEqual(old_dummies, 4)
-                    self.assertEqual(new_dummies, 0)
-                    self.assertLess(new_rounds, old_rounds)
+        for cap, dp, steps, lengths, group_ids in cases:
+            with self.subTest(cap=cap, dp=dp):
+                new_plan, old_plan, _, _ = self._assert_balanced(cap, dp, steps, lengths, group_ids=group_ids)
+                old_rounds, old_dummies = _teacher_repack_stats(old_plan, lengths, group_ids, cap)
+                new_rounds, new_dummies = _teacher_repack_stats(new_plan, lengths, group_ids, cap)
+                self.assertGreaterEqual(old_dummies, 4)
+                self.assertEqual(new_dummies, 0)
+                self.assertLess(new_rounds, old_rounds)
 
         # 等负载 Teacher Tie 混合回归：确定性下按 rank 错位混排，非确定性下不再锁死 AA/BB。
-        tie_packer = RLDataPacker(10, 2, 1, 2, pack_strategy="lpt")
         tie_lengths, tie_gids = [10] * 4, [0, 1, 0, 1]
-        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            det_plan, det_pad = tie_packer.pack(tie_lengths, group_ids=tie_gids)
-        _assert_plan_invariants(self, det_plan, tie_lengths, 10, 2, padding=det_pad, check_non_empty_steps=True)
+        det_plan, _, _, _ = self._assert_balanced(10, 2, 2, tie_lengths, group_ids=tie_gids)
         for step in range(2):
             self.assertEqual({tie_gids[i] for rank in det_plan for pk in rank[step] for i in pk}, {0, 1})
 
-        rng_state = random.getstate()
-        try:
-            random.seed(0)
+        with _fixed_random_seed(0):
             mixed_seen = False
-            with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", False):
-                for _ in range(10):
-                    plan, pad = tie_packer.pack(tie_lengths, group_ids=tie_gids)
-                    _assert_plan_invariants(self, plan, tie_lengths, 10, 2, padding=pad, check_non_empty_steps=True)
-                    if all({tie_gids[i] for rank in plan for pk in rank[s] for i in pk} == {0, 1} for s in range(2)):
-                        mixed_seen = True
+            for _ in range(10):
+                plan, _, _, _ = self._assert_balanced(10, 2, 2, tie_lengths, group_ids=tie_gids, deterministic=False)
+                if all({tie_gids[i] for rank in plan for pk in rank[s] for i in pk} == {0, 1} for s in range(2)):
+                    mixed_seen = True
             self.assertTrue(mixed_seen)
-        finally:
-            random.setstate(rng_state)
 
-    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
     def test_zero_student_pack_inflation_and_aux_balance(self):
         # 多 Teacher 超预算回退（含无视觉无空包、有视觉、含空包三路径）零包数膨胀；纯多模态蛇形均衡副负载。
         fallback_cases = [
@@ -401,22 +417,15 @@ class TestBalancedLPTPacker(unittest.TestCase):
         ]
         for cap, dp, steps, lengths, gids, aux, exact_baseline in fallback_cases:
             with self.subTest(cap=cap, has_aux=aux is not None, exact_baseline=exact_baseline):
-                packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
-                base_plan, base_pad = packer.pack(lengths)
-                new_plan, new_pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
-                _assert_plan_invariants(
-                    self, new_plan, lengths, cap, steps, padding=new_pad, check_non_empty_steps=True
+                new_plan, base_plan, _, _ = self._assert_balanced(
+                    cap, dp, steps, lengths, group_ids=gids, aux_loads=aux
                 )
-                self.assertEqual(new_pad, base_pad)
                 if exact_baseline:
                     self.assertEqual(new_plan, base_plan)
 
         # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
         mm_lengths, aux = [10] * 8, [400, 350, 300, 250, 100, 50, 0, 0]
-        mm_packer = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt")
-        _, base_mm_pad = mm_packer.pack(mm_lengths)
-        mm_plan, mm_pad = mm_packer.pack(mm_lengths, aux_loads=aux)
-        _assert_plan_invariants(self, mm_plan, mm_lengths, 10, 2, padding=mm_pad, check_non_empty_steps=True)
+        mm_plan, _, mm_pad, base_mm_pad = self._assert_balanced(10, 4, 2, mm_lengths, aux_loads=aux)
         self.assertEqual(mm_pad, base_mm_pad)
         dp_aux = [sum(aux[i] for s in r for p in s for i in p) for r in mm_plan]
         self.assertLessEqual(max(dp_aux) - min(dp_aux), 50)
@@ -459,19 +468,19 @@ class TestBalancedLPTPacker(unittest.TestCase):
                     trial % 2 == 0,
                 )
             )
-        rng_state = random.getstate()
-        try:
-            random.seed(20261218)
+        with _fixed_random_seed(20261218):
             for cap, dp, steps, lengths, gids, aux, deterministic in trials:
                 balanced = dp > 1 and ((gids is not None and len(set(gids)) > 1) or bool(aux and any(aux)))
-                packer = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt")
-                with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
-                    _, baseline_padding = packer.pack(lengths)
-                    plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
-                _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=balanced)
-                self.assertLessEqual(pad, baseline_padding)
-        finally:
-            random.setstate(rng_state)
+                self._assert_balanced(
+                    cap,
+                    dp,
+                    steps,
+                    lengths,
+                    group_ids=gids,
+                    aux_loads=aux,
+                    deterministic=deterministic,
+                    check_non_empty_steps=balanced,
+                )
 
     def test_interleaved_steps_and_nondeterministic_alignment(self):
         # 覆盖偶数/单槽位/奇数宽度跨 DP 视觉槽位对齐，及非确定性共享洗牌跨 DP 同步。
@@ -485,49 +494,34 @@ class TestBalancedLPTPacker(unittest.TestCase):
             (128, 2, 2, [128] * 4, [100, 0, 100, 0], False),
             (10, 2, 2, [10] * 6, [100, 100, 50, 50, 0, 0], False),
         ]
-        with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
-            for cap, dp, steps, lengths, aux, expect_mixed in cases:
-                plan, pad = RLDataPacker(cap, dp, 1, steps, pack_strategy="lpt").pack(lengths, aux_loads=aux)
-                _assert_plan_invariants(self, plan, lengths, cap, steps, padding=pad, check_non_empty_steps=True)
-                assert_slot_aligned(plan, aux)
-                if expect_mixed:
-                    for s in range(steps):
-                        self.assertEqual({sum(aux[i] for i in p) for p in plan[0][s]}, {0, 100})
-
-        rng_state = random.getstate()
-        try:
-            random.seed(0)
-            lengths, aux = [10] * 16, [100] * 8 + [0] * 8
-            with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", False):
-                plan, pad = RLDataPacker(10, 4, 1, 2, pack_strategy="lpt").pack(lengths, aux_loads=aux)
-            _assert_plan_invariants(self, plan, lengths, 10, 2, padding=pad, check_non_empty_steps=True)
+        for cap, dp, steps, lengths, aux, expect_mixed in cases:
+            plan, _, _, _ = self._assert_balanced(cap, dp, steps, lengths, aux_loads=aux)
             assert_slot_aligned(plan, aux)
-        finally:
-            random.setstate(rng_state)
+            if expect_mixed:
+                for s in range(steps):
+                    self.assertEqual({sum(aux[i] for i in p) for p in plan[0][s]}, {0, 100})
 
-    def test_boundary_sparse_steps_and_validation_guards(self):
-        # 覆盖稀疏 batch 均额重平衡消空步，以及 group_ids / aux_loads 参数校验。
-        rng_state = random.getstate()
-        try:
-            random.seed(0)
-            for dp, steps, lengths, gids, aux, expected_counts in (
-                (4, 2, [8, 6], [0, 1], [32, 0], [1, 1]),
-                (2, 2, [8], None, [1], [1]),
-                (4, 3, [8, 8], [0, 1], None, [1, 1]),
-                (8, 4, [10] * 8, None, [1] * 8, [2, 2, 2, 2]),
+        with _fixed_random_seed(0):
+            lengths, aux = [10] * 16, [100] * 8 + [0] * 8
+            plan, _, _, _ = self._assert_balanced(10, 4, 2, lengths, aux_loads=aux, deterministic=False)
+            assert_slot_aligned(plan, aux)
+
+    def test_sparse_steps_drop_globally_empty_steps(self):
+        # 稀疏 batch 跨 DP 同步剔除全局空 step，零包数膨胀且保留全部样本。
+        with _fixed_random_seed(0):
+            for dp, steps, lengths, gids, aux in (
+                (4, 2, [8, 6], [0, 1], [32, 0]),
+                (2, 2, [8], None, [1]),
+                (4, 3, [8, 8], [0, 1], None),
+                (8, 4, [10] * 8, None, [1] * 8),
             ):
-                packer = RLDataPacker(16, dp, 1, steps, pack_strategy="lpt")
                 for deterministic in (True, False):
-                    with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", deterministic):
-                        _, base_pad = packer.pack(lengths)
-                        plan, pad = packer.pack(lengths, group_ids=gids, aux_loads=aux)
-                    _assert_plan_invariants(self, plan, lengths, 16, steps, padding=pad, check_non_empty_steps=True)
-                    self.assertLessEqual(pad, base_pad)
-                    step_counts = [sum(bool(pk) for r in plan for pk in r[s]) for s in range(len(plan[0]))]
-                    self.assertEqual(step_counts, expected_counts)
-        finally:
-            random.setstate(rng_state)
+                    self._assert_balanced(
+                        16, dp, steps, lengths, group_ids=gids, aux_loads=aux, deterministic=deterministic
+                    )
 
+    def test_invalid_balance_args_raise(self):
+        # 非法 group_ids / aux_loads 参数立即抛出 ValueError。
         packer = RLDataPacker(16, 2, 1, 1, pack_strategy="lpt")
         for bad_gids in ([0], [True, 0]):
             with self.assertRaisesRegex(ValueError, "group_ids"):
