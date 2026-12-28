@@ -128,7 +128,10 @@ def hc_split_sinkhorn(
     return pre.to(orig_dtype), post.to(orig_dtype), comb.to(orig_dtype)
 
 
-@maybe_compile
+# Compiling hc_pre's 20-iteration Sinkhorn softmax perturbs the residual stream enough to
+# explode the 45-layer train/rollout mismatch_kl_rev (0.325 -> 631,728). Disabling Dynamo
+# here also blocks inlining into the enclosing _pre_moe_forward / dense-layer compile regions.
+@torch.compiler.disable
 def hc_pre(
     x: Tensor,
     hc_fn: Tensor,

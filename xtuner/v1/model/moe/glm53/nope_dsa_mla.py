@@ -22,6 +22,7 @@ from typing_extensions import overload
 from xtuner.v1.config import GenerateConfig
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.float8.config import Float8Config
+from xtuner.v1.model.utils import reuse_during_recompute
 from xtuner.v1.module.attention.attn_outputs import AttnOutputs
 from xtuner.v1.module.attention.mla import MLAConfig, MultiLatentAttention
 from xtuner.v1.module.linear import build_linear
@@ -380,7 +381,7 @@ class NoPEDSAMultiLatentAttention(MultiLatentAttention):
         # only ever return an int32 index tensor, so this doesn't yet change what's trainable.
         if self.freeze_dsa_indexer:
             with torch.no_grad():
-                topk_ids = self.indexer(hidden_states, q_resid, seq_ctx)
+                topk_ids = reuse_during_recompute(self.indexer, hidden_states, q_resid, seq_ctx)
         else:
             topk_ids = self.indexer(hidden_states, q_resid, seq_ctx)
 

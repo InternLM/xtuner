@@ -147,3 +147,26 @@ def test_seven_recurrent_predictions_accumulate_gradient_on_the_same_parameter()
         terms.append(state.square().mean())
     (torch.stack(terms).mean() * 0.1).backward()
     torch.testing.assert_close(layer.weight.grad, weight.grad)
+
+
+class TestFrozenMTPRecomputeBoundary:
+    @pytest.mark.parametrize("frozen, last_layer_recomputed", [(False, True), (True, False)])
+    def test_frozen_mtp_does_not_shift_terminal_recompute_boundary(self, frozen, last_layer_recomputed):
+        """A frozen MTP block never trains, so it must not consume the terminal layer slot."""
+        from xtuner.v1.config import FSDPConfig
+
+        cfg = Glm53TextMoEConfig(
+            compile_cfg=False,
+            ep_size=1,
+            dispatcher=None,
+            mtp_config=MTPConfig(num_layers=1, share_weights=True, frozen=frozen),
+        )
+        with patch("torch.cuda.Stream"), torch.device("meta"):
+            model = cfg.build()
+        model.fsdp_config = FSDPConfig(recompute_ratio=1.0)
+
+        last = cfg.num_hidden_layers - 1
+        assert model._should_recompute(layer_idx=last, mtp_idx=None) is last_layer_recomputed
+        assert model._should_recompute(layer_idx=last - 1, mtp_idx=None) is True
+        if not frozen:
+            assert model._should_recompute(layer_idx=None, mtp_idx=0) is False

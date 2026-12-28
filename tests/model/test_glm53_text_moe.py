@@ -9,7 +9,7 @@ TestGlm53TextMoEInitWeights
     test_init_weights_covers_every_parameter                from-scratch 初始化覆盖全部参数
     test_init_weights_matches_hf_init_for_gate_and_hc_params 初值与 HF _init_weights 一致
 TestGlm53CompileCfg
-    test_mhc_primitives_are_compiled_with_and_without_ep    mHC 原语在 EP/非 EP 下都被编译
+    test_hc_pre_is_dynamo_disabled_and_moe_boundaries_survive_ep  hc_pre 不编译（防 kl_rev 爆炸），EP 保留层边界
     test_every_compile_target_resolves                      编译目标名都能解析（防改名失效）
 TestGlm53TextMoEFp32Params
     test_only_the_sinkhorn_and_gate_scalars_are_pinned_to_fp32  该 pin 的 pin，fn 刻意不 pin
@@ -175,21 +175,29 @@ class TestGlm53TextMoEInitWeights:
 
 
 class TestGlm53CompileCfg:
-    def test_mhc_primitives_are_compiled_with_and_without_ep(self):
-        """Keep independent compile entries when EP drops the enclosing MoE-layer boundary.
-
-        Compilation fuses hc_pre's FP32 rms-norm intermediates and the elementwise operations
-        in _hc_post_eager's stream loop; the latter no longer creates an H-by-H-by-D tensor.
-        """
-        # EP 表会 pop 掉 MoE 层边界，mHC 原语必须各自登记才不会退回 eager。
+    def test_hc_pre_is_dynamo_disabled_and_moe_boundaries_survive_ep(self):
+        """hc_pre must stay out of Dynamo because compiling its Sinkhorn softmax blows the
+        45-layer mismatch_kl_rev to 631,728 while the enclosing MoE-layer boundaries remain
+        compiled under both EP and non-EP so the layer-internal ops still fuse."""
         from xtuner.v1.model.moe.glm53.glm53 import GLM53_MOE_EP_COMPILE_CFG, GLM53_MOE_NON_EP_COMPILE_CFG
+        from xtuner.v1.module.decoder_layer.mhc import _hc_post_eager, hc_pre
 
         for cfg_name, cfg in (("non-EP", GLM53_MOE_NON_EP_COMPILE_CFG), ("EP", GLM53_MOE_EP_COMPILE_CFG)):
             for target in (
                 "xtuner.v1.module.decoder_layer.mhc.hc_pre",
                 "xtuner.v1.module.decoder_layer.mhc._hc_post_eager",
             ):
+                assert target not in cfg, f"{target} must not be compiled in the {cfg_name} compile cfg"
+            for target in (
+                "xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._pre_moe_forward",
+                "xtuner.v1.model.moe.glm53.decoder_layer.Glm53MoEDecoderLayer._post_moe_forward",
+            ):
                 assert target in cfg, f"{target} missing from the {cfg_name} compile cfg"
+
+        assert getattr(hc_pre, "_torchdynamo_disable", False), "hc_pre must be decorated with @torch.compiler.disable"
+        assert not hasattr(
+            getattr(_hc_post_eager, "func", _hc_post_eager), "get_compiler_config"
+        ), "_hc_post_eager must not be torch.compile'd through the default cfg"
 
     def test_every_compile_target_resolves(self):
         """`BaseModel._compile_overwrite` locates each target by name; a stale one aborts model

@@ -1471,7 +1471,7 @@ class MoE(BaseModel):
                 )
 
             self.layers[str(layer_idx)] = layer
-            if layer_idx >= len(self.layers) - 1 and self.mtp_block is None:
+            if layer_idx >= len(self.layers) - 1 and not self._mtp_training_enabled:
                 reshard_after_forward = False
             else:
                 reshard_after_forward = self.fsdp_config.reshard_after_forward
@@ -1770,6 +1770,8 @@ class MoE(BaseModel):
         The recomputation strategy treats decoder layers and MTP layers as a single
         sequence. The recompute_ratio is applied to the total layer count. The last
         layer in the entire model is never recomputed to avoid unnecessary overhead.
+        A frozen MTP block never trains, so it does not occupy a sequence slot and the
+        true last active decoder layer skips recomputation instead.
 
         Args:
             layer_idx (int | None): Index of the decoder layer (0-based). None if this
@@ -1793,7 +1795,8 @@ class MoE(BaseModel):
                 * Global 9 (MTP 2, last layer): no recompute (forced)
         """
         num_layers = self.config.num_hidden_layers
-        if self.config.mtp_config is not None:
+        if self._mtp_training_enabled:
+            assert self.config.mtp_config is not None
             mtp_layers = 1 if self.config.mtp_config.share_weights else self.config.mtp_config.num_layers
         else:
             mtp_layers = 0
