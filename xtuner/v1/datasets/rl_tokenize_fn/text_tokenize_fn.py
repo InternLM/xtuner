@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import copy
 import hashlib
 import inspect
 
@@ -10,6 +11,7 @@ from xtuner.v1.utils import get_logger
 
 from ..data_item import CacheItem
 from ..utils import CachableTokenizeFunction, tokenizer_xxhash
+from .prefix_injection import TeacherPrefixConfig
 
 
 logger = get_logger()
@@ -25,12 +27,14 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
         tools_schema: list | None = None,
         data_judger_mapping: dict | None = None,
         system_prompt: str | None = None,
+        teacher_prefix: TeacherPrefixConfig | None = None,
     ):
         super().__init__(tokenizer)
         self.max_length = max_length
         self.tools_schema = tools_schema if tools_schema is not None else []
         self.data_judger_mapping = data_judger_mapping
         self.system_prompt = system_prompt
+        self._teacher_prefix = teacher_prefix.build(tokenizer) if teacher_prefix is not None else None
         self._hash: str | None = None
 
     def __call__(self, item: dict, **kwargs) -> RolloutState | CacheItem:
@@ -54,7 +58,6 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
             }
         """
 
-        extra_info = item.get("extra_info", {})
         message = item["prompt"]
 
         if self.system_prompt:
@@ -64,7 +67,6 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
         raw_prompt = self.tokenizer.apply_chat_template(
             message, tools=self.tools_schema, add_generation_prompt=True, tokenize=False
         )
-        extra_info["raw_prompt"] = raw_prompt
         data = self.tokenizer(raw_prompt, add_special_tokens=False)
         prompt_token_ids = data["input_ids"]
         num_tokens = len(data["input_ids"])
@@ -72,38 +74,50 @@ class RLTextTokenizeFn(CachableTokenizeFunction[RolloutState]):
         if self.state == "cache":
             if self.max_length is not None and num_tokens > self.max_length:
                 num_tokens = 0  # will be filtered out by the dataset filter
-        else:
-            if self.max_length is not None:
-                assert num_tokens <= self.max_length, f"num_tokens {num_tokens} > max_length {self.max_length}"
-
-        mapped_judger_name_and_weight = None
-        if self.state != "cache":
-            data_source = item.get("data_source")
-            assert data_source is not None, "data_source is required in item"
-            extra_info["origin_data_source"] = data_source
-            if self.data_judger_mapping is not None:
-                if data_source not in self.data_judger_mapping:
-                    raise KeyError(f"data_source {data_source!r} is not in data_judger_mapping")
-                mapped_judger_name_and_weight = self.data_judger_mapping[data_source]
-            else:
-                mapped_judger_name_and_weight = {data_source: 1.0}
-
-        if self.state == "cache":
             # If return RolloutState, the cache speed will be slow because of serialization problem
             return CacheItem(
                 num_tokens=num_tokens,
                 proxy_attn_flops=float(num_tokens),
             )
-        else:
-            return RolloutState(
-                prompt_ids=prompt_token_ids,
-                message=message,
-                reward_model=item.get("reward_model", {}),
-                num_tokens=num_tokens,
-                proxy_attn_flops=float(num_tokens),
-                data_source=mapped_judger_name_and_weight,
-                extra_fields=extra_info,
+
+        if self.max_length is not None:
+            assert num_tokens <= self.max_length, f"num_tokens {num_tokens} > max_length {self.max_length}"
+
+        extra_info = copy.deepcopy(item.get("extra_info", {}))
+        if self._teacher_prefix is not None:
+            prefix_text, prefix_ids, prefix_ratio = self._teacher_prefix.inject(
+                raw_prompt,
+                extra_info,
+                current_num_tokens=num_tokens,
+                max_length=self.max_length,
             )
+            if prefix_ids:
+                raw_prompt = raw_prompt + prefix_text
+                prompt_token_ids = list(prompt_token_ids) + prefix_ids
+                num_tokens = len(prompt_token_ids)
+                extra_info["teacher_prefix_ratio"] = prefix_ratio
+                extra_info["teacher_prefix_tokens"] = len(prefix_ids)
+        extra_info["raw_prompt"] = raw_prompt
+
+        data_source = item.get("data_source")
+        assert data_source is not None, "data_source is required in item"
+        extra_info["origin_data_source"] = data_source
+        if self.data_judger_mapping is not None:
+            if data_source not in self.data_judger_mapping:
+                raise KeyError(f"data_source {data_source!r} is not in data_judger_mapping")
+            mapped_judger_name_and_weight = self.data_judger_mapping[data_source]
+        else:
+            mapped_judger_name_and_weight = {data_source: 1.0}
+
+        return RolloutState(
+            prompt_ids=prompt_token_ids,
+            message=message,
+            reward_model=item.get("reward_model", {}),
+            num_tokens=num_tokens,
+            proxy_attn_flops=float(num_tokens),
+            data_source=mapped_judger_name_and_weight,
+            extra_fields=extra_info,
+        )
 
     def hash(self) -> str:
         """Cache key that tracks tokenizer identity and tokenize source.
@@ -130,6 +144,7 @@ class RLTextTokenizeFnConfig(BaseModel):
     tools_schema: list | None = None
     system_prompt: str | None = None
     data_judger_mapping: dict | None = None
+    teacher_prefix: TeacherPrefixConfig | None = None
 
     def build(self, tokenizer: PreTrainedTokenizer, **kwargs) -> RLTextTokenizeFn:
         return RLTextTokenizeFn(
@@ -138,4 +153,5 @@ class RLTextTokenizeFnConfig(BaseModel):
             tools_schema=self.tools_schema,
             system_prompt=self.system_prompt,
             data_judger_mapping=self.data_judger_mapping,
+            teacher_prefix=self.teacher_prefix,
         )
