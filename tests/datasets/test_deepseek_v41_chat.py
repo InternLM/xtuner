@@ -256,7 +256,7 @@ def test_the_entry_point_of_the_other_templates_keeps_its_hash():
     tokenizer = tiny_tokenizer()
     others = OpenaiTokenizeFunction(tokenizer, "qwen3", tokenizer_hash="test").hash()
     deepseek = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer, tokenizer_hash="test")
-    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v5_None")
+    assert deepseek.hash() != others and deepseek.hash().endswith("_deepseek_v41_chat_v6_None")
 
 
 needs_reference = pytest.mark.skipif(
