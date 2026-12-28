@@ -471,6 +471,7 @@ def build_data_cleaner(
         "output_ids": not orig_return_token_ids,
         "prompt_token_ids": not orig_return_token_ids,
         "routed_experts": not orig_return_routed_experts,
+        "weight_version_spans": True,
     }
 
     if fmt == FMT_ANTHROPIC:
@@ -745,6 +746,26 @@ class AssistantTurnArtifact:
     finish_reason: Literal["stop", "length"] | None
     tool_call_count: int
     raw_routed_experts: Any | None
+    weight_version_spans: tuple[tuple[int, int], ...] = ()
+
+
+def _normalize_weight_version_spans(raw: Any) -> tuple[tuple[int, int], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise RuntimeError(f"weight_version_spans must be a list of [step, count] pairs; got {type(raw).__name__}")
+    spans: list[tuple[int, int]] = []
+    previous_step = -1
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise RuntimeError(f"Malformed weight_version_spans entry: {item!r}")
+        step, count = item
+        if type(step) is not int or type(count) is not int or step < 0 or count < 0 or step < previous_step:
+            raise RuntimeError(f"Malformed weight_version_spans entry: {item!r}")
+        previous_step = step
+        if count > 0:
+            spans.append((step, count))
+    return tuple(spans)
 
 
 def extract_assistant_turn(
@@ -761,6 +782,7 @@ def extract_assistant_turn(
         output_ids = worker_resp.get("output_ids")
         raw_lps = worker_resp.get("output_token_logprobs")
         raw_routes = worker_resp.get("routed_experts")
+        raw_spans = worker_resp.get("weight_version_spans")
     else:
         choices = worker_resp.get("choices") or []
         if not choices:
@@ -774,6 +796,7 @@ def extract_assistant_turn(
         output_ids = choice.get("output_ids")
         raw_lps = choice.get("output_token_logprobs")
         raw_routes = choice.get("routed_experts")
+        raw_spans = choice.get("weight_version_spans", worker_resp.get("weight_version_spans"))
 
     finish = extract_turn_finish_reason(worker_resp, fmt)
     if require_complete_finish and finish is None:
@@ -790,4 +813,5 @@ def extract_assistant_turn(
         finish_reason=finish,
         tool_call_count=len(assistant_msg.get("tool_calls") or ()),
         raw_routed_experts=raw_routes,
+        weight_version_spans=_normalize_weight_version_spans(raw_spans),
     )

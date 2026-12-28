@@ -67,6 +67,7 @@ class RequestLease:
     epoch: int
     model_step: int
     settlement: SettlementReceipt | None = None
+    headers_sent: bool = False
 
 
 class RequestGate:
@@ -84,10 +85,12 @@ class RequestGate:
         self._condition = asyncio.Condition()
         self._open = initially_open
         self._closed = False
+        self._suspended = False
         self._epoch = 0
         self._installed_epoch = 0
         self._model_step = 0
         self._active: dict[str, RequestLease] = {}
+        self._active_tasks: dict[str, asyncio.Task] = {}
         self._failures: dict[str, str] = {}
         self._pending_backend: dict[str, str] = {}  # Session ID -> original request ID.
         self._retired_sessions: set[str] = set()
@@ -114,7 +117,13 @@ class RequestGate:
         async with self._condition:
             self._open = False
             self._closed = True
+            self._suspended = False
+            tasks = [task for task in self._active_tasks.values() if task is not None and not task.done()]
             self._condition.notify_all()
+        current = asyncio.current_task()
+        for task in tasks:
+            if task is not current:
+                task.cancel()
 
     @asynccontextmanager
     async def request(self, session_id: str) -> AsyncIterator[RequestLease]:
@@ -142,10 +151,14 @@ class RequestGate:
                 raise RuntimeError("Concurrent generation in the same session is unsupported")
             lease = RequestLease("chatcmpl-" + uuid4().hex, session_id, self._epoch, self._model_step)
             self._active[lease.request_id] = lease
+            task = asyncio.current_task()
+            if task is not None:
+                self._active_tasks[lease.request_id] = task
         try:
             yield lease
         finally:
             async with self._condition:
+                self._active_tasks.pop(lease.request_id, None)
                 receipt = lease.settlement
                 if self._closed:
                     # Training is shutting down: release the aborted lease without poisoning failures,
@@ -187,6 +200,17 @@ class RequestGate:
                 async with self._condition:
                     self._retired_sessions.add(session_id)
                     self._condition.notify_all()
+                    if self._suspended:
+                        current = asyncio.current_task()
+                        for lease in self._active.values():
+                            task = self._active_tasks.get(lease.request_id)
+                            if (
+                                lease.session_id == session_id
+                                and task is not None
+                                and task is not current
+                                and not task.done()
+                            ):
+                                task.cancel()
                     await self._condition.wait_for(
                         lambda: self._closed
                         or session_id in self._pending_backend
@@ -218,7 +242,7 @@ class RequestGate:
                 raise
             raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
-    async def seal(self, epoch: int) -> None:
+    async def seal(self, epoch: int, *, allow_suspended: bool = False) -> dict[str, Any]:
         async with self._condition:
             if self._closed:
                 raise RuntimeError("Cannot seal a closed request gate")
@@ -228,6 +252,19 @@ class RequestGate:
                 raise ValueError("A reopened epoch cannot be sealed again")
             self._open = False
             self._epoch = epoch
+            self._suspended = allow_suspended
+            if allow_suspended:
+                current = asyncio.current_task()
+                for lease in self._active.values():
+                    task = self._active_tasks.get(lease.request_id)
+                    if (
+                        lease.session_id in self._retired_sessions
+                        and task is not None
+                        and task is not current
+                        and not task.done()
+                    ):
+                        task.cancel()
+            return self.snapshot()
 
     async def drain(self, timeout: float) -> dict[str, Any]:
         async with self._condition:
@@ -259,7 +296,11 @@ class RequestGate:
                 raise RuntimeError("Version publication requires the gate to be sealed")
             if epoch != self._epoch:
                 raise RuntimeError("Barrier epoch mismatch")
-            if self._active or self._failures or self._pending_backend:
+            if (
+                (self._active and not self._suspended)
+                or self._failures
+                or (self._pending_backend and not self._suspended)
+            ):
                 raise RuntimeError("Barrier has unsettled or failed requests")
             if model_step < self._model_step:
                 raise ValueError("Model versions cannot move backwards")
@@ -276,7 +317,12 @@ class RequestGate:
                 raise RuntimeError("Barrier epoch mismatch")
             if self._installed_epoch != epoch:
                 raise RuntimeError("Cannot reopen an uninstalled barrier")
-            if self._active or self._failures or self._pending_backend:
+            if (
+                (self._active and not self._suspended)
+                or self._failures
+                or (self._pending_backend and not self._suspended)
+            ):
                 raise RuntimeError("Cannot reopen a barrier with unsettled or failed requests")
             self._open = True
+            self._suspended = False
             self._condition.notify_all()

@@ -251,7 +251,11 @@ class RolloutController:
                 self.logger.exception("Failed to close SessionServer request gates during shutdown abort.")
 
         barrier = self._request_state.barrier
-        if barrier is None or barrier.phase not in ("paused", "offloading", "offloaded"):
+        if (
+            barrier is None
+            or barrier.phase not in ("paused", "offloading", "offloaded")
+            or self._is_suspend_partial_rollout()
+        ):
             results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
             if any(result is False for result in results):
                 raise RuntimeError("Backend abort failed during rollout shutdown")
@@ -266,6 +270,7 @@ class RolloutController:
                         self.registry.all_workers(),
                         tuple(server for server in servers if server is not None),
                         phase="paused",
+                        allow_suspended=self._is_suspend_partial_rollout(),
                     )
                 elif barrier.phase == "sealing":
                     barrier.phase = "paused"
@@ -291,6 +296,11 @@ class RolloutController:
             raise TimeoutError("Timed out waiting for rollout worker recovery before training.")
         if settings is not None:
             self._seal_and_drain_requests(settings)
+            barrier = self._require_request_barrier("sealing")
+            if barrier.allow_suspended:
+                # Keep dispatched requests alive; the suspend frame parks them in the backend.
+                barrier.phase = "paused"
+                return
         active_workers = self.registry.active_workers()
         try:
             results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
@@ -362,6 +372,10 @@ class RolloutController:
         self._broadcast_to_workers("continue_generation", WorkerLifecycleState.ACTIVE)
         self.health_manager.resume()
 
+    def _is_suspend_partial_rollout(self) -> bool:
+        settings = self.config.cross_weight_update_rollout
+        return settings is not None and getattr(settings, "partial_rollout_mode", "drain") == "suspend"
+
     def offload(self):
         settings = self.config.cross_weight_update_rollout
         if settings is None:
@@ -369,10 +383,12 @@ class RolloutController:
             return
 
         barrier = self._require_request_barrier("paused")
+        suspend = barrier.allow_suspended
         # 任一 offload RPC 失败时保留密封，所有后端成功后才确认待结算请求。
         barrier.phase = "offloading"
-        self._run_on_barrier_workers(barrier, "offload")
-        if barrier.pending_backend:
+        kwargs = {"mode": "suspend"} if suspend else {}
+        self._run_on_barrier_workers(barrier, "offload", **kwargs)
+        if not suspend and barrier.pending_backend:
             ray.get(
                 [server.confirm_offload.remote(barrier.epoch) for server in barrier.servers],
                 timeout=settings.freeze_timeout,
@@ -381,14 +397,27 @@ class RolloutController:
         barrier.phase = "offloaded"
 
     def onload(self):
+        if self._is_suspend_partial_rollout():
+            raise ValueError(
+                "suspend partial rollout requires explicit onload_weights() and onload_kvcache(policy_version=...)"
+            )
         self.onload_weights()
         self.onload_kvcache()
 
     def onload_weights(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
         self._onload_barrier_workers("onload_weights", target_state, "offloaded", "weights_loaded")
 
-    def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
-        self._onload_barrier_workers("onload_kvcache", target_state, "weights_loaded", "ready")
+    def onload_kvcache(
+        self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE, policy_version: int | None = None
+    ):
+        suspend = self._is_suspend_partial_rollout()
+        if suspend and policy_version is None and target_state is WorkerLifecycleState.ACTIVE:
+            raise ValueError("suspend partial rollout requires policy_version for onload_kvcache")
+        kwargs = {"policy_version": policy_version} if suspend and policy_version is not None else {}
+        self._onload_barrier_workers("onload_kvcache", target_state, "weights_loaded", "ready", **kwargs)
+        barrier = self._request_state.barrier
+        if suspend and policy_version is not None and barrier is not None:
+            barrier.loaded_policy_version = policy_version
 
     def _onload_barrier_workers(
         self,
@@ -396,19 +425,20 @@ class RolloutController:
         target_state: WorkerLifecycleState,
         expected: RequestBarrierPhase,
         next_phase: RequestBarrierPhase,
+        **kwargs: Any,
     ) -> None:
         if self.config.cross_weight_update_rollout is None:
-            self._broadcast_to_workers(method, target_state)
+            self._broadcast_to_workers(method, target_state, **kwargs)
             return
         if target_state is not WorkerLifecycleState.ACTIVE:
             raise RuntimeError("A request barrier can only onload its fixed active worker cohort")
         barrier = self._require_request_barrier(expected)
-        self._run_on_barrier_workers(barrier, method)
+        self._run_on_barrier_workers(barrier, method, **kwargs)
         barrier.phase = next_phase
 
-    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str) -> None:
+    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str, **kwargs: Any) -> None:
         results = ray.get(
-            [getattr(worker.actor, method).remote() for worker in barrier.workers],
+            [getattr(worker.actor, method).remote(**kwargs) for worker in barrier.workers],
             timeout=ROLLOUT_RAY_GET_TIMEOUT,
         )
         self._check_barrier_workers(barrier)
@@ -495,17 +525,21 @@ class RolloutController:
             raise RuntimeError("Every fixed entrypoint must own a SessionServer")
         state = self._request_state
         state.epoch += 1
-        barrier = RequestBarrier(state.epoch, workers, tuple(servers))
+        allow_suspended = getattr(settings, "partial_rollout_mode", "drain") == "suspend"
+        barrier = RequestBarrier(state.epoch, workers, tuple(servers), allow_suspended=allow_suspended)
         state.barrier = barrier
         # TODO(timeout-reconciliation): seal/drain ray.get timeouts abort the run even though the RPCs may still
         # complete, and a seal may already cover only part of the entrypoints. Record per-entrypoint stage state, keep
         # waiting or retry from that state within the same barrier, and reserve hard failure for confirmed
         # unsettled/backend errors. (PR #2297 review.)
         # 所有入口先 seal 再 drain，收到本地结算回执后才暂停后端。
+        seal_kwargs = {"allow_suspended": True} if allow_suspended else {}
         ray.get(
-            [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
+            [server.seal_requests.remote(barrier.epoch, **seal_kwargs) for server in barrier.servers],
             timeout=settings.freeze_timeout,
         )
+        if allow_suspended:
+            return
         drained = ray.get(
             [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
             timeout=settings.drain_timeout + settings.freeze_timeout,
@@ -534,6 +568,11 @@ class RolloutController:
                 raise RuntimeError("A different model version requires a pause barrier")
             return
         self._check_barrier_workers(barrier)
+        if barrier.loaded_policy_version is not None and barrier.loaded_policy_version != model_step:
+            raise ValueError(
+                f"Rollout policy version mismatch: onload_kvcache loaded "
+                f"{barrier.loaded_policy_version}, continue_generation requested {model_step}"
+            )
         # Initial or same-version publication may resume an untouched backend.
         # A timeout awaiting offload, a failed offload, or a version change needs the full cycle.
         if barrier.phase != "ready" and not (

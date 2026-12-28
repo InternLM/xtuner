@@ -144,7 +144,11 @@ def _materialize_chain(
         c_len = len(node.completion_ids)
         input_ids.extend(node.completion_ids)
         logprobs.extend(node.completion_logprobs)
-        versions.extend([node.model_step] * c_len)
+        if node.completion_step_spans:
+            for step, count in node.completion_step_spans:
+                versions.extend([step] * count)
+        else:
+            versions.extend([node.model_step] * c_len)
 
         if claimed is not None and node.seq in claimed:
             labels.extend([IGN] * c_len)

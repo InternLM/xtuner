@@ -328,6 +328,38 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
     settings = cfg.rollout_config.cross_weight_update_rollout
     if settings is None:
         return
+    if getattr(settings, "partial_rollout_mode", "drain") == "suspend":
+        if type(cfg).__name__ == "RLDisaggregatedTrainerConfig" or isinstance(
+            cfg.agent_loop_manager_cfg, DisaggAgentLoopManagerConfig
+        ):
+            raise ValueError("partial_rollout_mode='suspend' is only supported for colocated deployment")
+        rollout_backend = getattr(cfg.rollout_config, "rollout_backend", None)
+        if rollout_backend is not None and rollout_backend != "lmdeploy":
+            raise ValueError(
+                "partial_rollout_mode='suspend' requires the LMDeploy PyTorch backend; "
+                f"got rollout_backend={rollout_backend!r}"
+            )
+        extra_rollout_config = getattr(cfg.rollout_config, "extra_rollout_config", None) or {}
+        lmdeploy_backend = extra_rollout_config.get("lmdeploy_backend", "pytorch")
+        if lmdeploy_backend != "pytorch":
+            raise ValueError(
+                "partial_rollout_mode='suspend' requires the LMDeploy PyTorch backend; "
+                f"got lmdeploy_backend={lmdeploy_backend!r}"
+            )
+        if getattr(cfg, "sync_weights_interval", 1) > 1:
+            raise ValueError("partial_rollout_mode='suspend' requires sync_weights_interval == 1")
+        for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg):
+            if not getattr(task.agent_loop_config, "requires_rollout_proxy", False):
+                raise ValueError(
+                    "partial_rollout_mode='suspend' requires all tasks to use SessionServer "
+                    "(requires_rollout_proxy=True)"
+                )
+        timeout = getattr(cfg.rollout_config, "session_server_timeout", None)
+        if timeout is not None and timeout < 1800:
+            get_logger().warning(
+                f"partial_rollout_mode='suspend' has session_server_timeout={timeout}s < 1800s; "
+                "long weight updates can time out suspended requests."
+            )
     if cfg.rollout_config.health_check_failure_threshold != 0:
         raise ValueError("Cross-weight-update rollout requires a fixed topology: disable automatic worker recovery")
     if cfg.enable_evaluate or cfg.enable_initial_evaluate or cfg.eval_agent_loop_manager_cfg is not None:
@@ -1731,7 +1763,20 @@ class RLColocateTrainer(BaseRLTrainer):
         else:
             super()._init_work_dir_and_meta(cfg, meta_path)
 
-    def _sync_weights_from_train_workers(self) -> None:
+    def _is_suspend_partial_rollout(self) -> bool:
+        cross_settings = self._rollout_config.cross_weight_update_rollout
+        return cross_settings is not None and getattr(cross_settings, "partial_rollout_mode", "drain") == "suspend"
+
+    def _onload_rollout_kvcache(self, policy_version: int | None = None) -> None:
+        if self._is_suspend_partial_rollout():
+            ray.get(
+                self.rollout_controller.onload_kvcache.remote(policy_version=policy_version),
+                timeout=RL_TRAINER_RAY_GET_TIMEOUT,
+            )
+        else:
+            ray.get(self.rollout_controller.onload_kvcache.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+
+    def _sync_weights_from_train_workers(self, policy_version: int | None = None) -> None:
         if self._rollout_config.weight_transport_type == "checkpoint_engine":
             ray.get(self.rollout_controller.offload.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             self.train_controller.onload(target="model")
@@ -1739,7 +1784,7 @@ class RLColocateTrainer(BaseRLTrainer):
             self.train_controller.offload(target="model")
             ray.get(self.rollout_controller.onload_weights.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             self.train_controller.weight_update(need_register=False, need_update=True)
-            ray.get(self.rollout_controller.onload_kvcache.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+            self._onload_rollout_kvcache(policy_version)
             self.logger.info("Rollout workers updated weights from Checkpoint Engine.")
             return
         else:
@@ -1749,7 +1794,7 @@ class RLColocateTrainer(BaseRLTrainer):
             ray.get(self.rollout_controller.onload_weights.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
             self.train_controller.weight_update()
             self.train_controller.offload(target="model")
-            ray.get(self.rollout_controller.onload_kvcache.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+            self._onload_rollout_kvcache(policy_version)
             self.logger.info("Rollout workers updated weights from train workers.")
 
     def fit(self):
@@ -1900,7 +1945,8 @@ class RLColocateTrainer(BaseRLTrainer):
             if restored_step != self._cur_step:
                 raise ValueError("Restored manager model_step disagrees with train state")
         if checkpoint_path is not None or self._rollout_config.skip_load_weights:
-            await await_owned_operation(asyncio.to_thread(self._sync_weights_from_train_workers))
+            policy_version = model_step if self._is_suspend_partial_rollout() else None
+            await await_owned_operation(asyncio.to_thread(self._sync_weights_from_train_workers, policy_version))
         await self.rollout_controller.continue_generation.remote(model_step=model_step)
         return model_step
 
@@ -1962,7 +2008,10 @@ class RLColocateTrainer(BaseRLTrainer):
                 else:
                     self.train_controller.offload(target="model")
                     ray.get(self.rollout_controller.onload_weights.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
-                ray.get(self.rollout_controller.onload_kvcache.remote(), timeout=RL_TRAINER_RAY_GET_TIMEOUT)
+                if self._is_suspend_partial_rollout():
+                    self._onload_rollout_kvcache(policy_version=train_step)
+                else:
+                    self._onload_rollout_kvcache()
 
         await await_owned_operation(asyncio.to_thread(switch_rollout))
         return should_sync_weights

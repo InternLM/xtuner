@@ -23,11 +23,14 @@ class CrossWeightUpdateRolloutConfig:
         wait_timeout (float): Maximum time an LLM request may wait for admission to reopen.
         freeze_timeout (float): Budget for freezing topology and for the install/resume/reopen control batch.
         drain_timeout (float): Maximum time to wait for already admitted requests to settle.
+        partial_rollout_mode (str): How live generations cross a weight update. ``drain`` settles complete turns;
+            ``suspend`` keeps request frames alive across an engine sleep.
     """
 
     wait_timeout: float = 7200
     freeze_timeout: float = 30
     drain_timeout: float = 3900
+    partial_rollout_mode: Literal["drain", "suspend"] = "drain"
 
     # TODO(timeout-reconciliation): wait_timeout bounds only per-request admission (a timeout fails that Agent
     # request, not training). freeze_timeout currently bounds both individual pause stages and the shared
@@ -39,6 +42,11 @@ class CrossWeightUpdateRolloutConfig:
         for name in ("wait_timeout", "freeze_timeout", "drain_timeout"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"CrossWeightUpdateRolloutConfig.{name} must be positive")
+        if self.partial_rollout_mode not in ("drain", "suspend"):
+            raise ValueError(
+                "CrossWeightUpdateRolloutConfig.partial_rollout_mode must be drain or suspend; "
+                f"got {self.partial_rollout_mode!r}"
+            )
 
 
 @dataclass
@@ -50,3 +58,5 @@ class RequestBarrier:
     servers: tuple[Any, ...]
     phase: RequestBarrierPhase = "sealing"
     pending_backend: bool = False
+    allow_suspended: bool = False
+    loaded_policy_version: int | None = None
