@@ -1,41 +1,56 @@
-# ModelAdapterSpec — 新模型适配单一事实源模板（AI 读官方仓后自动填初稿）
-model: "<model-name>"
+# ModelAdapterSpec — Neutral single-source-of-truth template (fill via discover_official_ref.py; replace all <TBD>)
+model: "<TBD: model-name>"
 
 official_ref:
-  hf_repo: "<org/repo>"
-  commit: "<40-char-sha>"
-  authority: "<e.g. encoding/encoding.py or chat_template.jinja>"
-  secondary_ref: "<optional: chat_template.jinja or automodel commit>"
+  hf_repo: "<TBD: org/repo>"
+  commit: "<TBD: 40-char-sha>"
+  snapshot_dir: "<TBD: local-snapshot-path>"
+
+# Arbitrate conflicts when official repo ships multiple entry points (e.g. encoding.py vs chat_template.jinja)
+authority_matrix:
+  prompt_layout: "<TBD: encoding.py | chat_template.jinja>"
+  literal_tokenization: "<TBD: encoding.py | tokenizer>"
+  defaults: "<TBD: encoding.py | chat_template.jinja | policy>"
+  aliases: "<TBD: reject_jinja_aliases | accept>"
+  vision_expansion: "<TBD: inference/image_processor.py | HF processor>"
+  known_official_conflicts: []                # list concrete encoding.py vs jinja diffs discovered in Step 1
+
+# All XTuner entry points that must remain mutually consistent
+entry_points:
+  unified_config: "<TBD: e.g. DeepseekV41VLTokenizeFnConfig(model_path=..., ...)>"
+  text_config: "<TBD: e.g. OpenaiTokenizeFunctionConfig or same as unified_config>"
+  collator: "<TBD: e.g. deepseek_v41_vl_sft_collator>"
+  downstream_consumers: []                    # e.g. model forward / RL train_batch / TokenStats
 
 chat:
-  thinking_mode_default: "thinking"           # "thinking" | "chat"
-  reasoning_effort_default: "max"             # 偏离官方时同步登记到 policy.yaml
+  thinking_mode:
+    official_encoding: "<TBD>"
+    official_jinja: "<TBD>"
+    xtuner_default: "<TBD>"
+  reasoning_effort:
+    official_default: "<TBD>"
+    xtuner_default: "<TBD>"                   # if different from official, register in policy.yaml
+    valid_values: "<TBD>"
   drop_thinking_default:
-    text: true
-    vl: false
-  literal_special_tokens_default: true
-  exempt_assistant_tokens: []                 # 如 8 个视觉 Grounding 标记
-  reject_in_text: []                          # 正文/思考中禁止手写的占位符，如 "<｜deepseek_image｜>"
-  reject_aliases: []                          # 显式拒收的非标别名，防静默偏离
-  loss_mask_fields: ["loss", "mask"]          # 轮级屏蔽监督字段
+    official: "<TBD>"
+    text: "<TBD>"
+    vl: "<TBD>"
+  literal_special_tokens_default: "<TBD: true | false>"
+  exempt_assistant_tokens: []                 # auto-populated from discover_official_ref.py (e.g. grounding tokens)
+  task_tokens: []                             # auto-populated from discover_official_ref.py
+  reject_in_text: []                          # e.g. image placeholder tokens forbidden in text/reasoning
+  reject_aliases: []                          # e.g. non-standard Jinja kwargs or message aliases
+  loss_mask_fields: []                        # e.g. [{name: loss, false: ignore}, {name: mask, zero: ignore}]
 
 vision:
-  supported_media: ["image"]                  # ["image"] | ["image", "video"]
-  allowed_image_roles: ["system", "user", "assistant", "tool"]
-  image_token_id: null                        # 从 checkpoint config.json 读取
-  token_type_field: "token_types"             # 与其他模型物理隔离（如 GLM 用 mm_token_type_ids）
-  token_type_domain: {}                       # 如 {pad: -1, text: 0, img_start: 1, img: 2, img_end: 3}
+  supported_media: []                         # ["image"] | ["image", "video"]
+  allowed_image_roles: []                     # e.g. ["system", "user", "assistant", "tool"]
+  accepted_image_block_formats: []            # e.g. ["openai_dict", "openai_str", "flat_url", "flat_data", "anthropic_source"]
+  image_token_id: null                        # read from config.json
+  token_type_field: "<TBD>"                   # physically isolated field/extra (e.g. token_types / V41ImageMarkersExtra)
+  token_type_domain: {}                       # e.g. {text: -1, img_start: 0, img: 1, img_nl: 2, img_end: 3}
   require_image_wh_in_cache: true
 
 cache_and_collator:
-  cache_hash_keys:
-    - "patch_size"
-    - "downsample_ratio"
-    - "min_pixels"
-    - "max_pixels"
-    - "max_image_tokens"
-    - "literal_special_tokens"
-    - "drop_thinking"
-    - "only_last_assistant_loss"
-    - "version"
-  collator_dirty_policy: "warn_and_drop"      # 单条脏样本告警丢弃，不中断 SFT
+  cache_hash_keys: []                         # list {name, source: config|template|checkpoint, affects: length|supervision}
+  collator_dirty_policy: "warn_and_drop"      # warn and drop single dirty sample without crashing SFT

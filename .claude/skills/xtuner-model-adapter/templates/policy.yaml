@@ -1,25 +1,36 @@
-# policy.yaml — 刻意偏离官方推理协议的训练侧策略白名单（Statechart 标黄框）
-# 原则：凡是不在本白名单里的官方对拍差异，一律视为红框 Bug，由 AI 自动修复。
+# policy.yaml — Explicit training-side policy divergences from official inference (Statechart yellow nodes)
+# Rule: render_statechart.py --policy policy.yaml ONLY accepts `policy_approved` nodes whose `policy_id`
+# appears below with `status: approved`. Any unapproved or unlisted divergence is escalated to RED violation.
 
-model: "<model-name>"
-approved_by: "<owner>"
-approved_date: "<YYYY-MM-DD>"
+model: "<TBD: model-name>"
 
-global_defaults:
+policies:
   - id: "collator_warn_and_drop"
-    decision: "公共 collator 遇到单条脏样本告警丢弃，不中断 SFT 训练（与 GLM-5.3 统一）"
-  - id: "reject_non_standard_jinja_aliases"
-    decision: "显式拒收非标 Jinja 推理别名（如 enable_thinking / minimal / medium / xhigh / msg['thinking']），防静默档位歧义"
-  - id: "require_image_wh_in_cache"
-    decision: "缓存阶段要求算法数据预填 image_wh，缺尺寸按脏样本丢弃（不在 cache 阶段读图 I/O）"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "raise on malformed media"
+    xtuner: "warn and drop single dirty sample in shared collator without interrupting SFT"
 
-model_specific_overrides:
-  # 示例（AI 跑完对拍后仅将需人工拍板的 2-4 项列在这里供勾选）：
-  # - id: "default_reasoning_effort_max"
+  - id: "require_image_wh_in_cache"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "read image from disk/URI to infer size"
+    xtuner: "require pre-populated image_wh in cache phase; missing image_wh returns num_tokens=0 (no cache I/O)"
+
+  - id: "reject_non_standard_jinja_aliases"
+    status: "approved"
+    owner: "xtuner-team"
+    date: "2026-12-25"
+    official: "chat_template.jinja accepts thinking/enable_thinking/minimal/medium/xhigh/msg.thinking"
+    xtuner: "explicitly raise ValueError to match encoding.py and avoid silent effort-tier ambiguity"
+
+  # Model-specific overrides start as `status: pending` (yellow-pending; still fail CI until human approves):
+  # - id: "default_reasoning_effort_override"
+  #   status: "pending"
+  #   owner: "<TBD>"
+  #   date: "<YYYY-MM-DD>"
   #   official: "high (75)"
   #   xtuner: "max (100)"
-  #   reason: "SFT/RL 训练默认按最高思考预算对齐业务数据"
-  # - id: "vl_default_drop_thinking_false"
-  #   official: "True"
-  #   xtuner: "False"
-  #   reason: "多轮 VL SFT 保留完整思考链，显式设 True 时按官方剥离并置 -100"
+  #   reason: "<TBD>"
