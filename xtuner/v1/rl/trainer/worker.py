@@ -83,7 +83,7 @@ class WorkerConfig(BaseModel):
             updated weights to rollout workers. Defaults to 0.5.
         seed (int | None): Training worker random seed. When None, the RL
             trainer seed is used. Defaults to None.
-        pack_strategy (Literal["legacy", "greedy", "balance", "native", "lpt"]): Index-only
+        pack_strategy (Literal["legacy", "greedy", "balance", "native", "lpt", "tree"]): Index-only
             packing strategy used by the controller-side packer. Defaults to "legacy".
         pack_extra_buffer_size (int): Candidate buffer used by greedy chunk packing;
             zero disables gap filling. Defaults to 1000.
@@ -130,7 +130,7 @@ class WorkerConfig(BaseModel):
     log_dir: str | Path | None = None
     update_weight_bucket_size_in_gb: float = 0.5  # 512MB
     seed: None | int = None  # if None, use RLTrainer seed
-    pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt"] = "legacy"
+    pack_strategy: Literal["legacy", "greedy", "balance", "native", "lpt", "tree"] = "legacy"
     pack_extra_buffer_size: int = Field(default=1000, ge=0)
     pack_seed: int | None = None
     distillation_config: DistillationConfig | None = None
@@ -149,6 +149,9 @@ class WorkerConfig(BaseModel):
     # The critic is hosted in this actor process. A configured critic selects
     # the critic training flow; GAE is selected by the advantage estimator.
     critic_cfg: CriticWorkerConfig | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        validate_tree_packing_worker_config(self)
 
     def build(
         self,
@@ -182,6 +185,78 @@ class WorkerConfig(BaseModel):
         return controller
 
 
+def _language_cfg(model_cfg: TransformerConfig | BaseComposeConfig | Any) -> Any:
+    return model_cfg.text_config if isinstance(model_cfg, BaseComposeConfig) else model_cfg
+
+
+def validate_tree_packing_worker_config(worker_cfg: Any) -> None:
+    """Fail fast on configurations unsupported by ``pack_strategy="tree"``.
+
+    Args:
+        worker_cfg (Any): A ``WorkerConfig`` or structural stand-in providing
+            ``pack_strategy``, ``critic_cfg``, ``loss_cfg``, ``model_cfg``,
+            ``distillation_config`` and ``train_teacher_manager_config``.
+    """
+    if getattr(worker_cfg, "pack_strategy", "legacy") != "tree":
+        return
+    if getattr(worker_cfg, "critic_cfg", None) is not None:
+        raise NotImplementedError(
+            "pack_strategy='tree' does not support an attached critic (has_critic=True / critic_cfg is not None)"
+        )
+    if getattr(worker_cfg, "distillation_config", None) is not None:
+        raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
+    if getattr(worker_cfg, "train_teacher_manager_config", None) is not None:
+        raise NotImplementedError("pack_strategy='tree' does not support train_teacher_manager_config")
+    loss_cfg = getattr(worker_cfg, "loss_cfg", None)
+    rollout_is = getattr(loss_cfg, "rollout_is", None)
+    if rollout_is is not None and getattr(rollout_is, "rollout_is_veto_threshold", None) is not None:
+        raise ValueError("pack_strategy='tree' does not support rollout_is_veto_threshold")
+    if rollout_is is not None:
+        enabled = any(
+            getattr(rollout_is, name, None) is not None
+            for name in (
+                "rollout_is_threshold",
+                "rollout_is_mask_threshold",
+                "rollout_is_veto_threshold",
+            )
+        )
+        if enabled and getattr(rollout_is, "rollout_is_level", "token") != "token":
+            raise ValueError(
+                "pack_strategy='tree' only supports token-level rollout_is; "
+                f"got rollout_is_level={rollout_is.rollout_is_level!r}"
+            )
+    model_cfg = getattr(worker_cfg, "model_cfg", None)
+    language_cfg = _language_cfg(model_cfg)
+    attention_cfg = getattr(language_cfg, "attention", None)
+    if attention_cfg is not None:
+        from xtuner.v1.module.attention.mha import MHAConfig
+        from xtuner.v1.module.attention.mla import MLAConfig
+
+        if isinstance(attention_cfg, MHAConfig) and attention_cfg.attn_impl == "eager_attention":
+            raise NotImplementedError(
+                "pack_strategy='tree' does not support attn_impl='eager_attention' "
+                "(eager_attention cannot apply a FlexAttention block_mask); use 'flash_attention' or 'flex_attention'"
+            )
+        if isinstance(attention_cfg, MLAConfig):
+            if not hasattr(attention_cfg, "index_kpool"):
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support plain MultiLatentAttention "
+                    "(non-NoPE-DSA / no index_kpool); only KPool NoPE-DSA MLA is tree-aware"
+                )
+            indexer_backend = getattr(attention_cfg, "indexer_backend", "tilelang")
+            if indexer_backend in ("lmdeploy_fp8", "lmdeploy_bf16"):
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support lmdeploy KPool indexer backends "
+                    f"({indexer_backend!r}); use a native build_pools backend"
+                )
+    mtp_config = getattr(language_cfg, "mtp_config", None)
+    if mtp_config is not None and not getattr(mtp_config, "frozen", False):
+        raise NotImplementedError(
+            "pack_strategy='tree' does not support active MTP (mtp_config is not None and frozen=False); "
+            "build the model with mtp_config=None or frozen=True"
+        )
+
+
 class TrainBatchAttr(TypedDict):
     """Attributes of one training batch, derived once by the controller.
 
@@ -194,12 +269,14 @@ class TrainBatchAttr(TypedDict):
     pack_loss_keys (list[str]): Batch-level optional loss inputs (e.g.
         ``rollout_logprobs``) required on every pack, including padding packs.
     has_routed_experts (bool): Whether the batch carries routed experts.
+    tree_packing (bool): Whether packs materialize through prefix-tree packing.
     """
 
     rollout_idx: int
     use_3d_position_ids: bool
     pack_loss_keys: list[str]
     has_routed_experts: bool
+    tree_packing: NotRequired[bool]
     # Pre-IS trial totals in global rollout item order, only for sample reduction.
     trial_supervised_tokens: NotRequired[list[int]]
 

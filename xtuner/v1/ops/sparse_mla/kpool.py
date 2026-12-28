@@ -110,6 +110,20 @@ def _token_doc_layout(cu_seq_lens_q: Tensor, start: int, count: int, device) -> 
     return token_ids, doc_of_token, local_pos
 
 
+def _tree_kpool_tables(seq_ctx: SequenceContext, index_kpool: int):
+    """Return ``(tree_meta, kpool_meta)`` after validating tree KPool
+    configuration."""
+    tree_meta = seq_ctx.tree_meta
+    if tree_meta is None:
+        raise ValueError("Expected SequenceContext.tree_meta for tree KPool")
+    km = tree_meta.kpool_meta
+    if km is None:
+        raise ValueError("SequenceContext.tree_meta is missing kpool_meta")
+    if km.index_kpool != index_kpool:
+        raise ValueError(f"tree kpool_meta was built for index_kpool={km.index_kpool}, caller requested {index_kpool}")
+    return tree_meta, km
+
+
 @torch.no_grad()
 def build_pool_index(seq_ctx: SequenceContext, seq_len: int, index_kpool: int, device) -> Tensor:
     """Assign every token to a pool, restarting pool numbering at each document
@@ -120,6 +134,11 @@ def build_pool_index(seq_ctx: SequenceContext, seq_len: int, index_kpool: int, d
             the global token id at that slot, or ``-1`` if its document ended. Any unused
             trailing pools are all ``-1`` and never enter a causal selection range.
     """
+    if seq_ctx.tree_meta is not None:
+        tree_meta, km = _tree_kpool_tables(seq_ctx, index_kpool)
+        if seq_len != tree_meta.num_tokens:
+            raise ValueError(f"tree KPool expects seq_len={tree_meta.num_tokens}, got {seq_len}")
+        return km.pool_index.to(device=device, dtype=torch.int64)
     cu = seq_ctx.cu_seq_lens_q.to(device=device)
     _, doc_pool_start = _doc_pool_layout(cu, index_kpool)
     # start=0: pools always cover the whole sequence, never a shard (see build_pools).
@@ -310,6 +329,149 @@ def expand_pools_and_tail(
     return out.unsqueeze(1)
 
 
+def _expand_tree_pools_and_tail(
+    selected_pool_ids: Tensor,
+    tree_meta,
+    seq_ctx: SequenceContext,
+    *,
+    index_topk: int,
+    index_kpool: int,
+    always_select_tail: bool,
+    alignment: int,
+) -> Tensor:
+    """Tree counterpart of :func:`expand_pools_and_tail` using precomputed
+    KPool tables."""
+    if tree_meta.kpool_meta is None:
+        raise ValueError("tree_meta is missing kpool_meta")
+    seq_len, device = selected_pool_ids.shape[0], selected_pool_ids.device
+    width = kpool_output_width(index_topk, index_kpool, alignment)
+    out = selected_pool_ids.new_full((seq_len, width), -1, dtype=torch.int32)
+    if seq_len == 0:
+        return out.unsqueeze(1)
+    selected = selected_pool_ids.squeeze(1).sort(dim=-1).values.to(torch.int64)
+    valid_sel = selected >= 0
+    safe_sel = selected.clamp(min=0)
+    pool_index = tree_meta.kpool_meta.pool_index.to(device=device, dtype=torch.int64)
+    if pool_index.shape[0] == 0:
+        expanded = torch.full((seq_len, selected.shape[1], index_kpool), -1, dtype=torch.int32, device=device)
+    else:
+        expanded = pool_index[safe_sel].masked_fill(~valid_sel.unsqueeze(-1), -1)
+    expanded = expanded.reshape(seq_len, -1).to(torch.int32)
+    out[:, : expanded.shape[-1]] = expanded
+    if always_select_tail:
+        tail_table = tree_meta.kpool_meta.tail_tokens.to(device=device, dtype=torch.int32)
+        start = int(seq_ctx.shard_start)
+        if start < 0 or start + seq_len > tail_table.shape[0]:
+            raise ValueError(
+                f"Tree KPool tail slice [{start}, {start + seq_len}) exceeds tree length {tail_table.shape[0]}"
+            )
+        out[:, index_topk : index_topk + index_kpool - 1] = tail_table[start : start + seq_len]
+    return out.unsqueeze(1)
+
+
+@torch.no_grad()
+def _tree_kpool_topk_indices(
+    q: Tensor,
+    k: Tensor,
+    gate_scores: Tensor,
+    weights: Tensor,
+    kpool_ape: Tensor,
+    seq_ctx: SequenceContext,
+    *,
+    index_head_dim: int,
+    index_topk: int,
+    index_kpool: int,
+    always_select_tail: bool,
+    alignment: int,
+    query_chunk_size: int | None,
+    selector: Literal["torch", "deep_select"],
+    build_pools_fn: Callable[..., tuple[Tensor, Tensor, Tensor]],
+) -> Tensor:
+    """Per-Segment Path-Compact KPool selection over tree-packed queries."""
+    tree_meta, km = _tree_kpool_tables(seq_ctx, index_kpool)
+    k, gate_scores = gather_kpool_features(k, gate_scores, seq_ctx)
+    pool_key, _, _ = build_pools_fn(k, gate_scores, kpool_ape, seq_ctx, index_kpool=index_kpool)
+
+    q_local = q.squeeze(0).contiguous()
+    local_len = q_local.shape[0]
+    index_n_heads = q_local.shape[1]
+    scaled_weights = (weights.squeeze(0) * (index_n_heads**-0.5) * (index_head_dim**-0.5)).contiguous()
+    select_k = index_topk // index_kpool
+    device = q_local.device
+    shard_start = int(seq_ctx.shard_start)
+    shard_end = shard_start + local_len
+    if shard_end > tree_meta.num_tokens:
+        raise ValueError(
+            f"Tree KPool query shard [{shard_start}, {shard_end}) exceeds tree length {tree_meta.num_tokens}"
+        )
+    selected_global = torch.full((local_len, select_k), -1, dtype=torch.int32, device=device)
+
+    for seg_id in range(tree_meta.num_segments):
+        seg_start = km.seg_tok_start[seg_id]
+        seg_end = km.seg_tok_end[seg_id]
+        if seg_end <= shard_start or seg_start >= shard_end:
+            continue
+        local_lo = max(seg_start, shard_start) - shard_start
+        local_hi = min(seg_end, shard_end) - shard_start
+        n_queries = local_hi - local_lo
+        if n_queries <= 0:
+            continue
+        path_ids = km.seg_path_pool_ids[seg_id].to(device=device, dtype=torch.long)
+        if path_ids.numel() == 0:
+            continue
+        k_s = pool_key.index_select(0, path_ids)
+        anc_num = int(km.seg_anc_pool_num[seg_id])
+        start_depth = int(km.seg_start_depth[seg_id])
+        query_global = torch.arange(
+            shard_start + local_lo, shard_start + local_lo + n_queries, device=device, dtype=torch.int64
+        )
+        local_pos = query_global - seg_start
+        own_complete = (start_depth + local_pos + 1) // index_kpool - (start_depth // index_kpool)
+        ends = (anc_num + own_complete).to(torch.int32)
+        starts = torch.zeros((n_queries,), dtype=torch.int32, device=device)
+        k_call = k_s.contiguous()
+        if selector == "deep_select":
+            padding = -k_call.shape[0] % 256
+            if padding:
+                k_call = F.pad(k_call, (0, 0, 0, padding))
+        local_ids = tilelang_indexer_topk_from_ranges(
+            q_local[local_lo:local_hi].contiguous(),
+            k_call,
+            scaled_weights[local_lo:local_hi].contiguous(),
+            starts,
+            ends,
+            select_k,
+            query_chunk_size=query_chunk_size,
+            selector=selector,
+        ).squeeze(1)
+        valid = (local_ids >= 0) & (local_ids < path_ids.numel())
+        safe_local = local_ids.clamp(min=0, max=max(path_ids.numel() - 1, 0)).to(torch.long)
+        global_ids = path_ids[safe_local].to(torch.int32)
+        global_ids = torch.where(
+            valid,
+            global_ids,
+            torch.full_like(global_ids, -1),
+        )
+        width = global_ids.shape[1]
+        if width < select_k:
+            global_ids = torch.cat(
+                [global_ids, torch.full((n_queries, select_k - width), -1, dtype=torch.int32, device=device)],
+                dim=1,
+            )
+        selected_global[local_lo:local_hi] = global_ids[:, :select_k]
+
+    selected_pool_ids = selected_global.unsqueeze(1)
+    return _expand_tree_pools_and_tail(
+        selected_pool_ids,
+        tree_meta,
+        seq_ctx,
+        index_topk=index_topk,
+        index_kpool=index_kpool,
+        always_select_tail=always_select_tail,
+        alignment=alignment,
+    )
+
+
 @torch.no_grad()
 def kpool_topk_indices(
     q: Tensor,
@@ -367,6 +529,30 @@ def kpool_topk_indices(
         raise ValueError("selector is only supported with the original KPool scorer")
     if not math.isfinite(sp_full_pool_work_ratio) or sp_full_pool_work_ratio < 0:
         raise ValueError("sp_full_pool_work_ratio must be finite and nonnegative")
+    tree_meta = seq_ctx.tree_meta
+    if tree_meta is not None:
+        if build_pools_fn is not build_pools:
+            raise NotImplementedError("Tree-Packing KPool only supports native build_pools")
+        if balance_sp:
+            raise NotImplementedError("Tree-Packing KPool does not support balance_sp=True")
+        if scorer != "original":
+            raise NotImplementedError("Tree-Packing KPool supports only scorer='original'")
+        return _tree_kpool_topk_indices(
+            q,
+            k,
+            gate_scores,
+            weights,
+            kpool_ape,
+            seq_ctx,
+            index_head_dim=index_head_dim,
+            index_topk=index_topk,
+            index_kpool=index_kpool,
+            always_select_tail=always_select_tail,
+            alignment=alignment,
+            query_chunk_size=query_chunk_size,
+            selector=selector,
+            build_pools_fn=build_pools_fn,
+        )
     # SP: queries stay sharded; the key side gathers *before* pooling, because a pool can
     # straddle the shard seam (see build_pools). This costs 2 x [S, index_head_dim] per layer
     # instead of the [P, index_head_dim] a post-pooling gather would move -- the price of
@@ -482,6 +668,9 @@ def torch_kpool_topk_indices(
     and bounding its memory is what the production path is for.
     """
     # Keep the reference's uniform query ownership as an independent anchor.
+    tree_meta = seq_ctx.tree_meta
+    if tree_meta is not None and balance_sp:
+        raise NotImplementedError("Tree-Packing KPool does not support balance_sp=True")
     del query_chunk_size, balance_sp, sp_full_pool_work_ratio
     assert index_topk % index_kpool == 0
     sp_mesh = seq_ctx.sequence_parallel_mesh
@@ -491,7 +680,24 @@ def torch_kpool_topk_indices(
     pool_key, pool_index, _ = build_pools(k, gate_scores, kpool_ape, seq_ctx, index_kpool=index_kpool)
 
     q_local = q.squeeze(0)  # [S, Ni, Di]
-    starts, ends = pool_causal_ranges(seq_ctx, pool_index, q_local.shape[0], q_local.device)
+    if tree_meta is not None:
+        _, km = _tree_kpool_tables(seq_ctx, index_kpool)
+        q_global = torch.arange(q_local.shape[0], device=q_local.device, dtype=torch.int64) + int(seq_ctx.shard_start)
+        if q_global.numel() > 0 and int(q_global[-1].item()) >= tree_meta.num_tokens:
+            raise ValueError(f"Tree KPool query shard exceeds tree length {tree_meta.num_tokens}")
+        q_tin = tree_meta.tok_tin.to(device=q_local.device, dtype=torch.int64)[q_global]
+        pool_tin = km.pool_tin.to(device=q_local.device, dtype=torch.int64).unsqueeze(0)
+        pool_tout = km.pool_tout.to(device=q_local.device, dtype=torch.int64).unsqueeze(0)
+        pool_end_tok = km.pool_end_tok.to(device=q_local.device, dtype=torch.int64).unsqueeze(0)
+        visible = (
+            (pool_tin <= q_tin.unsqueeze(-1))
+            & (q_tin.unsqueeze(-1) < pool_tout)
+            & (pool_end_tok <= q_global.unsqueeze(-1))
+        )  # [S, P]
+    else:
+        starts, ends = pool_causal_ranges(seq_ctx, pool_index, q_local.shape[0], q_local.device)
+        pool_ids = torch.arange(pool_key.shape[0], device=q_local.device).unsqueeze(0)  # [1, P]
+        visible = (pool_ids >= starts.unsqueeze(-1)) & (pool_ids < ends.unsqueeze(-1))  # [S, P]
 
     # scores: [S, Ni, P]
     scores = torch.relu(torch.einsum("shd,pd->shp", q_local.float(), pool_key.float()) * (index_head_dim**-0.5))
@@ -500,15 +706,37 @@ def torch_kpool_topk_indices(
     index_scores = torch.einsum("shp,sh->sp", scores, scaled_weights)  # [S, P]
 
     num_pools = pool_key.shape[0]
-    pool_ids = torch.arange(num_pools, device=q_local.device).unsqueeze(0)  # [1, P]
-    visible = (pool_ids >= starts.unsqueeze(-1)) & (pool_ids < ends.unsqueeze(-1))  # [S, P]
     index_scores = index_scores.masked_fill(~visible, float("-inf"))
 
-    select_k = min(index_topk // index_kpool, num_pools)
-    selected = index_scores.topk(select_k, dim=-1)
-    selected_pool_ids = selected.indices.masked_fill(selected.values == float("-inf"), -1)
-    selected_pool_ids = selected_pool_ids.to(torch.int32).unsqueeze(1)  # [S, 1, select_k]
+    target_select_k = index_topk // index_kpool if tree_meta is not None else min(index_topk // index_kpool, num_pools)
+    select_k = min(target_select_k, num_pools)
+    if select_k == 0:
+        selected_pool_ids = torch.full(
+            (q_local.shape[0], 1, target_select_k), -1, dtype=torch.int32, device=q_local.device
+        )
+    else:
+        selected = index_scores.topk(select_k, dim=-1)
+        selected_pool_ids = selected.indices.masked_fill(selected.values == float("-inf"), -1)
+        selected_pool_ids = selected_pool_ids.to(torch.int32).unsqueeze(1)  # [S, 1, select_k]
+        if select_k < target_select_k:
+            pad = torch.full(
+                (q_local.shape[0], 1, target_select_k - select_k),
+                -1,
+                dtype=torch.int32,
+                device=q_local.device,
+            )
+            selected_pool_ids = torch.cat([selected_pool_ids, pad], dim=-1)
 
+    if tree_meta is not None:
+        return _expand_tree_pools_and_tail(
+            selected_pool_ids,
+            tree_meta,
+            seq_ctx,
+            index_topk=index_topk,
+            index_kpool=index_kpool,
+            always_select_tail=always_select_tail,
+            alignment=alignment,
+        )
     return expand_pools_and_tail(
         selected_pool_ids,
         pool_index,

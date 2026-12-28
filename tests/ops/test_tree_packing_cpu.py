@@ -1,0 +1,1455 @@
+"""L0 CPU gates for hybrid prefix-tree attention packing (single ``TreeAttentionMeta``).
+
+Covers the topological level-order segment layout, Segment-Euler FlexAttention ``BlockMask``
+exactness, fork/RL/SFT equivalence with the tiny dense model and MoE R3 alignment, the FIR
+conv1d boundary patch (forward + backward, including KDA FP32-master STE), cross-fork KPool
+tables and ``torch_kpool_topk_indices`` bitwise parity, ``SequenceContext`` cat/split/to/mask
+metadata conservation, and every fail-fast guard (missing ``block_mask``, RL multi-owner
+conflicts, Liger precomputed weights, non-default ``ignore_idx`` and single ``tree_meta``).
+"""
+
+from __future__ import annotations
+
+import warnings
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch._dynamo.utils import counters
+from torch.nn.attention.flex_attention import _ordered_to_dense
+from torch.nn.attention.flex_attention import create_block_mask as torch_create_block_mask
+from torch.nn.attention.flex_attention import flex_attention as torch_flex_attention
+
+from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.loss.ce_loss import CELossConfig, CELossContext
+from xtuner.v1.loss.rl_loss import LogProbConfig, LogProbContext
+from xtuner.v1.model.dense.qwen3 import Qwen3DenseConfig
+from xtuner.v1.module.attention import MHAConfig
+from xtuner.v1.module.attention.gated_deltanet import GatedDeltaNet
+from xtuner.v1.module.attention.kda import KimiDeltaAttention
+from xtuner.v1.module.rope import RopeParametersConfig
+from xtuner.v1.ops import attn_imp
+from xtuner.v1.ops.attn_imp import eager_attention, flash_attention, flex_attention
+from xtuner.v1.ops.sparse_mla.kpool import build_pools, kpool_topk_indices, torch_kpool_topk_indices
+from xtuner.v1.ops.tree_linear_attn import apply_tree_conv1d_boundary_patch, tree_chunk_linear_attn
+from xtuner.v1.ops.tree_packing import (
+    TreeAttentionMeta,
+    build_tree_block_mask_from_meta,
+    eager_tree_attention_from_meta,
+    pack_samples_to_tree,
+)
+from xtuner.v1.rl.loss.grpo_loss import GRPOLossConfig, GRPOLossContext
+
+
+IGNORE_IDX = -100
+
+
+class _IdAllocator:
+    def __init__(self, start: int = 3) -> None:
+        self.next = start
+
+    def take(self, count: int) -> list[int]:
+        start = self.next
+        end = start + count
+        assert end < 10_000_000, "token id overflow"
+        self.next = end
+        return list(range(start, end))
+
+
+def _make_grpo_leaves(prompt_len: int = 10, k: int = 8, resp_lens: list[int] | None = None, seed: int = 0):
+    alloc = _IdAllocator(3 + seed * 10000)
+    prompt = alloc.take(prompt_len)
+    leaves, labels = [], []
+    for idx in range(k):
+        r = resp_lens[idx] if resp_lens is not None else 1 + (idx % 5)
+        response = alloc.take(r)
+        leaves.append(prompt + response)
+        labels.append([IGNORE_IDX] * prompt_len + response)
+    return leaves, labels
+
+
+def _make_agent_leaves(seed: int = 0):
+    alloc = _IdAllocator(3 if seed == 0 else 20000 + seed * 10000)
+    prompt = alloc.take(9)
+    leaves, labels = [], []
+    for branch in range(2):
+        a1 = alloc.take(4 + branch)
+        t1 = alloc.take(3)
+        for leaf in range(2):
+            a2 = alloc.take(3 + leaf)
+            t2 = alloc.take(2)
+            a3 = alloc.take(2)
+            tokens = prompt + a1 + t1 + a2 + t2 + a3
+            label = [IGNORE_IDX] * len(prompt) + a1 + [IGNORE_IDX] * len(t1) + a2 + [IGNORE_IDX] * len(t2) + a3
+            leaves.append(tokens)
+            labels.append(label)
+    return leaves, labels
+
+
+def _make_shared_sft_leaves():
+    prompts = [1, 2, 3, 4, 5, 6]
+    shared_answer = [10, 11, 12, 13, 14]
+    shared_user = [20, 21, 22]
+    leaves, labels = [], []
+    for leaf in range(3):
+        tail = list(range(30 + leaf * 5, 30 + leaf * 5 + 2 + leaf))
+        tokens = prompts + shared_answer + shared_user + tail
+        label = [IGNORE_IDX] * len(prompts) + shared_answer + [IGNORE_IDX] * len(shared_user) + tail
+        leaves.append(tokens)
+        labels.append(label)
+    return leaves, labels
+
+
+def _make_short_branch_leaves():
+    leaves = [
+        [1, 2, 10, 100, 1000, 10001],
+        [1, 2, 10, 100, 1002, 10002],
+        [1, 2, 10, 101, 1003, 10003],
+        [1, 2, 11, 110, 1004, 10004],
+    ]
+    labels = []
+    for tokens in leaves:
+        label = [IGNORE_IDX] * len(tokens)
+        label[-1] = tokens[-1]
+        labels.append(label)
+    return leaves, labels
+
+
+def _make_branch_length_leaves():
+    return _make_grpo_leaves(prompt_len=12, k=4, resp_lens=[1, 2, 3, 10], seed=7)
+
+
+def _make_forest_leaves():
+    leaves_a, labels_a = _make_grpo_leaves(prompt_len=6, k=3, resp_lens=[2, 4, 5], seed=11)
+    leaves_b, labels_b = _make_grpo_leaves(prompt_len=9, k=4, resp_lens=[1, 3, 2, 6], seed=12)
+    return leaves_a + leaves_b, labels_a + labels_b
+
+
+def _make_tree(leaves, labels, pack_max_length: int = 256, **kwargs):
+    kwargs.setdefault("loss_reduction", "token")
+    tree = pack_samples_to_tree(leaves, labels, pack_max_length, **kwargs)
+    assert not hasattr(tree, "subtree_end")
+    return tree
+
+
+def _make_level_ctx(tree, block_mask=None, device: str = "cpu") -> SequenceContext:
+    meta = tree.tree_meta
+    cu = meta.all_seg_cu_seqlens.clone()
+    seg_lens = cu[1:] - cu[:-1]
+    max_len = int(seg_lens.max().item())
+    ctx = SequenceContext(
+        input_ids=tree.input_ids,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=max_len,
+        max_length_k=max_len,
+        num_padding=tree.num_padding,
+        device=device,
+        position_ids=tree.position_ids,
+        tree_attn_area=tree.visible_kv_area,
+        tree_meta=meta,
+    )
+    if block_mask is not None:
+        ctx.block_mask = block_mask
+    return ctx
+
+
+def _parent_map_from_tree(tree) -> dict[int, int]:
+    parent: dict[int, int] = {}
+    for indices in tree.sample_token_indices:
+        idxs = indices.tolist()
+        for child, par in zip(idxs[1:], idxs[:-1]):
+            if child in parent:
+                assert parent[child] == par
+            parent[child] = par
+    return parent
+
+
+def _oracle_allow(tree) -> torch.Tensor:
+    total = tree.input_ids.shape[1]
+    real = tree.num_real_tokens
+    parent = _parent_map_from_tree(tree)
+    allow = torch.zeros(total, total, dtype=torch.bool)
+    for q in range(real):
+        cur: int | None = q
+        while cur is not None:
+            allow[q, cur] = True
+            cur = parent.get(cur)
+    for p in range(real, total):
+        allow[p, p] = True
+    return allow
+
+
+def _dense_allow_from_meta(meta: TreeAttentionMeta) -> torch.Tensor:
+    length = meta.num_tokens
+    q = torch.arange(length).unsqueeze(1)
+    kv = torch.arange(length).unsqueeze(0)
+    tin = meta.tok_tin.to(torch.long)
+    tout = meta.tok_tout.to(torch.long)
+    return (q >= kv) & (tin[q] >= tin[kv]) & (tin[q] < tout[kv])
+
+
+def _block_classification(allow: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    seq_len = allow.shape[0]
+    assert seq_len % block_size == 0
+    num_blocks = seq_len // block_size
+    tiles = allow.view(num_blocks, block_size, num_blocks, block_size).permute(0, 2, 1, 3)
+    return tiles.any(dim=-1).any(dim=-1), tiles.all(dim=-1).all(dim=-1)
+
+
+def _block_dense(bm) -> tuple[torch.Tensor, torch.Tensor]:
+    partial = _ordered_to_dense(bm.kv_num_blocks[0, 0], bm.kv_indices[0, 0]).bool()
+    full = _ordered_to_dense(bm.full_kv_num_blocks[0, 0], bm.full_kv_indices[0, 0]).bool()
+    return partial, full
+
+
+def _conv1d_zero_state(x, weight, bias, activation, cu_seqlens):
+    dim = x.shape[-1]
+    out = torch.zeros_like(x)
+    cu = cu_seqlens.tolist()
+    for lo, hi in zip(cu[:-1], cu[1:]):
+        if hi <= lo:
+            continue
+        seg = x[:, lo:hi].transpose(1, 2)
+        y = F.conv1d(seg, weight.unsqueeze(1), bias, padding=weight.shape[-1] - 1, groups=dim)
+        y = y[..., : hi - lo].transpose(1, 2)
+        if activation in ("silu", "swish"):
+            y = F.silu(y)
+        elif activation is not None:
+            raise ValueError(activation)
+        out[:, lo:hi] = y
+    return out
+
+
+def _conv1d_single(x, weight, bias, activation=None):
+    dim = x.shape[-1]
+    y = F.conv1d(x.transpose(1, 2), weight.unsqueeze(1), bias, padding=weight.shape[-1] - 1, groups=dim)
+    y = y[..., : x.shape[1]].transpose(1, 2)
+    if activation in ("silu", "swish"):
+        y = F.silu(y)
+    elif activation is not None:
+        raise ValueError(activation)
+    return y
+
+
+def _tiny_dense_model(seed: int = 0):
+    torch.manual_seed(seed)
+    cfg = Qwen3DenseConfig(
+        vocab_size=64,
+        max_position_embeddings=512,
+        eos_token_id=2,
+        bos_token_id=1,
+        num_hidden_layers=2,
+        hidden_size=32,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        tie_word_embeddings=False,
+        rope_parameters_cfg=RopeParametersConfig(rope_theta=10000.0),
+        attention=MHAConfig(
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            qk_norm=True,
+            attn_impl="flex_attention",
+        ),
+        compile_cfg=False,
+    )
+    model = cfg.build()
+    model.init_weights()
+    return model
+
+
+def _doc_block_mask(cu: torch.Tensor):
+    total = int(cu[-1].item())
+    doc_ids = torch.repeat_interleave(torch.arange(cu.numel() - 1), (cu[1:] - cu[:-1]).to(torch.long))
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (q_idx >= kv_idx) & (doc_ids[q_idx] == doc_ids[kv_idx])
+
+    return torch_create_block_mask(mask_mod, 1, 1, total, total, device="cpu")
+
+
+def _linear_pack(leaves, labels, advantages_list=None):
+    ids: list[int] = []
+    shifted: list[int] = []
+    positions: list[int] = []
+    adv: list[float] = []
+    cu = [0]
+    lengths: list[int] = []
+    for b_idx, (tokens, lbls) in enumerate(zip(leaves, labels)):
+        n = len(tokens) - 1
+        ids.extend(tokens[:-1])
+        shifted.extend(lbls[1:])
+        positions.extend(range(n))
+        if advantages_list is not None:
+            adv_spec = advantages_list[b_idx]
+            if isinstance(adv_spec, (int, float)):
+                raw = [float(adv_spec)] * n
+            else:
+                raw = [float(x) for x in (adv_spec.tolist() if isinstance(adv_spec, torch.Tensor) else adv_spec)]
+            raw = raw[1:] if len(raw) == len(tokens) else raw
+            adv.extend(0.0 if lbls[j + 1] == IGNORE_IDX else raw[j] for j in range(n))
+        cu.append(cu[-1] + n)
+        lengths.append(n)
+    total = len(ids)
+    cu_t = torch.tensor(cu, dtype=torch.int32)
+    max_len = max(lengths)
+    ctx = SequenceContext(
+        input_ids=torch.tensor(ids, dtype=torch.long).view(1, -1),
+        cu_seq_lens_q=cu_t,
+        cu_seq_lens_k=cu_t,
+        max_length_q=max_len,
+        max_length_k=max_len,
+        device="cpu",
+        position_ids=torch.tensor(positions, dtype=torch.long).view(1, -1),
+    )
+    ctx.tree_attn_area = sum(n * (n + 1) // 2 for n in lengths)
+    ctx.block_mask = _doc_block_mask(cu_t)
+    shifted_t = torch.tensor(shifted, dtype=torch.long).view(1, -1)
+    adv_t = torch.tensor(adv, dtype=torch.float32).view(1, -1)
+    return ctx, shifted_t, adv_t, lengths, total
+
+
+def _logprobs_for(model_factory, ctx, shifted_labels):
+    model = model_factory()
+    loss_ctx = LogProbConfig(mode="eager").build(data={"shifted_labels": shifted_labels}, device="cpu")
+    loss_ctx = LogProbContext.build_batches([loss_ctx])[0]
+    with torch.no_grad():
+        return model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})["loss"]
+
+
+def _mapped_logprob_values(logprobs_linear, shifted_linear, logprobs_tree, tree, lengths):
+    lin_vals, tree_vals = [], []
+    offset = 0
+    for n, indices in zip(lengths, tree.sample_token_indices):
+        sample_mask = shifted_linear[0, offset : offset + n] != IGNORE_IDX
+        lin_vals.append(logprobs_linear[0, offset : offset + n][sample_mask])
+        tree_vals.append(logprobs_tree[0, indices][sample_mask])
+        offset += n
+    return torch.cat(lin_vals), torch.cat(tree_vals)
+
+
+def _run_sft_step(model_factory, ctx, data):
+    model = model_factory()
+    data = dict(data)
+    loss_cfg = CELossConfig(mode="eager", loss_reduction=data.pop("loss_reduction", "token"))
+    loss_ctx = CELossContext.build_batches([loss_cfg.build(data=data, device="cpu")])[0]
+    out = model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+    out.loss.backward()
+    grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+    return out.loss.detach(), grads
+
+
+def _max_grad_diff(grads_a, grads_b):
+    assert set(grads_a) == set(grads_b)
+    return max((grads_a[name] - grads_b[name]).abs().max().item() for name in grads_a)
+
+
+def _linearize(tensor, sample_indices):
+    return torch.cat([tensor[:, indices] for indices in sample_indices], dim=1)
+
+
+def _linear_to_tree_mapping(sample_indices):
+    total = sum(indices.numel() for indices in sample_indices)
+    mapping = torch.full((total,), -1, dtype=torch.long)
+    offsets: list[int] = []
+    offset = 0
+    for indices in sample_indices:
+        offsets.append(offset)
+        mapping[offset : offset + indices.numel()] = indices
+        offset += indices.numel()
+    return mapping, offsets
+
+
+# ---------------------------------------------------------------------------
+# 1. Level-order segment layout + Segment-Euler BlockMask
+# ---------------------------------------------------------------------------
+
+
+class TestLevelLayoutAndBlockMask:
+    @pytest.mark.parametrize(
+        "builder",
+        [_make_grpo_leaves, _make_agent_leaves, _make_short_branch_leaves, _make_forest_leaves],
+        ids=["grpo", "agent", "short_branch", "forest"],
+    )
+    def test_layout_invariants_and_conv_windows(self, builder):
+        leaves, labels = builder()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        meta = tree.tree_meta
+        total = tree.input_ids.shape[1]
+        assert meta.num_real_tokens == tree.num_real_tokens
+        assert meta.num_padding == tree.num_padding
+        assert meta.visible_kv_area == tree.visible_kv_area
+        assert meta.num_segments <= 2 * len(leaves) - 1
+
+        cu = meta.all_seg_cu_seqlens.tolist()
+        assert cu[0] == 0 and cu[-1] == total
+        assert all(b > a for a, b in zip(cu[:-1], cu[1:]))
+        assert len(cu) - 1 == meta.num_segments + (1 if meta.num_padding > 0 else 0)
+        assert meta.levels[0].start == 0
+        for level_idx, level in enumerate(meta.levels):
+            assert level.end > level.start
+            if level_idx > 0:
+                assert level.start == meta.levels[level_idx - 1].end
+            local_cu = level.cu_seqlens.tolist()
+            assert local_cu[0] == 0 and local_cu[-1] == level.end - level.start
+            if level_idx == 0:
+                assert level.parent_local_idx is None and level.parent_level_idx is None
+            else:
+                assert level.parent_local_idx is not None and level.parent_level_idx == level_idx - 1
+                assert int(level.parent_local_idx.max()) < len(meta.levels[level_idx - 1].cu_seqlens) - 1
+        assert meta.levels[-1].end == meta.num_real_tokens
+        assert torch.equal(_dense_allow_from_meta(meta), _oracle_allow(tree))
+
+        parent = _parent_map_from_tree(tree)
+        children: dict[int, list[int]] = {}
+        for child, par in parent.items():
+            children.setdefault(par, []).append(child)
+        expected_pos, expected_win = [], []
+        for node in range(meta.num_real_tokens):
+            par = parent.get(node)
+            if par is None or len(children.get(par, [])) == 1:
+                continue
+            chain = [node]
+            cur = node
+            while len(children.get(cur, [])) == 1 and len(chain) < 3:
+                cur = children[cur][0]
+                chain.append(cur)
+            for t in chain:
+                anc, p = [], parent.get(t)
+                for _ in range(3):
+                    anc.append(p if p is not None else -1)
+                    p = parent.get(p) if p is not None else None
+                expected_pos.append(t)
+                expected_win.append([anc[2], anc[1], anc[0], t])
+        assert meta.conv_patch_pos.tolist() == expected_pos
+        assert meta.conv_patch_win.tolist() == expected_win
+        assert meta.conv_patch_pos.numel() <= 3 * meta.num_segments
+        assert tree.tree_node_source[0].shape == (256,)
+        assert int((tree.tree_node_source[0][: tree.num_real_tokens] >= 0).sum()) == tree.num_real_tokens
+
+    @pytest.mark.parametrize("builder", [_make_grpo_leaves, _make_agent_leaves, _make_forest_leaves])
+    def test_segment_euler_block_mask_exact(self, builder):
+        leaves, labels = builder()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        meta = tree.tree_meta
+        bm = build_tree_block_mask_from_meta(meta)
+        assert bm.seq_lengths == (256, 256)
+        allow = _oracle_allow(tree)
+        any_b, full_b = _block_classification(allow, 128)
+        partial_dense, full_dense = _block_dense(bm)
+        assert not (partial_dense & full_dense).any().item()
+        assert torch.equal(partial_dense | full_dense, any_b)
+        assert torch.equal(full_dense, full_b)
+        tin, tout = meta.tok_tin.to(torch.long), meta.tok_tout.to(torch.long)
+
+        def mask_mod(b, h, q_idx, kv_idx):
+            t_q = tin[q_idx]
+            return (q_idx >= kv_idx) & (t_q >= tin[kv_idx]) & (t_q < tout[kv_idx])
+
+        ref_bm = torch_create_block_mask(mask_mod, 1, 1, 256, 256, device="cpu")
+        assert all(torch.equal(a, b) for a, b in zip(_block_dense(ref_bm), (partial_dense, full_dense)))
+        torch.manual_seed(3)
+        q = torch.randn(1, 2, 256, 16)
+        k = torch.randn(1, 1, 256, 16)
+        v = torch.randn(1, 1, 256, 16)
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        flex_out = torch_flex_attention(q, k, v, block_mask=bm, enable_gqa=True).transpose(1, 2).contiguous()
+        eager_out = eager_tree_attention_from_meta(q, k, v, meta)
+        torch.testing.assert_close(flex_out, eager_out, atol=1e-6, rtol=1e-5)
+
+    def test_dynamo_reuses_graph_across_topologies(self):
+        def run_flex(q, k, v, block_mask):
+            return torch_flex_attention(q, k, v, block_mask=block_mask, return_lse=False, kernel_options=None)
+
+        torch._dynamo.reset()
+        torch._dynamo.config.cache_size_limit = 128
+        compiled = torch.compile(run_flex, dynamic=False, backend="eager")
+        seq_len = 512
+        torch.manual_seed(0)
+        q = torch.randn(1, 2, seq_len, 32)
+        k = torch.randn(1, 2, seq_len, 32)
+        v = torch.randn(1, 2, seq_len, 32)
+        bms = []
+        for prompt_len, resp_len, kcount in [(100, 20, 4), (50, 30, 5), (120, 16, 3)]:
+            leaves, labels = _make_grpo_leaves(prompt_len=prompt_len, k=kcount, resp_lens=[resp_len] * kcount)
+            bms.append(build_tree_block_mask_from_meta(pack_samples_to_tree(leaves, labels, seq_len).tree_meta))
+        before = counters["frames"]["ok"]
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        compiled(q, k, v, bms[0])
+        after_first = counters["frames"]["ok"]
+        assert after_first == before + 1
+        for bm in bms[1:]:
+            compiled(q, k, v, bm)
+        assert counters["frames"]["ok"] == after_first
+
+
+# ---------------------------------------------------------------------------
+# 2. Pack equivalence: GRPO RL, agent RL, SFT reductions, MoE R3
+# ---------------------------------------------------------------------------
+
+
+class TestPackEquivalence:
+    def test_single_turn_grpo_k8_rl_equivalence(self):
+        leaves, labels = _make_grpo_leaves()
+        advantages = [round(-0.8 + 0.2 * k, 3) for k in range(8)]
+        ctx_lin, shifted_lin, adv_lin, lengths, total = _linear_pack(leaves, labels, advantages)
+        logprobs_lin = _logprobs_for(_tiny_dense_model, ctx_lin, shifted_lin)
+        delta = torch.where(torch.arange(total) % 2 == 0, -1.6, 0.4).view(1, -1)
+        old_lp = (logprobs_lin + delta).masked_fill(shifted_lin == IGNORE_IDX, 0.0)
+        valid = shifted_lin != IGNORE_IDX
+        ratio = torch.exp((logprobs_lin - old_lp).clamp(-20.0, 20.0))
+        assert (valid & (ratio < 0.8)).any() and (valid & (ratio > 1.2)).any()
+        assert (valid & (ratio > 3.0) & (adv_lin < 0)).any()
+        old_lp_samples, offset = [], 0
+        for n in lengths:
+            old_lp_samples.append(old_lp[0, offset : offset + n].clone())
+            offset += n
+
+        tree = _make_tree(leaves, labels, 128, advantages_list=advantages, rollout_logprobs_list=old_lp_samples)
+        assert tree.compression_ratio > 2.5 and not tree.suggest_fallback
+        ctx_tree = _make_level_ctx(tree, block_mask=build_tree_block_mask_from_meta(tree.tree_meta))
+        logprobs_tree = _logprobs_for(_tiny_dense_model, ctx_tree, tree.shifted_labels)
+        lin_vals, tree_vals = _mapped_logprob_values(logprobs_lin, shifted_lin, logprobs_tree, tree, lengths)
+        assert lin_vals.numel() == tree_vals.numel()
+        assert (lin_vals - tree_vals).abs().max().item() < 1e-5
+        for b_idx, indices in enumerate(tree.sample_token_indices):
+            assert torch.equal(tree.rollout_logprobs[0, indices], old_lp_samples[b_idx])
+            expected_adv = adv_lin[0, sum(lengths[:b_idx]) : sum(lengths[: b_idx + 1])]
+            assert torch.equal(tree.advantages[0, indices], expected_adv)
+            assert torch.equal(
+                tree.shifted_labels[0, indices], shifted_lin[0, sum(lengths[:b_idx]) : sum(lengths[: b_idx + 1])]
+            )
+
+        cfg = GRPOLossConfig(
+            policy_loss_cfg=dict(loss_type="vanilla", cliprange_low=0.2, cliprange_high=0.2, clip_ratio_c=3.0),
+            mode="eager",
+        )
+
+        def run_rl(ctx, shifted, adv, oldlp):
+            model = _tiny_dense_model()
+            loss_ctx = GRPOLossContext.build_batches(
+                [cfg.build(data={"shifted_labels": shifted, "advantages": adv, "old_logprobs": oldlp}, device="cpu")]
+            )[0]
+            out = model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+            out.loss.backward()
+            grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+            return out.loss.detach(), grads
+
+        loss_lin, grads_lin = run_rl(ctx_lin, shifted_lin, adv_lin, old_lp)
+        loss_tree, grads_tree = run_rl(ctx_tree, tree.shifted_labels, tree.advantages, tree.rollout_logprobs)
+        assert abs(loss_lin.item() - loss_tree.item()) < 1e-5
+        assert _max_grad_diff(grads_lin, grads_tree) < 1e-5
+
+    def test_three_turn_agent_tree_rl_equivalence(self):
+        leaves, labels = _make_agent_leaves()
+        # Single-owner trace masking: shared assistant prefix is supervised by only one leaf.
+        labels_single = [list(lbl) for lbl in labels]
+        # Rebuild explicit single-owner masks: leaves are ordered branch0/leaf0, branch0/leaf1, ...
+        for branch in range(2):
+            l0, l1 = branch * 2, branch * 2 + 1
+            shared_len = 4 + branch
+            start = 9
+            for pos in range(start, start + shared_len):
+                labels_single[l1][pos] = IGNORE_IDX
+        advantages = [0.5, -0.25, 0.75, -0.5]
+        ctx_lin, shifted_lin, adv_lin, lengths, total = _linear_pack(leaves, labels_single, advantages)
+        logprobs_lin = _logprobs_for(_tiny_dense_model, ctx_lin, shifted_lin)
+        delta = torch.where(torch.arange(total) % 2 == 0, -1.6, 0.4).view(1, -1)
+        old_lp = (logprobs_lin + delta).masked_fill(shifted_lin == IGNORE_IDX, 0.0)
+        old_lp_samples, offset = [], 0
+        for n in lengths:
+            old_lp_samples.append(old_lp[0, offset : offset + n].clone())
+            offset += n
+        tree = _make_tree(
+            leaves, labels_single, 128, advantages_list=advantages, rollout_logprobs_list=old_lp_samples
+        )
+        assert tree.compression_ratio > 1.1
+        assert torch.all(tree.loss_weight <= 1.0)
+        ctx_tree = _make_level_ctx(tree, block_mask=build_tree_block_mask_from_meta(tree.tree_meta))
+        logprobs_tree = _logprobs_for(_tiny_dense_model, ctx_tree, tree.shifted_labels)
+        lin_vals, tree_vals = _mapped_logprob_values(logprobs_lin, shifted_lin, logprobs_tree, tree, lengths)
+        assert (lin_vals - tree_vals).abs().max().item() < 1e-5
+        cfg = GRPOLossConfig(
+            policy_loss_cfg=dict(loss_type="vanilla", cliprange_low=0.2, cliprange_high=0.2, clip_ratio_c=3.0),
+            mode="eager",
+        )
+
+        def run_rl(ctx, shifted, adv, oldlp):
+            model = _tiny_dense_model()
+            loss_ctx = GRPOLossContext.build_batches(
+                [cfg.build(data={"shifted_labels": shifted, "advantages": adv, "old_logprobs": oldlp}, device="cpu")]
+            )[0]
+            out = model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+            out.loss.backward()
+            grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+            return out.loss.detach(), grads
+
+        loss_lin, grads_lin = run_rl(ctx_lin, shifted_lin, adv_lin, old_lp)
+        loss_tree, grads_tree = run_rl(ctx_tree, tree.shifted_labels, tree.advantages, tree.rollout_logprobs)
+        assert abs(loss_lin.item() - loss_tree.item()) < 1e-5
+        assert _max_grad_diff(grads_lin, grads_tree) < 1e-5
+
+    @pytest.mark.parametrize("loss_reduction", ["token", "sample", "square"])
+    def test_multiturn_sft_equivalence(self, loss_reduction):
+        leaves, labels = _make_shared_sft_leaves()
+        ctx_lin, shifted_lin, _, lengths, _ = _linear_pack(leaves, labels)
+        tree = _make_tree(leaves, labels, 128, loss_reduction=loss_reduction)
+        ctx_tree = _make_level_ctx(tree, block_mask=build_tree_block_mask_from_meta(tree.tree_meta))
+        lin_weights = CELossConfig(mode="eager", loss_reduction=loss_reduction)._build_loss_weight(shifted_lin, ctx_lin)
+        assert abs(tree.loss_weight.sum().item() - lin_weights.sum().item()) < 1e-5
+        assert int((tree.shifted_labels != IGNORE_IDX).sum()) < int((shifted_lin != IGNORE_IDX).sum())
+        assert torch.unique(tree.loss_weight[tree.shifted_labels != IGNORE_IDX]).numel() > 1
+        logprobs_lin = _logprobs_for(_tiny_dense_model, ctx_lin, shifted_lin)
+        logprobs_tree = _logprobs_for(_tiny_dense_model, ctx_tree, tree.shifted_labels)
+        lin_vals, tree_vals = _mapped_logprob_values(logprobs_lin, shifted_lin, logprobs_tree, tree, lengths)
+        assert (lin_vals - tree_vals).abs().max().item() < 1e-5
+        loss_lin, grads_lin = _run_sft_step(
+            _tiny_dense_model,
+            ctx_lin,
+            {"shifted_labels": shifted_lin, "seq_ctx": ctx_lin, "loss_reduction": loss_reduction},
+        )
+        loss_tree, grads_tree = _run_sft_step(
+            _tiny_dense_model,
+            ctx_tree,
+            {"shifted_labels": tree.shifted_labels, "loss_weight": tree.loss_weight, "loss_reduction": loss_reduction},
+        )
+        assert abs(loss_lin.item() - loss_tree.item()) < 1e-5
+        assert _max_grad_diff(grads_lin, grads_tree) < 1e-5
+
+    def test_moe_r3_unshift_tree_alignment(self):
+        leaves, labels = _make_shared_sft_leaves()
+        num_layers, topk, n_experts = 2, 2, 4
+
+        def expert_row(token: int) -> torch.Tensor:
+            return torch.tensor(
+                [[(token * 3 + layer + j) % n_experts for j in range(topk)] for layer in range(num_layers)],
+                dtype=torch.long,
+            )
+
+        raw_experts = []
+        for tokens in leaves:
+            raw = torch.zeros((len(tokens), num_layers, topk), dtype=torch.long)
+            for t in range(len(tokens) - 1):
+                raw[t + 1] = expert_row(tokens[t])
+            raw_experts.append(raw)
+        tree = _make_tree(leaves, labels, 128, routed_experts_list=raw_experts)
+        routed = tree.routed_experts
+        assert routed is not None and routed.shape == (128, num_layers, topk)
+        for b_idx, indices in enumerate(tree.sample_token_indices):
+            assert torch.equal(routed[indices], raw_experts[b_idx][1:])
+        # Shared-node R3 rows come from the first owner; tree_node_source points at the source token.
+        src_sample, src_offset = tree.tree_node_source
+        for node in range(tree.num_real_tokens):
+            s_idx = int(src_sample[node].item())
+            off = int(src_offset[node].item())
+            assert torch.equal(routed[node], raw_experts[s_idx][1 + off])
+
+    def test_rl_dual_supervision_forks_siblings_and_matches_linear(self):
+        prompt = [1, 2, 3, 4]
+        resp_a = [10, 11, 12]
+        resp_b = [10, 11, 13]
+        leaves = [prompt + resp_a, prompt + resp_b]
+        labels = [
+            [IGNORE_IDX] * len(prompt) + resp_a,
+            [IGNORE_IDX] * len(prompt) + resp_b,
+        ]
+        advantages = [0.5, -0.5]
+        # Both RL-mode triggers (advantages or rollout_logprobs) must fork instead of rejecting.
+        for extra in (
+            {"advantages_list": advantages},
+            {"rollout_logprobs_list": [[0.0] * 6, [0.0] * 6]},
+        ):
+            tree = _make_tree(leaves, labels, 64, **extra)
+            # Shared unsupervised prompt prefix (3 nodes) + 2 forked supervised branches x 3 nodes.
+            assert tree.num_real_tokens == 9
+            assert abs(tree.compression_ratio - 12.0 / 9.0) < 1e-6
+            idx_a, idx_b = [indices.tolist() for indices in tree.sample_token_indices]
+            assert idx_a[:3] == idx_b[:3]
+            assert idx_a[3] != idx_b[3]
+            assert idx_a[4] != idx_b[4] and idx_a[5] != idx_b[5]
+            assert len(set(idx_a + idx_b)) == tree.num_real_tokens == 9
+            real_weights = tree.loss_weight[0, : tree.num_real_tokens]
+            assert set(real_weights.tolist()) == {0.0, 1.0}
+            assert int((real_weights == 1.0).sum()) == 6
+        # No node has multiple owners: total loss and gradients match the linear expansion.
+        tree = _make_tree(leaves, labels, 64, advantages_list=advantages)
+        ctx_lin, shifted_lin, _, _, _ = _linear_pack(leaves, labels, advantages)
+        ctx_tree = _make_level_ctx(tree, block_mask=build_tree_block_mask_from_meta(tree.tree_meta))
+        loss_lin, grads_lin = _run_sft_step(_tiny_dense_model, ctx_lin, {"shifted_labels": shifted_lin})
+        loss_tree, grads_tree = _run_sft_step(
+            _tiny_dense_model,
+            ctx_tree,
+            {"shifted_labels": tree.shifted_labels, "loss_weight": tree.loss_weight},
+        )
+        assert abs(loss_lin.item() - loss_tree.item()) < 1e-5
+        assert _max_grad_diff(grads_lin, grads_tree) < 1e-5
+
+    def test_qwen35_same_think_prefix_g8_fork_pack(self):
+        prompt = list(range(3, 15))  # 12-token shared prompt
+        leaves = []
+        labels = []
+        for idx in range(8):
+            response = [20, 21] + [200 + idx * 10 + j for j in range(4)]
+            leaves.append(prompt + response)
+            labels.append([IGNORE_IDX] * len(prompt) + response)
+        tree = _make_tree(leaves, labels, 128, advantages_list=[float(idx) for idx in range(8)])
+        # 11 shared unsupervised prompt nodes + 8 forked branches x 6 supervised nodes.
+        assert tree.num_real_tokens == 59
+        linear_tokens = 8 * (len(prompt) + 6 - 1)
+        assert abs(tree.compression_ratio - linear_tokens / 59.0) < 1e-6
+        indices = [item.tolist() for item in tree.sample_token_indices]
+        for item in indices[1:]:
+            assert item[:11] == indices[0][:11]
+        for pos in range(11, 17):
+            assert len({item[pos] for item in indices}) == 8
+        assert len({node for item in indices for node in item}) == 59
+        assert tree.loss_weight[0, :59].max().item() == 1.0
+        assert int((tree.loss_weight[0, :59] == 1.0).sum()) == 48
+
+    def test_session_forest_masked_ancestor_deeper_fork(self):
+        ancestor = [1, 2, 3, 4]
+        trunk_owner = ancestor + [10, 11]
+        branch_prefix = [20, 21]
+        leaf_a = ancestor + branch_prefix + [30, 31]
+        leaf_b = ancestor + branch_prefix + [30, 32]
+        leaves = [trunk_owner, leaf_a, leaf_b]
+        labels = [
+            list(trunk_owner),
+            [IGNORE_IDX] * len(ancestor) + [IGNORE_IDX] * len(branch_prefix) + [30, 31],
+            [IGNORE_IDX] * len(ancestor) + [IGNORE_IDX] * len(branch_prefix) + [30, 32],
+        ]
+        tree = _make_tree(leaves, labels, 64, advantages_list=[0.3, -0.2, 0.1])
+        idx0, idx1, idx2 = [item.tolist() for item in tree.sample_token_indices]
+        assert tree.num_real_tokens == 10
+        assert abs(tree.compression_ratio - 19.0 / 10.0) < 1e-6
+        # Later branches mask the shared ancestor to -100 but still share its nodes with the owner.
+        assert idx0[:4] == idx1[:4] == idx2[:4]
+        # Later branches share a deeper prefix, then fork again at the next supervised token.
+        assert idx1[:5] == idx2[:5]
+        assert idx1[5] != idx2[5]
+        assert idx1[6] != idx2[6]
+        assert len(set(idx0 + idx1 + idx2)) == 10
+        real_weights = tree.loss_weight[0, :10]
+        assert set(real_weights.tolist()) == {0.0, 1.0}
+        assert int((real_weights == 1.0).sum()) == 9
+
+    def test_sft_shared_supervised_node_accumulates_weight(self):
+        prompt = [1, 2, 3, 4]
+        leaves = [prompt + [10, 11], prompt + [12, 13]]
+        labels = [prompt + [10, 11], prompt + [12, 13]]
+        tree = pack_samples_to_tree(leaves, labels, 128, loss_reduction="token")
+        # Shared prompt token transitions are supervised in both leaves -> accumulated weight 2.
+        assert tree.loss_weight.max().item() == 2.0
+        sample_tree = pack_samples_to_tree(leaves, labels, 128, loss_reduction="sample")
+        assert abs(sample_tree.loss_weight.sum().item() - 2.0) < 1e-5
+        assert tree.compression_ratio > 1.0
+
+    def test_xtuner_dense_model_tree_matches_linear(self):
+        leaves, labels = _make_shared_sft_leaves()
+        ctx_lin, shifted_lin, _, lengths, _ = _linear_pack(leaves, labels)
+        tree = _make_tree(leaves, labels, 128)
+        ctx_tree = _make_level_ctx(tree, block_mask=build_tree_block_mask_from_meta(tree.tree_meta))
+        loss_lin, grads_lin = _run_sft_step(_tiny_dense_model, ctx_lin, {"shifted_labels": shifted_lin, "seq_ctx": ctx_lin})
+        loss_tree, grads_tree = _run_sft_step(
+            _tiny_dense_model, ctx_tree, {"shifted_labels": tree.shifted_labels, "loss_weight": tree.loss_weight}
+        )
+        assert abs(loss_lin.item() - loss_tree.item()) < 1e-5
+        assert _max_grad_diff(grads_lin, grads_tree) < 1e-5
+        logprobs_lin = _logprobs_for(_tiny_dense_model, ctx_lin, shifted_lin)
+        logprobs_tree = _logprobs_for(_tiny_dense_model, ctx_tree, tree.shifted_labels)
+        lin_vals, tree_vals = _mapped_logprob_values(logprobs_lin, shifted_lin, logprobs_tree, tree, lengths)
+        assert (lin_vals - tree_vals).abs().max().item() < 1e-5
+
+    def test_ignore_idx_non_default_initializes_unused_nodes(self):
+        tokens = [[1, 2, 3, 4], [1, 2, 5, 6]]
+        labels = [[-1, -1, 3, -1], [-1, -1, 5, -1]]
+        tree = pack_samples_to_tree(tokens, labels, 16, ignore_idx=-1)
+        assert tree.shifted_labels.shape == (1, 16)
+        assert bool((tree.shifted_labels[0, tree.num_real_tokens :] == -1).all())
+        # Transition t=1 (2->3/5) is supervised; transition t=0 (1->2) and t=2 (3->4/5->6) ignored.
+        real = tree.shifted_labels[0, : tree.num_real_tokens]
+        assert int((real != -1).sum()) == 2
+        assert sorted(real[real != -1].tolist()) == [3, 5]
+        assert int((tree.loss_weight[0, : tree.num_real_tokens] == 0).sum()) == tree.num_real_tokens - 2
+
+
+# ---------------------------------------------------------------------------
+# 3. Tree causal_conv1d boundary patch
+# ---------------------------------------------------------------------------
+
+
+def _tree_vs_linear_conv_grads(tree, activation: str = "silu", seed: int = 0):
+    meta = tree.tree_meta
+    dim = 8
+    torch.manual_seed(seed)
+    total = tree.input_ids.shape[1]
+    x = torch.randn(1, total, dim)
+    weight = torch.randn(dim, 4)
+    bias = torch.randn(dim)
+    sample_grads = [torch.randn(1, indices.numel(), dim) for indices in tree.sample_token_indices]
+    tree_grad = torch.zeros(1, total, dim)
+    for indices, sample_grad in zip(tree.sample_token_indices, sample_grads):
+        tree_grad[0, indices] += sample_grad[0]
+    x_tree, w_tree, b_tree = x.clone().requires_grad_(), weight.clone().requires_grad_(), bias.clone().requires_grad_()
+    y_base = _conv1d_zero_state(x_tree, w_tree, b_tree, activation, meta.all_seg_cu_seqlens)
+    y_tree = apply_tree_conv1d_boundary_patch(y_base, x_tree, w_tree, b_tree, activation, meta)
+    loss_tree = (y_tree * tree_grad).sum()
+    loss_tree.backward()
+    x_lin, w_lin, b_lin = x.clone().requires_grad_(), weight.clone().requires_grad_(), bias.clone().requires_grad_()
+    loss_lin = torch.zeros(())
+    for indices, sample_grad in zip(tree.sample_token_indices, sample_grads):
+        leaf_base = _conv1d_single(x_lin[0, indices].unsqueeze(0), w_lin, b_lin, activation)
+        loss_lin = loss_lin + (leaf_base * sample_grad).sum()
+    loss_lin.backward()
+    return x_tree, w_tree, b_tree, y_tree, x_lin, w_lin, b_lin, loss_tree, loss_lin
+
+
+class TestTreeConvBoundaryPatch:
+    @pytest.mark.parametrize(
+        "builder",
+        [_make_branch_length_leaves, _make_short_branch_leaves, _make_agent_leaves],
+        ids=["seg_lens_1_2_3_10", "consecutive_one_token", "agent"],
+    )
+    @pytest.mark.parametrize("activation", ["silu", "swish"])
+    def test_forward_backward_matches_linear(self, builder, activation):
+        leaves, labels = builder()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        x_tree, w_tree, b_tree, y_tree, x_lin, w_lin, b_lin, loss_tree, loss_lin = _tree_vs_linear_conv_grads(
+            tree, activation=activation
+        )
+        assert abs(loss_tree.item() - loss_lin.item()) < 1e-5
+        for indices in tree.sample_token_indices:
+            y_leaf = _conv1d_single(x_tree.detach()[0, indices].unsqueeze(0), w_tree.detach(), b_tree.detach(), activation)
+            assert (y_tree.detach()[0, indices] - y_leaf[0]).abs().max().item() < 1e-5
+        assert torch.isfinite(y_tree).all()
+        assert (x_tree.grad - x_lin.grad).abs().max().item() < 1e-5
+        assert (w_tree.grad - w_lin.grad).abs().max().item() < 1e-5
+        assert (b_tree.grad - b_lin.grad).abs().max().item() < 1e-5
+
+    def test_empty_patch_returns_base(self):
+        tokens = list(range(3, 23))
+        tree = _make_tree([tokens], [[IGNORE_IDX] * len(tokens)], pack_max_length=128)
+        meta = tree.tree_meta
+        assert meta.conv_patch_pos.numel() == 0
+        x = torch.randn(1, 128, 4)
+        y_base = torch.randn(1, 128, 4)
+        assert apply_tree_conv1d_boundary_patch(y_base, x, torch.randn(4, 4), None, "silu", meta) is y_base
+
+    def test_ste_round_weight_dtype_matches_kda_contract(self):
+        leaves, labels = _make_branch_length_leaves()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        meta = tree.tree_meta
+        total = tree.input_ids.shape[1]
+        dim = 4
+        torch.manual_seed(5)
+        x = torch.randn(1, total, dim, dtype=torch.bfloat16)
+        weight = torch.randn(dim, 4, dtype=torch.float32)
+        bias = torch.randn(dim, dtype=torch.float32)
+        x_tree, w_tree, b_tree = x.clone().requires_grad_(), weight.clone().requires_grad_(), bias.clone().requires_grad_()
+        w_base = w_tree + (w_tree.to(x.dtype).to(torch.float32) - w_tree).detach()
+        b_base = b_tree + (b_tree.to(x.dtype).to(torch.float32) - b_tree).detach()
+        y_base = _conv1d_zero_state(x_tree.float(), w_base, b_base, "silu", meta.all_seg_cu_seqlens)
+        y_tree = apply_tree_conv1d_boundary_patch(
+            y_base.to(x.dtype), x_tree, w_tree, b_tree, "silu", meta, round_weight_dtype=True
+        )
+        y_tree.float().pow(2).sum().backward()
+        w_eff, b_eff = weight.clone().requires_grad_(), bias.clone().requires_grad_()
+        w_ste = w_eff + (w_eff.to(x.dtype).to(torch.float32) - w_eff).detach()
+        b_ste = b_eff + (b_eff.to(x.dtype).to(torch.float32) - b_eff).detach()
+        y_base_ref = _conv1d_zero_state(x.float(), w_ste, b_ste, "silu", meta.all_seg_cu_seqlens)
+        x_aug = F.pad(x[0].float(), (0, 0, 0, 1))
+        win = meta.conv_patch_win
+        x_win = x_aug[torch.where(win >= 0, win, torch.full_like(win, total))]
+        acc = torch.einsum("mwd,dw->md", x_win, w_ste) + b_ste.unsqueeze(0)
+        y_patch_ref = F.silu(acc).to(x.dtype)
+        idx = meta.conv_patch_pos.view(1, -1, 1).expand(1, -1, dim)
+        y_ref = y_base_ref.to(x.dtype).scatter(1, idx, y_patch_ref.unsqueeze(0))
+        assert torch.equal(y_tree.detach(), y_ref.detach())
+        y_ref.float().pow(2).sum().backward()
+        assert w_tree.grad is not None and w_tree.grad.dtype == torch.float32
+        assert b_tree.grad is not None and b_tree.grad.dtype == torch.float32
+        torch.testing.assert_close(w_tree.grad, w_eff.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(b_tree.grad, b_eff.grad, atol=1e-5, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 4. Cross-fork KPool tables + torch reference
+# ---------------------------------------------------------------------------
+
+
+def _make_linear_ctx_from_leaves(leaves):
+    ids: list[int] = []
+    positions: list[int] = []
+    cu = [0]
+    for tokens in leaves:
+        n = len(tokens) - 1
+        ids.extend(tokens[:-1])
+        positions.extend(range(n))
+        cu.append(cu[-1] + n)
+    cu_t = torch.tensor(cu, dtype=torch.int32)
+    max_len = max(cu[i + 1] - cu[i] for i in range(len(cu) - 1))
+    return SequenceContext(
+        input_ids=torch.tensor(ids, dtype=torch.long).view(1, -1),
+        cu_seq_lens_q=cu_t,
+        cu_seq_lens_k=cu_t,
+        max_length_q=max_len,
+        max_length_k=max_len,
+        device="cpu",
+        position_ids=torch.tensor(positions, dtype=torch.long).view(1, -1),
+    )
+
+
+def _check_kpool_tree_matches_linear(prefix_len: int, seed: int = 0):
+    resp_lens = [3, 5, 6, 7, 9]
+    leaves, labels = _make_grpo_leaves(prompt_len=prefix_len + 1, k=len(resp_lens), resp_lens=resp_lens, seed=seed)
+    tree = _make_tree(leaves, labels, pack_max_length=256)
+    meta = tree.tree_meta
+    ctx_tree = _make_level_ctx(tree)
+    ctx_lin = _make_linear_ctx_from_leaves(leaves)
+    torch.manual_seed(100 + seed)
+    index_head_dim, index_n_heads, index_kpool, index_topk = 16, 2, 4, 32
+    total_tree = tree.input_ids.shape[1]
+    q_tree = torch.randn(1, total_tree, index_n_heads, index_head_dim)
+    k_tree = torch.randn(1, total_tree, index_head_dim)
+    gate_tree = torch.randn(1, total_tree, index_head_dim)
+    w_tree = torch.randn(1, total_tree, index_n_heads)
+    kpool_ape = torch.randn(index_kpool, index_head_dim)
+    sample_indices = tree.sample_token_indices
+    q_lin = _linearize(q_tree, sample_indices)
+    k_lin = _linearize(k_tree, sample_indices)
+    gate_lin = _linearize(gate_tree, sample_indices)
+    w_lin = _linearize(w_tree, sample_indices)
+    common = dict(
+        index_head_dim=index_head_dim,
+        index_topk=index_topk,
+        index_kpool=index_kpool,
+        always_select_tail=True,
+        alignment=64,
+    )
+    out_tree = torch_kpool_topk_indices(q_tree, k_tree, gate_tree, w_tree, kpool_ape, ctx_tree, **common)
+    out_lin = torch_kpool_topk_indices(q_lin, k_lin, gate_lin, w_lin, kpool_ape, ctx_lin, **common)
+    pk_tree, _, _ = build_pools(k_tree[0], gate_tree[0], kpool_ape, ctx_tree, index_kpool=index_kpool)
+    pk_lin, _, _ = build_pools(k_lin[0], gate_lin[0], kpool_ape, ctx_lin, index_kpool=index_kpool)
+    km = meta.kpool_meta
+    assert km is not None
+    pool_end_to_id = {int(t): idx for idx, t in enumerate(km.pool_end_tok.tolist())}
+    doc_pool_starts, pool_acc = [], 0
+    for tokens in leaves:
+        doc_pool_starts.append(pool_acc)
+        pool_acc += (len(tokens) - 1 + index_kpool - 1) // index_kpool
+    for b, indices in enumerate(sample_indices):
+        n = indices.numel()
+        for m in range(n // index_kpool):
+            anchor = int(indices[index_kpool * m + index_kpool - 1].item())
+            torch.testing.assert_close(pk_tree[pool_end_to_id[anchor]], pk_lin[doc_pool_starts[b] + m], atol=1e-6, rtol=1e-6)
+    mapping, offsets = _linear_to_tree_mapping(sample_indices)
+    for b, indices in enumerate(sample_indices):
+        for t in range(indices.numel()):
+            tree_pos, lin_pos = int(indices[t].item()), offsets[b] + t
+            lin_row = out_lin[lin_pos, 0].to(torch.long)
+            mapped = torch.where(lin_row >= 0, mapping[lin_row.clamp(min=0)], torch.full_like(lin_row, -1))
+            assert torch.equal(out_tree[tree_pos, 0].to(torch.long), mapped)
+    for p in range(tree.num_real_tokens, total_tree):
+        row = out_tree[p, 0]
+        assert (row[:index_topk] == -1).all()
+        assert row[index_topk : index_topk + index_kpool - 1].tolist() == [p, -1, -1]
+    assert out_tree.ge(0).any(dim=-1).all()
+    return meta, tree
+
+
+class TestKPoolTree:
+    @pytest.mark.parametrize("prefix_mod", [0, 1, 2, 3])
+    def test_tree_prefix_len_mod4_matches_linear(self, prefix_mod):
+        meta, tree = _check_kpool_tree_matches_linear(prefix_len=5 + prefix_mod, seed=prefix_mod)
+        km = meta.kpool_meta
+        assert km is not None and km.tail_tokens.shape == (meta.num_tokens, 3)
+        parent = _parent_map_from_tree(tree)
+        for node in range(meta.num_real_tokens):
+            depth = int(tree.position_ids[0, node].item())
+            tail_count = (depth + 1) % 4
+            row = km.tail_tokens[node].tolist()
+            if tail_count == 0:
+                assert row == [-1, -1, -1]
+            else:
+                expected = [node]
+                cur = node
+                for _ in range(tail_count - 1):
+                    cur = parent[cur]
+                    expected.append(cur)
+                expected.reverse()
+                expected += [-1] * (3 - tail_count)
+                assert row == expected
+
+    def test_tree_kpool_balance_sp_guard(self):
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=2, seed=4)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        total = tree.input_ids.shape[1]
+        args = (
+            torch.randn(1, total, 2, 8),
+            torch.randn(1, total, 8),
+            torch.randn(1, total, 8),
+            torch.randn(1, total, 2),
+            torch.randn(4, 8),
+            ctx,
+        )
+        kwargs = dict(index_head_dim=8, index_topk=16, index_kpool=4, alignment=64)
+        with pytest.raises(NotImplementedError, match="balance_sp"):
+            torch_kpool_topk_indices(*args, balance_sp=True, **kwargs)
+        with pytest.raises(NotImplementedError, match="balance_sp"):
+            kpool_topk_indices(*args, balance_sp=True, **kwargs)
+
+    def test_tree_kpool_rejects_custom_build_pools(self):
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=2, seed=4)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        total = tree.input_ids.shape[1]
+        args = (
+            torch.randn(1, total, 2, 8),
+            torch.randn(1, total, 8),
+            torch.randn(1, total, 8),
+            torch.randn(1, total, 2),
+            torch.randn(4, 8),
+            ctx,
+        )
+
+        def custom_build_pools(*_args: object, **_kwargs: object):
+            raise AssertionError("custom build_pools_fn must not run for tree_meta")
+
+        with pytest.raises(NotImplementedError, match="native build_pools"):
+            kpool_topk_indices(
+                *args,
+                index_head_dim=8,
+                index_topk=16,
+                index_kpool=4,
+                alignment=64,
+                build_pools_fn=custom_build_pools,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 5. SequenceContext tree metadata cat / split / to / mask
+# ---------------------------------------------------------------------------
+
+
+class TestSequenceContextTreeMeta:
+    def test_cpu_to_keeps_block_mask_none_and_copy_preserves_fields(self):
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=3, seed=21)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        assert ctx.block_mask is None
+        moved = ctx.to("cpu")
+        assert moved.block_mask is None
+        assert moved.tree_meta is not None
+        copied = moved.copy()
+        assert copied.tree_meta is moved.tree_meta
+        assert copied.block_mask is None
+        assert "tree_meta" in moved.data and "block_mask" in moved.data and "tree_attn_area" in moved.data
+        assert "subtree_end" not in moved.data
+
+    def test_cat_merges_metadata_and_keeps_block_mask_none_on_cpu(self):
+        leaves_a, labels_a = _make_grpo_leaves(prompt_len=7, k=3, resp_lens=[2, 4, 5], seed=31)
+        leaves_b, labels_b = _make_agent_leaves(seed=32)
+        tree_a = _make_tree(leaves_a, labels_a, pack_max_length=128)
+        tree_b = _make_tree(leaves_b, labels_b, pack_max_length=256)
+        ctx_a = _make_level_ctx(tree_a)
+        ctx_b = _make_level_ctx(tree_b)
+        ctx_a.block_mask = build_tree_block_mask_from_meta(tree_a.tree_meta)
+        merged = SequenceContext.cat([ctx_a, ctx_b])
+        meta_a, meta_b, meta = tree_a.tree_meta, tree_b.tree_meta, merged.tree_meta
+        len_a = tree_a.input_ids.shape[1]
+        total = len_a + tree_b.input_ids.shape[1]
+        assert meta.num_tokens == total
+        assert meta.num_segments == meta_a.num_segments + meta_b.num_segments
+        assert meta.num_padding == meta_a.num_padding + meta_b.num_padding
+        assert meta.num_real_tokens == meta_a.num_real_tokens + meta_b.num_real_tokens
+        assert merged.block_mask is None
+        allow_expected = torch.zeros(total, total, dtype=torch.bool)
+        allow_expected[:len_a, :len_a] = _oracle_allow(tree_a)
+        allow_expected[len_a:, len_a:] = _oracle_allow(tree_b)
+        assert torch.equal(_dense_allow_from_meta(meta), allow_expected)
+        expected_pos = torch.cat([meta_a.conv_patch_pos, meta_b.conv_patch_pos + len_a])
+        assert torch.equal(meta.conv_patch_pos, expected_pos)
+        expected_win_b = torch.where(meta_b.conv_patch_win >= 0, meta_b.conv_patch_win + len_a, meta_b.conv_patch_win)
+        assert torch.equal(meta.conv_patch_win, torch.cat([meta_a.conv_patch_win, expected_win_b]))
+        km_a, km_b, km = meta_a.kpool_meta, meta_b.kpool_meta, meta.kpool_meta
+        p_a = km_a.pool_index.shape[0]
+        assert torch.equal(km.pool_index[p_a:], km_b.pool_index + len_a)
+        assert torch.equal(km.pool_tin[p_a:], km_b.pool_tin + meta_a.num_segments)
+        assert km.seg_tok_start[meta_a.num_segments :] == tuple(s + len_a for s in km_b.seg_tok_start)
+        direct = TreeAttentionMeta.cat([meta_a, meta_b])
+        assert torch.equal(direct.tok_tin, meta.tok_tin)
+        assert torch.equal(direct.conv_patch_win, meta.conv_patch_win)
+
+    def test_mask_handles_middle_padding_from_cat(self):
+        leaves_a = [[1, 2, 3, 10, 11], [1, 2, 3, 12, 13]]
+        labels_a = [[IGNORE_IDX] * 3 + [10, 11], [IGNORE_IDX] * 3 + [12, 13]]
+        leaves_b = [[20, 21, 22, 30, 31, 32]]
+        labels_b = [[IGNORE_IDX] * 3 + [30, 31, 32]]
+        tree_a = _make_tree(leaves_a, labels_a, pack_max_length=128)
+        tree_b = _make_tree(leaves_b, labels_b, pack_max_length=128)
+        ctx_a, ctx_b = _make_level_ctx(tree_a), _make_level_ctx(tree_b)
+        assert ctx_a.num_padding > 0 and ctx_b.num_padding > 0
+        merged = SequenceContext.cat([ctx_a, ctx_b])
+        mask = merged.mask
+        assert mask.shape == (1, 256)
+        expected = torch.zeros(1, 256, dtype=torch.bool)
+        expected[0, : tree_a.num_real_tokens] = True
+        expected[0, 128 : 128 + tree_b.num_real_tokens] = True
+        assert torch.equal(mask, expected)
+        assert int(mask.sum()) == tree_a.num_real_tokens + tree_b.num_real_tokens
+        # Legacy linear suffix check is intentionally disabled for tree contexts.
+        assert not bool(mask[0, 128 - 1]) and not bool(mask[0, 255])
+
+    @pytest.mark.parametrize("sp_size", [2, 3])
+    def test_split_preserves_global_meta_and_pads_tail(self, monkeypatch, sp_size):
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=3, seed=41)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        meta = tree.tree_meta
+        padded_len = ((128 + sp_size - 1) // sp_size) * sp_size
+        new_padding = padded_len - 128
+        collected = []
+        for rank in range(sp_size):
+            monkeypatch.setattr("xtuner.v1.data_proto.utils.dist.get_rank", lambda group, r=rank: r)
+            mesh = Mock()
+            mesh.size.return_value = sp_size
+            mesh.get_local_rank.return_value = rank
+            ctx = _make_level_ctx(tree).to("cpu")
+            global_bm = ctx.block_mask
+            assert global_bm is None
+            shard = ctx.split(mesh)
+            assert shard.tree_meta is not None
+            assert shard.tree_meta.num_tokens == padded_len
+            assert shard.tree_meta.num_padding == meta.num_padding + new_padding
+            assert shard.block_mask is None
+            shard_mask = shard.mask
+            local_len = padded_len // sp_size
+            expected_mask = (shard.tree_meta.tok_tin < shard.tree_meta.num_segments).unsqueeze(0)[
+                :, rank * local_len : (rank + 1) * local_len
+            ]
+            assert torch.equal(shard_mask, expected_mask)
+            cu = shard.tree_meta.all_seg_cu_seqlens.tolist()
+            assert cu[0] == 0 and cu[-1] == padded_len
+            allow = _dense_allow_from_meta(shard.tree_meta)
+            expected_allow = torch.zeros(padded_len, padded_len, dtype=torch.bool)
+            expected_allow[:128, :128] = _oracle_allow(tree)
+            for p in range(128, padded_len):
+                expected_allow[p, p] = True
+            assert torch.equal(allow, expected_allow)
+            collected.append(shard.input_ids)
+        assert torch.equal(torch.cat(collected, dim=1)[:, :128], tree.input_ids)
+
+    def test_cat_rejects_mixed_tree_and_linear(self):
+        leaves, labels = _make_grpo_leaves(prompt_len=5, k=2, seed=51)
+        tree_ctx = _make_level_ctx(_make_tree(leaves, labels, pack_max_length=128))
+        linear_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3]]),), device="cpu")
+        with pytest.raises(ValueError, match="tree-packed and non-tree"):
+            SequenceContext.cat([tree_ctx, linear_ctx])
+
+
+# ---------------------------------------------------------------------------
+# 6. Level dispatch + GDN/KDA/MHA guards
+# ---------------------------------------------------------------------------
+
+
+def _fake_recurrence_chunk_fn(
+    q, k, v, g, beta, initial_state=None, output_final_state=False, cu_seqlens=None, cu_seqlens_cpu=None, **kwargs
+):
+    assert kwargs.get("flag") is True
+    qf, kf, vf, gf, bf = q.float(), k.float(), v.float(), g.float(), beta.float()
+    heads, key_dim = qf.shape[2], qf.shape[-1]
+    value_dim = vf.shape[-1]
+    cu = cu_seqlens.tolist()
+    seg_outs, final_states = [], []
+    for seg in range(len(cu) - 1):
+        lo, hi = cu[seg], cu[seg + 1]
+        state = (
+            initial_state[seg].float()
+            if initial_state is not None
+            else torch.zeros(heads, key_dim, value_dim, dtype=torch.float32, device=qf.device)
+        )
+        outs = []
+        for pos in range(lo, hi):
+            state = state * torch.exp(gf[0, pos]).view(heads, 1, 1)
+            state = state + kf[0, pos].unsqueeze(-1) * vf[0, pos].unsqueeze(-2)
+            outs.append(torch.einsum("hk,hkv->hv", qf[0, pos], state) * bf[0, pos].unsqueeze(-1))
+        seg_outs.append(torch.stack(outs, dim=0))
+        final_states.append(state)
+    out = torch.cat(seg_outs, dim=0).unsqueeze(0)
+    final_state = torch.stack(final_states, dim=0) if output_final_state else None
+    return out.to(q.dtype), final_state
+
+
+class TestTreeChunkLinearAttn:
+    def test_level_dispatch_matches_linear_with_grads(self):
+        leaves, labels = _make_grpo_leaves(prompt_len=8, k=4, resp_lens=[2, 1, 4, 3], seed=61)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        meta = tree.tree_meta
+        torch.manual_seed(6)
+        total, heads, dim = tree.input_ids.shape[1], 2, 4
+        q_base = torch.randn(1, total, heads, dim) * 0.1
+        k_base = torch.randn(1, total, heads, dim) * 0.1
+        v_base = torch.randn(1, total, heads, dim) * 0.1
+        g_base, beta_base = -torch.rand(1, total, heads), torch.rand(1, total, heads)
+        q, k, v, g, beta = [x.clone().requires_grad_() for x in (q_base, k_base, v_base, g_base, beta_base)]
+        out_tree = tree_chunk_linear_attn(q, k, v, g=g, beta=beta, meta=meta, chunk_fn=_fake_recurrence_chunk_fn, flag=True)
+        assert (out_tree[:, tree.num_real_tokens :] == 0).all()
+        grad_out = torch.randn_like(out_tree)
+        tree_grad = torch.zeros_like(out_tree)
+        for indices in tree.sample_token_indices:
+            tree_grad[:, indices] += grad_out[:, indices]
+        (out_tree * tree_grad).sum().backward()
+        q_l, k_l, v_l, g_l, beta_l = [x.clone().requires_grad_() for x in (q_base, k_base, v_base, g_base, beta_base)]
+        loss_lin = torch.zeros(())
+        for indices in tree.sample_token_indices:
+            seg_out, _ = _fake_recurrence_chunk_fn(
+                q_l[:, indices],
+                k_l[:, indices],
+                v_l[:, indices],
+                g_l[:, indices],
+                beta_l[:, indices],
+                cu_seqlens=torch.tensor([0, indices.numel()], dtype=torch.int32),
+                flag=True,
+            )
+            loss_lin = loss_lin + (seg_out * grad_out[:, indices]).sum()
+        loss_lin.backward()
+        for grad, ref in [(q.grad, q_l.grad), (k.grad, k_l.grad), (v.grad, v_l.grad), (g.grad, g_l.grad), (beta.grad, beta_l.grad)]:
+            assert (grad - ref).abs().max().item() < 1e-5
+
+    def test_rejects_fla_use_tma(self, monkeypatch):
+        leaves, labels = _make_grpo_leaves(prompt_len=4, k=2, seed=62)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        meta = tree.tree_meta
+        monkeypatch.setenv("FLA_USE_TMA", "1")
+        q = torch.zeros(1, tree.input_ids.shape[1], 1, 2)
+        with pytest.raises(RuntimeError, match="FLA_USE_TMA"):
+            tree_chunk_linear_attn(q, q, q, g=q.squeeze(-1), beta=q.squeeze(-1), meta=meta, chunk_fn=_fake_recurrence_chunk_fn, flag=True)
+
+
+class TestTreeGuards:
+    def test_gdn_block_mask_only_requires_tree_meta(self):
+        layer = GatedDeltaNet(
+            hidden_size=32,
+            num_value_heads=2,
+            num_key_heads=2,
+            key_head_dim=8,
+            value_head_dim=8,
+            conv_kernel_dim=4,
+            hidden_act="silu",
+            rms_norm_eps=1e-6,
+        )
+        ctx = SequenceContext.from_input_ids((torch.zeros(1, 4, dtype=torch.long),), device="cpu")
+        ctx.block_mask = object()
+        with pytest.raises(ValueError, match="tree_meta") as exc_info:
+            layer(torch.zeros(1, 4, 32), ctx)
+        assert isinstance(exc_info.value, NotImplementedError)
+        assert "GatedDeltaNet" in str(exc_info.value)
+
+    def test_plain_mla_forward_rejects_tree_meta(self):
+        from xtuner.v1.module.attention.mla import MultiLatentAttention
+
+        leaves, labels = _make_grpo_leaves(prompt_len=4, k=2, seed=70)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        mla = object.__new__(MultiLatentAttention)
+        with pytest.raises(NotImplementedError, match="MultiLatentAttention"):
+            MultiLatentAttention.forward(
+                mla,
+                torch.zeros(1, 4, 4),
+                (torch.zeros(1, 4, 4), torch.zeros(1, 4, 4)),
+                ctx,
+            )
+        with pytest.raises(NotImplementedError, match="MultiLatentAttention"):
+            MultiLatentAttention.forward_training(
+                mla,
+                torch.zeros(1, 4, 4),
+                (torch.zeros(1, 4, 4), torch.zeros(1, 4, 4)),
+                ctx,
+            )
+
+    def test_kda_fla_sp_rejects_tree_meta(self):
+        layer = KimiDeltaAttention(
+            hidden_size=16,
+            num_heads=2,
+            head_dim=8,
+            conv_kernel_size=4,
+            gate_lower_bound=-5.0,
+            rms_norm_eps=1e-5,
+            sp_impl="fla",
+        )
+        leaves, labels = _make_grpo_leaves(prompt_len=4, k=2, seed=71)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        mesh = Mock()
+        mesh.size.return_value = 2
+        ctx.sequence_parallel_mesh = mesh
+        with pytest.raises(NotImplementedError, match="ulysses"):
+            layer(torch.zeros(1, 8, 16), ctx)
+
+    def test_mha_guard_materializes_missing_block_mask(self):
+        model = _tiny_dense_model(seed=11)
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=3, resp_lens=[2, 3, 4], seed=0)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        ctx = _make_level_ctx(tree)
+        assert ctx.block_mask is None
+        loss_ctx = LogProbContext.build_batches(
+            [LogProbConfig(mode="eager").build({"shifted_labels": tree.shifted_labels}, device="cpu")]
+        )[0]
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        out = model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+        assert ctx.block_mask is not None
+        assert ctx.block_mask.seq_lengths == (128, 128)
+        assert torch.isfinite(out["loss"]).all()
+
+    def test_liger_rejects_precomputed_loss_weight(self):
+        shifted = torch.tensor([[1, 2, -100]], dtype=torch.long)
+        weight = torch.tensor([[1.0, 1.0, 0.0]], dtype=torch.float32)
+        with pytest.raises(ValueError, match="liger"):
+            CELossConfig(mode="liger").build({"shifted_labels": shifted, "loss_weight": weight}, device="cpu")
+        ctx = CELossConfig(mode="eager").build({"shifted_labels": shifted, "loss_weight": weight}, device="cpu")
+        assert ctx is not None and torch.equal(ctx.loss_kwargs.loss_weight, weight)
+
+    def test_legacy_dfs_api_removed(self):
+        with pytest.raises(TypeError):
+            pack_samples_to_tree([[1, 2, 3]], [[-100, 2, 3]], 16, layout="dfs")  # type: ignore[call-arg]
+        import xtuner.v1.ops.tree_packing as tree_packing
+
+        assert not hasattr(tree_packing, "build_tree_block_mask_fast")
+        assert not hasattr(tree_packing, "eager_tree_attention")
+        assert not hasattr(SequenceContext, "subtree_end")
+
+
+# ---------------------------------------------------------------------------
+# 7. 2-D LPT balancer + attention backend guards
+# ---------------------------------------------------------------------------
+
+
+class TestAttentionBackendGuards:
+    def _bm(self):
+        tree = pack_samples_to_tree([[1, 2, 3, 10, 11]], [[IGNORE_IDX] * 3 + [10, 11]], 128)
+        return tree, build_tree_block_mask_from_meta(tree.tree_meta)
+
+    def test_precomputed_block_mask_returns_and_guards(self):
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        tree, bm = self._bm()
+        q = torch.randn(1, 2, 128, 16)
+        k = torch.randn(1, 2, 128, 16)
+        v = torch.randn(1, 2, 128, 16)
+        out = flex_attention(q, k, v, cu_seqlens_q=None, block_mask=bm)
+        assert out["softmax_lse"] is None
+        torch.testing.assert_close(
+            out["raw_output"], eager_tree_attention_from_meta(q, k, v, tree.tree_meta), atol=1e-6, rtol=1e-5
+        )
+        out_lse = flex_attention(q, k, v, cu_seqlens_q=None, block_mask=bm, return_lse=True)
+        assert out_lse["softmax_lse"] is not None and out_lse["softmax_lse"].shape == (1, 2, 128)
+        with pytest.raises(NotImplementedError):
+            flex_attention(q, k, v, cu_seqlens_q=None, block_mask=bm, window_size=(4, 4))
+        with pytest.raises(NotImplementedError):
+            eager_attention(q, k, v, cu_seqlens_q=None, softmax_scale=0.25, block_mask=bm)
+        with pytest.raises(NotImplementedError):
+            flash_attention(q, k, v, block_mask=bm)
+
+    def test_tree_block_mask_does_not_set_rows_guaranteed_safe(self, monkeypatch):
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        tree, bm = self._bm()
+        q = torch.randn(1, 2, 128, 16)
+        k = torch.randn(1, 2, 128, 16)
+        v = torch.randn(1, 2, 128, 16)
+        captured: dict[str, object] = {}
+
+        def fake_compile_friendly(q_, k_, v_, block_mask, score_mod=None, enable_gqa=False, scale=None, return_lse=False, kernel_options=None):
+            captured["kernel_options"] = kernel_options
+            return torch_flex_attention(
+                q_, k_, v_, block_mask=block_mask, score_mod=score_mod, scale=scale,
+                enable_gqa=enable_gqa, return_lse=return_lse, kernel_options=kernel_options,
+            )
+
+        monkeypatch.setattr(attn_imp, "compile_friendly_flex_attention", fake_compile_friendly)
+        out = flex_attention(q, k, v, cu_seqlens_q=None, block_mask=bm)
+        assert captured["kernel_options"] is None
+        torch.testing.assert_close(
+            out["raw_output"], eager_tree_attention_from_meta(q, k, v, tree.tree_meta), atol=1e-6, rtol=1e-5
+        )
+
+    def test_mha_flash_attention_dispatches_linear_fa3_tree_flex(self, monkeypatch):
+        import xtuner.v1.module.attention.mha as mha_module
+
+        calls: list[tuple[str, bool]] = []
+
+        def fake_get_attn_impl_fn(impl):
+            def fake_attn(q, k, v, **kwargs):
+                calls.append((impl, kwargs.get("block_mask") is not None))
+                return {"raw_output": q.transpose(1, 2).contiguous(), "softmax_lse": None}
+
+            return fake_attn
+
+        monkeypatch.setattr(mha_module, "get_attn_impl_fn", fake_get_attn_impl_fn)
+        torch.manual_seed(0)
+        cfg = Qwen3DenseConfig(
+            vocab_size=64,
+            max_position_embeddings=512,
+            eos_token_id=2,
+            bos_token_id=1,
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            rms_norm_eps=1e-6,
+            hidden_act="silu",
+            tie_word_embeddings=False,
+            rope_parameters_cfg=RopeParametersConfig(rope_theta=10000.0),
+            attention=MHAConfig(
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                qk_norm=True,
+                attn_impl="flash_attention",
+            ),
+            compile_cfg=False,
+        )
+        model = cfg.build()
+        model.init_weights()
+        attn = next(iter(model.layers.values())).self_attn
+        assert attn.attn_impl == "flash_attention"
+        assert attn._tree_attn_impl_func is not None
+
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=2, resp_lens=[2, 3], seed=0)
+        ctx_lin, shifted_lin, _, _, _ = _linear_pack(leaves, labels)
+        ctx_lin.block_mask = None
+        tree = _make_tree(leaves, labels, 64, advantages_list=[0.5, -0.5])
+        ctx_tree = _make_level_ctx(tree)
+        assert ctx_tree.tree_meta is not None and ctx_tree.block_mask is None
+
+        def run_forward(ctx, shifted):
+            loss_ctx = LogProbConfig(mode="eager").build({"shifted_labels": shifted}, device="cpu")
+            loss_ctx = LogProbContext.build_batches([loss_ctx])[0]
+            with torch.no_grad():
+                model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+
+        calls.clear()
+        run_forward(ctx_lin, shifted_lin)
+        assert calls
+        assert all(impl == "flash_attention" and not has_mask for impl, has_mask in calls)
+        calls.clear()
+        run_forward(ctx_tree, tree.shifted_labels)
+        assert ctx_tree.block_mask is not None
+        assert calls
+        assert all(impl == "flex_attention" and has_mask for impl, has_mask in calls)
+
+    def test_flex_tree_runs_inside_fullgraph_compile(self):
+        torch._dynamo.reset()
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+        tree, bm = self._bm()
+        q = torch.randn(1, 2, 128, 16)
+        k = torch.randn(1, 2, 128, 16)
+        v = torch.randn(1, 2, 128, 16)
+
+        def fn(q_, k_, v_):
+            return flex_attention(q_, k_, v_, cu_seqlens_q=None, block_mask=bm)["raw_output"]
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False, backend="eager")
+        torch.testing.assert_close(
+            compiled(q, k, v), eager_tree_attention_from_meta(q, k, v, tree.tree_meta), atol=1e-6, rtol=1e-5
+        )

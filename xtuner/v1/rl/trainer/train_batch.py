@@ -14,7 +14,7 @@ import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, count_mm_patches
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -24,7 +24,9 @@ from .compact_teacher_targets import CompactTeacherTargets
 from .pack import RankPlan, TokenBatchProto
 from .routed_experts import (
     _build_routed_experts_shard,
+    _resolve_tree_pack_routed_experts,
     _RoutedExpertsPadding,
+    _TreeRoutedExperts,
 )
 from .routed_experts import (
     _rollout_routed_experts_storage_dtype as _rollout_routed_experts_storage_dtype,
@@ -188,9 +190,12 @@ class TrainBatch:
         loss_config = None if distillation_config is None else distillation_config.loss_config
         self._teacher_ignore_idx = -100 if loss_config is None else loss_config.ignore_idx
         self._teacher_top_k = None if loss_config is None else loss_config.top_k
+        self.tree_packing = bool(attrs.get("tree_packing", False))
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
+        if self.tree_packing:
+            self._validate_tree_packing_batch(states)
 
         if "trial_supervised_tokens" in attrs:
             totals = attrs["trial_supervised_tokens"]
@@ -217,6 +222,7 @@ class TrainBatch:
         *,
         requested_keys: set[str] | None = None,
         pad_to: int | None = None,
+        need_routed_experts: bool = False,
     ) -> FullPack:
         """Concatenate one pack's CPU samples and tail-pad it to capacity.
 
@@ -228,8 +234,10 @@ class TrainBatch:
                 present with ``None`` so every rank keeps the same dict shape, while
                 unrequested Teacher target keys are omitted and never expanded.
             pad_to (int | None): Optional packed length target within
-                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
+                ``[sum(lengths), pack_max_length]`` (or ``[num_real_tokens, pack_max_length]``
+                on a prefix-tree pack). Defaults to ``self.pack_max_length``.
                 For an empty pack, ``pad_to=0`` is clamped to ``1``.
+            need_routed_experts (bool): Whether the consumer requests MoE rollout routes.
 
         Returns:
             FullPack: The packed CPU sequence context and loss fields.
@@ -237,6 +245,18 @@ class TrainBatch:
         samples = [self._samples[index] for index in indices]
         lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
         total_tokens = sum(lengths)
+        if self.tree_packing and len(samples) >= 2:
+            target_length = self._validate_pad_to(total_tokens=0, pad_to=pad_to, is_empty=False)
+            tree_pack = self._materialize_tree_pack(
+                indices,
+                samples,
+                lengths,
+                target_length,
+                requested_keys=requested_keys,
+                need_routed_experts=need_routed_experts,
+            )
+            if tree_pack is not None:
+                return tree_pack
         if total_tokens > self.pack_max_length:
             raise ValueError(f"Pack tokens {total_tokens} exceed pack_max_length {self.pack_max_length}")
         target_length = self._validate_pad_to(total_tokens=total_tokens, pad_to=pad_to, is_empty=not samples)
@@ -465,6 +485,8 @@ class TrainBatch:
         Returns:
             list[tuple[int, torch.Tensor]]: ``(sample_index, row)`` pairs.
         """
+        if pack.seq_ctx.tree_meta is not None:
+            raise NotImplementedError("TrainBatch.unpack_rows does not support tree-packed packs")
         lengths = pack.lengths
         rows = full_rows[:, : sum(lengths)].detach().cpu()
         output: list[tuple[int, torch.Tensor]] = []
@@ -659,7 +681,12 @@ class TrainBatch:
                     raise ValueError(f"Sample {index} is missing Teacher targets {missing} before this stage")
         # ``loss_keys=()`` means "only shifted_labels"; ``None`` requests the full set.
         allowed_keys = None if spec.loss_keys is None else {"shifted_labels", *spec.loss_keys}
-        full_pack = self._materialize_cpu(indices, requested_keys=allowed_keys, pad_to=pad_to)
+        full_pack = self._materialize_cpu(
+            indices,
+            requested_keys=allowed_keys,
+            pad_to=pad_to,
+            need_routed_experts=spec.need_routed_experts,
+        )
         seq_ctx = full_pack.seq_ctx
         # 先暂存 raw refs 并置空：全长路由表不参与 to(device)/split(sp_mesh),
         # 避免 SequenceContext 出现「input_ids 未切、routed_experts 已切」的半切分态。
@@ -859,7 +886,169 @@ class TrainBatch:
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
             else None,
+            last_token_id=int(input_ids[-1]),
         )
+
+    def _validate_tree_packing_batch(self, states: list[RolloutState]) -> None:
+        if self.attrs.get("use_3d_position_ids", False):
+            raise NotImplementedError(
+                "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
+            )
+        loss_keys = self._loss_keys()
+        if "returns" in loss_keys or "old_values" in loss_keys:
+            raise NotImplementedError("pack_strategy='tree' does not support critic targets (returns/old_values)")
+        if self.teacher_loss_keys or self.distillation_config is not None:
+            raise NotImplementedError("pack_strategy='tree' does not support distillation teacher loss fields")
+        for state in states:
+            if state.mm_info and (
+                state.mm_info.get("pixel_values") is not None
+                or state.mm_info.get("pixel_values_videos") is not None
+                or count_mm_patches(state.mm_info) > 0
+            ):
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
+                )
+        for sample in self._samples:
+            if sample.seq_ctx.pixel_values is not None or sample.seq_ctx.pixel_values_videos is not None:
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support multimodal samples (pixel_values/pixel_values_videos)"
+                )
+            if sample.seq_ctx.position_ids is not None and sample.seq_ctx.position_ids.ndim > 2:
+                raise NotImplementedError(
+                    "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
+                )
+            if sample.teacher_targets is not None or sample.teacher_index is not None or sample.tool_protocol is not None:
+                raise NotImplementedError("pack_strategy='tree' does not support distillation teacher loss fields")
+
+    def _materialize_tree_pack(
+        self,
+        indices: tuple[int, ...],
+        samples: list[TrainSample],
+        lengths: tuple[int, ...],
+        target_length: int,
+        *,
+        requested_keys: set[str] | None,
+        need_routed_experts: bool,
+    ) -> FullPack | None:
+        from xtuner.v1.ops.tree_packing import pack_samples_to_tree
+
+        def _wanted(key: str) -> bool:
+            return requested_keys is None or key in requested_keys
+
+        if self.teacher_loss_keys:
+            raise NotImplementedError("pack_strategy='tree' does not support distillation teacher loss fields")
+        if any(sample.returns is not None or sample.values is not None for sample in samples):
+            raise NotImplementedError("pack_strategy='tree' does not support critic targets (returns/old_values)")
+
+        loss_keys = self._loss_keys()
+        batch_has_logprobs = "rollout_logprobs" in loss_keys
+        adv_present = [sample.advantages is not None for sample in samples]
+        if any(adv_present) and not all(adv_present):
+            raise ValueError("advantages must be all-present or all-absent within a pack")
+        lp_present = [sample.rollout_logprobs is not None for sample in samples]
+        if batch_has_logprobs and not all(lp_present):
+            raise ValueError("Required pack field rollout_logprobs must be present on every sample")
+        if any(lp_present) and not all(lp_present):
+            raise ValueError("rollout_logprobs must be all-present or all-absent within a pack")
+
+        full_tokens: list[torch.Tensor] = []
+        for sample in samples:
+            assert sample.seq_ctx.input_ids is not None and sample.last_token_id is not None
+            full_tokens.append(
+                torch.cat(
+                    [sample.seq_ctx.input_ids.reshape(-1), torch.tensor([sample.last_token_id], dtype=torch.int64)],
+                    dim=0,
+                )
+            )
+        full_labels = [
+            torch.cat([torch.full((1,), -100, dtype=torch.int64), sample.shifted_labels.reshape(-1).cpu()], dim=0)
+            for sample in samples
+        ]
+
+        r3_flags = [sample.seq_ctx.rollout_routed_experts is not None for sample in samples]
+        if any(r3_flags) and not all(r3_flags):
+            raise ValueError("routed_experts must be all-present or all-absent within a pack")
+        routed_experts_list: list[torch.Tensor] | None = None
+        storage_dtype: torch.dtype | None = None
+        if need_routed_experts and all(r3_flags):
+            resolved = _resolve_tree_pack_routed_experts(
+                [sample.seq_ctx.rollout_routed_experts for sample in samples],
+                lengths=lengths,
+                model_cfg=self.model_cfg,
+            )
+            if resolved is not None:
+                routed_experts_list, storage_dtype = resolved
+
+        # Always keep RL fork-on-dual-supervision semantics even when a stage requests
+        # loss_keys=() (no advantages), so the packed sequence layout matches RLDataPacker.
+        tree_advantages = [sample.advantages for sample in samples] if all(adv_present) else [0.0] * len(samples)
+        out = pack_samples_to_tree(
+            full_tokens,
+            full_labels,
+            target_length,
+            advantages_list=tree_advantages,
+            rollout_logprobs_list=([sample.rollout_logprobs for sample in samples] if all(lp_present) else None),
+            routed_experts_list=routed_experts_list,
+            loss_reduction="token",
+        )
+        total_tokens = sum(lengths)
+        if total_tokens <= target_length and (out.suggest_fallback or out.num_real_tokens == total_tokens):
+            return None
+        if out.num_real_tokens > target_length:
+            raise ValueError(f"Tree pack tokens ({out.num_real_tokens}) exceed pack_max_length ({target_length})")
+
+        meta = out.tree_meta
+        cu = cast(torch.IntTensor, meta.all_seg_cu_seqlens.clone())
+        seg_lens = cu[1:] - cu[:-1]
+        max_seg_len = int(seg_lens.max().item()) if seg_lens.numel() > 0 else 1
+        seq_ctx = SequenceContext(
+            input_ids=cast(torch.LongTensor, out.input_ids),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=max_seg_len,
+            max_length_k=max_seg_len,
+            num_padding=out.num_padding,
+            device="cpu",
+            position_ids=cast(torch.LongTensor, out.position_ids),
+            block_mask=None,
+            tree_attn_area=out.visible_kv_area,
+            tree_meta=meta,
+        )
+        if routed_experts_list is not None:
+            assert out.routed_experts is not None and storage_dtype is not None
+            real_routes = out.routed_experts[: out.num_real_tokens].to(storage_dtype).contiguous()
+            seq_ctx.rollout_routed_experts = _TreeRoutedExperts(  # type: ignore[assignment]
+                real_routes=real_routes,
+                total_len=target_length,
+            )
+
+        fields: dict[str, torch.Tensor | None] = {
+            "shifted_labels": out.shifted_labels,
+            "advantages": (out.advantages if all(adv_present) else None) if _wanted("advantages") else None,
+            "rollout_logprobs": (out.rollout_logprobs if batch_has_logprobs else None)
+            if _wanted("rollout_logprobs")
+            else None,
+            "returns": None,
+            "old_values": None,
+        }
+        if "trial_supervised_tokens" in self.attrs and _wanted("trial_grad_tokens"):
+            totals = self.attrs["trial_supervised_tokens"]
+            per_sample = [totals[self.plan.global_indices[index]] for index in indices]
+            src_sample, _ = out.tree_node_source
+            counts = torch.zeros((1, target_length), dtype=torch.int32)
+            valid = src_sample >= 0
+            if bool(valid.any().item()):
+                sample_counts = torch.tensor(per_sample, dtype=torch.int32)
+                counts[0, valid] = sample_counts[src_sample[valid]]
+            counts.masked_fill_(out.shifted_labels.eq(-100), 0)
+            fields["trial_grad_tokens"] = counts
+        seq_len = seq_ctx.input_ids.shape[1] if seq_ctx.input_ids is not None else target_length
+        for key, value in fields.items():
+            if value is None:
+                continue
+            if value.shape[1] != seq_len:
+                raise ValueError(f"{key}: {value.shape[1]} vs {seq_len}")
+        return FullPack(indices=indices, lengths=lengths, seq_ctx=seq_ctx, loss_fields=fields)
 
     def _teacher_fields(self, sample: TrainSample, keys: Collection[str]) -> dict[str, torch.Tensor]:
         """Resolve one sample's dense Teacher fields on demand.

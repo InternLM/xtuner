@@ -25,6 +25,7 @@ class TrainSample:
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None
     advantages: torch.Tensor | None = None
+    last_token_id: int | None = None
 
 
 def get_train_seq_ctx(

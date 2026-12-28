@@ -31,6 +31,7 @@ from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.ops.kda import get_causal_conv1d_fn, get_chunk_kda_fn, get_fused_kda_gate_fn
+from xtuner.v1.ops.tree_linear_attn import apply_tree_conv1d_boundary_patch, tree_chunk_linear_attn
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
 
@@ -375,30 +376,50 @@ class KimiDeltaAttention(nn.Module):
         batch_size, seq_len, _ = hidden_states.shape
         assert batch_size == 1, "KDA currently supports packed batch size 1"
 
+        tree_meta = seq_ctx.tree_meta
         cu_seqlens = seq_ctx.cu_seq_lens_q
         cu_seqlens_cpu = seq_ctx.cu_seq_lens_q_cpu
-        q, _ = self.q_conv1d(x=self.q_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-        k, _ = self.k_conv1d(x=self.k_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-        v, _ = self.v_conv1d(x=self.v_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+        if tree_meta is not None:
+            q = self._tree_short_conv(self.q_conv1d, self.q_proj(hidden_states), tree_meta)
+            k = self._tree_short_conv(self.k_conv1d, self.k_proj(hidden_states), tree_meta)
+            v = self._tree_short_conv(self.v_conv1d, self.v_proj(hidden_states), tree_meta)
+        else:
+            q, _ = self.q_conv1d(x=self.q_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+            k, _ = self.k_conv1d(x=self.k_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+            v, _ = self.v_conv1d(x=self.v_proj(hidden_states), cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
         q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
         k = k.view(batch_size, seq_len, self.num_heads, self.head_dim)
         v = v.view(batch_size, seq_len, self.num_heads, self.head_dim)
 
         gate, beta = self._compute_gate_and_beta(hidden_states)
 
-        kernel = self._select_kernel(seq_len, cp_context=None)
-        o, _ = kernel(
-            q=q,
-            k=k,
-            v=v,
-            g=gate,
-            beta=beta,
-            use_qk_l2norm_in_kernel=True,
-            transpose_state_layout=True,
-            safe_gate=(self.gate_lower_bound is not None),
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-        )
+        if tree_meta is not None:
+            o = tree_chunk_linear_attn(
+                q=q,
+                k=k,
+                v=v,
+                g=gate,
+                beta=beta,
+                meta=tree_meta,
+                chunk_fn=chunk_kda,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=True,
+                safe_gate=(self.gate_lower_bound is not None),
+            )
+        else:
+            kernel = self._select_kernel(seq_len, cp_context=None)
+            o, _ = kernel(
+                q=q,
+                k=k,
+                v=v,
+                g=gate,
+                beta=beta,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=True,
+                safe_gate=(self.gate_lower_bound is not None),
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+            )
 
         gate_out = self._gate_output(hidden_states).view(batch_size, seq_len, self.num_heads, self.head_dim)
         raw_output = self.o_norm(o, gate_out).reshape(batch_size, seq_len, -1)
@@ -417,6 +438,8 @@ class KimiDeltaAttention(nn.Module):
         Convolution histories and recurrent states, including their backward gradients, use the existing SP process
         group. Global packed offsets delimit independent documents.
         """
+        if seq_ctx.tree_meta is not None:
+            raise NotImplementedError("Tree-Packing with KDA requires sp_impl='ulysses'")
         from xtuner.v1.ops.kda.sequence_parallel import sequence_causal_conv1d, sequence_chunk_kda
 
         batch_size, seq_len, _ = hidden_states.shape
@@ -472,6 +495,7 @@ class KimiDeltaAttention(nn.Module):
             f"KDA num_heads ({self.num_heads}) must be divisible by sp_size ({sp_size})"
         )
 
+        tree_meta = seq_ctx.tree_meta
         cu_seqlens = seq_ctx.cu_seq_lens_q
         cu_seqlens_cpu = seq_ctx.cu_seq_lens_q_cpu
         projection_size = self.num_heads * self.head_dim
@@ -485,6 +509,7 @@ class KimiDeltaAttention(nn.Module):
             sp_size,
             cu_seqlens,
             cu_seqlens_cpu,
+            tree_meta=tree_meta,
         )
         k = self._sp_short_conv(
             self.k_conv1d,
@@ -495,6 +520,7 @@ class KimiDeltaAttention(nn.Module):
             sp_size,
             cu_seqlens,
             cu_seqlens_cpu,
+            tree_meta=tree_meta,
         )
         v = self._sp_short_conv(
             self.v_conv1d,
@@ -505,6 +531,7 @@ class KimiDeltaAttention(nn.Module):
             sp_size,
             cu_seqlens,
             cu_seqlens_cpu,
+            tree_meta=tree_meta,
         )
 
         # Local seq, full heads -> all_to_all -> full seq, head shard (same as GDN g/beta).
@@ -527,19 +554,33 @@ class KimiDeltaAttention(nn.Module):
         )
         gate = fused_kda_gate(g_raw, a_log, dt_bias=dt_bias, lower_bound=self.gate_lower_bound)
 
-        kernel = self._select_kernel(seq_len * sp_size, cp_context=None)
-        o, _ = kernel(
-            q=q,
-            k=k,
-            v=v,
-            g=gate,
-            beta=beta,
-            use_qk_l2norm_in_kernel=True,
-            transpose_state_layout=True,
-            safe_gate=(self.gate_lower_bound is not None),
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-        )
+        if tree_meta is not None:
+            o = tree_chunk_linear_attn(
+                q=q,
+                k=k,
+                v=v,
+                g=gate,
+                beta=beta,
+                meta=tree_meta,
+                chunk_fn=chunk_kda,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=True,
+                safe_gate=(self.gate_lower_bound is not None),
+            )
+        else:
+            kernel = self._select_kernel(seq_len * sp_size, cp_context=None)
+            o, _ = kernel(
+                q=q,
+                k=k,
+                v=v,
+                g=gate,
+                beta=beta,
+                use_qk_l2norm_in_kernel=True,
+                transpose_state_layout=True,
+                safe_gate=(self.gate_lower_bound is not None),
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+            )
 
         # (B, L, H/sp, D) -> (B, L/sp, H, D)
         o = _all_to_all_out(o, scatter_dim=1, gather_dim=2, mesh=sp_mesh)
@@ -548,6 +589,30 @@ class KimiDeltaAttention(nn.Module):
         raw_output = self.o_norm(o, gate_out).reshape(batch_size, seq_len, -1)
         projected_output = self.o_proj(raw_output)
         return {"raw_output": raw_output, "projected_output": projected_output, "softmax_lse": None}
+
+    def _tree_short_conv(
+        self,
+        conv: KDAShortConvolution,
+        x: torch.Tensor,
+        tree_meta,
+    ) -> torch.Tensor:
+        weight, bias = conv.materialize_weight_bias()
+        y_base, _ = conv(
+            x,
+            cu_seqlens=tree_meta.all_seg_cu_seqlens,
+            cu_seqlens_cpu=tree_meta.all_seg_cu_seqlens_cpu,
+            weight=weight,
+            bias=bias,
+        )
+        return apply_tree_conv1d_boundary_patch(
+            y_base,
+            x,
+            weight,
+            bias,
+            conv.activation,
+            tree_meta,
+            round_weight_dtype=True,
+        )
 
     def _sp_short_conv(
         self,
@@ -559,6 +624,7 @@ class KimiDeltaAttention(nn.Module):
         sp_size: int,
         cu_seqlens: torch.Tensor | None,
         cu_seqlens_cpu: torch.Tensor | None,
+        tree_meta=None,
     ) -> torch.Tensor:
         """Gather the full sequence for a channel shard, then run the same conv
         entry as non-SP.
@@ -582,5 +648,22 @@ class KimiDeltaAttention(nn.Module):
         weight = weight.chunk(sp_size, dim=0)[sp_rank]
         if bias is not None:
             bias = bias.chunk(sp_size, dim=0)[sp_rank]
+        if tree_meta is not None:
+            y_base, _ = conv(
+                x,
+                cu_seqlens=tree_meta.all_seg_cu_seqlens,
+                cu_seqlens_cpu=tree_meta.all_seg_cu_seqlens_cpu,
+                weight=weight,
+                bias=bias,
+            )
+            return apply_tree_conv1d_boundary_patch(
+                y_base,
+                x,
+                weight,
+                bias,
+                conv.activation,
+                tree_meta,
+                round_weight_dtype=True,
+            )
         out, _ = conv(x, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, weight=weight, bias=bias)
         return out

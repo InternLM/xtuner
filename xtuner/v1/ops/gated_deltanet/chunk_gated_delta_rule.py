@@ -2,6 +2,7 @@
 # https://github.com/fla-org/flash-linear-attention/tree/v0.4.2/fla/ops/gated_delta_rule/chunk.py
 # to support torch.compile
 
+import inspect
 import warnings
 
 import torch
@@ -15,8 +16,26 @@ from fla.ops.gated_delta_rule.chunk import (
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
-from ..fla_compat import fla_state_layout_kwargs
 from ..l2norm import l2norm_bwd, l2norm_fwd
+
+
+def _gdn_state_layout_kwargs(func, transpose_state_layout: bool) -> dict[str, bool]:
+    """Translate the state layout flag for GDN without ever enabling
+    ``use_exp2``.
+
+    FLA's ``chunk_gated_delta_rule_fwd_h`` computes natural-log decay (``exp(g)``) for GDN, so
+    passing ``use_exp2=True`` (which ``fla_state_layout_kwargs`` hardcodes for KDA) would
+    silently corrupt the forget gate. GDN always keeps natural-log decay.
+    """
+    params = inspect.signature(func).parameters
+    kwargs: dict[str, bool] = {}
+    if "state_v_first" in params:
+        kwargs["state_v_first"] = transpose_state_layout
+    elif "transpose_state_layout" in params:
+        kwargs["transpose_state_layout"] = transpose_state_layout
+    if "use_exp2" in params:
+        kwargs["use_exp2"] = False
+    return kwargs
 
 
 @torch.library.custom_op(
@@ -59,7 +78,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         cp_context=cp_context,
         chunk_indices=chunk_indices,
-        **fla_state_layout_kwargs(origin_chunk_gated_delta_rule_fwd, transpose_state_layout),
+        **_gdn_state_layout_kwargs(origin_chunk_gated_delta_rule_fwd, transpose_state_layout),
     )
     g, o, A, final_state, initial_state = fwd_outputs[:5]
     # initial_state is None in current XTuner implementation,
@@ -166,7 +185,7 @@ def chunk_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         cp_context=cp_context,
         chunk_indices=chunk_indices,
-        **fla_state_layout_kwargs(origin_chunk_gated_delta_rule_bwd, transpose_state_layout),
+        **_gdn_state_layout_kwargs(origin_chunk_gated_delta_rule_bwd, transpose_state_layout),
     )
     dq, dk, dv, db, dg, dh0 = bwd_outputs[:6]
     return dq, dk, dv, db, dg, dh0
@@ -201,7 +220,11 @@ def chunk_gated_delta_rule_bwd_fake(
     dv = torch.empty_like(v)
     db = torch.empty_like(beta)
     dg = torch.empty_like(g)
-    dh0 = torch.empty_like(initial_state) if initial_state is not None else None
+    dh0 = (
+        torch.empty(initial_state.shape, device=initial_state.device, dtype=torch.float32)
+        if initial_state is not None
+        else None
+    )
     return dq, dk, dv, db, dg, dh0
 
 

@@ -201,7 +201,11 @@ class MultiHeadAttention(nn.Module):
         )
         self.apply_rotary_emb = get_apply_rotary_emb(fope_sep_head, enable_partial_rotary=enable_partial_rotary)  # type: ignore
 
+        self.attn_impl = attn_impl
         self.attn_impl_func: Callable[..., AttnOpOutputs] = get_attn_impl_fn(attn_impl)  # type: ignore[assignment]
+        self._tree_attn_impl_func: Callable[..., AttnOpOutputs] | None = (
+            get_attn_impl_fn("flex_attention") if attn_impl == "flash_attention" else None  # type: ignore[assignment]
+        )
 
     def prefilling(
         self,
@@ -400,8 +404,26 @@ class MultiHeadAttention(nn.Module):
             else:
                 sinks = self.sinks
             kwargs["s_aux"] = sinks
+        if seq_ctx.tree_meta is not None:
+            if seq_ctx.block_mask is None or (
+                seq_ctx.block_mask.kv_num_blocks.device != seq_ctx.tree_meta.tok_tin.device
+            ):
+                if seq_ctx.tree_meta.tok_tin.device.type not in ("cpu", "cuda"):
+                    raise ValueError(
+                        "Tree-Attention requires SequenceContext.block_mask on a supported device; "
+                        f"tree_meta is on {seq_ctx.tree_meta.tok_tin.device}"
+                    )
+                from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
+
+                seq_ctx.block_mask = build_tree_block_mask_from_meta(seq_ctx.tree_meta)
+            kwargs["block_mask"] = seq_ctx.block_mask
+        elif seq_ctx.block_mask is not None:
+            kwargs["block_mask"] = seq_ctx.block_mask
+        attn_impl_func = self.attn_impl_func
+        if "block_mask" in kwargs and self._tree_attn_impl_func is not None:
+            attn_impl_func = self._tree_attn_impl_func
         # [b, n_head, seq, head_dim]
-        attn_op_outputs = self.attn_impl_func(
+        attn_op_outputs = attn_impl_func(
             query_states,
             key_states,
             value_states,

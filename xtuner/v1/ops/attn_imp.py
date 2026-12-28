@@ -56,6 +56,33 @@ class AttnOpOutputs(TypedDict, total=False):
 # compiler.disable so that it can be used regardless of whether the model
 # is compiled or not, and flex attention always remains compiled.
 @torch.compiler.disable(recursive=False)
+def _compiled_flex_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_mask: BlockMask,
+    score_mod=None,
+    enable_gqa: bool = False,
+    scale: float | None = None,
+    return_lse: bool = False,
+    kernel_options: dict | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    global flex_attention_compiled
+    if flex_attention_compiled is None:
+        flex_attention_compiled = get_flex_attention_compiled()
+    return flex_attention_compiled(  # type: ignore
+        q,
+        k,
+        v,
+        block_mask=block_mask,
+        score_mod=score_mod,
+        scale=scale,
+        enable_gqa=enable_gqa,
+        return_lse=return_lse,
+        kernel_options=kernel_options,
+    )
+
+
 def compile_friendly_flex_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -65,12 +92,44 @@ def compile_friendly_flex_attention(
     enable_gqa: bool = False,
     scale: float | None = None,
     return_lse: bool = False,
-) -> torch.Tensor:
-    global flex_attention_compiled
-    if flex_attention_compiled is None:
-        flex_attention_compiled = get_flex_attention_compiled()
-    return flex_attention_compiled(  # type: ignore
-        q, k, v, block_mask=block_mask, score_mod=score_mod, scale=scale, enable_gqa=enable_gqa, return_lse=return_lse
+    kernel_options: dict | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # Inside an outer torch.compile(fullgraph=True) region, the HOP must be traced into
+    # the caller's graph instead of hitting the compiler-disabled standalone wrapper.
+    if torch.compiler.is_compiling():
+        return torch_flex_attention(
+            q,
+            k,
+            v,
+            block_mask=block_mask,
+            score_mod=score_mod,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            return_lse=return_lse,
+            kernel_options=kernel_options,
+        )
+    if q.device.type == "cpu":
+        return torch_flex_attention(
+            q,
+            k,
+            v,
+            block_mask=block_mask,
+            score_mod=score_mod,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            return_lse=return_lse,
+            kernel_options=kernel_options,
+        )
+    return _compiled_flex_attention(
+        q,
+        k,
+        v,
+        block_mask=block_mask,
+        score_mod=score_mod,
+        enable_gqa=enable_gqa,
+        scale=scale,
+        return_lse=return_lse,
+        kernel_options=kernel_options,
     )
 
 
@@ -146,6 +205,8 @@ def eager_attention(
 ) -> AttnOpOutputs:
     # TODO(HHA): Currently, the mask is recalculated each time, which is quite time-consuming.
     # It should be refactored to be calculated only once.
+    if kwargs.get("block_mask") is not None:
+        raise NotImplementedError("Tree-Attention block_mask requires attn_impl='flex_attention'")
 
     # q, k, v: [b, n_head, seq, head_dim]
     num_kv_heads = k.size(1)
@@ -212,10 +273,22 @@ def flex_attention(
     else:
         score_mod_fn = score_mod
 
-    mask = create_packing_block_causal_mask(cu_seqlens_q, window_size=window_size, causal=causal)
-    enable_gqa = k.size(1) != q.size(1)
+    precomputed_mask = kwargs.get("block_mask", None)
+    if precomputed_mask is not None:
+        if window_size != (-1, -1):
+            raise NotImplementedError("Tree-Attention block_mask does not support sliding window")
+        if s_aux is not None:
+            raise NotImplementedError("s_aux is not supported with tree block_mask yet")
+        mask = precomputed_mask
+        kernel_options = None
+        return_lse = bool(kwargs.get("return_lse", False))
+    else:
+        mask = create_packing_block_causal_mask(cu_seqlens_q, window_size=window_size, causal=causal)
+        kernel_options = None
+        return_lse = True
 
-    raw_output, softmax_lse = compile_friendly_flex_attention(
+    enable_gqa = k.size(1) != q.size(1)
+    attn_result = compile_friendly_flex_attention(
         q,
         k,
         v,
@@ -223,17 +296,26 @@ def flex_attention(
         score_mod=score_mod_fn,
         scale=softmax_scale,
         enable_gqa=enable_gqa,
-        return_lse=True,
+        return_lse=return_lse,
+        kernel_options=kernel_options,
     )
+    if return_lse:
+        raw_output, softmax_lse = attn_result
+        softmax_lse = softmax_lse.detach()
+    else:
+        raw_output = attn_result
+        softmax_lse = None
     raw_output = raw_output.transpose(1, 2).contiguous()
     attn_outputs: AttnOpOutputs = {
         "raw_output": raw_output,
-        "softmax_lse": softmax_lse.detach(),
+        "softmax_lse": softmax_lse,
     }
     return attn_outputs
 
 
-def flash_attention(q, k, v, window_size=(-1, -1), s_aux=None, **kwargs) -> AttnOpOutputs:
+def flash_attention(q, k, v, window_size=(-1, -1), s_aux=None, block_mask=None, **kwargs) -> AttnOpOutputs:
+    if block_mask is not None:
+        raise NotImplementedError("Tree-Attention block_mask requires attn_impl='flex_attention'")
     # q, k, v: [b, n_head, seq , head_dim]
     assert q.size(0) == 1, "Only support batch size 1 for flash attention"
     q = q.transpose(1, 2).squeeze(0)  # [seq, head, dim]
