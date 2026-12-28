@@ -148,10 +148,15 @@ def ensure_deep_select_runtime_available() -> None:
         )
 
 
-def ensure_flash_mla_cudnn_runtime_available() -> None:
+def ensure_flash_mla_cudnn_runtime_available(attn_sink: bool = False) -> None:
+    """Say whether the flash_mla_cudnn backend can run on this machine.
+
+    Args:
+        attn_sink (bool): Whether the model passes an attention sink, which the installed FlashMLA has to take.
+    """
     from .flash_mla_cudnn import ensure_flash_mla_cudnn_runtime_available as _impl
 
-    return _impl()
+    return _impl(attn_sink)
 
 
 def ensure_cute_dsl_runtime_available() -> None:
