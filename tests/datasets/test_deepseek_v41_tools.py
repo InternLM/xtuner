@@ -323,18 +323,20 @@ class TestStructuredSFT:
             fn.set_state("cache")
             assert fn(row)["num_tokens"] == expected
 
-    def test_cut_inside_reasoning_drops_row_even_after_literal_eos(self) -> None:
+    def test_cut_inside_reasoning_drops_row_even_after_literal_eos(self, tmp_path: Path) -> None:
         # 推理文本中的结束标记不能伪造完整回复。
         tokenizer = tiny_tokenizer()
         row = {
             "messages": [
                 {"role": "user", "content": "Hello"},
-                {"role": "assistant", "thinking": f"world{EOS}thanks", "content": "Sure"},
+                {"role": "assistant", "reasoning_content": f"world{EOS}thanks", "content": "Sure"},
             ]
         }
-        full = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1").build(tokenizer)(row)
+        path = write_checkpoint_config(tmp_path, tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER))
+        config = DeepseekV41VLTokenizeFnConfig(model_path=str(path), literal_special_tokens=False)
+        full = config.build(tokenizer)(row)
         limit = full["labels"].index(tokenizer.convert_tokens_to_ids(EOS)) + 1
-        limited = OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=limit).build(tokenizer)
+        limited = config.model_copy(update={"max_length": limit}).build(tokenizer)
         assert limited(row)["num_tokens"] == 0
 
     @pytest.mark.parametrize("only_last", [True, False])
