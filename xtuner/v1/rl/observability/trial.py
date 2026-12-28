@@ -110,11 +110,18 @@ def record_admission_decision(
         if ref is not None and state.session_id is not None:
             by_session.setdefault(str(state.session_id), (ref, []))[1].append(state)
     for ref, parts in by_session.values():
-        versions = [value for part in parts for value in (part.response_model_steps or [])]
-        if versions:
+        non_empty_steps = [
+            part.response_model_steps
+            for part in parts
+            if part.response_model_steps is not None and len(part.response_model_steps) > 0
+        ]
+        if non_empty_steps:
             # Expiry clears response fields. Keep only small correlation
             # metadata in extra_fields, independently of training tensors.
-            ref["trace"] = {"model_version_min": min(versions), "model_version_max": max(versions)}
+            ref["trace"] = {
+                "model_version_min": min(int(steps.min()) for steps in non_empty_steps),
+                "model_version_max": max(int(steps.max()) for steps in non_empty_steps),
+            }
         Observation.from_dict(ref).emit(
             "admission_decided",
             stage=stage,

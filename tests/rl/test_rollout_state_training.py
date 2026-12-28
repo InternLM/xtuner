@@ -9,7 +9,10 @@
 
 import unittest
 
-from xtuner.v1.data_proto.rl_data import RolloutState, Status, TrainMeta
+import numpy as np
+import torch
+
+from xtuner.v1.data_proto.rl_data import RolloutState, Status, TeacherTargets, TrainMeta
 
 
 def make_state(**kwargs) -> RolloutState:
@@ -36,6 +39,16 @@ class TestSetTrainingFields(unittest.TestCase):
         )
 
         self.assertEqual(state.num_tokens, 4)
+        self.assertIsInstance(state.prompt_ids, np.ndarray)
+        self.assertIsInstance(state.response_ids, np.ndarray)
+        self.assertIsInstance(state.input_ids, np.ndarray)
+        self.assertIsInstance(state.labels, np.ndarray)
+        self.assertIsInstance(state.logprobs, np.ndarray)
+        self.assertIsInstance(state.response_model_steps, np.ndarray)
+        self.assertEqual(state.input_ids.dtype, np.int32)
+        self.assertEqual(state.labels.dtype, np.int32)
+        self.assertEqual(state.logprobs.dtype, np.float32)
+        self.assertEqual(state.response_model_steps.dtype, np.int32)
         self.assertEqual(
             state.train_meta,
             TrainMeta(
@@ -49,6 +62,24 @@ class TestSetTrainingFields(unittest.TestCase):
             ),
         )
         state.validate_training()
+
+    def test_coerces_bfloat16_tensors_losslessly_to_float32(self):
+        # 传入 torch.bfloat16 Tensor 时无损升格为 np.float32，避免 .numpy() 报错。
+        bf16_lp = torch.tensor([0.0, 0.0, -0.5, -1.25, -2.5], dtype=torch.bfloat16)
+        state = make_state()
+        state.set_training_fields(
+            input_ids=[10, 11, 20, 21, 22],
+            labels=[-100, -100, 20, 21, 22],
+            logprobs=bf16_lp,
+        )
+        self.assertEqual(state.logprobs.dtype, np.float32)
+        np.testing.assert_array_equal(state.logprobs, bf16_lp.float().numpy())
+
+        topk_bf16 = torch.tensor([[-0.5, -1.5], [-0.25, -2.0]], dtype=torch.bfloat16)
+        targets = TeacherTargets(kind="topk", tokens=torch.tensor([[1, 2], [3, 4]]), logprobs=topk_bf16)
+        self.assertEqual(targets.tokens.dtype, np.int32)
+        self.assertEqual(targets.logprobs.dtype, np.float32)
+        np.testing.assert_array_equal(targets.logprobs, topk_bf16.float().numpy())
 
     def test_invalid_input_leaves_no_partial_update(self):
         state = make_state()
@@ -114,7 +145,7 @@ class TestApplyResponseMask(unittest.TestCase):
         state = self._published()
         state.apply_response_mask([True, False, True])
 
-        self.assertEqual(state.labels, [-100, -100, 20, -100, 22])
+        self.assertEqual(state.labels.tolist(), [-100, -100, 20, -100, 22])
         self.assertEqual(state.train_meta.supervised_tokens, 2)
         self.assertEqual(state.num_tokens, 4)
         state.validate_training()
@@ -122,10 +153,10 @@ class TestApplyResponseMask(unittest.TestCase):
     def test_repeated_mask_is_idempotent(self):
         state = self._published()
         state.apply_response_mask([True, False, True])
-        labels, meta = list(state.labels or []), state.train_meta
+        labels, meta = state.labels.tolist(), state.train_meta
         state.apply_response_mask([True, False, True])
 
-        self.assertEqual(state.labels, labels)
+        self.assertEqual(state.labels.tolist(), labels)
         self.assertEqual(state.train_meta, meta)
 
     def test_mask_does_not_restore_semantic_holes(self):
@@ -138,7 +169,7 @@ class TestApplyResponseMask(unittest.TestCase):
         )
         state.apply_response_mask([True, True, True])
 
-        self.assertEqual(state.labels, [-100, -100, 20, -100, 22])
+        self.assertEqual(state.labels.tolist(), [-100, -100, 20, -100, 22])
         self.assertEqual(state.train_meta.supervised_tokens, 2)
 
     def test_prompt_length_is_stable_without_explicit_prompt(self):
@@ -168,9 +199,9 @@ class TestResetResponse(unittest.TestCase):
         self.assertIsNone(state.labels)
         self.assertIsNone(state.num_tokens)
         self.assertIsNone(state.train_meta)
-        self.assertEqual(state.response_ids, [])
-        self.assertEqual(state.response_model_steps, [])
-        self.assertEqual(state.tokens, [10, 11])
+        self.assertEqual(state.response_ids.tolist(), [])
+        self.assertEqual(state.response_model_steps.tolist(), [])
+        self.assertEqual(state.tokens.tolist(), [10, 11])
         self.assertIsNotNone(state.mm_info)
 
     def test_regenerated_fields_can_be_published_again(self):
@@ -229,7 +260,7 @@ class TestRayRoundTrip(unittest.TestCase):
             self.assertEqual(restored.train_meta, state.train_meta)
             restored.validate_training()
             restored.apply_response_mask([True, False, True])
-            self.assertEqual(restored.labels, [-100, -100, 20, -100, 22])
+            self.assertEqual(restored.labels.tolist(), [-100, -100, 20, -100, 22])
         finally:
             if started:
                 ray.shutdown()

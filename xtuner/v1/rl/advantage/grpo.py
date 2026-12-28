@@ -69,6 +69,5 @@ class DrGRPOEstimator(AdvantageEstimator):
 
 
 def _response_len(data: Any) -> int:
-    if hasattr(data, "response_ids"):
-        return len(data.response_ids or [])
-    return len(data.env.rollout.response_ids or [])
+    response_ids = data.response_ids if hasattr(data, "response_ids") else data.env.rollout.response_ids
+    return len(response_ids) if response_ids is not None else 0

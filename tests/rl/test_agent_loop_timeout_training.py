@@ -42,6 +42,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import ray
 
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
@@ -210,7 +211,7 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(kept), 1)
         self.assertEqual((kept[0].status, kept[0].finish_reason), (Status.COMPLETED, "timeout"))
-        self.assertEqual((kept[0].response_ids, kept[0].reward), ([2], {"score": -1.0}))
+        self.assertEqual((kept[0].response_ids.tolist(), kept[0].reward), ([2], {"score": -1.0}))
         self.assertEqual(await store.list_sessions.remote(), ["123"])
         retained = await store.export_partial_training_trace.remote("123")
         self.assertEqual(retained["logprobs"], [0.0, -0.2])
@@ -237,14 +238,14 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kept.status, Status.COMPLETED)
         self.assertEqual(kept.finish_reason, "timeout")
         self.assertEqual(kept.reward, {"score": -1.0})
-        self.assertEqual(kept.input_ids, [1, 2, 3])
-        self.assertEqual(kept.labels, [-100, 5, 6])
+        self.assertEqual(kept.input_ids.tolist(), [1, 2, 3])
+        self.assertEqual(kept.labels.tolist(), [-100, 5, 6])
         # prompt_ids/response_ids 都由 trace store 从头节点给出,满足
         # input_ids == prompt_ids + response_ids。
-        self.assertEqual(kept.prompt_ids, [1])
-        self.assertEqual(kept.response_ids, [2, 3])
-        self.assertEqual(kept.input_ids, kept.prompt_ids + kept.response_ids)
-        self.assertEqual(kept.logprobs, [0.0, 0.1, 0.2])
+        self.assertEqual(kept.prompt_ids.tolist(), [1])
+        self.assertEqual(kept.response_ids.tolist(), [2, 3])
+        self.assertEqual(kept.input_ids.tolist(), kept.prompt_ids.tolist() + kept.response_ids.tolist())
+        np.testing.assert_allclose(kept.logprobs, [0.0, 0.1, 0.2], rtol=1e-6, atol=1e-6)
         self.assertIsNone(kept.routed_experts)
         self.assertEqual(kept.extra_fields["agent_status"], "timeout")
         # 优先使用 trace store 沿导出链求和的计数(与训练 token 同源)。
@@ -287,9 +288,9 @@ class TestTimeoutTraining(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(kept_list), 1)
         kept = kept_list[0]
         self.assertEqual(kept.status, Status.COMPLETED)
-        self.assertEqual(kept.prompt_ids, [1])
-        self.assertEqual(kept.response_ids, [2, 3])
-        self.assertEqual(kept.input_ids, kept.prompt_ids + kept.response_ids)
+        self.assertEqual(kept.prompt_ids.tolist(), [1])
+        self.assertEqual(kept.response_ids.tolist(), [2, 3])
+        self.assertEqual(kept.input_ids.tolist(), kept.prompt_ids.tolist() + kept.response_ids.tolist())
 
     async def test_timeout_decode_failure_keeps_state_failed(self):
         # 行为:落盘前任何一步失败(这里让 decode 抛错)都不能留下 COMPLETED 状态和固定 reward

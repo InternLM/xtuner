@@ -260,12 +260,16 @@ class PartialRolloutHandler:
 
     def preprocess(self, rollout_state: RolloutState, max_tokens: int) -> RolloutState:
         # Set up token and length variable
-        response_ids = list(rollout_state.response_ids or [])
-        prompt_ids = list(rollout_state.prompt_ids or [])
+        response_ids = (
+            rollout_state.response_ids if rollout_state.response_ids is not None else np.empty(0, dtype=np.int32)
+        )
+        prompt_ids = rollout_state.prompt_ids if rollout_state.prompt_ids is not None else np.empty(0, dtype=np.int32)
         response_len = len(response_ids)
         prompt_len = len(prompt_ids)
 
-        rollout_state.tokens = prompt_ids + response_ids  # concatenate for partial rollout continuation
+        rollout_state.tokens = np.concatenate(
+            [prompt_ids, response_ids]
+        )  # concatenate for partial rollout continuation
         remaining_tokens = max_tokens - response_len  # compute remaining max_tokens budget
         rollout_state.sample_params = rollout_state.sample_params.copy(update={"max_tokens": remaining_tokens})
 
@@ -304,14 +308,26 @@ class PartialRolloutHandler:
         rollout_state.finish_reason = finish_reason
         rollout_state.status = status
         history_response = rollout_state.response or ""
-        history_response_ids = list(rollout_state.response_ids or [])
-        current_response_ids = list(response_ids or [])
-        history_logprobs = list(rollout_state.logprobs or [])
-        current_logprobs = list(logprobs or [])
+        history_response_ids = (
+            rollout_state.response_ids if rollout_state.response_ids is not None else np.empty(0, dtype=np.int32)
+        )
+        current_response_ids = (
+            np.asarray(response_ids, dtype=np.int32).reshape(-1)
+            if response_ids is not None and len(response_ids) > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        history_logprobs = (
+            rollout_state.logprobs if rollout_state.logprobs is not None else np.empty(0, dtype=np.float32)
+        )
+        current_logprobs = (
+            np.asarray(logprobs, dtype=np.float32).reshape(-1)
+            if logprobs is not None and len(logprobs) > 0
+            else np.empty(0, dtype=np.float32)
+        )
 
         rollout_state.response = history_response + response
-        rollout_state.response_ids = history_response_ids + current_response_ids
-        rollout_state.logprobs = history_logprobs + current_logprobs
+        rollout_state.response_ids = np.concatenate([history_response_ids, current_response_ids])
+        rollout_state.logprobs = np.concatenate([history_logprobs, current_logprobs])
 
         history_routed_experts = rollout_state.routed_experts
         if history_routed_experts is not None and routed_experts is not None:
@@ -359,7 +375,7 @@ class PartialRolloutHandler:
             )
         elif history_routed_experts is None and routed_experts is not None:
             # case 2: 上一次 rolloutstate 没有 response, 需要历史的 routed_experts， response_ids, logprobs 为空，直接赋值本次的 routed_experts 即可
-            if history_response_ids or history_logprobs:
+            if len(history_response_ids) > 0 or len(history_logprobs) > 0:
                 if isinstance(routed_experts, RayObjectRef):
                     free_object_refs([routed_experts])
                 raise ValueError(
@@ -370,7 +386,7 @@ class PartialRolloutHandler:
             rollout_state.routed_experts = routed_experts
         elif history_routed_experts is not None and routed_experts is None:
             # case3: 本次推理为超发的任务, token 还未生成时就被 abort了，所以本次 routed_experts 为空，并且response_ids, logprobs 需要也为空
-            assert not current_response_ids and not current_logprobs, (
+            assert len(current_response_ids) == 0 and len(current_logprobs) == 0, (
                 "Got None current routed_experts, but new response_ids or logprobs exist: "
                 f"current_response_ids_len={len(current_response_ids)}, "
                 f"current_logprobs_len={len(current_logprobs)}, "

@@ -440,7 +440,8 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
                     self.assertIsNotNone(sample.mm_info)
                     self.assertIn("train_prompt_ids", sample.extra_fields)
                     self.assertIn("image_data", sample.extra_fields)
-                    self.assertTrue(sample.response_ids)
+                    self.assertIsNotNone(sample.response_ids)
+                    self.assertGreater(len(sample.response_ids), 0)
                     self.assertIsNotNone(sample.logprobs)
                     # canonicalize 后 input_ids/labels/logprobs 全序列对齐（prompt 前缀补 0）。
                     expected_total_len = len(sample.extra_fields["train_prompt_ids"]) + len(sample.response_ids)

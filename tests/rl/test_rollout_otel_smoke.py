@@ -313,7 +313,7 @@ def test_real_ray_rollout_otlp(cpu_ray_and_tokenizer, isolated_worker_python, tm
                 result = await asyncio.wait_for(loop.generate_group.remote([state_for(101), state_for(102)]), 150)
                 assert {row.session_id: row.reward["score"] for row in result} == {101: 1, 102: 0}
                 assert all(row.status == Status.COMPLETED and row.train_meta.supervised_tokens == 2 for row in result)
-                assert all(row.response_model_steps == [7] * len(row.response_ids) for row in result)
+                assert all(row.response_model_steps.tolist() == [7] * len(row.response_ids) for row in result)
                 assert calls == {42: 2, 43: 2}
                 assert len(platforms) == (4 if os.environ.get("XTUNER_TEST_SEPARATE_GRADER") == "1" else 2) and all(
                     value.deleted for value in platforms.values()

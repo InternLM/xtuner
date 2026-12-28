@@ -410,12 +410,12 @@ class TestMultiTaskAgentLoopManager(unittest.IsolatedAsyncioTestCase):
         )
 
         result = await manager.produce_batch(batch_size=1, train_step=5, model_step=4)
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, -100, -100, 4])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, -100, -100, 4])
         trainer = SimpleNamespace(logger=MagicMock(), agent_loop_manager=manager)
         await BaseRLTrainer._prepare_train_batch(trainer, result.rollout_states, 5, result)
 
         trained_state = result.rollout_states[0][0]
-        self.assertEqual(trained_state.labels, [-100, -100, -100, 4])
+        self.assertEqual(trained_state.labels.tolist(), [-100, -100, -100, 4])
         self.assertEqual(trained_state.train_meta.supervised_tokens, 1)
         trained_state.validate_training()
         self.assertEqual(replay_buffer.task_token_stale_threshold_calls, [{"task": 4}])
@@ -452,11 +452,11 @@ class TestMultiTaskAgentLoopManager(unittest.IsolatedAsyncioTestCase):
         )
 
         result = await manager.produce_batch(batch_size=1, train_step=5, model_step=4)
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, 2])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, 2])
         trainer = SimpleNamespace(logger=MagicMock(), agent_loop_manager=manager)
         await BaseRLTrainer._prepare_train_batch(trainer, result.rollout_states, 5, result)
 
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, 2])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, 2])
 
     async def test_take_train_batch_bakes_full_sequence_agentic_per_token_staleness(self):
         # agentic 全序列形态（response_ids 为 input_ids 去掉 prompt 前缀的后缀，含环境 token）
@@ -494,12 +494,12 @@ class TestMultiTaskAgentLoopManager(unittest.IsolatedAsyncioTestCase):
         )
 
         result = await manager.produce_batch(batch_size=1, train_step=5, model_step=4)
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, -100, -100, -100, 40])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, -100, -100, -100, 40])
         trainer = SimpleNamespace(logger=MagicMock(), agent_loop_manager=manager)
         await BaseRLTrainer._prepare_train_batch(trainer, result.rollout_states, 5, result)
 
         trained_state = result.rollout_states[0][0]
-        self.assertEqual(trained_state.labels, [-100, -100, -100, -100, 40])
+        self.assertEqual(trained_state.labels.tolist(), [-100, -100, -100, -100, 40])
         self.assertEqual(trained_state.train_meta.supervised_tokens, 1)
         trained_state.validate_training()
 
@@ -536,11 +536,11 @@ class TestMultiTaskAgentLoopManager(unittest.IsolatedAsyncioTestCase):
         )
 
         result = await manager.produce_batch(batch_size=1, train_step=5, model_step=4)
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, -100, 4, 5, -100])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, -100, 4, 5, -100])
         trainer = SimpleNamespace(logger=MagicMock(), agent_loop_manager=manager)
         await BaseRLTrainer._prepare_train_batch(trainer, result.rollout_states, 5, result)
 
-        self.assertEqual(result.rollout_states[0][0].labels, [-100, -100, 4, 5, -100])
+        self.assertEqual(result.rollout_states[0][0].labels.tolist(), [-100, -100, 4, 5, -100])
 
     async def test_produce_batch_allocates_by_weight_and_returns_task_sorted_results(self):
         # 共卡 produce_batch 按 task 权重分配 batch，并按 task 名稳定返回训练数据和 leftover 统计。

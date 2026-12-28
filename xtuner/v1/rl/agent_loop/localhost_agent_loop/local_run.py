@@ -61,9 +61,9 @@ async def _run_agentloop(dataset: Any, item: AgentRolloutItem, agent_loop: Agent
         "error": result.error_msg,
         "finish_reason": result.finish_reason,
         "response": result.response,
-        "response_ids_len": len(result.response_ids or []),
-        "prompt_ids_len": len(result.prompt_ids or []),
-        "input_ids_len": len(result.input_ids or []),
+        "response_ids_len": len(result.response_ids) if result.response_ids is not None else 0,
+        "prompt_ids_len": len(result.prompt_ids) if result.prompt_ids is not None else 0,
+        "input_ids_len": len(result.input_ids) if result.input_ids is not None else 0,
         "agent_artifacts": _serialize_artifacts(result.extra_fields.get("agent_artifacts", {})),
     }
 

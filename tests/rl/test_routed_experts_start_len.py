@@ -164,7 +164,7 @@ class TestIncrementalRoutedExperts:
                 state, _response(4, [], routes="store-key" if has_empty_routes else None)
             )
             np.testing.assert_array_equal(result.routed_experts.value, history)
-            assert result.response_ids == [3, 4]
+            assert result.response_ids.tolist() == [3, 4]
             assert result.status == Status.ABORTED
 
         with (
@@ -190,7 +190,7 @@ class TestIncrementalRoutedExperts:
             state.logprobs = [-0.1, -0.1]
             state.routed_experts = _ObjectRef(np.zeros((3, 2, 2), dtype=np.uint16))
         history = state.routed_experts
-        ids = list(state.response_ids or [])
+        ids = state.response_ids.tolist() if state.response_ids is not None else []
 
         async def interrupt(*args, **kwargs):
             worker.receive_abort_request.set()
@@ -211,7 +211,11 @@ class TestIncrementalRoutedExperts:
         worker._safe_post_request.assert_awaited_once()
         assert result.status == Status.FAILED and "routed_experts" in result.error_msg
         # generate finally resets a failed sample, including its retained history.
-        assert result.routed_experts is None and not result.response_ids and not result.logprobs
+        assert (
+            result.routed_experts is None
+            and (result.response_ids is None or len(result.response_ids) == 0)
+            and (result.logprobs is None or len(result.logprobs) == 0)
+        )
         if resume:
             reset.assert_called_once_with(history)
         else:
@@ -254,7 +258,7 @@ class TestIncrementalRoutedExperts:
         body["meta_info"]["output_token_logprobs"] = logprobs
         result = asyncio.run(worker._safe_handle_response(_state(), httpx.Response(200, json=body)))
         assert result.status == (Status.FAILED if count else Status.ABORTED)
-        assert not result.response_ids
+        assert result.response_ids is None or len(result.response_ids) == 0
 
     def test_retry_discards_history_and_restarts_full_transfer(self) -> None:
         worker = _worker()
@@ -267,7 +271,7 @@ class TestIncrementalRoutedExperts:
         assert payload["input_ids"] == [1, 2]
         assert "routed_experts_start_len" not in payload
         assert state.routed_experts is None
-        assert not state.response_ids
+        assert state.response_ids is None or len(state.response_ids) == 0
         assert state.sample_params.max_tokens == 8
         assert "_r3_retained_num_rows" not in state.extra_fields
 
@@ -391,7 +395,7 @@ class TestNonPartialIncrementalRoutedExperts:
                 if image_token_counts:
                     assert payload["image_data"] == ["fixture"] * len(image_token_counts)
                     assert state.extra_fields["train_prompt_ids"] == expanded
-                assert state.response_ids == ids  # Not cumulative: agent owns turn assembly.
+                assert state.response_ids.tolist() == ids  # Not cumulative: agent owns turn assembly.
                 assert len(state.logprobs) == 2
                 tokens.extend(ids)
                 if with_tool_tokens:
@@ -430,7 +434,7 @@ class TestNonPartialIncrementalRoutedExperts:
         state.routed_experts = np.zeros((3, 2, 2), dtype=np.uint16)
         state.extra_fields = {"_r3_retained_num_rows": 3, "image_data": ["fixture"]}
         state.reset_response()  # ReplayBuffer uses this same reset for expired samples.
-        assert state.tokens == state.prompt_ids
+        assert state.tokens.tolist() == state.prompt_ids.tolist()
         assert state.extra_fields["image_data"] == ["fixture"]
         assert worker._get_routed_experts_start_len(state) == 0
 

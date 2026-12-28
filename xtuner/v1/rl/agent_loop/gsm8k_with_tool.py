@@ -68,7 +68,9 @@ class GSM8KToolAgentLoop(AgentLoop):
         return compute_reward(actual_answer, ground_truth, extra_info)
 
     def extract_tool_calls(self, rollout_state: RolloutState) -> tuple[str, list[FunctionCall]]:
-        text = self.tokenizer.decode(rollout_state.response_ids)
+        text = self.tokenizer.decode(
+            rollout_state.response_ids.tolist() if rollout_state.response_ids is not None else []
+        )
         if self.tool_call_start_token not in text or self.tool_call_end_token not in text:
             return text, []
 
@@ -94,7 +96,12 @@ class GSM8KToolAgentLoop(AgentLoop):
         final_logprobs: list[float] = []
 
         max_len = base_sample_params.max_tokens
-        cur_turn_tokens = list(rollout_state.tokens or rollout_state.prompt_ids or [])
+        tokens_src = (
+            rollout_state.tokens
+            if rollout_state.tokens is not None and len(rollout_state.tokens) > 0
+            else rollout_state.prompt_ids
+        )
+        cur_turn_tokens = tokens_src.tolist() if tokens_src is not None else []
         remaining_max_tokens = max_len - len(final_response_ids)
         cur_turn = 0
         while True:
@@ -108,12 +115,12 @@ class GSM8KToolAgentLoop(AgentLoop):
             assert self.rollout_ctl is not None
             rollout_state = await self.rollout_ctl.generate.remote(rollout_state)  # type: ignore[attr-defined]
             cur_turn += 1
-            response_ids = cast(list[int], rollout_state.response_ids)
+            response_ids = rollout_state.response_ids.tolist() if rollout_state.response_ids is not None else []
             cur_turn_tokens.extend(response_ids)
 
             # 处理 rollout_controller 的输出
             final_response_ids.extend(response_ids)
-            final_logprobs.extend(cast(list[float], rollout_state.logprobs))
+            final_logprobs.extend(rollout_state.logprobs.tolist() if rollout_state.logprobs is not None else [])
             final_response_mask.extend([1] * len(response_ids))
             # TODO: 处理 routed_experts, 要注意这里涉及到是否要解引用的问题
 
@@ -156,13 +163,14 @@ class GSM8KToolAgentLoop(AgentLoop):
         assert prompt_ids is not None and len(prompt_ids) > 0, (
             f"Prompt ids cannot be None or empty in data: {rollout_state}"
         )
+        prompt_list = prompt_ids.tolist()
         rollout_state.response_ids = final_response_ids
-        rollout_state.logprobs = [0.0] * len(prompt_ids) + final_logprobs
-        rollout_state.input_ids = list(prompt_ids) + final_response_ids
-        rollout_state.labels = [-100] * len(prompt_ids) + [
+        rollout_state.logprobs = [0.0] * len(prompt_list) + final_logprobs
+        rollout_state.input_ids = prompt_list + final_response_ids
+        rollout_state.labels = [-100] * len(prompt_list) + [
             resp_id if mask_value else -100 for resp_id, mask_value in zip(final_response_ids, final_response_mask)
         ]
-        rollout_state.response = self.tokenizer.decode(rollout_state.response_ids)
+        rollout_state.response = self.tokenizer.decode(final_response_ids)
         if self.judger is not None and not self.enable_batch_judge:
             rollout_state = await self.run_judger(rollout_state)
         return rollout_state

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
+import numpy as np
 
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams, Status
 from xtuner.v1.rl.agent_loop import AgentLoopConfig
@@ -977,7 +978,7 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
         worker.logger = MagicMock()
         worker._get_request_payload = MagicMock(
             side_effect=lambda rollout_state: {
-                "input_ids": rollout_state.tokens,
+                "input_ids": rollout_state.tokens.tolist() if rollout_state.tokens is not None else None,
                 "max_tokens": rollout_state.sample_params.max_tokens,
             }
         )
@@ -1142,10 +1143,10 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
         result = await worker.generate(rollout_state)
 
         self.assertIs(result, rollout_state)
-        self.assertEqual(result.tokens, [10, 11, 101, 999])
+        self.assertEqual(result.tokens.tolist(), [10, 11, 101, 999])
         self.assertEqual(result.finish_reason, "stop")
         self.assertEqual(result.status, Status.COMPLETED)
-        self.assertEqual(result.response_ids, [101, 999])
+        self.assertEqual(result.response_ids.tolist(), [101, 999])
         worker._safe_post_request.assert_not_awaited()
 
     async def test_partial_rollout_max_tokens_exhausted_completes_without_backend_request(self):
@@ -1163,11 +1164,11 @@ class TestRolloutWorker(unittest.IsolatedAsyncioTestCase):
         result = await worker.generate(rollout_state)
 
         self.assertIs(result, rollout_state)
-        self.assertEqual(result.tokens, [10, 11, 201, 202, 203])
+        self.assertEqual(result.tokens.tolist(), [10, 11, 201, 202, 203])
         self.assertEqual(result.sample_params.max_tokens, 0)
         self.assertEqual(result.finish_reason, "length")
         self.assertEqual(result.status, Status.COMPLETED)
-        self.assertEqual(result.response_ids, [201, 202, 203])
+        self.assertEqual(result.response_ids.tolist(), [201, 202, 203])
         worker._safe_post_request.assert_not_awaited()
 
     async def test_parallel_mock_rollout_errors_return_failed_status_and_messages(self):
@@ -1797,7 +1798,7 @@ class TestPartialRolloutHandler(unittest.IsolatedAsyncioTestCase):
         handler = PartialRolloutHandler()
 
         out = handler.preprocess(rollout_state, max_tokens=5)
-        self.assertEqual(out.tokens, [10, 11, 101, 102])
+        self.assertEqual(out.tokens.tolist(), [10, 11, 101, 102])
         self.assertEqual(out.sample_params.max_tokens, 3)
 
         out = await handler.postprocess(
@@ -1813,8 +1814,8 @@ class TestPartialRolloutHandler(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(out.response, "oldnew")
-        self.assertEqual(out.response_ids, [101, 102, 201, 202])
-        self.assertEqual(out.logprobs, [0.1, 0.2, 0.3, 0.4])
+        self.assertEqual(out.response_ids.tolist(), [101, 102, 201, 202])
+        np.testing.assert_allclose(out.logprobs, [0.1, 0.2, 0.3, 0.4], rtol=1e-6, atol=1e-6)
         self.assertEqual(out.finish_reason, "stop")
         self.assertEqual(out.status, Status.COMPLETED)
 
@@ -1862,7 +1863,7 @@ class TestPartialRolloutHandler(unittest.IsolatedAsyncioTestCase):
             completion_tokens=1,
         )
 
-        self.assertEqual(rollout_state.response_ids, [101, 102, 201, 202, 301])
+        self.assertEqual(rollout_state.response_ids.tolist(), [101, 102, 201, 202, 301])
         self.assertLessEqual(len(rollout_state.response_ids), max_tokens)
 
     async def test_postprocess_frees_old_routed_expert_refs_after_concat(self):

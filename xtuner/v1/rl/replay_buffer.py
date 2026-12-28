@@ -5,6 +5,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any, List, TypeAlias, Union
 
+import numpy as np
 import pandas as pd
 import ray
 import torch
@@ -18,7 +19,6 @@ from xtuner.v1.data_proto.rl_data import (
     refresh_seq_staleness,
     update_sample_version,
 )
-from xtuner.v1.data_proto.utils import calculate_seq_staleness
 from xtuner.v1.rl.observability import record_admission_decision
 from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
 from xtuner.v1.rl.utils import (
@@ -479,7 +479,8 @@ class ReplayBuffer:
             elif (
                 item.status == Status.ABORTED
                 and item.labels is None
-                and item.response_ids
+                and item.response_ids is not None
+                and len(item.response_ids) > 0
                 and token_stale_threshold is not None
             ):
                 # Partial responses have no training labels yet. Expire an entirely
@@ -487,9 +488,7 @@ class ReplayBuffer:
                 model_steps = item.response_model_steps
                 if model_steps is None or len(model_steps) != len(item.response_ids):
                     raise ValueError("response_model_steps must align with response_ids")
-                expired_mask[index] = all(
-                    calculate_seq_staleness(step, current_train_step) >= token_stale_threshold for step in model_steps
-                )
+                expired_mask[index] = bool(np.all((current_train_step - model_steps - 1) >= token_stale_threshold))
 
         # 3. return storage_status when no expired sample in group
         if not any(expired_mask):

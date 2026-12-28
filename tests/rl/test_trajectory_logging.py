@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
+
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop import agent_in_sandbox_loop as sandbox_impl
 from xtuner.v1.rl.agent_loop.sandbox_agent_loop.agent_in_sandbox_loop import (
@@ -118,8 +120,8 @@ class TestSandboxArtifactOwnership(unittest.IsolatedAsyncioTestCase):
             [segment.extra_fields["agent_tools"][0]["function"]["name"] for segment in segments],
             ["tool-0", "tool-1"],
         )
-        self.assertEqual([segment.prompt_ids for segment in segments], [[1], [1]])
-        self.assertEqual([segment.response_ids for segment in segments], [[10, 20], [11, 21]])
+        self.assertEqual([segment.prompt_ids.tolist() for segment in segments], [[1], [1]])
+        self.assertEqual([segment.response_ids.tolist() for segment in segments], [[10, 20], [11, 21]])
         self.assertEqual(item.artifacts, original_artifacts)
 
     async def test_parallel_tool_calls_counted_individually(self):
@@ -173,8 +175,8 @@ class TestSandboxArtifactOwnership(unittest.IsolatedAsyncioTestCase):
             str(state.session_id), "rendered-fixed", expected_request_ids=None, require_routed_experts=False
         )
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].labels, [-100, 10, 20])
-        self.assertEqual(result[0].logprobs, [0.0, -0.1, -0.2])
+        self.assertEqual(result[0].labels.tolist(), [-100, 10, 20])
+        np.testing.assert_allclose(result[0].logprobs, [0.0, -0.1, -0.2], rtol=1e-6, atol=1e-6)
         self.assertEqual(result[0].reward, {"score": 1.0})
         self.assertEqual(result[0].session_id, state.session_id)
         self.assertEqual(result[0].extra_fields["agent_trace_selection"]["retained_segment_indices"], [1])

@@ -200,7 +200,11 @@ class SGLangWorker(RolloutWorker):
                 payload["image_data"] = rollout_state.extra_fields["image_data"]
 
             if rollout_state.tokens is not None:
-                payload["input_ids"] = rollout_state.tokens
+                payload["input_ids"] = (
+                    rollout_state.tokens.tolist()
+                    if isinstance(rollout_state.tokens, np.ndarray)
+                    else rollout_state.tokens
+                )
             else:
                 text_prompt = self.tokenizer.apply_chat_template(
                     rollout_state.message, tokenize=False, add_generation_prompt=True

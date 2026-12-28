@@ -1146,10 +1146,17 @@ class RolloutWorker(SingleAcceleratorWorker):
             and rollout_state.sample_params.return_token_ids
             and rollout_state.routed_experts is not None
         ):
-            if self.enable_partial_rollout and rollout_state.response_ids:
+            if (
+                self.enable_partial_rollout
+                and rollout_state.response_ids is not None
+                and len(rollout_state.response_ids) > 0
+            ):
                 # Image placeholders are compressed on the wire; routes use expanded positions.
-                prompt_ids = rollout_state.extra_fields.get("train_prompt_ids", rollout_state.prompt_ids)
-                return routed_expert_row_count(len(prompt_ids or []) + len(rollout_state.response_ids))
+                prompt_ids = rollout_state.extra_fields.get("train_prompt_ids")
+                if prompt_ids is None:
+                    prompt_ids = rollout_state.prompt_ids
+                prompt_len = len(prompt_ids) if prompt_ids is not None else 0
+                return routed_expert_row_count(prompt_len + len(rollout_state.response_ids))
             # Built-in multi-turn loops append tokens; restarting clears routed_experts.
             return rollout_state.extra_fields.get("_r3_retained_num_rows", 0)
         return 0

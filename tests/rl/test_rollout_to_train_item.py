@@ -54,7 +54,7 @@ class TestTrainBatchContract(unittest.TestCase):
     ) -> TrainBatch:
         adapter = distillation if distillation is not None else DistillationTrainerAdapter(None)
         if pack_max_length is None:
-            pack_max_length = sum(len(state.labels or []) - 1 for state in states)
+            pack_max_length = sum((len(state.labels) if state.labels is not None else 0) - 1 for state in states)
         return TrainBatch(
             states,
             RankPlan(global_indices=tuple(range(len(states))), steps=((tuple(range(len(states))),),)),

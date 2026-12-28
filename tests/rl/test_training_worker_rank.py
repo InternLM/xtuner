@@ -82,7 +82,7 @@ def _make_batch(
     trial_supervised_tokens: list[int] | None = None,
 ) -> TrainBatch:
     if pack_max_length is None:
-        pack_max_length = sum(len(state.labels or []) - 1 for state in states) or 16
+        pack_max_length = sum((len(state.labels) if state.labels is not None else 0) - 1 for state in states) or 16
     config = _worker_config(distillation_config, pack_max_length=pack_max_length)
     attr = _batch_attr(use_3d, pack_loss_keys, has_routed_experts)
     if trial_supervised_tokens is not None:

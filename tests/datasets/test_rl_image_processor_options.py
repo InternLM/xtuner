@@ -129,8 +129,8 @@ def test_teacher_compute_logprobs_sends_image_budgets(options, prefix_caching, m
 
     asyncio.run(score())
     assert len(requests) == 1
-    assert state.teacher_targets.tokens == [3, 4]
-    assert state.teacher_targets.logprobs == [-0.5, -0.7]
+    assert state.teacher_targets.tokens.tolist() == [3, 4]
+    np.testing.assert_allclose(state.teacher_targets.logprobs, [-0.5, -0.7], rtol=1e-6, atol=1e-6)
     assert state.extra_fields["teacher_score_time_s"] >= 0
     assert {key: value for key, value in state.extra_fields.items() if key != "teacher_score_time_s"} == original
 

@@ -307,7 +307,12 @@ def session_token_targets(
         raise ValueError(f"states and values must have the same length, got {len(states)} and {len(full_values)}")
     if not states:
         return [], []
-    masks = [torch.tensor(state.labels or [])[1:].ne(-100) for state in states]
+    masks = [
+        torch.as_tensor(state.labels[1:], dtype=torch.int64).ne(-100)
+        if state.labels is not None
+        else torch.empty(0, dtype=torch.bool)
+        for state in states
+    ]
     for state, values, mask in zip(states, full_values, masks):
         if values.numel() != mask.numel():
             raise ValueError(

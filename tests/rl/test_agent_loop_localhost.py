@@ -10,6 +10,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
+
 from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
 
@@ -88,12 +90,12 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
         get_store.assert_called_once_with()
         self.assertEqual(state.status, Status.COMPLETED)
         self.assertEqual(state.finish_reason, "stop")
-        self.assertEqual(state.input_ids, [1, 2, 3])
-        self.assertEqual(state.labels, [-100, 5, 6])
-        self.assertEqual(state.prompt_ids, [1])
-        self.assertEqual(state.response_ids, [2, 3])
-        self.assertEqual(state.input_ids, state.prompt_ids + state.response_ids)
-        self.assertEqual(state.logprobs, [0.0, 0.1, 0.2])
+        self.assertEqual(state.input_ids.tolist(), [1, 2, 3])
+        self.assertEqual(state.labels.tolist(), [-100, 5, 6])
+        self.assertEqual(state.prompt_ids.tolist(), [1])
+        self.assertEqual(state.response_ids.tolist(), [2, 3])
+        self.assertEqual(state.input_ids.tolist(), state.prompt_ids.tolist() + state.response_ids.tolist())
+        np.testing.assert_allclose(state.logprobs, [0.0, 0.1, 0.2], rtol=1e-6, atol=1e-6)
         self.assertIsNone(state.routed_experts)
         self.assertEqual(state.response, "answer")
 
@@ -144,11 +146,11 @@ class TestLocalhostTraceFields(unittest.IsolatedAsyncioTestCase):
                             await loop._fill_rollout_state(state, item)
                         continue
                     await loop._fill_rollout_state(state, item)
-                    self.assertEqual(state.input_ids, [1, 2, 3, 4])
-                    self.assertEqual(state.labels, [-100, 2, -100, 4])
-                    self.assertEqual(state.prompt_ids, [1])
-                    self.assertEqual(state.response_ids, [2, 3, 4])
-                    self.assertEqual(state.response_model_steps, [0, 1, 1])
+                    self.assertEqual(state.input_ids.tolist(), [1, 2, 3, 4])
+                    self.assertEqual(state.labels.tolist(), [-100, 2, -100, 4])
+                    self.assertEqual(state.prompt_ids.tolist(), [1])
+                    self.assertEqual(state.response_ids.tolist(), [2, 3, 4])
+                    self.assertEqual(state.response_model_steps.tolist(), [0, 1, 1])
                     self.assertEqual(state.extra_fields["request_ids"], ["r0", "r1"])
                     self.assertIsNone(state.routed_experts)
 

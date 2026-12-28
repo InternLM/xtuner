@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from xtuner.v1.data_proto.rl_data import RolloutState, TeacherTargets
@@ -50,7 +51,7 @@ class DistillationTrainerAdapter:
         self,
         state: RolloutState,
         *,
-        shifted_labels: Sequence[int],
+        shifted_labels: np.ndarray | Sequence[int],
     ) -> dict[str, torch.Tensor]:
         """Return all Teacher fields needed to populate one training batch."""
 
@@ -61,10 +62,18 @@ class DistillationTrainerAdapter:
         if self._config.loss_config.tool_protocol_mode != "off":
             fields["tool_protocol"] = self._protocol_rows(state, len(shifted_labels))
         if self._config.rollout_teachers:
-            target_start = next(
-                (index for index, label in enumerate(shifted_labels) if label != self._config.loss_config.ignore_idx),
-                len(shifted_labels),
-            )
+            if isinstance(shifted_labels, np.ndarray):
+                valid_indices = np.flatnonzero(shifted_labels != self._config.loss_config.ignore_idx)
+                target_start = int(valid_indices[0]) if len(valid_indices) > 0 else len(shifted_labels)
+            else:
+                target_start = next(
+                    (
+                        index
+                        for index, label in enumerate(shifted_labels)
+                        if label != self._config.loss_config.ignore_idx
+                    ),
+                    len(shifted_labels),
+                )
             if state.teacher_targets is None:
                 raise ValueError(f"Rollout state has no Teacher targets: rollout_id={state.rollout_id}")
             expected_kind = "sampled" if self._config.loss_config.uses_sampled_token_targets else "topk"
@@ -121,7 +130,7 @@ class DistillationTrainerAdapter:
     def _align_rollout_teacher_targets(
         targets: TeacherTargets,
         *,
-        shifted_labels: Sequence[int],
+        shifted_labels: np.ndarray | Sequence[int],
         target_start: int,
         ignore_idx: int,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -130,7 +139,12 @@ class DistillationTrainerAdapter:
             raise ValueError(
                 f"Teacher target_start must be within the shifted sequence: {target_start} vs {sequence_length}"
             )
-        if any(label != ignore_idx for label in shifted_labels[:target_start]):
+        has_non_ignored_prefix = (
+            bool(np.any(shifted_labels[:target_start] != ignore_idx))
+            if isinstance(shifted_labels, np.ndarray)
+            else any(label != ignore_idx for label in shifted_labels[:target_start])
+        )
+        if has_non_ignored_prefix:
             raise ValueError("Teacher target prefix must contain only ignored labels")
 
         expected_rows = sequence_length - target_start
@@ -141,21 +155,18 @@ class DistillationTrainerAdapter:
             )
 
         if targets.kind == "sampled":
-            sampled_logprobs = cast(list[float], targets.logprobs)
-            return (
-                torch.tensor([0.0] * target_start + sampled_logprobs, dtype=torch.float32).unsqueeze(0),
-                None,
-            )
+            sampled_logprobs = torch.tensor(targets.logprobs, dtype=torch.float32)
+            if target_start > 0:
+                sampled_logprobs = torch.cat([torch.zeros(target_start, dtype=torch.float32), sampled_logprobs])
+            return sampled_logprobs.unsqueeze(0), None
 
-        topk_tokens = cast(list[list[int]], targets.tokens)
-        topk_logprobs = cast(list[list[float]], targets.logprobs)
-        top_k = len(topk_logprobs[0])
-        prompt_tokens = [[0] * top_k for _ in range(target_start)]
-        prompt_logprobs = [[0.0] * top_k for _ in range(target_start)]
-        return (
-            torch.tensor(prompt_logprobs + topk_logprobs, dtype=torch.float32).unsqueeze(0),
-            torch.tensor(prompt_tokens + topk_tokens, dtype=torch.int64).unsqueeze(0),
-        )
+        topk_tokens = torch.as_tensor(targets.tokens, dtype=torch.int64)
+        topk_logprobs = torch.tensor(targets.logprobs, dtype=torch.float32)
+        top_k = topk_logprobs.shape[1]
+        if target_start > 0:
+            topk_logprobs = torch.cat([torch.zeros((target_start, top_k), dtype=torch.float32), topk_logprobs], dim=0)
+            topk_tokens = torch.cat([torch.zeros((target_start, top_k), dtype=torch.int64), topk_tokens], dim=0)
+        return topk_logprobs.unsqueeze(0), topk_tokens.unsqueeze(0)
 
     def reward_scalars(
         self,

@@ -446,7 +446,7 @@ def test_teacher_scores_each_segment_once_at_the_configured_stage(tmp_path, mode
                 assert len(rig.teacher_calls) == (0 if policy == "rejected" else 4)
             else:
                 assert len(parts) == 4 and Counter(part.session_id for part in parts) == {21: 2, 22: 2}
-                assert all(part.teacher_targets.logprobs == [-0.5] for part in parts)
+                assert all(part.teacher_targets.logprobs.tolist() == [-0.5] for part in parts)
                 assert len(rig.teacher_calls) == 4
                 assert len({tuple(request["input_ids"]) for request in rig.teacher_calls}) == 4
             assert not await get_store().list_sessions.remote()
@@ -485,7 +485,7 @@ def test_failed_and_unsupervised_parts_never_reach_teacher(tmp_path, policy):
             assert Counter(part.session_id for part in parts) == {21: 1, 22: 2}
             assert len(rig.teacher_calls) == 3
             assert all(8 not in request["input_ids"] for request in rig.teacher_calls)  # The silent branch's token.
-            assert all(part.teacher_targets.logprobs == [-0.5] for part in parts)
+            assert all(part.teacher_targets.logprobs.tolist() == [-0.5] for part in parts)
             assert len(loop.returned_parts) == 5
             discarded = [part for part in loop.returned_parts if part.train_meta is None]
             assert len(discarded) == 2 and all(part.input_ids is None for part in discarded)
@@ -563,7 +563,7 @@ def test_mask_truncated_turns_end_to_end_masks_turns_and_skips_teacher(tmp_path)
             )
             assert Counter(part.session_id for part in parts) == {21: 1, 22: 2}
             assert all(part.status == Status.COMPLETED and part.train_meta.supervised_tokens == 1 for part in parts)
-            assert all(part.teacher_targets.logprobs == [-0.5] for part in parts)
+            assert all(part.teacher_targets.logprobs.tolist() == [-0.5] for part in parts)
             # 仅 3 条正监督叶调用 Teacher，sid=21 的截断左叶与 sid=23 的两条截断叶均跳过 Teacher。
             assert len(rig.teacher_calls) == 3
             assert all(9 not in request["input_ids"] for request in rig.teacher_calls)
