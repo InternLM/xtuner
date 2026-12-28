@@ -49,6 +49,7 @@ from xtuner.v1.data_proto.messages.deepseek_v41_chat import (
     image_span,
 )
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
+from xtuner.v1.datasets.jsonl import JsonlDataset
 from xtuner.v1.datasets.mllm_tokenize_fn import DeepseekV41VLTokenizeFnConfig, DeepseekV41VLTokenizeFunction
 from xtuner.v1.datasets.mllm_tokenize_fn.deepseek_v41_image import plan_image_grid, preprocess_image
 from xtuner.v1.utils import IGNORE_INDEX, get_logger
@@ -583,6 +584,35 @@ class TestCachePath:
         function.set_state("runtime")
         with pytest.raises(ValueError, match="image placeholder"):
             function(item)
+
+    @pytest.mark.parametrize(
+        "bad_item",
+        [
+            None,
+            [],
+            [["messages", [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]]],
+        ],
+    )
+    def test_a_row_that_is_not_an_object_is_discarded(self, tokenizer, model_path, bad_item):
+        function = build(tokenizer, model_path)
+        function.set_state("cache")
+        cached = function(bad_item)
+        assert _discarded(cached) and cached["proxy_attn_flops"] == 0.0
+        function.set_state("runtime")
+        with pytest.raises(RuntimeError, match="TypeError"):
+            function(bad_item)
+
+    def test_multiprocess_cache_survives_null_row_and_keeps_valid_sample(
+        self, tokenizer, model_path, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XTUNER_TOKENIZE_WORKERS", "2")
+        valid = {"messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]}
+        anno_path = tmp_path / "mixed.jsonl"
+        anno_path.write_text(f"null\n{json.dumps(valid)}\n", encoding="utf-8")
+        function = build(tokenizer, model_path)
+        dataset = JsonlDataset(anno_path, tokenize_fn=function, cache_dir=tmp_path / "cache")
+        assert len(dataset) == 1
+        assert dataset[0]["input_ids"] == function(valid)["input_ids"]
 
 
 class TestConstruction:

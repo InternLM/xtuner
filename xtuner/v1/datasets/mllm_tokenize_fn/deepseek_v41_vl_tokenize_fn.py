@@ -190,8 +190,9 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         )
 
     def __call__(self, item: dict, media_root: str = "", **kwargs) -> DeepseekV41VLDataItem | CacheItem:
-        # 浅拷贝隔离临时 _chat 字段，避免污染调用方原始样本字典。
-        return super().__call__(dict(item), media_root=media_root, **kwargs)
+        # 仅对 Mapping 浅拷贝隔离临时 _chat 字段，非对象输入交由基类保护的 _collect_media 拒绝。
+        copied = dict(item) if isinstance(item, Mapping) else item
+        return super().__call__(copied, media_root=media_root, **kwargs)
 
     # ---- images ----
 
@@ -270,6 +271,8 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
     # ---- shared by the cache and the runtime paths ----
 
     def _collect_media(self, item: dict) -> tuple[list[str], list[str], dict]:
+        if not isinstance(item, Mapping):
+            raise TypeError("Expected a mapping sample")
         messages = item["messages"]
         if not all(isinstance(message, Mapping) for message in messages):
             raise TypeError("Expected a list of messages")
