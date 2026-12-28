@@ -153,22 +153,6 @@ def _tool_turn_for_segment(seg: "TokenizedSegment", offset: int, size: int) -> T
     return None
 
 
-def _collect_tool_turns(nodes: Sequence["TreeNode"], *, mask_truncated_turns: bool = False) -> list[ToolTurn]:
-    """Collect supervised tool turns in full, unshifted trace coordinates."""
-    turns = []
-    offset = 0
-    for node in nodes:
-        seg = node.value
-        assert seg is not None
-        size = len(seg.token_ids)
-        if not (mask_truncated_turns and seg.finish_reason == "length"):
-            turn = _tool_turn_for_segment(seg, offset, size)
-            if turn is not None:
-                turns.append(turn)
-        offset += size
-    return turns
-
-
 def _assemble_trace(
     nodes: List["TreeNode"],
     session_id: str,
@@ -200,21 +184,18 @@ def _assemble_trace(
     trace: dict[str, Any] = {"input_ids": [], "labels": [], "logprobs": []}
     expert_keys: List[Any] = []
     tool_call_counts: List[int | None] = []
+    tool_turns: list[ToolTurn] = []
     for node in nodes:
         node_val = node.value
         if not isinstance(node_val, TokenizedSegment):
             raise TypeError(f"Unexpected trace node value type: {type(node_val)!r}")
         assert node_val.labels is not None
         assert node_val.logprobs is not None
+        offset = len(trace["input_ids"])
+        size = len(node_val.token_ids)
         trace["input_ids"].extend(node_val.token_ids)
-        if (
-            mask_truncated_turns
-            and node_val.finish_reason == "length"
-            and len(node_val.labels) == len(node_val.token_ids)
-        ):
-            trace["labels"].extend([-100] * len(node_val.token_ids))
-        else:
-            trace["labels"].extend(node_val.labels)
+        mask_turn = mask_truncated_turns and node_val.finish_reason == "length" and len(node_val.labels) == size
+        trace["labels"].extend([-100] * size if mask_turn else node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
         if node_val.image_data:
             trace.setdefault("image_data", []).extend(node_val.image_data)
@@ -226,6 +207,10 @@ def _assemble_trace(
         elif any(label != -100 for label in node_val.labels):
             # Assistant turn written before the field existed: count unknown.
             tool_call_counts.append(None)
+        if include_tool_turns and not mask_turn:
+            turn = _tool_turn_for_segment(node_val, offset, size)
+            if turn is not None:
+                tool_turns.append(turn)
     trace["routed_experts"] = _resolve_routed_experts(expert_keys, session_id)
     # Ownership marker travels with partial/legacy exports too, so timeout states detach instead of freeing.
     trace["routed_experts_shared"] = bool(getattr(nodes[0].value, "routed_experts_shared", False)) if nodes else False
@@ -250,7 +235,7 @@ def _assemble_trace(
         trace["prompt_ids"] = []
     trace["response_ids"] = list(trace["input_ids"][prompt_token_count:])
     if include_tool_turns:
-        trace["tool_turns"] = _collect_tool_turns(nodes, mask_truncated_turns=mask_truncated_turns)
+        trace["tool_turns"] = tool_turns
     return trace
 
 
@@ -607,7 +592,9 @@ class RolloutTraceStore:
         for rid in leaves:
             text, terminal = selected[rid]
             expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
-            trace = self.export_training_trace(session_id, text, expected_request_ids=expected_ids)
+            trace = self.export_training_trace(
+                session_id, text, expected_request_ids=expected_ids, mask_truncated_turns=False
+            )
             if require_routed_experts and trace["routed_experts"] is None:
                 return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
             path, node = [], terminal
