@@ -450,6 +450,8 @@ class TrainingController:
             pack_seed=worker_cfg.pack_seed,
             pack_extra_buffer_size=worker_cfg.pack_extra_buffer_size,
         )
+        # Bypass balanced LPT for multi-step sample reduction to avoid introducing new
+        # Trial-splitting regressions relative to baseline LPT.
         if not data_packer.supports_load_balance or (
             worker_cfg.optimizer_steps > 1 and worker_cfg.loss_cfg.loss_reduction == "sample"
         ):

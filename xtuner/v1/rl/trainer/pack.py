@@ -314,6 +314,8 @@ class RLDataPacker:
                 training Teacher index) balanced across DP ranks under ``lpt``.
             aux_loads (Sequence[int] | None): Optional per-sample non-negative integer
                 auxiliary load (e.g. visual patch count) balanced across DP ranks under ``lpt``.
+                Load balancing is heuristic (hard guarantees are capacity, full coverage,
+                cross-DP alignment, and zero Student pack inflation) and is not trial-atomic.
 
         Returns:
             tuple[PackedDataIndices, int]: The packed plan and the total padding tokens
@@ -542,17 +544,26 @@ class RLDataPacker:
             )
 
         # 1. Multi-group heuristic: assign per-group samples across DP ranks and pack each rank
-        # locally with LPT; keep it whenever it fits within global LPT's Student pack budget.
+        # locally with LPT; if visual-aware grouping exceeds global LPT's Student pack budget,
+        # retry pure multi-group packing before falling back to global LPT.
         global_packs: list[PackIndices] | None = None
         if self.dp_size > 1 and group_ids is not None and len(set(group_ids)) > 1:
-            per_dp: list[list[PackIndices]] = []
-            for samples in self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, active_aux):
-                s_lens = [data_lengths[index] for index in samples]
-                init_bins = max(self.optimizer_steps, math.ceil(sum(s_lens) / self.pack_max_length))
-                per_dp.append(get_lpt_pack_infos(samples, s_lens, self.pack_max_length, init_bins, dp_size=1))
+
+            def pack_grouped(aux: Sequence[int] | None) -> list[list[PackIndices]]:
+                result: list[list[PackIndices]] = []
+                for samples in self._assign_grouped_samples_to_dp(data_indices, data_lengths, group_ids, aux):
+                    s_lens = [data_lengths[index] for index in samples]
+                    init_bins = max(self.optimizer_steps, math.ceil(sum(s_lens) / self.pack_max_length))
+                    result.append(get_lpt_pack_infos(samples, s_lens, self.pack_max_length, init_bins, dp_size=1))
+                return result
+
+            per_dp = pack_grouped(active_aux)
             target_packs = max(len(packs) for packs in per_dp)
             if target_packs > min_per_dp:
                 global_packs = run_global_lpt()
+                if active_aux is not None and target_packs > len(global_packs) // self.dp_size:
+                    per_dp = pack_grouped(None)
+                    target_packs = max(len(packs) for packs in per_dp)
             if global_packs is None or target_packs <= len(global_packs) // self.dp_size:
                 for dp_rank, packs in enumerate(per_dp):
                     non_empty = sorted((p for p in packs if p), key=pack_load_key, reverse=True)

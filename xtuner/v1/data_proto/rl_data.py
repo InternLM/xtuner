@@ -103,7 +103,15 @@ def count_mm_patches(mm_info: MultimodalInfo | None) -> int:
         patches += sum(t * h * w for t, h, w in arr.reshape(-1, 3).tolist())
     if has_grid:
         return patches
-    return max(0, sum(mm_info.get("num_img_tokens") or []))
+    values = mm_info.get("num_img_tokens")
+    if values is None:
+        return 0
+    arr = np.asarray(values)
+    if arr.size == 0:
+        return 0
+    if arr.dtype.kind not in "iu":
+        raise ValueError(f"num_img_tokens must contain integer values, got dtype {arr.dtype}")
+    return max(0, sum(int(v) for v in arr.reshape(-1).tolist()))
 
 
 class RolloutFunctionCall(BaseModel):

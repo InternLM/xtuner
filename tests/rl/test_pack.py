@@ -423,6 +423,19 @@ class TestBalancedLPTPacker(unittest.TestCase):
                 if exact_baseline:
                     self.assertEqual(new_plan, base_plan)
 
+        # 多 Teacher+视觉超预算时先降级为纯多 Teacher，保住 Teacher dummy 收益且零 Student 包数膨胀
+        deg_lengths = [13, 9, 11, 2, 16, 9, 12, 5, 7, 3, 9, 8]
+        deg_gids = [1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0]
+        deg_aux = [1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0]
+        deg_plan, deg_base, deg_pad, deg_base_pad = self._assert_balanced(
+            16, 4, 1, deg_lengths, group_ids=deg_gids, aux_loads=deg_aux
+        )
+        self.assertEqual(deg_pad, deg_base_pad)
+        self.assertLess(
+            _teacher_repack_stats(deg_plan, deg_lengths, deg_gids, 16)[1],
+            _teacher_repack_stats(deg_base, deg_lengths, deg_gids, 16)[1],
+        )
+
         # 纯多模态路径：零包数膨胀且蛇形配对使各 DP 副负载极差 <= 50
         mm_lengths, aux = [10] * 8, [400, 350, 300, 250, 100, 50, 0, 0]
         mm_plan, _, mm_pad, base_mm_pad = self._assert_balanced(10, 4, 2, mm_lengths, aux_loads=aux)
@@ -558,10 +571,14 @@ class TestMultimodalPatchCount(unittest.TestCase):
             ({"image_grid_thw": np.array([[1, 2, 3]], dtype=np.int64), "num_img_tokens": [999]}, 6),
             ({"image_grid_thw": np.array([[1, 2**32, 2**32]], dtype=np.int64)}, 2**64),
             ({"image_grid_thw": np.empty((0, 3), dtype=np.int64), "num_img_tokens": [32, 64]}, 96),
+            ({"num_img_tokens": [np.int64(32), np.int64(64)]}, 96),
+            ({"num_img_tokens": np.array([32, 64], dtype=np.int64)}, 96),
             ({"num_img_tokens": [-10, 3]}, 0),
         ]
         for mm_info, expected in valid_cases:
-            self.assertEqual(count_mm_patches(mm_info), expected)  # type: ignore[arg-type]
+            res = count_mm_patches(mm_info)  # type: ignore[arg-type]
+            self.assertIs(type(res), int)
+            self.assertEqual(res, expected)
 
         invalid_cases = [
             ("image_grid_thw", "image_grid_thw", np.array([[1, 4]], dtype=np.int64)),
@@ -569,6 +586,8 @@ class TestMultimodalPatchCount(unittest.TestCase):
             ("image_grid_thw", "non-negative", np.array([[1, -4, 4]], dtype=np.int64)),
             ("image_grid_thw", "integer", np.array([[1.5, 4.0, 4.0]])),
             ("video_grid_thw", "integer", np.array([[True, False, True]])),
+            ("num_img_tokens", "integer", [10.5]),
+            ("num_img_tokens", "integer", [True, False]),
         ]
         for key, pattern, value in invalid_cases:
             with self.assertRaisesRegex(ValueError, pattern):
@@ -655,16 +674,16 @@ class TestDistillationPackingIntegration(unittest.TestCase):
         multi = self._adapter(["t0", "t1"])
         mm_100 = {"image_grid_thw": np.array([[1, 10, 10]], dtype=np.int64)}
 
-        # 1) 6 样本贯穿场景：4 个 DP rank 各分摊 100 patches 且均含 Teacher 0
+        # 1) 6 样本贯穿场景：4 个 DP rank 各分摊 100 patches、均含 Teacher 0，且 Teacher 1 跨 2 个 DP 均摊
         specs = [(20, "src_t0", None)] * 2 + [(10, "src_t0", mm_100)] * 2 + [(10, "src_t1", mm_100)] * 2
         states = [self._state(n, src, mm, rid=i) for i, (n, src, mm) in enumerate(specs)]
         plans = self._fit(states, workers_n=4, distillation=multi)
         self.assertEqual(
             [sum(count_mm_patches(states[i].mm_info) for i in p.global_indices) for p in plans], [100] * 4
         )
-        self.assertTrue(
-            all("src_t0" in {states[i].extra_fields["origin_data_source"] for i in p.global_indices} for p in plans)
-        )
+        dp_sources = [{states[i].extra_fields["origin_data_source"] for i in p.global_indices} for p in plans]
+        self.assertTrue(all("src_t0" in sources for sources in dp_sources))
+        self.assertEqual(sum("src_t1" in sources for sources in dp_sources), 2)
 
         # 2) 非 LPT 与 dp_size=1 均在 Controller 规划阶段旁路（不调用 Teacher 路由，计划与无蒸馏等价）
         valid_two = [self._state(8, "src_t0", rid=0), self._state(8, "src_t1", rid=1)]
@@ -678,12 +697,13 @@ class TestDistillationPackingIntegration(unittest.TestCase):
                 self._fit(valid_two, workers_n=2, rep=2, strategy="lpt"),
             )
 
-        # 3) loss_reduction="sample" 且 optimizer_steps > 1 时旁路新调度，不拆散多段 Trial
+        # 3) loss_reduction="sample" 且 optimizer_steps > 1 时旁路新均衡调度（不引入相对基线的新回归）
         trials = [
-            self._state(128, mm=mm, sid=sid, rid=i)
+            self._state(128, src="src_t0", mm=mm, sid=sid, rid=i)
             for i, (sid, mm) in enumerate([(0, mm_100), (0, None), (1, mm_100), (1, None)])
         ]
-        self._fit(trials, workers_n=2, cap=128, steps=2, reduction="sample")
+        with patch.object(multi, "train_teacher_indices", side_effect=AssertionError("must bypass")):
+            self._fit(trials, workers_n=2, cap=128, steps=2, reduction="sample", distillation=multi)
 
 
 if __name__ == "__main__":
