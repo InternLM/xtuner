@@ -170,7 +170,11 @@ class TestSandboxArtifactOwnership(unittest.IsolatedAsyncioTestCase):
         with patch.object(sandbox_impl, "get_store", return_value=store):
             result = await loop._build_rollout_states(state, item)
         store.export_training_trace.remote.assert_awaited_once_with(
-            str(state.session_id), "rendered-fixed", expected_request_ids=None, require_routed_experts=False
+            str(state.session_id),
+            messages=fixed,
+            tools=[],
+            expected_request_ids=None,
+            require_routed_experts=False,
         )
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].labels, [-100, 10, 20])

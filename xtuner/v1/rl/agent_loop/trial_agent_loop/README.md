@@ -225,13 +225,13 @@ flowchart LR
 - **从日志判断超时预算是否不合理**（`observability/`、`attempts.jsonl`、训练日志）：停顿窗口前后集中出现 `MODEL_REQUEST_FAILED`（ReadTimeout/超时）说明 `model_request` 小于 `wait_timeout` 或流式空闲超时偏小；训练恢复前后大量 `AGENT_TIMEOUT` 且远未到 `max_turns` 说明 `agent`/`attempt` 未覆盖跨步停顿；长轨迹尾部或验分前出现 `SANDBOX_TERMINATED`/沙盒 `404` 提前消失说明 `sandbox_ttl` 短于实际 attempt 生命周期；频繁 `VERIFIER_TIMEOUT`/`JOB_TIMEOUT` 时检查 `attempt` 减去 `agent` 后留给 verify 的窗口是否不足，或 `command` 是否偏小杀掉了合法长编译/训练命令。结合超时/失败轨迹占比与 `queue_wait`，再判断是单纯放大预算还是需同步优化并发/推理速度。
 - 平台 RPC 的外层总预算是唯一取消期限，HTTP 库默认读超时不能提前截断文件上传等调用；原生状态轮询保留短预算，一次性终态日志读取使用调用方请求预算。真实 HTTP 回归见 `test_platform_rpc_and_native_logs_use_requested_deadline`。
 - `run_agent` 成功返回前停止工具、调用 `TrialContext.finish_session()` 并快照产物，之后才投放验证器。模型结算接口由会话组件提供；缺失或未结算会阻止判分，不能用空实现绕过。
-- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，沿用 #2352 的真实 Trie 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支默认不追加格式掩码，可设 `glm_tool_protocol_mode="mask"` 屏蔽学生侧工具调用错误。`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
+- 门控服务校验真实 token、logprob、权重版本和 MoE 路由后，通过 `SessionForest` 2-RPC 写入。请求终止节点仅补充 messages/tools/finish_reason；没有请求图主存储或缓存祖先列表。`RolloutTraceStore.export_session(sid, observed_request_ids)` 临时枚举已观测终止节点，复用基线严格导出，共享祖先只监督一次；`enable_last_assistant_rollback` 默认关闭，开启时复用 #2327 的唯一替换判定。保留分支默认不追加格式掩码，可设 `glm_tool_protocol_mode="mask"` 屏蔽学生侧工具调用错误。`mask_truncated_turns` 默认开启，将 `finish_reason == "length"` 的单轮标签掩码为 `-100`（不改写终态 `finish_reason`，早期正常轮仍保留监督；0 监督叶在 Teacher 打分与训练准入前丢弃；依赖截断叶施加惩罚的场景如 `OverlongRLOO` 可显式传 `False`），并记入四项账本 `observed_generated_tokens = supervised_tokens + rollback_dropped_tokens + unpromoted_ancestor_tokens + truncated_masked_tokens`。
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
-- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
+- 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。`export_session` 与按结构化 messages 匹配的 `export_training_trace` 共用同一物化内核。相同 SID、相同完整文本的独立采样作为独立兄弟节点共存，原采样不覆盖，不自动重放；重复 `request_id` 显式拒写。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
 - 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
 - EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
-- SessionServer 按请求模板构造真实 token，校验后写入本轮 delta/response；Trie 父指针保留真实路径。导出时 None 表示选择服务端已提交请求，空列表表示没有观测；显式观测必须覆盖路径上的全部请求来源，不能由节点 ID 补齐。正常观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
+- SessionServer 按请求模板构造真实 token，校验后写入本轮 delta/response；`SessionForest` 以 `parent_seq` 保留真实路径。导出时 None 表示选择服务端已提交请求，空列表表示没有观测；显式观测必须覆盖路径上的全部请求来源，不能由节点 ID 补齐。正常观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
 - 分支 RolloutState 先接管共享引用，再释放 Store 会话。组过滤按独立 session 计数，默认至少 2 次有效 Attempt 且奖励有变化；多个叶分支不会增加独立尝试数量。
 - 训练中的 SIGINT/SIGTERM 只取消主任务一次，等原 CPU Trial 完成异步收尾，再关闭 RolloutController 的后端、SessionServer 与代理路由，最后断开 Ray；重复信号不会跳过清理。训练异常优先保留，独立关闭失败仍对外报错。
 
@@ -294,7 +294,7 @@ flowchart LR
 
 原生图片轨迹保留后端实际 token；训练回放同时校验 image token 总数及每张图连续 span 的长度与 HF grid 推导的占位数一致，总数相同但逐图错位也必须拒绝。公开回归见 `tests/rl/test_session_server_multimodal.py`。
 
-SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入Trie。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
+SessionServer沿用基线的线性转发流程；`on_response`在真实模板、token/logprob和R3校验完成后写入SessionForest。`export_session`先校验观测与真实父路径、确定原始叶子，再应用回滚结果并复用`export_training_trace`的严格来源校验；共享监督按实际节点去重，借用同一请求的prompt不会误屏蔽其另一个分支上的独有response。客户端断流仍排空上游，有trace时提交前不发送DONE；不把HTTP完成当作后端已停止。
 
 `TrialAgentLoop.generate_sample`总是返回非空`list[RolloutState]`：训练成功返回全部TITO分段，业务失败返回`[failed_state]`并保留原始Failure与无分数状态。分段共享SID和Attempt评分，不再通过`extra_fields`携带隐藏的分段列表。评测模式返回单个轻量结果，每个SID只记录一次真实执行成绩。
 
@@ -374,16 +374,6 @@ flowchart LR
 
 原生mini-swe及工具环境的独立解释器、静态Harness注册和CLI信号策略见 [插件说明](../../../../../plugins/mini_agent/README.md)。使用完整离线运行包时，不向题目Python安装SDK，不用控制环境的PYTHONPATH加载工具。最终维护依据仍是公开行为、真实CPU Trial与实际集群配方的结果。
 
-## 同文本独立采样的后续验收
+## 同文本独立采样契约
 
-当前以 #2352 的单值文本 Trie 为边界；不同文本分支、严格来源、回滚选段和引用交接继续由公开测试覆盖。同 SID、同完整文本再次生成会显式拒绝，验证见 `test_repeated_full_text_is_rejected_without_overwriting_the_original` 与真实 HTTP 的 `test_http_same_full_text_conflict_is_explicit_and_preserves_the_first_sample`。
-
-单轮成功的零token回复若与输入渲染在同一边界，只将终态元数据放在本轮新输入delta上；保留真实输入、版本和R3，不插入同键空value，不覆盖缓存节点。原无监督分段过滤、Teacher跳过及超时恢复校验继续生效；再次独立采样相同文本仍拒绝。
-
-以下扩展验收移到独立存储 PR，保留实施前 `53cae1d5` 的测试与历史 RED/GREEN 作为证据，不把整套轨迹测试跳过：
-
-- 同 SID 两次完整文本相同但 request_id 不同，均成功保存，各自的真实 token/logprob/版本/R3 可独立导出。原用例：`test_repeated_text_keeps_independent_generations_and_uses_latest_parent`。
-- 同文本多版本可按 expected request IDs 精确读取较早采样；旧 partial API 的最近采样语义及共享引用释放仍保持。原用例：`test_legacy_exports_read_committed_request_graph_without_ambiguous_text_lookup`。
-- 通过真实 HTTP 完成两次同文本独立采样和后续续接，不覆盖前一采样，不重放模型请求。原用例：`test_http_commits_distinct_generations_and_exports_the_observed_request_graph`。
-
-显式续接较早的同文本请求、祖先存储布局与内存收益须另行设计和测量；不由本轮恢复 Trie 的冒烟结果推断其已受支持。
+会话存储采用 `SessionForest` 2-RPC 模型：同 SID、同完整文本再次生成（含 0-token 空回复）作为独立兄弟节点落盘并各自保留真实采样结果，重复 `request_id` 显式拒写，同 SID 并发仍由请求门控拒绝。显式续接较早的同文本请求仍未支持；公开行为回归见 [`test_session_server_forest_blackbox.py`](../../../../../tests/rl/session_server/test_session_server_forest_blackbox.py) 的 `test_same_full_text_independent_writes_return_200_siblings`。

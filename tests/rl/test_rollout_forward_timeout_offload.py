@@ -243,7 +243,9 @@ async def test_forward_timeout_waits_for_ordinary_offload(
             await pause
             assert sorted(events) == [("pause", 0), ("pause", 1)]
             healthy_trace = await store.export_training_trace.remote(
-                "healthy", "user:healthy\nassistant:ok", expected_request_ids=[json.loads(healthy_body)["id"]]
+                "healthy",
+                messages=[{"role": "user", "content": "healthy"}, {"role": "assistant", "content": "ok"}],
+                expected_request_ids=[json.loads(healthy_body)["id"]],
             )
             assert healthy_trace["response_model_steps"] == [0]
 
@@ -272,7 +274,9 @@ async def test_forward_timeout_waits_for_ordinary_offload(
             assert timed_out_stopped.is_set()
             assert (await servers[0].request_status())["pending_backend"] == {}
             prior_trace = await store.export_training_trace.remote(
-                "timed-out", "user:prior\nassistant:ok", expected_request_ids=[json.loads(prior_body)["id"]]
+                "timed-out",
+                messages=[{"role": "user", "content": "prior"}, {"role": "assistant", "content": "ok"}],
+                expected_request_ids=[json.loads(prior_body)["id"]],
             )
             assert prior_trace["response_model_steps"] == [0]
             with pytest.raises(RuntimeError, match="confirmed offload and onload"):
@@ -285,7 +289,9 @@ async def test_forward_timeout_waits_for_ordinary_offload(
             new_status, new_body = await post(0, "timed-out", "after offload")
             assert new_status == 200
             new_trace = await store.export_training_trace.remote(
-                "timed-out", "user:after offload\nassistant:ok", expected_request_ids=[json.loads(new_body)["id"]]
+                "timed-out",
+                messages=[{"role": "user", "content": "after offload"}, {"role": "assistant", "content": "ok"}],
+                expected_request_ids=[json.loads(new_body)["id"]],
             )
             assert new_trace["response_model_steps"] == [1]
         finally:
