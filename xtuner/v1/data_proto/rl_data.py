@@ -61,7 +61,7 @@ class Status(Enum):
 
 class MultimodalInfo(TypedDict):
     # 使用TypedDict给出pixel_values的类型提示
-    pixel_values: NotRequired[np.ndarray | RayObjectRef | None]
+    pixel_values: NotRequired[np.ndarray | RayObjectRef | list[RayObjectRef] | None]
     image_grid_thw: NotRequired[np.ndarray | None]
     num_img_tokens: NotRequired[list[int]]
     pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
@@ -174,6 +174,8 @@ class RolloutState(BaseModel):
     routed_experts: np.ndarray | RayObjectRef | list[RayObjectRef] | None = None
     # request-aware trace refs are shared with sibling segments; cleanup detaches instead of freeing them.
     routed_experts_shared: bool = False
+    # Single-image refs are shared with the process-local cache; cleanup detaches instead of freeing them.
+    mm_info_shared: bool = False
     finish_reason: str | None = None
     # response_model_steps：记录 response_ids 中每个 token 来自哪个 model_step，与 response_ids 长度相同。
     # 环境/工具等非模型生成位沿用所在 rollout cycle 的 model_step 占位（勿填 0，避免污染 min() 语义）。
@@ -206,6 +208,11 @@ class RolloutState(BaseModel):
             self.rollout_id = self.uid
         else:
             self.uid = self.rollout_id
+
+    def __setstate__(self, state: Any) -> None:
+        super().__setstate__(state)
+        # Older pickles / replay-buffer checkpoints predate ``mm_info_shared``.
+        self.__dict__.setdefault("mm_info_shared", False)
 
     def set_training_fields(self, *, input_ids: list[int], labels: list[int], logprobs: list[float] | None) -> None:
         """Validate and publish the full, unshifted training fields.
@@ -364,6 +371,10 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     if rollout_state.routed_experts_shared:
         rollout_state.routed_experts = None
         rollout_state.routed_experts_shared = False
+    # Single-image refs are shared with the process-local cache and sibling segments; detach only.
+    if rollout_state.mm_info_shared:
+        rollout_state.mm_info = None
+        rollout_state.mm_info_shared = False
     refs: list[ObjectRef] = []
 
     def clear_object_refs(value: Any) -> Any:

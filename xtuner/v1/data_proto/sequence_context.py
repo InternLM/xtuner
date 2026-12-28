@@ -403,7 +403,10 @@ class SequenceContext:
             if seq_ctx.inputs_embeds is not None:
                 inputs_embeds.append(seq_ctx.inputs_embeds)
             if seq_ctx.pixel_values is not None:
-                pixel_values.append(seq_ctx.pixel_values)
+                if isinstance(seq_ctx.pixel_values, list):
+                    pixel_values.extend(seq_ctx.pixel_values)
+                else:
+                    pixel_values.append(seq_ctx.pixel_values)
             if seq_ctx.image_grid_thw is not None:
                 image_grid_thw.append(seq_ctx.image_grid_thw)
             if seq_ctx.num_img_tokens is not None:

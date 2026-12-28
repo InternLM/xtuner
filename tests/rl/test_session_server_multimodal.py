@@ -3454,6 +3454,8 @@ def _fake_ray_object_store(monkeypatch) -> dict[ray.ObjectRef, object]:
         "get",
         lambda refs: store[refs] if isinstance(refs, ray.ObjectRef) else [store[ref] for ref in refs],
     )
+    # Exercise the no-Ray fallback path deterministically even when a module-level Ray fixture is alive.
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
     return store
 
 
@@ -3618,7 +3620,10 @@ class TestTrialAgentLoopMultimodal:
                 assert part.input_ids == [*prompt_ids, 8]
                 assert "image_processor_kwargs" not in part.extra_fields
                 assert part.extra_fields["image_data"] == [image_uri()]
-                assert isinstance(part.mm_info["pixel_values"], ray.ObjectRef)
+                pixel_refs = part.mm_info["pixel_values"]
+                assert isinstance(pixel_refs, list) and len(pixel_refs) == 1
+                assert isinstance(pixel_refs[0], ray.ObjectRef)
+                assert part.mm_info_shared is True
                 assert part.mm_info["image_grid_thw"].tolist() == [[1, 4, 4]]
                 assert part.position_ids.shape == (3, 1, len(prompt_ids))
                 assert part.train_meta.position_layout == "mrope_3d"

@@ -1051,8 +1051,9 @@ class BaseRLTrainer:
         """Release the consumed batch's trace sessions and remaining remote
         refs.
 
-        Trace-owned routed-expert refs are released with their session; everything
-        else (ordinary routed refs and pixels) is freed once, deduplicated.
+        Trace-owned routed-expert refs are released with their session; shared single-image pixel refs are detached
+        and left to Ray reference counting; everything else (ordinary routed refs and pixels) is freed once,
+        deduplicated.
 
         Args:
             train_batch (list[list[RolloutState]]): The batch that was fully consumed.
@@ -1064,6 +1065,9 @@ class BaseRLTrainer:
         refs: list[ray.ObjectRef] = []
         for group in train_batch:
             for state in group:
+                if state.mm_info_shared:
+                    state.mm_info = None
+                    state.mm_info_shared = False
                 pixels = [state.mm_info.get(name) for name in MM_PIXEL_FIELDS] if state.mm_info is not None else []
                 trace_released = state.session_id is not None and str(state.session_id) in released_sessions
                 routed = None if trace_released else state.routed_experts

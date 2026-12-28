@@ -53,6 +53,8 @@ def _install_fake_ray_put(monkeypatch) -> dict[ray.ObjectRef, object]:
         return ref
 
     monkeypatch.setattr(ray, "put", fake_put)
+    # Exercise the no-Ray trace storage fallback deterministically.
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
     return store
 
 
@@ -276,22 +278,59 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         local_store: dict[ray.ObjectRef, object] = {ref_img_a: img_a, ref_img_b: img_b, ref_vid_a: vid_a}
         mm_refs = {ref_img_a, ref_img_b, ref_vid_a}
         mm_ray_get_calls = 0
+        fetched_mm_refs: list[list[ray.ObjectRef]] = []
 
         def fake_ray_get(refs):
             nonlocal mm_ray_get_calls
             if any(r in mm_refs for r in refs):
                 assert sp_rank == 0, f"sp_rank={sp_rank} must not call ray.get for multimodal pixel refs"
                 mm_ray_get_calls += 1
+                fetched_mm_refs.append(list(refs))
             return [local_store[r] for r in refs]
 
-        # 1) resolve_mm_inputs: 多 DP 组隔离验证（DP=1 使用非零全局 src_rank=2），单 ref 零拷贝复用。
+        # 1) resolve_mm_inputs: 多 DP 组隔离验证（DP=1 使用非零全局 src_rank=2），无重复走单 Tensor 广播，有重复走唯一单块广播。
+        import xtuner.v1.rl.trainer.train_batch as tb
+
+        real_bc = tb.broadcast_batch
+        captured_payloads: list[object] = []
+
+        def spy_broadcast(payload, group):
+            if sp_rank == 0:
+                captured_payloads.append(payload)
+            return real_bc(payload, group)
+
         ctx_mm = _make_seq_ctx(4, pixel_values=[ref_img_a, ref_img_b], pixel_values_videos=[ref_vid_a])
-        with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
+        with (
+            patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get),
+            patch.object(tb, "broadcast_batch", side_effect=spy_broadcast),
+        ):
             resolve_mm_inputs(ctx_mm, sp_mesh=sp_mesh)
         assert mm_ray_get_calls == (2 if sp_rank == 0 else 0)
         assert ctx_mm.pixel_values.device.type == "cpu" and ctx_mm.pixel_values.dtype == torch.bfloat16
         assert ctx_mm.pixel_values.equal(torch.cat([img_a, img_b], dim=0))
         assert ctx_mm.pixel_values_videos.equal(vid_a)
+        if sp_rank == 0:
+            assert isinstance(captured_payloads[0], torch.Tensor)
+
+        # 1b) 重复 ref（含同 ID 不同 ObjectRef 包装实例）：仅 rank 0 拉唯一 ref，单块 unique_cat 广播并按原序还原。
+        captured_payloads.clear()
+        fetched_mm_refs.clear()
+        ref_img_a_alias = ray.ObjectRef(ref_img_a.binary())
+        ctx_dedup = _make_seq_ctx(4, pixel_values=[ref_img_a, ref_img_b, ref_img_a_alias, ref_img_a, ref_img_b])
+        with (
+            patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get),
+            patch.object(tb, "broadcast_batch", side_effect=spy_broadcast),
+        ):
+            resolve_mm_inputs(ctx_dedup, sp_mesh=sp_mesh)
+        assert ctx_dedup.pixel_values.equal(torch.cat([img_a, img_b, img_a, img_a, img_b], dim=0))
+        if sp_rank == 0:
+            assert fetched_mm_refs == [[ref_img_a, ref_img_b]]
+            unique_cat, row_counts, order = captured_payloads[0]  # type: ignore[misc]
+            assert row_counts == [7, 10] and order == [0, 1, 0, 0, 1]
+            assert isinstance(unique_cat, torch.Tensor) and unique_cat.nbytes == (7 + 10) * 5 * 2
+            assert unique_cat.equal(torch.cat([img_a, img_b], dim=0))
+        else:
+            assert fetched_mm_refs == []
 
         # 2) resolve_pack_refs: 像素走 SP rank 0 广播，routed_experts 保留 PR #2449 本地 SP 预分片。
         r0 = np.array([[[dp_rank, 32768], [40000, 65535]], [[10 + dp_rank, 32769], [50000, 65534]]], dtype=np.uint16)
@@ -304,7 +343,7 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         cfg = SimpleNamespace(n_routed_experts=65536, num_hidden_layers=2, num_experts_per_tok=2)
         with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
             resolve_pack_refs(ctx_pack, model_cfg=cfg, pack_max_length=2, sp_mesh=sp_mesh)
-        assert mm_ray_get_calls == (3 if sp_rank == 0 else 0)
+        assert mm_ray_get_calls == (4 if sp_rank == 0 else 0)
         assert ctx_pack.pixel_values.equal(pix)
         assert ctx_pack.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))
         assert ctx_pack.split(sequence_parallel_mesh=sp_mesh).rollout_routed_experts is ctx_pack.rollout_routed_experts

@@ -593,13 +593,19 @@ def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | Non
     return group
 
 
+def _fetch_unique_mm_refs(refs: list[ray.ObjectRef]) -> tuple[list[torch.Tensor], list[int]]:
+    positions: dict[ray.ObjectRef, int] = {}
+    order = [positions.setdefault(ref, len(positions)) for ref in refs]
+    return [torch.as_tensor(item) for item in ray.get(list(positions))], order
+
+
 def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
     """Materialize multimodal pixel-value object refs into one CPU tensor.
 
-    When ``sp_mesh`` has ``size() > 1`` and a supported distributed process
-    group (NCCL or Gloo), only ``sp_rank == 0`` calls ``ray.get`` and
-    broadcasts the concatenated CPU tensor to the rest of the SP group via
-    :func:`broadcast_batch`. Unsupported backends (e.g. HCCL) fall back to
+    Repeated refs in one field are fetched once and expanded back in original
+    order. Under SP (NCCL or Gloo), only ``sp_rank == 0`` calls ``ray.get`` and
+    broadcasts one contiguous tensor (plus ``(row_counts, order)`` when refs
+    repeat) via :func:`broadcast_batch`; unsupported backends fall back to
     per-rank ``ray.get``.
 
     Args:
@@ -618,20 +624,27 @@ def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = 
             f"{name} must be a list of Ray ObjectRef, got {type(value)}"
         )
         if sp_group is None:
-            setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+            items, order = _fetch_unique_mm_refs(value)
+            setattr(seq_ctx, name, torch.cat([items[i] for i in order], dim=0))
             continue
         # 仅 SP rank 0 拉取并拼接；异常时广播错误文本（而非 tensor）唤醒 follower，防止通信死锁。
         leader_exc: Exception | None = None
-        payload: torch.Tensor | str | None = None
+        payload: torch.Tensor | tuple[torch.Tensor, list[int], list[int]] | str | None = None
         if dist.get_rank(sp_group) == 0:
             try:
-                payload = torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
+                items, order = _fetch_unique_mm_refs(value)
+                packed = torch.cat(items, dim=0)
+                payload = (packed, [item.size(0) for item in items], order) if len(items) < len(order) else packed
             except Exception as exc:
                 leader_exc = exc
                 payload = f"{type(exc).__name__}: {exc}"
         resolved, _, _ = broadcast_batch(payload, sp_group)
         if isinstance(resolved, str):
             raise leader_exc or RuntimeError(f"SP rank 0 failed to resolve {name}: {resolved}")
+        if isinstance(resolved, tuple):
+            unique_cat, row_counts, order = resolved
+            views = torch.split(unique_cat, row_counts, dim=0)
+            resolved = torch.cat([views[i] for i in order], dim=0)
         setattr(seq_ctx, name, resolved)
 
 
