@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 
 from transformers import PreTrainedTokenizer
 from xtuner.v1.data_proto.messages import ChatMessages, Glm52ChatMessages, Glm53ChatMessages, Qwen35ChatMessages
+from xtuner.v1.data_proto.messages.deepseek_v41_chat import DeepseekV41ChatMessages
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.data_item import CacheItem, DataItem
 from xtuner.v1.utils import get_logger
@@ -107,6 +108,47 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
         return self._hash
 
 
+class DeepseekV41TokenizeFunction(OpenaiTokenizeFunction):
+    """The text SFT entry point of DeepSeek-V4.1.
+
+    ``OpenaiTokenizeFunction.hash`` covers the source of ``__call__`` and ``__init__``: a template
+    added to them changes the hash every other model keeps its caches under. A template whose
+    renderer is a class of its own is a subclass instead; ``OpenaiTokenizeFunctionConfig.build``
+    hands it out by template.
+    """
+
+    @with_proxy_attention_flops
+    def __call__(self, item: dict | list, **kwargs) -> DataItem | CacheItem:
+        tools = None
+        if isinstance(item, dict) and "tools" in item:
+            tools = item["tools"]
+        if isinstance(item, dict) and "messages" in item:
+            item = item["messages"]
+        if isinstance(item, dict) and "dialogs" in item:
+            item = item["dialogs"]
+
+        # JsonlDataset removes damaged samples whose cached token count is zero.
+        if not item:
+            return CacheItem(num_tokens=0)
+
+        tokenized = DeepseekV41ChatMessages(messages=item, tools=tools).tokenize(self.tokenizer, self.chat_template)
+        input_ids, labels = tokenized["input_ids"], tokenized["labels"]
+        if self.max_length is not None and len(input_ids) > self.max_length:
+            logger.info(
+                f"WARNING: input_ids length {len(input_ids)} exceeds model_max_length {self.max_length}. truncated!"
+            )
+            input_ids, labels = input_ids[: self.max_length], labels[: self.max_length]
+        return DataItem(input_ids=input_ids, labels=labels, num_tokens=len(input_ids))
+
+    def hash(self) -> str:
+        # Renderer changes are not included in the entry-point source hash.
+        return f"{super().hash()}_deepseek_v41_chat_v1"
+
+
+# A template whose entry point is a subclass of the OpenAI one.
+_TOKENIZE_FUNCTION_OF_TEMPLATE = {"deepseek-v4.1": DeepseekV41TokenizeFunction}
+
+
 # TODO: Maybe rename
 class OpenaiTokenizeFunctionConfig(BaseModel):
     model_config = ConfigDict(title="Base dataset config for xtuner", extra="forbid")
@@ -117,7 +159,7 @@ class OpenaiTokenizeFunctionConfig(BaseModel):
     def build(
         self, tokenizer, tokenizer_hash: str | None = None, anno_name: str | None = None, **kwargs
     ) -> OpenaiTokenizeFunction:
-        return OpenaiTokenizeFunction(
+        return _TOKENIZE_FUNCTION_OF_TEMPLATE.get(self.chat_template, OpenaiTokenizeFunction)(
             tokenizer,
             chat_template=self.chat_template,
             hash=self.hash,

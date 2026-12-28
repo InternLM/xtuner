@@ -11,10 +11,14 @@ layers' gradients would never reach the compressor of the Full layer that produc
 import dataclasses
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils import _pytree
+
+
+if TYPE_CHECKING:
+    from .sequence import ShardAlignedRow
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,14 @@ class CSA2State:
             row, padding excluded.
         engram_hash_ids (torch.Tensor | None): Logical Engram table rows of shape ``[batch,
             sequence, engram_layers, hash_heads]``, hashed once per forward.
+        row_token_valid (torch.Tensor | None): Under sequence parallelism, the validity of the
+            tokens of the whole aligned row, of shape ``[batch, row_length]``; the other token
+            fields then cover only this rank's stretch of the row.
+        row_seq_ids (torch.Tensor | None): Under sequence parallelism, the document IDs of the
+            whole aligned row, of shape ``[batch, row_length]``.
+        query_start (int): Position of this rank's first token on the aligned row.
+        shard (ShardAlignedRow | None): Under sequence parallelism, the rank's stretch of the
+            aligned row, with the maps that gather the ranks' stretches.
     """
 
     token_valid: torch.Tensor | None = None
@@ -58,6 +70,10 @@ class CSA2State:
     candidates: torch.Tensor | None = None
     doc_offsets: tuple[int, ...] | None = None
     engram_hash_ids: torch.Tensor | None = None
+    row_token_valid: torch.Tensor | None = None
+    row_seq_ids: torch.Tensor | None = None
+    query_start: int = 0
+    shard: "ShardAlignedRow | None" = None
 
 
 def _flatten_state(state: CSA2State) -> tuple[list[Any], list[str]]:
