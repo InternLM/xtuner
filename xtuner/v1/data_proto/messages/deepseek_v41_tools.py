@@ -157,7 +157,7 @@ def render_tool_calls(
 
 
 def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group tool replies and user blocks without reordering media.
+    """Group tool replies and consecutive user blocks without reordering media.
 
     Args:
         messages (list[dict[str, Any]]): Messages including any parallel calls and their replies.
@@ -177,15 +177,27 @@ def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     pending = _call_ids(message.get("tool_calls") or [])
                 merged.append(message)
             continue
-        content = [block for message in group for block in _user_blocks(message)]
-        # Reorder only the result slots, leaving interleaved user content in place.
-        indices = [i for i, b in enumerate(content) if isinstance(b, Mapping) and b.get("type") == "tool_result"]
-        if indices or pending:
-            results = _ordered_results(pending, [content[i] for i in indices])
-            for i, result in zip(indices, results, strict=True):
-                content[i] = result
-        pending = []
-        merged.append({"role": "user", "content": content})
+        slots = []
+        for message in group:
+            if (
+                not merged
+                or merged[-1]["role"] != "user"
+                or (message["role"] != "tool" and merged[-1].get("task") is not None)
+            ):
+                entry: dict[str, Any] = {"role": "user", "content": []}
+                if message.get("task") is not None:
+                    entry["task"] = message["task"]
+                merged.append(entry)
+            content = merged[-1]["content"]
+            for block in _user_blocks(message):
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    slots.append((content, len(content)))
+                content.append(block)
+        if slots or pending:
+            results = _ordered_results(pending, [content[index] for content, index in slots])
+            for (content, index), result in zip(slots, results, strict=True):
+                content[index] = result
+            pending = []
     return merged
 
 
@@ -198,7 +210,9 @@ def iter_content_parts(message: Mapping[str, Any]) -> Iterator[str | Mapping[str
     Yields:
         str | Mapping[str, Any]: Text including separators, or an unmodified media block.
     """
-    content = message.get("content_blocks", message.get("content", ""))
+    content = message.get("content_blocks")
+    if content is None:
+        content = message.get("content", "")
     if isinstance(content, str):
         yield content
         return
@@ -245,9 +259,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
             raise ValueError("Expected an OpenAI function call")
         ids.append(_tool_id(call.get("id"), call["function"].get("id")))
-    if len(ids) > 1 and None in ids:
-        raise ValueError("Parallel tool calls require an ID for each call")
-    if len(set(ids)) != len(ids):
+    named = [key for key in ids if key is not None]
+    if len(set(named)) != len(named):
         raise ValueError("Duplicate tool call ID")
     return ids
 
@@ -255,6 +268,8 @@ def _call_ids(calls: list[dict[str, Any]]) -> list[str | None]:
 def _ordered_results(calls: list[str | None], results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not calls:
         raise ValueError("Tool result without a preceding assistant tool call")
+    if len(calls) > 1 and None in calls:
+        raise ValueError("Parallel tool calls require an ID for each call")
     unmatched = set(calls)
     by_id: dict[str | None, dict[str, Any]] = {}
     anonymous = None
@@ -283,7 +298,9 @@ def _ordered_results(calls: list[str | None], results: list[dict[str, Any]]) -> 
 
 
 def _user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
-    content = message.get("content_blocks", message.get("content", ""))
+    content = message.get("content_blocks")
+    if content is None:
+        content = message.get("content", "")
     if message["role"] == "tool":
         key = _tool_id(message.get("tool_call_id"), message.get("tool_use_id"))
         # 一条 tool 消息可聚合多次调用的输出。先拆成独立结果，再统一按调用编号排文本和图片。
