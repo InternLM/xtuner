@@ -25,6 +25,14 @@ except ImportError:
 logger = get_logger()
 
 
+def _epoch_offset(consumed: int, total_size: int) -> int:
+    """Preserve an exhausted iterator until the trainer advances the epoch."""
+    # 最后一批交付时 Trainer 还没有收到 StopIteration，零偏移只表示尚未取样。
+    if not consumed:
+        return 0
+    return consumed % total_size or total_size
+
+
 class ParallelSampler(Sampler):
     """The default data sampler for both distributed and non-distributed
     environment.
@@ -94,6 +102,9 @@ class ParallelSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         """Iterate the indices."""
+        if self.step == self.total_size:
+            self.step = 0
+            return
         # deterministically shuffle based on epoch and seed
         if self.shuffle:
             g = torch.Generator()
@@ -129,6 +140,9 @@ class ParallelSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
+            self.step = 0
         self.epoch = epoch
 
     def load_state_dict(self, state_dict) -> None:
@@ -148,10 +162,9 @@ class ParallelSampler(Sampler):
 
     def get_state_dict(self, total_consumed_steps: int):
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
         return {
             "epoch": self.epoch,
-            "step": step_mod,
+            "step": _epoch_offset(total_consumed_steps, self.total_size),
             "world_size": self.world_size,
             "shuffle": self.shuffle,
             "round_up": self.round_up,
@@ -236,6 +249,9 @@ class LengthGroupedSampler(Sampler):
 
     def __iter__(self) -> Iterator[int]:
         """Iterate the indices."""
+        if self.step == self.total_size:
+            self.step = 0
+            return
         if self.seed is not None:
             self.torch_generator.manual_seed(self.seed + self.epoch)
             self.random_generator.seed(self.seed + self.epoch)
@@ -273,6 +289,9 @@ class LengthGroupedSampler(Sampler):
         Args:
             epoch (int): Epoch number.
         """
+        # 恢复偏移只属于原 epoch。调用方可能在最后一批交付后、迭代器耗尽前切轮。
+        if epoch != self.epoch or self.step == self.total_size:
+            self.step = 0
         self.epoch = epoch
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -305,10 +324,9 @@ class LengthGroupedSampler(Sampler):
             dict: The state of the sampler.
         """
         # Attention! Do not set self.step here, or it will cause the next __iter__ to get less samples.
-        step_mod = total_consumed_steps % self.total_size
         return {
             "epoch": self.epoch,
-            "step": step_mod,
+            "step": _epoch_offset(total_consumed_steps, self.total_size),
             "world_size": self.world_size,
             "round_up": self.round_up,
             "num_samples": self.num_samples,
