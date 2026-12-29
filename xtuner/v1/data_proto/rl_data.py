@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, Mapping, TypeAlias, cast
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -72,6 +72,20 @@ class MultimodalInfo(TypedDict):
 # Tensor payload keys that the sampler moves into the Ray object store; SequenceContext mirrors them.
 MMPixelField: TypeAlias = Literal["pixel_values", "pixel_values_videos"]
 MM_PIXEL_FIELDS: tuple[MMPixelField, ...] = ("pixel_values", "pixel_values_videos")
+
+# Dtypes allowed for optional per-token auxiliary fields; names match both numpy and torch dtypes.
+AUX_TOKEN_FIELD_DTYPE_NAMES: tuple[str, ...] = (
+    "bool",
+    "uint8",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "float16",
+    "float32",
+    "float64",
+)
+_ALLOWED_AUX_TOKEN_DTYPES: frozenset[np.dtype[Any]] = frozenset(np.dtype(name) for name in AUX_TOKEN_FIELD_DTYPE_NAMES)
 
 
 class RolloutFunctionCall(BaseModel):
@@ -185,6 +199,9 @@ class RolloutState(BaseModel):
 
     input_ids: list[int] | None = None
     labels: list[int] | None = None
+    # Optional per-token auxiliary arrays aligned with the full, unshifted input_ids. XTuner passes them through
+    # without interpreting their meaning.
+    aux_token_fields: dict[str, np.ndarray] | None = None
     # 训练字段的唯一摘要；只有 set_training_fields / apply_response_mask / reset_response 维护它。
     train_meta: TrainMeta | None = None
 
@@ -214,6 +231,8 @@ class RolloutState(BaseModel):
         # 兼容早于 mm_info_shared 字段由 torch.save/pickle 落盘的历史 replay_buffer.pth：
         # Pydantic v2 的 __setstate__ 只恢复旧 __dict__，不会为新增字段回填默认值。
         self.__dict__.setdefault("mm_info_shared", False)
+        # Replay-buffer checkpoints may predate aux_token_fields.
+        self.__dict__.setdefault("aux_token_fields", None)
 
     def clone_for_attempt(
         self,
@@ -228,8 +247,9 @@ class RolloutState(BaseModel):
 
         Read-only prompt payloads (``message``, ``prompt_ids``, ``position_ids``, ``mm_info`` and
         dataset ``extra_fields`` values such as ``task``/``train_prompt_ids``) stay shared by
-        reference, so cloning never copies large token lists or pixel arrays. Callers must not
-        mutate those shared payloads in place; rebind the whole field instead.
+        reference, so cloning never copies large token lists or pixel arrays. The top-level
+        ``extra_fields``, ``sample_params`` and ``aux_token_fields`` containers stay isolated per
+        Attempt. Callers must not mutate shared payloads in place; rebind the whole field instead.
 
         When ``mm_info`` is shared with the derived Attempts, the source template is marked
         ``mm_info_shared`` as well, so dropping the template detaches its references without
@@ -262,16 +282,26 @@ class RolloutState(BaseModel):
                 # 只浅拷贝顶层 dict：隔离每份运行时写入，只读的 task/train_prompt_ids 等仍共享引用。
                 "extra_fields": dict(self.extra_fields),
                 "sample_params": self.sample_params.model_copy(deep=True),
+                "aux_token_fields": None if self.aux_token_fields is None else dict(self.aux_token_fields),
             }
         )
 
-    def set_training_fields(self, *, input_ids: list[int], labels: list[int], logprobs: list[float] | None) -> None:
+    def set_training_fields(
+        self,
+        *,
+        input_ids: list[int],
+        labels: list[int],
+        logprobs: list[float] | None,
+        aux_token_fields: dict[str, list | np.ndarray] | None = None,
+    ) -> None:
         """Validate and publish the full, unshifted training fields.
 
         Args:
             input_ids (list[int]): Full training sequence.
             labels (list[int]): Per-position targets, aligned with ``input_ids``.
             logprobs (list[float] | None): Full rollout logprobs, aligned with ``input_ids``.
+            aux_token_fields (dict[str, list | np.ndarray] | None): Optional per-token auxiliary
+                arrays aligned with ``input_ids``. ``None`` clears previously published aux fields.
 
         Returns:
             None
@@ -281,10 +311,12 @@ class RolloutState(BaseModel):
         target_labels = list(labels)
         full_logprobs = list(logprobs) if logprobs is not None else None
         meta = self._build_train_meta(input_ids=ids, labels=target_labels, logprobs=full_logprobs)
+        aux_fields = self._validate_aux_token_fields(aux_token_fields, expected_length=len(ids))
         # 验证成功后才赋值：训练字段、训练长度和摘要一起发布。
         self.input_ids = ids
         self.labels = target_labels
         self.logprobs = full_logprobs
+        self.aux_token_fields = aux_fields
         self.num_tokens = len(ids) - 1
         self.train_meta = meta
 
@@ -347,6 +379,7 @@ class RolloutState(BaseModel):
         # 基类 canonicalize 见 input_ids 非空会跳过重建，留下跨轮错位的训练字段。
         self.input_ids = None
         self.labels = None
+        self.aux_token_fields = None
         self.num_tokens = None
         self.train_meta = None
         # 保留 prompt / multimodal 上下文；不在此选择 status 或改 partial-rollout 策略。
@@ -369,11 +402,44 @@ class RolloutState(BaseModel):
         )
         if self.num_tokens != len(self.input_ids) - 1 or self.train_meta != expected:
             raise ValueError("Training fields and metadata are inconsistent")
+        if self.aux_token_fields is not None:
+            self._validate_aux_token_fields(self.aux_token_fields, expected_length=len(self.input_ids), copy=False)
         if len(self.response_model_steps or []) != len(self.response_ids or []):
             raise ValueError(
                 f"response_model_steps length={len(self.response_model_steps or [])}, "
                 f"expected response_ids={len(self.response_ids or [])}"
             )
+
+    @staticmethod
+    def _validate_aux_token_fields(
+        aux_token_fields: Mapping[str, list | np.ndarray] | None,
+        *,
+        expected_length: int,
+        copy: bool = True,
+    ) -> dict[str, np.ndarray] | None:
+        if aux_token_fields is None:
+            return None
+        if not isinstance(aux_token_fields, dict):
+            raise ValueError(f"aux_token_fields must be a dict, got {type(aux_token_fields).__name__}")
+        validated: dict[str, np.ndarray] = {}
+        for name, value in aux_token_fields.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"aux_token_fields names must be non-empty strings, got {name!r}")
+            array = np.asarray(value)
+            if array.ndim != 1:
+                raise ValueError(f"aux_token_fields[{name!r}] must be 1-D, got shape {array.shape}")
+            if array.shape[0] != expected_length:
+                raise ValueError(
+                    f"aux_token_fields[{name!r}] length mismatch: {array.shape[0]} vs input_ids={expected_length}"
+                )
+            if array.dtype not in _ALLOWED_AUX_TOKEN_DTYPES:
+                raise ValueError(
+                    f"aux_token_fields[{name!r}] has unsupported dtype {array.dtype}; "
+                    f"expected one of: {', '.join(AUX_TOKEN_FIELD_DTYPE_NAMES)}"
+                )
+            # Store a contiguous owned copy so callers cannot mutate published fields through aliases.
+            validated[name] = array.copy() if copy else array
+        return validated
 
     def _build_train_meta(
         self,

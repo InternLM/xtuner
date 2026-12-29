@@ -335,6 +335,7 @@ class AgentInLocalhostLoop(AgentLoop):
         rollout_state.reward = {"score": item.reward if is_success and item.reward is not None else 0.0}
         rollout_state.input_ids = None
         rollout_state.labels = None
+        rollout_state.aux_token_fields = None
         rollout_state.response_ids = None
         rollout_state.logprobs = None
         rollout_state.routed_experts = None

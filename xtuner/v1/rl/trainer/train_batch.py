@@ -7,14 +7,14 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Collection, Final, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Collection, Final, Iterator, Literal, Sequence, TypeAlias, cast
 
 import numpy as np
 import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
+from xtuner.v1.data_proto.rl_data import AUX_TOKEN_FIELD_DTYPE_NAMES, MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.base import TransformerConfig
 from xtuner.v1.model.compose.base import BaseComposeConfig
@@ -51,11 +51,31 @@ _ALWAYS_PRESENT_LOSS_KEYS: Final = ("shifted_labels", "advantages", "rollout_log
 # ``pack_loss_keys`` or the actor's teacher keys). Never synthesize zero tensors for
 # disabled optional fields.
 _BATCH_GATED_LOSS_KEYS: Final = frozenset(
-    {"rollout_logprobs", "teacher_logprobs", "target_token_ids", "teacher_indices", "tool_protocol"}
+    {
+        "rollout_logprobs",
+        "teacher_logprobs",
+        "target_token_ids",
+        "teacher_indices",
+        "tool_protocol",
+        "aux_token_fields",
+    }
 )
 # Critic target rows exist only when the batch collects them or a consumer asks for them.
 _CRITIC_TARGET_LOSS_KEYS: Final = frozenset({"returns", "old_values"})
 _VALID_LOSS_KEYS: Final = frozenset((*_ALWAYS_PRESENT_LOSS_KEYS, *_BATCH_GATED_LOSS_KEYS, "trial_grad_tokens"))
+# Torch dtypes corresponding to ``AUX_TOKEN_FIELD_DTYPE_NAMES``.
+_AUX_TORCH_DTYPES: Final[dict[str, torch.dtype]] = {
+    "bool": torch.bool,
+    "uint8": torch.uint8,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+    "int64": torch.int64,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
+LossFields: TypeAlias = dict[str, torch.Tensor | dict[str, torch.Tensor] | None]
 
 
 @dataclass(frozen=True)
@@ -65,7 +85,7 @@ class FullPack:
     indices: tuple[int, ...]
     lengths: tuple[int, ...]
     seq_ctx: SequenceContext
-    loss_fields: dict[str, torch.Tensor | None]
+    loss_fields: LossFields
 
 
 @dataclass(frozen=True)
@@ -85,7 +105,8 @@ class PackSpec:
         position_layout (Literal["2d", "mrope_3d"]): Position-id layout of dummy packs.
         loss_keys (tuple[str, ...] | None): Extra loss fields the consumer reads from every
             pack. ``()`` (default) materializes only ``shifted_labels``; ``None`` explicitly
-            requests the batch's full loss-field set.
+            requests the batch's full loss-field set. ``"aux_token_fields"`` materializes the
+            batch's per-token auxiliary field dict when the batch declares one.
         require_teacher_targets (bool): Fail fast when a sample has no Teacher targets.
         sp_mesh (DeviceMesh | None): Sequence-parallel mesh, or None without SP.
         device (torch.device | str): Device the ready pack is moved to.
@@ -159,8 +180,27 @@ class ReadyPack:
 
     indices: tuple[int, ...]
     seq_ctx: SequenceContext
-    loss_fields: dict[str, torch.Tensor | None]
+    loss_fields: LossFields
     lengths: tuple[int, ...]
+
+
+def check_aux_token_fields(state: RolloutState, expected: dict[str, str] | None) -> dict[str, str]:
+    """Infer or verify the batch schema for auxiliary token fields.
+
+    Args:
+        state (RolloutState): Sample whose auxiliary token fields are checked.
+        expected (dict[str, str] | None): Batch-wide name-to-dtype schema, or None to adopt this
+            sample's schema.
+
+    Returns:
+        dict[str, str]: The adopted or verified name-to-dtype schema.
+    """
+    actual = {name: values.dtype.name for name, values in (state.aux_token_fields or {}).items()}
+    if expected is not None and actual != expected:
+        raise ValueError(
+            f"Inconsistent aux_token_fields for rollout_id={state.rollout_id}: {actual}, expected {expected}"
+        )
+    return actual if expected is None else expected
 
 
 class TrainBatch:
@@ -184,6 +224,13 @@ class TrainBatch:
         self.pack_max_length = pack_max_length
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
+        schema = attrs.get("aux_token_field_dtypes")
+        for state in states:
+            schema = check_aux_token_fields(state, schema)
+        self._aux_dtypes: dict[str, str] = schema or {}
+        for name, dtype in self._aux_dtypes.items():
+            if dtype not in AUX_TOKEN_FIELD_DTYPE_NAMES:
+                raise ValueError(f"Unsupported dtype {dtype!r} for aux token field {name!r}")
         self.distillation_config = distillation_config
         loss_config = None if distillation_config is None else distillation_config.loss_config
         self._teacher_ignore_idx = -100 if loss_config is None else loss_config.ignore_idx
@@ -200,6 +247,15 @@ class TrainBatch:
                 count = totals[index]
                 if type(count) is not int or count < int(sample.shifted_labels.ne(-100).sum()):
                     raise ValueError(f"Invalid trial_supervised_tokens[{index}]={count!r}")
+
+    @property
+    def aux_token_field_dtypes(self) -> dict[str, str]:
+        """Return the batch-wide aux token field schema.
+
+        Returns:
+            dict[str, str]: Field name to numpy dtype name; empty when the batch carries none.
+        """
+        return self._aux_dtypes
 
     def _validate_pad_to(self, *, total_tokens: int, pad_to: int | None, is_empty: bool) -> int:
         target_length = self.pack_max_length if pad_to is None else pad_to
@@ -245,7 +301,7 @@ class TrainBatch:
         def _wanted(key: str) -> bool:
             return requested_keys is None or key in requested_keys
 
-        fields: dict[str, torch.Tensor | None] = {}
+        fields: LossFields = {}
         if samples:
             fields["shifted_labels"] = torch.cat([sample.shifted_labels for sample in samples], dim=1)
             if _wanted("advantages"):
@@ -282,6 +338,14 @@ class TrainBatch:
                     if all(row is not None for row in rows)
                     else None
                 )
+            if _wanted("aux_token_fields"):
+                if self._aux_dtypes:
+                    fields["aux_token_fields"] = {
+                        name: torch.cat([sample.aux_token_fields[name] for sample in samples], dim=1)
+                        for name in self._aux_dtypes
+                    }
+                else:
+                    fields["aux_token_fields"] = None
             teacher_keys = [key for key in self.teacher_loss_keys if _wanted(key)]
             if teacher_keys:
                 teacher_fields = [self._teacher_fields(sample, teacher_keys) for sample in samples]
@@ -298,14 +362,20 @@ class TrainBatch:
             fields = self._empty_loss_fields(padding_len, requested_keys=requested_keys)
 
         if samples and padding_len > 0:
-            fields = {
-                key: (
-                    torch.cat([cast(torch.Tensor, value), self._padding_loss_input(key, padding_len)], dim=1)
-                    if value is not None
-                    else None
-                )
-                for key, value in fields.items()
-            }
+            padded_fields: LossFields = {}
+            for key, value in fields.items():
+                if value is None:
+                    padded_fields[key] = None
+                elif key == "aux_token_fields":
+                    aux = cast(dict[str, torch.Tensor], value)
+                    pad = cast(dict[str, torch.Tensor], self._padding_loss_input(key, padding_len))
+                    padded_fields[key] = {name: torch.cat([tensor, pad[name]], dim=1) for name, tensor in aux.items()}
+                else:
+                    padded_fields[key] = torch.cat(
+                        [cast(torch.Tensor, value), cast(torch.Tensor, self._padding_loss_input(key, padding_len))],
+                        dim=1,
+                    )
+            fields = padded_fields
 
         if "trial_supervised_tokens" in self.attrs and _wanted("trial_grad_tokens"):
             # 每条 Trial 的监督 token 总数用于 sample 级归约，未监督位置清零。
@@ -316,8 +386,7 @@ class TrainBatch:
             for index, length in zip(indices, lengths):
                 counts[:, offset : offset + length] = totals[self.plan.global_indices[index]]
                 offset += length
-            labels = fields["shifted_labels"]
-            assert labels is not None
+            labels = cast(torch.Tensor, fields["shifted_labels"])
             fields["trial_grad_tokens"] = counts.masked_fill_(labels.eq(-100), 0)
 
         seq_ctx_list = [sample.seq_ctx for sample in samples]
@@ -329,7 +398,12 @@ class TrainBatch:
         for key, value in fields.items():
             if value is None:
                 continue
-            assert value.shape[1] == seq_len, f"{key}: {value.shape[1]} vs {seq_len}"
+            if key == "aux_token_fields":
+                for name, tensor in cast(dict[str, torch.Tensor], value).items():
+                    assert tensor.shape[1] == seq_len, f"aux_token_fields[{name}]: {tensor.shape[1]} vs {seq_len}"
+            else:
+                tensor = cast(torch.Tensor, value)
+                assert tensor.shape[1] == seq_len, f"{key}: {tensor.shape[1]} vs {seq_len}"
         return FullPack(indices=indices, lengths=lengths, seq_ctx=seq_ctx, loss_fields=fields)
 
     def pack(self, indices: Sequence[int], spec: PackSpec, *, pad_to: int | None = None) -> ReadyPack:
@@ -389,9 +463,7 @@ class TrainBatch:
         # a full-length route table; the length tick is filled as pack-level padding.
         ready_seq = seq_ctx.to(spec.device).split(spec.sp_mesh)
         self._attach_routed_experts_shard(ready_seq, (_RoutedExpertsPadding(dummy_len),), spec=spec)
-        loss_fields: dict[str, torch.Tensor | None] = {
-            "shifted_labels": torch.full((1, dummy_len), -100, dtype=torch.long)
-        }
+        loss_fields: LossFields = {"shifted_labels": torch.full((1, dummy_len), -100, dtype=torch.long)}
         return ReadyPack(indices=(), seq_ctx=ready_seq, loss_fields=loss_fields, lengths=())
 
     def indices_for_teacher(self, teacher_index: int) -> list[int]:
@@ -612,6 +684,8 @@ class TrainBatch:
 
     def _loss_keys(self) -> list[str]:
         keys = list(self.attrs["pack_loss_keys"])
+        if self._aux_dtypes and "aux_token_fields" not in keys:
+            keys.append("aux_token_fields")
         for key in self.teacher_loss_keys:
             if key not in keys:
                 keys.append(key)
@@ -689,7 +763,7 @@ class TrainBatch:
         target_len = self._validate_pad_to(total_tokens=0, pad_to=length, is_empty=True)
         pack = self.make_dummy_pack(spec, length=target_len)
         allowed_keys = None if spec.loss_keys is None else {"shifted_labels", *spec.loss_keys}
-        loss_fields: dict[str, torch.Tensor | None] = dict(pack.loss_fields)
+        loss_fields: LossFields = dict(pack.loss_fields)
         loss_fields.update(
             self._empty_loss_fields(
                 target_len,
@@ -710,16 +784,16 @@ class TrainBatch:
         *,
         requested_keys: set[str] | None,
         explicit_keys: Sequence[str] = (),
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> LossFields:
         """Build the loss fields of an all-padding pack.
 
         One key set serves both ``_materialize_cpu(())`` and empty scheduling slots: every
         always-present key stays in the dict (``None`` when not requested or disabled),
-        while batch-gated Teacher keys appear only when this batch enables and the
+        while batch-gated optional keys appear only when this batch enables and the
         consumer requests them.
         """
         batch_keys = set(self._loss_keys())
-        fields: dict[str, torch.Tensor | None] = {}
+        fields: LossFields = {}
         for key in dict.fromkeys((*_ALWAYS_PRESENT_LOSS_KEYS, *batch_keys, *explicit_keys)):
             if key == "trial_grad_tokens":
                 # 仅由下方 attr 单点条件生成，保证空调度 pack 与真实 pack 的字段集合一致。
@@ -739,7 +813,7 @@ class TrainBatch:
         ):
             # 空调度 pack 也必须带全零 int32 trial_grad_tokens,否则 sample 级归约在
             # BaseRLLossConfig.build() 里直接抛错。
-            fields["trial_grad_tokens"] = self._padding_loss_input("trial_grad_tokens", target_len)
+            fields["trial_grad_tokens"] = cast(torch.Tensor, self._padding_loss_input("trial_grad_tokens", target_len))
         return fields
 
     def _apply_visual_spec(self, seq_ctx: SequenceContext, spec: PackSpec) -> None:
@@ -804,6 +878,11 @@ class TrainBatch:
         input_ids = cast(list[int], state.input_ids)
         labels = cast(list[int], state.labels)
         shifted_labels = labels[1:]
+        aux_token_fields: dict[str, torch.Tensor] = {}
+        for name, values in (state.aux_token_fields or {}).items():
+            if values.shape != (len(labels),):
+                raise ValueError(f"Misaligned aux_token_fields[{name!r}] for rollout_id={state.rollout_id}")
+            aux_token_fields[name] = torch.from_numpy(np.array(values[1:], copy=True)).unsqueeze(0)
 
         input_ids_t = cast(torch.LongTensor, torch.tensor(input_ids[:-1], dtype=torch.int64).unsqueeze(0))
         shifted_labels_t = torch.tensor(shifted_labels, dtype=torch.int64).unsqueeze(0)
@@ -852,6 +931,7 @@ class TrainBatch:
         return TrainSample(
             seq_ctx=seq_ctx,
             shifted_labels=shifted_labels_t,
+            aux_token_fields=aux_token_fields,
             rollout_logprobs=rollout_logprobs,
             teacher_index=teacher_index,
             teacher_targets=compact_targets,
@@ -883,13 +963,18 @@ class TrainBatch:
             fields["teacher_indices"] = torch.full(sample.shifted_labels.shape, sample.teacher_index, dtype=torch.long)
         return fields
 
-    def _padding_loss_input(self, key: str, padding_len: int) -> torch.Tensor:
+    def _padding_loss_input(self, key: str, padding_len: int) -> torch.Tensor | dict[str, torch.Tensor]:
         if key == "shifted_labels":
             return torch.full((1, padding_len), -100, dtype=torch.long)
         if key in ("advantages", "rollout_logprobs", "returns", "old_values"):
             return torch.zeros(1, padding_len, dtype=torch.float32)
         if key == "trial_grad_tokens":
             return torch.zeros((1, padding_len), dtype=torch.int32)
+        if key == "aux_token_fields":
+            return {
+                name: torch.zeros((1, padding_len), dtype=_AUX_TORCH_DTYPES[dtype_name])
+                for name, dtype_name in self._aux_dtypes.items()
+            }
         if key == "tool_protocol":
             return torch.full((1, padding_len, 2), -1, dtype=torch.int32)
         if key == "teacher_indices":
