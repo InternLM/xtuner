@@ -206,7 +206,9 @@ class ActorWorker(RoleWorker):
 
         ``rollout_logprobs`` is a batch-level optional field: requesting it when the
         batch does not carry it would make empty scheduling packs synthesize a tensor
-        while real packs stay None, which unbalances cross-rank collectives.
+        while real packs stay None, which unbalances cross-rank collectives. The
+        active loss config's ``required_loss_keys`` are added for every stage because
+        every stage builds the loss context from the pack fields.
 
         Args:
             batch (TrainBatch): Local batch with controller-derived attributes.
@@ -223,7 +225,8 @@ class ActorWorker(RoleWorker):
             keys.append("trial_grad_tokens")
         if include_teacher_keys:
             keys.extend(self.teacher_loss_keys())
-        return tuple(keys)
+        keys.extend(self.loss_cfg.required_loss_keys)
+        return tuple(dict.fromkeys(keys))
 
     def fit(self, batch: TrainBatch) -> WorkerLogItem:
         """Run old/ref/teacher stages and policy updates on ``batch``.

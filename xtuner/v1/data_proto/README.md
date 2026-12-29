@@ -18,6 +18,7 @@
 - 保留 `RolloutState` 为唯一 Pydantic `BaseModel`（零破坏兼容 `.model_copy()`、`ReplayBuffer` checkpoint 与外部配方扩展）。
 - 克隆新尝试态统一调用 `RolloutState.clone_for_attempt()`：共享只读 `prompt_ids`/`position_ids`/`mm_info`/`message`/`extra_fields["task"]`，隔离顶层 `extra_fields`、`sample_params` 与身份字段；禁止新增 `copy.deepcopy+memo`。
 - Ray Ref 对称保护：`mm_info_shared` 与 `routed_experts_shared` 遵循同一规则——标记为 `True` 时 `free_rollout_state_refs()` 只 detach 不 `ray.internal.free`；`TrialAgentLoop` 重算私有 `mm_info` 后重置 `mm_info_shared=False`。
+- `sampler_topk` 是采样器在 `input_ids` 每个位置的 top-k 分布（`SamplerTopK`：`int32` ids / `float32` 全词表 logprob，`[T, k]`），与 `logprobs` 同样对齐 `input_ids`，无记录位置与空槽位为 `-1` / `-inf`；只在 `set_training_fields(..., sampler_topk=...)` 校验发布，摘要由 `TrainMeta.has_sampler_topk` 记录，`reset_response()` 清除，`clone_for_attempt()` 不负责构造（仅用于未执行的 prompt 态）。训练侧只在 loss 的 `required_loss_keys` 声明时加载并位移到 `[1, T-1, k]`。
 
 ## 验证入口
 

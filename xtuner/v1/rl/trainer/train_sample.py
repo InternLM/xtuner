@@ -13,7 +13,11 @@ from .compact_teacher_targets import CompactTeacherTargets
 @dataclass
 class TrainSample:
     """CPU training tensors and the single compact Teacher slot of one rollout
-    sample."""
+    sample.
+
+    ``sampler_topk`` holds the shifted ``[1, T - 1, k]`` int32 ids and float32
+    logprobs, loaded only when the active loss requires them.
+    """
 
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
@@ -21,6 +25,7 @@ class TrainSample:
     teacher_index: int | None
     teacher_targets: CompactTeacherTargets | None = None
     tool_protocol: torch.Tensor | None = None
+    sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None
     reward_score: float | None = None
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None

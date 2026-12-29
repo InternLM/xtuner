@@ -47,7 +47,7 @@ from xtuner.v1.rl.advantage import (
 )
 from xtuner.v1.rl.advantage.gae import action_gae, terminal_rewards
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
-from xtuner.v1.rl.loss import CriticLossConfig
+from xtuner.v1.rl.loss import CriticLossConfig, GRPOLossConfig, ScoreCenteringLossConfig
 from xtuner.v1.rl.trainer import role_worker as role_worker_module
 from xtuner.v1.rl.trainer.actor_worker import ActorWorker
 from xtuner.v1.rl.trainer.controller import TrainingController
@@ -1153,6 +1153,7 @@ class TestActorStageLossKeys(unittest.TestCase):
         actor = ActorWorker.__new__(ActorWorker)
         actor.sp_mesh = SimpleNamespace(size=lambda: 1)
         actor.device = torch.device("cpu")
+        actor.loss_cfg = GRPOLossConfig(policy_loss_cfg={})
         actor.config = SimpleNamespace(distillation_config=None, model_cfg=Qwen3Dense0P6BConfig())
         return actor
 
@@ -1202,6 +1203,17 @@ class TestActorStageLossKeys(unittest.TestCase):
         spec = actor._pack_spec(batch, loss_keys=keys)
         for pack in batch.iter_packs([(0,), ()], spec):
             self.assertIsNotNone(pack.loss_fields["rollout_logprobs"])
+
+    def test_score_centering_required_keys_are_requested_for_every_stage(self):
+        # 行为：loss 声明 required_loss_keys 时，Stage 1/2/4 的 PackSpec 都请求 sampler top-k 字段。
+        actor = self._actor()
+        actor.loss_cfg = ScoreCenteringLossConfig(skip_unused_old_logprobs=True)
+        batch = self._batch(logprobs=[0.0, -0.1, -0.2], pack_loss_keys=("rollout_logprobs",))
+        for include_teacher_keys in (False, True):
+            keys = actor._stage_loss_keys(batch, include_teacher_keys=include_teacher_keys)
+            self.assertEqual(keys.count("rollout_logprobs"), 1)
+            self.assertEqual(keys.count("sampler_topk_ids"), 1)
+            self.assertEqual(keys.count("sampler_topk_logprobs"), 1)
 
 
 class _InputValueCritic(CriticWorker):
