@@ -83,11 +83,9 @@ def apply_tree_conv1d_boundary_patch(
         raise ValueError(f"conv weight width ({weight.shape[-1]}) does not match patch window ({win.shape[-1]})")
 
     w_eff = _effective_weight(weight, x.dtype, round_weight_dtype)
-    seq_len = x.shape[1]
-    # Row ``seq_len`` of the padded tensor is an exact zero acting as the "before root" sentinel.
-    x_aug = F.pad(x[0], (0, 0, 0, 1))
-    safe_win = torch.where(win >= 0, win, torch.full_like(win, seq_len))
-    x_win = x_aug[safe_win]  # (M_patch, W, D)
+    valid = win >= 0
+    safe_win = torch.where(valid, win, torch.zeros_like(win))
+    x_win = x[0][safe_win] * valid.unsqueeze(-1).to(x.dtype)
 
     acc = torch.einsum("mwd,dw->md", x_win.float(), w_eff.float())
     if bias is not None:

@@ -33,9 +33,11 @@ from xtuner.v1.module.rope import RopeParametersConfig
 from xtuner.v1.ops import attn_imp
 from xtuner.v1.ops.attn_imp import eager_attention, flash_attention, flex_attention
 from xtuner.v1.ops.sparse_mla.kpool import build_pools, kpool_topk_indices, torch_kpool_topk_indices
+from xtuner.v1.ops.tree_flash_attn import build_tree_fa3_plan, is_tree_fa3_available, tree_flash_attn_v3
 from xtuner.v1.ops.tree_linear_attn import apply_tree_conv1d_boundary_patch, tree_chunk_linear_attn
 from xtuner.v1.ops.tree_packing import (
     TreeAttentionMeta,
+    TreeLevelMeta,
     build_tree_block_mask_from_meta,
     eager_tree_attention_from_meta,
     pack_samples_to_tree,
@@ -1846,3 +1848,741 @@ class TestRadixSegmentEdgeCases:
             )
         with pytest.raises(ValueError, match="Sample 0 position 2: shifted label 99 does not match next token 4"):
             pack_samples_to_tree([[1, 2, 3, 4, 5]], [[IGNORE_IDX, IGNORE_IDX, 3, 99, 5]], 16)
+
+
+# ---------------------------------------------------------------------------
+# 9. Native Hopper Tree-FA3 and zero-copy conv boundary patch
+# ---------------------------------------------------------------------------
+
+
+def _make_tree_fa3_stub():
+    """Build an exact FA3 varlen softmax fwd/bwd stub matching the GPU contract."""
+    calls: dict[str, list[dict[str, object]]] = {"fwd": [], "bwd": []}
+
+    def _check_varlen(q, k, v, cu_q, cu_k, max_q_t, max_k_t):
+        assert q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+        assert k.shape[0] == v.shape[0] and k.shape[2] == v.shape[2]
+        assert q.shape[2] == k.shape[2] == v.shape[2]
+        assert k.shape[1] > 0 and q.shape[1] % k.shape[1] == 0
+        assert q.dtype == k.dtype == v.dtype
+        assert q.device == k.device == v.device
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        assert cu_q.dtype == torch.int32 and cu_k.dtype == torch.int32
+        assert cu_q.device == q.device and cu_k.device == q.device
+        assert cu_q.is_contiguous() and cu_k.is_contiguous()
+        assert cu_q.ndim == 1 and cu_q.shape == cu_k.shape
+        for max_t in (max_q_t, max_k_t):
+            assert max_t.ndim == 0 and max_t.dtype == torch.int32 and max_t.device.type == "cpu"
+        cuq = cu_q.tolist()
+        cuk = cu_k.tolist()
+        assert cuq[0] == 0 and cuk[0] == 0
+        assert cuq[-1] == q.shape[0] and cuk[-1] == k.shape[0]
+        if len(cuq) > 1:
+            assert int(max_q_t.item()) == max(cuq[i + 1] - cuq[i] for i in range(len(cuq) - 1))
+            assert int(max_k_t.item()) == max(cuk[i + 1] - cuk[i] for i in range(len(cuk) - 1))
+        return cuq, cuk
+
+    def _allow_matrix(nq, nk, causal, device):
+        if not causal:
+            return None
+        q_idx = torch.arange(nq, device=device).unsqueeze(1)
+        k_idx = torch.arange(nk, device=device).unsqueeze(0)
+        return k_idx <= q_idx + (nk - nq)
+
+    def fwd(q, k, v, cu_q, cu_k, max_q_t, max_k_t, softmax_scale, causal):
+        cuq, cuk = _check_varlen(q, k, v, cu_q, cu_k, max_q_t, max_k_t)
+        assert isinstance(softmax_scale, float) and isinstance(causal, bool)
+        calls["fwd"].append({"n_seg": len(cuq) - 1, "causal": causal, "q_len": q.shape[0], "k_len": k.shape[0]})
+        hq_total, hkv_total = q.shape[1], k.shape[1]
+        n_rep = hq_total // hkv_total
+        out = torch.empty_like(q)
+        lse = torch.empty((hq_total, q.shape[0]), dtype=torch.float32, device=q.device)
+        for seg in range(len(cuq) - 1):
+            q_lo, q_hi = cuq[seg], cuq[seg + 1]
+            k_lo, k_hi = cuk[seg], cuk[seg + 1]
+            if q_hi <= q_lo:
+                continue
+            nq, nk = q_hi - q_lo, k_hi - k_lo
+            allow = _allow_matrix(nq, nk, causal, q.device)
+            q_s = q[q_lo:q_hi].float()
+            k_s = k[k_lo:k_hi].float()
+            v_s = v[k_lo:k_hi].float()
+            for hq in range(hq_total):
+                hkv = hq // n_rep
+                scores = q_s[:, hq] @ k_s[:, hkv].T * softmax_scale
+                if allow is not None:
+                    scores = scores.masked_fill(~allow, float("-inf"))
+                all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
+                safe_scores = scores.masked_fill(all_masked, 0.0)
+                lse_h = torch.logsumexp(scores, dim=-1)
+                probs = torch.softmax(safe_scores, dim=-1).masked_fill(all_masked, 0.0)
+                out[q_lo:q_hi, hq] = (probs @ v_s[:, hkv]).to(q.dtype)
+                lse[hq, q_lo:q_hi] = lse_h
+        return out, lse
+
+    def bwd(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_q,
+        cu_k,
+        max_q_t,
+        max_k_t,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        causal,
+        deterministic=False,
+    ):
+        assert isinstance(softmax_scale, float) and isinstance(causal, bool) and isinstance(deterministic, bool)
+        cuq, cuk = _check_varlen(q, k, v, cu_q, cu_k, max_q_t, max_k_t)
+        assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()
+        assert softmax_lse.shape == (q.shape[1], q.shape[0]) and softmax_lse.dtype == torch.float32
+        assert softmax_lse.is_contiguous()
+        assert dout.shape == q.shape and dout.dtype == q.dtype and dout.is_contiguous()
+        assert dq.shape == q.shape and dk.shape == k.shape and dv.shape == v.shape
+        assert dq.dtype == q.dtype and dk.dtype == k.dtype and dv.dtype == v.dtype
+        calls["bwd"].append(
+            {"n_seg": len(cuq) - 1, "causal": causal, "deterministic": deterministic, "out_is_merged": out.shape[0]}
+        )
+        hq_total, hkv_total = q.shape[1], k.shape[1]
+        n_rep = hq_total // hkv_total
+        dq_f = torch.zeros_like(q, dtype=torch.float32)
+        dk_f = torch.zeros_like(k, dtype=torch.float32)
+        dv_f = torch.zeros_like(v, dtype=torch.float32)
+        for seg in range(len(cuq) - 1):
+            q_lo, q_hi = cuq[seg], cuq[seg + 1]
+            k_lo, k_hi = cuk[seg], cuk[seg + 1]
+            if q_hi <= q_lo:
+                continue
+            nq, nk = q_hi - q_lo, k_hi - k_lo
+            allow = _allow_matrix(nq, nk, causal, q.device)
+            q_s = q[q_lo:q_hi].float()
+            k_s = k[k_lo:k_hi].float()
+            v_s = v[k_lo:k_hi].float()
+            do_s = dout[q_lo:q_hi].float()
+            out_s = out[q_lo:q_hi].float()
+            for hq in range(hq_total):
+                hkv = hq // n_rep
+                scores = q_s[:, hq] @ k_s[:, hkv].T * softmax_scale
+                if allow is not None:
+                    scores = scores.masked_fill(~allow, float("-inf"))
+                lse_row = softmax_lse[hq, q_lo:q_hi].float()
+                finite = torch.isfinite(lse_row)
+                safe_lse = torch.where(finite, lse_row, torch.zeros_like(lse_row)).unsqueeze(-1)
+                probs = torch.exp(scores - safe_lse)
+                d_p = do_s[:, hq] @ v_s[:, hkv].T
+                delta = (out_s[:, hq] * do_s[:, hq]).sum(dim=-1, keepdim=True)
+                d_s = probs * (d_p - delta)
+                dq_f[q_lo:q_hi, hq] += softmax_scale * (d_s @ k_s[:, hkv])
+                dk_f[k_lo:k_hi, hkv] += softmax_scale * (d_s.T @ q_s[:, hq])
+                dv_f[k_lo:k_hi, hkv] += probs.T @ do_s[:, hq]
+        dq.copy_(dq_f.to(dq.dtype))
+        dk.copy_(dk_f.to(dk.dtype))
+        dv.copy_(dv_f.to(dv.dtype))
+
+    return fwd, bwd, calls
+
+
+def _meta_from_segment_graph(level_specs, pack_max_length: int) -> TreeAttentionMeta:
+    """Build exact TreeAttentionMeta from explicit level segment lengths and parent links."""
+    seg_starts: list[int] = []
+    seg_ends: list[int] = []
+    seg_lengths: list[int] = []
+    seg_parent: list[int] = []
+    seg_token_depth: list[int] = []
+    seg_ids_by_level: list[list[int]] = []
+    level_metas: list[TreeLevelMeta] = []
+    cursor = 0
+    for level_start_index, (lengths, parent_level_idx, parent_local_idx) in enumerate(level_specs):
+        if parent_local_idx is None:
+            assert parent_level_idx is None
+        else:
+            assert parent_level_idx is not None and len(parent_local_idx) == len(lengths)
+        if not lengths:
+            raise ValueError("level must have at least one segment")
+        ids: list[int] = []
+        level_start = cursor
+        for j, length in enumerate(lengths):
+            assert length > 0
+            sid = len(seg_lengths)
+            ids.append(sid)
+            seg_starts.append(cursor)
+            seg_lengths.append(length)
+            cursor += length
+            seg_ends.append(cursor)
+            if parent_level_idx is None:
+                seg_parent.append(-1)
+                seg_token_depth.append(0)
+            else:
+                assert parent_local_idx is not None
+                p = seg_ids_by_level[parent_level_idx][parent_local_idx[j]]
+                seg_parent.append(p)
+                seg_token_depth.append(seg_token_depth[p] + seg_lengths[p])
+        cu = [0]
+        for length in lengths:
+            cu.append(cu[-1] + length)
+        cu_t = torch.tensor(cu, dtype=torch.int32)
+        level_metas.append(
+            TreeLevelMeta(
+                start=level_start,
+                end=cursor,
+                cu_seqlens=cu_t,
+                cu_seqlens_cpu=cu_t.clone(),
+                parent_local_idx=(
+                    torch.tensor(parent_local_idx, dtype=torch.int64) if parent_local_idx is not None else None
+                ),
+                parent_level_idx=parent_level_idx,
+            )
+        )
+        seg_ids_by_level.append(ids)
+    num_segments = len(seg_lengths)
+    num_real_tokens = cursor
+    if num_real_tokens > pack_max_length:
+        raise ValueError("segment graph exceeds pack_max_length")
+    num_padding = pack_max_length - num_real_tokens
+    tok_tin = torch.zeros(pack_max_length, dtype=torch.int32)
+    tok_tout = torch.zeros(pack_max_length, dtype=torch.int32)
+    seg_children: list[list[int]] = [[] for _ in range(num_segments)]
+    roots: list[int] = []
+    for s, p in enumerate(seg_parent):
+        if p < 0:
+            roots.append(s)
+        else:
+            seg_children[p].append(s)
+    seg_tin = [0] * num_segments
+    seg_tout = [0] * num_segments
+    counter = 0
+    for root in roots:
+        stack = [(root, False)]
+        while stack:
+            s, exiting = stack.pop()
+            if exiting:
+                seg_tout[s] = counter
+                continue
+            seg_tin[s] = counter
+            counter += 1
+            stack.append((s, True))
+            for child in reversed(seg_children[s]):
+                stack.append((child, False))
+    assert counter == num_segments
+    for s in range(num_segments):
+        tok_tin[seg_starts[s] : seg_ends[s]] = seg_tin[s]
+        tok_tout[seg_starts[s] : seg_ends[s]] = seg_tout[s]
+    if num_padding > 0:
+        pad_offsets = torch.arange(num_padding, dtype=torch.int32)
+        tok_tin[num_real_tokens:] = num_segments + pad_offsets
+        tok_tout[num_real_tokens:] = num_segments + pad_offsets + 1
+    flat_lengths = [seg_lengths[s] for s in range(num_segments)]
+    if num_padding > 0:
+        flat_lengths.append(num_padding)
+    cu_vals = [0]
+    for length in flat_lengths:
+        cu_vals.append(cu_vals[-1] + length)
+    assert cu_vals[-1] == pack_max_length
+    all_seg_cu = torch.tensor(cu_vals, dtype=torch.int32)
+    visible_kv_area = 0
+    for s in range(num_segments):
+        seg_len = seg_lengths[s]
+        visible_kv_area += seg_len * (seg_token_depth[s] + 1) + seg_len * (seg_len - 1) // 2
+    return TreeAttentionMeta(
+        num_real_tokens=num_real_tokens,
+        num_padding=num_padding,
+        num_segments=num_segments,
+        visible_kv_area=visible_kv_area,
+        tok_tin=tok_tin,
+        tok_tout=tok_tout,
+        all_seg_cu_seqlens=all_seg_cu,
+        all_seg_cu_seqlens_cpu=all_seg_cu.clone(),
+        levels=tuple(level_metas),
+        conv_patch_pos=torch.empty((0,), dtype=torch.int64),
+        conv_patch_win=torch.empty((0, 4), dtype=torch.int64),
+        kpool_meta=None,
+    )
+
+
+def _assert_tree_fa3_matches_eager(
+    meta: TreeAttentionMeta,
+    hq: int,
+    hkv: int,
+    *,
+    d: int = 16,
+    seed: int = 0,
+    atol: float = 1e-5,
+):
+    fwd_op, bwd_op, calls = _make_tree_fa3_stub()
+    torch.manual_seed(seed)
+    length = meta.num_tokens
+    real = (meta.tok_tin < meta.num_segments).to(torch.bool)
+    q0 = torch.randn(1, hq, length, d)
+    k0 = torch.randn(1, hkv, length, d)
+    v0 = torch.randn(1, hkv, length, d)
+    dout = torch.randn(1, length, hq, d) * real.view(1, length, 1, 1)
+    scale = d**-0.5
+
+    q = q0.clone().requires_grad_(True)
+    k = k0.clone().requires_grad_(True)
+    v = v0.clone().requires_grad_(True)
+    out_dict = tree_flash_attn_v3(
+        q, k, v, meta, softmax_scale=scale, deterministic=True, fwd_op=fwd_op, bwd_op=bwd_op
+    )
+    out = out_dict["raw_output"]
+    assert out.shape == (1, length, hq, d)
+    assert out_dict["softmax_lse"] is not None
+    assert out_dict["softmax_lse"].shape == (hq, length)
+    assert out_dict["softmax_lse"].dtype == torch.float32
+    assert not out_dict["softmax_lse"].requires_grad
+    assert torch.isfinite(out).all()
+    (out.float() * dout.float()).sum().backward()
+
+    qe = q0.clone().requires_grad_(True)
+    ke = k0.clone().requires_grad_(True)
+    ve = v0.clone().requires_grad_(True)
+    oe = eager_tree_attention_from_meta(qe, ke, ve, meta, softmax_scale=scale)
+    (oe.float() * dout.float()).sum().backward()
+
+    real4 = real.view(1, length, 1, 1).expand_as(out)
+    torch.testing.assert_close(out[real4], oe[real4], atol=atol, rtol=atol)
+    real_h = real.view(1, 1, length, 1)
+    for name, grad, ref in (("dq", q.grad, qe.grad), ("dk", k.grad, ke.grad), ("dv", v.grad, ve.grad)):
+        assert grad is not None and torch.isfinite(grad).all(), name
+        mask = real_h.expand_as(grad)
+        torch.testing.assert_close(grad[mask], ref[mask], atol=atol, rtol=atol)
+        if bool((~mask).any()):
+            assert float(grad[~mask].abs().max().item()) == 0.0, f"{name} leaked into padding tokens"
+
+    plan = build_tree_fa3_plan(meta, torch.device("cpu"))
+    assert len(calls["fwd"]) == 1 + len(plan.cross_stages)
+    assert len(calls["bwd"]) == 1 + len(plan.cross_stages)
+    assert calls["fwd"][0]["causal"] is True and calls["bwd"][0]["causal"] is True
+    assert all(call["causal"] is False for call in calls["fwd"][1:])
+    assert all(call["causal"] is False for call in calls["bwd"][1:])
+    return plan, out, q.grad, k.grad, v.grad
+
+
+class TestTreeFlashAttnCpuParity:
+    def test_build_plan_caches_per_meta_and_device(self):
+        graph = [([3], None, None), ([2, 1], 0, [0, 0])]
+        meta = _meta_from_segment_graph(graph, pack_max_length=16)
+        plan = build_tree_fa3_plan(meta, "cpu")
+        assert build_tree_fa3_plan(meta, torch.device("cpu")) is plan
+        assert plan.seg_starts == (0, 3, 5)
+        assert plan.seg_parents == (-1, 0, 0)
+        assert plan.seg_depths == (0, 1, 1)
+        assert plan.all_seg_cu.tolist() == [0, 3, 5, 6, 16]
+        assert plan.max_seg_len_t.item() == 10
+        assert len(plan.cross_stages) == 1
+        stage = plan.cross_stages[0]
+        assert stage.q_slices == ((3, 6),)
+        assert stage.k_slices == ((0, 3),)
+        assert stage.cu_q.tolist() == [0, 3]
+        assert stage.cu_k.tolist() == [0, 3]
+        assert stage.max_q_t.item() == 3 and stage.max_k_t.item() == 3
+
+    @pytest.mark.parametrize("hq,hkv", [(4, 1), (8, 2)])
+    def test_one_level_forest_pure_stage0(self, hq, hkv):
+        leaves = [[1, 2, 3, 4, 5, 6, 7]]
+        labels = [[IGNORE_IDX] * 6 + [7]]
+        tree = _make_tree(leaves, labels, pack_max_length=32)
+        meta = tree.tree_meta
+        assert len(meta.levels) == 1
+        plan, *_ = _assert_tree_fa3_matches_eager(meta, hq, hkv, seed=1)
+        assert plan.cross_stages == ()
+
+        forest_meta = _meta_from_segment_graph([([4, 7, 1, 3], None, None)], pack_max_length=24)
+        assert len(forest_meta.levels) == 1
+        plan_forest, *_ = _assert_tree_fa3_matches_eager(forest_meta, hq, hkv, seed=2)
+        assert plan_forest.cross_stages == ()
+        assert plan_forest.seg_parents == (-1, -1, -1, -1)
+
+    @pytest.mark.parametrize("hq,hkv", [(4, 1), (8, 2)])
+    def test_two_level_unbalanced_multiway_fork(self, hq, hkv):
+        graph = [([6], None, None), ([4, 1, 7, 2], 0, [0, 0, 0, 0])]
+        meta = _meta_from_segment_graph(graph, pack_max_length=48)
+        plan, *_ = _assert_tree_fa3_matches_eager(meta, hq, hkv, seed=10)
+        assert len(plan.cross_stages) == 1
+        assert plan.seg_depths == (0, 1, 1, 1, 1)
+
+    @pytest.mark.parametrize("hq,hkv", [(4, 1), (8, 2)])
+    def test_three_level_unbalanced_multiway_fork(self, hq, hkv):
+        graph = [
+            ([5], None, None),
+            ([3, 1, 6], 0, [0, 0, 0]),
+            ([2, 4, 1, 3], 1, [0, 0, 1, 2]),
+        ]
+        meta = _meta_from_segment_graph(graph, pack_max_length=40)
+        plan, *_ = _assert_tree_fa3_matches_eager(meta, hq, hkv, seed=20)
+        assert len(plan.cross_stages) == 2
+        assert plan.seg_depths == (0, 1, 1, 1, 2, 2, 2, 2)
+
+    @pytest.mark.parametrize("hq,hkv", [(4, 1), (8, 2)])
+    def test_four_level_unbalanced_multiway_fork(self, hq, hkv):
+        graph = [
+            ([5], None, None),
+            ([3, 1, 4], 0, [0, 0, 0]),
+            ([2, 3, 1, 5], 1, [0, 0, 1, 2]),
+            ([4, 2, 3], 2, [1, 2, 3]),
+        ]
+        meta = _meta_from_segment_graph(graph, pack_max_length=64)
+        plan, *_ = _assert_tree_fa3_matches_eager(meta, hq, hkv, seed=30)
+        assert len(plan.cross_stages) == 3
+        assert plan.seg_depths == (0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3)
+
+    @pytest.mark.parametrize("use_advantages", [False, True])
+    def test_packed_tree_parity_with_packer_metadata(self, use_advantages):
+        leaves, labels = _make_agent_leaves(seed=3)
+        kwargs = {"advantages_list": [0.5, -0.5, 0.25, 0.75]} if use_advantages else {}
+        tree = _make_tree(leaves, labels, pack_max_length=128, **kwargs)
+        meta = tree.tree_meta
+        assert meta.num_padding > 0
+        plan = build_tree_fa3_plan(meta, torch.device("cpu"))
+        assert build_tree_fa3_plan(meta, "cpu") is plan
+        _assert_tree_fa3_matches_eager(meta, 4, 1, d=16, seed=40 + int(use_advantages))
+
+    @pytest.mark.parametrize(
+        "level_specs",
+        [
+            # Real pack 0 from debug_rollout_1.pt: 15356 / [1, 43102] / [42965, 29747].
+            [([15356], None, None), ([1, 43102], 0, [0, 0]), ([42965, 29747], 1, [0, 0])],
+            # Real pack 5 from debug_rollout_1.pt: 12 segments, 4 topological levels.
+            [
+                ([15356], None, None),
+                ([1, 1, 4325, 4048, 3880], 0, [0, 0, 0, 0, 0]),
+                ([89873, 3564, 4731, 4099], 1, [0, 0, 1, 1]),
+                ([1064, 46], 2, [1, 1]),
+            ],
+        ],
+        ids=["pack0_3levels", "pack5_4levels_12segs"],
+    )
+    def test_real_claude_code_topology_scaled(self, level_specs):
+        scaled = [
+            (
+                [max(1, (length + 256) // 512) for length in lengths],
+                parent_level_idx,
+                parent_local_idx,
+            )
+            for lengths, parent_level_idx, parent_local_idx in level_specs
+        ]
+        real_tokens = sum(sum(lengths) for lengths, _, _ in scaled)
+        pack_max_length = max(64, ((real_tokens + 63) // 64) * 64)
+        meta = _meta_from_segment_graph(scaled, pack_max_length=pack_max_length)
+        expected_segs = sum(len(lengths) for lengths, _, _ in level_specs)
+        assert meta.num_segments == expected_segs
+        assert meta.num_padding == pack_max_length - real_tokens
+        plan, *_ = _assert_tree_fa3_matches_eager(meta, 4, 1, d=32, seed=80 + expected_segs)
+        assert len(plan.cross_stages) == len(level_specs) - 1
+        if expected_segs == 12:
+            assert plan.seg_depths == (0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3)
+
+    def test_sequence_context_cat_and_pad_to_isolation(self):
+        leaves_a, labels_a = _make_grpo_leaves(prompt_len=7, k=3, resp_lens=[2, 4, 5], seed=51)
+        leaves_b, labels_b = _make_agent_leaves(seed=52)
+        tree_a = _make_tree(leaves_a, labels_a, pack_max_length=128)
+        tree_b = _make_tree(leaves_b, labels_b, pack_max_length=128)
+        ctx_a = _make_level_ctx(tree_a)
+        ctx_b = _make_level_ctx(tree_b)
+        merged = SequenceContext.cat([ctx_a, ctx_b])
+        meta_cat = merged.tree_meta
+        assert meta_cat is not None
+        plan_cat, *_ = _assert_tree_fa3_matches_eager(meta_cat, 4, 1, d=16, seed=60)
+        roots = [s for s, p in enumerate(plan_cat.seg_parents) if p < 0]
+        assert len(roots) >= 2
+        assert all(plan_cat.seg_depths[s] == 0 for s in roots)
+
+        meta_pad = meta_cat.pad_to(meta_cat.num_tokens + 17)
+        assert meta_pad.num_tokens == meta_cat.num_tokens + 17
+        _assert_tree_fa3_matches_eager(meta_pad, 8, 2, d=16, seed=61)
+
+        # Zero cross-pack / padding leakage: perturb every token outside pack A real tokens.
+        fwd_op, bwd_op, _ = _make_tree_fa3_stub()
+        torch.manual_seed(62)
+        length = meta_pad.num_tokens
+        hq, hkv, d = 4, 1, 16
+        real_a_end = tree_a.num_real_tokens
+        q0 = torch.randn(1, hq, length, d)
+        k0 = torch.randn(1, hkv, length, d)
+        v0 = torch.randn(1, hkv, length, d)
+        dout_real = torch.zeros(1, length, hq, d)
+        dout_real[:, :real_a_end] = torch.randn(1, real_a_end, hq, d)
+
+        def run(q_, k_, v_, meta_):
+            q = q_.clone().requires_grad_(True)
+            k = k_.clone().requires_grad_(True)
+            v = v_.clone().requires_grad_(True)
+            out = tree_flash_attn_v3(q, k, v, meta_, fwd_op=fwd_op, bwd_op=bwd_op)["raw_output"]
+            (out.float() * dout_real.float()).sum().backward()
+            return out.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+        out_ref, dq_ref, dk_ref, dv_ref = run(q0, k0, v0, meta_pad)
+        q1, k1, v1 = q0.clone(), k0.clone(), v0.clone()
+        q1[:, :, real_a_end:] = torch.randn_like(q1[:, :, real_a_end:]) * 5.0
+        k1[:, :, real_a_end:] = torch.randn_like(k1[:, :, real_a_end:]) * 5.0
+        v1[:, :, real_a_end:] = torch.randn_like(v1[:, :, real_a_end:]) * 5.0
+        out_pert, dq_pert, dk_pert, dv_pert = run(q1, k1, v1, meta_pad)
+        torch.testing.assert_close(out_pert[:, :real_a_end], out_ref[:, :real_a_end], atol=0.0, rtol=0.0)
+        for grad_pert, grad_ref in ((dq_pert, dq_ref), (dk_pert, dk_ref), (dv_pert, dv_ref)):
+            torch.testing.assert_close(
+                grad_pert[:, :, :real_a_end], grad_ref[:, :, :real_a_end], atol=0.0, rtol=0.0
+            )
+
+    def test_pad_to_creates_tail_padding_segment(self):
+        graph = [([4], None, None), ([2, 3], 0, [0, 0])]
+        meta = _meta_from_segment_graph(graph, pack_max_length=9)
+        assert meta.num_padding == 0
+        padded = meta.pad_to(21)
+        assert padded.num_padding == 12
+        assert padded.num_tokens == 21
+        plan, *_ = _assert_tree_fa3_matches_eager(padded, 4, 1, d=16, seed=70)
+        assert len(plan.cross_stages) == 1
+
+    def test_cpu_default_varlen_ops_match_eager(self):
+        leaves, labels = _make_agent_leaves(seed=5)
+        tree = _make_tree(leaves, labels, pack_max_length=128)
+        meta = tree.tree_meta
+        torch.manual_seed(99)
+        length = meta.num_tokens
+        real = (meta.tok_tin < meta.num_segments).to(torch.bool)
+        hq, hkv, d = 8, 2, 16
+        q0 = torch.randn(1, hq, length, d)
+        k0 = torch.randn(1, hkv, length, d)
+        v0 = torch.randn(1, hkv, length, d)
+        dout = torch.randn(1, length, hq, d) * real.view(1, length, 1, 1)
+        q = q0.clone().requires_grad_(True)
+        k = k0.clone().requires_grad_(True)
+        v = v0.clone().requires_grad_(True)
+        out = tree_flash_attn_v3(q, k, v, meta)["raw_output"]
+        (out.float() * dout.float()).sum().backward()
+        qe = q0.clone().requires_grad_(True)
+        ke = k0.clone().requires_grad_(True)
+        ve = v0.clone().requires_grad_(True)
+        oe = eager_tree_attention_from_meta(qe, ke, ve, meta)
+        (oe.float() * dout.float()).sum().backward()
+        real4 = real.view(1, length, 1, 1).expand_as(out)
+        torch.testing.assert_close(out[real4], oe[real4], atol=1e-5, rtol=1e-5)
+        real_h = real.view(1, 1, length, 1)
+        for grad, ref in ((q.grad, qe.grad), (k.grad, ke.grad), (v.grad, ve.grad)):
+            mask = real_h.expand_as(grad)
+            torch.testing.assert_close(grad[mask], ref[mask], atol=1e-5, rtol=1e-5)
+
+    def test_invalid_varlen_meta_and_argument_guards(self):
+        graph = [([3], None, None)]
+        meta = _meta_from_segment_graph(graph, pack_max_length=8)
+        q = torch.randn(1, 4, 8, 8)
+        k = torch.randn(1, 1, 8, 8)
+        v = torch.randn(1, 1, 8, 8)
+        with pytest.raises(ValueError, match="batch size 1"):
+            tree_flash_attn_v3(torch.randn(2, 4, 8, 8), k, v, meta)
+        with pytest.raises(ValueError, match="must match q/k/v sequence length"):
+            tree_flash_attn_v3(q[:, :, :4], k[:, :, :4], v[:, :, :4], meta)
+        with pytest.raises(ValueError, match="\\(1, H, L, D\\)"):
+            tree_flash_attn_v3(q.squeeze(0), k.squeeze(0), v.squeeze(0), meta)
+
+
+class TestTreeFA3DispatchAndAvailability:
+    def _flash_model(self):
+        torch.manual_seed(0)
+        cfg = Qwen3DenseConfig(
+            vocab_size=64,
+            max_position_embeddings=512,
+            eos_token_id=2,
+            bos_token_id=1,
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            rms_norm_eps=1e-6,
+            hidden_act="silu",
+            tie_word_embeddings=False,
+            rope_parameters_cfg=RopeParametersConfig(rope_theta=10000.0),
+            attention=MHAConfig(
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                qk_norm=True,
+                attn_impl="flash_attention",
+            ),
+            compile_cfg=False,
+        )
+        model = cfg.build()
+        model.init_weights()
+        return model
+
+    def test_is_tree_fa3_available_gates_env_cuda_and_ops(self, monkeypatch):
+        import importlib
+
+        monkeypatch.setenv("XTUNER_USE_FA3", "0")
+        assert not is_tree_fa3_available()
+        monkeypatch.setenv("XTUNER_USE_FA3", "1")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        assert not is_tree_fa3_available()
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        fake_gpu = type(
+            "FakeFa3Gpu",
+            (),
+            {"_flash_attn_varlen_forward_v3": object(), "_flash_attn_varlen_backward_v3": object()},
+        )()
+        monkeypatch.setattr(importlib, "import_module", lambda name: fake_gpu)
+        assert is_tree_fa3_available()
+        fake_missing = type("FakeFa3Missing", (), {"_flash_attn_varlen_forward_v3": object()})()
+        monkeypatch.setattr(importlib, "import_module", lambda name: fake_missing)
+        assert not is_tree_fa3_available()
+
+    def test_should_use_tree_fa3_gating(self, monkeypatch):
+        import xtuner.v1.module.attention.mha as mha_module
+
+        model = self._flash_model()
+        attn = next(iter(model.layers.values())).self_attn
+        monkeypatch.delenv("XTUNER_TREE_ATTN_BACKEND", raising=False)
+        monkeypatch.setattr(mha_module, "is_tree_fa3_available", lambda: True)
+        cuda_query = Mock(is_cuda=True)
+        cpu_query = Mock(is_cuda=False)
+        assert attn._should_use_tree_fa3(cuda_query)
+        assert not attn._should_use_tree_fa3(cpu_query)
+        monkeypatch.setenv("XTUNER_TREE_ATTN_BACKEND", "flex")
+        assert not attn._should_use_tree_fa3(cuda_query)
+        monkeypatch.setenv("XTUNER_TREE_ATTN_BACKEND", "FLEX")
+        assert not attn._should_use_tree_fa3(cuda_query)
+        monkeypatch.setenv("XTUNER_TREE_ATTN_BACKEND", "fa3")
+        assert attn._should_use_tree_fa3(cuda_query)
+        monkeypatch.delenv("XTUNER_TREE_ATTN_BACKEND", raising=False)
+        monkeypatch.setattr(mha_module, "is_tree_fa3_available", lambda: False)
+        assert not attn._should_use_tree_fa3(cuda_query)
+        monkeypatch.setattr(mha_module, "is_tree_fa3_available", lambda: True)
+        attn.window_size = (4, 4)
+        assert not attn._should_use_tree_fa3(cuda_query)
+        attn.window_size = (-1, -1)
+        attn.with_sink = True
+        assert not attn._should_use_tree_fa3(cuda_query)
+        attn.with_sink = False
+        attn.attn_impl = "flex_attention"
+        assert not attn._should_use_tree_fa3(cuda_query)
+        attn.attn_impl = "flash_attention"
+        assert attn._should_use_tree_fa3(cuda_query)
+
+    def test_mha_tree_meta_dispatch_fa3_vs_flex_and_cpu(self, monkeypatch):
+        import xtuner.v1.module.attention.mha as mha_module
+
+        impl_calls: list[tuple[str, bool]] = []
+
+        def fake_get_attn_impl_fn(impl):
+            def fake_attn(q, k, v, **kwargs):
+                impl_calls.append((impl, kwargs.get("block_mask") is not None))
+                return {"raw_output": q.transpose(1, 2).contiguous(), "softmax_lse": None}
+
+            return fake_attn
+
+        tree_calls: list[tuple[int, float, bool]] = []
+
+        def fake_tree_flash(q, k, v, meta, softmax_scale=None, deterministic=False, **kwargs):
+            tree_calls.append((meta.num_tokens, float(softmax_scale), bool(deterministic)))
+            return {"raw_output": q.transpose(1, 2).contiguous(), "softmax_lse": None}
+
+        monkeypatch.setattr(mha_module, "get_attn_impl_fn", fake_get_attn_impl_fn)
+        monkeypatch.setattr(mha_module, "tree_flash_attn_v3", fake_tree_flash)
+        monkeypatch.setattr(mha_module, "is_tree_fa3_available", lambda: True)
+        monkeypatch.delenv("XTUNER_TREE_ATTN_BACKEND", raising=False)
+        model = self._flash_model()
+        attn = next(iter(model.layers.values())).self_attn
+        num_attn = sum(1 for _ in model.layers.values())
+
+        leaves, labels = _make_grpo_leaves(prompt_len=6, k=2, resp_lens=[2, 3], seed=0)
+        tree = _make_tree(leaves, labels, 64, advantages_list=[0.5, -0.5])
+
+        def run_forward(ctx):
+            loss_ctx = LogProbConfig(mode="eager").build({"shifted_labels": tree.shifted_labels}, device="cpu")
+            loss_ctx = LogProbContext.build_batches([loss_ctx])[0]
+            with torch.no_grad():
+                model(seq_ctx=ctx, loss_ctx={"lm": loss_ctx})
+
+        ctx_cpu = _make_level_ctx(tree)
+        run_forward(ctx_cpu)
+        assert tree_calls == []
+        assert ctx_cpu.block_mask is not None
+        assert impl_calls and all(impl == "flex_attention" and has_mask for impl, has_mask in impl_calls)
+
+        impl_calls.clear()
+        tree_calls.clear()
+        ctx_fa3 = _make_level_ctx(tree)
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+            run_forward(ctx_fa3)
+        assert ctx_fa3.block_mask is None
+        assert len(tree_calls) == num_attn
+        assert all(meta_len == tree.tree_meta.num_tokens for meta_len, _, _ in tree_calls)
+        assert all(abs(scale - attn.scaling) < 1e-12 for _, scale, _ in tree_calls)
+        assert impl_calls == []
+
+        impl_calls.clear()
+        tree_calls.clear()
+        ctx_flex = _make_level_ctx(tree)
+        monkeypatch.setenv("XTUNER_TREE_ATTN_BACKEND", "flex")
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+            run_forward(ctx_flex)
+        assert tree_calls == []
+        assert ctx_flex.block_mask is not None
+        assert impl_calls and all(impl == "flex_attention" and has_mask for impl, has_mask in impl_calls)
+
+
+class TestTreeConvBoundaryPatchZeroCopy:
+    @pytest.mark.parametrize("dtype,round_weight", [(torch.float32, False), (torch.bfloat16, True)])
+    def test_zero_copy_matches_padded_reference(self, monkeypatch, dtype, round_weight):
+        leaves, labels = _make_branch_length_leaves()
+        tree = _make_tree(leaves, labels, pack_max_length=256)
+        meta = tree.tree_meta
+        total = tree.input_ids.shape[1]
+        dim = 4
+        torch.manual_seed(7)
+        x0 = -torch.rand(1, total, dim, dtype=dtype) - 0.5
+        y0 = torch.randn(1, total, dim, dtype=dtype)
+        w0 = torch.randn(dim, 4, dtype=torch.float32 if round_weight else dtype)
+        b0 = torch.randn(dim, dtype=torch.float32 if round_weight else dtype)
+        pos = meta.conv_patch_pos.to(dtype=torch.long)
+        win = meta.conv_patch_win.to(dtype=torch.long)
+
+        def effective_weight(weight, x_dtype):
+            if not round_weight:
+                return weight
+            w_fwd = weight.to(x_dtype)
+            return weight + (w_fwd.to(weight.dtype) - weight).detach()
+
+        def padded_reference(y_base, x, weight, bias):
+            w_eff = effective_weight(weight, x.dtype)
+            x_aug = F.pad(x[0], (0, 0, 0, 1))
+            safe_win = torch.where(win >= 0, win, torch.full_like(win, total))
+            x_win = x_aug[safe_win]
+            acc = torch.einsum("mwd,dw->md", x_win.float(), w_eff.float())
+            if bias is not None:
+                b_eff = effective_weight(bias, x.dtype)
+                acc = acc + b_eff.float().unsqueeze(0)
+            y_patch = F.silu(acc).to(y_base.dtype)
+            scatter_idx = pos.view(1, -1, 1).expand(1, -1, y_base.shape[-1])
+            return y_base.scatter(1, scatter_idx, y_patch.unsqueeze(0))
+
+        x_ref = x0.clone().requires_grad_(True)
+        y_ref_base = y0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        b_ref = b0.clone().requires_grad_(True)
+        y_ref = padded_reference(y_ref_base, x_ref, w_ref, b_ref)
+        y_ref.float().pow(2).sum().backward()
+
+        def fail_pad(*args, **kwargs):
+            raise AssertionError("apply_tree_conv1d_boundary_patch must not call F.pad")
+
+        monkeypatch.setattr(F, "pad", fail_pad)
+        x_new = x0.clone().requires_grad_(True)
+        y_new_base = y0.clone().requires_grad_(True)
+        w_new = w0.clone().requires_grad_(True)
+        b_new = b0.clone().requires_grad_(True)
+        y_new = apply_tree_conv1d_boundary_patch(
+            y_new_base, x_new, w_new, b_new, "silu", meta, round_weight_dtype=round_weight
+        )
+        y_new.float().pow(2).sum().backward()
+
+        torch.testing.assert_close(y_new, y_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(x_new.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(w_new.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(b_new.grad, b_ref.grad, atol=1e-5, rtol=1e-5)

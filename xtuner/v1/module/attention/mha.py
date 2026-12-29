@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import os
 from typing import Annotated, Callable, Literal, cast
 
 import torch
@@ -17,6 +18,7 @@ from xtuner.v1.float8.config import Float8Config
 from xtuner.v1.module.rope import RopeScalingConfig
 from xtuner.v1.ops import AttnOpOutputs, flash_attn_varlen_func, get_apply_rotary_emb, get_attn_impl_fn
 from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
+from xtuner.v1.ops.tree_flash_attn import is_tree_fa3_available, tree_flash_attn_v3
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_logger, log_rank0
 
 from ..linear import build_linear
@@ -404,40 +406,52 @@ class MultiHeadAttention(nn.Module):
             else:
                 sinks = self.sinks
             kwargs["s_aux"] = sinks
-        if seq_ctx.tree_meta is not None:
-            if seq_ctx.block_mask is None or (
-                seq_ctx.block_mask.kv_num_blocks.device != seq_ctx.tree_meta.tok_tin.device
-            ):
-                if seq_ctx.tree_meta.tok_tin.device.type not in ("cpu", "cuda"):
-                    raise ValueError(
-                        "Tree-Attention requires SequenceContext.block_mask on a supported device; "
-                        f"tree_meta is on {seq_ctx.tree_meta.tok_tin.device}"
-                    )
-                from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
+        use_tree_fa3 = seq_ctx.tree_meta is not None and self._should_use_tree_fa3(query_states)
+        if use_tree_fa3:
+            assert seq_ctx.tree_meta is not None
+            attn_op_outputs = tree_flash_attn_v3(
+                query_states,
+                key_states,
+                value_states,
+                seq_ctx.tree_meta,
+                softmax_scale=self.scaling,
+                deterministic=XTUNER_DETERMINISTIC,
+            )
+        else:
+            if seq_ctx.tree_meta is not None:
+                if seq_ctx.block_mask is None or (
+                    seq_ctx.block_mask.kv_num_blocks.device != seq_ctx.tree_meta.tok_tin.device
+                ):
+                    if seq_ctx.tree_meta.tok_tin.device.type not in ("cpu", "cuda"):
+                        raise ValueError(
+                            "Tree-Attention requires SequenceContext.block_mask on a supported device; "
+                            f"tree_meta is on {seq_ctx.tree_meta.tok_tin.device}"
+                        )
+                    from xtuner.v1.ops.tree_packing import build_tree_block_mask_from_meta
 
-                seq_ctx.block_mask = build_tree_block_mask_from_meta(seq_ctx.tree_meta)
-            kwargs["block_mask"] = seq_ctx.block_mask
-        elif seq_ctx.block_mask is not None:
-            kwargs["block_mask"] = seq_ctx.block_mask
-        attn_impl_func = self.attn_impl_func
-        if "block_mask" in kwargs and self._tree_attn_impl_func is not None:
-            attn_impl_func = self._tree_attn_impl_func
-        # [b, n_head, seq, head_dim]
-        attn_op_outputs = attn_impl_func(
-            query_states,
-            key_states,
-            value_states,
-            cu_seqlens_q=seq_ctx.cu_seq_lens_q,
-            cu_seqlens_k=seq_ctx.cu_seq_lens_k,
-            max_seqlen_q=seq_ctx.max_length_q,
-            max_seqlen_k=seq_ctx.max_length_k,
-            window_size=self.window_size,
-            dropout_p=self.dropout,
-            softmax_scale=self.scaling,
-            causal=True,
-            deterministic=XTUNER_DETERMINISTIC,
-            **kwargs,
-        )
+                    seq_ctx.block_mask = build_tree_block_mask_from_meta(seq_ctx.tree_meta)
+                kwargs["block_mask"] = seq_ctx.block_mask
+            elif seq_ctx.block_mask is not None:
+                kwargs["block_mask"] = seq_ctx.block_mask
+            attn_impl_func = self.attn_impl_func
+            if "block_mask" in kwargs and self._tree_attn_impl_func is not None:
+                attn_impl_func = self._tree_attn_impl_func
+            # [b, n_head, seq, head_dim]
+            attn_op_outputs = attn_impl_func(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens_q=seq_ctx.cu_seq_lens_q,
+                cu_seqlens_k=seq_ctx.cu_seq_lens_k,
+                max_seqlen_q=seq_ctx.max_length_q,
+                max_seqlen_k=seq_ctx.max_length_k,
+                window_size=self.window_size,
+                dropout_p=self.dropout,
+                softmax_scale=self.scaling,
+                causal=True,
+                deterministic=XTUNER_DETERMINISTIC,
+                **kwargs,
+            )
 
         raw_output = attn_op_outputs["raw_output"]
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
@@ -485,6 +499,16 @@ class MultiHeadAttention(nn.Module):
         cache_v = torch.zeros(num_blocks, block_size, num_heads, head_dim, dtype=dtype, device="cuda")
 
         return cache_k, cache_v
+
+    def _should_use_tree_fa3(self, query_states: torch.Tensor) -> bool:
+        return (
+            self.attn_impl == "flash_attention"
+            and self.window_size == (-1, -1)
+            and not self.with_sink
+            and query_states.is_cuda
+            and is_tree_fa3_available()
+            and os.environ.get("XTUNER_TREE_ATTN_BACKEND", "auto").lower() != "flex"
+        )
 
     @overload  # type: ignore
     def __call__(  # type: ignore
