@@ -204,7 +204,8 @@ def use_moe_ep_compile_cfg(config: MoEConfig) -> bool:
 
 
 def _router_gate_of(module: nn.Module) -> nn.Module | None:
-    """Locate the router gate on a legacy ``MoEDecoderLayer`` or a ``MoEFFN`` (itself or ``layer.mlp``)."""
+    """Locate the router gate on a legacy ``MoEDecoderLayer`` or a ``MoEFFN``
+    (itself or ``layer.mlp``)."""
     if isinstance(module, (MoEDecoderLayer, MoEFFN)):
         return module.gate
     mlp = getattr(module, "mlp", None)
@@ -215,12 +216,14 @@ def _router_gate_of(module: nn.Module) -> nn.Module | None:
 
 
 def iter_moe_blocks(root: nn.Module) -> list[tuple[str, MoEBlock]]:
-    """Return all ``(fqn, MoEBlock)`` pairs under ``root`` by module type, independent of layer class."""
+    """Return all ``(fqn, MoEBlock)`` pairs under ``root`` by module type,
+    independent of layer class."""
     return [(fqn, mod) for fqn, mod in root.named_modules() if isinstance(mod, MoEBlock)]
 
 
 def iter_moe_ffns(root: nn.Module) -> list[tuple[str, MoEFFN]]:
-    """Return all ``(fqn, MoEFFN)`` pairs under ``root`` by module type, independent of layer class."""
+    """Return all ``(fqn, MoEFFN)`` pairs under ``root`` by module type,
+    independent of layer class."""
     return [(fqn, mod) for fqn, mod in root.named_modules() if isinstance(mod, MoEFFN)]
 
 
@@ -388,11 +391,13 @@ class MoE(BaseModel):
         return
 
     def _build_stack_hooks(self) -> StackHooks[Any, Any]:
-        """Build the cross-layer ``StackHooks`` adapter (default: zero-behavior passthrough)."""
+        """Build the cross-layer ``StackHooks`` adapter (default: zero-behavior
+        passthrough)."""
         return StackHooks()
 
     def iter_moe_blocks(self, root: nn.Module | None = None) -> list[tuple[str, MoEBlock]]:
-        """Find all ``MoEBlock`` units under ``root`` (default ``self``) regardless of layer class."""
+        """Find all ``MoEBlock`` units under ``root`` (default ``self``)
+        regardless of layer class."""
         return iter_moe_blocks(root if root is not None else self)
 
     def iter_moe_ffns(self, root: nn.Module | None = None) -> list[tuple[str, MoEFFN]]:
@@ -400,7 +405,8 @@ class MoE(BaseModel):
         return iter_moe_ffns(root if root is not None else self)
 
     def freeze_routers(self, freeze: bool = True) -> None:
-        """Freeze or unfreeze router gates on both legacy ``MoEDecoderLayer`` and ``MoEFFN``."""
+        """Freeze or unfreeze router gates on both legacy ``MoEDecoderLayer``
+        and ``MoEFFN``."""
         for module in self.modules():
             if isinstance(module, (MoEDecoderLayer, MoEFFN)):
                 module.gate.requires_grad_(not freeze)
@@ -1294,6 +1300,10 @@ class MoE(BaseModel):
         """Run the main decoder stack for one sequence context."""
         hooks = self.stack_hooks
         hidden_states, static_meta, carry = hooks.before_stack(hidden_states, seq_ctx)
+        hooks.configure_router_restore(
+            keep_logits=keep_router or z_ctx is not None,
+            keep_weights=keep_router or balancing_ctx is not None,
+        )
         previous_layer_results: Any = None
         offload_block_idx = 0
         overrides_call_layer = type(self)._call_decoder_layer is not MoE._call_decoder_layer
@@ -1343,11 +1353,23 @@ class MoE(BaseModel):
                 router_weights = rr["router_weights"]
                 router_topk_ids = rr["topk_ids"]
                 if keep_router:
+                    assert router_logits is not None and router_weights is not None
                     output["router_logits"][f"layer{idx}"] = self._maybe_offload_router(router_logits)
                     output["router_weights"][f"layer{idx}"] = self._maybe_offload_router(router_weights)
+                # Only slice the full-expert probabilities/logits for the loss that consumes them:
+                # auxiliary-loss-free DeepSeek-V4.1 runs have neither balancing nor z-loss contexts
+                # and skipped these copies only for nothing.
+                selected_router_weights = (
+                    router_weights.index_select(0, nonpad_indices).contiguous().float()
+                    if balancing_ctx is not None
+                    else None
+                )
+                selected_router_logits = (
+                    router_logits.index_select(0, nonpad_indices).contiguous().float() if z_ctx is not None else None
+                )
                 hidden_states = self.aux_loss.accumulate(
-                    selected_router_weights=router_weights.index_select(0, nonpad_indices).contiguous().float(),
-                    selected_router_logits=router_logits.index_select(0, nonpad_indices).contiguous().float(),
+                    selected_router_weights=selected_router_weights,
+                    selected_router_logits=selected_router_logits,
                     selected_experts=router_topk_ids.index_select(0, nonpad_indices).contiguous(),
                     hidden_states=hidden_states,
                     balancing_ctx=balancing_ctx,
@@ -1370,7 +1392,8 @@ class MoE(BaseModel):
         hidden_states: torch.Tensor | list[torch.Tensor],
         extra_offload_tensors: list[torch.Tensor],
     ) -> list[torch.Tensor]:
-        """Combine default activation-offload tensors with ``StackHooks`` extra offload tensors."""
+        """Combine default activation-offload tensors with ``StackHooks`` extra
+        offload tensors."""
         offload_tensors: list[torch.Tensor] = []
         if layer_idx >= self.config.first_k_dense_replace and int(os.getenv("XTUNER_ACTIVATION_OFFLOAD", "0")) == 1:
             offload_tensors.extend(hidden_states if isinstance(hidden_states, list) else [hidden_states])
@@ -1398,7 +1421,8 @@ class MoE(BaseModel):
         | MoEDecoderLayerOutput
         | MoEDecoderLayerMicroBatchOutput
     ):
-        """Call one decoder layer with the original 6-argument signature and contain its offload window.
+        """Call one decoder layer with the original 6-argument signature and
+        contain its offload window.
 
         ``previous_layer_results`` is kept for subclasses overriding this method (e.g. ``Glm52MoE``);
         the default stack loop calls ``decoder_layer`` directly so ``layer_ctx`` is only passed when non-``None``.

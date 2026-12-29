@@ -43,6 +43,7 @@ from xtuner.v1.model.moe.stack_hooks import StackHooks
 from xtuner.v1.model.utils import ModelForwardExtraLogInfo, module_dict_repr
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, unwrap_checkpoint
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING, CSA2Config
+from xtuner.v1.module.attention.csa2.rope import rope_cos_sin
 from xtuner.v1.module.attention.csa2.sequence import (
     AlignedRow,
     ShardAlignedRow,
@@ -52,6 +53,7 @@ from xtuner.v1.module.attention.csa2.sequence import (
     shard_aligned_row,
 )
 from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
+from xtuner.v1.module.attention.csa2.sparse import compact_cudnn_topk_indices, plan_sparse_slots
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.decoder_layer.deepseek_v41 import (
     DeepseekV41DecoderLayer,
@@ -180,18 +182,24 @@ def _align_export_config(raw: dict, weight_map: Mapping[str, str]) -> None:
 
 
 class _DeepseekV41StaticMeta:
-    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a PyTree node.
+    """Plain ``__slots__`` per-forward metadata: never ``@dataclass`` nor a
+    PyTree node.
 
     Holds row layout, shard maps and constant-across-layers masks/hash rows; none of it is passed
     directly into checkpointed layers except through ``build_layer_ctx`` reconstruction.
     """
 
     __slots__ = (
+        "all_invalid_query",
         "doc_offsets",
+        "doc_real_spans",
         "engram_hash_ids",
+        "has_invalid_query",
         "image_mask",
         "plan",
         "position_ids",
+        "row_cos",
+        "row_sin",
         "dspark_captured",
         "query_start",
         "row_seq_ids",
@@ -199,6 +207,12 @@ class _DeepseekV41StaticMeta:
         "seq_ids",
         "shard",
         "token_valid",
+        "valid_query_rows",
+        "window_compacted_topk_idxs",
+        "window_cos",
+        "window_sin",
+        "window_slots",
+        "window_topk_length",
     )
 
     def __init__(self, state: CSA2State, plan: AlignedRow | ShardAlignedRow | None) -> None:
@@ -208,16 +222,28 @@ class _DeepseekV41StaticMeta:
         self.seq_ids = state.seq_ids
         self.image_mask = state.image_mask
         self.doc_offsets = state.doc_offsets
+        self.doc_real_spans = state.doc_real_spans
         self.engram_hash_ids = state.engram_hash_ids
         self.row_token_valid = state.row_token_valid
         self.row_seq_ids = state.row_seq_ids
         self.query_start = state.query_start
         self.position_ids = state.position_ids
+        self.window_cos = state.window_cos
+        self.window_sin = state.window_sin
+        self.row_cos = state.row_cos
+        self.row_sin = state.row_sin
+        self.valid_query_rows = state.valid_query_rows
+        self.has_invalid_query = state.has_invalid_query
+        self.all_invalid_query = state.all_invalid_query
+        self.window_slots = state.window_slots
+        self.window_compacted_topk_idxs = state.window_compacted_topk_idxs
+        self.window_topk_length = state.window_topk_length
         self.dspark_captured: dict[int, torch.Tensor] = {}
 
 
 class _DeepseekV41Carry(NamedTuple):
-    """Tensor-only cross-layer dynamic payload tracked by reentrant activation checkpointing."""
+    """Tensor-only cross-layer dynamic payload tracked by reentrant activation
+    checkpointing."""
 
     pre_mix: torch.Tensor | None = None
     compressed_kv: torch.Tensor | None = None
@@ -225,10 +251,14 @@ class _DeepseekV41Carry(NamedTuple):
     compressed_valid: torch.Tensor | None = None
     topk_indices: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
+    slots: torch.Tensor | None = None
+    compacted_topk_idxs: torch.Tensor | None = None
+    topk_length: torch.Tensor | None = None
 
 
 class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry]):
-    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and ``CSA2State`` on ``MoE``'s stack loops.
+    """Drive CSA² row layout, Engram hashing, ``pre_mix`` handoff and
+    ``CSA2State`` on ``MoE``'s stack loops.
 
     ``carry`` is a tensor-only ``NamedTuple`` so reentrant activation checkpointing keeps autograd
     edges for ``pre_mix`` and the shared CSA² KV/index tensors across layers. ``build_layer_ctx``
@@ -268,6 +298,14 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
                 ratio = layer_ratio
         # Entering compression_ratio matching the main KV currently carried into each layer.
         self._input_compression_ratios = tuple(input_ratios)
+        self._keep_router_logits = True
+        self._keep_router_weights = True
+
+    def configure_router_restore(self, *, keep_logits: bool, keep_weights: bool) -> None:
+        """Record which router outputs the surrounding stack loop consumes this
+        forward."""
+        self._keep_router_logits = keep_logits
+        self._keep_router_weights = keep_weights
 
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
@@ -275,7 +313,14 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         types = seq_ctx.mm_token_type_ids
         if self._router_vision_bias and seq_ctx.inputs_embeds is None and types is not None:
             # 图像路由偏置开启时，图像 span 只能填视觉侧产出的 embeddings，不能退化成纯文本词嵌入。
-            if bool((types > ModalityId.TEXT).any()):
+            from xtuner.v1.data_proto.messages.deepseek_v41_chat import V41ImageMarkersExtra
+
+            markers_extra = seq_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
+            if markers_extra is not None and markers_extra.non_text_count is not None:
+                has_non_text = markers_extra.non_text_count > 0
+            else:
+                has_non_text = bool((types > ModalityId.TEXT).any())
+            if has_non_text:
                 raise ValueError(
                     "A row with image spans needs its embeddings, with what the vision side made of the images in them"
                 )
@@ -327,6 +372,20 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             query_start=static_meta.query_start,
             shard=static_meta.shard,
             position_ids=static_meta.position_ids,
+            window_cos=static_meta.window_cos,
+            window_sin=static_meta.window_sin,
+            row_cos=static_meta.row_cos,
+            row_sin=static_meta.row_sin,
+            doc_real_spans=static_meta.doc_real_spans,
+            valid_query_rows=static_meta.valid_query_rows,
+            has_invalid_query=static_meta.has_invalid_query,
+            all_invalid_query=static_meta.all_invalid_query,
+            window_slots=static_meta.window_slots,
+            window_compacted_topk_idxs=static_meta.window_compacted_topk_idxs,
+            window_topk_length=static_meta.window_topk_length,
+            slots=carry.slots,
+            compacted_topk_idxs=carry.compacted_topk_idxs,
+            topk_length=carry.topk_length,
         )
         return DeepseekV41LayerCtx(
             pre_mix=carry.pre_mix,
@@ -334,6 +393,8 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             capture_dspark_feature=self.dspark_capture_enabled and layer_idx in self._dspark_target_layer_set,
             detach_dspark_feature=self._detach_dspark_target,
             router_layout=static_meta.plan,
+            restore_router_logits=self._keep_router_logits,
+            restore_router_weights=self._keep_router_weights,
         )
 
     def after_layer(
@@ -360,6 +421,9 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             compressed_valid=csa2_state.compressed_valid,
             topk_indices=csa2_state.topk_indices,
             candidates=csa2_state.candidates,
+            slots=csa2_state.slots,
+            compacted_topk_idxs=csa2_state.compacted_topk_idxs,
+            topk_length=csa2_state.topk_length,
         )
         return hidden_states, next_carry
 
@@ -564,17 +628,108 @@ class DeepseekV41(MoE):
         return math.lcm(*ratios)
 
     def _image_mask(self, mm_token_type_ids: torch.Tensor | None) -> torch.Tensor | None:
-        """Bool mask of non-text (image-span) tokens when the router carries an image bias."""
+        """Bool mask of non-text (image-span) tokens when the router carries an
+        image bias."""
         if mm_token_type_ids is None or not self._router_vision_bias:
             return None
         return mm_token_type_ids > ModalityId.TEXT
 
+    @property
+    def _has_window_only_layer(self) -> bool:
+        ratios = self.config.attention.compress_ratios[: self.config.num_hidden_layers]
+        return any(ratio == 0 for ratio in ratios)
+
+    def _precompute_static_row_fields(
+        self,
+        *,
+        state: CSA2State,
+        position_ids: torch.Tensor | None,
+        row_position_ids: torch.Tensor | None,
+        doc_real_spans: tuple[tuple[int, int], ...],
+        query_start: int,
+        sequence: int,
+        row_length: int,
+    ) -> dict[str, Any]:
+        """Static per-forward tensors shared by every layer of the stack.
+
+        Precomputes the two rope cos/sin tables (window base without scaling and the compressed base with YaRN), the
+        CPU-known valid-query map, and, when the stack has window-only layers, the window-only sparse slots with their
+        cuDNN-backward compaction.
+        """
+        assert state.token_valid is not None
+        device = state.token_valid.device
+        valid_rows_chunks: list[tuple[int, int]] = []
+        for span_begin, span_end in doc_real_spans:
+            begin = max(span_begin, query_start)
+            end = min(span_end, query_start + sequence)
+            if end > begin:
+                valid_rows_chunks.append((begin - query_start, end - query_start))
+        num_valid = sum(end - begin for begin, end in valid_rows_chunks)
+        has_invalid_query = num_valid < sequence
+        all_invalid_query = num_valid == 0
+        valid_query_rows: torch.Tensor | None = None
+        if has_invalid_query and not all_invalid_query:
+            valid_query_rows = torch.cat(
+                [torch.arange(begin, end, dtype=torch.long) for begin, end in valid_rows_chunks]
+            ).to(device)
+        window_cos = window_sin = row_cos = row_sin = None
+        if position_ids is not None:
+            rope_dim = self.config.attention.qk_rope_head_dim
+            window_cos, window_sin = rope_cos_sin(
+                position_ids, dim=rope_dim, theta=self.config.attention.rope_theta, scaling=None
+            )
+            if row_position_ids is None:
+                row_position_ids = position_ids
+            row_cos, row_sin = rope_cos_sin(
+                row_position_ids,
+                dim=rope_dim,
+                theta=self.config.attention.compress_rope_theta,
+                scaling=self.config.attention.rope_scaling,
+            )
+        window_slots = window_compacted_topk_idxs = window_topk_length = None
+        if self._has_window_only_layer and position_ids is not None:
+            positions = torch.arange(sequence, device=device, dtype=torch.long) + query_start
+            window_slots = (
+                plan_sparse_slots(
+                    token_valid=state.token_valid,
+                    seq_ids=state.seq_ids,
+                    position_ids=position_ids,
+                    positions=positions,
+                    window_size=self.config.attention.sliding_window,
+                    window_length=row_length,
+                    topk_indices=None,
+                    kv_token_valid=state.row_token_valid,
+                    kv_seq_ids=state.row_seq_ids,
+                )
+                .to(torch.int32)
+                .contiguous()
+            )
+            window_compacted_topk_idxs, window_topk_length = compact_cudnn_topk_indices(window_slots[0])
+        return {
+            "window_cos": window_cos,
+            "window_sin": window_sin,
+            "row_cos": row_cos,
+            "row_sin": row_sin,
+            "doc_real_spans": doc_real_spans,
+            "valid_query_rows": valid_query_rows,
+            "has_invalid_query": has_invalid_query,
+            "all_invalid_query": all_invalid_query,
+            "window_slots": window_slots,
+            "window_compacted_topk_idxs": window_compacted_topk_idxs,
+            "window_topk_length": window_topk_length,
+        }
+
     def _row_state(self, seq_ctx: SequenceContext, row: AlignedRow | None) -> CSA2State:
-        """Build the per-forward CSA² state of the row the stack runs on, including Engram hash rows."""
+        """Build the per-forward CSA² state of the row the stack runs on,
+        including Engram hash rows."""
         if row is None:
             state, input_ids = initial_state(seq_ctx), seq_ctx.input_ids
+            offsets = state.doc_offsets
+            assert offsets is not None
+            doc_real_spans: tuple[tuple[int, int], ...] = tuple(zip(offsets[:-1], offsets[1:]))
         else:
             state, input_ids = row.state, row.context.input_ids
+            doc_real_spans = row.doc_real_spans
         image_mask = self._image_mask(seq_ctx.mm_token_type_ids)
         if image_mask is not None and row is not None:
             image_mask = row.gather(image_mask).bool()
@@ -584,10 +739,28 @@ class DeepseekV41(MoE):
             assert state.token_valid is not None and input_ids is not None
             token_mask = state.token_valid if image_mask is None else state.token_valid & ~image_mask
             hash_ids = self.engram_hash(input_ids, token_mask=token_mask, sequence_ids=state.seq_ids)
-        return replace(state, engram_hash_ids=hash_ids, image_mask=image_mask, position_ids=position_ids)
+        assert state.token_valid is not None
+        sequence = state.token_valid.shape[1]
+        static_fields = self._precompute_static_row_fields(
+            state=state,
+            position_ids=position_ids,
+            row_position_ids=position_ids,
+            doc_real_spans=doc_real_spans,
+            query_start=0,
+            sequence=sequence,
+            row_length=sequence,
+        )
+        return replace(
+            state,
+            engram_hash_ids=hash_ids,
+            image_mask=image_mask,
+            position_ids=position_ids,
+            **static_fields,
+        )
 
     def _shard_row_state(self, seq_ctx: SequenceContext, shard: ShardAlignedRow) -> CSA2State:
-        """Build the CSA² state of a rank's stretch of the aligned row from its split context."""
+        """Build the CSA² state of a rank's stretch of the aligned row from its
+        split context."""
         maps = shard.maps
         raw_input_ids = seq_ctx._raw_input_ids
         caller_length = seq_ctx._shard_size * shard.sp_mesh.size()
@@ -615,7 +788,10 @@ class DeepseekV41(MoE):
             )
             hash_ids = self.engram_hash(ids, token_mask=token_mask_full, sequence_ids=seq_ids_full)[:, stretch]
 
-        return CSA2State(
+        position_ids = shard.gather(seq_ctx.position_ids) if seq_ctx.position_ids is not None else None
+        row_position_ids = all_gather_stretch(position_ids, shard) if position_ids is not None else None
+        doc_real_spans = tuple((aligned_start, aligned_start + tokens) for _, aligned_start, tokens in maps.documents)
+        state = CSA2State(
             token_valid=token_valid_full[:, stretch],
             seq_ids=seq_ids_full[:, stretch],
             image_mask=image_mask,
@@ -625,8 +801,18 @@ class DeepseekV41(MoE):
             row_seq_ids=seq_ids_full,
             query_start=shard.start,
             shard=shard,
-            position_ids=shard.gather(seq_ctx.position_ids) if seq_ctx.position_ids is not None else None,
+            position_ids=position_ids,
         )
+        static_fields = self._precompute_static_row_fields(
+            state=state,
+            position_ids=position_ids,
+            row_position_ids=row_position_ids,
+            doc_real_spans=doc_real_spans,
+            query_start=shard.start,
+            sequence=shard.length,
+            row_length=maps.length,
+        )
+        return replace(state, **static_fields)
 
     @override
     def build_loss_ctx_batch(  # type: ignore[override]
@@ -678,7 +864,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -713,7 +902,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -1054,7 +1244,8 @@ class DeepseekV41(MoE):
         return tables
 
     def _shard_engram_tables(self, device: str = DEVICE) -> None:
-        """Split every Engram table by rows over the ranks, once, outside FSDP."""
+        """Split every Engram table by rows over the ranks, once, outside
+        FSDP."""
         if self.engram_tables_split:
             return
         config = self.config.engram
@@ -1131,7 +1322,8 @@ class DeepseekV41(MoE):
 
     @override
     def _fsdp_ignored_params(self, module: nn.Module) -> set[nn.Parameter]:
-        """Leave the row-split Engram tables out of FSDP sharding and dtype casts."""
+        """Leave the row-split Engram tables out of FSDP sharding and dtype
+        casts."""
         split = {id(table.weight) for table in self._engram_tables() if table.is_sharded}
         return {parameter for parameter in module.parameters() if id(parameter) in split}
 
@@ -1172,7 +1364,8 @@ class DeepseekV41(MoE):
         super()._write_hf_index(hf_dir, weight_map)
 
     def _block_hf_keys(self, prefix: str, tail: str, n_routed_experts: int, *, allow_engram: bool) -> list[str]:
-        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` / ``self_attn.*``) to HF names."""
+        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` /
+        ``self_attn.*``) to HF names."""
         hc_match = re.fullmatch(r"(attn_hc|ffn_hc)\.(fn|base|scale)", tail)
         if hc_match is not None:
             site = "attn" if hc_match.group(1) == "attn_hc" else "ffn"
@@ -1240,7 +1433,8 @@ class DeepseekV41(MoE):
         return self._block_hf_keys(f"layers.{layer_idx}.", tail, self.config.n_routed_experts, allow_engram=True)
 
     def _is_unbuilt_checkpoint_key(self, key: str) -> bool:
-        """Checkpoint keys this build legitimately omits (vision side, unbuilt draft stages, unbuilt image bias)."""
+        """Checkpoint keys this build legitimately omits (vision side, unbuilt
+        draft stages, unbuilt image bias)."""
         if _UNBUILT_CHECKPOINT_KEY.match(key):
             return True
         if key.startswith("mtp."):
@@ -1263,7 +1457,8 @@ class DeepseekV41(MoE):
         *,
         load_device: torch.device | str | None = None,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Read a released checkpoint, then rebuild the buffers of the Engram hash."""
+        """Read a released checkpoint, then rebuild the buffers of the Engram
+        hash."""
         loaded = super().from_hf(hf_path, strict=strict, load_device=load_device)
         if self.engram_hash is not None:
             self.engram_hash.init_weights()
@@ -1271,7 +1466,8 @@ class DeepseekV41(MoE):
 
     @override
     def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
-        """Let strict loading accept quantized scales and checkpoint tensors the text model omits."""
+        """Let strict loading accept quantized scales and checkpoint tensors
+        the text model omits."""
         head_load = super()._prepare_head_load(checkpoint_loader)
         expected = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
         scales = {
@@ -1308,7 +1504,8 @@ class DeepseekV41(MoE):
         checkpoint_loader: HFCheckpointLoader,
         rows: tuple[int, int] | None = None,
     ) -> torch.Tensor | None:
-        """Read one released tensor, decoding the release's ``.scale`` companion when quantized."""
+        """Read one released tensor, decoding the release's ``.scale``
+        companion when quantized."""
         if rows is None:
             tensor = super()._read_hf_tensor(hf_key, checkpoint_loader)
         else:
@@ -1400,7 +1597,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def layers_type(self) -> list[str]:  # type: ignore[override]
-        """Every backbone layer is an attention layer; the window is part of the attention."""
+        """Every backbone layer is an attention layer; the window is part of
+        the attention."""
         return ["full_attention"] * self.num_hidden_layers
 
     def build(self) -> DeepseekV41:
@@ -1463,7 +1661,8 @@ class DeepseekV41Config(MoEConfig):
 
     @classmethod
     def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
-        """Read the released ``config.json`` directly (its ``model_type`` is unknown to pinned transformers).
+        """Read the released ``config.json`` directly (its ``model_type`` is
+        unknown to pinned transformers).
 
         Args:
             hf_path (str | Path): Model directory.
@@ -1555,7 +1754,8 @@ class DeepseekV41Config(MoEConfig):
 
     @property
     def hf_config(self):
-        """The source configuration is copied and aligned with the exported weights on save."""
+        """The source configuration is copied and aligned with the exported
+        weights on save."""
         return None
 
 

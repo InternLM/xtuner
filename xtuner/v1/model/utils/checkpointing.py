@@ -11,7 +11,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointWrapper,
     checkpoint_wrapper,
 )
-from torch.utils._pytree import TreeSpec, tree_flatten, tree_unflatten
+from torch.utils._pytree import TreeSpec, tree_flatten, tree_map, tree_unflatten
 from torch.utils.checkpoint import checkpoint
 
 
@@ -25,14 +25,16 @@ __all__ = [
 
 
 def unwrap_checkpoint(module: nn.Module) -> nn.Module:
-    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying module, or return ``module`` as-is."""
+    """Unwrap nested PyTorch ``CheckpointWrapper`` layers to the underlying
+    module, or return ``module`` as-is."""
     while isinstance(module, CheckpointWrapper):
         module = module._checkpoint_wrapped_module
     return module
 
 
 def clean_checkpoint_fqn(fqn: str) -> str:
-    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a module/parameter FQN."""
+    """Strip all PyTorch ``CheckpointWrapper`` internal segments from a
+    module/parameter FQN."""
     return ".".join(part for part in fqn.split(".") if part != "_checkpoint_wrapped_module")
 
 
@@ -90,7 +92,11 @@ def reuse_during_recompute(function: Callable[..., Any], /, *args: Any, **kwargs
     flat_output, _ = tree_flatten(output)
     if any(isinstance(leaf, torch.Tensor) and leaf.requires_grad for leaf in flat_output):
         raise RuntimeError("reuse_during_recompute only supports Tensor outputs that do not require gradients")
-    frame.save(function, output)
+    # Autograd wraps the tensors returned by the checkpointed forward as outputs of the outer
+    # CheckpointFunction, attaching requires_grad and a CheckpointFunctionBackward grad_fn to those
+    # tensor objects once this call returns. Cache detached views so replaying a reused float tensor
+    # (e.g. the indexer keys) returns a no-grad tensor instead of re-entering the outer checkpoint.
+    frame.save(function, tree_map(lambda leaf: leaf.detach() if isinstance(leaf, torch.Tensor) else leaf, output))
     return output
 
 

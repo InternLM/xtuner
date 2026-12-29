@@ -164,6 +164,7 @@ class AlignedRow(NamedTuple):
     alignment: int
     context: SequenceContext
     state: CSA2State
+    doc_real_spans: tuple[tuple[int, int], ...] = ()
 
     def gather(self, values: torch.Tensor) -> torch.Tensor:
         """Bring a ``[batch, length, ...]`` tensor of the caller's row to the
@@ -287,7 +288,8 @@ def compression_aligned_row(seq_ctx: SequenceContext, alignment: int) -> Aligned
         seq_ids=document_ids(maps.offsets, aligned_length, token_valid),
         doc_offsets=maps.offsets,
     )
-    return AlignedRow(source, maps.target, alignment, context, state)
+    doc_real_spans = tuple((aligned_start, aligned_start + tokens) for _, aligned_start, tokens in documents)
+    return AlignedRow(source, maps.target, alignment, context, state, doc_real_spans)
 
 
 class ShardAlignedRow(NamedTuple):

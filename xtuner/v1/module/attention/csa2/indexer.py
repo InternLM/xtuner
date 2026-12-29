@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from xtuner.v1.module.attention.csa2.compressor import linear_as_input
 from xtuner.v1.module.attention.csa2.config import CSA2Config
-from xtuner.v1.module.attention.csa2.rope import apply_tail_rope
+from xtuner.v1.module.attention.csa2.rope import apply_tail_rope_cos_sin
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.rms_norm import RMSNorm
@@ -151,11 +151,14 @@ class CSA2Indexer(nn.Module):
         *,
         query_latent: torch.Tensor,
         latent: torch.Tensor | None,
-        angles: torch.Tensor,
-        compressed_angles: torch.Tensor,
+        window_cos: torch.Tensor,
+        window_sin: torch.Tensor,
+        compressed_cos: torch.Tensor,
+        compressed_sin: torch.Tensor,
         state: CSA2State,
         positions: torch.Tensor,
         offsets: tuple[int, ...],
+        real_spans: tuple[tuple[int, int], ...] | None = None,
         query_start: int = 0,
         projection_rows: int | None = None,
         match_fused_indexer: bool = False,
@@ -167,13 +170,19 @@ class CSA2Indexer(nn.Module):
             query_latent (torch.Tensor): Query bottleneck of shape ``[batch, sequence, q_lora_rank]``.
             latent (torch.Tensor | None): Unrotated main KV of shape ``[batch, main_width, head_dim]``,
                 required when this layer owns the keys.
-            angles (torch.Tensor): Rotary angles of shape ``[batch, sequence, rotary_pairs]``.
-            compressed_angles (torch.Tensor): Rotary angles of the main-KV positions of shape
+            window_cos (torch.Tensor): FP32 cosines of the query rotation, shape
+                ``[batch, sequence, rotary_pairs]``.
+            window_sin (torch.Tensor): FP32 sines of the query rotation of the same shape.
+            compressed_cos (torch.Tensor): FP32 cosines of the main-KV positions of shape
                 ``[batch, main_width, rotary_pairs]``.
+            compressed_sin (torch.Tensor): FP32 sines of the main-KV positions of the same shape.
             state (CSA2State): State published by the preceding layers.
             positions (torch.Tensor): Physical positions of the queries on the row, of shape
                 ``[sequence]``.
             offsets (tuple[int, ...]): Cumulative starts of the documents, padding excluded.
+            real_spans (tuple[tuple[int, int], ...] | None): CPU ``(start, end)`` real-token spans of
+                every document of the aligned row; when ``None`` they are derived from the validity
+                mask with a host sync.
             projection_rows (int | None): Optional unsharded row count for query and weight projections.
                 Extra rows are discarded before quantization and selection.
             match_fused_indexer (bool): Match the fused BF16 indexer when comparing to AutoModel.
@@ -195,7 +204,12 @@ class CSA2Indexer(nn.Module):
         if self.owns_keys:
             if latent is None:
                 raise ValueError("A Full CSA2 layer must provide its unrotated main KV")
-            keys = apply_tail_rope(self.k_norm(linear_as_input(self.wk, latent)), compressed_angles)
+            keys = apply_tail_rope_cos_sin(
+                self.k_norm(linear_as_input(self.wk, latent)),
+                compressed_cos,
+                compressed_sin,
+                inplace=True,
+            )
             keys = quantize_cache(keys, format="mxfp4", block_size=32)
         if keys is None:
             raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
@@ -220,19 +234,28 @@ class CSA2Indexer(nn.Module):
             query_latent = F.pad(query_latent, padding)
             hidden_states = F.pad(hidden_states, padding)
         queries = self.wq_b(query_latent)[:, :sequence].unflatten(-1, (self.num_heads, self.head_dim))
-        queries = quantize_cache(apply_tail_rope(queries, angles), format="mxfp4", block_size=32)
+        queries = quantize_cache(
+            apply_tail_rope_cos_sin(queries, window_cos, window_sin, inplace=True),
+            format="mxfp4",
+            block_size=32,
+        )
         weights = linear_as_input(self.weights_proj, hidden_states)[:, :sequence]
         weights = weights * (self.head_dim**-0.5 * self.num_heads**-0.5)
         if self.is_candidate_source:
             candidates = torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=hidden_states.device)
         # Only real tokens are queries. On an aligned row the padding that follows a document closes
         # its span; counting it would widen the score tensor and change how top-k breaks ties.
-        assert state.token_valid is not None
-        row_valid = state.row_token_valid if state.row_token_valid is not None else state.token_valid
-        real_prefix = torch.cat((row_valid.new_zeros(1, dtype=torch.long), row_valid[0].cumsum(0)))
-        real_before = [int(count) for count in real_prefix.tolist()]
-        for begin, end in zip(offsets[:-1], offsets[1:]):
-            end = begin + real_before[end] - real_before[begin]
+        if real_spans is None or len(real_spans) != len(offsets) - 1:
+            # Directly constructed states (or synthetic offsets in unit tests) derive the real spans
+            # from the validity mask; the stack passes the CPU-known spans to avoid the tolist sync.
+            assert state.token_valid is not None
+            row_valid = state.row_token_valid if state.row_token_valid is not None else state.token_valid
+            real_prefix = torch.cat((row_valid.new_zeros(1, dtype=torch.long), row_valid[0].cumsum(0)))
+            real_before = [int(count) for count in real_prefix.tolist()]
+            real_spans = tuple(
+                (begin, begin + real_before[end] - real_before[begin]) for begin, end in zip(offsets[:-1], offsets[1:])
+            )
+        for begin, end in real_spans:
             key_begin, key_end = begin // ratio, end // ratio
             if key_begin * ratio != begin or key_end < key_begin:
                 raise ValueError(

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from xtuner.v1.module.attention.csa2.config import DEFAULT_ROPE_SCALING
-from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
+from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, apply_tail_rope_cos_sin, rope_angles, rope_cos_sin
 from xtuner.v1.module.rope import RopeParametersConfig
 
 
@@ -119,3 +119,26 @@ def test_the_default_rope_type_leaves_the_frequencies_alone():
     angles = rope_angles(positions, dim=64, theta=10000.0, scaling=scaling)
     # The same function without scaling: the ``default`` type must not touch a single bit.
     torch.testing.assert_close(angles, rope_angles(positions, dim=64, theta=10000.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("use_yarn", [False, True])
+def test_rope_cos_sin_matches_apply_tail_rope_bitwise_and_inplace(dtype, inverse, use_yarn):
+    torch.manual_seed(42)
+    positions = torch.tensor([[0, 1, 7, 19, 1024, 65537]], dtype=torch.long)
+    scaling = RopeParametersConfig(**DEFAULT_ROPE_SCALING) if use_yarn else None
+    theta = 160000.0 if use_yarn else 10000.0
+    angles = rope_angles(positions, dim=64, theta=theta, scaling=scaling)
+    cos, sin = rope_cos_sin(positions, dim=64, theta=theta, scaling=scaling)
+    for shape in ((1, 6, 128), (1, 6, 4, 128)):
+        values = torch.randn(shape, dtype=dtype)
+        ref = apply_tail_rope(values, angles, inverse=inverse)
+        out_of_place = apply_tail_rope_cos_sin(values, cos, sin, inverse=inverse, inplace=False)
+        assert out_of_place.data_ptr() != values.data_ptr()
+        assert torch.equal(out_of_place, ref)
+        cloned = values.clone()
+        ptr_before = cloned.data_ptr()
+        in_place = apply_tail_rope_cos_sin(cloned, cos, sin, inverse=inverse, inplace=True)
+        assert in_place.data_ptr() == ptr_before
+        assert torch.equal(in_place, ref)

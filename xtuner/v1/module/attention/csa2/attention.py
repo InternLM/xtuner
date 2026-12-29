@@ -13,16 +13,70 @@ from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.module.attention.csa2.compressor import CSA2Compressor
 from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer
-from xtuner.v1.module.attention.csa2.rope import apply_tail_rope, rope_angles
+from xtuner.v1.module.attention.csa2.rope import apply_tail_rope_cos_sin, rope_cos_sin
 from xtuner.v1.module.attention.csa2.sequence import initial_state
 from xtuner.v1.module.attention.csa2.sequence_parallel import all_gather_stretch
-from xtuner.v1.module.attention.csa2.sparse import plan_sparse_slots, sparse_attention
+from xtuner.v1.module.attention.csa2.sparse import (
+    compact_cudnn_topk_indices,
+    plan_sparse_slots,
+    sparse_attention,
+)
 from xtuner.v1.module.attention.csa2.state import CSA2State
 from xtuner.v1.module.linear import build_linear
 from xtuner.v1.module.rms_norm import RMSNorm
 from xtuner.v1.ops.kv_cache_quant import quantize_cache
 from xtuner.v1.utils.dtensor import materialize_full
 from xtuner.v1.utils.init_weight import init_params
+
+
+def _indexer_selection(indexer: "CSA2Indexer", hidden_states: torch.Tensor, **kwargs: Any) -> tuple[Any, ...]:
+    """Run one frozen indexer call and return only its no-grad selection
+    tensors.
+
+    Used with :func:`reuse_during_recompute`: the frozen selection is identical on activation
+    checkpoint replay, so it is computed once per forward instead of twice.
+    """
+    state = indexer(hidden_states, **kwargs)
+    # Reindex layers receive index keys carried through the previous layer's checkpoint output,
+    # which autograd wraps with requires_grad; the selection is frozen and non-differentiable, so
+    # detach every selection tensor before returning it to the checkpoint frame.
+    return tuple(
+        tensor.detach() if isinstance(tensor, torch.Tensor) else tensor
+        for tensor in (state.index_keys, state.topk_indices, state.candidates)
+    )
+
+
+def _plan_compact_slots(
+    *,
+    token_valid: torch.Tensor,
+    seq_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    positions: torch.Tensor,
+    window_size: int,
+    window_length: int,
+    topk_indices: torch.Tensor | None,
+    kv_token_valid: torch.Tensor | None,
+    kv_seq_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Plan the sparse slots once per selection and compact them for cuDNN's
+    backward."""
+    slots = (
+        plan_sparse_slots(
+            token_valid=token_valid,
+            seq_ids=seq_ids,
+            position_ids=position_ids,
+            positions=positions,
+            window_size=window_size,
+            window_length=window_length,
+            topk_indices=topk_indices,
+            kv_token_valid=kv_token_valid,
+            kv_seq_ids=kv_seq_ids,
+        )
+        .to(torch.int32)
+        .contiguous()
+    )
+    topk_idxs, topk_length = compact_cudnn_topk_indices(slots[0])
+    return slots, topk_idxs, topk_length
 
 
 class GroupedLinear(nn.Linear):
@@ -171,14 +225,50 @@ class CSA2Attention(nn.Module):
         # of the stretch, at their positions on the row, and the K/V they attend to is the row's.
         shard = csa2_state.shard
         parallel = shard is not None and shard.sp_mesh.size() > 1
-        positions = torch.arange(sequence, device=hidden_states.device) + csa2_state.query_start
+        query_start = csa2_state.query_start
+        positions = torch.arange(sequence, device=hidden_states.device) + query_start
         position_ids = csa2_state.position_ids if csa2_state.position_ids is not None else seq_ctx.position_ids
         assert position_ids is not None, "DeepSeek-V4.1 attention requires position_ids"
-        angles = rope_angles(
-            position_ids, dim=self.config.qk_rope_head_dim, theta=self.rope_theta, scaling=self.rope_scaling
-        )
+        rope_dim = self.config.qk_rope_head_dim
+        # The stack precomputes both full-row cos/sin tables once per forward (window base with
+        # theta=rope_theta, compressed base with compress_rope_theta+YaRN); fall back to a per-layer
+        # computation only for directly constructed states (unit tests).
+        if csa2_state.window_cos is not None and csa2_state.window_sin is not None:
+            window_cos_full = csa2_state.window_cos
+            window_sin_full = csa2_state.window_sin
+        else:
+            window_cos_full, window_sin_full = rope_cos_sin(
+                position_ids, dim=rope_dim, theta=self.config.rope_theta, scaling=None
+            )
+        if self.compress_ratio:
+            if csa2_state.row_cos is not None and csa2_state.row_sin is not None:
+                row_cos_full = csa2_state.row_cos
+                row_sin_full = csa2_state.row_sin
+            else:
+                row_position_ids = position_ids
+                if parallel:
+                    assert shard is not None
+                    row_position_ids = all_gather_stretch(position_ids, shard)
+                row_cos_full, row_sin_full = rope_cos_sin(
+                    row_position_ids,
+                    dim=rope_dim,
+                    theta=self.config.compress_rope_theta,
+                    scaling=self.config.rope_scaling,
+                )
+            query_cos = row_cos_full[:, query_start : query_start + sequence]
+            query_sin = row_sin_full[:, query_start : query_start + sequence]
+        else:
+            row_cos_full = None
+            row_sin_full = None
+            query_cos = window_cos_full
+            query_sin = window_sin_full
         query_latent = self.q_norm(self.wq_a(hidden_states))
-        query = apply_tail_rope(self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim)), angles)
+        query = apply_tail_rope_cos_sin(
+            self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim)),
+            query_cos,
+            query_sin,
+            inplace=True,
+        )
         # The window KV keeps its FP8 quantize/dequantize boundary in training.
         projection_rows = shard.maps.length if (reference_numerics and shard is not None) else None
         projected_input = hidden_states
@@ -187,7 +277,11 @@ class CSA2Attention(nn.Module):
         projected = self.wkv(projected_input)
         if projected_input is not hidden_states:
             projected = projected[:, :sequence].contiguous()
-        window_kv = quantize_cache(apply_tail_rope(self.kv_norm(projected), angles), format="fp8", block_size=32)
+        window_kv = quantize_cache(
+            apply_tail_rope_cos_sin(self.kv_norm(projected), query_cos, query_sin, inplace=True),
+            format="fp8",
+            block_size=32,
+        )
         if parallel:
             assert shard is not None
             window_kv = all_gather_stretch(window_kv, shard)
@@ -197,16 +291,9 @@ class CSA2Attention(nn.Module):
             row_length = window_kv.shape[1]
             main_width = row_length // self.compress_ratio
             # The main KV rotates at the first token of every compression group.
-            row_position_ids: torch.Tensor = position_ids
-            if parallel:
-                assert shard is not None
-                row_position_ids = all_gather_stretch(position_ids, shard)
-            compressed_angles = rope_angles(
-                row_position_ids[:, : main_width * self.compress_ratio : self.compress_ratio],
-                dim=self.config.qk_rope_head_dim,
-                theta=self.rope_theta,
-                scaling=self.rope_scaling,
-            )
+            assert row_cos_full is not None and row_sin_full is not None
+            compressed_cos = row_cos_full[:, : main_width * self.compress_ratio : self.compress_ratio]
+            compressed_sin = row_sin_full[:, : main_width * self.compress_ratio : self.compress_ratio]
             latent = None
             if self.compressor is not None:
                 if parallel:
@@ -232,9 +319,6 @@ class CSA2Attention(nn.Module):
                 complete_groups = complete_groups.unflatten(1, (main_width, self.compress_ratio)).all(dim=-1)
                 csa2_state = replace(
                     csa2_state,
-                    compressed_kv=quantize_cache(
-                        apply_tail_rope(latent, compressed_angles), format="nvfp4", block_size=16
-                    ),
                     compressed_valid=complete_groups,
                     compression_ratio=self.compress_ratio,
                     index_keys=None,
@@ -243,24 +327,48 @@ class CSA2Attention(nn.Module):
                 )
             elif csa2_state.compressed_kv is None or csa2_state.compression_ratio != self.compress_ratio:
                 raise ValueError("A CSA2 consumer requires a preceding Full layer with the same compression ratio")
+            # The indexer reads the unrotated latent, so it runs before the in-place rotation of the
+            # main-KV latent below (every compressor layer is also an index source).
             if self.indexer is not None:
-                csa2_state = self.indexer(
+                from xtuner.v1.model.utils.checkpointing import reuse_during_recompute
+
+                index_keys, topk_indices, candidates = reuse_during_recompute(
+                    _indexer_selection,
+                    self.indexer,
                     hidden_states,
                     query_latent=query_latent,
                     latent=latent,
-                    angles=angles,
-                    compressed_angles=compressed_angles,
+                    window_cos=query_cos,
+                    window_sin=query_sin,
+                    compressed_cos=compressed_cos,
+                    compressed_sin=compressed_sin,
                     state=csa2_state,
                     positions=positions,
                     offsets=offsets,
+                    real_spans=csa2_state.doc_real_spans,
                     query_start=csa2_state.query_start,
                     projection_rows=projection_rows,
                     match_fused_indexer=reference_numerics and self.config.sparse_attn_backend == "flash_mla_cudnn",
                 )
+                csa2_state = replace(
+                    csa2_state, index_keys=index_keys, topk_indices=topk_indices, candidates=candidates
+                )
+            if self.compressor is not None:
+                assert latent is not None
+                csa2_state = replace(
+                    csa2_state,
+                    compressed_kv=quantize_cache(
+                        apply_tail_rope_cos_sin(latent, compressed_cos, compressed_sin, inplace=True),
+                        format="nvfp4",
+                        block_size=16,
+                    ),
+                )
             if csa2_state.compressed_kv is None or csa2_state.topk_indices is None:
                 raise ValueError("A Reuse CSA2 layer requires the main KV and a selection from a preceding layer")
             kv = torch.cat((window_kv, csa2_state.compressed_kv), dim=1)
-        slots = plan_sparse_slots(
+        slots: torch.Tensor
+        compacted_topk: tuple[torch.Tensor, torch.Tensor] | None = None
+        slots_kwargs: dict[str, Any] = dict(
             token_valid=token_valid,
             seq_ids=seq_ids,
             position_ids=position_ids,
@@ -274,11 +382,28 @@ class CSA2Attention(nn.Module):
             kv_seq_ids=csa2_state.row_seq_ids,
         )
         if reference_numerics:
+            slots = plan_sparse_slots(**slots_kwargs)
             # Empty slots between the window and the compressed keys change reduction tiles.
             sentinel = kv.size(1)
             slots = slots.masked_fill(slots < 0, sentinel).sort(dim=-1).values
             slots = slots.masked_fill(slots == sentinel, -1)
             slots = F.pad(slots, (0, -slots.size(-1) % 512), value=-1)
+        elif not self.compress_ratio and csa2_state.window_slots is not None:
+            # Window-only layers share one static slot plan precomputed in before_stack.
+            slots = csa2_state.window_slots
+            if csa2_state.window_compacted_topk_idxs is not None and csa2_state.window_topk_length is not None:
+                compacted_topk = (csa2_state.window_compacted_topk_idxs, csa2_state.window_topk_length)
+        elif self.compress_ratio and self.indexer is None and csa2_state.slots is not None:
+            # Reuse layers share the selection and slot plan of the preceding index source layer.
+            slots = csa2_state.slots
+            if csa2_state.compacted_topk_idxs is not None and csa2_state.topk_length is not None:
+                compacted_topk = (csa2_state.compacted_topk_idxs, csa2_state.topk_length)
+        else:
+            from xtuner.v1.model.utils.checkpointing import reuse_during_recompute
+
+            slots, compacted_idxs, topk_length = reuse_during_recompute(_plan_compact_slots, **slots_kwargs)
+            compacted_topk = (compacted_idxs, topk_length)
+            csa2_state = replace(csa2_state, slots=slots, compacted_topk_idxs=compacted_idxs, topk_length=topk_length)
         attended, log_sum = sparse_attention(
             query,
             kv,
@@ -286,8 +411,13 @@ class CSA2Attention(nn.Module):
             materialize_full(self.attn_sink, name="attn_sink"),
             self.head_dim**-0.5,
             backend=self.config.sparse_attn_backend,
+            compacted_topk=compacted_topk,
+            valid_query_rows=None if reference_numerics else csa2_state.valid_query_rows,
+            has_invalid_query=None if reference_numerics else csa2_state.has_invalid_query,
+            all_invalid_query=False if reference_numerics else csa2_state.all_invalid_query,
         )
-        rotated = apply_tail_rope(attended, angles, inverse=True)
+        # `attended` is the raw_output saved by the sparse-attention backward; never mutate it.
+        rotated = apply_tail_rope_cos_sin(attended, query_cos, query_sin, inverse=True, inplace=False)
         grouped = rotated.reshape(batch, sequence, self.num_groups, -1)
         output = self.wo_b(self.wo_a(grouped).flatten(2))
         return {

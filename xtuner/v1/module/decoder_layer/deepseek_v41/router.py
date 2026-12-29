@@ -9,7 +9,7 @@
 
 import os
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -102,13 +102,12 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
         rollout_routed_experts: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
     ) -> RouterResults:
-        if image_mask is None:
-            return super().forward(logits, rollout_routed_experts)
-        if not self.vision_bias:
+        if image_mask is not None and not self.vision_bias:
             raise ValueError("image_mask routing requires vision_bias=True")
-        assert image_mask.shape == logits.shape[:1], (
-            f"image_mask shape {image_mask.shape} does not match the {logits.shape[0]} routed tokens"
-        )
+        if image_mask is not None:
+            assert image_mask.shape == logits.shape[:1], (
+                f"image_mask shape {image_mask.shape} does not match the {logits.shape[0]} routed tokens"
+            )
 
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
@@ -118,9 +117,12 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
 
         # 偏置只参与选专家，不进入 topk_weight；文本与图像 token 分别用各自的偏置。
-        scores_for_choice = scores + torch.where(
-            image_mask.unsqueeze(-1), self.e_score_correction_bias_vl, self.e_score_correction_bias
-        )
+        if image_mask is None:
+            scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
+        else:
+            scores_for_choice = scores + torch.where(
+                image_mask.unsqueeze(-1), self.e_score_correction_bias_vl, self.e_score_correction_bias
+            )
 
         if os.getenv("XTUNER_ROUTER_DEBUG") == "true":
             noise = torch.randn_like(scores) * 50
@@ -151,23 +153,22 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
             topk_weight = topk_weight / denominator
         topk_weight = topk_weight * self.router_scaling_factor
 
-        tokens_per_expert = torch.histc(
-            topk_ids.float(),
-            bins=self.n_routed_experts,
-            min=0,
-            max=self.n_routed_experts,
+        # `topkens_per_expert` is not consumed anywhere: the MoE stack takes expert load counts from
+        # AuxLossContext's per-layer histc, so this router-level histogram was one dead GPU op per layer.
+        return cast(
+            RouterResults,
+            {
+                "logits": logits,
+                "router_weights": scores_for_choice,
+                "topk_weights": topk_weight,
+                "topk_ids": topk_ids,
+            },
         )
-        return {
-            "logits": logits,
-            "router_weights": scores_for_choice,
-            "topk_weights": topk_weight,
-            "topk_ids": topk_ids,
-            "topkens_per_expert": tokens_per_expert,
-        }
 
 
 class DeepseekV41Gate(nn.Module):
-    """DeepSeek-V4.1 门控：``MoEGate`` 的 FP32 投影 + 模型私有 ``DeepseekV41NoAuxRouter``。
+    """DeepSeek-V4.1 门控：``MoEGate`` 的 FP32 投影 + 模型私有
+    ``DeepseekV41NoAuxRouter``。
 
     可直接作为 ``MoEFFN(..., gate_override=...)`` 的门控；``forward`` 接受可选的
     ``image_mask``（``[batch, sequence]`` 或 ``[tokens]``）和单次 ``projection_block_size`` 覆盖。

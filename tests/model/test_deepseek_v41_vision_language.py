@@ -1409,3 +1409,33 @@ class TestCollatorIntegration:
                 assert len(grads) == sum(1 for _ in model.vision_tower.parameters())
                 vision_loss_sums.append(float(sum(g.abs().sum() for g in grads)))
         assert vision_loss_sums[0] > 0.0 and vision_loss_sums[1] == 0.0
+
+
+def test_v41_image_markers_extra_caches_counts_across_lifecycle():
+    markers_a = torch.tensor([[TEXT, IMAGE_START, IMAGE, IMAGE, IMAGE_NEW_LINE, IMAGE_END, TEXT]], dtype=torch.long)
+    markers_b = torch.tensor([[TEXT, IMAGE, TEXT]], dtype=torch.long)
+    extra_a = V41ImageMarkersExtra(markers=markers_a)
+    extra_b = V41ImageMarkersExtra(markers=markers_b)
+    assert extra_a.image_count == 2 and extra_a.non_text_count == 5
+    assert extra_b.image_count == 1 and extra_b.non_text_count == 1
+
+    moved = extra_a.to("cpu")
+    assert moved.image_count == 2 and moved.non_text_count == 5
+
+    restored = V41ImageMarkersExtra.from_broadcast_payload(extra_a.to_broadcast_payload())
+    assert restored.image_count == 2 and restored.non_text_count == 5
+
+    combined = V41ImageMarkersExtra.cat([extra_a, extra_b], seq_ctxs=[])
+    assert combined.image_count == 3 and combined.non_text_count == 6
+
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    text_ctx = SequenceContext(
+        input_ids=torch.zeros(1, 4, dtype=torch.long),
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=4,
+        max_length_k=4,
+        device="cpu",
+    )
+    filled = V41ImageMarkersExtra.fill_missing(text_ctx, extra_a)
+    assert filled.image_count == 0 and filled.non_text_count == 0

@@ -84,8 +84,8 @@ class AuxLossContext(nn.Module):
     def accumulate(
         self,
         *,
-        selected_router_weights: torch.Tensor,
-        selected_router_logits: torch.Tensor,
+        selected_router_weights: torch.Tensor | None,
+        selected_router_logits: torch.Tensor | None,
         selected_experts: torch.Tensor,
         hidden_states: torch.Tensor,
         balancing_ctx: list[BalancingLossContext] | BalancingLossContext | None = None,
@@ -98,10 +98,12 @@ class AuxLossContext(nn.Module):
         the main graph.
 
         Args:
-            selected_router_weights (torch.Tensor): Router weights with non-padding tokens already
-                selected. Shape: ``(non_pad, n_routed_experts)``.
-            selected_router_logits (torch.Tensor): Router logits with non-padding tokens already
-                selected. Shape: ``(non_pad, n_routed_experts)``.
+            selected_router_weights (torch.Tensor | None): Router weights with non-padding tokens
+                already selected. Shape: ``(non_pad, n_routed_experts)``. Required only when a
+                balancing loss context is provided.
+            selected_router_logits (torch.Tensor | None): Router logits with non-padding tokens already
+                selected. Shape: ``(non_pad, n_routed_experts)``. Required only when a z-loss context
+                is provided.
             selected_experts (torch.Tensor): Expert IDs assigned by the router, with non-padding
                 tokens already selected. Shape: ``(non_pad, num_experts_per_tok)``.
             hidden_states (torch.Tensor): A carrier tensor on the main forward path. Z-loss is
@@ -137,9 +139,11 @@ class AuxLossContext(nn.Module):
         self._local_load_logits_list.append(tokens_per_expert_l)
 
         for ctx in _as_list(balancing_ctx):
+            assert selected_router_weights is not None, "balancing loss requires selected_router_weights"
             ctx.accumulate(router_weights=selected_router_weights)
 
         for ctx in _as_list(z_ctx):
+            assert selected_router_logits is not None, "z-loss requires selected_router_logits"
             z_loss_l = ctx.accumulate(
                 router_logits=selected_router_logits,
                 num_tokens_local=num_tokens_local,

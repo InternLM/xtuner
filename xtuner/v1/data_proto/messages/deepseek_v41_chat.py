@@ -93,12 +93,29 @@ class V41ImageMarkersExtra:
     ``unsharded_markers`` without an SP ``all_gather``.
     """
 
-    __slots__ = ("markers", "raw_markers")
+    __slots__ = ("markers", "raw_markers", "image_count", "non_text_count")
     is_visual: ClassVar[bool] = True
 
-    def __init__(self, markers: torch.Tensor, raw_markers: torch.Tensor | None = None) -> None:
+    def __init__(
+        self,
+        markers: torch.Tensor,
+        raw_markers: torch.Tensor | None = None,
+        *,
+        image_count: int | None = None,
+        non_text_count: int | None = None,
+    ) -> None:
         self.markers = markers
         self.raw_markers = raw_markers
+        unsharded = raw_markers if raw_markers is not None else markers
+        if (image_count is None or non_text_count is None) and unsharded.device.type == "cpu":
+            # Python int counts cached at CPU construction (and carried through `to`/`split_sp`/`cat`)
+            # so the model never pays a host sync to read them from a GPU tensor.
+            if image_count is None:
+                image_count = int((unsharded == IMAGE).sum().item())
+            if non_text_count is None:
+                non_text_count = int((unsharded != TEXT).sum().item())
+        self.image_count = image_count
+        self.non_text_count = non_text_count
 
     @property
     def unsharded_markers(self) -> torch.Tensor:
@@ -110,6 +127,8 @@ class V41ImageMarkersExtra:
         return type(self)(
             self.markers.to(device),
             self.raw_markers.to(device) if self.raw_markers is not None else None,
+            image_count=self.image_count,
+            non_text_count=self.non_text_count,
         )
 
     def split_sp(self, sp_mesh: DeviceMesh, *, pad_len: int) -> Self:
@@ -117,7 +136,12 @@ class V41ImageMarkersExtra:
             raise ValueError(f"V41ImageMarkersExtra.split_sp pad_len must be >= 0, got {pad_len}")
         # Pad with TEXT (-1) like SequenceContext.split() pads input_ids; raw_markers keeps the whole padded row.
         padded = torch.nn.functional.pad(self.markers, (0, pad_len), value=TEXT) if pad_len > 0 else self.markers
-        return type(self)(split_for_sequence_parallel(padded, dim=-1, sp_mesh=sp_mesh), raw_markers=padded)
+        return type(self)(
+            split_for_sequence_parallel(padded, dim=-1, sp_mesh=sp_mesh),
+            raw_markers=padded,
+            image_count=self.image_count,
+            non_text_count=self.non_text_count,
+        )
 
     @classmethod
     def fill_missing(cls, seq_ctx: SequenceContext, reference: Self) -> Self:
@@ -131,14 +155,24 @@ class V41ImageMarkersExtra:
             token_shape = seq_ctx.inputs_embeds.shape[:-1]
         else:
             raise ValueError("Filling missing v41_image_markers requires input_ids or inputs_embeds")
-        return cls(reference.markers.new_full(token_shape, TEXT), raw_markers=None)
+        return cls(reference.markers.new_full(token_shape, TEXT), raw_markers=None, image_count=0, non_text_count=0)
 
     def to_broadcast_payload(self) -> dict[str, Any]:
-        return {"markers": self.markers, "raw_markers": self.raw_markers}
+        return {
+            "markers": self.markers,
+            "raw_markers": self.raw_markers,
+            "image_count": self.image_count,
+            "non_text_count": self.non_text_count,
+        }
 
     @classmethod
     def from_broadcast_payload(cls, payload: Mapping[str, Any]) -> Self:
-        return cls(markers=payload["markers"], raw_markers=payload.get("raw_markers"))
+        return cls(
+            markers=payload["markers"],
+            raw_markers=payload.get("raw_markers"),
+            image_count=payload.get("image_count"),
+            non_text_count=payload.get("non_text_count"),
+        )
 
     @classmethod
     def cat(cls, extras: Sequence[Self], seq_ctxs: Sequence[SequenceContext]) -> Self:
@@ -170,7 +204,19 @@ class V41ImageMarkersExtra:
                         f"SequenceContext token length {ctx_len}"
                     )
         # cat 只在未切分的上下文上运行，合并后的负载回到未切分语义（raw_markers=None）。
-        return cls(torch.cat([e.markers for e in extras], dim=-1), raw_markers=None)
+        image_count: int | None
+        non_text_count: int | None
+        if all(e.raw_markers is None and e.image_count is not None and e.non_text_count is not None for e in extras):
+            image_count = sum(e.image_count or 0 for e in extras)
+            non_text_count = sum(e.non_text_count or 0 for e in extras)
+        else:
+            image_count = non_text_count = None
+        return cls(
+            torch.cat([e.markers for e in extras], dim=-1),
+            raw_markers=None,
+            image_count=image_count,
+            non_text_count=non_text_count,
+        )
 
 
 class Piece(NamedTuple):

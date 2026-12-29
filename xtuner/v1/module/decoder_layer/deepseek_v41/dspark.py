@@ -746,7 +746,8 @@ class DeepseekV41DSparkAttention(CSA2Attention):
 
 
 def _attach_normal_init(module: nn.Module, initializer_range: float) -> None:
-    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes ``weight`` once with ``std``."""
+    """Attach a leaf ``init_weights`` so ``default_init_weights`` initializes
+    ``weight`` once with ``std``."""
 
     def init_weights() -> None:
         init_params(module.get_parameter("weight"), partial(nn.init.normal_, mean=0.0, std=initializer_range))
@@ -791,7 +792,8 @@ class DeepseekV41ConfidenceHead(nn.Module):
 
 
 class DeepseekV41MTPStage(DeepseekV41DecoderLayer):
-    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's composed decoder layer.
+    """One native DeepSeek-V4.1 DSpark stage (``mtp.{stage_idx}``) on Layer 4's
+    composed decoder layer.
 
     Reuses ``DeepseekV41DecoderLayer``'s ``SinglePassHC`` sites, ``DeepseekV41Gate`` and ``MoEFFN`` so
     routed experts, shared experts, EP/ExpertTP dispatchers and ``torch_moe_path`` behave identically
@@ -1256,7 +1258,11 @@ class DeepseekV41DSparkLossConfig(BaseLossConfig):
                 raise ValueError("DSpark needs one mm_token_type_ids entry per input token")
         else:
             markers_extra = seq_ctx.get_extra("v41_image_markers", V41ImageMarkersExtra)
-            has_image_markers = markers_extra is not None and bool((markers_extra.unsharded_markers != TEXT).any())
+            has_image_markers = markers_extra is not None and (
+                markers_extra.non_text_count > 0
+                if markers_extra.non_text_count is not None
+                else bool((markers_extra.unsharded_markers != TEXT).any())
+            )
             if seq_ctx.pixel_values is not None or seq_ctx.image_grid_thw is not None or has_image_markers:
                 raise ValueError("DSpark needs mm_token_type_ids on an image-carrying row to exclude image tokens")
         # Padding 的 mm_token_type_ids 也是 TEXT，须按 doc_ids 剔除尾部 padding，保证显式 anchor/loss_mask 同样不越界。

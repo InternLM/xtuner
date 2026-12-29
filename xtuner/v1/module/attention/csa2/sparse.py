@@ -11,6 +11,25 @@ import torch
 from .config import CSA2SparseAttnBackend
 
 
+def compact_cudnn_topk_indices(indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stable-partition the valid (non ``-1``) slots of ``[rows, topk]``
+    indices to the prefix and count them per row.
+
+    Args:
+        indices (torch.Tensor): Slot indices of shape ``[rows, topk]`` with ``-1`` for absent slots.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Compacted ``int32`` indices of shape ``[rows, topk]`` and
+        per-row valid counts of shape ``[rows]`` in ``int32``.
+    """
+    valid = indices != -1
+    topk_length = valid.sum(dim=-1, dtype=torch.int32).contiguous()
+    # Stable partition preserves valid-key order and multiplicity without a host sync.
+    order = torch.argsort((~valid).to(torch.int32), dim=-1, stable=True)
+    topk_idxs = indices.gather(-1, order).clamp_min(0).to(torch.int32).contiguous()
+    return topk_idxs, topk_length
+
+
 def plan_sparse_slots(
     *,
     token_valid: torch.Tensor,
@@ -108,6 +127,8 @@ def torch_sparse_attention(
         log-sum-exp of the sink-extended softmax of shape ``[batch, sequence, heads]`` in FP32.
     """
     batch, sequence, heads, head_dim = query.shape
+    if slots.dtype != torch.long:
+        slots = slots.long()
     outputs = []
     log_sums = []
     for begin in range(0, sequence, row_chunk):
@@ -136,6 +157,10 @@ def sparse_attention(
     scale: float,
     *,
     backend: CSA2SparseAttnBackend,
+    compacted_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    valid_query_rows: torch.Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the sparse attention with the requested backend.
 
@@ -158,7 +183,17 @@ def sparse_attention(
     if backend == "torch":
         return torch_sparse_attention(query, kv, slots, sinks, scale)
     if backend == "flash_mla_cudnn":
-        return flash_mla_cudnn_sparse_attention(query, kv, slots, sinks, scale)
+        return flash_mla_cudnn_sparse_attention(
+            query,
+            kv,
+            slots,
+            sinks,
+            scale,
+            compacted_topk=compacted_topk,
+            valid_query_rows=valid_query_rows,
+            has_invalid_query=has_invalid_query,
+            all_invalid_query=all_invalid_query,
+        )
     raise NotImplementedError(f"Unknown CSA2 sparse attention backend: {backend!r}")
 
 
@@ -168,6 +203,11 @@ def flash_mla_cudnn_sparse_attention(
     slots: torch.Tensor,
     sinks: torch.Tensor,
     scale: float,
+    *,
+    compacted_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    valid_query_rows: torch.Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the attention core with FlashMLA's sparse prefill kernel and cuDNN's
     backward.
@@ -194,6 +234,15 @@ def flash_mla_cudnn_sparse_attention(
     if batch != 1:
         raise NotImplementedError("The flash_mla_cudnn backend of DeepSeek-V4.1 runs one packed row at a time")
     outputs = flash_mla_cudnn_sparse_mla(
-        query[0], kv[0].unsqueeze(1), slots[0].unsqueeze(1), scale, query.shape[-1], attn_sink=sinks.float()
+        query[0],
+        kv[0].unsqueeze(1),
+        slots[0].unsqueeze(1),
+        scale,
+        query.shape[-1],
+        attn_sink=sinks.float(),
+        compacted_topk=compacted_topk,
+        valid_query_rows=valid_query_rows,
+        has_invalid_query=has_invalid_query,
+        all_invalid_query=all_invalid_query,
     )
     return outputs.raw_output.unsqueeze(0), outputs.softmax_lse.unsqueeze(0)

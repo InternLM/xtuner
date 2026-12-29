@@ -20,7 +20,8 @@ CarryT = TypeVar("CarryT")
 
 
 class StackHooks(Generic[MetaT, CarryT]):
-    """Declarative cross-layer dataflow hooks driven by the ``MoE`` backbone stack loop.
+    """Declarative cross-layer dataflow hooks driven by the ``MoE`` backbone
+    stack loop.
 
     Subclasses override only the hooks a model needs; the default implementation is a zero-behavior
     passthrough (identity on ``hidden_states`` and ``carry``, ``layer_ctx=None``, no extra offload tensors).
@@ -29,7 +30,8 @@ class StackHooks(Generic[MetaT, CarryT]):
     def before_stack(
         self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
     ) -> tuple[torch.Tensor, MetaT | None, CarryT | None]:
-        """Prepare per-forward static metadata, initial dynamic carry, and input streams."""
+        """Prepare per-forward static metadata, initial dynamic carry, and
+        input streams."""
         return hidden_states, None, None
 
     def layer_schedule(self, layer_keys: Sequence[str]) -> Sequence[str]:
@@ -38,13 +40,24 @@ class StackHooks(Generic[MetaT, CarryT]):
         return layer_keys
 
     def build_layer_ctx(self, layer_idx: int, static_meta: MetaT | None, carry: CarryT | None) -> Any:
-        """Single typed ``layer_ctx`` object forwarded into ``layer_idx`` (``None`` omits the kwarg)."""
+        """Single typed ``layer_ctx`` object forwarded into ``layer_idx``
+        (``None`` omits the kwarg)."""
         return None
+
+    def configure_router_restore(self, *, keep_logits: bool, keep_weights: bool) -> None:
+        """Tell the hooks which router outputs the stack loop consumes this
+        forward.
+
+        Hooks that map router outputs back to the caller's row layout may skip the restore of
+        outputs nobody will read (no ``return_router_results`` and no matching auxiliary loss).
+        """
+        del keep_logits, keep_weights
 
     def offload_tensors_for_layer(
         self, layer_idx: int, hidden_states: torch.Tensor, carry: CarryT | None
     ) -> list[torch.Tensor]:
-        """Extra tensors offloaded alongside ``hidden_states`` inside this layer's offload window.
+        """Extra tensors offloaded alongside ``hidden_states`` inside this
+        layer's offload window.
 
         LAST-CONSUMER INVARIANT: ``xtuner/v1/utils/activation_offload.py:106`` runs in-place
         ``tensor.storage().resize_(0)`` when the next offload window starts. Therefore a cross-layer
@@ -63,11 +76,13 @@ class StackHooks(Generic[MetaT, CarryT]):
         static_meta: MetaT | None,
         carry: CarryT | None,
     ) -> tuple[torch.Tensor, CarryT | None]:
-        """Post-process ``hidden_states`` (e.g. DeepStack) and update ``DynamicCarry`` after layer ``layer_idx``."""
+        """Post-process ``hidden_states`` (e.g. DeepStack) and update
+        ``DynamicCarry`` after layer ``layer_idx``."""
         return hidden_states, carry
 
     def after_stack(
         self, hidden_states: torch.Tensor, static_meta: MetaT | None, carry: CarryT | None
     ) -> torch.Tensor:
-        """Finalize stack output (e.g. collapse mHC streams); runs BEFORE ``mtp_block`` and final ``norm``."""
+        """Finalize stack output (e.g. collapse mHC streams); runs BEFORE
+        ``mtp_block`` and final ``norm``."""
         return hidden_states

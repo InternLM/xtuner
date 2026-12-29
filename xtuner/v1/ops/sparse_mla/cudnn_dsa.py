@@ -170,6 +170,11 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
     softmax_lse: Tensor,
     scaling: float,
     attn_sink: Tensor,
+    compacted_topk_idxs: Tensor | None = None,
+    topk_length: Tensor | None = None,
+    valid_query_rows: Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Backward of the sparse attention whose softmax carries the attention
     sink.
@@ -182,15 +187,41 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
     if kv.shape[1] != 1 or indices.shape[1] != 1:
         raise RuntimeError("cuDNN DSA SparseMLA backward currently supports kv_group=1 only.")
 
-    topk_idxs, topk_length = _compact_cudnn_topk_indices(indices[:, 0, :])
+    if compacted_topk_idxs is not None and topk_length is not None:
+        topk_idxs = compacted_topk_idxs
+    else:
+        topk_idxs, topk_length = _compact_cudnn_topk_indices(indices[:, 0, :])
+    if all_invalid_query:
+        return torch.zeros_like(q), torch.zeros_like(kv), torch.zeros_like(attn_sink)
     # The kernel does not return on a query row without a single valid slot, which is what the padding
     # of a packed row produces. Run it on the rows that have one, and leave the others a zero gradient.
-    rows = torch.nonzero(topk_length > 0).flatten()
-    dq = torch.zeros_like(q)
-    if rows.numel() == 0:
-        return dq, torch.zeros_like(kv), torch.zeros_like(attn_sink)
-    if rows.numel() < q.shape[0]:
-        q, raw_output, grad_output, softmax_lse, topk_idxs, topk_length = (
+    # When the caller precomputed the query-row validity on the CPU (static row layout), no
+    # host-synchronizing ``torch.nonzero`` is needed and the all-valid fast path also skips the zero
+    # buffer and the index copy.
+    if has_invalid_query is None:
+        rows = torch.nonzero(topk_length > 0).flatten()
+        has_invalid = rows.numel() < q.shape[0]
+    elif has_invalid_query:
+        rows = valid_query_rows if valid_query_rows is not None else torch.nonzero(topk_length > 0).flatten()
+        has_invalid = True
+    else:
+        rows = None
+        has_invalid = False
+    if has_invalid:
+        assert rows is not None
+        if rows.numel() == 0:
+            return torch.zeros_like(q), torch.zeros_like(kv), torch.zeros_like(attn_sink)
+    kernel_q, kernel_raw, kernel_grad, kernel_lse, kernel_idx, kernel_len = (
+        q,
+        raw_output,
+        grad_output,
+        softmax_lse,
+        topk_idxs,
+        topk_length,
+    )
+    if has_invalid:
+        assert rows is not None
+        kernel_q, kernel_raw, kernel_grad, kernel_lse, kernel_idx, kernel_len = (
             tensor.index_select(0, rows)
             for tensor in (q, raw_output, grad_output, softmax_lse, topk_idxs, topk_length)
         )
@@ -198,16 +229,20 @@ def _cudnn_dsa_sparse_mla_backward_with_sink_op(
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import sparse_attention_backward_wrapper
 
     outputs = sparse_attention_backward_wrapper(
-        q,
+        kernel_q,
         kv[:, 0, :].contiguous(),
-        raw_output.contiguous(),
-        grad_output,
-        softmax_lse.contiguous(),
+        kernel_raw.contiguous(),
+        kernel_grad,
+        kernel_lse.contiguous(),
         attn_sink.to(torch.float32).contiguous(),
-        topk_idxs,
+        kernel_idx,
         softmax_scale=scaling,
-        topk_length=topk_length,
+        topk_length=kernel_len,
     )
+    if not has_invalid:
+        return outputs["dq"], outputs["dkv"].unsqueeze(1), outputs["d_sink"]
+    assert rows is not None
+    dq = torch.zeros_like(q)
     dq.index_copy_(0, rows, outputs["dq"])
     return dq, outputs["dkv"].unsqueeze(1), outputs["d_sink"]
 
@@ -222,7 +257,13 @@ def _(
     softmax_lse: Tensor,
     scaling: float,
     attn_sink: Tensor,
+    compacted_topk_idxs: Tensor | None = None,
+    topk_length: Tensor | None = None,
+    valid_query_rows: Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    del compacted_topk_idxs, topk_length, valid_query_rows, has_invalid_query, all_invalid_query
     return torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink)
 
 

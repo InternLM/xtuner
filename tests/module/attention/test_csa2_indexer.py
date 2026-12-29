@@ -14,7 +14,7 @@ import torch
 
 from xtuner.v1.module.attention.csa2.config import CSA2Config
 from xtuner.v1.module.attention.csa2.indexer import CSA2Indexer, indexer_scores, select_candidate_blocks, select_topk
-from xtuner.v1.module.attention.csa2.rope import rope_angles
+from xtuner.v1.module.attention.csa2.rope import rope_cos_sin
 from xtuner.v1.module.attention.csa2.state import CSA2State
 
 
@@ -125,14 +125,19 @@ def _inputs(seed, sequence=12, ratio=2):
     torch.manual_seed(seed)
     hidden = 16
     position_ids = torch.arange(sequence).unsqueeze(0)
+    window_cos, window_sin = rope_cos_sin(position_ids, dim=4, theta=10000.0, scaling=None)
+    compressed_cos, compressed_sin = rope_cos_sin(position_ids[:, ::ratio], dim=4, theta=160000.0)
     return dict(
         hidden_states=torch.randn(1, sequence, hidden),
         query_latent=torch.randn(1, sequence, 8),
         latent=torch.randn(1, sequence // ratio, 8),
-        angles=rope_angles(position_ids, dim=4, theta=10000.0, scaling=None),
-        compressed_angles=rope_angles(position_ids[:, ::ratio], dim=4, theta=160000.0),
+        window_cos=window_cos,
+        window_sin=window_sin,
+        compressed_cos=compressed_cos,
+        compressed_sin=compressed_sin,
         positions=torch.arange(sequence),
         offsets=(0, sequence),
+        real_spans=((0, sequence),),
     )
 
 
@@ -323,3 +328,126 @@ class TestFusedIndexerScores:
         scores = indexer_scores(queries, keys, weights, allowed, match_fused_indexer=True)
 
         torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+
+
+def test_reuse_during_recompute_detaches_cached_float_tensors_and_runs_once():
+    from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing, reuse_during_recompute
+
+    calls = 0
+
+    def _frozen_selection(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal calls
+        calls += 1
+        with torch.no_grad():
+            return x.detach() * 2.0, torch.arange(x.shape[1], dtype=torch.int32)
+
+    class _Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4))
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            cached_float, cached_idx = reuse_during_recompute(_frozen_selection, x)
+            assert not cached_float.requires_grad
+            return x * self.weight + cached_float + cached_idx.view(1, -1, 1).to(x.dtype), cached_float
+
+    block = apply_activation_checkpointing(_Block())
+    x = torch.randn(1, 5, 4, requires_grad=True)
+    out, carried_float = block(x)
+    # Autograd attaches a grad_fn to float outputs of the checkpointed forward; replaying must
+    # still hand back a detached view rather than re-entering the outer CheckpointFunction.
+    assert carried_float.requires_grad
+    (out.sum() + carried_float.sum() * 0.0).backward()
+    assert calls == 1
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_checkpointed_csa2_stack_reuses_frozen_indexer_across_full_reindex_and_reuse():
+    from unittest.mock import patch
+
+    from xtuner.v1.data_proto import SequenceContext
+    from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
+    from xtuner.v1.module.attention.csa2.attention import CSA2Attention
+
+    config = _config()
+    sequence = 12
+    position_ids = torch.arange(sequence, dtype=torch.long).unsqueeze(0)
+    cu = torch.tensor([0, sequence], dtype=torch.int32)
+    seq_ctx = SequenceContext(
+        input_ids=torch.arange(sequence, dtype=torch.long).unsqueeze(0),
+        position_ids=position_ids,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        cu_seq_lens_q_cpu=cu,
+        max_length_q=sequence,
+        max_length_k=sequence,
+        device="cpu",
+    )
+
+    def _build_stack():
+        torch.manual_seed(11)
+        layers = torch.nn.ModuleList([CSA2Attention(hidden_size=16, layer_idx=i, config=config) for i in range(6)])
+        for layer in layers:
+            _randomize(layer, scale=0.2)
+        return layers
+
+    eager_layers = _build_stack()
+    ckpt_layers = _build_stack()
+    for i in range(6):
+        ckpt_layers[i].load_state_dict(eager_layers[i].state_dict())
+    wrapped = torch.nn.ModuleList([apply_activation_checkpointing(layer) for layer in ckpt_layers])
+
+    pos_emb = (torch.empty(0), torch.empty(0))
+    torch.manual_seed(17)
+    x_eager = torch.randn(1, sequence, 16, requires_grad=True)
+    x_ckpt = x_eager.detach().clone().requires_grad_(True)
+
+    h = x_eager
+    state = None
+    for layer in eager_layers:
+        res = layer(h, pos_emb, seq_ctx, csa2_state=state)
+        h = res["projected_output"]
+        state = res["csa2_state"]
+    h.square().mean().backward()
+
+    indexer_by_id = {id(layer.indexer): i for i, layer in enumerate(ckpt_layers) if layer.indexer is not None}
+    indexer_calls: list[int] = []
+    orig_indexer_forward = CSA2Indexer.forward
+
+    def _counting_indexer_forward(self, *args, **kwargs):
+        indexer_calls.append(indexer_by_id[id(self)])
+        return orig_indexer_forward(self, *args, **kwargs)
+
+    with patch.object(CSA2Indexer, "forward", _counting_indexer_forward):
+        h_ckpt = x_ckpt
+        state_ckpt = None
+        for layer in wrapped:
+            res = layer(h_ckpt, pos_emb, seq_ctx, csa2_state=state_ckpt)
+            h_ckpt = res["projected_output"]
+            state_ckpt = res["csa2_state"]
+        h_ckpt.square().mean().backward()
+
+    # Layers 2 (Full), 4 (Full+Candidate), and 5 (Reindex) each execute the frozen indexer once,
+    # never twice during activation checkpoint recompute.
+    assert indexer_calls == [2, 4, 5]
+    torch.testing.assert_close(h_ckpt, h, atol=1e-6, rtol=1e-5)
+    assert x_ckpt.grad is not None and x_eager.grad is not None
+    torch.testing.assert_close(x_ckpt.grad, x_eager.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_compact_cudnn_topk_indices_preserves_valid_order_and_counts():
+    from xtuner.v1.module.attention.csa2.sparse import compact_cudnn_topk_indices
+
+    indices = torch.tensor(
+        [
+            [-1, 5, -1, 2, 5, -1],
+            [-1, -1, -1, -1, -1, -1],
+            [0, 1, 2, 3, 4, 5],
+        ],
+        dtype=torch.int32,
+    )
+    compacted, lengths = compact_cudnn_topk_indices(indices)
+    assert compacted.dtype == torch.int32 and lengths.dtype == torch.int32
+    assert lengths.tolist() == [3, 0, 6]
+    assert compacted[0, :3].tolist() == [5, 2, 5]
+    assert compacted[2].tolist() == [0, 1, 2, 3, 4, 5]

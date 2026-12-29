@@ -81,6 +81,20 @@ class CSA2State:
     query_start: int = 0
     shard: "ShardAlignedRow | None" = None
     position_ids: torch.Tensor | None = None
+    window_cos: torch.Tensor | None = None
+    window_sin: torch.Tensor | None = None
+    row_cos: torch.Tensor | None = None
+    row_sin: torch.Tensor | None = None
+    doc_real_spans: tuple[tuple[int, int], ...] | None = None
+    valid_query_rows: torch.Tensor | None = None
+    has_invalid_query: bool | None = None
+    all_invalid_query: bool = False
+    window_slots: torch.Tensor | None = None
+    window_compacted_topk_idxs: torch.Tensor | None = None
+    window_topk_length: torch.Tensor | None = None
+    slots: torch.Tensor | None = None
+    compacted_topk_idxs: torch.Tensor | None = None
+    topk_length: torch.Tensor | None = None
 
 
 def _flatten_state(state: CSA2State) -> tuple[list[Any], list[str]]:

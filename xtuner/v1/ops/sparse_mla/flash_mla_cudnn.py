@@ -46,6 +46,10 @@ def flash_mla_cudnn_sparse_mla(
     value_dim: int | None = None,
     *,
     attn_sink: torch.Tensor | None = None,
+    compacted_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    valid_query_rows: torch.Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> SparseMLAOutputs:
     """FlashMLA forward + cuDNN backward, for NoPE (512-wide) absorbed latents.
 
@@ -90,8 +94,21 @@ def flash_mla_cudnn_sparse_mla(
     indices = indices.to(torch.int32).contiguous()
     scale = float(scaling) if scaling is not None else q.shape[-1] ** -0.5
     sink = None if attn_sink is None else attn_sink.contiguous()
+    compacted_topk_idxs, topk_length = (None, None) if compacted_topk is None else compacted_topk
 
-    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(q, kv, indices, scale, value_dim or 512, sink)
+    raw_output, softmax_lse, _ = _flash_mla_cudnn_forward(
+        q,
+        kv,
+        indices,
+        scale,
+        value_dim or 512,
+        sink,
+        compacted_topk_idxs,
+        topk_length,
+        valid_query_rows,
+        has_invalid_query,
+        all_invalid_query,
+    )
     if sink is not None:
         softmax_lse = _sink_extended_lse(softmax_lse, sink)
     return SparseMLAOutputs(raw_output=raw_output, softmax_lse=softmax_lse)
@@ -115,7 +132,13 @@ def _flash_mla_cudnn_forward(
     scaling: float,
     value_dim: int,
     attn_sink: Tensor | None = None,
+    compacted_topk_idxs: Tensor | None = None,
+    topk_length: Tensor | None = None,
+    valid_query_rows: Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    del compacted_topk_idxs, topk_length, valid_query_rows, has_invalid_query, all_invalid_query
     from flash_mla import flash_mla_sparse_fwd
 
     # FlashMLA returns a natural-log LSE over the keys, sink or not. cuDNN's backward (below) takes that
@@ -139,7 +162,13 @@ def _(
     scaling: float,
     value_dim: int,
     attn_sink: Tensor | None = None,
+    compacted_topk_idxs: Tensor | None = None,
+    topk_length: Tensor | None = None,
+    valid_query_rows: Tensor | None = None,
+    has_invalid_query: bool | None = None,
+    all_invalid_query: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    del compacted_topk_idxs, topk_length, valid_query_rows, has_invalid_query, all_invalid_query
     out = q.new_empty((*q.shape[:-1], value_dim))
     softmax_lse = q.new_empty(q.shape[:-1], dtype=torch.float32)
     lse_log2 = q.new_empty(q.shape[:-1], dtype=torch.float32)
@@ -147,22 +176,68 @@ def _(
 
 
 def _setup_flash_mla_cudnn_context(ctx, inputs, output) -> None:
-    q, kv, indices, scaling, _, attn_sink = inputs
+    (
+        q,
+        kv,
+        indices,
+        scaling,
+        _,
+        attn_sink,
+        compacted_topk_idxs,
+        topk_length,
+        valid_query_rows,
+        has_invalid_query,
+        all_invalid_query,
+    ) = inputs
     raw_output, softmax_lse, _ = output
     ctx.scaling = scaling
-    ctx.save_for_backward(q, kv, indices, raw_output, softmax_lse, attn_sink)
+    ctx.has_invalid_query = has_invalid_query
+    ctx.all_invalid_query = all_invalid_query
+    ctx.save_for_backward(
+        q,
+        kv,
+        indices,
+        raw_output,
+        softmax_lse,
+        attn_sink,
+        compacted_topk_idxs,
+        topk_length,
+        valid_query_rows,
+    )
 
 
 def _flash_mla_cudnn_backward(ctx, grad_output: Tensor, grad_lse: Tensor, grad_lse_log2: Tensor):
-    q, kv, indices, raw_output, softmax_lse, attn_sink = ctx.saved_tensors
+    (
+        q,
+        kv,
+        indices,
+        raw_output,
+        softmax_lse,
+        attn_sink,
+        compacted_topk_idxs,
+        topk_length,
+        valid_query_rows,
+    ) = ctx.saved_tensors
     grad_output = grad_output.contiguous()
     if attn_sink is None:
         dq, dkv = _cudnn_dsa_sparse_mla_backward_op(q, kv, raw_output, grad_output, indices, softmax_lse, ctx.scaling)
-        return dq, dkv, None, None, None, None
+        return dq, dkv, None, None, None, None, None, None, None, None, None
     dq, dkv, d_sink = _cudnn_dsa_sparse_mla_backward_with_sink_op(
-        q, kv, raw_output, grad_output, indices, softmax_lse, ctx.scaling, attn_sink
+        q,
+        kv,
+        raw_output,
+        grad_output,
+        indices,
+        softmax_lse,
+        ctx.scaling,
+        attn_sink,
+        compacted_topk_idxs,
+        topk_length,
+        valid_query_rows,
+        ctx.has_invalid_query,
+        ctx.all_invalid_query,
     )
-    return dq, dkv, None, None, None, d_sink
+    return dq, dkv, None, None, None, d_sink, None, None, None, None, None
 
 
 _flash_mla_cudnn_forward.register_autograd(
