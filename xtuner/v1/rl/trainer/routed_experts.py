@@ -80,9 +80,7 @@ def _resolve_tree_pack_routed_experts(
             min_id = int(arr.min())
             max_id = int(arr.max())
             if min_id < 0 or max_id >= n_routed_experts:
-                raise ValueError(
-                    f"Routed-expert IDs out of range [0, {n_routed_experts}): min={min_id}, max={max_id}"
-                )
+                raise ValueError(f"Routed-expert IDs out of range [0, {n_routed_experts}): min={min_id}, max={max_id}")
             rows.append(arr)
         ref_idx += n_chunks
         aligned = np.concatenate(rows, axis=0) if rows else np.zeros((0, num_layers, num_experts), dtype=np.int64)

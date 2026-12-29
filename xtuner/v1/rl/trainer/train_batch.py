@@ -24,6 +24,7 @@ from .compact_teacher_targets import CompactTeacherTargets
 from .pack import RankPlan, TokenBatchProto
 from .routed_experts import (
     _build_routed_experts_shard,
+    _language_cfg,
     _resolve_tree_pack_routed_experts,
     _RoutedExpertsPadding,
     _TreeRoutedExperts,
@@ -917,7 +918,11 @@ class TrainBatch:
                 raise NotImplementedError(
                     "pack_strategy='tree' does not support 3D MRoPE position_ids (use_3d_position_ids=True)"
                 )
-            if sample.teacher_targets is not None or sample.teacher_index is not None or sample.tool_protocol is not None:
+            if (
+                sample.teacher_targets is not None
+                or sample.teacher_index is not None
+                or sample.tool_protocol is not None
+            ):
                 raise NotImplementedError("pack_strategy='tree' does not support distillation teacher loss fields")
 
     def _materialize_tree_pack(
@@ -981,7 +986,12 @@ class TrainBatch:
 
         # Always keep RL fork-on-dual-supervision semantics even when a stage requests
         # loss_keys=() (no advantages), so the packed sequence layout matches RLDataPacker.
-        tree_advantages = [sample.advantages for sample in samples] if all(adv_present) else [0.0] * len(samples)
+        tree_advantages: Sequence[float | torch.Tensor | None] = (
+            [sample.advantages for sample in samples] if all(adv_present) else [0.0] * len(samples)
+        )
+        language_cfg = _language_cfg(self.model_cfg)
+        attention_cfg = getattr(language_cfg, "attention", None)
+        index_kpool = int(getattr(attention_cfg, "index_kpool", 4))
         out = pack_samples_to_tree(
             full_tokens,
             full_labels,
@@ -990,6 +1000,7 @@ class TrainBatch:
             rollout_logprobs_list=([sample.rollout_logprobs for sample in samples] if all(lp_present) else None),
             routed_experts_list=routed_experts_list,
             loss_reduction="token",
+            index_kpool=index_kpool,
         )
         total_tokens = sum(lengths)
         if total_tokens <= target_length and (out.suggest_fallback or out.num_real_tokens == total_tokens):

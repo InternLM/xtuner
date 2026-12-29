@@ -96,6 +96,7 @@ class CELossConfig(BaseLossConfig):
                     f"Precomputed loss_weight shape {tuple(loss_weight.shape)} does not match "
                     f"shifted_labels shape {tuple(shifted_labels.shape)}"
                 )
+            loss_weight = loss_weight.masked_fill(shifted_labels.eq(self.ignore_idx), 0.0)
         loss_kwargs = CELossKwargs(shifted_labels=shifted_labels, loss_weight=loss_weight)
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)

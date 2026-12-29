@@ -2586,3 +2586,245 @@ class TestTreeConvBoundaryPatchZeroCopy:
         torch.testing.assert_close(x_new.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(w_new.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(b_new.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+class TestTreeLMDeployKPoolCPU:
+    """CPU parity & fail-fast tests for LMDeploy BF16 / FP8 KPool adapters on tree packs."""
+
+    @staticmethod
+    def _install_cpu_lmdeploy_bf16_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+        import importlib
+        import sys
+        from types import ModuleType
+
+        kpool_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+        lmdeploy_kpool_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.lmdeploy_kpool")
+
+        monkeypatch.setattr(lmdeploy_kpool_mod, "require_lmdeploy_kpool_device", lambda *_args, **_kwargs: None)
+
+        def _cpu_kpool_compress(keys: torch.Tensor, scores: torch.Tensor, ape: torch.Tensor, *, mode: str, rotate: bool = True):
+            assert mode == "decode" and rotate is False
+            logits = scores.float() + ape.float().unsqueeze(0)
+            probs = torch.nan_to_num(logits.softmax(dim=1))
+            return (probs * keys.float()).sum(dim=1)
+
+        def _cpu_kpool_quantize_fp8(*_args, **_kwargs):
+            raise AssertionError("FP8 quantization must not run on lmdeploy_bf16 path")
+
+        lmdeploy_pkg = ModuleType("lmdeploy")
+        pytorch_pkg = ModuleType("lmdeploy.pytorch")
+        nn_pkg = ModuleType("lmdeploy.pytorch.nn")
+        nn_kpool = ModuleType("lmdeploy.pytorch.nn.kpool")
+        nn_kpool.kpool_compress = _cpu_kpool_compress  # type: ignore[attr-defined]
+        nn_kpool.kpool_quantize_fp8 = _cpu_kpool_quantize_fp8  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "lmdeploy", lmdeploy_pkg)
+        monkeypatch.setitem(sys.modules, "lmdeploy.pytorch", pytorch_pkg)
+        monkeypatch.setitem(sys.modules, "lmdeploy.pytorch.nn", nn_pkg)
+        monkeypatch.setitem(sys.modules, "lmdeploy.pytorch.nn.kpool", nn_kpool)
+
+        def _cpu_tilelang_topk_from_ranges(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            scaled_weights: torch.Tensor,
+            starts: torch.Tensor,
+            ends: torch.Tensor,
+            select_k: int,
+            **_kwargs,
+        ) -> torch.Tensor:
+            # Mirrors TileLang indexer_fwd_interface: sum_h(relu(q_h @ k^T) * scaled_w_h).
+            k_eff = min(select_k, k.shape[0])
+            if k_eff == 0:
+                return torch.empty((q.shape[0], 1, 0), dtype=torch.int32, device=q.device)
+            per_head = torch.relu(torch.einsum("shd,pd->shp", q.float(), k.float()))
+            logits = torch.einsum("shp,sh->sp", per_head, scaled_weights.float())
+            cols = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
+            visible = (cols >= starts.unsqueeze(1)) & (cols < ends.unsqueeze(1))
+            logits = logits.masked_fill(~visible, float("-inf"))
+            vals, idx = logits.topk(k_eff, dim=-1)
+            idx = idx.masked_fill(vals == float("-inf"), -1).to(torch.int32)
+            return idx.unsqueeze(1)
+
+        monkeypatch.setattr(kpool_mod, "tilelang_indexer_topk_from_ranges", _cpu_tilelang_topk_from_ranges)
+
+    @pytest.mark.parametrize("prefix_len", [5, 6, 7, 8])
+    def test_lmdeploy_bf16_tree_matches_linear_bitwise_single_and_sp(self, monkeypatch, prefix_len: int):
+        from xtuner.v1.ops.sparse_mla.lmdeploy_kpool import lmdeploy_bf16_kpool_topk_indices
+        from xtuner.v1.ops.sparse_mla.pytorch import torch_sparse_mla
+
+        self._install_cpu_lmdeploy_bf16_stubs(monkeypatch)
+        torch.manual_seed(100 + prefix_len)
+        leaves, labels = _make_grpo_leaves(prompt_len=prefix_len, k=4, resp_lens=[5, 7, 9, 6], seed=prefix_len)
+        tree = _make_tree(leaves, labels, pack_max_length=64, advantages_list=[0.0] * len(leaves))
+        ctx_tree = _make_level_ctx(tree)
+
+        index_head_dim, index_n_heads, index_kpool, index_topk, alignment = 128, 32, 4, 2048, 512
+        total_tree = tree.input_ids.shape[1]
+        q_tree = torch.randn(1, total_tree, index_n_heads, index_head_dim, dtype=torch.bfloat16)
+        k_tree = torch.randn(1, total_tree, index_head_dim, dtype=torch.bfloat16)
+        gate_tree = torch.randn(1, total_tree, index_head_dim, dtype=torch.bfloat16)
+        w_tree = torch.randn(1, total_tree, index_n_heads, dtype=torch.float32)
+        kpool_ape = torch.randn(index_kpool, index_head_dim, dtype=torch.float32)
+        mla_q_tree = torch.randn(total_tree, 4, 64, dtype=torch.bfloat16)
+        mla_kv_tree = torch.randn(total_tree, 1, 64, dtype=torch.bfloat16)
+
+        lin_q, lin_k, lin_gate, lin_w, lin_mla_q, lin_mla_kv, lin_seqs = [], [], [], [], [], [], []
+        sample_offsets = []
+        running = 0
+        for indices in tree.sample_token_indices:
+            idx = indices.to(torch.long)
+            lin_q.append(q_tree[:, idx])
+            lin_k.append(k_tree[:, idx])
+            lin_gate.append(gate_tree[:, idx])
+            lin_w.append(w_tree[:, idx])
+            lin_mla_q.append(mla_q_tree[idx])
+            lin_mla_kv.append(mla_kv_tree[idx])
+            lin_seqs.append(torch.zeros((1, idx.numel()), dtype=torch.long))
+            sample_offsets.append((running, idx))
+            running += int(idx.numel())
+        ctx_lin = SequenceContext.from_input_ids(tuple(lin_seqs), device="cpu")
+        q_lin = torch.cat(lin_q, dim=1)
+        k_lin = torch.cat(lin_k, dim=1)
+        gate_lin = torch.cat(lin_gate, dim=1)
+        w_lin = torch.cat(lin_w, dim=1)
+        mla_q_lin = torch.cat(lin_mla_q, dim=0)
+        mla_kv_lin = torch.cat(lin_mla_kv, dim=0)
+
+        common = dict(
+            index_head_dim=index_head_dim,
+            index_topk=index_topk,
+            index_kpool=index_kpool,
+            always_select_tail=True,
+            alignment=alignment,
+            query_chunk_size=7,
+        )
+        out_tree = lmdeploy_bf16_kpool_topk_indices(q_tree, k_tree, gate_tree, w_tree, kpool_ape, ctx_tree, **common)
+        out_lin = lmdeploy_bf16_kpool_topk_indices(q_lin, k_lin, gate_lin, w_lin, kpool_ape, ctx_lin, **common)
+        mla_tree = torch_sparse_mla(mla_q_tree, mla_kv_tree, out_tree, scaling=None)
+        mla_lin = torch_sparse_mla(mla_q_lin, mla_kv_lin, out_lin, scaling=None)
+
+        for lin_start, sample_idx in sample_offsets:
+            for off, pidx in enumerate(sample_idx.tolist()):
+                row_tree = out_tree[pidx, 0]
+                row_lin = out_lin[lin_start + off, 0]
+                valid_tree = row_tree >= 0
+                valid_lin = row_lin >= 0
+                assert int(valid_tree.sum()) == int(valid_lin.sum())
+                assert torch.equal(valid_tree[index_topk:], valid_lin[index_topk:])
+                # Every selected slot (both complete pools and tail) points to the exact same key features in order.
+                assert torch.equal(k_tree[0, row_tree[valid_tree].long()], k_lin[0, row_lin[valid_lin].long()])
+                assert torch.equal(mla_tree.raw_output[pidx], mla_lin.raw_output[lin_start + off])
+                torch.testing.assert_close(
+                    mla_tree.softmax_lse[pidx], mla_lin.softmax_lse[lin_start + off], atol=1e-6, rtol=1e-6
+                )
+
+        # SP=4 sharded queries with pre-gathered features inside gather_kpool_features stub.
+        import importlib
+
+        kpool_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.kpool")
+        monkeypatch.setattr(
+            kpool_mod,
+            "gather_kpool_features",
+            lambda _k_shard, _g_shard, _ctx: (k_tree[0], gate_tree[0]),
+        )
+        sp_parts = []
+        shard = total_tree // 4
+        for sp_rank in range(4):
+            lo, hi = sp_rank * shard, (sp_rank + 1) * shard
+            sp_ctx = ctx_tree.copy(
+                input_ids=ctx_tree.input_ids[:, lo:hi],
+                shard_start=lo,
+                shard_size=shard,
+            )
+            sp_parts.append(
+                lmdeploy_bf16_kpool_topk_indices(
+                    q_tree[:, lo:hi],
+                    k_tree[:, lo:hi],
+                    gate_tree[:, lo:hi],
+                    w_tree[:, lo:hi],
+                    kpool_ape,
+                    sp_ctx,
+                    **common,
+                )
+            )
+        assert torch.equal(torch.cat(sp_parts, dim=0), out_tree)
+
+    def test_lmdeploy_bf16_topk_truncation_over_2048_tokens_matches_linear_columns(self, monkeypatch):
+        from xtuner.v1.ops.sparse_mla.lmdeploy_kpool import lmdeploy_bf16_kpool_topk_indices
+
+        self._install_cpu_lmdeploy_bf16_stubs(monkeypatch)
+        torch.manual_seed(2026)
+        # Shared 1030-token prompt (not divisible by 4 -> cross-fork pool + tail) + two >1100-token branches
+        # so total pools > 512 and queries beyond depth 2048 exercise true top-512 pool truncation.
+        leaves, labels = _make_grpo_leaves(prompt_len=1030, k=2, resp_lens=[1120, 1140], seed=19)
+        tree = _make_tree(leaves, labels, pack_max_length=3584, advantages_list=[0.5, -0.5])
+        ctx_tree = _make_level_ctx(tree)
+        total_tree = tree.input_ids.shape[1]
+        q_tree = torch.randn(1, total_tree, 32, 128, dtype=torch.bfloat16)
+        k_tree = torch.randn(1, total_tree, 128, dtype=torch.bfloat16)
+        gate_tree = torch.randn(1, total_tree, 128, dtype=torch.bfloat16)
+        w_tree = torch.randn(1, total_tree, 32, dtype=torch.float32)
+        ape = torch.randn(4, 128, dtype=torch.float32)
+
+        lin_q, lin_k, lin_gate, lin_w, lin_seqs, sample_offsets = [], [], [], [], [], []
+        running = 0
+        for indices in tree.sample_token_indices:
+            idx = indices.to(torch.long)
+            lin_q.append(q_tree[:, idx])
+            lin_k.append(k_tree[:, idx])
+            lin_gate.append(gate_tree[:, idx])
+            lin_w.append(w_tree[:, idx])
+            lin_seqs.append(torch.zeros((1, idx.numel()), dtype=torch.long))
+            sample_offsets.append((running, idx))
+            running += int(idx.numel())
+        ctx_lin = SequenceContext.from_input_ids(tuple(lin_seqs), device="cpu")
+        common = dict(index_head_dim=128, index_topk=2048, index_kpool=4, always_select_tail=True, alignment=512)
+        out_tree = lmdeploy_bf16_kpool_topk_indices(q_tree, k_tree, gate_tree, w_tree, ape, ctx_tree, **common)
+        out_lin = lmdeploy_bf16_kpool_topk_indices(
+            torch.cat(lin_q, dim=1),
+            torch.cat(lin_k, dim=1),
+            torch.cat(lin_gate, dim=1),
+            torch.cat(lin_w, dim=1),
+            ape,
+            ctx_lin,
+            **common,
+        )
+        k_lin = torch.cat(lin_k, dim=1)
+        # Check sample tail queries (depth > 2100 -> > 512 visible pools, real top-512 truncation).
+        for lin_start, sample_idx in sample_offsets:
+            for off in (0, 1029, 1030, 1031, 2050, int(sample_idx.numel()) - 1):
+                pidx = int(sample_idx[off].item())
+                row_tree = out_tree[pidx, 0]
+                row_lin = out_lin[lin_start + off, 0]
+                assert torch.equal(row_tree >= 0, row_lin >= 0)
+                valid = row_tree >= 0
+                assert torch.equal(k_tree[0, row_tree[valid].long()], k_lin[0, row_lin[valid].long()])
+
+    def test_lmdeploy_bf16_handles_zero_complete_pools_and_fp8_fails_fast(self, monkeypatch):
+        from xtuner.v1.ops.sparse_mla.lmdeploy_kpool import (
+            lmdeploy_bf16_kpool_topk_indices,
+            lmdeploy_fp8_kpool_topk_indices,
+        )
+
+        self._install_cpu_lmdeploy_bf16_stubs(monkeypatch)
+        # Short tree where every path has < 4 tokens -> 0 complete pools, only tail tokens.
+        tree = pack_samples_to_tree([[1, 2, 3], [1, 2, 4]], [[-100, 2, 3], [-100, 2, 4]], 4, advantages_list=[1.0, -1.0])
+        assert tree.tree_meta.kpool_meta is not None and tree.tree_meta.kpool_meta.pool_index.shape == (0, 4)
+        ctx = _make_level_ctx(tree)
+        q = torch.randn(1, 4, 32, 128, dtype=torch.bfloat16)
+        k = torch.randn(1, 4, 128, dtype=torch.bfloat16)
+        gate = torch.randn(1, 4, 128, dtype=torch.bfloat16)
+        w = torch.randn(1, 4, 32, dtype=torch.float32)
+        ape = torch.randn(4, 128, dtype=torch.float32)
+
+        out = lmdeploy_bf16_kpool_topk_indices(
+            q, k, gate, w, ape, ctx, index_head_dim=128, index_topk=2048, index_kpool=4, alignment=512
+        )
+        assert out.shape == (4, 1, 2560)
+        assert bool((out[:, 0, :2048] == -1).all())
+        # Root token 0 has tail [0, -1, -1]; depth-1 tokens have 2-token tails.
+        assert out[0, 0, 2048:2051].tolist() == [0, -1, -1]
+
+        with pytest.raises(NotImplementedError, match="lmdeploy_fp8"):
+            lmdeploy_fp8_kpool_topk_indices(
+                q, k, gate, w, ape, ctx, index_head_dim=128, index_topk=2048, index_kpool=4, alignment=512
+            )

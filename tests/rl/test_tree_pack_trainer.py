@@ -361,10 +361,12 @@ def _assert_token_conservation(states: list[RolloutState], tree_pack: ReadyPack,
     lin_fields = linear_pack.loss_fields
     tree_labels = tree_fields["shifted_labels"]
     lin_labels = lin_fields["shifted_labels"]
-    assert int((tree_labels != IGNORE_IDX).sum()) == int((lin_labels != IGNORE_IDX).sum())
+    tree_sup = tree_labels != IGNORE_IDX
+    lin_sup = lin_labels != IGNORE_IDX
+    assert int(tree_sup.sum()) == int(lin_sup.sum())
     for key in ("advantages", "rollout_logprobs"):
         if tree_fields.get(key) is not None and lin_fields.get(key) is not None:
-            assert abs(tree_fields[key].sum().item() - lin_fields[key].sum().item()) < 1e-4, key
+            assert abs(tree_fields[key][tree_sup].sum().item() - lin_fields[key][lin_sup].sum().item()) < 1e-4, key
 
 
 # ---------------------------------------------------------------------------
@@ -1185,7 +1187,7 @@ class TestFailFastGuards:
                 data_replicate_size=1,
             )
 
-    def test_plain_mla_and_lmdeploy_kpool_rejected_in_config(self):
+    def test_plain_mla_and_kpool_backends_validated_in_config(self):
         from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
         from xtuner.v1.module.attention.mla import MLAConfig
 
@@ -1202,22 +1204,24 @@ class TestFailFastGuards:
             validate_tree_packing_worker_config(
                 _worker_snapshot(model_cfg=SimpleNamespace(attention=plain, mtp_config=None))
             )
-        nope_lmdeploy = NoPEDSAMLAConfig.model_construct(
-            num_attention_heads=64,
-            head_dim=256,
-            kv_lora_rank=512,
-            q_lora_rank=1536,
-            qk_rope_head_dim=0,
-            qk_nope_head_dim=256,
-            v_head_dim=256,
-            index_kpool=4,
-            indexer_backend="lmdeploy_fp8",
-        )
-        with pytest.raises(NotImplementedError, match="lmdeploy"):
-            validate_tree_packing_worker_config(
-                _worker_snapshot(model_cfg=SimpleNamespace(attention=nope_lmdeploy, mtp_config=None))
+        for bad_backend in ("lmdeploy_fp8", "tilelang_cooperative"):
+            nope_bad = NoPEDSAMLAConfig.model_construct(
+                num_attention_heads=64,
+                head_dim=256,
+                kv_lora_rank=512,
+                q_lora_rank=1536,
+                qk_rope_head_dim=0,
+                qk_nope_head_dim=256,
+                v_head_dim=256,
+                index_kpool=4,
+                indexer_backend=bad_backend,
+                indexer_balance_sp=False,
             )
-        nope_native = NoPEDSAMLAConfig.model_construct(
+            with pytest.raises(NotImplementedError, match=bad_backend):
+                validate_tree_packing_worker_config(
+                    _worker_snapshot(model_cfg=SimpleNamespace(attention=nope_bad, mtp_config=None))
+                )
+        nope_balance_sp = NoPEDSAMLAConfig.model_construct(
             num_attention_heads=64,
             head_dim=256,
             kv_lora_rank=512,
@@ -1227,10 +1231,28 @@ class TestFailFastGuards:
             v_head_dim=256,
             index_kpool=4,
             indexer_backend="tilelang",
+            indexer_balance_sp=True,
         )
-        validate_tree_packing_worker_config(
-            _worker_snapshot(model_cfg=SimpleNamespace(attention=nope_native, mtp_config=None))
-        )
+        with pytest.raises(NotImplementedError, match="indexer_balance_sp"):
+            validate_tree_packing_worker_config(
+                _worker_snapshot(model_cfg=SimpleNamespace(attention=nope_balance_sp, mtp_config=None))
+            )
+        for ok_backend in ("tilelang", "tilelang_deepselect", "lmdeploy_bf16", "torch"):
+            nope_ok = NoPEDSAMLAConfig.model_construct(
+                num_attention_heads=64,
+                head_dim=256,
+                kv_lora_rank=512,
+                q_lora_rank=1536,
+                qk_rope_head_dim=0,
+                qk_nope_head_dim=256,
+                v_head_dim=256,
+                index_kpool=4,
+                indexer_backend=ok_backend,
+                indexer_balance_sp=False,
+            )
+            validate_tree_packing_worker_config(
+                _worker_snapshot(model_cfg=SimpleNamespace(attention=nope_ok, mtp_config=None))
+            )
 
     def test_mha_eager_attention_rejected_flash_and_flex_allowed(self):
         eager = MHAConfig(
@@ -1351,3 +1373,308 @@ class TestFailFastGuards:
         batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=128, tree_packing=False)
         pack = batch.pack(rank_plan.steps[0][0], _cpu_spec())
         assert pack.seq_ctx.tree_meta is None
+
+
+# ---------------------------------------------------------------------------
+# 6. GLM-5.3-Flash frozen=True vs frozen=False MTP & Partial Rollout / PackSpec
+# ---------------------------------------------------------------------------
+
+
+def _tiny_glm53_cfg(*, mtp_config: MTPConfig | None):
+    from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
+    from xtuner.v1.model.moe.glm53.nope_dsa_mla import NoPEDSAMLAConfig
+    from xtuner.v1.module.decoder_layer.mhc import MHCConfig
+    from xtuner.v1.module.router.noaux_router import NoAuxRouterConfig
+
+    return Glm53TextMoEConfig(
+        vocab_size=128,
+        max_position_embeddings=256,
+        pad_token_id=0,
+        eos_token_id=1,
+        hf_eos_token_id=[1],
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=48,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        attention=NoPEDSAMLAConfig(
+            num_attention_heads=4,
+            head_dim=16,
+            kv_lora_rank=24,
+            q_lora_rank=16,
+            qk_rope_head_dim=0,
+            qk_nope_head_dim=8,
+            v_head_dim=8,
+            index_topk=4,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_kpool=4,
+            sparse_mla_backend="torch",
+            indexer_backend="torch",
+        ),
+        linear_attention=None,
+        glm53_layer_types=[
+            "deepseek_sparse_attention",
+            "deepseek_sparse_attention",
+        ],
+        mhc=MHCConfig(hc_mult=4, hc_eps=1e-6, hc_sinkhorn_iters=4),
+        router=NoAuxRouterConfig(
+            n_group=1, topk_group=1, scoring_func="sigmoid", norm_topk_prob=True, router_scaling_factor=1.0
+        ),
+        mtp_config=mtp_config,
+        dispatcher=None,
+        ep_size=1,
+        compile_cfg=False,
+    )
+
+
+class TestGlm53TreeMTPGuard:
+    def test_glm53_frozen_mtp_runs_tree_forward_while_active_mtp_fails_fast(self, monkeypatch):
+        import xtuner.v1.module.dispatcher.base as disp_base
+        import xtuner.v1.module.grouped_linear.moe_group_linear as moe_gl
+        from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, cuda_token_unpermute_torch
+
+        def _cpu_group_gemm(x: torch.Tensor, w: torch.Tensor, tpe: torch.Tensor) -> torch.Tensor:
+            chunks = torch.split(x, [int(c) for c in tpe.tolist()], dim=0)
+            return torch.cat([c @ w_e.T for c, w_e in zip(chunks, w)], dim=0)
+
+        orig_histc = torch.histc
+
+        def _cpu_histc(x: torch.Tensor, bins: int = 100, min: float = 0, max: float = 0) -> torch.Tensor:  # noqa: A002
+            if x.device.type == "cpu" and not x.is_floating_point():
+                return torch.bincount(x.reshape(-1).long(), minlength=int(bins))[: int(bins)]
+            return orig_histc(x, bins=bins, min=min, max=max)
+
+        monkeypatch.setattr(torch.cuda, "Stream", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(torch, "histc", _cpu_histc)
+        monkeypatch.setattr(disp_base, "permute", cuda_token_permute_torch)
+        monkeypatch.setattr(disp_base, "unpermute", cuda_token_unpermute_torch)
+        monkeypatch.setattr(moe_gl, "group_gemm", _cpu_group_gemm)
+        states = _make_grpo_states(n=4, prompt_len=6, resp_len=4, with_r3=False)
+        plan, _, _ = _make_tree_batch(states, pack_max_length=64)
+        batch, rank_plan, _ = _local_batch(states, plan, pack_max_length=64, advantages=[0.2, -0.1, 0.3, -0.4])
+        tree_pack = batch.pack(rank_plan.steps[0][0], _cpu_spec())
+        assert tree_pack.seq_ctx.tree_meta is not None
+
+        frozen_cfg = _tiny_glm53_cfg(mtp_config=MTPConfig(num_layers=1, share_weights=True, frozen=True))
+        active_cfg = _tiny_glm53_cfg(mtp_config=MTPConfig(num_layers=1, share_weights=True, frozen=False))
+        none_cfg = _tiny_glm53_cfg(mtp_config=None)
+
+        validate_tree_packing_worker_config(_worker_snapshot(model_cfg=frozen_cfg))
+        with pytest.raises(NotImplementedError, match="MTP"):
+            validate_tree_packing_worker_config(_worker_snapshot(model_cfg=active_cfg))
+
+        torch.manual_seed(17)
+        none_model = none_cfg.build()
+        none_model.init_weights()
+
+        torch.manual_seed(17)
+        frozen_model = frozen_cfg.build()
+        frozen_model.init_weights()
+        frozen_model.load_state_dict(none_model.state_dict(), strict=False)
+        assert frozen_model.mtp_block is not None
+        assert not frozen_model._mtp_training_enabled
+        assert all(not p.requires_grad for p in frozen_model.mtp_block.parameters())
+
+        loss_cfg = LogProbConfig(mode="eager")
+        ctx_none = LogProbContext.build_batches(
+            [loss_cfg.build({"shifted_labels": tree_pack.loss_fields["shifted_labels"]}, device="cpu")]
+        )[0]
+        ctx_frozen = LogProbContext.build_batches(
+            [loss_cfg.build({"shifted_labels": tree_pack.loss_fields["shifted_labels"]}, device="cpu")]
+        )[0]
+        out_none = none_model(seq_ctx=tree_pack.seq_ctx, loss_ctx={"lm": ctx_none})
+        out_frozen = frozen_model(seq_ctx=tree_pack.seq_ctx, loss_ctx={"lm": ctx_frozen})
+        torch.testing.assert_close(out_frozen["loss"], out_none["loss"], atol=0, rtol=0)
+
+        active_model = active_cfg.build()
+        active_model.init_weights()
+        assert active_model._mtp_training_enabled
+        ctx_active = LogProbContext.build_batches(
+            [loss_cfg.build({"shifted_labels": tree_pack.loss_fields["shifted_labels"]}, device="cpu")]
+        )[0]
+        with pytest.raises(NotImplementedError, match="MTPBlock does not support tree-packed attention"):
+            active_model(seq_ctx=tree_pack.seq_ctx, loss_ctx={"lm": ctx_active})
+        with pytest.raises(NotImplementedError, match="MTPBlock does not support tree-packed attention"):
+            active_model._micro_batch_decoder_stack(
+                hidden_states_list=[torch.zeros(1, 64, 32)],
+                position_embeddings_list=[(torch.zeros(1, 64, 16), torch.zeros(1, 64, 16))],
+                seq_ctx_list=[tree_pack.seq_ctx],
+                router_logits_list=[{}],
+                keep_router=False,
+                balancing_ctx=None,
+                z_ctx=None,
+                nonpad_indices=torch.arange(1),
+                non_pad_token=1,
+                num_tokens_global=None,
+                z_world_size=1,
+            )
+
+
+class TestPartialRolloutAndPackSpecContract:
+    @pytest.mark.parametrize("loss_reduction", ["token", "sample"])
+    def test_partial_rollout_token_staleness_merges_stale_prefix_and_matches_linear(self, loss_reduction: str):
+        from xtuner.v1.data_proto.rl_data import calculate_group_effective_response_masks
+
+        prompt = [3, 4, 5, 6]
+        stale_shared = [15, 16, 17]
+        tails = [[30, 31, 32], [33, 34, 35], [36, 37, 38], [39, 40, 41]]
+        states = []
+        for uid, tail in enumerate(tails):
+            response = stale_shared + tail
+            tokens = prompt + response
+            labels = [IGNORE_IDX] * len(prompt) + response
+            logprobs = [0.0] * len(prompt) + [-0.1 * (i + 1) for i in range(len(response))]
+            state = _make_state(
+                uid,
+                prompt_ids=prompt,
+                response_ids=response,
+                labels=labels,
+                logprobs=logprobs,
+                group_id=0,
+            )
+            # First 3 response tokens came from model_step=0 (stale at step 3 with threshold=2);
+            # last 3 tokens came from model_step=2 (fresh).
+            state.response_model_steps = [0, 0, 0, 2, 2, 2]
+            states.append(state)
+
+        masks = calculate_group_effective_response_masks(states, current_train_step=3, token_stale_threshold=2)
+        for state, mask in zip(states, masks):
+            assert mask == [False, False, False, True, True, True]
+            state.apply_response_mask(mask)
+            assert state.train_meta.supervised_tokens == 3
+        validate_train_group(states, task_name="partial_rl")
+
+        advantages = [0.4, -0.2, 0.1, -0.3]
+        plan, controller, _ = _make_tree_batch(states, pack_max_length=64)
+        # Shared 4-token prompt + shared 3-token masked stale prefix merge into 6 shared edges + 4*3 tail edges = 18!
+        assert plan.metrics["tree_packed_tokens"] == 18.0
+
+        extra_attrs = {}
+        if loss_reduction == "sample":
+            extra_attrs["trial_supervised_tokens"] = controller._trial_supervised_tokens([states], plan)
+            assert extra_attrs["trial_supervised_tokens"] == [3, 3, 3, 3]
+
+        def _build(tree_packing: bool) -> ReadyPack:
+            rank_plan = plan.ranks[0]
+            local_states = [states[i] for i in rank_plan.global_indices]
+            attrs = {
+                "rollout_idx": 3,
+                "use_3d_position_ids": False,
+                "pack_loss_keys": ["rollout_logprobs"],
+                "has_routed_experts": False,
+                "tree_packing": tree_packing,
+                **extra_attrs,
+            }
+            b = TrainBatch(
+                local_states,
+                rank_plan,
+                attrs,
+                _distillation_adapter(),
+                pack_max_length=64,
+                model_cfg=MODEL_CFG,
+                teacher_loss_keys=[],
+                distillation_config=None,
+            )
+            b.set_advantages([advantages[s.rollout_id] for s in local_states])
+            return b.pack(rank_plan.steps[0][0], _cpu_spec())
+
+        tree_pack = _build(True)
+        lin_pack = _build(False)
+        assert tree_pack.seq_ctx.tree_meta is not None
+        _assert_token_conservation(states, tree_pack, lin_pack)
+
+        tree_lp = _forward_seq_ctx(tree_pack, is_tree=True)
+        lin_lp = _forward_seq_ctx(lin_pack, is_tree=False)
+        loss_cfg = _policy_cfg(loss_reduction=loss_reduction)
+        losses = []
+        for pack, old_lp, is_tree in ((tree_pack, tree_lp, True), (lin_pack, lin_lp, False)):
+            data = {
+                "shifted_labels": pack.loss_fields["shifted_labels"],
+                "advantages": pack.loss_fields["advantages"],
+                "old_logprobs": old_lp,
+                "rollout_logprobs": pack.loss_fields["rollout_logprobs"],
+            }
+            if "trial_grad_tokens" in pack.loss_fields:
+                data["trial_grad_tokens"] = pack.loss_fields["trial_grad_tokens"]
+            lctx = GRPOLossContext.build_batches([loss_cfg.build(data, device="cpu")])[0]
+            model = _tiny_dense_model()
+            ctx = pack.seq_ctx
+            if not is_tree:
+                ctx.block_mask = _linear_doc_block_mask(ctx.input_ids.shape[1], ctx.cu_seq_lens_q)
+            warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
+            losses.append(model(seq_ctx=ctx, loss_ctx={"lm": lctx})["loss"].detach())
+        assert abs(losses[0].item() - losses[1].item()) < 1e-5
+
+    def test_pack_spec_loss_keys_routed_experts_offload_and_unpack_rows_guard(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from xtuner.v1.data_proto import sequence_context as sc_mod
+
+        states = _make_grpo_states(n=4, with_r3=True)
+        plan, _, _ = _make_tree_batch(states, pack_max_length=64)
+        rank_plan = plan.ranks[0]
+        attrs = {
+            "rollout_idx": 0,
+            "use_3d_position_ids": False,
+            "pack_loss_keys": ["rollout_logprobs"],
+            "has_routed_experts": True,
+            "tree_packing": True,
+            "trial_supervised_tokens": [4, 4, 4, 4],
+        }
+        batch = TrainBatch(
+            [states[i] for i in rank_plan.global_indices],
+            rank_plan,
+            attrs,
+            _distillation_adapter(),
+            pack_max_length=64,
+            model_cfg=MODEL_CFG,
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([0.1, -0.1, 0.2, -0.2])
+
+        # loss_keys=() skips unrequested fields and skips ray.get when need_routed_experts=False,
+        # while keeping identical RL-forked SequenceContext layout and empty-pack dict shape.
+        spy_get = MagicMock(side_effect=_ROUTE_STORE.get)
+        monkeypatch.setattr("xtuner.v1.rl.trainer.train_batch.ray.get", spy_get)
+        minimal_spec = PackSpec(need_visual=False, need_routed_experts=False, loss_keys=(), device="cpu")
+        real_min = batch.pack(rank_plan.steps[0][0], minimal_spec)
+        empty_min = batch.pack((), minimal_spec)
+        assert spy_get.call_count == 0
+        assert real_min.seq_ctx.rollout_routed_experts is None
+        assert real_min.loss_fields.keys() == empty_min.loss_fields.keys()
+        assert real_min.loss_fields["advantages"] is None
+        assert real_min.loss_fields["rollout_logprobs"] is None
+        assert "trial_grad_tokens" not in real_min.loss_fields
+
+        full_no_r3 = batch.pack(rank_plan.steps[0][0], _cpu_spec(need_routed_experts=False))
+        assert torch.equal(real_min.seq_ctx.input_ids, full_no_r3.seq_ctx.input_ids)
+        assert torch.equal(real_min.loss_fields["shifted_labels"], full_no_r3.loss_fields["shifted_labels"])
+
+        # SequenceContext.to sees rollout_routed_experts=None; offload controls local shard device only.
+        seen_in_to = []
+        orig_to = sc_mod.SequenceContext.to
+
+        def _spy_to(self, device):
+            seen_in_to.append(self.rollout_routed_experts)
+            return orig_to(self, device)
+
+        monkeypatch.setattr(sc_mod.SequenceContext, "to", _spy_to)
+        on_meta = batch.pack(
+            rank_plan.steps[0][0],
+            _cpu_spec(need_routed_experts=True, offload_rollout_routed_experts=False, device="meta"),
+        )
+        offloaded = batch.pack(
+            rank_plan.steps[0][0],
+            _cpu_spec(need_routed_experts=True, offload_rollout_routed_experts=True, device="meta"),
+        )
+        assert seen_in_to and all(v is None for v in seen_in_to)
+        assert on_meta.seq_ctx.rollout_routed_experts.device.type == "meta"
+        assert offloaded.seq_ctx.rollout_routed_experts.device.type == "cpu"
+
+        with pytest.raises(NotImplementedError, match="unpack_rows"):
+            batch.unpack_rows(full_no_r3, torch.zeros((1, 64)))

@@ -454,6 +454,8 @@ class TrainingController:
             validate_tree_packing_worker_config(worker_cfg)
             if getattr(self, "_has_critic", False):
                 raise NotImplementedError("pack_strategy='tree' does not support an attached critic (has_critic=True)")
+            if getattr(self.distillation, "config", None) is not None:
+                raise NotImplementedError("pack_strategy='tree' does not support distillation_config")
             tree_samples = []
             for state in rollout_items:
                 if state.mm_info and (

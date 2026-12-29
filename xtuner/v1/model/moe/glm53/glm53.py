@@ -122,13 +122,13 @@ class Glm53TextMoE(MoE):
         return hidden_states.mean(dim=-2)
 
     def _check_tree_mtp_guard(self, seq_ctx_list: list[Any]) -> None:
-        if self.config.mtp_config is None:
+        if not self._mtp_training_enabled:
             return
         for seq_ctx in seq_ctx_list:
             if getattr(seq_ctx, "tree_meta", None) is not None:
                 raise NotImplementedError(
-                    "MTPBlock does not support tree-packed attention (mtp_config is not None and "
-                    "seq_ctx.tree_meta is set); build the model with mtp_config=None"
+                    "MTPBlock does not support tree-packed attention (active MTP with frozen=False and "
+                    "seq_ctx.tree_meta is set); build the model with mtp_config=None or frozen=True"
                 )
 
     @override

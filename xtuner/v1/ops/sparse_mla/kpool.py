@@ -390,7 +390,12 @@ def _tree_kpool_topk_indices(
     """Per-Segment Path-Compact KPool selection over tree-packed queries."""
     tree_meta, km = _tree_kpool_tables(seq_ctx, index_kpool)
     k, gate_scores = gather_kpool_features(k, gate_scores, seq_ctx)
-    pool_key, _, _ = build_pools_fn(k, gate_scores, kpool_ape, seq_ctx, index_kpool=index_kpool)
+    pool_key, pool_index, _ = build_pools_fn(k, gate_scores, kpool_ape, seq_ctx, index_kpool=index_kpool)
+    if pool_key.shape[0] != km.pool_index.shape[0] or pool_index.shape != km.pool_index.shape:
+        raise ValueError(
+            f"Tree KPool pool builder returned {tuple(pool_key.shape)} / {tuple(pool_index.shape)}, "
+            f"expected {km.pool_index.shape[0]} pools matching tree kpool_meta"
+        )
 
     q_local = q.squeeze(0).contiguous()
     local_len = q_local.shape[0]
@@ -532,7 +537,12 @@ def kpool_topk_indices(
     tree_meta = seq_ctx.tree_meta
     if tree_meta is not None:
         if build_pools_fn is not build_pools:
-            raise NotImplementedError("Tree-Packing KPool only supports native build_pools")
+            from .lmdeploy_kpool import build_pools_lmdeploy_bf16
+
+            if build_pools_fn is not build_pools_lmdeploy_bf16:
+                raise NotImplementedError(
+                    "Tree-Packing KPool only supports native build_pools and build_pools_lmdeploy_bf16"
+                )
         if balance_sp:
             raise NotImplementedError("Tree-Packing KPool does not support balance_sp=True")
         if scorer != "original":

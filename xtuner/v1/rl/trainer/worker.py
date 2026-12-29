@@ -244,11 +244,13 @@ def validate_tree_packing_worker_config(worker_cfg: Any) -> None:
                     "(non-NoPE-DSA / no index_kpool); only KPool NoPE-DSA MLA is tree-aware"
                 )
             indexer_backend = getattr(attention_cfg, "indexer_backend", "tilelang")
-            if indexer_backend in ("lmdeploy_fp8", "lmdeploy_bf16"):
+            if indexer_backend in ("lmdeploy_fp8", "tilelang_cooperative"):
                 raise NotImplementedError(
-                    "pack_strategy='tree' does not support lmdeploy KPool indexer backends "
-                    f"({indexer_backend!r}); use a native build_pools backend"
+                    f"pack_strategy='tree' does not support KPool indexer_backend={indexer_backend!r}; "
+                    "use 'tilelang', 'tilelang_deepselect', 'lmdeploy_bf16', or 'torch'"
                 )
+            if getattr(attention_cfg, "indexer_balance_sp", False):
+                raise NotImplementedError("pack_strategy='tree' does not support indexer_balance_sp=True")
     mtp_config = getattr(language_cfg, "mtp_config", None)
     if mtp_config is not None and not getattr(mtp_config, "frozen", False):
         raise NotImplementedError(

@@ -214,6 +214,12 @@ def lmdeploy_fp8_kpool_topk_indices(
         Tensor: Global token IDs shaped ``[local_tokens, 1, aligned_width]``.
     """
     del sp_full_pool_work_ratio
+    if seq_ctx.tree_meta is not None:
+        raise NotImplementedError(
+            "indexer_backend='lmdeploy_fp8' does not support tree-packed SequenceContext "
+            "(fp8_mqa_logits and kpool_expand_groups_cuda require contiguous linear document pool/token ranges); "
+            "use 'lmdeploy_bf16', 'tilelang', or 'tilelang_deepselect'"
+        )
     _validate_indexer(
         q,
         k,
