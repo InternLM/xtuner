@@ -274,9 +274,13 @@ class DeepseekV41VLTokenizeFunction(BaseMLLMTokenizeFunction):
         if not isinstance(item, Mapping):
             raise TypeError("Expected a mapping sample")
         messages = item["messages"]
-        if not all(isinstance(message, Mapping) for message in messages):
-            raise TypeError("Expected a list of messages")
-        if self.system_message is not None and (not messages or messages[0].get("role") != "system"):
+        if (
+            not isinstance(messages, list)
+            or not messages
+            or not all(isinstance(message, Mapping) for message in messages)
+        ):
+            raise TypeError("Expected a non-empty list of messages")
+        if self.system_message is not None and messages[0].get("role") != "system":
             messages = [{"role": "system", "content": self.system_message}, *messages]
         chat = DeepseekV41ChatMessages.from_sample(messages, item, default_drop_thinking=self.drop_thinking)
         item["_chat"] = chat

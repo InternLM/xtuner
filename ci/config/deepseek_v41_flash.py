@@ -17,15 +17,16 @@ It is not wired into the CI matrix yet; run it by hand from the root of the repo
 
     torchrun --nproc-per-node 8 xtuner/v1/train/cli/sft.py --config ci/config/deepseek_v41_flash.py
 
-``DEEPSEEK_V41_PATH`` is a directory with the tokenizer of the release, ``ALPACA_PATH`` a dataset
-directory.
+``DEEPSEEK_V41_PATH`` is a directory with the released ``config.json`` (including ``vision_config``
+and ``image_token_id``) and tokenizer, ``ALPACA_PATH`` an OpenAI ``{"messages": [...]}`` JSONL file
+or directory.
 """
 
 import os
 from typing import Literal, cast
 
 from xtuner.v1.config import AdamWConfig, FSDPConfig, LRConfig
-from xtuner.v1.datasets import OpenaiTokenizeFunctionConfig
+from xtuner.v1.datasets import DeepseekV41VLTokenizeFnConfig
 from xtuner.v1.datasets.config import DataloaderConfig, DatasetCombine, DatasetConfig
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.moe.deepseek_v41 import DeepseekV41Config, DeepseekV41MTPConfig
@@ -141,7 +142,7 @@ model_cfg.lm_loss_cfg = loss_cfg
 dataset_config: list[DatasetCombine] = [
     {
         "dataset": DatasetConfig(name="alpaca", anno_path=ALPACA_PATH, sample_ratio=1.0),
-        "tokenize_fn": OpenaiTokenizeFunctionConfig(chat_template="deepseek-v4.1", max_length=2048),
+        "tokenize_fn": DeepseekV41VLTokenizeFnConfig(model_path=DEEPSEEK_V41_PATH, max_length=2048),
     }
 ]
 dataloader_config = DataloaderConfig(
