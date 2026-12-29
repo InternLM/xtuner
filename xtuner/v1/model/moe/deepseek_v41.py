@@ -307,6 +307,9 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
             plan = row
         static_meta = _DeepseekV41StaticMeta(state, plan)
         static_meta.dspark_captured.update(initial_captured)
+        # Packed row count varies per forward; mark the sequence axis weakly dynamic so a
+        # single-document / multi-document switch reuses one compiled graph.
+        torch._dynamo.maybe_mark_dynamic(streams, 1)
         return streams, static_meta, _DeepseekV41Carry()
 
     def build_layer_ctx(
@@ -383,6 +386,22 @@ class DeepseekV41StackHooks(StackHooks[_DeepseekV41StaticMeta, _DeepseekV41Carry
         return collapsed
 
 
+# Safe layered compile regions: numerically sensitive or collective regions (Sinkhorn/hc_pre,
+# router, CSA2 indexer, row-sharded Engram lookup) are guarded with ``@torch.compiler.disable``
+# while these six inner primitives compile with ``fullgraph=True`` without graph breaks or
+# routing drift.
+DEEPSEEK_V41_COMPILE_CFG: dict[str, TorchCompileOption] = {
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEMLP.forward": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.moe_ffn.MoEFFN._combine_epilogue": TorchCompileOption(fullgraph=True),
+    "xtuner.v1.module.decoder_layer.residual_connector.hc_collapse": TorchCompileOption(fullgraph=True, dynamic=True),
+    "xtuner.v1.module.decoder_layer.deepseek_v41.engram._engram_gate": TorchCompileOption(
+        fullgraph=True, dynamic=True
+    ),
+    "xtuner.v1.module.attention.csa2.compressor.CSA2Compressor.pool": TorchCompileOption(fullgraph=True, dynamic=True),
+}
+
+
 class DeepseekV41(MoE):
     """DeepSeek-V4.1-Flash text backbone on 8A ``StackHooks``."""
 
@@ -400,8 +419,7 @@ class DeepseekV41(MoE):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
-        # The reference path runs eagerly; compiled regions are validated one by one later.
-        return {}
+        return DEEPSEEK_V41_COMPILE_CFG
 
     @override
     def _configure_model_specific_layers(self) -> None:
@@ -684,7 +702,10 @@ class DeepseekV41(MoE):
         confidence_head_stop_gradient: bool | None = None,
         keep_router: bool = False,
     ) -> DeepseekV41DSparkBackboneOutput:
-        """Run the cache-free DSpark stages ``mtp.0`` .. ``mtp.{N-1}``."""
+        """Run the cache-free DSpark stages ``mtp.0`` ..
+
+        ``mtp.{N-1}``.
+        """
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -719,7 +740,8 @@ class DeepseekV41(MoE):
         block_keep_mask: torch.Tensor | None = None,
         global_row_index: int | None = None,
     ) -> DeepseekV41DSparkForwardOutput:
-        """Standalone DSpark forward aligned with AutoModel's ``DeepseekV41DSparkModel.forward``."""
+        """Standalone DSpark forward aligned with AutoModel's
+        ``DeepseekV41DSparkModel.forward``."""
         if self.mtp is None or self.config.dspark is None:
             raise RuntimeError("DeepSeek-V4.1 DSpark stages are not built; set config.dspark first")
         dspark = self.config.dspark
@@ -1180,7 +1202,8 @@ class DeepseekV41(MoE):
         super()._write_hf_index(hf_dir, weight_map)
 
     def _block_hf_keys(self, prefix: str, tail: str, n_routed_experts: int, *, allow_engram: bool) -> list[str]:
-        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` / ``self_attn.*``) to HF names."""
+        """Map one composed block's parameter tail (``mlp.*`` / ``attn_hc.*`` /
+        ``self_attn.*``) to HF names."""
         hc_match = re.fullmatch(r"(attn_hc|ffn_hc)\.(fn|base|scale)", tail)
         if hc_match is not None:
             site = "attn" if hc_match.group(1) == "attn_hc" else "ffn"
@@ -1248,7 +1271,8 @@ class DeepseekV41(MoE):
         return self._block_hf_keys(f"layers.{layer_idx}.", tail, self.config.n_routed_experts, allow_engram=True)
 
     def _is_unbuilt_checkpoint_key(self, key: str) -> bool:
-        """Checkpoint keys this build legitimately omits (vision side, unbuilt draft stages, unbuilt image bias)."""
+        """Checkpoint keys this build legitimately omits (vision side, unbuilt
+        draft stages, unbuilt image bias)."""
         if _UNBUILT_CHECKPOINT_KEY.match(key):
             return True
         if key.startswith("mtp."):
@@ -1423,10 +1447,6 @@ class DeepseekV41Config(MoEConfig):
         clip_limit = self.moe_act_fn_cfg.clip_limit
         if clip_limit is not None and clip_limit != self.swiglu_limit:
             raise ValueError("moe_act_fn_cfg.clip_limit must equal swiglu_limit: every SwiGLU clamps alike")
-        if self.compile_cfg:
-            raise NotImplementedError(
-                "torch.compile is not validated for DeepSeek-V4.1; leave compile_cfg=None (eager) or False."
-            )
         if self.float8_cfg is not None and self.float8_cfg.enable_float8:
             raise NotImplementedError("FP8 training is not validated for DeepSeek-V4.1; set float8_cfg=None.")
         if self.mtp_config is not None:
@@ -1475,7 +1495,8 @@ class DeepseekV41Config(MoEConfig):
 
     @classmethod
     def from_hf(cls, hf_path: str | Path, *, enable_mtp: bool = False) -> Self:
-        """Read the released ``config.json`` directly (its ``model_type`` is unknown to pinned transformers).
+        """Read the released ``config.json`` directly (its ``model_type`` is
+        unknown to pinned transformers).
 
         Args:
             hf_path (str | Path): Model directory.

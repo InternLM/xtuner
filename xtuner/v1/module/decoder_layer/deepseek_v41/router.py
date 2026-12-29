@@ -96,6 +96,7 @@ class DeepseekV41NoAuxRouter(NoAuxRouter):
             if self.vision_bias:
                 self.e_score_correction_bias_vl.zero_()
 
+    @torch.compiler.disable
     def forward(
         self,
         logits: torch.Tensor,

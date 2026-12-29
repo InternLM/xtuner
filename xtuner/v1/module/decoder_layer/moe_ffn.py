@@ -409,9 +409,9 @@ class MoEFFN(nn.Module):
                 self.recv_tokens_hook(int(post["hidden_states"].shape[0]))
             if self._is_ep_or_etp:
                 # EP/ETP 下进 fullgraph MoEBlock 前标动态 dim 0，防重编译风暴并确保前向与重入 AC 重算共用同一 AOTAutograd save plan
-                torch._dynamo.mark_dynamic(post["hidden_states"], 0)
+                torch._dynamo.maybe_mark_dynamic(post["hidden_states"], 0)
                 if post["permuted_weights"] is not None:
-                    torch._dynamo.mark_dynamic(post["permuted_weights"], 0)
+                    torch._dynamo.maybe_mark_dynamic(post["permuted_weights"], 0)
             experts_out = self.experts(
                 post["hidden_states"],
                 post["tokens_per_expert"],

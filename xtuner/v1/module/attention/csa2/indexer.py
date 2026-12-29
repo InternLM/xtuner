@@ -144,6 +144,7 @@ class CSA2Indexer(nn.Module):
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.requires_grad_(False)
 
+    @torch.compiler.disable
     @torch.no_grad()
     def forward(
         self,
