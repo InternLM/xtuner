@@ -70,7 +70,7 @@ done
 
 ## 上游实现
 
-- XTuner main 的后端、FP32 预处理和几何约束见 [NoPE DSA](https://github.com/InternLM/xtuner/blob/79b9615c53e1b23e11d4dc37fd7eb66bbcefb3df/xtuner/v1/model/moe/glm53/nope_dsa_mla.py) 和 [KPool adapter](https://github.com/InternLM/xtuner/blob/79b9615c53e1b23e11d4dc37fd7eb66bbcefb3df/xtuner/v1/ops/sparse_mla/lmdeploy_kpool.py)。
+- XTuner main 的后端、FP32 预处理和几何约束见 [NoPE DSA](https://github.com/InternLM/xtuner/blob/main/xtuner/v1/model/glm53/nope_dsa_mla.py)（`xtuner/v1/model/glm53/nope_dsa_mla.py`）和 [KPool adapter](https://github.com/InternLM/xtuner/blob/main/xtuner/v1/model/glm53/ops/lmdeploy_kpool.py)（`xtuner/v1/model/glm53/ops/lmdeploy_kpool.py`）。
 - preview 的运行时探测与 BF16 压缩见 [preview KPool](https://github.com/InternLM/xtuner/blob/a58613e0d3c99dd1df9374dc7fc08555cb076fa7/xtuner/v1/ops/sparse_mla/kpool.py) 和 [XTuner #2269](https://github.com/InternLM/xtuner/pull/2269)。
 - rollout 缓存精度、短 prefill 分派和 MoE-only 量化条件见 [LMDeploy #5115](https://github.com/InternLM/lmdeploy/pull/5115)、[LMDeploy #5110](https://github.com/InternLM/lmdeploy/pull/5110) 和 [GLM-5.3 builder](https://github.com/InternLM/lmdeploy/blob/6856d3b3dac037c53ca51bd8f23538f156053a3d/lmdeploy/pytorch/configurations/glm5_next.py)。
 - mHC post 的 FP32 累加见 [XTuner #2260](https://github.com/InternLM/xtuner/pull/2260)。

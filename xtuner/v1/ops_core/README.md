@@ -6,8 +6,8 @@ Rank 1 算子底座：`ops_core(1) < ops(2) < module_core(3) < module(4) < model
 
 ## 1. 边界与导入卫生（`R1`/`R2`/`R4`/`R11`/`R12`/`OPS-R1–R5`）
 
-- 本包（含函数体内，`TYPE_CHECKING` 除外）零 `xtuner.v1.model*`、零 `module*`/`ops` 上行导入（`R1`），零
-  `transformers`/`safetensors` 导入（`R11`）；`TorchOracle` 留在 `ops/<family>/`，不放底座。
+- 本包（含函数体与 `TYPE_CHECKING` 均零导入）：禁 `xtuner.v1.model*`/`module*`/`ops` 上行导入（`R1`）及
+  `transformers`/`safetensors`（`R11`）；`TorchOracle` 留在 `ops/<family>/`，不放底座。
 - 全部 `__init__.py` 静态导出、零模块级 `__getattr__`（`R12`）；公共文件模块顶层零裸可选加速器导入（`triton`/
   `flash_attn`/`fla`/`deep_ep`/`liger_kernel`/`transformer_engine`/`torch_npu` 等，含 `try/except`，`R4/OPS-R2`）。
 - 私有 JIT 叶子（`_*.py`、`*_kernels/`、`triton_kernels/`）只允许函数体内懒导入，公共模块顶层不可传递可达。

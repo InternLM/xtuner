@@ -131,6 +131,7 @@ class CheckpointIO(_AsyncSaveMixin, _SaveBucketMixin, CheckpointService):
     ) -> None:
         self.model = model
         self.hf_weight_adapter = hf_weight_adapter
+        # 预留流式 get_tensor 伴生 scale 解量化协议以扩展 MXFP8/NVFP4；当前仅内置默认 FP8-128 解量化器
         self.weight_dequantizer: WeightDequantizer = weight_dequantizer or FP8Block128Dequantizer()
         self.hf_key_mapping: dict[str, str] | None = dict(hf_key_mapping) if hf_key_mapping is not None else None
         self.extension = extension

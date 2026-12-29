@@ -6,7 +6,7 @@ Rank 3 纯血层与分布式原语，只依赖 `ops_core(1)`/`ops(2)`，上游�
 
 ## 1. Rank 3 边界铁律（`R1`/`R4`/`R9`/`R11`/`R12`/`R13`）
 
-- 含函数体（`TYPE_CHECKING` 除外）零 `model*`/Rank 4 `module` 上行导入、零 `transformers`/`safetensors`（`R1`/`R11`）、
+- 本包（含函数体与 `TYPE_CHECKING` 均零导入）：禁 `model*`/Rank 4 `module` 上行、`transformers`/`safetensors`（`R1`/`R11`）、
   零模型族 import 或模型名分支（`R9`）、零模型私有目录（`R13`）。
 - 全部 `__init__.py` 静态导出、零模块级 `__getattr__`（`R12`）；公共文件顶层零裸可选加速器依赖（`R4`，`deep_ep`/
   `triton` 仅函数体懒导入）；旧 `module/**` 仅外部垫片（`R15`）。
@@ -19,7 +19,7 @@ Rank 3 纯血层与分布式原语，只依赖 `ops_core(1)`/`ops(2)`，上游�
 - 层返回 `LayerForwardOutput`（`NamedTuple`：`hidden_states`/`router_results`/`layer_extra` 等，原生 PyTree 非
   dataclass）；`DecoderLayerContract` 暴露 `supports_fullgraph_compile` 与 `activation_checkpoint_override`。
 - `AttentionOutput`（`NamedTuple`）：`projected_output`、`raw_output=None`、`softmax_lse=None`、
-  `attn_logits=None`、`layer_extra=None`；`_run_attn` 兼容旧 `AttnOutputs` dict。
+  `attn_logits=None`、`layer_extra=None`（唯一注意力返回契约）。
 - `StandardDecoderLayerConfig` 组合 `attention`/`norm_cfg`/`mlp_cfg`/`moe_ffn_cfg`/`residual_cfg` 并 `.build(...)`；
   `DenseMLPConfig`/`RMSNormConfig`/`MoEFFNConfig` 支持可选 `hidden_size`；`ResidualConnector`/`PlainResidual` 自拥
   参数、`init_weights()`、`fp32_param_names`、`norm_eps`（禁 `attach_params`）；`PreMLPStep` 纯 `__slots__` 非

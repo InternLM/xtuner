@@ -76,7 +76,7 @@ Rank `i` may only import Rank `j <= i`. Read
   `tests/{ops_core,module_core,model_core,model_hf}/**`.
   Also frozen: `xtuner/v1/model/__init__.py` (`__all__` / `model_mapping`),
   `xtuner/v1/ops/__init__.py` (static exports, zero `__getattr__`), and the
-  synthetic rollout `tests/model/test_synthetic_model_smoke.py`.
+  synthetic rollout tests `tests/model/test_synthetic_{text,vlm}_models.py`.
 - **Mandatory write scope:**
   - `xtuner/v1/model/<family>/**` — self-contained family package.
   - `tests/model/<family>/test_conformance.py` — Tier 2 strict mounted-disk F3
@@ -184,11 +184,16 @@ Put test code under `tests/model/<family>/`. Option A two-tier structure:
    - Zero `pytest.skip`, `pytest.xfail`, `pytest.mark.skip*`, or `SkipTest`;
      unsupported capabilities use explicit `supports_*=False` assertions.
    - MoE families must enable `supports_ep` (no `supports_ep=False`); any
-     `waivers` entry must be approved in `.dev_scripts/check_model_boundaries.py`
+     `waivers` entry must be approved in `.dev_scripts/_model_boundary_constants.py`
      `APPROVED_D_WAIVERS` (never waive `M1`/`DCP`/`FSDP2_HYGIENE` or both
      `M2`+`M3`).
+   - `M1` and `DCP` are mandatory core gates; write-zone escape-hatch kwargs
+     (`m2_check_fn`, `m3_check_fn`, `dcp_check_fn`, `supports_hf_roundtrip`,
+     `supports_dcp_roundtrip`) are removed and forbidden on `ModelConformanceSpec`.
    - Disk checkpoint verification (`config.json` + all safetensors shards),
-     independent two-sided load, M1 save/load/source-checkpoint parity (`m1_source_conversion_exempt_keys` only),
+     independent two-sided load, M1 save/load/source-checkpoint parity (any
+     `m1_source_conversion_exempt_keys` entry must be pre-approved in
+     `APPROVED_M1_EXEMPT_KEYS` in `.dev_scripts/_model_boundary_constants.py`),
      M2 native unpatched HF twin parity (VLM twins in FP32; `patch_hf_mode` removed), and
      M3 hardened 2-rank FSDP2 (`world_size>=2`, `FSDPModule`/DTensor, `train()`, `XTUNER_HF_IMPL=false`,
      finite non-zero probe grads on both sides; unsharded/eval fails fast).
@@ -256,7 +261,7 @@ ruff check xtuner/v1/model/<family> xtuner/v1/model_registry.py tests/model/<fam
 ruff format --check xtuner/v1/model/<family> xtuner/v1/model_registry.py tests/model/<family>
 .dev_scripts/mypy_entrypoint.sh
 python .dev_scripts/test_pydantic.py
-pytest tests/model/<family>/ tests/model/test_model_architecture_boundaries.py --durations=0
+pytest tests/model/<family>/ tests/model/test_boundaries_*.py --durations=0
 # For new-model PRs, verify no read-only core zone was touched:
 python .dev_scripts/check_model_boundaries.py --check-new-model-diff <base_ref>
 ```

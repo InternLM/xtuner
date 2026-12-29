@@ -62,6 +62,7 @@ RL 训练与 OPD 硬不变量：
 默认按 token 归约。`loss_reduction="sample"` 以 rollout IS 前每条 Trial 的监督 token 总数归一化。同一 Trial 的分段允许跨 pack 和 rank，必须落在同一 optimizer step。修改时运行 [CPU 权重和梯度对照](tests/loss/test_grpo_sample_mean.py)。
 
 ## 模型架构与分布式训练防踩坑
+- 架构术语与设计决策：[CONTEXT.md](CONTEXT.md)、[docs/adr/](docs/adr/)
 - [ops_core](xtuner/v1/ops_core/README.md)/[ops](xtuner/v1/ops/README.md)
 - [module_core](xtuner/v1/module_core/README.md)/[module](xtuner/v1/module/README.md)
 - [model_core](xtuner/v1/model_core/README.md)/[model_hf](xtuner/v1/model_hf/README.md)
