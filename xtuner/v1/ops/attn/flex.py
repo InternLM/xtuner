@@ -45,6 +45,7 @@ class FlexAttnOp(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
         _ = (cu_seqlens_k, max_seqlen_q, max_seqlen_k, deterministic)
         self.require_available(q.device.type)
@@ -60,6 +61,7 @@ class FlexAttnOp(AttnOp):
             dropout_p=dropout_p,
             s_aux=s_aux,
             causal=causal,
+            cu_seqlens_q_cpu=cu_seqlens_q_cpu,
         )
         return {
             "raw_output": out["raw_output"],

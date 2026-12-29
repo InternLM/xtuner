@@ -4,6 +4,8 @@
   - test_resolve_sparse_mla_and_indexer_backends  静态 match 解析器返回对应后端单例、预热设备且 oracle 自决回 Torch
   - test_resolve_sparse_mla_oracle_switch_and_fake_aliases_removed  XTUNER_HF_IMPL=true 返回 Torch oracle 且伪造别名已删除
   - test_sparse_mla_gate6_missing_optional_deps  屏蔽可选依赖时 flash_mla/cudnn/cutlass/deep_gemm 后端 is_available=False 且 require 报错清晰
+  - test_sparse_mla_static_device_sink_auto_and_live_oracle  四个 CUDA 后端静态拦截 CPU/attn_sink、auto 按能力选核且 respect_hf_oracle=False 保留生产核
+  - test_tilelang_uses_in_process_optional_dep_without_subprocess  tilelang 探测走进程内 OptionalDep 而非 subprocess.run
   - test_non_torch_backends_reject_sink_argument  不支持 sink 的 TileLang/cuDNN DSA/FlashMLA 后端显式抛 ValueError
   - test_torch_sparse_mla_with_sink_matches_fp64  TorchSparseMLAOp 支持 attn_sink 且前反向与 FP64 精确公式一致
   - test_torch_sparse_mla_all_invalid_rows_nan_free  全 -1 padding 查询在无 sink/有限 sink/-inf sink 下零输出且梯度无 NaN
@@ -429,6 +431,71 @@ class TestSparseMLAConventions:
                 else:
                     assert not op.is_available("cuda")
             dep_obj.reset_cache()
+
+    def test_sparse_mla_static_device_sink_auto_and_live_oracle(self) -> None:
+        # 验证 4 个 CUDA SparseMLA 后端静态校验 device=="cuda" 与 attn_sink，resolve_sparse_mla_op 支持 auto/with_sink/respect_hf_oracle
+        # 示例:
+        #   resolve_sparse_mla_op("tilelang", device="cpu") -> RuntimeError (非 CUDA 构建期拦截)
+        #   resolve_sparse_mla_op("tilelang", device="cuda", with_sink=True) -> RuntimeError (不支持 sink)
+        #   resolve_sparse_mla_op("auto", device="cpu", with_sink=True) -> TORCH_SPARSE_MLA
+        for name, op in (
+            ("tilelang", TILELANG_SPARSE_MLA),
+            ("cudnn_dsa", CUDNN_DSA_SPARSE_MLA),
+            ("flash_mla", FLASH_MLA_SPARSE_MLA),
+            ("flash_mla_cudnn", FLASH_MLA_CUDNN_SPARSE_MLA),
+        ):
+            with pytest.raises(RuntimeError, match="cuda"):
+                op.require_available("cpu")
+            with pytest.raises(RuntimeError, match="cuda"):
+                resolve_sparse_mla_op(cast(Any, name), device="cpu", respect_hf_oracle=False)
+
+        for name, op in (
+            ("tilelang", TILELANG_SPARSE_MLA),
+            ("cudnn_dsa", CUDNN_DSA_SPARSE_MLA),
+            ("flash_mla", FLASH_MLA_SPARSE_MLA),
+        ):
+            assert op.is_available("cuda", attn_sink=True) is False
+            with pytest.raises(RuntimeError, match="attn_sink"):
+                op.require_available("cuda", attn_sink=True)
+            with pytest.raises(RuntimeError, match="attn_sink"):
+                resolve_sparse_mla_op(cast(Any, name), device="cuda", with_sink=True, respect_hf_oracle=False)
+
+        assert resolve_sparse_mla_op("auto", device="cpu", with_sink=False) is TORCH_SPARSE_MLA
+        assert resolve_sparse_mla_op("auto", device="cpu", with_sink=True) is TORCH_SPARSE_MLA
+        assert TORCH_SPARSE_MLA.is_available("cpu", attn_sink=True) is True
+
+        # respect_hf_oracle=False 时即使 XTUNER_HF_IMPL=true 也保留显式生产后端对象
+        with patch.dict("os.environ", {"XTUNER_HF_IMPL": "true"}):
+            with patch.object(FLASH_MLA_CUDNN_SPARSE_MLA, "require_available") as req:
+                resolved = resolve_sparse_mla_op(
+                    "flash_mla_cudnn", device="cuda", with_sink=True, respect_hf_oracle=False
+                )
+            assert resolved is FLASH_MLA_CUDNN_SPARSE_MLA
+            req.assert_called_once_with("cuda", attn_sink=True)
+
+        # auto + with_sink=True 仅在 flash_mla_cudnn 支持 sink 时选它，否则回退 TORCH_SPARSE_MLA
+        with patch.dict("os.environ", {"XTUNER_HF_IMPL": "false"}):
+            with patch.object(FLASH_MLA_CUDNN_SPARSE_MLA, "is_available", return_value=False):
+                assert resolve_sparse_mla_op("auto", device="cuda", with_sink=True) is TORCH_SPARSE_MLA
+            with patch.object(FLASH_MLA_CUDNN_SPARSE_MLA, "is_available", return_value=True):
+                assert resolve_sparse_mla_op("auto", device="cuda", with_sink=True) is FLASH_MLA_CUDNN_SPARSE_MLA
+
+    def test_tilelang_uses_in_process_optional_dep_without_subprocess(self) -> None:
+        # 验证 tilelang.py 已移除 subprocess.run，通过进程内 TILELANG_DEP 缓存校验可用性
+        import inspect
+
+        tilelang_mod = importlib.import_module("xtuner.v1.ops.sparse_mla.tilelang")
+        src = inspect.getsource(tilelang_mod)
+        assert "subprocess" not in src
+        dep = tilelang_mod.TILELANG_DEP
+        dep.reset_cache()
+        try:
+            with patch.dict("sys.modules", {"tilelang": None}):
+                assert TILELANG_SPARSE_MLA.is_available("cuda") is False
+                with pytest.raises(RuntimeError, match="Install via:"):
+                    tilelang_mod.ensure_tilelang_runtime_available()
+        finally:
+            dep.reset_cache()
 
     def test_non_torch_backends_reject_sink_argument(self) -> None:
         # 验证不支持 sink 的 TileLang/cuDNN DSA/FlashMLA 后端显式抛 ValueError 而非静默忽略

@@ -4,11 +4,12 @@ import importlib
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal
+from collections.abc import Callable
+from typing import Any, ClassVar, Literal, TypeVar
 
 import torch
+from pydantic import BaseModel as PydanticBaseModel
+from pydantic import ConfigDict
 
 
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
@@ -144,21 +145,100 @@ ActFnName = Literal[
 RMSNormBackendName = Literal["auto", "torch", "zero_centered", "triton", "npu"]
 Conv1dBackendName = Literal["auto", "torch", "fla_triton", "dao_cuda"]
 MoEPermuteBackendName = Literal["auto", "torch", "cuda_grouped_gemm", "npu"]
-GroupGemmBackendName = Literal["auto", "torch", "triton", "cutlass", "npu"]
+GroupGemmBackendName = Literal["auto", "torch", "triton", "cutlass", "adaptive_gemm", "deep_gemm", "npu"]
+SparseMLABackendName = Literal["auto", "torch", "flash_mla", "flash_mla_cudnn", "cudnn_dsa", "tilelang"]
+SparseIndexerBackendName = Literal[
+    "auto", "torch", "tilelang", "triton", "deep_gemm_fp8", "cute_dsl", "tilelang_deepselect"
+]
+TopKSelectorBackendName = Literal["auto", "torch", "deep_select", "cute_dsl", "tilelang", "fast_topk"]
+MHCBackendName = Literal["auto", "torch", "triton_post", "tile_kernels"]
+
+_T = TypeVar("_T")
+
+_OP_BACKEND_SCALAR_FIELDS = frozenset(
+    {
+        "attn",
+        "rms_norm",
+        "causal_conv1d",
+        "moe_permute",
+        "group_gemm",
+        "sparse_mla",
+        "sparse_indexer",
+        "topk_selector",
+        "mhc",
+    }
+)
 
 
-@dataclass(frozen=True)
-class OpBackendConfig:
-    """Declarative per-model / per-layer_type op backend selector (YAML/CLI friendly)."""
+class OpBackendConfig(PydanticBaseModel):
+    """Tri-state (`None` = unspecified) Pydantic per-model / per-layer_type op backend selector."""
 
-    attn: AttnBackendName = "auto"
-    attn_by_layer_type: Mapping[str, AttnBackendName] = field(default_factory=dict)
-    rms_norm: RMSNormBackendName = "auto"
-    causal_conv1d: Conv1dBackendName = "auto"
-    moe_permute: MoEPermuteBackendName = "auto"
-    group_gemm: GroupGemmBackendName = "auto"
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    def attn_for(self, layer_type: str | None) -> AttnBackendName:
-        if layer_type is None:
-            return self.attn
-        return self.attn_by_layer_type.get(layer_type, self.attn)
+    attn: AttnBackendName | None = None
+    attn_by_layer_type: dict[str, AttnBackendName] | None = None
+    rms_norm: RMSNormBackendName | None = None
+    causal_conv1d: Conv1dBackendName | None = None
+    moe_permute: MoEPermuteBackendName | None = None
+    group_gemm: GroupGemmBackendName | None = None
+    sparse_mla: SparseMLABackendName | None = None
+    sparse_indexer: SparseIndexerBackendName | None = None
+    topk_selector: TopKSelectorBackendName | None = None
+    mhc: MHCBackendName | None = None
+
+    def attn_for(self, layer_type: str | None) -> AttnBackendName | None:
+        if layer_type is not None and self.attn_by_layer_type and layer_type in self.attn_by_layer_type:
+            return self.attn_by_layer_type[layer_type]
+        return self.attn
+
+
+def merge_op_choice(
+    *,
+    op_override: _T | None = None,
+    by_layer_type_choice: str | None = None,
+    op_cfg_choice: str | None = None,
+    module_local_choice: str | None = None,
+    fallback: str = "auto",
+) -> _T | str:
+    """Four-tier static precedence: (1) op_override > (2) layer_type > (3) op_cfg > (4) module_local > fallback."""
+    if op_override is not None:
+        return op_override
+    if by_layer_type_choice is not None:
+        return by_layer_type_choice
+    if op_cfg_choice is not None:
+        return op_cfg_choice
+    if module_local_choice is not None:
+        return module_local_choice
+    return fallback
+
+
+def resolve_backend_choice(
+    op_cfg: OpBackendConfig | None,
+    field: str,
+    *,
+    op_override: Any = None,
+    layer_type: str | None = None,
+    module_local_choice: str | None = None,
+    fallback: str = "auto",
+) -> Any:
+    """Resolve four-tier backend choice for an `OpBackendConfig` field (`'attn'` honors `attn_by_layer_type`)."""
+    if field not in _OP_BACKEND_SCALAR_FIELDS:
+        raise ValueError(
+            f"Unknown OpBackendConfig backend field {field!r}; expected one of {sorted(_OP_BACKEND_SCALAR_FIELDS)}"
+        )
+    by_layer_type_choice: str | None = None
+    op_cfg_choice: str | None = None
+    if op_cfg is not None:
+        if field == "attn":
+            if layer_type is not None and op_cfg.attn_by_layer_type and layer_type in op_cfg.attn_by_layer_type:
+                by_layer_type_choice = op_cfg.attn_by_layer_type[layer_type]
+            op_cfg_choice = op_cfg.attn
+        else:
+            op_cfg_choice = getattr(op_cfg, field)
+    return merge_op_choice(
+        op_override=op_override,
+        by_layer_type_choice=by_layer_type_choice,
+        op_cfg_choice=op_cfg_choice,
+        module_local_choice=module_local_choice,
+        fallback=fallback,
+    )

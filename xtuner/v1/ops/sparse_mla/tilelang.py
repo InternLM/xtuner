@@ -1,8 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-import functools
-import subprocess
-import sys
 from typing import Literal
 
 import torch
@@ -10,8 +7,21 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
+from xtuner.v1.ops_core.base import OptionalDep
 
 from .protocol import SparseMLAOutputs
+
+
+def _validate_tilelang(mod: object) -> None:
+    if not (hasattr(mod, "jit") and hasattr(mod, "language")):
+        raise RuntimeError("tilelang module is missing required jit/language entrypoints")
+
+
+TILELANG_DEP = OptionalDep(
+    "tilelang",
+    install_hint="pip install tilelang",
+    validator=_validate_tilelang,
+)
 
 
 def tilelang_sparse_mla(
@@ -412,21 +422,11 @@ def _(
     return torch.empty((q.shape[0], 1, topk), device=q.device, dtype=torch.int32)
 
 
-@functools.cache
 def _tilelang_runtime_import_error() -> str | None:
-    result = subprocess.run(
-        [sys.executable, "-c", "import tilelang"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if result.returncode == 0:
+    if TILELANG_DEP.is_available():
         return None
-    return result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown import failure"
+    return str(TILELANG_DEP._error) if TILELANG_DEP._error is not None else "unknown import failure"
 
 
 def ensure_tilelang_runtime_available() -> None:
-    detail = _tilelang_runtime_import_error()
-    if detail is not None:
-        raise RuntimeError(f"TileLang SparseMLA runtime is unavailable: {detail}")
+    TILELANG_DEP.require()

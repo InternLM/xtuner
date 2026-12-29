@@ -20,12 +20,14 @@ Rank 1 算子底座：`ops_core(1) < ops(2) < module_core(3) < module(4) < model
   `_error`；未预热时在 `torch.compile(fullgraph=True)` 内冷触发抛 `RuntimeError`（先在编译外 `resolve_*_op` 或
   `require_available` 预热）；预热后 Dynamo 无 graph break。`require()` 缺包抛带 `install_hint` 的 `RuntimeError`；
   `reset_cache()` 仅供测试。
-- `OpBackend`（`@runtime_checkable Protocol`）：`name`、`supports_fullgraph_compile`、
-  `is_non_differentiable_selection`、`is_available(device="cuda")`、`require_available(device="cuda")`、
-  `oracle_op() -> Self`（`XTUNER_HF_IMPL` 下返回 HF 真源实现）。
-- `OpBackendConfig`（冻结 dataclass）：`attn`/`attn_by_layer_type`（`attn_for(layer_type)`）/`rms_norm`/
-  `causal_conv1d`/`moe_permute`/`group_gemm` 选择子与 `*BackendName`。`resolve_device_type` 把 `"auto"`/`None` 交给
-  `get_device()`；`use_hf_oracle()` 实时读取 `XTUNER_HF_IMPL`（大小写不敏感接受 `true`/`1`/`yes`/`on`）。
+- `OpBackend`（`ABC`）：`name`、`supports_fullgraph_compile`、`is_non_differentiable_selection`、
+  `is_available(device="cuda")`、`require_available(device="cuda")`、`warmup()`、`oracle_op()`
+  （`XTUNER_HF_IMPL` 下返回 HF 真源实现）。
+- `OpBackendConfig`（Pydantic `BaseModel`，`extra="forbid", frozen=True`）：10 个选择字段默认 `None`
+  （`attn`/`attn_by_layer_type` 及 `attn_for`/`rms_norm`/`causal_conv1d`/`moe_permute`/`group_gemm`/
+  `sparse_mla`/`sparse_indexer`/`topk_selector`/`mhc`），配四级合并 `merge_op_choice`/`resolve_backend_choice`
+  与 `*BackendName`。`resolve_device_type` 映射 `"auto"`/`None` 至 `get_device()`；`use_hf_oracle()` 实时读
+  `XTUNER_HF_IMPL`（`true`/`1`/`yes`/`on`）。
 
 ## 3. `comm/` 与懒分发 `tensor_parallel/`（D10）
 

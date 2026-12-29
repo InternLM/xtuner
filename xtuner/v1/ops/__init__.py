@@ -5,12 +5,18 @@ from xtuner.v1.ops_core.base import (
     AttnBackendName,
     Conv1dBackendName,
     GroupGemmBackendName,
+    MHCBackendName,
     MoEPermuteBackendName,
     OpBackend,
     OpBackendConfig,
     OptionalDep,
     RMSNormBackendName,
     RoPEStyleName,
+    SparseIndexerBackendName,
+    SparseMLABackendName,
+    TopKSelectorBackendName,
+    merge_op_choice,
+    resolve_backend_choice,
     resolve_device_type,
     use_hf_oracle,
 )
@@ -43,7 +49,14 @@ from .attn import (
 from .attn_imp import attn_impl_mapping, get_attn_impl_fn
 from .causal_conv1d import CausalConv1dOp, resolve_causal_conv1d_op
 from .flash_attn import flash_attn_varlen_func
-from .moe import GroupGemmOp, MoEPermuteOp, resolve_group_gemm_op, resolve_moe_permute_op
+from .moe import (
+    Float8GroupGemmOp,
+    GroupGemmOp,
+    MoEPermuteOp,
+    resolve_fp8_group_gemm_op,
+    resolve_group_gemm_op,
+    resolve_moe_permute_op,
+)
 from .quant import FP8Block128Dequantizer, FP8Block128DequantOp, WeightDequantizer, resolve_dequantizer
 from .rms_norm import RMSNormOp, resolve_rms_norm_op, rms_norm, zero_centered_rms_norm
 from .rotary_emb import RoPEOp, get_apply_rotary_emb, resolve_rope_op
@@ -99,6 +112,8 @@ __all__ = [
     "OptionalDep",
     "use_hf_oracle",
     "resolve_device_type",
+    "merge_op_choice",
+    "resolve_backend_choice",
     "AttnBackendName",
     "RoPEStyleName",
     "ActFnName",
@@ -106,12 +121,17 @@ __all__ = [
     "Conv1dBackendName",
     "MoEPermuteBackendName",
     "GroupGemmBackendName",
+    "SparseMLABackendName",
+    "SparseIndexerBackendName",
+    "TopKSelectorBackendName",
+    "MHCBackendName",
     "AttnOp",
     "RMSNormOp",
     "RoPEOp",
     "ActFnOp",
     "MoEPermuteOp",
     "GroupGemmOp",
+    "Float8GroupGemmOp",
     "CausalConv1dOp",
     "QueryScaleOp",
     "SSMaxQueryScaleOp",
@@ -121,6 +141,7 @@ __all__ = [
     "resolve_act_op",
     "resolve_moe_permute_op",
     "resolve_group_gemm_op",
+    "resolve_fp8_group_gemm_op",
     "resolve_causal_conv1d_op",
     "slice_sinks_for_sp",
     "get_gated_act_fn",

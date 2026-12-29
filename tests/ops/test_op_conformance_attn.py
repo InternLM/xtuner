@@ -6,6 +6,8 @@
   - test_torch_eager_s_aux_window_noncausal_and_asym  TorchEagerAttnOp 支持 sink、滑窗、双向视觉与 D_qk!=D_v 及张量 max_seqlen
   - test_hf_impl_switch_via_get_attn_impl_fn  get_attn_impl_fn 实时响应 XTUNER_HF_IMPL 切回 HF 逐位 eager
   - test_npu_attn_rejects_window_size_and_s_aux  NPUPromptFlashAttnOp 对滑窗与 sink 显式抛 NotImplementedError
+  - test_flash_v4_fails_fast_at_build_time  FlashAttnV4Op 构建期静态不可用且 resolve_attn_op("flash_v4") 立即抛 RuntimeError
+  - test_packing_block_causal_mask_scalar_lru_cache_and_cpu_offsets  Flex BlockMask 按纯 Python 标量元组有界缓存并支持 cu_seqlens_q_cpu
 - TestTorchEagerAttnConformance
   - 继承 OpConformanceSuite 全部 9 个 O1/O2/O3 与 Gate 1~7 测试（CPU 上验证 TorchEagerAttnOp 自身及 HF 逐位锚点）
 - TestFlashAttnV2Conformance / TestFlashAttnV3Conformance
@@ -34,12 +36,19 @@ from xtuner.v1.model.gpt_oss.ops import GPT_OSS_FLASH_SINK_ATTN
 from xtuner.v1.ops.attn import (
     FLASH_ATTN_V2,
     FLASH_ATTN_V3,
+    FLASH_ATTN_V4,
     FLEX_ATTN,
     TORCH_EAGER_ATTN,
     resolve_attn_op,
     slice_sinks_for_sp,
 )
-from xtuner.v1.ops.attn_imp import eager_attention, flash_attention, get_attn_impl_fn
+from xtuner.v1.ops.attn_imp import (
+    _create_packing_block_causal_mask_cached,
+    create_packing_block_causal_mask,
+    eager_attention,
+    flash_attention,
+    get_attn_impl_fn,
+)
 from xtuner.v1.ops_core.base import use_hf_oracle
 
 
@@ -283,6 +292,60 @@ class TestAttnSpecAndOracleBehavior:
                 max_seqlen_k=4,
                 s_aux=torch.zeros(2),
             )
+
+    def test_flash_v4_fails_fast_at_build_time(self) -> None:
+        # 验证 FlashAttnV4Op 未接入 CuTe 核前恒返回不可用，在 XTUNER_HF_IMPL=false/true 下均构建期抛 RuntimeError
+        # 改前: 装有 flash_attn.cute 时 is_available("cuda") 返回 True，或 XTUNER_HF_IMPL=true 时静默退回 Torch
+        # 改后: is_available 恒为 False，resolve_attn_op("flash_v4") 无论 oracle 开关均构建期抛 RuntimeError
+        assert FLASH_ATTN_V4.is_available("cuda") is False
+        assert FLASH_ATTN_V4.is_available("cpu") is False
+        with pytest.raises(RuntimeError, match="flash_v4"):
+            FLASH_ATTN_V4.require_available("cuda")
+        for env_val in ("false", "true"):
+            with patch.dict("os.environ", {"XTUNER_HF_IMPL": env_val}):
+                with pytest.raises(RuntimeError, match="flash_v4"):
+                    resolve_attn_op("flash_v4", device="cuda")
+
+    def test_packing_block_causal_mask_scalar_lru_cache_and_cpu_offsets(self) -> None:
+        # 验证 create_packing_block_causal_mask 以纯 Python 标量元组有界缓存、优先消费 cu_seqlens_q_cpu 且真实命中 cache_info().hits
+        # 示例:
+        #   seq_lens = [0, 2, 16]（哨兵值）, cu_seqlens_q_cpu = [0, 6, 16]
+        #   优先消费 cu_seqlens_q_cpu 后，返回与 (0, 6, 16) 同一缓存 BlockMask 且 cache_info().hits 递增
+        _create_packing_block_causal_mask_cached.cache_clear()
+        cu1 = torch.tensor([0, 6, 16], dtype=torch.int32)
+        cu2 = torch.tensor([0, 6, 16], dtype=torch.int32)
+        cu_sentinel = torch.tensor([0, 2, 16], dtype=torch.int32)
+        assert cu1 is not cu2
+        mask1 = create_packing_block_causal_mask(
+            cu1, window_size=(-1, -1), causal=True, cu_seqlens_q_cpu=cu1, device="cpu"
+        )
+        assert _create_packing_block_causal_mask_cached.cache_info().hits == 0
+        mask2 = create_packing_block_causal_mask(
+            cu2, window_size=(-1, -1), causal=True, cu_seqlens_q_cpu=cu2, device="cpu"
+        )
+        # 传入不同值的 seq_lens 与正确的 cu_seqlens_q_cpu，命中 (0, 6, 16) 缓存证明优先消费 cu_seqlens_q_cpu
+        mask_from_cpu_override = create_packing_block_causal_mask(
+            cu_sentinel, window_size=(-1, -1), causal=True, cu_seqlens_q_cpu=cu2, device="cpu"
+        )
+        mask_tuple = create_packing_block_causal_mask((0, 6, 16), window_size=(-1, -1), causal=True, device="cpu")
+        assert mask1 is mask2 and mask1 is mask_from_cpu_override and mask1 is mask_tuple
+        assert _create_packing_block_causal_mask_cached.cache_info().hits == 3
+        mask_diff = create_packing_block_causal_mask((0, 8, 16), window_size=(-1, -1), causal=True, device="cpu")
+        assert mask_diff is not mask1
+
+        # 验证 AttnOp 接受可选 cu_seqlens_q_cpu 关键字参数
+        q = torch.randn(1, 2, 16, 16)
+        out = TORCH_EAGER_ATTN(
+            q,
+            q,
+            q,
+            cu_seqlens_q=cu1,
+            cu_seqlens_k=cu1,
+            max_seqlen_q=10,
+            max_seqlen_k=10,
+            cu_seqlens_q_cpu=cu1,
+        )
+        assert out["raw_output"].shape == (1, 16, 2, 16)
 
 
 def _resolve_fa2_env():
@@ -576,6 +639,7 @@ class TestAttentionGpuBackends:
         k = torch.randn(1, 2, 16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn(1, 2, 16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         cu = torch.tensor([0, 6, 16], device="cuda", dtype=torch.int32)
+        cu_cpu = torch.tensor([0, 6, 16], dtype=torch.int32)
         out = FLEX_ATTN(
             q,
             k,
@@ -586,6 +650,7 @@ class TestAttentionGpuBackends:
             max_seqlen_k=10,
             softmax_scale=0.25,
             causal=True,
+            cu_seqlens_q_cpu=cu_cpu,
         )
         ref = TORCH_EAGER_ATTN(
             q,

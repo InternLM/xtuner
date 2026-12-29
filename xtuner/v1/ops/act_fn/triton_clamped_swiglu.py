@@ -69,15 +69,13 @@ class TritonClampedSwiGLUFP32Op(ActFnOp):
         split_dim: int = -1,
         router_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # 保留非 2D / 无 router_weights / 非支持 dtype 的功能分流与实时 HF oracle 开关；设备校验在构建期静态完成
         if (
             use_hf_oracle()
             or router_weights is None
             or fused_x.ndim != 2
             or split_dim not in (-1, 1)
-            or fused_x.device.type != "cuda"
-            or router_weights.device.type != "cuda"
             or fused_x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-            or not self.is_available("cuda")
         ):
             return self._oracle(fused_x, split_dim=split_dim, router_weights=router_weights)
         impl = _routed_clamped_swiglu_impl

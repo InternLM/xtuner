@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Literal, NamedTuple, Protocol
+from typing import ClassVar, Literal, NamedTuple, Protocol
 
 import torch
 
@@ -73,10 +73,21 @@ class DSATopKIndicesProtocol(Protocol):
 class SparseMLAOp(OpBackend, ABC):
     """L1 SparseMLA backend contract (``OpBackend`` + callable sparse attention)."""
 
+    supports_attn_sink: ClassVar[bool] = False
+
     @abstractmethod
     def oracle_op(self) -> SparseMLAOp: ...
 
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if attn_sink and not self.supports_attn_sink:
+            return False
+        return super().is_available(device)
+
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        if attn_sink and not self.supports_attn_sink:
+            raise RuntimeError(
+                f"{type(self).__name__} ({self.name!r}) does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
+            )
         super().require_available(device)
 
     @abstractmethod

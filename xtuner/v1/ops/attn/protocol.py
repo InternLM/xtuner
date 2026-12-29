@@ -51,4 +51,5 @@ class AttnOp(OpBackend, ABC):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs: ...

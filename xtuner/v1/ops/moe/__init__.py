@@ -12,6 +12,16 @@ from xtuner.v1.ops_core.base import (
     use_hf_oracle,
 )
 
+from .fp8_group_gemm import (
+    ADAPTIVE_GEMM_DEP,
+    ADAPTIVE_GEMM_FP8_GROUP_GEMM,
+    DEEP_GEMM_FP8_GROUP_GEMM,
+    TORCH_FP8_GROUP_GEMM,
+    AdaptiveGemmFloat8GroupGemmOp,
+    DeepGemmFloat8GroupGemmOp,
+    TorchFloat8BlockGroupGemmOp,
+    resolve_fp8_group_gemm_op,
+)
 from .group_gemm import (
     CUTLASS_GROUP_GEMM,
     NPU_GROUP_GEMM,
@@ -32,6 +42,7 @@ from .permute import (
 )
 from .protocol import (
     GROUPED_GEMM_BACKEND_DEP,
+    Float8GroupGemmOp,
     GroupGemmOp,
     GroupGemmProtocol,
     MoEPermuteHandle,
@@ -87,7 +98,7 @@ def resolve_group_gemm_op(
     if not isinstance(backend, str):
         backend.require_available(dev)
         return backend.oracle_op() if hf_oracle else backend
-    if hf_oracle:
+    if hf_oracle and backend not in ("adaptive_gemm", "deep_gemm"):
         return TORCH_GROUP_GEMM
     match backend:
         case "torch":
@@ -101,6 +112,12 @@ def resolve_group_gemm_op(
         case "npu":
             NPU_GROUP_GEMM.require_available(dev)
             return NPU_GROUP_GEMM
+        case "adaptive_gemm" | "deep_gemm":
+            raise RuntimeError(
+                f"BF16 GroupedLinear does not support FP8/Stage-3 backend {backend!r}; "
+                "use resolve_fp8_group_gemm_op for TileWiseFloat8GroupedLinear or choose "
+                "'auto', 'torch', 'triton', 'cutlass', or 'npu'."
+            )
         case "auto":
             # XTUNER_USE_CUTLASS_GROUP_GEMM 仅在 auto 分支实时读取
             if dev == "cuda":
@@ -211,9 +228,11 @@ def get_token_unpermute() -> MoeUnpermuteProtocol:
 
 
 __all__ = [
+    "ADAPTIVE_GEMM_DEP",
     "MoEPermuteHandle",
     "MoEPermuteOp",
     "GroupGemmOp",
+    "Float8GroupGemmOp",
     "TorchMoEPermuteOp",
     "CudaGroupedGemmPermuteOp",
     "NPUMoEPermuteOp",
@@ -221,6 +240,9 @@ __all__ = [
     "TritonGroupGemmOp",
     "CutlassGroupGemmOp",
     "NPUGroupGemmOp",
+    "TorchFloat8BlockGroupGemmOp",
+    "AdaptiveGemmFloat8GroupGemmOp",
+    "DeepGemmFloat8GroupGemmOp",
     "TORCH_MOE_PERMUTE",
     "CUDA_GROUPED_GEMM_PERMUTE",
     "NPU_MOE_PERMUTE",
@@ -228,8 +250,12 @@ __all__ = [
     "TRITON_GROUP_GEMM",
     "CUTLASS_GROUP_GEMM",
     "NPU_GROUP_GEMM",
+    "TORCH_FP8_GROUP_GEMM",
+    "ADAPTIVE_GEMM_FP8_GROUP_GEMM",
+    "DEEP_GEMM_FP8_GROUP_GEMM",
     "resolve_moe_permute_op",
     "resolve_group_gemm_op",
+    "resolve_fp8_group_gemm_op",
     "permute",
     "unpermute",
     "group_gemm",

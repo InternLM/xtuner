@@ -95,6 +95,24 @@ class GroupGemmOp(OpBackend, ABC):
     ) -> torch.Tensor: ...
 
 
+class Float8GroupGemmOp(OpBackend, ABC):
+    """L1 FP8 `1xB` activation x `BxB` weight grouped GEMM backend contract."""
+
+    @abstractmethod
+    def oracle_op(self) -> Float8GroupGemmOp: ...
+
+    @abstractmethod
+    def __call__(
+        self,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        *,
+        block_size: int = 128,
+        w_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor: ...
+
+
 def cpu_group_gemm(
     x: torch.Tensor,
     weights: torch.Tensor,

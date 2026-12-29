@@ -46,7 +46,7 @@ def resolve_attn_op(
     if not isinstance(backend, str):
         backend.require_available(dev)
         return backend.oracle_op() if hf_oracle else backend
-    if hf_oracle:
+    if hf_oracle and backend != "flash_v4":
         return TORCH_EAGER_ATTN
     match backend:
         case "torch":

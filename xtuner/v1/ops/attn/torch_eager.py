@@ -38,8 +38,9 @@ class TorchEagerAttnOp(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
-        _ = (max_seqlen_q, max_seqlen_k, deterministic)
+        _ = (max_seqlen_q, max_seqlen_k, deterministic, cu_seqlens_q_cpu)
         bsz, num_q_heads, seq_q, _ = q.shape
         num_kv_heads = k.size(1)
         seq_k = k.size(2)

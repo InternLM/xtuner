@@ -49,7 +49,9 @@ class FlashAttnV2Op(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
+        _ = cu_seqlens_q_cpu
         self.require_available(q.device.type)
         assert q.size(0) == 1, "FlashAttnV2Op expects packed batch size 1 in [B, H, S, D]"
         d_qk, d_v = q.shape[-1], v.shape[-1]

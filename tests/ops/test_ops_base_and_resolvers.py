@@ -7,12 +7,15 @@
   - test_cold_fullgraph_raises_and_prewarm_traces  fullgraph=True 冷访问报清晰错误，预热后 0 graph break 编译通过
 - TestBaseAndConfig
   - test_use_hf_oracle_truthy_and_falsy_values  XTUNER_HF_IMPL 兼容 true/1/yes/on 且忽略大小写与空白
-  - test_resolve_device_type_and_op_config  resolve_device_type 规范化及 OpBackendConfig.attn_for 分层覆盖
+  - test_resolve_device_type_and_op_config  resolve_device_type 规范化及三态 Pydantic OpBackendConfig 序列化/冻结/禁额外字段
+  - test_merge_op_choice_and_resolve_backend_choice  四级优先级合并且设置 group_gemm 不误伤 attn 本地配置
   - test_op_backend_runtime_protocol  七族代表后端均满足 runtime-checkable OpBackend 协议
 - TestLegacyExportsAndResolvers
   - test_all_27_legacy_ops_exports_present  ops/__init__.py 27 个旧导出全部可访问
   - test_rotary_act_kda_gdn_legacy_exports  rotary 9 个、act_fn 13 个与统一卷积符号全部保留
   - test_explicit_backend_names_ignore_legacy_env_vars  显式后端名不受 XTUNER_USE_* 旧环境变量影响
+  - test_bf16_group_gemm_rejects_fp8_backends  BF16 resolve_group_gemm_op 对 adaptive_gemm/deep_gemm 构建期报错
+  - test_functional_dropout_without_import_time_lock  ops.others 纯函数式 dropout 与 OptionalDep("torch_npu") 隔离
   - test_hf_oracle_switch_preserves_self_owned_oracle  XTUNER_HF_IMPL=true 走自决 oracle_op 且不误伤 L2 私有语义与 zero_centered
   - test_legacy_callable_wrappers_on_cpu  legacy rms_norm/permute/unpermute/group_gemm 签名与代理 __name__ 契约
   - test_triton_kernel_warmup_prevents_cold_compile_error  冷全图编译报未预热错误，require_available/resolve 预热后可全图追踪
@@ -31,15 +34,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 import torch
+from pydantic import ValidationError
 
 import xtuner.v1.ops as ops
 from xtuner.v1.ops.act_fn import SWIGLU_ACT
@@ -47,12 +53,21 @@ from xtuner.v1.ops.attn import FLASH_ATTN_V2, FLASH_ATTN_V3, TORCH_EAGER_ATTN
 from xtuner.v1.ops.causal_conv1d import TORCH_CAUSAL_CONV1D
 from xtuner.v1.ops.moe import (
     CUTLASS_GROUP_GEMM,
+    TORCH_FP8_GROUP_GEMM,
     TORCH_GROUP_GEMM,
     TORCH_MOE_PERMUTE,
     TRITON_GROUP_GEMM,
 )
 from xtuner.v1.ops.rms_norm import TORCH_RMS_NORM, TRITON_RMS_NORM, ZERO_CENTERED_RMS_NORM
-from xtuner.v1.ops_core.base import OpBackend, OpBackendConfig, OptionalDep, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops_core.base import (
+    OpBackend,
+    OpBackendConfig,
+    OptionalDep,
+    merge_op_choice,
+    resolve_backend_choice,
+    resolve_device_type,
+    use_hf_oracle,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -141,24 +156,97 @@ class TestBaseAndConfig:
                 assert use_hf_oracle() is False
 
     def test_resolve_device_type_and_op_config(self) -> None:
-        # 验证设备字符串/对象规范化以及 attn_by_layer_type 按层类型覆盖默认后端
+        # 验证设备规范化、三态 None 默认 Pydantic OpBackendConfig（extra=forbid, frozen=True）与 JSON 往返
         assert resolve_device_type("cuda:1") == "cuda"
         assert resolve_device_type(torch.device("cpu")) == "cpu"
         assert resolve_device_type(None) in ("cpu", "cuda", "npu")
-        cfg = OpBackendConfig(attn="flash_v2", attn_by_layer_type={"sliding_attention": "torch"})
+
+        empty = OpBackendConfig()
+        assert empty.model_dump(exclude_none=True) == {}
+        assert empty.group_gemm is None and empty.attn is None and empty.attn_by_layer_type is None
+        assert empty.attn_for("sliding_attention") is None
+
+        cfg = OpBackendConfig(
+            attn="flash_v2",
+            attn_by_layer_type={"sliding_attention": "torch"},
+            sparse_mla="flash_mla_cudnn",
+            sparse_indexer="tilelang",
+            topk_selector="deep_select",
+            mhc="triton_post",
+        )
         assert cfg.attn_for("sliding_attention") == "torch"
         assert cfg.attn_for("full_attention") == "flash_v2"
         assert cfg.attn_for(None) == "flash_v2"
-        assert OpBackendConfig().group_gemm == "auto"
+        dumped = json.loads(json.dumps(cfg.model_dump(exclude_none=True)))
+        assert OpBackendConfig.model_validate(dumped) == cfg
+
+        with pytest.raises(ValidationError):
+            OpBackendConfig(unknown_backend="torch")  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            cfg.attn = "torch"  # type: ignore[misc]
+
+    def test_merge_op_choice_and_resolve_backend_choice(self) -> None:
+        # 验证四级优先级合并：op_override > attn_by_layer_type > op_cfg > module_local > fallback
+        # 示例:
+        #   op_cfg=OpBackendConfig(group_gemm="torch"), module_local="flex" -> field="attn" 保持 "flex"
+        #   op_cfg=OpBackendConfig(attn="flash_v2", attn_by_layer_type={"sliding_attention": "torch"})
+        #     -> sliding 返回 "torch", full 返回 "flash_v2", op_override 压倒全部
+        sentinel = object()
+        assert (
+            merge_op_choice(
+                op_override=sentinel,
+                by_layer_type_choice="torch",
+                op_cfg_choice="flash_v2",
+                module_local_choice="flex",
+            )
+            is sentinel
+        )
+        assert (
+            merge_op_choice(by_layer_type_choice="torch", op_cfg_choice="flash_v2", module_local_choice="flex")
+            == "torch"
+        )
+        assert merge_op_choice(op_cfg_choice="flash_v2", module_local_choice="flex") == "flash_v2"
+        assert merge_op_choice(module_local_choice="flex") == "flex"
+        assert merge_op_choice() == "auto"
+
+        gg_only = OpBackendConfig(group_gemm="torch")
+        assert (
+            resolve_backend_choice(gg_only, "attn", layer_type="full_attention", module_local_choice="flex") == "flex"
+        )
+        assert resolve_backend_choice(gg_only, "group_gemm", module_local_choice="triton") == "torch"
+
+        layered = OpBackendConfig(attn="flash_v2", attn_by_layer_type={"sliding_attention": "torch"})
+        assert (
+            resolve_backend_choice(layered, "attn", layer_type="sliding_attention", module_local_choice="flex")
+            == "torch"
+        )
+        assert (
+            resolve_backend_choice(layered, "attn", layer_type="full_attention", module_local_choice="flex")
+            == "flash_v2"
+        )
+        assert (
+            resolve_backend_choice(
+                layered,
+                "attn",
+                op_override=TORCH_EAGER_ATTN,
+                layer_type="sliding_attention",
+                module_local_choice="flex",
+            )
+            is TORCH_EAGER_ATTN
+        )
+        assert resolve_backend_choice(None, "mhc", fallback="torch") == "torch"
+        with pytest.raises(ValueError, match="Unknown OpBackendConfig"):
+            resolve_backend_choice(layered, "not_a_field")
 
     def test_op_backend_runtime_protocol(self) -> None:
-        # 验证各族 Oracle/薄壳实例均满足 @runtime_checkable OpBackend 结构协议
+        # 验证各族 Oracle/薄壳实例均满足 OpBackend ABC 契约
         for backend in (
             TORCH_EAGER_ATTN,
             TORCH_RMS_NORM,
             SWIGLU_ACT,
             TORCH_MOE_PERMUTE,
             TORCH_GROUP_GEMM,
+            TORCH_FP8_GROUP_GEMM,
             TORCH_CAUSAL_CONV1D,
         ):
             assert isinstance(backend, OpBackend)
@@ -260,6 +348,27 @@ class TestLegacyExportsAndResolvers:
             assert ops.resolve_group_gemm_op("torch", device="cpu") is TORCH_GROUP_GEMM
             assert ops.resolve_moe_permute_op("torch", device="cpu") is TORCH_MOE_PERMUTE
 
+    def test_bf16_group_gemm_rejects_fp8_backends(self) -> None:
+        # 验证 BF16 resolve_group_gemm_op 在 XTUNER_HF_IMPL=false/true 下均构建期拒绝 FP8/Stage-3 后端
+        for env_val in ("false", "true"):
+            with patch.dict(os.environ, {"XTUNER_HF_IMPL": env_val}):
+                for fp8_backend in ("adaptive_gemm", "deep_gemm"):
+                    with pytest.raises(RuntimeError, match="BF16 GroupedLinear"):
+                        ops.resolve_group_gemm_op(cast(Any, fp8_backend), device="cpu")
+
+    def test_functional_dropout_without_import_time_lock(self) -> None:
+        # 验证 ops.others 导出纯函数式 dropout、消除导入期 dropout_fn 锁死并用 OptionalDep 隔离 torch_npu
+        import xtuner.v1.ops.others as others_mod
+
+        assert not hasattr(others_mod, "dropout_fn")
+        assert isinstance(others_mod._NPU_EXT, OptionalDep) and others_mod._NPU_EXT.module_name == "torch_npu"
+        x = torch.randn(4, 8, requires_grad=True)
+        assert torch.equal(others_mod.dropout(x, p=0.5, training=False), x)
+        out = others_mod.dropout(x, p=0.5, training=True)
+        assert out.shape == x.shape and torch.isfinite(out).all()
+        out.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
     def test_hf_oracle_switch_preserves_self_owned_oracle(self) -> None:
         # 验证对象直传解析在 XTUNER_HF_IMPL=true 时调用私有 op 自决 oracle_op，且 zero_centered 不被改成标准 RMSNorm
         class _PrivateOracle:
@@ -298,9 +407,9 @@ class TestLegacyExportsAndResolvers:
 
         private = _PrivateOp()
         with patch.dict(os.environ, {"XTUNER_HF_IMPL": "false"}):
-            assert ops.resolve_attn_op(private, device="cpu") is private
+            assert ops.resolve_attn_op(cast(Any, private), device="cpu") is private
         with patch.dict(os.environ, {"XTUNER_HF_IMPL": "true"}):
-            assert ops.resolve_attn_op(private, device="cpu") is private.oracle_op()
+            assert ops.resolve_attn_op(cast(Any, private), device="cpu") is private.oracle_op()
             assert ops.resolve_rms_norm_op("zero_centered") is ZERO_CENTERED_RMS_NORM
             assert ops.resolve_rms_norm_op("torch") is TORCH_RMS_NORM
 

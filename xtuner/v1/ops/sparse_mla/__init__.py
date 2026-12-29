@@ -6,7 +6,7 @@ from typing import assert_never
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops_core.base import OptionalDep, resolve_device_type, use_hf_oracle
+from xtuner.v1.ops_core.base import OptionalDep, SparseMLABackendName, resolve_device_type, use_hf_oracle
 
 from .protocol import (
     DSAIndexerBackend,
@@ -18,11 +18,12 @@ from .protocol import (
     SparseMLAProtocol,
 )
 from .pytorch import torch_dsa_topk_indices, torch_sparse_mla
+from .tilelang import TILELANG_DEP
 
 
 _FLASH_MLA_EXT = OptionalDep("flash_mla", install_hint="Install flash_mla matching the CUDA toolkit")
 _CUDNN_DSA_EXT = OptionalDep("cudnn.deepseek_sparse_attention", install_hint="pip install nvidia-cudnn-frontend")
-_TILELANG_EXT = OptionalDep("tilelang", install_hint="pip install tilelang")
+_TILELANG_EXT = TILELANG_DEP
 _DEEP_SELECT_EXT = OptionalDep(
     "deep_select", install_hint="Install DeepSelect from https://github.com/deepseek-ai/DeepSelect"
 )
@@ -34,8 +35,13 @@ def _is_cuda_device(device: str) -> bool:
     return str(device).split(":", 1)[0] == "cuda" and torch.cuda.is_available()
 
 
+def _require_cuda_device(op_name: str, device: str) -> None:
+    if str(device).split(":", 1)[0] != "cuda":
+        raise RuntimeError(f"{op_name} requires cuda, got {device!r}")
+
+
 def _require_tilelang_runtime() -> None:
-    # 先用子进程探活隔离损坏的 C++ 扩展，再经 OptionalDep 预热宿主进程内模块
+    # 进程内 OptionalDep 缓存校验，零 subprocess.run 探测开销
     from .tilelang import ensure_tilelang_runtime_available as _ensure
 
     _ensure()
@@ -44,6 +50,7 @@ def _require_tilelang_runtime() -> None:
 
 class TorchSparseMLAOp(SparseMLAOp):
     name = "torch"
+    supports_attn_sink = True
 
     def oracle_op(self) -> "TorchSparseMLAOp":
         return self
@@ -63,13 +70,21 @@ class TorchSparseMLAOp(SparseMLAOp):
 
 class TileLangSparseMLAOp(SparseMLAOp):
     name = "tilelang"
+    supports_attn_sink = False
 
-    def is_available(self, device: str = "cuda") -> bool:
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if attn_sink:
+            return False
         from .tilelang import _tilelang_runtime_import_error
 
         return _is_cuda_device(device) and _TILELANG_EXT.is_available() and _tilelang_runtime_import_error() is None
 
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        if attn_sink:
+            raise RuntimeError(
+                "TileLangSparseMLAOp ('tilelang') does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
+            )
+        _require_cuda_device("TileLangSparseMLAOp", device)
         _require_tilelang_runtime()
 
     def oracle_op(self) -> TorchSparseMLAOp:
@@ -94,11 +109,19 @@ class TileLangSparseMLAOp(SparseMLAOp):
 
 class CuDNNDSASparseMLAOp(SparseMLAOp):
     name = "cudnn_dsa"
+    supports_attn_sink = False
 
-    def is_available(self, device: str = "cuda") -> bool:
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if attn_sink:
+            return False
         return _is_cuda_device(device) and _CUDNN_DSA_EXT.is_available() and _FLASH_MLA_EXT.is_available()
 
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        if attn_sink:
+            raise RuntimeError(
+                "CuDNNDSASparseMLAOp ('cudnn_dsa') does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
+            )
+        _require_cuda_device("CuDNNDSASparseMLAOp", device)
         from .cudnn_dsa import ensure_cudnn_dsa_runtime_available as _ensure
 
         _ensure()
@@ -127,11 +150,19 @@ class CuDNNDSASparseMLAOp(SparseMLAOp):
 
 class FlashMLASparseMLAOp(SparseMLAOp):
     name = "flash_mla"
+    supports_attn_sink = False
 
-    def is_available(self, device: str = "cuda") -> bool:
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if attn_sink:
+            return False
         return _is_cuda_device(device) and _FLASH_MLA_EXT.is_available()
 
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        if attn_sink:
+            raise RuntimeError(
+                "FlashMLASparseMLAOp ('flash_mla') does not support attn_sink; use 'flash_mla_cudnn' or 'torch'."
+            )
+        _require_cuda_device("FlashMLASparseMLAOp", device)
         from .flash_mla import ensure_flash_mla_runtime_available as _ensure
 
         _ensure()
@@ -159,11 +190,19 @@ class FlashMLASparseMLAOp(SparseMLAOp):
 
 class FlashMLACuDNNSparseMLAOp(SparseMLAOp):
     name = "flash_mla_cudnn"
+    supports_attn_sink = True
 
-    def is_available(self, device: str = "cuda") -> bool:
-        return _is_cuda_device(device) and _FLASH_MLA_EXT.is_available() and _CUDNN_DSA_EXT.is_available()
+    def is_available(self, device: str = "cuda", *, attn_sink: bool = False) -> bool:
+        if not (_is_cuda_device(device) and _FLASH_MLA_EXT.is_available() and _CUDNN_DSA_EXT.is_available()):
+            return False
+        if attn_sink:
+            from .flash_mla_cudnn import flash_mla_supports_attn_sink
+
+            return flash_mla_supports_attn_sink()
+        return True
 
     def require_available(self, device: str = "cuda", *, attn_sink: bool = False) -> None:
+        _require_cuda_device("FlashMLACuDNNSparseMLAOp", device)
         from .flash_mla_cudnn import ensure_flash_mla_cudnn_runtime_available as _ensure
 
         _ensure(attn_sink=attn_sink)
@@ -230,6 +269,7 @@ class TileLangDSAIndexerOp(DSAIndexerOp):
         return _is_cuda_device(device) and _TILELANG_EXT.is_available() and _tilelang_runtime_import_error() is None
 
     def require_available(self, device: str = "cuda") -> None:
+        _require_cuda_device("TileLangDSAIndexerOp", device)
         _require_tilelang_runtime()
 
     def oracle_op(self) -> TorchDSAIndexerOp:
@@ -303,6 +343,7 @@ class DeepGemmFP8DSAIndexerOp(DSAIndexerOp):
         return _is_cuda_device(device) and _DEEP_GEMM_EXT.is_available()
 
     def require_available(self, device: str = "cuda") -> None:
+        _require_cuda_device("DeepGemmFP8DSAIndexerOp", device)
         _DEEP_GEMM_EXT.require()
 
     def oracle_op(self) -> TorchDSAIndexerOp:
@@ -344,6 +385,7 @@ class CuteDSLDSAIndexerOp(DSAIndexerOp):
         )
 
     def require_available(self, device: str = "cuda") -> None:
+        _require_cuda_device("CuteDSLDSAIndexerOp", device)
         if not _CUTLASS_DSL_EXT.is_available():
             raise RuntimeError("CuTe DSL DSA indexer requires nvidia-cutlass-dsl==4.5.2.")
         from ._cute_dsl_indexer_topk import ensure_cute_dsl_runtime_available as _ensure
@@ -390,32 +432,55 @@ DEEP_GEMM_FP8_INDEXER = DeepGemmFP8DSAIndexerOp()
 CUTE_DSL_INDEXER = CuteDSLDSAIndexerOp()
 
 
+def _require_sparse_mla_op(op: SparseMLAOp, dev: str, *, with_sink: bool) -> None:
+    # 保持 with_sink=False 时单位置参数调用 op.require_available(dev)，兼容既有 spy 断言
+    if with_sink:
+        op.require_available(dev, attn_sink=True)
+    else:
+        op.require_available(dev)
+
+
 def resolve_sparse_mla_op(
-    backend: SparseMLABackend | SparseMLAOp,
+    backend: SparseMLABackendName | SparseMLAOp = "auto",
     *,
     device: str | torch.device | None = "auto",
+    with_sink: bool = False,
+    respect_hf_oracle: bool = True,
 ) -> SparseMLAOp:
     dev = resolve_device_type(device)
+    hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(backend, str):
-        backend.require_available(dev)
-        return backend.oracle_op() if use_hf_oracle() else backend
-    if use_hf_oracle():
+        _require_sparse_mla_op(backend, dev, with_sink=with_sink)
+        return backend.oracle_op() if hf_oracle else backend
+    if hf_oracle:
         return TORCH_SPARSE_MLA
     match backend:
         case "torch":
             return TORCH_SPARSE_MLA
         case "tilelang":
-            TILELANG_SPARSE_MLA.require_available(dev)
+            _require_sparse_mla_op(TILELANG_SPARSE_MLA, dev, with_sink=with_sink)
             return TILELANG_SPARSE_MLA
         case "cudnn_dsa":
-            CUDNN_DSA_SPARSE_MLA.require_available(dev)
+            _require_sparse_mla_op(CUDNN_DSA_SPARSE_MLA, dev, with_sink=with_sink)
             return CUDNN_DSA_SPARSE_MLA
         case "flash_mla":
-            FLASH_MLA_SPARSE_MLA.require_available(dev)
+            _require_sparse_mla_op(FLASH_MLA_SPARSE_MLA, dev, with_sink=with_sink)
             return FLASH_MLA_SPARSE_MLA
         case "flash_mla_cudnn":
-            FLASH_MLA_CUDNN_SPARSE_MLA.require_available(dev)
+            _require_sparse_mla_op(FLASH_MLA_CUDNN_SPARSE_MLA, dev, with_sink=with_sink)
             return FLASH_MLA_CUDNN_SPARSE_MLA
+        case "auto":
+            if dev == "cuda":
+                if FLASH_MLA_CUDNN_SPARSE_MLA.is_available(dev, attn_sink=with_sink):
+                    return FLASH_MLA_CUDNN_SPARSE_MLA
+                if not with_sink:
+                    if CUDNN_DSA_SPARSE_MLA.is_available(dev):
+                        return CUDNN_DSA_SPARSE_MLA
+                    if FLASH_MLA_SPARSE_MLA.is_available(dev):
+                        return FLASH_MLA_SPARSE_MLA
+                    if TILELANG_SPARSE_MLA.is_available(dev):
+                        return TILELANG_SPARSE_MLA
+            return TORCH_SPARSE_MLA
         case _:
             assert_never(backend)
 
@@ -424,12 +489,14 @@ def resolve_dsa_indexer_op(
     backend: DSAIndexerBackend | DSAIndexerOp,
     *,
     device: str | torch.device | None = "auto",
+    respect_hf_oracle: bool = True,
 ) -> DSAIndexerOp:
     dev = resolve_device_type(device)
+    hf_oracle = respect_hf_oracle and use_hf_oracle()
     if not isinstance(backend, str):
         backend.require_available(dev)
-        return backend.oracle_op() if use_hf_oracle() else backend
-    if use_hf_oracle():
+        return backend.oracle_op() if hf_oracle else backend
+    if hf_oracle:
         return TORCH_DSA_INDEXER
     match backend:
         case "torch":

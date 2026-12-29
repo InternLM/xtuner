@@ -46,12 +46,13 @@ class NPUPromptFlashAttnOp(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
         if window_size != (-1, -1):
             raise NotImplementedError("NPUPromptFlashAttnOp does not support sliding window_size")
         if s_aux is not None:
             raise NotImplementedError("NPUPromptFlashAttnOp does not support attention sinks (s_aux)")
-        _ = (max_seqlen_q, max_seqlen_k, deterministic)
+        _ = (max_seqlen_q, max_seqlen_k, deterministic, cu_seqlens_q_cpu)
         self.require_available(q.device.type)
         from ..flash_attn.npu import npu_flash_varlen_attn
 

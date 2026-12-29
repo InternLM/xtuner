@@ -2,30 +2,23 @@ from __future__ import annotations
 
 import torch
 
-from xtuner.v1.ops_core.base import OptionalDep
-
 from .protocol import AttnOp, AttnOpOutputs
 from .torch_eager import TORCH_EAGER_ATTN, TorchEagerAttnOp
 
 
-_FA4_EXT = OptionalDep(
-    "flash_attn.cute",
-    install_hint="Install FlashAttention-4 CuTe DSL wheel with matching nvidia-cutlass-dsl",
-)
-
-
 class FlashAttnV4Op(AttnOp):
-    """Import-safe FA4 seam: exposes availability/install hint until FA4 CuTe entrypoint is wired."""
+    """Unwired FA4 seam: fails fast at build time (`is_available() == False`) until CuTe kernel is enabled."""
 
     name = "flash_v4"
 
     def is_available(self, device: str = "cuda") -> bool:
-        return device == "cuda" and _FA4_EXT.is_available()
+        return False
 
     def require_available(self, device: str = "cuda") -> None:
-        if device != "cuda":
-            raise RuntimeError(f"FlashAttnV4Op requires cuda, got {device}")
-        _FA4_EXT.require()
+        raise RuntimeError(
+            f"FlashAttnV4Op ('flash_v4') CuTe kernel call is not enabled in L1 yet (device={device!r}); "
+            "use 'flash_v3', 'flash_v2', 'flex', or 'torch'."
+        )
 
     def oracle_op(self) -> TorchEagerAttnOp:
         return TORCH_EAGER_ATTN
@@ -46,6 +39,7 @@ class FlashAttnV4Op(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
         _ = (
             k,
@@ -60,8 +54,7 @@ class FlashAttnV4Op(AttnOp):
             causal,
             deterministic,
             s_aux,
+            cu_seqlens_q_cpu,
         )
         self.require_available(q.device.type)
-        raise NotImplementedError(
-            "FlashAttnV4Op CuTe kernel call is not enabled in L1 yet; use FlashAttnV3Op or TorchEagerAttnOp"
-        )
+        raise AssertionError("unreachable")

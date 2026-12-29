@@ -42,7 +42,9 @@ class FlashAttnV3Op(AttnOp):
         causal: bool = True,
         deterministic: bool = False,
         s_aux: torch.Tensor | None = None,
+        cu_seqlens_q_cpu: torch.Tensor | None = None,
     ) -> AttnOpOutputs:
+        _ = cu_seqlens_q_cpu
         if dropout_p != 0.0:
             raise AssertionError("FlashAttention-3 varlen wrapper only supports dropout_p == 0.0")
         self.require_available(q.device.type)

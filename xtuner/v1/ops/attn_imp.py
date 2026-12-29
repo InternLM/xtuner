@@ -75,10 +75,18 @@ def _create_windowed_grouped_causal_mask(document_ids: torch.Tensor, window_size
     return torch.where(doc_mask & window_mask, 0.0, float("-inf"))
 
 
-@lru_cache
-def create_packing_block_causal_mask(seq_lens: torch.Tensor, window_size=(-1, -1), causal=True) -> BlockMask:
-    document_ids = _get_document_ids_from_seq_lens(seq_lens)
-    _, max_seq_len = document_ids.shape
+@lru_cache(maxsize=64)
+def _create_packing_block_causal_mask_cached(
+    cu_offsets: tuple[int, ...],
+    window_size: tuple[int, int] = (-1, -1),
+    causal: bool = True,
+    device_str: str = "cuda",
+) -> BlockMask:
+    if not cu_offsets:
+        raise ValueError("cu_offsets must be non-empty")
+    max_seq_len = cu_offsets[-1]
+    cu_tensor = torch.tensor(cu_offsets, dtype=torch.int64, device=device_str)
+    document_ids = _doc_ids_from_cu_seqlens(cu_tensor, max_seq_len).unsqueeze(0)
 
     def mask_mod(b, h, q_idx, kv_idx):
         causal_mask = q_idx >= kv_idx
@@ -92,7 +100,27 @@ def create_packing_block_causal_mask(seq_lens: torch.Tensor, window_size=(-1, -1
             document_causal_mask = document_causal_mask & window_mask
         return document_causal_mask
 
-    return create_block_causal_mask_flex(mask_mod, None, None, max_seq_len, max_seq_len)
+    return create_block_causal_mask_flex(mask_mod, None, None, max_seq_len, max_seq_len, device=device_str)
+
+
+def create_packing_block_causal_mask(
+    seq_lens: torch.Tensor | tuple[int, ...],
+    window_size: tuple[int, int] = (-1, -1),
+    causal: bool = True,
+    *,
+    cu_seqlens_q_cpu: torch.Tensor | None = None,
+    device: str | torch.device | None = None,
+) -> BlockMask:
+    """Build or fetch a bounded cached BlockMask keyed by pure-Python `(cu_offsets, window_size, causal, device)`."""
+    if isinstance(seq_lens, torch.Tensor):
+        target_device = str(device if device is not None else seq_lens.device)
+        host_source = cu_seqlens_q_cpu if cu_seqlens_q_cpu is not None else seq_lens
+        cu_offsets = tuple(int(v) for v in host_source.detach().cpu().tolist())
+    else:
+        target_device = str(device if device is not None else "cuda")
+        cu_offsets = tuple(int(v) for v in seq_lens)
+    win = (int(window_size[0]), int(window_size[1]))
+    return _create_packing_block_causal_mask_cached(cu_offsets, win, bool(causal), target_device)
 
 
 def eager_attention(
@@ -135,6 +163,7 @@ def flex_attention(
     dropout_p: float = 0.0,
     s_aux: torch.Tensor | None = None,
     causal: bool = True,
+    cu_seqlens_q_cpu: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> AttnOpOutputs:
     assert dropout_p == 0.0, "Dropout is not supported in flex attention"
@@ -142,7 +171,13 @@ def flex_attention(
     if s_aux is not None:
         raise NotImplementedError("s_aux is not supported in flex attention yet")
 
-    mask = create_packing_block_causal_mask(cu_seqlens_q, window_size=window_size, causal=causal)
+    mask = create_packing_block_causal_mask(
+        cu_seqlens_q,
+        window_size=window_size,
+        causal=causal,
+        cu_seqlens_q_cpu=cu_seqlens_q_cpu,
+        device=q.device,
+    )
     enable_gqa = k.size(1) != q.size(1)
 
     raw_output, softmax_lse = compile_friendly_flex_attention(
