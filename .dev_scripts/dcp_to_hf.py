@@ -1,27 +1,25 @@
-from xtuner.v1.model import get_model_config_from_hf
-from xtuner.v1.model.moe.moe import MoEConfig
-from cyclopts import App, Parameter
-from pathlib import Path
-import torch.distributed as dist
-import torch
-from typing import Annotated, Literal
 import pickle
+from pathlib import Path
+from typing import Annotated, Literal
 
-from xtuner.v1.utils import profile_time_and_memory
+import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from cyclopts import App, Parameter
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
     set_model_state_dict,
 )
-from xtuner.v1.model.base import BaseModel
-from xtuner.v1.train.trainer import TrainerConfig
+
 from xtuner.v1.float8.fsdp_utils import (
     WeightWithDynamicTensorWiseFloat8CastTensor,
     WeightWithDynamicTilewiseFloat8CastTensor,
 )
-import torch.distributed.checkpoint as dcp
-
-
+from xtuner.v1.model import MoEConfig
+from xtuner.v1.model.base import BaseModel
+from xtuner.v1.train.trainer import TrainerConfig
+from xtuner.v1.utils import profile_time_and_memory
 
 
 usage = """Usage
@@ -42,27 +40,19 @@ cli = App(usage=usage)
 def dcp_to_hf(
     dcp_path: Annotated[
         Path,
-        Parameter(
-            help="Path to the DCP checkpoint, <work_dirs>/<timestamp>/checkpoints/ckpt-step-6"
-        ),
+        Parameter(help="Path to the DCP checkpoint, <work_dirs>/<timestamp>/checkpoints/ckpt-step-6"),
     ],
     hf_path: Annotated[
         Path | None,
-        Parameter(
-            help="Path to save hf checkpoint, defaults to a subfolder of dcp path"
-        ),
+        Parameter(help="Path to save hf checkpoint, defaults to a subfolder of dcp path"),
     ] = None,
     remote_hf_path: Annotated[
         Path | None,
-        Parameter(
-            help="Path to save hf checkpoint, defaults to a subfolder of dcp path"
-        ),
+        Parameter(help="Path to save hf checkpoint, defaults to a subfolder of dcp path"),
     ] = None,
     dtype: Annotated[
         Literal["fp8", "bf16"],
-        Parameter(
-            help="Path to save hf checkpoint, defaults to a subfolder of dcp path"
-        ),
+        Parameter(help="Path to save hf checkpoint, defaults to a subfolder of dcp path"),
     ] = "bf16",
 ):
     dist.init_process_group(backend="cuda:nccl,cpu:gloo")
@@ -89,7 +79,6 @@ def dcp_to_hf(
         model_cfg.ep_size = ep_size
         fsdp_cfg.ep_size = ep_size
 
-
     with torch.device("meta"):
         model = model_cfg.build()
 
@@ -107,7 +96,7 @@ def dcp_to_hf(
             if module is model:
                 continue
             if isinstance(module, BaseModel):
-                module._hf_path = remote_hf_path
+                module.set_hf(remote_hf_path)
 
     load_options = StateDictOptions(cpu_offload=True, ignore_frozen_params=True)
     set_options = StateDictOptions(cpu_offload=True, strict=True)

@@ -1,0 +1,416 @@
+"""Model-level boundary rules R5-R10, R13, R15 and new-model diff guard (single-pass indexed)."""
+
+import ast
+import subprocess
+from pathlib import Path
+
+from _model_boundary_constants import (
+    _DELETED_LEGACY_SYMBOLS,
+    _FORBIDDEN_CORE_HF_ATTRS,
+    _FORBIDDEN_SC_FIELDS,
+    _FROZEN_MODEL_SHIM_FILES,
+    _HF_FORBIDDEN_IMPORT_ROOTS,
+    _NEW_MODEL_DIFF_ALLOWED_CORE_FILES,
+    _NEW_MODEL_DIFF_CORE_PREFIXES,
+    _R15_COMPAT_EXEMPT_FILES,
+    _R15_TEST_DIRS,
+    _README_BUDGETS,
+    _SINGLE_MODEL_TOKENS,
+)
+from _model_boundary_index import (
+    _import_targets,
+    _is_legacy_shim_file_rel,
+    _is_legacy_shim_target,
+    _pure_reexport_shim_reasons,
+    _RepoIndex,
+)
+
+
+def _is_forbidden_hf_attr(attr: str) -> bool:
+    return attr in _FORBIDDEN_CORE_HF_ATTRS or attr.startswith("_async_hf")
+
+
+def check_r5_base_purity(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    core_rel = "xtuner/v1/model_core/base.py"
+    core_path = root / core_rel
+    if core_path.is_file():
+        _, pkg, _ = index.module_info(core_path)
+        for node in index.iter_nodes(core_path):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for target in _import_targets(node, pkg):
+                if (
+                    target == "xtuner.v1.model_hf"
+                    or target.startswith("xtuner.v1.model_hf.")
+                    or target.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS
+                ):
+                    out.append(
+                        f"R5: {core_rel}:{node.lineno}: model_core/base.py must not import {target} (HF isolation)"
+                    )
+                    break
+        for cls in index.tree(core_path).body:
+            if not isinstance(cls, ast.ClassDef) or cls.name != "BaseModel":
+                continue
+            for stmt in cls.body:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name) and _is_forbidden_hf_attr(target.id):
+                            out.append(
+                                f"R5: {core_rel}:{stmt.lineno}: BaseModel must not declare HF class attribute {target.id}"
+                            )
+                if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                        if (
+                            len(node.args) >= 2
+                            and isinstance(node.args[0], ast.Name)
+                            and node.args[0].id == "self"
+                            and isinstance(node.args[1], ast.Constant)
+                            and isinstance(node.args[1].value, str)
+                            and _is_forbidden_hf_attr(node.args[1].value)
+                        ):
+                            out.append(
+                                f"R5: {core_rel}:{node.lineno}: BaseModel.{stmt.name} must not set HF attr "
+                                f"self.{node.args[1].value}"
+                            )
+                    elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                        assign_targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        for target in assign_targets:
+                            for sub_t in ast.walk(target):
+                                if (
+                                    isinstance(sub_t, ast.Attribute)
+                                    and isinstance(sub_t.value, ast.Name)
+                                    and sub_t.value.id == "self"
+                                    and _is_forbidden_hf_attr(sub_t.attr)
+                                ):
+                                    out.append(
+                                        f"R5: {core_rel}:{sub_t.lineno}: BaseModel.{stmt.name} must not assign HF attr "
+                                        f"self.{sub_t.attr}"
+                                    )
+                                elif (
+                                    isinstance(sub_t, ast.Subscript)
+                                    and isinstance(sub_t.value, ast.Attribute)
+                                    and sub_t.value.attr == "__dict__"
+                                    and isinstance(sub_t.value.value, ast.Name)
+                                    and sub_t.value.value.id == "self"
+                                    and isinstance(sub_t.slice, ast.Constant)
+                                    and isinstance(sub_t.slice.value, str)
+                                    and _is_forbidden_hf_attr(sub_t.slice.value)
+                                ):
+                                    out.append(
+                                        f"R5: {core_rel}:{sub_t.lineno}: BaseModel.{stmt.name} must not assign HF attr "
+                                        f"self.__dict__[{sub_t.slice.value!r}]"
+                                    )
+    legacy_rel = "xtuner/v1/model/base.py"
+    legacy_path = root / legacy_rel
+    if legacy_path.is_file():
+        for lineno, desc in _pure_reexport_shim_reasons(index.tree(legacy_path)):
+            out.append(f"R5: {legacy_rel}:{lineno}: legacy shim forbids {desc}")
+    return sorted(set(out))
+
+
+def check_r6_deleted_legacy_symbols(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    files = [p for base in ("xtuner", "tests") for p in index.py_files_under(root / base)]
+    markers = (*_DELETED_LEGACY_SYMBOLS, "execute", "run_domino", "MoEFFN")
+    for path in sorted(files):
+        if not any(marker in index.raw_text(path) for marker in markers):
+            continue
+        rel = index.rel(path)
+        for node in index.iter_nodes(path):
+            if isinstance(node, ast.Name) and node.id in _DELETED_LEGACY_SYMBOLS:
+                out.append(f"R6: {rel}:{node.lineno}: reference to deleted symbol {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in _DELETED_LEGACY_SYMBOLS:
+                out.append(f"R6: {rel}:{node.lineno}: attribute reference to deleted symbol {node.attr}")
+            elif isinstance(node, ast.Attribute) and node.attr in {"execute", "run_domino"}:
+                base_expr = ast.unparse(node.value)
+                if base_expr == "MoEFFN" or base_expr.endswith(".mlp"):
+                    out.append(f"R6: {rel}:{node.lineno}: deleted MoEFFN API reference {ast.unparse(node)}")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    tail = alias.name.rsplit(".", 1)[-1]
+                    if tail in _DELETED_LEGACY_SYMBOLS:
+                        out.append(f"R6: {rel}:{node.lineno}: import of deleted symbol {alias.name}")
+            elif (
+                isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name in _DELETED_LEGACY_SYMBOLS
+            ):
+                out.append(f"R6: {rel}:{node.lineno}: definition of deleted symbol {node.name}")
+    return sorted(out)
+
+
+def check_r7_sequence_context_hygiene(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    sc_path = root / "xtuner" / "v1" / "data_proto" / "sequence_context.py"
+    if sc_path.is_file():
+        rel = index.rel(sc_path)
+        for node in index.tree(sc_path).body:
+            if not isinstance(node, ast.ClassDef) or node.name != "SequenceContext":
+                continue
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                dname = (
+                    target.id
+                    if isinstance(target, ast.Name)
+                    else target.attr
+                    if isinstance(target, ast.Attribute)
+                    else ""
+                )
+                if dname == "dataclass":
+                    out.append(f"R7: {rel}:{node.lineno}: SequenceContext must not be decorated with @dataclass")
+            for stmt in node.body:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for t in targets:
+                        if isinstance(t, ast.Name):
+                            if t.id == "__slots__":
+                                out.append(f"R7: {rel}:{stmt.lineno}: SequenceContext must not define __slots__")
+                            elif t.id in _FORBIDDEN_SC_FIELDS:
+                                out.append(f"R7: {rel}:{stmt.lineno}: forbidden field {t.id} on SequenceContext")
+                if isinstance(stmt, ast.FunctionDef) and stmt.name == "__init__":
+                    args = list(stmt.args.posonlyargs) + list(stmt.args.args) + list(stmt.args.kwonlyargs)
+                    for arg in args:
+                        if arg.arg in _FORBIDDEN_SC_FIELDS:
+                            out.append(
+                                f"R7: {rel}:{stmt.lineno}: forbidden __init__ param {arg.arg} on SequenceContext"
+                            )
+    sp_path = root / "xtuner" / "v1" / "train" / "sp_batch_broadcast.py"
+    if sp_path.is_file():
+        rel = index.rel(sp_path)
+        for ast_node in index.iter_nodes(sp_path):
+            if (
+                isinstance(ast_node, ast.Call)
+                and isinstance(ast_node.func, ast.Attribute)
+                and ast_node.func.attr == "__new__"
+                and isinstance(ast_node.func.value, ast.Name)
+                and ast_node.func.value.id == "SequenceContext"
+            ):
+                out.append(f"R7: {rel}:{ast_node.lineno}: bare SequenceContext.__new__ call (use from_broadcast_dict)")
+    return sorted(out)
+
+
+def check_r8_compile_resolver_no_class_mutation(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    path = root / "xtuner" / "v1" / "model_core" / "compile_resolver.py"
+    if not path.is_file():
+        return []
+    rel = index.rel(path)
+    nodes = list(index.iter_nodes(path))
+    class_names = {n.name for n in nodes if isinstance(n, ast.ClassDef)} | {"cls"}
+    out: list[str] = []
+    for node in nodes:
+        if not (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and node.args
+        ):
+            continue
+        arg0 = node.args[0]
+        is_class_target = (
+            (isinstance(arg0, ast.Name) and arg0.id in class_names)
+            or (isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "type")
+            or (isinstance(arg0, ast.Attribute) and arg0.attr == "__class__")
+        )
+        if is_class_target:
+            out.append(f"R8: {rel}:{node.lineno}: class-level setattr(cls, ...) mutation")
+    return sorted(out)
+
+
+def _compare_string_consts(node: ast.Compare) -> list[str]:
+    consts: list[str] = []
+    for expr in (node.left, *node.comparators):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            consts.append(expr.value)
+        elif isinstance(expr, (ast.Tuple, ast.Set, ast.List)):
+            for elt in expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    consts.append(elt.value)
+    return consts
+
+
+def check_r9_no_model_branching_in_core_infra(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    import_tokens = (
+        "qwen",
+        "deepseek",
+        "glm",
+        "gpt_oss",
+        "gptoss",
+        "intern",
+        "llama",
+        "mistral",
+        "chatglm",
+        "kimi",
+        "minimax",
+    )
+    compare_tokens = ("qwen", "glm", "deepseek", "gpt_oss", "interns1", "internvl")
+    out: list[str] = []
+    for sub in ("ops_core", "module_core", "model_core", "model_hf"):
+        for path in index.py_files_under(root / "xtuner" / "v1" / sub):
+            rel = index.rel(path)
+            _, pkg, _ = index.module_info(path)
+            for node in index.all_imports(path):
+                for target in _import_targets(node, pkg):
+                    segs = target.lower().split(".")
+                    if any(seg.startswith(tok) for seg in segs for tok in import_tokens):
+                        out.append(f"R9: {rel}:{node.lineno}: core infra imports concrete model family {target!r}")
+                        break
+            for ast_node in index.iter_nodes(path):
+                consts: list[str] = []
+                lineno = getattr(ast_node, "lineno", 1)
+                if isinstance(ast_node, ast.Compare):
+                    consts = _compare_string_consts(ast_node)
+                elif isinstance(ast_node, ast.MatchValue) and isinstance(ast_node.value, ast.Constant):
+                    if isinstance(ast_node.value.value, str):
+                        consts = [ast_node.value.value]
+                elif (
+                    isinstance(ast_node, ast.Call)
+                    and isinstance(ast_node.func, ast.Attribute)
+                    and ast_node.func.attr in {"startswith", "endswith"}
+                    and ast_node.args
+                ):
+                    arg0 = ast_node.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        consts = [arg0.value]
+                    elif isinstance(arg0, (ast.Tuple, ast.List)):
+                        consts = [
+                            elt.value
+                            for elt in arg0.elts
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        ]
+                for val in consts:
+                    if any(tok in val.lower() for tok in compare_tokens):
+                        out.append(f"R9: {rel}:{lineno}: model-name string comparison {val!r} in core infra")
+                        break
+    return sorted(set(out))
+
+
+def check_r10_model_readme_budget(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    _ = repo
+    out: list[str] = []
+    for rel, max_lines, max_chars in _README_BUDGETS:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        count = len(text.splitlines())
+        if count > max_lines:
+            out.append(f"R10: {rel}:1: README has {count} lines (budget <= {max_lines})")
+        chars = len(text)
+        if chars > max_chars:
+            out.append(f"R10: {rel}:1: README has {chars} chars (budget <= {max_chars})")
+    return sorted(out)
+
+
+def _is_cross_package_reexport_shim(path: Path, tree: ast.Module, index: _RepoIndex) -> bool:
+    if _pure_reexport_shim_reasons(tree):
+        return False
+    _, pkg, _ = index.module_info(path)
+    imports = [node for node in tree.body if isinstance(node, ast.ImportFrom)]
+    if not imports:
+        return False
+    for node in imports:
+        for target in _import_targets(node, pkg):
+            if target == pkg or target.startswith(pkg + "."):
+                return False
+    return True
+
+
+def check_r13_flattened_model_hygiene(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    model_root = root / "xtuner" / "v1" / "model"
+    for cat in ("dense", "moe", "compose"):
+        for path in index.py_files_under(model_root / cat):
+            for lineno, desc in _pure_reexport_shim_reasons(index.tree(path)):
+                out.append(f"R13: {index.rel(path)}:{lineno}: model/{cat}/ shim-only tree forbids {desc}")
+    for sub in ("ops", "module", "model_hf"):
+        for path in index.py_files_under(root / "xtuner" / "v1" / sub):
+            if _is_cross_package_reexport_shim(path, index.tree(path), index):
+                out.append(
+                    f"R13: {index.rel(path)}:1: pure cross-package re-export shim module forbidden under {sub}/"
+                )
+    mc_root = root / "xtuner" / "v1" / "module_core"
+    if mc_root.is_dir():
+        for d in sorted(p for p in mc_root.rglob("*") if p.is_dir()):
+            rel_parts = d.relative_to(mc_root).parts
+            if "__pycache__" in rel_parts or any(part.startswith(".") for part in rel_parts):
+                continue
+            # module_core 为扁平核心组件目录：禁止组件下二级子包（如 decoder_layer/<model>/）与顶层单模型目录
+            if len(rel_parts) >= 2 or any(tok in rel_parts[0].lower() for tok in _SINGLE_MODEL_TOKENS):
+                out.append(
+                    f"R13: {index.rel(d)}:1: model-private subdirectory {'/'.join(rel_parts)!r} forbidden in module_core/"
+                )
+    return sorted(set(out))
+
+
+def _check_r15_frozen_model_shims(root: Path, index: _RepoIndex | None = None) -> list[str]:
+    idx = index or _RepoIndex(root)
+    out: list[str] = []
+    model_root = root / "xtuner" / "v1" / "model"
+    if not model_root.is_dir():
+        return out
+    for path in idx.py_files_under(model_root):
+        rel = idx.rel(path)
+        if rel in _FROZEN_MODEL_SHIM_FILES:
+            continue
+        rel_parts = path.relative_to(model_root).parts
+        is_root_module = len(rel_parts) == 1 and rel_parts[0] != "__init__.py"
+        in_frozen_cat_tree = len(rel_parts) >= 2 and rel_parts[0] in ("dense", "moe", "compose", "utils")
+        if _is_legacy_shim_file_rel(rel) or is_root_module or in_frozen_cat_tree:
+            out.append(
+                f"R15: {rel}:1: unapproved model shim/module file (only the 7 frozen model/ shim files may remain)"
+            )
+    return out
+
+
+def check_r15_no_internal_legacy_shim_imports(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = _check_r15_frozen_model_shims(root, index)
+    scan_files: list[Path] = []
+    scan_files.extend(index.py_files_under(root / "xtuner" / "v1"))
+    scan_files.extend(index.py_files_under(root / "xtuner" / "_testing"))
+    for sub in _R15_TEST_DIRS:
+        scan_files.extend(index.py_files_under(root / sub))
+    for path in sorted(set(scan_files)):
+        rel = index.rel(path)
+        if rel.startswith("xtuner/v1/") and _is_legacy_shim_file_rel(rel):
+            continue
+        if rel in _R15_COMPAT_EXEMPT_FILES:
+            continue
+        _, pkg, _ = index.module_info(path)
+        for node in index.all_imports(path):
+            bad = next((t for t in _import_targets(node, pkg) if _is_legacy_shim_target(t)), None)
+            if bad is not None:
+                out.append(
+                    f"R15: {rel}:{node.lineno}: non-shim internal module imports legacy shim path {bad!r} "
+                    "(use canonical 7-package path)"
+                )
+    return sorted(set(out))
+
+
+def check_new_model_diff(root: Path, base_ref: str, repo: _RepoIndex | None = None) -> list[str]:
+    _ = repo
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", f"{base_ref}...HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return [f"NEW-MODEL-DIFF: .:1: failed to run git diff against {base_ref!r}: {exc}"]
+    out: list[str] = []
+    for line in proc.stdout.splitlines():
+        rel = line.strip()
+        if not rel or rel in _NEW_MODEL_DIFF_ALLOWED_CORE_FILES:
+            continue
+        if any(rel.startswith(prefix) for prefix in _NEW_MODEL_DIFF_CORE_PREFIXES):
+            out.append(
+                f"NEW-MODEL-DIFF: {rel}:1: modification inside read-only core zone requires explicit human approval"
+            )
+    return sorted(set(out))

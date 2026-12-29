@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Stage 2 model & L1/L2 ops 7-pillar architecture boundary checker (stdlib-only, single-pass AST index).
+
+Usage:
+    python .dev_scripts/check_model_boundaries.py [--skip-subprocess]
+    python .dev_scripts/check_model_boundaries.py --check-new-model-diff <BASE_REF>
+
+Rules, shared AST index and constants live in sibling ``_model_boundary_*.py`` modules so each
+file stays compact while preserving the full R1-R15 + OPS-R1-OPS-R6 ratchet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import sys
+from pathlib import Path
+from typing import Any
+
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+_constants = importlib.import_module("_model_boundary_constants")
+_index = importlib.import_module("_model_boundary_index")
+_ops = importlib.import_module("_model_boundary_rules_ops")
+_opscheck = importlib.import_module("_model_boundary_rules_opscheck")
+_model = importlib.import_module("_model_boundary_rules_model")
+_pillars = importlib.import_module("_model_boundary_rules_pillars")
+
+
+ROOT = Path(__file__).resolve().parents[1]
+_RepoIndex = _index._RepoIndex
+
+# Public constants re-exported for tests and callers.
+APPROVED_D_WAIVERS = _constants.APPROVED_D_WAIVERS
+_FROZEN_MODEL_EXPORTS = _constants._FROZEN_MODEL_EXPORTS
+_INIT_PACKAGES = _constants._INIT_PACKAGES
+_LEGACY_OPS_FILE_ALLOWLIST = _constants._LEGACY_OPS_FILE_ALLOWLIST
+_MOE_MODEL_FAMILIES = _constants._MOE_MODEL_FAMILIES
+
+# Rule functions re-exported with their historical names.
+check_r1_reverse_imports = _ops.check_r1_reverse_imports
+check_r2_single_model_ops_files = _ops.check_r2_single_model_ops_files
+check_r3_cross_model_ops_imports = _ops.check_r3_cross_model_ops_imports
+check_r4_optional_dep_imports = _ops.check_r4_optional_dep_imports
+check_ops_r3_internal_try_import = _opscheck.check_ops_r3_internal_try_import
+check_ops_r5_no_global_registry = _opscheck.check_ops_r5_no_global_registry
+check_ops_r6_conformance_coverage_and_subprocess = _opscheck.check_ops_r6_conformance_coverage_and_subprocess
+check_r5_base_purity = _model.check_r5_base_purity
+check_r6_deleted_legacy_symbols = _model.check_r6_deleted_legacy_symbols
+check_r7_sequence_context_hygiene = _model.check_r7_sequence_context_hygiene
+check_r8_compile_resolver_no_class_mutation = _model.check_r8_compile_resolver_no_class_mutation
+check_r9_no_model_branching_in_core_infra = _model.check_r9_no_model_branching_in_core_infra
+check_r10_model_readme_budget = _model.check_r10_model_readme_budget
+check_r11_core_external_isolation = _pillars.check_r11_core_external_isolation
+check_r12_static_entrypoints = _pillars.check_r12_static_entrypoints
+check_r13_flattened_model_hygiene = _model.check_r13_flattened_model_hygiene
+check_r15_no_internal_legacy_shim_imports = _model.check_r15_no_internal_legacy_shim_imports
+check_new_model_diff = _model.check_new_model_diff
+_is_legacy_l2_ops_shim_dir = _ops._is_legacy_l2_ops_shim_dir
+_l2_ops_packages = _ops._l2_ops_packages
+
+
+def check_r14_conformance_hygiene(root: Path, repo: Any = None) -> list[str]:
+    # Read overrideable constants from this module at call time so monkeypatch stays effective.
+    return _pillars.check_r14_conformance_hygiene(root, repo, approved=APPROVED_D_WAIVERS)
+
+
+# Declarative rule table: (rule label, checker, passes run_subprocess kwarg).
+RULES: tuple[tuple[str, Any, bool], ...] = (
+    ("R1/OPS-R1", check_r1_reverse_imports, False),
+    ("R2/OPS-R4", check_r2_single_model_ops_files, False),
+    ("R3", check_r3_cross_model_ops_imports, False),
+    ("R4/OPS-R2", check_r4_optional_dep_imports, False),
+    ("OPS-R3", check_ops_r3_internal_try_import, False),
+    ("OPS-R5", check_ops_r5_no_global_registry, False),
+    ("OPS-R6", check_ops_r6_conformance_coverage_and_subprocess, True),
+    ("R5", check_r5_base_purity, False),
+    ("R6", check_r6_deleted_legacy_symbols, False),
+    ("R7", check_r7_sequence_context_hygiene, False),
+    ("R8", check_r8_compile_resolver_no_class_mutation, False),
+    ("R9", check_r9_no_model_branching_in_core_infra, False),
+    ("R10", check_r10_model_readme_budget, False),
+    ("R11", check_r11_core_external_isolation, False),
+    ("R12", check_r12_static_entrypoints, False),
+    ("R13", check_r13_flattened_model_hygiene, False),
+    ("R14", check_r14_conformance_hygiene, False),
+    ("R15", check_r15_no_internal_legacy_shim_imports, False),
+)
+
+PASS_LABELS = (
+    "R1/OPS-R1  strict 7-rank unidirectional DAG (incl. function bodies, zero rope.py allowlist) + D11 loss/data_proto ban",
+    "R2/OPS-R4  zero single-model files/dirs in xtuner/v1/ops_core and xtuner/v1/ops (empty allowlist)",
+    "R3         zero cross-model private ops/ imports (flattened model/<family>/ops)",
+    "R4/OPS-R2  zero bare top-level optional-dep imports in public ops_core/ops/module_core/L2/reference.py files "
+    "(JIT leaves isolated)",
+    "OPS-R3     zero internal try/except ImportError in xtuner/v1/ops_core and xtuner/v1/ops",
+    "OPS-R5     zero global mutable op registries in xtuner/v1/ops_core and xtuner/v1/ops",
+    "R5         model_core/base.py structural purity (zero HF fields/model_hf imports) & model/base.py pure shim",
+    "R6         zero deleted legacy decoder / MoEFFN.execute / run_domino / PreMoEOutput symbols",
+    "R7         SequenceContext hygiene + zero bare SequenceContext.__new__ in sp_batch_broadcast",
+    "R8         zero class-level setattr(cls, ...) mutation in model_core/compile_resolver.py",
+    "R9         zero concrete model-family imports / model-name string comparisons in *_core and model_hf",
+    "R10        README line & char budgets (all required READMEs <= 60 lines and <= 3600 chars)",
+    "R11        *_core zero transformers/safetensors imports + BaseModel/BaseComposeModel.__init__ zero HF fields",
+    "R12        7-package __init__.py + ops*/**/*.py zero module-level __getattr__ (incl. control flow); static registry/init contracts",
+    "R13        flattened model/{dense,moe,compose} pure shims + no model-private dirs in module_core",
+    "R14        zero skip/xfail/SkipTest + registry family conformance files + MoE EP + APPROVED_D_WAIVERS gate",
+    "R15        zero shim imports in xtuner/v1, _testing, core/model tests + frozen model/ shim allowlist",
+)
+
+
+def run_all_checks(root: Path = ROOT, *, run_subprocess: bool = True) -> list[str]:
+    repo = _RepoIndex(root)
+    violations: list[str] = []
+    for _label, checker, needs_subprocess in RULES:
+        if needs_subprocess:
+            violations.extend(checker(root, run_subprocess=run_subprocess, repo=repo))
+        else:
+            violations.extend(checker(root, repo))
+    return sorted(set(violations))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Stage 2 model & ops 7-pillar boundary ratchet (stdlib-only).")
+    parser.add_argument(
+        "--skip-subprocess",
+        action="store_true",
+        help="Skip OPS-R6 blocked-deps subprocess import check (fast pre-commit mode).",
+    )
+    parser.add_argument(
+        "--check-new-model-diff",
+        metavar="BASE_REF",
+        default=None,
+        help="Only check `git diff --name-only <BASE_REF>` for unauthorized read-only core-zone modifications.",
+    )
+    args = parser.parse_args(argv)
+    if args.check_new_model_diff is not None:
+        violations = check_new_model_diff(ROOT, args.check_new_model_diff)
+        if violations:
+            print("\n".join(violations), file=sys.stderr)
+            return 1
+        print(
+            "New-model diff boundary check passed against "
+            f"{args.check_new_model_diff}: zero read-only core-zone modifications"
+        )
+        return 0
+    run_subprocess = not args.skip_subprocess
+    violations = run_all_checks(ROOT, run_subprocess=run_subprocess)
+    if violations:
+        print("\n".join(violations), file=sys.stderr)
+        return 1
+    mode = "fast (--skip-subprocess)" if not run_subprocess else "full (incl. blocked-deps subprocess)"
+    print(f"Model & Ops 7-pillar architecture boundaries passed [{mode}]:")
+    ops_r6_suffix = "" if run_subprocess else " (coverage AST; subprocess skipped)"
+    for label in (
+        PASS_LABELS[0],
+        PASS_LABELS[1],
+        PASS_LABELS[2],
+        PASS_LABELS[3],
+        PASS_LABELS[4],
+        PASS_LABELS[5],
+        f"OPS-R6     OpConformanceSpec coverage (8 L1 + all L2) + ops_core/ops/L2 blocked-deps import safety{ops_r6_suffix}",
+        *PASS_LABELS[6:],
+    ):
+        print(f"  PASS {label}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

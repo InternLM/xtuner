@@ -1,0 +1,786 @@
+"""Pillar boundary rules R11, R12 and R14 (single-pass indexed AST checks)."""
+
+import ast
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from _model_boundary_constants import (
+    _CORE_EXTERNAL_ISOLATION_PACKAGES,
+    _FORBIDDEN_CORE_HF_ATTRS,
+    _FROZEN_MODEL_EXPORTS,
+    _HF_FORBIDDEN_IMPORT_ROOTS,
+    _INIT_PACKAGES,
+    _MIXED_DENSE_MOE_FAMILIES,
+    _MOE_MODEL_FAMILIES,
+    _R14_CORE_FILES,
+    _STRING_REF_RE,
+    _UNWAIVABLE_GATES,
+    APPROVED_D_WAIVERS,
+    APPROVED_M2_BOUNDS,
+)
+from _model_boundary_index import (
+    _import_targets,
+    _iter_eager_calls,
+    _iter_module_level_stmts,
+    _RepoIndex,
+)
+
+
+def _is_forbidden_hf_attr(attr: str) -> bool:
+    return attr in _FORBIDDEN_CORE_HF_ATTRS or attr.startswith("_async_hf")
+
+
+def check_r11_core_external_isolation(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    for sub in _CORE_EXTERNAL_ISOLATION_PACKAGES:
+        for path in index.py_files_under(root / "xtuner" / "v1" / sub):
+            rel = index.rel(path)
+            # 模块顶层、函数体乃至 TYPE_CHECKING 分支均禁止引入 transformers / safetensors
+            for node in index.iter_nodes(path):
+                if isinstance(node, ast.Import):
+                    bad = next(
+                        (a.name for a in node.names if a.name.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS), None
+                    )
+                    if bad is not None:
+                        out.append(f"R11: {rel}:{node.lineno}: *_core must not import {bad} (external HF isolation)")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    if node.module.split(".")[0] in _HF_FORBIDDEN_IMPORT_ROOTS:
+                        out.append(
+                            f"R11: {rel}:{node.lineno}: *_core must not import {node.module} (external HF isolation)"
+                        )
+    for rel, cls_name in (
+        ("xtuner/v1/model_core/base.py", "BaseModel"),
+        ("xtuner/v1/model_core/compose.py", "BaseComposeModel"),
+    ):
+        path = root / rel
+        if not path.is_file():
+            continue
+        tree = index.tree(path)
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef) or cls.name != cls_name:
+                continue
+            for fn in cls.body:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name != "__init__":
+                    continue
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                        if (
+                            len(node.args) >= 2
+                            and isinstance(node.args[0], ast.Name)
+                            and node.args[0].id == "self"
+                            and isinstance(node.args[1], ast.Constant)
+                            and isinstance(node.args[1].value, str)
+                            and _is_forbidden_hf_attr(node.args[1].value)
+                        ):
+                            out.append(
+                                f"R11: {rel}:{node.lineno}: {cls_name}.__init__ must not set HF attr self.{node.args[1].value}"
+                            )
+                        continue
+                    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                        continue
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        for sub_t in ast.walk(target):
+                            if (
+                                isinstance(sub_t, ast.Attribute)
+                                and isinstance(sub_t.value, ast.Name)
+                                and sub_t.value.id == "self"
+                                and _is_forbidden_hf_attr(sub_t.attr)
+                            ):
+                                out.append(
+                                    f"R11: {rel}:{sub_t.lineno}: {cls_name}.__init__ must not assign HF field self.{sub_t.attr}"
+                                )
+                            elif (
+                                isinstance(sub_t, ast.Subscript)
+                                and isinstance(sub_t.value, ast.Attribute)
+                                and sub_t.value.attr == "__dict__"
+                                and isinstance(sub_t.value.value, ast.Name)
+                                and sub_t.value.value.id == "self"
+                                and isinstance(sub_t.slice, ast.Constant)
+                                and isinstance(sub_t.slice.value, str)
+                                and _is_forbidden_hf_attr(sub_t.slice.value)
+                            ):
+                                out.append(
+                                    f"R11: {rel}:{sub_t.lineno}: {cls_name}.__init__ must not assign HF field "
+                                    f"self.__dict__[{sub_t.slice.value!r}]"
+                                )
+    return sorted(set(out))
+
+
+def check_r12_static_entrypoints(root: Path, repo: _RepoIndex | None = None) -> list[str]:
+    index = repo or _RepoIndex(root)
+    out: list[str] = []
+    v1_root = root / "xtuner" / "v1"
+    scanned: set[Path] = set()
+    if v1_root.is_dir():
+        # R12 严格限定在七包（含嵌套 __init__.py）、全部 ops*/ 模块，以及 D2 后的顶层 model_registry.py。
+        for pkg in _INIT_PACKAGES:
+            pkg_root = v1_root / pkg
+            if pkg_root.is_dir():
+                scanned.update(p for p in pkg_root.rglob("__init__.py") if "__pycache__" not in p.parts)
+        for ops_root in sorted(v1_root.glob("ops*")):
+            if ops_root.is_dir():
+                scanned.update(index.py_files_under(ops_root))
+        model_registry = v1_root / "model_registry.py"
+        if model_registry.is_file():
+            scanned.add(model_registry)
+    for path in sorted(scanned):
+        if not path.is_file():
+            continue
+        rel = index.rel(path)
+        tree = index.tree(path)
+        is_model_init = rel == "xtuner/v1/model/__init__.py"
+        for stmt in _iter_module_level_stmts(tree.body, index.tc_names(path)):
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__":
+                if not is_model_init:
+                    out.append(f"R12: {rel}:{stmt.lineno}: static entrypoint module must not define __getattr__ (D2)")
+            elif isinstance(stmt, ast.AsyncFunctionDef) and stmt.name == "__getattr__":
+                out.append(f"R12: {rel}:{stmt.lineno}: static entrypoint module must not define __getattr__ (D2)")
+            elif isinstance(stmt, ast.Assign) and any(
+                isinstance(n, ast.Name) and n.id == "__getattr__" for t in stmt.targets for n in ast.walk(t)
+            ):
+                out.append(f"R12: {rel}:{stmt.lineno}: static entrypoint module must not assign __getattr__ (D2)")
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "__getattr__"
+            ):
+                out.append(f"R12: {rel}:{stmt.lineno}: static entrypoint module must not assign __getattr__ (D2)")
+    reg_path = root / "xtuner" / "v1" / "model_registry.py"
+    if reg_path.is_file():
+        rel = index.rel(reg_path)
+        tree = index.tree(reg_path)
+        _, reg_pkg, _ = index.module_info(reg_path)
+        for stmt in index.module_stmts(reg_path):
+            if isinstance(stmt, ast.ImportFrom) and stmt.level > 0:
+                out.append(
+                    f"R12: {rel}:{stmt.lineno}: model_registry.py forbids module-scope eager model family import (D2)"
+                )
+                continue
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)) and any(
+                t == "xtuner.v1.model" or t.startswith("xtuner.v1.model.") for t in _import_targets(stmt, reg_pkg)
+            ):
+                out.append(
+                    f"R12: {rel}:{stmt.lineno}: model_registry.py forbids module-scope eager model family import (D2)"
+                )
+        has_static_match_import = False
+        for node in index.iter_nodes(reg_path):
+            if isinstance(node, ast.Match):
+                for case in node.cases:
+                    if any(
+                        isinstance(stmt, ast.ImportFrom)
+                        and stmt.level == 0
+                        and stmt.module is not None
+                        and stmt.module.startswith("xtuner.v1.model.")
+                        and bool(stmt.module[len("xtuner.v1.model.") :].split(".")[0])
+                        for stmt in case.body
+                    ):
+                        has_static_match_import = True
+            if isinstance(node, ast.Attribute) and node.attr in {"import_module", "locate", "__import__"}:
+                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids reflection {node.attr} (D2)")
+            elif isinstance(node, ast.Name) and node.id in {"import_module", "locate", "AutoConfig", "__import__"}:
+                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids symbol {node.id} (D2)")
+            elif isinstance(node, ast.Attribute) and node.attr == "AutoConfig":
+                out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids AutoConfig (D2)")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "pydoc":
+                        out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids import {alias.name} (D2)")
+                        break
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in {"AutoConfig", "import_module", "locate"} or node.module in (
+                        "pydoc",
+                        "importlib",
+                    ):
+                        out.append(f"R12: {rel}:{node.lineno}: model_registry.py forbids import {alias.name} (D2)")
+                        break
+            elif (
+                isinstance(node, ast.Constant) and isinstance(node.value, str) and _STRING_REF_RE.fullmatch(node.value)
+            ):
+                out.append(
+                    f"R12: {rel}:{node.lineno}: model_registry.py forbids string-reflection literal {node.value!r}"
+                )
+        if not has_static_match_import:
+            out.append(
+                f"R12: {rel}:1: model_registry.py requires static match with branch-local "
+                "from xtuner.v1.model.<family> import ... (D2)"
+            )
+    init_path = root / "xtuner" / "v1" / "model" / "__init__.py"
+    if init_path.is_file():
+        rel = index.rel(init_path)
+        tree = index.tree(init_path)
+        module_stmts = index.module_stmts(init_path)
+        for call in _iter_eager_calls(module_stmts):
+            func = call.func
+            fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if fname.endswith("Config"):
+                out.append(
+                    f"R12: {rel}:{call.lineno}: eager Config instantiation {fname}(...) at module scope in model/__init__.py"
+                )
+        all_node: ast.expr | None = None
+        all_lineno = 1
+        all_mutated = False
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
+            ):
+                all_node, all_lineno = stmt.value, stmt.lineno
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
+                all_node, all_lineno = stmt.value, stmt.lineno
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
+                all_mutated, all_lineno = True, stmt.lineno
+        for call in _iter_eager_calls(module_stmts):
+            if (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr in {"append", "extend", "remove", "pop", "insert", "clear"}
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "__all__"
+            ):
+                all_mutated = True
+                all_lineno = call.lineno
+        values: list[str] | None = None
+        if isinstance(all_node, (ast.List, ast.Tuple)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in all_node.elts
+        ):
+            values = [e.value for e in all_node.elts if isinstance(e, ast.Constant)]
+        if all_mutated:
+            out.append(f"R12: {rel}:{all_lineno}: model/__init__.py __all__ must stay frozen without mutation")
+        elif values is None:
+            out.append(f"R12: {rel}:{all_lineno}: model/__init__.py must define __all__ as a literal string list")
+        elif frozenset(values) != _FROZEN_MODEL_EXPORTS:
+            extra = sorted(set(values) - _FROZEN_MODEL_EXPORTS)
+            missing = sorted(_FROZEN_MODEL_EXPORTS - set(values))
+            out.append(
+                f"R12: {rel}:{all_lineno}: model/__init__.py __all__ is not frozen to the released export set "
+                f"(extra={extra}, missing={missing})"
+            )
+        out.extend(_check_r12_model_init_pep562(tree, rel, index.tc_names(init_path), values))
+    return sorted(set(out))
+
+
+def _is_pytest_mark_base(node: ast.expr, pytest_names: set[str], mark_names: set[str]) -> bool:
+    if isinstance(node, ast.Name) and node.id in mark_names:
+        return True
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "mark"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in pytest_names
+    )
+
+
+def _check_r14_skip_bans(tree: ast.Module, rel: str, nodes: Iterable[ast.AST] | None = None) -> list[str]:
+    node_seq = tuple(ast.walk(tree)) if nodes is None else nodes
+    pytest_names = {"pytest"}
+    skip_names: set[str] = set()
+    xfail_names: set[str] = set()
+    mark_names: set[str] = set()
+    skiptest_names = {"SkipTest"}
+    for stmt in node_seq:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "pytest":
+                    pytest_names.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0:
+            for alias in stmt.names:
+                if stmt.module == "pytest" and alias.name == "skip":
+                    skip_names.add(alias.asname or alias.name)
+                elif stmt.module == "pytest" and alias.name == "xfail":
+                    xfail_names.add(alias.asname or alias.name)
+                elif stmt.module == "pytest" and alias.name == "mark":
+                    mark_names.add(alias.asname or alias.name)
+                elif stmt.module == "unittest" and alias.name == "SkipTest":
+                    skiptest_names.add(alias.asname or alias.name)
+    out: list[str] = []
+    for node in node_seq:
+        if isinstance(node, ast.Attribute):
+            if node.attr == "SkipTest":
+                out.append(f"R14: {rel}:{node.lineno}: unittest.SkipTest is forbidden in core conformance gates")
+            elif node.attr == "skip" and isinstance(node.value, ast.Name) and node.value.id in pytest_names:
+                out.append(f"R14: {rel}:{node.lineno}: pytest.skip is forbidden in core conformance gates")
+            elif node.attr == "xfail" and isinstance(node.value, ast.Name) and node.value.id in pytest_names:
+                out.append(f"R14: {rel}:{node.lineno}: pytest.xfail is forbidden in core conformance gates")
+            elif node.attr in ("skip", "skipif", "xfail") and _is_pytest_mark_base(
+                node.value, pytest_names, mark_names
+            ):
+                out.append(f"R14: {rel}:{node.lineno}: pytest.mark.{node.attr} is forbidden in core conformance gates")
+        elif isinstance(node, ast.Name):
+            if node.id in skiptest_names:
+                out.append(f"R14: {rel}:{node.lineno}: unittest.SkipTest is forbidden in core conformance gates")
+            elif node.id in skip_names:
+                out.append(f"R14: {rel}:{node.lineno}: pytest.skip is forbidden in core conformance gates")
+            elif node.id in xfail_names:
+                out.append(f"R14: {rel}:{node.lineno}: pytest.xfail is forbidden in core conformance gates")
+    return out
+
+
+def _check_r14_waivers(
+    tree: ast.Module,
+    rel: str,
+    *,
+    family: str | None = None,
+    approved: Any = None,
+    approved_m2_bounds: dict[str, tuple[float, float]] | None = None,
+    nodes: Any = None,
+) -> list[str]:
+    node_seq = tuple(ast.walk(tree)) if nodes is None else nodes
+    out: list[str] = []
+    dict_literals: dict[str, ast.Dict] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            if isinstance(stmt.value, ast.Dict):
+                dict_literals[stmt.targets[0].id] = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Dict)
+        ):
+            dict_literals[stmt.target.id] = stmt.value
+    dicts: list[ast.Dict] = []
+    for node in node_seq:
+        found_binding = False
+        value: ast.expr | None = None
+        if isinstance(node, ast.keyword) and node.arg == "waivers":
+            found_binding, value = True, node.value
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "waivers" for t in node.targets):
+            found_binding, value = True, node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "waivers":
+            found_binding, value = True, node.value
+        if not found_binding:
+            continue
+        if isinstance(value, ast.Name) and value.id in dict_literals:
+            value = dict_literals[value.id]
+        if isinstance(value, ast.Dict):
+            dicts.append(value)
+        else:
+            lineno = value.lineno if value is not None else int(getattr(node, "lineno", 1))
+            out.append(
+                f"R14: {rel}:{lineno}: waivers must be an explicit dict literal "
+                f"(got {type(value).__name__ if value is not None else 'None'}; dict()/helper calls forbidden)"
+            )
+    for d in dicts:
+        keys: set[str] = set()
+        for k_node, v_node in zip(d.keys, d.values):
+            if k_node is None:
+                out.append(
+                    f"R14: {rel}:{d.lineno}: waiver dict unpacking {{**...}} is forbidden (use explicit literal keys)"
+                )
+                continue
+            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+                out.append(f"R14: {rel}:{k_node.lineno}: waiver keys must be string literals")
+                continue
+            key = k_node.value.strip()
+            norm_key = key.upper()
+            keys.add(norm_key)
+            if not (isinstance(v_node, ast.Constant) and isinstance(v_node.value, str) and v_node.value.strip()):
+                out.append(f"R14: {rel}:{v_node.lineno}: waiver for {key!r} must have a non-empty rationale string")
+            if norm_key in _UNWAIVABLE_GATES:
+                out.append(
+                    f"R14: {rel}:{k_node.lineno}: unwaivable gate {key!r} must not be waived (M1/DCP/FSDP2_HYGIENE)"
+                )
+            if (
+                family is not None
+                and norm_key not in _UNWAIVABLE_GATES
+                and norm_key not in approved.get(family, frozenset())
+            ):
+                out.append(
+                    f"R14: {rel}:{k_node.lineno}: waiver {key!r} for family {family!r} is not registered in "
+                    "APPROVED_D_WAIVERS"
+                )
+            if norm_key == "M2" and family is not None and approved_m2_bounds is not None:
+                if family not in approved_m2_bounds:
+                    out.append(
+                        f"R14: {rel}:{k_node.lineno}: M2 waiver for family {family!r} is missing from "
+                        "APPROVED_M2_BOUNDS"
+                    )
+        if {"M2", "M3"} <= keys:
+            out.append(f"R14: {rel}:{d.lineno}: waivers must not waive both M2 and M3 simultaneously")
+    return out
+
+
+def _registered_model_families(root: Path, repo: _RepoIndex | None = None) -> set[str]:
+    index = repo or _RepoIndex(root)
+    reg_path = root / "xtuner" / "v1" / "model_registry.py"
+    if not reg_path.is_file():
+        return set()
+    families: set[str] = set()
+    for node in index.iter_nodes(reg_path):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and node.module.startswith("xtuner.v1.model.")
+        ):
+            parts = node.module.split(".")
+            if len(parts) >= 4 and parts[3]:
+                families.add(parts[3])
+    return families
+
+
+def _is_moe_conformance_spec(family: str, call: ast.Call) -> bool:
+    """Classify one ModelConformanceSpec call as MoE or Dense without flagging mixed-family Dense specs."""
+    name = ""
+    for kw in call.keywords:
+        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            name = kw.value.value
+            break
+    if "moe" in name.lower():
+        return True
+    for kw in call.keywords:
+        if kw.arg in {"build_model_from_hf", "build_reduced_hf_twin", "cfg_cls", "config_cls", "model_cls"}:
+            if "moe" in ast.unparse(kw.value).lower():
+                return True
+    if family in _MOE_MODEL_FAMILIES:
+        # qwen3 同族混有 Dense/MoE 两个 spec：只有明确标识 MoE 的 spec 才按 MoE 约束。
+        if family in _MIXED_DENSE_MOE_FAMILIES:
+            return False
+        return True
+    return "moe" in family.lower()
+
+
+def _check_r14_moe_supports_ep(family: str, rel: str, *, nodes: Any) -> list[str]:
+    out: list[str] = []
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if fname != "ModelConformanceSpec" or not _is_moe_conformance_spec(family, node):
+            continue
+        spec_name = next(
+            (
+                kw.value.value
+                for kw in node.keywords
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)
+            ),
+            "<unnamed>",
+        )
+        supports_ep = next((kw for kw in node.keywords if kw.arg == "supports_ep"), None)
+        if supports_ep is None:
+            out.append(
+                f"R14: {rel}:{node.lineno}: MoE spec {spec_name!r} in family {family!r} must explicitly set "
+                "supports_ep=True (omitted defaults to False)"
+            )
+        elif not (isinstance(supports_ep.value, ast.Constant) and supports_ep.value.value is True):
+            lineno = getattr(supports_ep.value, "lineno", node.lineno)
+            out.append(
+                f"R14: {rel}:{lineno}: MoE spec {spec_name!r} in family {family!r} must set supports_ep=True "
+                "(EP is mandatory for MoE families)"
+            )
+    return out
+
+
+def _check_r14_synthetic_suite_alias(tree: ast.Module, rel: str) -> list[str]:
+    return [
+        f"R14: {rel}:{node.lineno}: forbidden alias {alias.name} as {alias.asname} "
+        "(Tier 1 synthetic suite must not impersonate mounted ModelConformanceSuite)"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name == "SyntheticModelConformanceSuite" and alias.asname is not None
+    ]
+
+
+def _check_r14_model_conformance_suite_inheritance(tree: ast.Module, rel: str) -> list[str]:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for base in node.bases:
+            if (isinstance(base, ast.Name) and base.id == "ModelConformanceSuite") or (
+                isinstance(base, ast.Attribute) and base.attr == "ModelConformanceSuite"
+            ):
+                return []
+    return [
+        f"R14: {rel}:1: tests/model/<family>/test_conformance.py must define a class inheriting ModelConformanceSuite"
+    ]
+
+
+def _static_match_case_names(pattern: Any) -> tuple[list[str], bool]:
+    if isinstance(pattern, ast.MatchAs) and pattern.pattern is None and pattern.name is None:
+        return [], True
+    if (
+        isinstance(pattern, ast.MatchValue)
+        and isinstance(pattern.value, ast.Constant)
+        and isinstance(pattern.value.value, str)
+    ):
+        return [pattern.value.value], True
+    if isinstance(pattern, ast.MatchOr):
+        names: list[str] = []
+        for sub in pattern.patterns:
+            if (
+                isinstance(sub, ast.MatchValue)
+                and isinstance(sub.value, ast.Constant)
+                and isinstance(sub.value.value, str)
+            ):
+                names.append(sub.value.value)
+            else:
+                return [], False
+        return names, True
+    return [], False
+
+
+def _raises_attribute_error(body: list[ast.stmt]) -> bool:
+    for stmt in body:
+        if not isinstance(stmt, ast.Raise) or stmt.exc is None:
+            continue
+        exc = stmt.exc
+        if isinstance(exc, ast.Call):
+            exc = exc.func
+        if (isinstance(exc, ast.Name) and exc.id == "AttributeError") or (
+            isinstance(exc, ast.Attribute) and exc.attr == "AttributeError"
+        ):
+            return True
+    return False
+
+
+def _check_r12_model_init_pep562(
+    tree: ast.Module, rel: str, tc_names: set[str], all_values: list[str] | None
+) -> list[str]:
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "importlib":
+                    out.append(f"R12: {rel}:{node.lineno}: model/__init__.py must not import importlib (D1)")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module and node.module.split(".")[0] == "importlib":
+                out.append(f"R12: {rel}:{node.lineno}: model/__init__.py must not import {node.module} (D1)")
+        elif isinstance(node, ast.Name) and node.id in {"import_module", "locate", "__import__"}:
+            out.append(f"R12: {rel}:{node.lineno}: model/__init__.py must not use reflection {node.id} (D1)")
+        elif isinstance(node, ast.Attribute) and node.attr in {"import_module", "locate"}:
+            out.append(f"R12: {rel}:{node.lineno}: model/__init__.py must not use reflection {node.attr} (D1)")
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
+            for target in targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "__class__":
+                        out.append(f"R12: {rel}:{sub.lineno}: model/__init__.py must not mutate __class__ (D1)")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "__class__"
+        ):
+            out.append(f"R12: {rel}:{node.lineno}: model/__init__.py must not mutate __class__ (D1)")
+
+    type_checking_names: set[str] = set()
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.If):
+            continue
+        is_tc = (isinstance(stmt.test, ast.Name) and stmt.test.id in tc_names) or (
+            isinstance(stmt.test, ast.Attribute) and stmt.test.attr == "TYPE_CHECKING"
+        )
+        if not is_tc:
+            continue
+        for child in stmt.body:
+            if isinstance(child, ast.ImportFrom):
+                for alias in child.names:
+                    type_checking_names.add(alias.asname or alias.name)
+
+    getattr_defs = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__"]
+    match_case_names: set[str] = set()
+    if len(getattr_defs) > 1:
+        out.append(f"R12: {rel}:{getattr_defs[1].lineno}: model/__init__.py must define __getattr__ once (D1)")
+    if getattr_defs:
+        fn = getattr_defs[0]
+        valid_import_ids: set[int] = set()
+        saw_name_match = False
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Match):
+                continue
+            if not (isinstance(node.subject, ast.Name) and node.subject.id == "name"):
+                out.append(
+                    f"R12: {rel}:{node.lineno}: model/__init__.py __getattr__ must dispatch via static `match name:` (D1)"
+                )
+                continue
+            saw_name_match = True
+            has_wildcard = False
+            for case in node.cases:
+                case_names, is_static = _static_match_case_names(case.pattern)
+                if not is_static:
+                    lineno = getattr(case.pattern, "lineno", node.lineno)
+                    out.append(
+                        f"R12: {rel}:{lineno}: model/__init__.py match cases must be static string literals (D1)"
+                    )
+                    continue
+                if not case_names:
+                    has_wildcard = True
+                    if not _raises_attribute_error(case.body):
+                        out.append(
+                            f"R12: {rel}:{node.lineno}: model/__init__.py wildcard case must raise AttributeError (D1)"
+                        )
+                    continue
+                match_case_names.update(case_names)
+                case_imported: set[str] = set()
+                for stmt in case.body:
+                    if isinstance(stmt, ast.Import):
+                        out.append(
+                            f"R12: {rel}:{stmt.lineno}: model/__init__.py lazy imports must use "
+                            "`from xtuner.v1.model.<family> import ...` (D1)"
+                        )
+                    elif isinstance(stmt, ast.ImportFrom):
+                        parts = (stmt.module or "").split(".")
+                        if stmt.level != 0 or len(parts) != 4 or parts[:3] != ["xtuner", "v1", "model"]:
+                            out.append(
+                                f"R12: {rel}:{stmt.lineno}: model/__init__.py lazy imports must come from "
+                                "`xtuner.v1.model.<family>` (D1)"
+                            )
+                            continue
+                        valid_import_ids.add(id(stmt))
+                        for alias in stmt.names:
+                            case_imported.add(alias.name)
+                missing_imports = sorted(set(case_names) - case_imported)
+                if missing_imports:
+                    out.append(
+                        f"R12: {rel}:{node.lineno}: model/__init__.py match case {sorted(case_names)} is missing "
+                        f"branch-local import(s) {missing_imports} (D1)"
+                    )
+            if not has_wildcard:
+                out.append(
+                    f"R12: {rel}:{node.lineno}: model/__init__.py __getattr__ match must include `case _` raising "
+                    "AttributeError (D1)"
+                )
+        if not saw_name_match:
+            out.append(
+                f"R12: {rel}:{fn.lineno}: model/__init__.py __getattr__ must dispatch via static `match name:` (D1)"
+            )
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in valid_import_ids:
+                out.append(
+                    f"R12: {rel}:{node.lineno}: model/__init__.py lazy imports must be branch-local inside match cases (D1)"
+                )
+    if type_checking_names != match_case_names:
+        extra = sorted(type_checking_names - match_case_names)
+        missing = sorted(match_case_names - type_checking_names)
+        out.append(
+            f"R12: {rel}:1: model/__init__.py TYPE_CHECKING imports must equal __getattr__ match cases "
+            f"(extra={extra}, missing={missing})"
+        )
+    if all_values is not None:
+        not_in_all = sorted((type_checking_names | match_case_names) - set(all_values))
+        if not_in_all:
+            out.append(
+                f"R12: {rel}:1: model/__init__.py lazy exports must be listed in __all__ (missing={not_in_all})"
+            )
+    return out
+
+
+def _extract_dict_literal(node: ast.expr) -> dict[str, Any] | None:
+    """Extract a static ``{str: literal}`` dict from a limited AST expression (dicts/tuples/floats)."""
+    if not isinstance(node, ast.Dict):
+        return None
+    result: dict[str, Any] = {}
+    for k_node, v_node in zip(node.keys, node.values):
+        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+            return None
+        if isinstance(v_node, ast.Constant) and isinstance(v_node.value, (int, float)):
+            result[k_node.value] = float(v_node.value)
+        elif (
+            isinstance(v_node, ast.UnaryOp)
+            and isinstance(v_node.op, ast.USub)
+            and isinstance(v_node.operand, ast.Constant)
+            and isinstance(v_node.operand.value, (int, float))
+        ):
+            result[k_node.value] = -float(v_node.operand.value)
+        elif isinstance(v_node, (ast.Tuple, ast.List)):
+            vals: list[float] = []
+            for elt in v_node.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, float)):
+                    vals.append(float(elt.value))
+                elif (
+                    isinstance(elt, ast.UnaryOp)
+                    and isinstance(elt.op, ast.USub)
+                    and isinstance(elt.operand, ast.Constant)
+                    and isinstance(elt.operand.value, (int, float))
+                ):
+                    vals.append(-float(elt.operand.value))
+                else:
+                    return None
+            result[k_node.value] = tuple(vals)
+        else:
+            return None
+    return result
+
+
+def _check_r14_m2_bounds_sync(
+    root: Path, rel: str, approved_m2_bounds: dict[str, tuple[float, float]], index: _RepoIndex
+) -> list[str]:
+    """R14：xtuner/_testing/model_conformance.py 的 APPROVED_M2_BOUNDS 必须与常量表完全一致。"""
+    path = root / rel
+    if not path.is_file():
+        return []
+    tree = index.tree(path)
+    found: tuple[int, dict[str, Any] | None] | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "APPROVED_M2_BOUNDS" for t in stmt.targets
+        ):
+            found = (stmt.lineno, _extract_dict_literal(stmt.value))
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "APPROVED_M2_BOUNDS"
+            and stmt.value is not None
+        ):
+            found = (stmt.lineno, _extract_dict_literal(stmt.value))
+    if found is None or found[1] is None:
+        return [f"R14: {rel}:1: missing APPROVED_M2_BOUNDS literal for R14 bounds sync"]
+    lineno, declared = found
+    expected = {k: tuple(v) if isinstance(v, (tuple, list)) else v for k, v in approved_m2_bounds.items()}
+    if declared != expected:
+        return [
+            f"R14: {rel}:{lineno}: APPROVED_M2_BOUNDS {declared!r} must match "
+            f".dev_scripts/_model_boundary_constants.APPROVED_M2_BOUNDS {expected!r}"
+        ]
+    return []
+
+
+def check_r14_conformance_hygiene(
+    root: Path,
+    repo: Any = None,
+    *,
+    approved: Any = None,
+    approved_m2_bounds: dict[str, tuple[float, float]] | None = None,
+) -> list[str]:
+    index = repo or _RepoIndex(root)
+    approved_waivers = APPROVED_D_WAIVERS if approved is None else approved
+    m2_bounds = APPROVED_M2_BOUNDS if approved_m2_bounds is None else approved_m2_bounds
+    out: list[str] = []
+    for rel in _R14_CORE_FILES:
+        path = root / rel
+        if path.is_file():
+            tree = index.tree(path)
+            out.extend(_check_r14_skip_bans(tree, index.rel(path), index.nodes(path)))
+    if (tests_root := root / "tests").is_dir():
+        for path in index.py_files_under(tests_root):
+            if "__pycache__" in path.parts or "SyntheticModelConformanceSuite" not in index.raw_text(path):
+                continue
+            out.extend(_check_r14_synthetic_suite_alias(index.tree(path), index.rel(path)))
+    model_dir = root / "tests" / "model"
+    fam_paths = sorted(model_dir.glob("*/test_conformance.py")) if model_dir.is_dir() else []
+    for path in fam_paths:
+        if "__pycache__" in path.parts or not path.is_file():
+            continue
+        rel = index.rel(path)
+        family = path.parent.name
+        tree = index.tree(path)
+        nodes = index.nodes(path)
+        out.extend(_check_r14_skip_bans(tree, rel, nodes))
+        out.extend(
+            _check_r14_waivers(
+                tree, rel, family=family, approved=approved_waivers, approved_m2_bounds=m2_bounds, nodes=nodes
+            )
+        )
+        out.extend(_check_r14_moe_supports_ep(family, rel, nodes=nodes))
+        out.extend(_check_r14_model_conformance_suite_inheritance(tree, rel))
+    for family in sorted(_registered_model_families(root, index)):
+        expected = root / "tests" / "model" / family / "test_conformance.py"
+        if not expected.is_file():
+            out.append(
+                f"R14: tests/model/{family}/test_conformance.py:1: missing Tier 2 conformance file ({family!r})"
+            )
+    out.extend(_check_r14_m2_bounds_sync(root, "xtuner/_testing/model_conformance.py", m2_bounds, index))
+    return sorted(set(out))

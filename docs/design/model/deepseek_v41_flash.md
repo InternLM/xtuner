@@ -44,23 +44,23 @@ draft layers and the MTP module of the released checkpoint are out of scope.
 
 | Need | Existing on `main` | How it is used |
 | --- | --- | --- |
-| Cross-layer state | `MoE` `StackHooks` on `_decoder_stack` / `_micro_batch_decoder_stack` | `DeepseekV41StackHooks` hands `pre_mix` and rebuilt `csa2_state` to each layer via `layer_kwargs` and collects them in `after_layer`; `hc_collapse` runs in `after_stack` before `norm` |
+| Cross-layer state | `MoE` `StackHooks` on `_decoder_stack` / `_micro_batch_decoder_stack` | `DeepseekV41StackHooks` passes `pre_mix` and tensor `CSA2Carry` to each layer via `build_layer_ctx` and collects them in `after_layer`; `hc_collapse` runs in `after_stack` before `norm` |
 | Custom layer | composed `DeepseekV41DecoderLayer` (`self.mlp = MoEFFN`, `attn_hc`/`ffn_hc = SinglePassHC`) | `MoEFFN.execute` drives `_pre_site` / `_moe_post` for single tensors and Domino micro-batches; `DeepseekV41Gate` sits in `self.mlp` via `gate_override` |
-| mHC write-back | `module/decoder_layer/mhc.py::hc_post` via `SinglePassHC.post` | reused for both sites (`reference.hc_post` in `reference_numerics`) |
+| mHC write-back | `module/decoder_layer/mhc.py::hc_post` via `SinglePassHC.post` | reused for both sites (FP32 broadcast sum under `XTUNER_HF_IMPL=true`) |
 | mHC coefficients | `residual_connector.py::hc_coefficients` + `mhc.py::sinkhorn_normalize` | `SinglePassHC` follows V4.1's single-pass order with `incoming_pre` handoff; parameters `attn_hc.{fn,base,scale}` / `ffn_hc.{fn,base,scale}` map to released `hc_attn_*` / `hc_ffn_*` keys |
 | Router | `module/router/noaux_router.py` | `router_bias_update_speed=0` keeps `e_score_correction_bias` frozen; `"sqrtsoftplus"` was added to the scoring functions |
 | FP32 under FSDP | `fp32_param_names` | pins the six mHC tensors, the sink and the compressor weights |
-| Activation checkpointing | `model/utils/checkpointing.py` | used as is; `CSA2State` is registered as a pytree node (§7) |
+| Activation checkpointing | `model/utils/checkpointing.py` | used as is; `CSA2StaticMeta` is a plain `__slots__` object and `CSA2Carry` is a pure-tensor `NamedTuple` (§7) |
 | No checkpoint writing | `TrainerConfig(debug_skip_save=True)` | the smoke test and the single-node example; the SFT example saves DCP checkpoints like the repository's other examples unless `DEBUG_SKIP_SAVE` is set and exports nothing in the Huggingface format unless `HF_INTERVAL` is positive (§3.10) |
 
 ## 3. New code
 
-### 3.1 `xtuner/v1/ops/kv_cache_quant.py`
+### 3.1 `xtuner/v1/model/deepseek_v41/ops/`
 
 `quantize_cache(values, format=..., block_size=...)`: FP8, MXFP4 and NVFP4
 quantize/dequantize with a straight-through gradient.
 
-### 3.2 `xtuner/v1/module/attention/csa2/`
+### 3.2 `xtuner/v1/model/deepseek_v41/csa2/`
 
 | File | Contents |
 | --- | --- |
@@ -69,8 +69,7 @@ quantize/dequantize with a straight-through gradient.
 | `compressor.py` | the pooled main-KV projection, FP32 |
 | `indexer.py` | scores, candidate blocks, top-k, and the frozen `CSA2Indexer` |
 | `sparse.py` | slot planning and the gathered sparse attention with the sink, in torch and on the FlashMLA and cuDNN kernels (§3.9) |
-| `state.py` | the immutable `CSA2State` of one forward |
-| `sequence.py` | document offsets and IDs of a packed row, and its re-layout for compression alignment (§3.6) |
+| `sequence.py` | document offsets and IDs of a packed row, its re-layout for compression alignment (§3.6), plus `CSA2StaticMeta` (`__slots__`) and `CSA2Carry` (pure-tensor `NamedTuple`) |
 | `sequence_parallel.py` | the window and the main K/V gathered over the GPUs of the SP group; the split of a row into the ranks' stretches is `ShardAlignedRow` in `sequence.py` (§3.13) |
 | `attention.py` | `CSA2Attention`: layer modes, the shared K/V, the slot plan, the output projection |
 
@@ -82,7 +81,7 @@ In `deepseek_v41/`: `engram.py` (N-gram hashing, the table and row sharding, §3
 `router.py` (`DeepseekV41NoAuxRouter(Config)` and `DeepseekV41Gate`),
 `weight_dequant.py` (released weight decoding), `engram_save.py` (streaming row export)
 and `decoder_layer.py` (composed `DeepseekV41DecoderLayer`, built from `MoEFFN` with
-`gate_override` and two `SinglePassHC` sites, not by subclassing `MoEDecoderLayer`).
+`gate_override` and two `SinglePassHC` sites, not by subclassing legacy monolithic layers).
 
 ### 3.4 `xtuner/v1/model/moe/deepseek_v41.py`
 
@@ -99,9 +98,9 @@ the compression-aligned row (`_row_state`) or this rank's stretch
 `inputs_embeds` priority leaves intact). Constant row metadata and hash rows sit
 in plain `__slots__` `_DeepseekV41StaticMeta` (never `@dataclass`); cross-layer
 dynamic tensors (`pre_mix`, `compressed_kv`, `index_keys`, validity and selection
-tensors) sit in tensor-only `_DeepseekV41Carry(NamedTuple)`. `layer_kwargs` rebuilds
-`CSA2State` (with `position_ids` and `router_layout`) per layer so reentrant AC
-keeps autograd edges on every carried tensor, and `after_stack` collapses with
+tensors) sit in tensor-only `_DeepseekV41Carry(NamedTuple)`. `build_layer_ctx` passes
+the read-only static metadata and the tensor `CSA2Carry` straight into every layer, so
+reentrant AC keeps autograd edges on every carried tensor, and `after_stack` collapses with
 `hc_collapse` and maps the result back to the caller's row or shard.
 `router_layout` on `DeepseekV41DecoderLayer` maps `router_logits`,
 `router_weights` and `router_topk_ids` back to caller token positions before the
@@ -169,7 +168,7 @@ width. A row that is aligned already takes the old path.
 - `ops/act_fn.py`: `native_clamped_swiglu_fp32`, the clamped SwiGLU computed in
   FP32 and rounded once, which alone takes the routing weight of every row into
   the activation; `get_gated_act_fn(act_in_fp32=)` for the unfused MLPs.
-- `module/decoder_layer/moe_decoder_layer.py`: `router_weight_in_activation`
+- `module/decoder_layer/moe_components.py`: `router_weight_in_activation`
   hands the routing weights to the experts inside the activation; `MoEFFN.execute`
   is one entry point for single and micro-batch execution and a test can stand in
   for its routed branch to run the rest of the layer as production code; the
@@ -559,7 +558,7 @@ the draft only via `from_hf(..., enable_mtp=True)` (`DeepseekV41BaseConfig.from_
 and `get_model_config_from_hf` both accept `enable_mtp`).
 
 **DSpark stages on composed layers.** `dspark.py` subclasses Layer 4's
-`DeepseekV41DecoderLayer` (no `MoEDecoderLayer` subclass, no `hc.py`): each
+`DeepseekV41DecoderLayer` (composable `nn.Module` on `DecoderLayerContract`, no `hc.py`): each
 `DeepseekV41MTPStage` drives `self.attn_hc` / `self.ffn_hc` (`SinglePassHC`) and
 `self.mlp.execute` (`MoEFFN` with `DeepseekV41Gate`) with SWA-only
 `DeepseekV41DSparkAttention` over `[target_kv, draft_kv]` plus learned attention
@@ -573,7 +572,7 @@ backbone's.
 **Stack capture without overriding `MoE._decoder_stack`.** Backbone feature
 capture uses Layer 4's `capture_dspark_feature` / `detach_dspark_feature`
 forward arguments (pre-attention stream mean after Engram, matching AutoModel's
-`get_dspark_target_feature_modules`). `DeepseekV41StackHooks.layer_kwargs` passes
+`get_dspark_target_feature_modules`). `DeepseekV41StackHooks.build_layer_ctx` passes
 them per layer and `after_layer` restores `dspark_feature` from the aligned/SP
 layout to the caller's row/shard layout (`plan.restore`); `-1` captures the input
 stream mean before gathering. `after_stack` concatenates `target_layer_ids` in
@@ -1093,7 +1092,7 @@ allocator's account was not located.
 
 ## 7. Pitfalls found while integrating
 
-- **`CSA2State` must be a pytree node.** Activation checkpointing is reentrant
+- **`CSA2Carry` must be a pure-tensor NamedTuple.** Activation checkpointing is reentrant
   and goes through a pytree bridge: only tensors the bridge can reach get their
   autograd connection back. A plain dataclass is an opaque leaf, and the main
   KV inside it lost its gradient under checkpointing: the later layers no
@@ -1320,7 +1319,7 @@ stale draft/quantization metadata behind.
   tiny synthetic VL compose (HF byte-equal round-trip, RL `WeightIterator` bucket
   parity, micro-batch/AC/FSDP2 hygiene, 2-GPU SP parity) plus the 8A external Gold
   gates `M2` (`test_m2_reduced_hf_twin_e2e_oracle_bitwise_fwd_bwd`, `XTUNER_HF_IMPL=true`
-  + `reference_numerics=True` VLM Twin full-vocab logits, text CE loss and
+  VLM Twin full-vocab logits, text CE loss and
   `dL/d(pixel_values)` parity on CUDA) and `M3`
   (`test_m3_fsdp2_prod_loss_logits_and_key_param_grads_vs_hf`, 2-GPU FSDP2 production
   path on two distinct image rows checking token-weighted `loss`, supervised `logits`

@@ -1,10 +1,14 @@
 files: >
   (?x)^(
     xtuner/v1/.* |
+    xtuner/_testing/.* |
     plugins/mini_agent/.* |
     tests/plugins/mini_agent/.* |
+    tests/(ops_core|ops|module_core|module|model_core|model_hf|model)/.* |
     tests/rl/(test_direct_session_contracts|test_rollout_observability|test_sandbox_runtime_v3|test_trial_ray|test_session_finish_integration|test_attempt_contract|test_sandbox_agent_loop_v3)\.py |
     .dev_scripts/check_agent_boundaries.py |
+    .dev_scripts/check_model_boundaries.py |
+    .dev_scripts/_model_boundary_.*\.py |
     autotest/.*
   )$
 repos:
@@ -70,6 +74,12 @@ repos:
         entry: python .dev_scripts/check_agent_boundaries.py
         language: system
         pass_filenames: false
+      - id: check-model-boundaries
+        name: model import boundaries
+        entry: python .dev_scripts/check_model_boundaries.py --skip-subprocess
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: mypy
         name: mypy
         entry: .dev_scripts/mypy_entrypoint.sh

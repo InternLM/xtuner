@@ -7,230 +7,191 @@ description: Implement a missing XTuner Hugging Face config export from the offi
 
 ## Overview
 
-First ensure that a model with an official built-in Transformers config has an
-inverse `from_hf <-> hf_config` mapping. If that export is missing, implement it
-from the official HF model before using `xtuner._testing.check_hf_config_save`
-to test the real public `from_hf -> save_hf` path. Separate changes forced by
-the installed Transformers version from fields dropped by XTuner, then protect
-fields that exact inference engine versions use for model construction or
-weight loading.
+Ensure a model with an official built-in Transformers config has an inverse `from_hf <-> hf_config` mapping. If
+missing, implement it in `xtuner/v1/model/<family>/` from the official HF model, then validate via
+`xtuner._testing.check_hf_config_save` on public `from_hf -> config.save_hf`. Full checkpoint saving
+(`model.save_hf`) belongs to `xtuner/v1/model_hf/checkpoint_io.py` (`CheckpointIO`/`ComposeCheckpointIO`), which
+owns config writing, single-pass `TowerExportReport`/ `ExportedWeightReport` provenance, and scoped
+`quantization_config` cleanup. Use canonical imports (`xtuner.v1.model_hf`, `xtuner.v1.model_core.types`);
+`model_hf/` is read-only when onboarding.
+
+Two save methods must not be confused:
+
+- `config.save_hf(dir)` (`XTunerBaseModelConfig.save_hf` in
+  `xtuner/v1/model_core/types.py`) only calls
+  `config.hf_config.save_pretrained(dir)`; `check_hf_config_save` uses this path
+  and raises `NotImplementedError` when `hf_config` is `None`.
+- `model.save_hf(dir, save_dtype=...)` (`model = config.build()`, delegated to
+  `CheckpointIO.save_hf`/`ComposeCheckpointIO.save_hf`) writes safetensors
+  shards, index, and `config.json`, returning an export report; for
+  `hf_config=None` models it still copies non-`.safetensors` source side files.
 
 ## Workflow
 
-### 1. Fix the scope and version matrix
+### 1. Fix scope and version matrix
 
-1. Identify the source HF model directory, XTuner config class, export path, and
-   any engine/version named by the user or failure log.
-2. Record the executable environment versions for Python, Transformers, and any
-   installed engines. Use the requested environment; otherwise follow the repo's
-   default environment instructions.
-3. A user-specified or production-log version takes precedence. If a component
-   version is unspecified, look up the latest stable release from its official
-   PyPI project/API or official release page and inspect the matching source tag.
-   By default audit both vLLM and SGLang.
-4. List every checked version in the result. Distinguish an installed runtime
-   test from a static audit of an exact source tag.
-
-Use a table with at least these columns:
+1. Identify source HF model directory, XTuner config class, export path, and any
+   engine/version named by the user or failure log.
+2. Record exact versions for Python, Transformers, and installed engines; use the
+   requested environment unless specified. For unspecified versions, look up the
+   latest stable release from official PyPI/release pages and inspect that exact
+   tag. Default audit targets: both vLLM and SGLang.
+3. Distinguish executable runtime tests from static exact-tag source audits.
 
 | Component | Version | How selected | Validation |
 |---|---:|---|---|
-| Transformers | exact version | active environment | executable round-trip |
-| vLLM | exact version | user/log/latest official | runtime or exact-tag source audit |
-| SGLang | exact version | user/log/latest official | runtime or exact-tag source audit |
-
-Do not write `latest` without resolving it to an exact version and source.
+| Transformers | exact | active environment | executable round-trip |
+| vLLM | exact | user/log/latest official | runtime or exact-tag source audit |
+| SGLang | exact | user/log/latest official | runtime or exact-tag source audit |
 
 ### 2. Implement a missing HF config export
 
-Exercise the supported model's public conversion path first:
+Exercise the public conversion path first:
 
 ```python
+from xtuner.v1.model_registry import get_model_config_from_hf
+
 config = get_model_config_from_hf(SOURCE_HF_DIR)
 exported_config = config.hf_config
 ```
 
-`exported_config is None`, or the corresponding public `config.save_hf(...)`
-raising the base missing-`hf_config` `NotImplementedError`, means the config-only
-export is not implemented. Classify the official model before changing code:
+- Built-in official Transformers config: implement `from_hf` + `hf_config`
+  inverse and round-trip via `check_hf_config_save`.
+- Remote-code-only model: keep `hf_config=None`, retain source path, test
+  `model.save_hf(...)` side-file copying, and validate written `config.json` via
+  raw JSON comparison + `export_hf_config_dict`.
 
-```mermaid
-flowchart TD
-    A["Official HF model and exact revision"] --> B{"Built-in official Transformers config?"}
-    B -->|Yes| C{"XTuner hf_config implemented?"}
-    C -->|No| D["Implement inverse from_hf and hf_config mapping"]
-    C -->|Yes| E["Continue round-trip validation"]
-    D --> E
-    B -->|No; trust_remote_code only| F["Keep hf_config as None and validate source-config copying"]
-```
+For a built-in official config: read raw `config.json` (`load_raw_hf_config`) and resolve exact `model_type`,
+`architectures`, revision, and official config class; never use third-party code as reference. Implement `from_hf`
+with that official class (map needed fields, `getattr` only for optional versioned fields,
+`RopeParametersConfig.from_hf_config` for RoPE). Implement `hf_config` as the inverse (not cached source object),
+re-emitting every field consumed by `from_hf` plus raw vLLM/SGLang compatibility fields. Preserve official
+`model_type`/architecture names; never substitute `PretrainedConfig`, duplicate the class, or return a dict. Verify
+`isinstance(config.hf_config, OfficialConfig)` and `config.save_hf(...)`.
 
-For a built-in official Transformers config:
+### 3. Raw config reading (`load_raw_hf_config`) and F2 export contracts
 
-1. Read the official checkpoint's raw `config.json` and resolve its exact
-   `model_type`, `architectures`, repository revision, and official config
-   implementation. Load it with the selected Transformers version and record
-   the concrete `PretrainedConfig` subclass. Do not use a third-party model
-   implementation as the reference.
-2. Implement or complete `from_hf` with that official class. Map every
-   architecture value needed by XTuner, use `getattr` for genuinely optional
-   versioned fields, and use `RopeParametersConfig.from_hf_config` for RoPE.
-3. Implement `hf_config` by constructing the same official config class from
-   the XTuner config's current values. It must be the inverse of `from_hf`, not
-   a cached copy of the source object. Re-emit every field consumed by
-   `from_hf`, plus raw compatibility fields required by vLLM or SGLang even when
-   Transformers treats them as optional or legacy.
-4. Preserve the official `model_type` and architecture name. Do not substitute
-   a generic `PretrainedConfig`, duplicate the official config class in XTuner,
-   or return a hand-written dictionary.
-5. Verify through public behavior that `config.hf_config` has the expected
-   official type and that `config.save_hf(...)` succeeds, then continue with
-   the helper below.
+`CheckpointIO.load_raw_hf_config(source)` (also `from xtuner.v1.model_hf import load_raw_hf_config`) reads raw JSON
+without `AutoConfig` loss: `Mapping` → deep copy; `os.PathLike` → file directly or `source/config.json`, never
+`.strip()` on `Path`; `bytes` → UTF-8 JSON; `str` → outer whitespace stripped, `{` prefix parses JSON else path.
+Non-`dict` JSON raises `ValueError`; bad types raise `TypeError`; unknown compatibility keys are preserved.
+`xtuner/v1/model_registry.py` (`get_model_config_from_hf`) builds on it and supports root or
+`text_config.model_type`; register Day-0 dispatch only via static `match` in `model_registry.py` (`R12`).
 
-If the official repository only works through `trust_remote_code` and the
-selected Transformers versions have no built-in config class, do not invent an
-`hf_config` implementation. Keep `hf_config=None`, retain the source `_hf_path`,
-and test the model's public HF save path that copies the original config,
-tokenizer, and required remote-code files. If the entire model or dispatch is
-not yet supported by XTuner, follow `$add_hf_model`; this skill only fills a
-missing exporter for an otherwise supported model.
+F2 export contracts:
 
-### 3. Establish the Transformers reference
+- `CheckpointIO.save_hf` returns frozen `TowerExportReport` (`tower_name`,
+  `config_scope`, `weight_map`, `quantized_keys`, `paired_scale_keys`, `dtypes`,
+  `has_quantized_weights`) from the same single shard-writing pass; also stored
+  on `checkpoint_io.last_export_report`.
+- `ComposeCheckpointIO.save_hf` fans out `named_towers()` with each tower's
+  `hf_save_prefix`/`config_scope`, rejects duplicate cross-tower HF keys, and
+  merges reports into frozen `ExportedWeightReport`.
+- `TowerSpec.config_scope` is `"text_config"` (language), `"vision_config"`
+  (vision), `"root"` (projector/root), or `"audio_config"`; keep family
+  `named_towers()` accurate.
+- `_apply_scoped_quantization_cleanup(cfg_dict, report)` removes stale
+  `quantization_config` from each scope only when associated towers report
+  `has_quantized_weights == False` (`root`/`text_config` evaluated together when
+  present). Retention uses real exported quantized dtypes and paired
+  `(base_weight, companion_scale)` keys (`weight_dequantizer.companion_keys` +
+  `.weight` suffix); never `.endswith(".scale")` (FP32 `hc_attn.scale` must not
+  keep stale FP8 metadata).
+- `export_hf_config_dict(raw_config, report)` returns a deep-copied cleaned dict;
+  instances expose `CheckpointIO.export_hf_config_dict(...)` and
+  `ComposeCheckpointIO.export_hf_config_dict(...)` defaulting to
+  `last_export_report`/raw config.
+- During `model.save_hf`, `_write_hf_index_and_config` writes shards/config,
+  calls `XTunerBaseModelConfig.patch_hf_config_for_export`, then last rewrites `config.json`
+  with scoped cleanup. Model/family hooks must never write/strip
+  `quantization_config` themselves (D16).
 
-Compare three raw JSON states:
+### 4. Establish the Transformers reference
 
-```mermaid
-flowchart LR
-    A["Source config.json"] --> B["Current Transformers load + save"]
-    A --> C["XTuner from_hf + save_hf"]
-    B --> D["Expected serialized reference"]
-    C --> E["XTuner export"]
-    D --> F["Public helper comparison"]
-    E --> F
-```
+Compare three raw JSON states: (1) source `config.json` via `load_raw_hf_config`; (2) direct load/save with active
+Transformers version (serialized reference capturing forced defaults/`__post_init__`); (3) XTuner export through
+public `get_model_config_from_hf`/`from_hf` and `save_hf` (config-level `config.save_hf`/`check_hf_config_save`;
+full checkpoint `model.save_hf` + report + `export_hf_config_dict`). Do not use raw source-vs-export equality as
+primary assertion; compare Transformers reference vs XTuner export and inspect official config
+source/`__post_init__` differences (derived `head_dim`, generated `layer_types`, new defaults). Stale FP8
+`quantization_config` removal in a non-quantized export scope is intentional F2; retain `quantization_config` when
+the scope truly exported quantized weights/scales.
 
-- Read the source `config.json` before `AutoConfig` normalization.
-- Load and save it directly with the active Transformers version. This is the
-  serialized reference and captures forced defaults or `__post_init__` changes.
-- Build through XTuner's public `get_model_config_from_hf`/`from_hf` API and call
-  the public `save_hf` API.
-- Compare the Transformers reference with the XTuner export. Do not use direct
-  source-versus-export equality as the primary assertion: it misclassifies
-  Transformers normalization as an XTuner bug.
+### 5. Audit inference-engine dependencies
 
-Inspect the exact Transformers config implementation, including generated or
-modular source and `__post_init__`, for every source-to-reference difference.
-Typical examples are derived `head_dim`, generated `layer_types`, new defaults,
-and serializer metadata, but never assume these examples cover a new model.
+For every changed/missing/newly defaulted/architecture-selecting field: search the exact engine tag (not arbitrary
+installed or main-branch code); follow model registration, config access, module construction, and weight loader;
+check aliases, `getattr` defaults, direct access, tensor name/shape conditions; classify use (parameter
+registration; key/shape selection; topology/MoE routing; attention/RoPE; ignored/default-compatible); encode each
+value-sensitive dependency as `HFConfigFieldDependency` with exact engine version, JSON pointer, expected value,
+reason, and official permalink. Static inspection proves only dependency: run engine checkpoint-load smoke tests
+when exact runtime/hardware is available (acquire GPU lock first), or report `exact-tag source audit`.
 
-### 4. Audit inference-engine dependencies
+### 6. Add the model regression test
 
-For every changed, missing, newly defaulted, or architecture-selecting field:
-
-1. Search the exact engine tag, not an arbitrary installed or main-branch copy.
-2. Follow model registration, config access, module construction, and the weight
-   loader. Search aliases, `getattr` defaults, direct attribute access, and tensor
-   name/shape conditions.
-3. Classify the use as one of:
-   - module/parameter registration;
-   - checkpoint key or tensor-shape selection;
-   - layer topology or MoE routing;
-   - attention/RoPE behavior;
-   - ignored or default-compatible.
-4. Encode every value-sensitive dependency as `HFConfigFieldDependency`, with
-   exact engine version, JSON pointer, expected value, reason, and an official
-   source permalink.
-
-A field can be HF-equivalent yet engine-critical. For example, an engine may
-register a checkpoint parameter only when a legacy routing field has one exact
-value; omitting that field then becomes a real weight-loader failure.
-
-Static source inspection proves the dependency but not end-to-end engine
-compatibility. Run an engine checkpoint-load smoke test when the exact runtime
-and required hardware are available. Otherwise report `exact-tag source audit`
-and do not claim runtime success. Follow the repo GPU-lock instructions before
-any local GPU run.
-
-### 5. Add the model regression test
-
-Delete narrow hand-written assertions that duplicate this contract, then add a
-model test on the real public conversion path:
+Add a public-path test in the family write scope (`tests/model/<family>/`; shared HF ACL fixes go to
+`tests/model_hf/`, ask the human before editing `model_hf`):
 
 ```python
-import transformers
-
 from xtuner._testing import HFConfigFieldDependency, check_hf_config_save
-from xtuner.v1.model import get_model_config_from_hf
+from xtuner.v1.model_registry import get_model_config_from_hf
 
-
-def test_save_hf_matches_transformers_and_engine_contracts():
-    config = get_model_config_from_hf(SOURCE_HF_DIR)
-    assert isinstance(config.hf_config, OFFICIAL_HF_CONFIG_CLASS)
-    report = check_hf_config_save(
-        config,
-        SOURCE_HF_DIR,
-        engine_dependencies=(
-            HFConfigFieldDependency(
-                engine="vllm",
-                version="<exact-version>",
-                path="/<json-field>",
-                expected="<required-value>",
-                reason="<construction or loader dependency>",
-                source="<official exact-tag permalink>",
-            ),
-        ),
-    )
-
-    assert report.transformers_version == transformers.__version__
-    assert report.checked_engine_versions == ("vllm==<exact-version>",)
+config = get_model_config_from_hf(SOURCE_HF_DIR)
+assert isinstance(config.hf_config, OFFICIAL_HF_CONFIG_CLASS)
+report = check_hf_config_save(
+    config, SOURCE_HF_DIR,
+    engine_dependencies=(HFConfigFieldDependency(
+        engine="vllm", version="<exact>", path="/<field>",
+        expected="<value>", reason="<why>", source="<exact-tag permalink>",
+    ),),
+)
 ```
 
-The helper performs two independent checks:
+Use `allowed_export_differences={"/json/pointer": "specific reason"}` only for intentional differences not already
+engine dependencies. For `hf_config=None` or full `model.save_hf` `config.json`, also test:
 
-- XTuner export matches the active Transformers direct round-trip.
-- Exported values satisfy the declared inference-engine contracts, even when
-  Transformers itself does not consume those fields.
+```python
+from xtuner.v1.model_hf import load_raw_hf_config
+from xtuner.v1.model_hf.checkpoint_io import export_hf_config_dict
 
-Use `allowed_export_differences={"/json/pointer": "specific reason"}` only for
-an intentional XTuner difference that is not already an engine dependency.
-Every exception needs a non-empty model-level reason.
+report = config.build().save_hf(out_dir, save_dtype=torch.bfloat16)
+saved_cfg = load_raw_hf_config(out_dir)
+expected_cfg = export_hf_config_dict(raw_source_cfg, report)
+```
 
-### 6. Prove the regression and run the matrix
+Assert scope quantization presence/absence follows `report.has_quantized_weights` and `TowerSpec.config_scope`, not
+`.scale` suffixes or AutoConfig defaults.
 
-1. Run the helper's own behavior tests.
-2. Run the generated model test in the project's pinned Transformers version.
-3. Run it in each user-requested/current upgraded Transformers environment.
-4. If the old broken export is available, pass its `config.json` through the
-   same helper and show that the expected missing/extra paths fail. This is the
-   minimal proof that the test catches the original bug.
-5. Run formatting and the smallest relevant model test suite.
+### 7. Prove regression and report
 
-Report:
-
-- whether `hf_config` already existed, was implemented from which official
-  config class/revision, or correctly remained `None` for remote code;
-- source-to-Transformers normalization paths;
-- Transformers-reference-to-XTuner paths (normally none, apart from documented
-  allowed contracts);
-- engine dependency, expected value, exact version, and effect;
-- which checks were executable and which were source-only.
+Run the helper behavior tests and new model test in the pinned Transformers version (and any upgraded environment
+requested); if the old broken export is available, show the helper catches original missing/extra paths; run
+formatting and smallest relevant test suite. Report: `hf_config` existed/implemented from which official
+class/revision (or correctly `None`); source-to-Transformers normalization; Transformers-to-XTuner differences;
+engine dependencies with exact version/effect; executable vs source-only checks.
 
 ## Guardrails
 
 - Compare raw JSON, not only `AutoConfig` attributes; unknown compatibility
-  fields may disappear from a newer config class while engines still read them.
-- Exercise public APIs and real conversion behavior. Do not mock XTuner model
-  internals.
-- Do not replace the helper with a blanket list of expected keys.
-- Do not silently refresh an engine version in a test. Re-audit its exact source
-  before updating the version and permalink.
+  fields may disappear while engines still read them.
+- Exercise public APIs and real conversion behavior; do not mock XTuner internals.
+- Never replace the helper with a blanket expected-key list; never silently
+  refresh an engine version without re-auditing exact source/permalink.
 - HF semantic equivalence is not evidence of vLLM/SGLang compatibility.
-- Do not set `hf_config=None` for a model with a built-in official config merely
-  to bypass config reconstruction or round-trip failures.
-- Preserve unrelated worktree changes and keep the implementation model-agnostic.
+- Do not set `hf_config=None` for a built-in official config to bypass
+  reconstruction/round-trip failures.
+- Never re-implement `quantization_config` cleanup with `.endswith(".scale")`,
+  suffix lists in family code, or ad-hoc hooks — use shared F2
+  `_apply_scoped_quantization_cleanup`/`export_hf_config_dict` with
+  `ExportedWeightReport`/`TowerExportReport` (`TowerSpec.config_scope`); never
+  re-add `quantization_config` to match an FP8 source config.
+- Use `load_raw_hf_config` for raw JSON reads; register Day-0 dispatch only via
+  static `match` in `xtuner/v1/model_registry.py`.
+- Import only canonical seven-package paths, never legacy compat shims (`R15`);
+  keep model-specific configs in `model/<family>/` (`R9`).
 
 ## Completion criteria
 
-The work is complete only when the official config export path exists where it
-should, the public round-trip matches Transformers, every audited engine
-contract is preserved, and the report identifies the exact official model
-revision and component versions used.
+Complete only when the official config export path exists where it should, the public round-trip matches
+Transformers, every audited engine contract is preserved, the regression test locks behavior on the public path,
+and the report states exact official model revision and component versions.
